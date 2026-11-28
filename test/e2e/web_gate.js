@@ -430,7 +430,7 @@ async function run(args) {
   // When selected alone they need no POSIX daemon/process group or tmux setup,
   // so the same fixture command can run on native Windows.
   if (!args.profile && !args.servedUrl && !process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT &&
-      args.scenarios?.length && args.scenarios.every(name => ['model-library-publish', 'model-library-picture'].includes(name))) {
+      args.scenarios?.length && args.scenarios.every(name => name.startsWith('next-forge-') || ['model-library-publish', 'model-library-picture'].includes(name))) {
     const report = new Report(allocateReportDir());
     const chromeBin = resolveChrome({ required: false, absolute: true });
     let failedScenarios = 0;

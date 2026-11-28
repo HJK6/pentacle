@@ -2,7 +2,7 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
-const {drop}=require('../../fixtures/model_library.cjs');
+const {drop,forgeDashboardDrops}=require('../../fixtures/model_library.cjs');
 
 const operator='forge-operator@example.test', general='forge-general@example.test';
 const origin='https://fixture.example.test';
@@ -20,6 +20,27 @@ function writeFixture(root) {
     s.views.push({...structuredClone(s.views[0]),id:'opposite',title:'Opposite',camera:{turn:140,tilt:20}});
   }});
   return {source,library,profile};
+}
+async function writeForgeDashboardFixture(root) {
+  const fixture = writeFixture(root);
+  fixture.design = path.join(root, 'design-library');
+  fs.mkdirSync(fixture.design);
+  const drops = forgeDashboardDrops(path.join(root, 'forge-drops'));
+  const { createLibrary } = require('../../../lib/model_library.cjs');
+  const library = createLibrary(fixture.library);
+  for (const source of [drops.primary, ...drops.additional]) {
+    const result = await library.publish(source);
+    if (!result.ok) throw new Error('Forge fixture publish failed: ' + JSON.stringify(result));
+  }
+  return {
+    ...fixture,
+    async revise(title) {
+      drops.model.title = title;
+      fs.writeFileSync(path.join(drops.primary, 'model.json'), JSON.stringify(drops.model));
+      const result = await library.publish(drops.primary);
+      if (!result.ok) throw new Error('Forge fixture revision failed: ' + JSON.stringify(result));
+    },
+  };
 }
 function request(port, url, {headers={},method='GET',body}={}) {
   return new Promise((resolve,reject)=>{
@@ -60,4 +81,4 @@ async function withHost(fixture,flags,fn) {
     }
   }
 }
-module.exports={operator,general,origin,proxy,tailnetArgs,writeFixture,request,withHost};
+module.exports={operator,general,origin,proxy,tailnetArgs,writeFixture,writeForgeDashboardFixture,request,withHost};
