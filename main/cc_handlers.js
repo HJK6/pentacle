@@ -278,11 +278,12 @@ function createCcHandlers({
       }
       const entries = laneShows;
       const conditional = page.changedAfter !== undefined && page.changedAfter !== null;
+      const conditionalRefresh = conditional && !(page.changedAfter === '' && page.eventsAfter == null && page.membersAfter == null);
       const key = JSON.stringify([laneId, page.goalId ?? null, page.membersAfter ?? null, page.membersLimit ?? 32,
         page.changedAfter ?? null, page.eventsAfter ?? null]);
       const previous = entries.get(key);
       if (previous?.revision === revision && previous.version === version && (previous.pending
-        || (!conditional && revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
+        || (!conditionalRefresh && revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
         laneShowSummary[previous.pending ? 'joins' : 'reuse']++;
         if (previous.senderRef?.deref() !== sender) laneShowSummary.shared_hits++;
         entries.delete(key); entries.set(key, previous);
@@ -307,7 +308,7 @@ function createCcHandlers({
         const validDelta = conditional && reply?.type === 'work_lanes.show.delta';
         if (!validDetail && !validDelta) laneShowError();
         if (entries.get(key) === entry) {
-          if (conditional || revision === null || !validDetail) entries.delete(key);
+          if (conditionalRefresh || revision === null || !validDetail) entries.delete(key);
           else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries); }
         }
         return reply;

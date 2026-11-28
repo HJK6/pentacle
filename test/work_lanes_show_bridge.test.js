@@ -61,6 +61,18 @@ test('conditional requests share only matching cursors in flight and refresh aft
   requests[2].resolve(reply); await refresh;
 });
 
+test('initial empty-cursor full reads are shared across sequential authorized sessions', async () => {
+  const revision='a'.repeat(64), lane='lane_fixture'; let calls=0;
+  const detail={type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane},projection:{lane_id:lane},cursor:'cursor_a'};
+  const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision,version:1}]}}),
+    workLanesShow:async()=>{calls++;return detail;}};
+  const table={};createCcHandlers({authorizeLaneShow:()=>true,CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler;
+  await show({sender:{}},lane,{membersLimit:32,changedAfter:''});
+  await show({sender:{}},lane,{membersLimit:32,changedAfter:''});
+  assert.equal(calls,1,'a second initial page shares the completed full reply');
+});
+
 test('lane-show summary counts activity and emits no identities once per minute', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const logs=[]; t.mock.method(console,'info',entry=>logs.push(entry));
