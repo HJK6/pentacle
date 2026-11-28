@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright');
 const { headlessChromeArgs } = require('./chrome_launch.cjs');
-const { operator, tailnetArgs, proxy, request, withHost, writeForgeDashboardFixture } = require('./model_library_fixture.cjs');
+const { operator, tailnetArgs, proxy, request, withIsolatedHost, writeForgeDashboardFixture } = require('./model_library_fixture.cjs');
 
 const HOME = '/next/forge';
 const EMBED = '/next/embed/forge';
@@ -547,7 +547,7 @@ async function embedJourney({ browser, origin, port, report }) {
 async function tokenEmbedCheck(fixture, root, report) {
   const token = path.join(root, 'fixture.token');
   fs.writeFileSync(token, 'fixture-token\n');
-  await withHost(fixture, ['--token-file', token], async ({ port }) => {
+  await withIsolatedHost(fixture, ['--token-file', token], async ({ port }) => {
     const login = await request(port, '/login', { method: 'POST', body: 'token=fixture-token' });
     assert.equal(login.status, 302);
     const cookie = login.headers['set-cookie'][0].split(';')[0];
@@ -571,7 +571,7 @@ function isolated(journey) {
       });
       mark(report, 'Forge browser and fixture host', { browser: browser.version(), platform: process.platform, release: os.release() });
       const fixture = await writeForgeDashboardFixture(root);
-      await withHost(fixture, tailnetArgs(operator, true), async ({ port }) => {
+      await withIsolatedHost(fixture, tailnetArgs(operator, true), async ({ port }) => {
         const origin = 'http://127.0.0.1:' + port;
         const page = await pageFor(browser);
         const errors = [];

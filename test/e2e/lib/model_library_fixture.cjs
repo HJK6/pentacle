@@ -57,7 +57,33 @@ function request(port, url, {headers={},method='GET',body}={}) {
     req.end(body);
   });
 }
-async function withHost(fixture, flags, fn) {
+async function withHost(fixture,flags,fn) {
+  const {main}=require('../../../server/index.js');
+  const env={ PENTACLE_MODEL_LIBRARY_ROOT:fixture.library, PENTACLE_DESIGN_LIBRARY_ROOT:fixture.design };
+  const saved=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));
+  for (const [k,v] of Object.entries(env)) {
+    if (v === undefined) delete process.env[k]; else process.env[k]=v;
+  }
+  let host;
+  const listeners = Object.fromEntries(['SIGINT','SIGTERM'].map(signal=>[signal,process.listeners(signal)]));
+  try {
+    try { host=await main(['--port','0','--profile',fixture.profile,...flags]); }
+    finally {
+      for (const [signal,previous] of Object.entries(listeners)) {
+        for (const listener of process.listeners(signal)) if (!previous.includes(listener)) process.removeListener(signal,listener);
+      }
+    }
+    return await fn(host);
+  } finally {
+    try { if (host) await host.close(); }
+    finally {
+      for (const [k,v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]; else process.env[k]=v;
+      }
+    }
+  }
+}
+async function withIsolatedHost(fixture, flags, fn) {
   // The web server owns a process-wide chat client. An in-process fixture
   // would destroy the full gate's chat connection on close.
   const env = { ...process.env, PENTACLE_MODEL_LIBRARY_ROOT: fixture.library };
@@ -88,4 +114,4 @@ async function withHost(fixture, flags, fn) {
     if (ready && code !== 0) throw new Error('Model library fixture host cleanup failed: ' + (signal || code));
   }
 }
-module.exports={operator,general,origin,proxy,tailnetArgs,writeFixture,writeForgeDashboardFixture,request,withHost};
+module.exports={operator,general,origin,proxy,tailnetArgs,writeFixture,writeForgeDashboardFixture,request,withHost,withIsolatedHost};
