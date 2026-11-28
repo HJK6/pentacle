@@ -502,3 +502,32 @@ def test_reader_front_desk_projection_matches_writer(tmp_path):
         assert writer["qualifies"] is False
         assert (reader["qualifies"], reader["eta_stale"]) == (writer["qualifies"], writer["eta_stale"])
     run(body, path=str(tmp_path / "parity.db"))
+
+
+def test_conditional_show_after_pure_member_reorder():
+    async def body(env):
+        members = ["spec_demo__first", "spec_demo__second"]
+        lane = (await env.adopt(key="stream:delta-reorder", members=members))["lane"]
+        lid = lane["lane_id"]
+        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        await sessions.refresh()
+        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
+        msg = {"lane_id": lid, "_auth_context": auth}
+        await server.work_lanes.emit_if_changed()
+        before = await server._on_work_lanes_show(msg)
+        changed = await env.op("set_members", {"members": list(reversed(members))},
+                               lane=lid, version=lane["version"])
+        assert changed["lane"]["version"] == lane["version"] + 1
+        await server.work_lanes.emit_if_changed()
+        full = await server._on_work_lanes_show(msg)
+        assert full["detail_revision"] == before["detail_revision"]
+        delta = await server._on_work_lanes_show({**msg, "changed_after": before["detail_revision"],
+                                                  "events_after": before["events"][-1]["event_id"]})
+        assert delta["type"] == "work_lanes.show.delta"
+        assert delta["base_revision"] == before["detail_revision"]
+        assert delta["members"] == []
+        assert delta["explicit_member_positions"] == full["explicit_member_positions"]
+        assert delta["events"] == full["events"][len(before["events"]):]
+    run(body)
