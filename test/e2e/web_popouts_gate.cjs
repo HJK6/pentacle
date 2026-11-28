@@ -65,7 +65,7 @@ async function run() {
     web = await require('../../server').main(['--profile',daemon.configFile,'--bind','127.0.0.1','--port','0']);
     const debugPort = await getFreePort();
     browser = spawn(browserBinary,[...headlessChromeArgs(), '--no-sandbox','--disable-gpu','--window-size=1600,900',
-      `--user-data-dir=${path.join(out,'browser-profile')}`,`--remote-debugging-port=${debugPort}`,web.url],{stdio:'ignore'});
+      `--user-data-dir=${path.join(out,'browser-profile')}`,`--remote-debugging-port=${debugPort}`,new URL('/legacy/', web.url).href],{stdio:'ignore'});
     main = await cdp.connect(debugPort,{timeoutMs:15000});
     await main.waitFor(`document.querySelector('.session-item[data-stream-id=${JSON.stringify(sourceId)}]')`,{timeoutMs:15000});
     const initialPressure = require('../../main/chat_stream_client').snapshot({includeEvents:true}).events.length;
@@ -140,6 +140,7 @@ async function run() {
     assert.equal(opened.transcript,true);
     assert.ok(opened.targetItems>=205,'cold child refetched the exact target history after crowd-out');
     assert.equal(opened.foreignPaint,false,'competing streams never paint in target popout');
+    assert.equal(new URL(opened.url).pathname, '/legacy/');
     assert.equal(opened.url.includes('Unsaved popout draft'),false);
     await realClick(chat,'#cell-0 .cell-chat-popout-action');
     await waitForTargetClosed(debugPort,chat.target.id);

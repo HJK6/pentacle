@@ -751,16 +751,16 @@ function syncLayout(admitted = null) {
     designOpen = false;
     currentDesignPath = null;
     designViewer.close();
-    history.replaceState(history.state, '', '/next/');
+    history.replaceState(history.state, '', '/');
   }
   if (forgeOpen && !forgeSelected) {
     forgeOpen = false;
     forgeViewer.close();
-    history.replaceState(history.state, '', '/next/');
+    history.replaceState(history.state, '', '/');
   }
   if (state.popover === 'dashboards') renderPopover();
   if (state.layout.dash !== 'melody' && location.hash === '#melody') {
-    history.replaceState(history.state, '', '/next/');
+    history.replaceState(history.state, '', '/');
   }
   if (switchSeat && cards[switchSeat].element.hidden) closePopover();
   paintChatStatus();
@@ -835,7 +835,7 @@ function openMelody() {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'melody', innerWidth);
   syncLayout();
-  history.replaceState(history.state, '', '/next/#melody');
+  history.replaceState(history.state, '', '/#melody');
 }
 
 function closeDashboard() {

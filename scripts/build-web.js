@@ -93,7 +93,8 @@ function styleSources(html) {
 }
 
 function buildHtml(html) {
-  let out = html;
+  // Classic assets keep their existing root URLs when the page moves to /legacy/.
+  let out = html.replace('<head>', '<head>\n  <base href="/">');
   for (const src of scriptSources(html)) {
     const tag = new RegExp(`[ \\t]*<script\\s+src="${src.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}"\\s*></script>\\n?`);
     if (EXTERNAL_SCRIPTS[src]) out = out.replace(`src="${src}"`, `src="${EXTERNAL_SCRIPTS[src]}"`);

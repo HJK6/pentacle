@@ -98,7 +98,7 @@ function createBrowserPopouts({ win, location, chatPopoutContext = null,
       } catch { /* navigated away; open the canonical served page again */ }
     }
     registry.delete(key);
-    const url = new URL(kind === 'chat' ? '/' : '/asset-popout.html', location.href);
+    const url = new URL(kind === 'chat' ? '/legacy/' : '/asset-popout.html', location.href);
     url.searchParams.set(kind === 'chat' ? CHAT_PARAM : ASSET_PARAM, JSON.stringify(context));
     // This call must execute before any await: popup blockers require the
     // actual operator click gesture, not a later websocket callback.

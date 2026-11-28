@@ -51,7 +51,7 @@ async function branding(ctx) {
     const manifestLink = links.find(l => l.rel === 'manifest');
     const manifest = await session.eval(`fetch(${JSON.stringify(manifestLink.url)}).then(r => r.json())`);
     report.ok('manifest preserves app identity and all four icon purposes', manifest.name === 'Pentacle' && manifest.short_name === 'Pentacle'
-      && manifest.scope === '/' && manifest.start_url === '/' && manifest.icons.length === 4
+      && manifest.id === '/' && manifest.scope === '/legacy/' && manifest.start_url === '/legacy/' && manifest.icons.length === 4
       && manifest.icons.filter(i => i.purpose === 'maskable').length === 2, manifest);
     const resources = [...links, ...manifest.icons.map(icon => ({ ...icon, url: new URL(icon.src, manifestLink.url).href }))];
     report.ok('manifest MIME comparison rejects application/json', mimeEssence('application/json; charset=utf-8') !== 'application/manifest+json');
@@ -97,7 +97,7 @@ async function branding(ctx) {
     // dashboard pages are external content and do not inherit app branding.
     const auxiliary = fs.readdirSync(path.join(ROOT, 'renderer/dist/web')).filter(f => f.endsWith('.html') && f !== 'web.html');
     for (const file of auxiliary) {
-      const expectedUrl = new URL(file, url).href;
+      const expectedUrl = new URL('/' + file, url).href;
       const { targetId } = await session.send('Target.createTarget', { url: 'about:blank' });
       let page;
       try {

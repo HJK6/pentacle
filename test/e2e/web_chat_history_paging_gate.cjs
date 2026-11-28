@@ -37,7 +37,7 @@ async function run() {
       '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
       '--window-size=1600,900', `--user-data-dir=${path.join(out, 'chrome')}`, `--remote-debugging-port=${port}`, 'about:blank'], { stdio: 'ignore' });
     page = await cdp.connect(port, { timeoutMs: 15000 });
-    await page.send('Page.navigate', { url: web.url });
+    await page.send('Page.navigate', { url: new URL('/legacy/', web.url).href });
     await page.waitFor(`document.querySelector('.session-item[data-stream-id="${targetId}"]')`, { timeoutMs: 15000 });
     await page.click(`.session-item[data-stream-id="${targetId}"]`);
     await page.click('#cell-0 .cell-view-toggle[data-mode="chat"]');
