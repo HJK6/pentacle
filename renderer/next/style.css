@@ -314,7 +314,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   .next-app>.stage{position:relative;gap:var(--fluid-gap,12px);padding-right:12px;min-height:0}
   .stage>.card{min-width:312px;margin-left:0}
   .stage>.lanes-card{min-width:344px}
-  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.melody-card{position:relative}
+  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.forge-card,.stage>.melody-card{position:relative}
   .stage>.grip{position:absolute;width:12px;top:12px;bottom:12px;margin:0}
   .stage>.fluid-lifted,.stage>.fluid-landing{z-index:4;pointer-events:none}
   .stage>.fluid-lifted{box-shadow:0 12px 40px var(--shade-pop)}
@@ -600,3 +600,11 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-app .slot-chat-send-status .slot-chat-send-retry{color:var(--accent);margin-left:6px}
 .next-app .slot-chat-send-status .slot-chat-send-discard{color:var(--faint);margin-left:10px}
 .next-app .next-send-glyph.alert{color:var(--amber);margin-right:0}
+/* Forge */
+.popover .dashboard-choice[aria-pressed=true]{background:var(--hover);color:var(--accent)}
+.card.forge-card{min-width:312px;overflow:hidden}
+.forge-card{display:flex;flex-direction:column;position:relative;min-height:0;container-type:inline-size}
+.forge-embed{height:100dvh}
+.forge-bar{display:flex;flex:none;align-items:center;gap:6px;min-height:46px;padding:4px 12px}
+.forge-bar strong{margin-right:auto}
+@media(max-width:599px){.card.forge-card{min-width:0}}
