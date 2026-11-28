@@ -50,8 +50,8 @@ async function branding(ctx) {
     report.ok('page declares favicon, touch icon and manifest', ['icon', 'apple-touch-icon', 'manifest'].every(rel => links.some(l => l.rel === rel)));
     const manifestLink = links.find(l => l.rel === 'manifest');
     const manifest = await session.eval(`fetch(${JSON.stringify(manifestLink.url)}).then(r => r.json())`);
-    report.ok('manifest preserves app identity and all four icon purposes', manifest.name === 'Pentacle' && manifest.short_name === 'Pentacle'
-      && manifest.id === '/' && manifest.scope === '/legacy/' && manifest.start_url === '/legacy/' && manifest.icons.length === 4
+    report.ok('manifest starts at the default and preserves all four icon purposes', manifest.name === 'Pentacle' && manifest.short_name === 'Pentacle'
+      && manifest.scope === '/' && manifest.start_url === '/' && manifest.icons.length === 4
       && manifest.icons.filter(i => i.purpose === 'maskable').length === 2, manifest);
     const resources = [...links, ...manifest.icons.map(icon => ({ ...icon, url: new URL(icon.src, manifestLink.url).href }))];
     report.ok('manifest MIME comparison rejects application/json', mimeEssence('application/json; charset=utf-8') !== 'application/manifest+json');

@@ -82,8 +82,8 @@ async function webDefaultRoutes({ session, report, url, timeoutMs }) {
     await session.waitFor(`location.pathname === '/legacy/' && window.cc && !!document.querySelector('#session-list')`, { timeoutMs });
   }
   const assets = await session.eval(`(async () => {
-    const loaded = ['bundle.js', 'styles.css'].map(file =>
-      performance.getEntriesByName(new URL(file, document.baseURI).href).length > 0);
+    const loaded = ['/bundle.js', '/styles.css'].map(file =>
+      performance.getEntriesByName(location.origin + file).length > 0);
     const manifest = await fetch(document.querySelector('link[rel="manifest"]').href);
     const icon = await fetch(document.querySelector('link[rel="icon"]').href);
     return { loaded, manifest: manifest.status, icon: icon.status };

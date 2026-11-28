@@ -111,6 +111,7 @@ async function run() {
     }
     chat = await cdp.connect(debugPort,{match:/pentacle-chat-popout/,excludeTargetId:main.target.id,timeoutMs:10000});
     await chat.waitFor(`document.body.classList.contains('chat-popout')`,{timeoutMs:15000});
+    await chat.waitFor(`document.querySelector('link[href="/chat_popout.css"]')?.sheet`, { timeoutMs: 5000 });
     await chat.waitFor(`document.querySelector('#cell-0 .slot-chat-compose-input')?.value==='Unsaved popout draft'`,{timeoutMs:15000});
     try {
       await chat.waitFor(`document.querySelector('#cell-0 .slot-chat-list')?.textContent.includes('Target history 204')`,{timeoutMs:5000});
@@ -176,6 +177,13 @@ async function run() {
       viewMode:document.querySelector('#cell-0 .cell-view-toggle.active')?.dataset.mode,
       slotText:document.querySelector('#cell-0')?.textContent.slice(0,300)}))()`),null,2));
     await main.waitFor(`document.querySelector('#cell-0 .slot-asset-layer')?.textContent.includes('Disposable report body for popout proof')`,{timeoutMs:10000});
+    await realClick(main, '#cell-0 .slot-asset-report-toc-item');
+    await main.waitFor(`location.pathname === '/legacy/' && location.hash === '#report-section'`, { timeoutMs: 5000 });
+    const contents = await main.eval(`(() => {
+      const section = document.getElementById('report-section').getBoundingClientRect();
+      return { path: location.pathname, hash: location.hash, visible: section.bottom > 0 && section.top < innerHeight };
+    })()`);
+    assert.deepEqual(contents, { path: '/legacy/', hash: '#report-section', visible: true });
     await realClick(main,'#cell-0 .slot-asset-view-popout');
     await wait(300);
     const preAssetTargets = await cdp.listTargets(debugPort);
@@ -243,7 +251,7 @@ async function run() {
     assert.equal(openerLost.bodyStillVisible,true);
     const result={status:'PASS',source:require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
       opened:{...opened,url:new URL(opened.url).pathname},docked,assetOpened,assetDocked,
-      initialPressure,pressure,commentCount:daemon.comments.length,selectionBefore,selectionAfter,reviewStatus:daemon.report.review_status,
+      contents,initialPressure,pressure,commentCount:daemon.comments.length,selectionBefore,selectionAfter,reviewStatus:daemon.report.review_status,
       ordinaryClose:{chatStreamStillOpen:true,assetStillReadable:true},refresh:true,openerLost,sendCount:0};
     fs.writeFileSync(path.join(out,'verdict.json'),JSON.stringify(result,null,2));
     console.log(`PASS browser chat popout: ${out}`);

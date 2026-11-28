@@ -93,8 +93,7 @@ function styleSources(html) {
 }
 
 function buildHtml(html) {
-  // Classic assets keep their existing root URLs when the page moves to /legacy/.
-  let out = html.replace('<head>', '<head>\n  <base href="/">');
+  let out = html;
   for (const src of scriptSources(html)) {
     const tag = new RegExp(`[ \\t]*<script\\s+src="${src.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}"\\s*></script>\\n?`);
     if (EXTERNAL_SCRIPTS[src]) out = out.replace(`src="${src}"`, `src="${EXTERNAL_SCRIPTS[src]}"`);
@@ -104,7 +103,10 @@ function buildHtml(html) {
   for (const [href, local] of Object.entries(EXTERNAL_CSS)) {
     out = out.split(`href="${href}"`).join(`href="${local}"`);
   }
-  return out.replace('</head>', '  <!--PENTACLE_CONFIG-->\n</head>');
+  // Keep asset URLs at the root and preserve document-relative navigation.
+  return out.replace(/<(?:script|link)\b[^>]*>/g, tag =>
+    tag.replace(/(\b(?:src|href)=")(?![/#?]|[a-z][a-z\d+.-]*:)([^"]+)"/gi, '$1/$2"'))
+    .replace('</head>', '  <!--PENTACLE_CONFIG-->\n</head>');
 }
 
 function buildAssetPopoutHtml(html) {
@@ -220,10 +222,10 @@ async function build({ minify = false } = {}) {
     fs.readFileSync(path.join(RENDERER, 'asset_popout.html'), 'utf8')));
   copyExternalScripts();
   copyStyles(html);
+  fs.copyFileSync(path.join(RENDERER, 'chat_popout.css'), path.join(OUT, 'chat_popout.css'));
   copyIcons(html);
 
-  // The redesign is a separate entry in the same frozen release. Its assets
-  // remain relative to /next/ so the entry can later move without rewriting.
+  // The new shell and dashboard app pages keep their assets under /next/.
   const nextSource = path.join(RENDERER, 'next');
   const nextOut = path.join(OUT, 'next');
   fs.mkdirSync(nextOut, { recursive: true });

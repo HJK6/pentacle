@@ -101,16 +101,15 @@ for (const mode of ['loopback', 'token', 'identity']) {
     const legacy = await read('/legacy/', 'text/html');
     assert.match(legacy, /id="session-list"/);
     assert.match(legacy, /window\.__PENTACLE_CONFIG__=.*"appName":"RoutingFixture"/);
-    const [, baseHref] = legacy.match(/<base href="([^"]+)">/);
-    const legacyBase = new URL(baseHref, new URL('/legacy/', base));
+    assert.doesNotMatch(legacy, /<base\b/i);
     for (const [asset, type] of [
-      ['bundle.js', 'text/javascript'],
-      ['styles.css', 'text/css'],
-      ['manifest.webmanifest', 'application/manifest+json'],
+      ['/bundle.js', 'text/javascript'],
+      ['/styles.css', 'text/css'],
+      ['/manifest.webmanifest', 'application/manifest+json'],
       [legacy.match(/rel="icon"[^>]*href="([^"]+)"/)[1], 'image/png'],
     ]) {
       assert.ok(legacy.includes(`"${asset}"`), asset);
-      await read(new URL(asset, legacyBase), type);
+      await read(asset, type);
     }
   });
 }
