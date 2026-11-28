@@ -6,7 +6,7 @@ const os=require('node:os');
 const {execFileSync}=require('node:child_process');
 const {drop,box,glb}=require('../../fixtures/model_library.cjs');
 const {stageFixture}=require('./next_design_fixture.cjs');
-const {operator,general,tailnetArgs,proxy,writeFixture,request,withHost}=require('./model_library_fixture.cjs');
+const {operator,general,tailnetArgs,proxy,writeFixture,request,withIsolatedHost}=require('./model_library_fixture.cjs');
 
 async function withFixture(chromeBin, fn) {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'pentacle-model-gate-'));
@@ -48,7 +48,7 @@ async function modelLibraryPublish({report,chromeBin}) {
       assert.ok(!res.body.toString().includes(published.revision));
     }
     const methods=(etag)=>[['GET',{}],['HEAD',{}],['GET',{'if-none-match':etag}],['GET',{range:'bytes=0-7'}]];
-    await withHost(fixture,tailnetArgs(operator,true),async ({port})=>{
+    await withIsolatedHost(fixture,tailnetArgs(operator,true),async ({port})=>{
       const admitted = proxy();
       const requestAs=(url,method='GET',headers={})=>request(port,url,{method,headers:{...admitted,...headers}});
       const design=await requestAs('/api/designs');
@@ -88,7 +88,7 @@ async function modelLibraryPublish({report,chromeBin}) {
         }
       }
     });
-    await withHost(fixture,tailnetArgs(general),async ({port})=>{
+    await withIsolatedHost(fixture,tailnetArgs(general),async ({port})=>{
       const design=await request(port,'/api/designs',{headers:proxy(general)});
       assert.equal(design.status,200);
       assert.match(design.body.toString(),/Delivery/);
@@ -96,7 +96,7 @@ async function modelLibraryPublish({report,chromeBin}) {
         for(const target of [address,missing]) denial(await request(port,target,{method,headers:{...headers,...proxy(general)}}),404);
       }
     });
-    await assert.rejects(withHost(fixture,[...tailnetArgs(operator,true),'--allow-login',general],()=>assert.fail('Host started')),
+    await assert.rejects(withIsolatedHost(fixture,[...tailnetArgs(operator,true),'--allow-login',general],()=>assert.fail('Host started')),
       /exactly one matching/);
     report.ok('CLI checked, published and verified both views; sequential operator and general hosts enforce all method variants; Design survives',true);
   });
