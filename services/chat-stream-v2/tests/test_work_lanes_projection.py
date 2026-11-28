@@ -381,9 +381,13 @@ def test_parked_shared_fixture_and_order():
     assert [row["lane_id"] for row in projected] == ["blocked", "active", parked["lane_id"], "paused"]
 
 
-def test_reader_routes_show_and_emission(tmp_path, monkeypatch):
+def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
     from test_store_reader import record_calls, rendezvous, queue_read
+    import logging, work_lanes_projection as projection
     import store_host_transfer as transfer
+    from store import StoreReadBusy
+    monkeypatch.setattr(projection, "BUSY_RETRY_BACKOFF_S", 0.01)
+    caplog.set_level(logging.WARNING, logger="work_lanes_projection")
     seen = record_calls(monkeypatch)
     async def body(env):
         lid = (await env.adopt(key="stream:reader", state="paused", owner="operator"))["lane"]["lane_id"]
@@ -408,7 +412,7 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch):
         await env.store.submit(lambda conn: (conn.execute("UPDATE v2_assistant_composite_lanes SET title='New title' WHERE lane_id=?", (lid,)), conn.commit()))
         entered, release, pause = rendezvous()
         held = asyncio.create_task(env.store.read(lambda conn: pause()))
-        waiting = []
+        waiting = []; resume = asyncio.Event()
         try:
             await asyncio.wait_for(entered.wait(), 10)
             for _ in range(4):
@@ -419,16 +423,42 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch):
             assert exc.value.extra == {"retryable": True, "action_committed": False}
             assert await env.store.get_work_lane(lid) and await server.work_lanes.current() and await server.work_lanes.list()
             count = len(env.broadcasts)
-            server.work_lanes.request_emit()
-            await server.work_lanes._task
-            assert len(env.broadcasts) == count
+            busy, again, order = asyncio.Event(), asyncio.Event(), []
+            emit = server.work_lanes.emit_if_changed
+            async def observed_emit():
+                try: return await emit()
+                except StoreReadBusy:
+                    if busy.is_set(): order.append("second"); again.set()
+                    else: busy.set()
+                    raise
+            monkeypatch.setattr(server.work_lanes, "emit_if_changed", observed_emit)
+            progress = asyncio.Event()
+            async def sentinel():
+                await busy.wait()
+                order.append("sentinel")
+                progress.set()
+            witness = asyncio.create_task(sentinel())
+            sleeping = asyncio.Event(); real_sleep = asyncio.sleep
+            async def gated_sleep(delay):
+                sleeping.set()
+                await resume.wait()
+                await real_sleep(delay)
+            monkeypatch.setattr(asyncio, "sleep", gated_sleep)
+            waiter = asyncio.create_task(server.work_lanes.refresh_for_close())
+            await asyncio.wait_for(progress.wait(), 10); await asyncio.wait_for(sleeping.wait(), 10)
+            await asyncio.wait_for(waiter, 10); resume.set()
+            await witness
+            await asyncio.wait_for(again.wait(), 10)
+            assert order == ["sentinel", "second"] and len(env.broadcasts) == count
         finally:
+            resume.set()
             release.set()
             await held
             await asyncio.gather(*waiting)
-        server.work_lanes.request_emit()
-        await server.work_lanes._task
+        await asyncio.wait_for(server.work_lanes._task, 10)
         assert len(env.broadcasts) == count + 1
+        busy_logs = [r for r in caplog.records if "work lanes refresh" in r.message]
+        assert len(busy_logs) >= 2 and all(r.levelno == logging.WARNING and not r.exc_info for r in busy_logs)
         await env.store.submit(lambda c: (c.execute("INSERT INTO v2_host_transfer_retirements VALUES (?,?,?,?)", (FD, env.gen, "fixture", 1.0)), c.execute("UPDATE v2_assistant_composite_lanes SET title='Retired actor' WHERE lane_id=?", (lid,)), c.commit()))
         with pytest.raises(transfer.TransferError): await env.store.submit(lambda c: transfer.require_active(c, FD, env.gen))
         seen[env.store.read_diag].clear()
@@ -441,6 +471,19 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch):
             transfer.actor_context.reset(token)
         assert any("work_lane_snapshot" in name for name in seen[env.store.read_diag])
         assert len(env.broadcasts) == count + 1 and env.broadcasts[-1]["type"] == "work_lanes.inventory"
+        attempts = []
+        async def interrupted_reconcile():
+            attempts.append(1)
+            if len(attempts) == 1: raise StoreReadBusy("busy")
+        monkeypatch.setattr(server.work_lanes, "reconcile_index", interrupted_reconcile)
+        server.work_lanes.refresh()
+        await asyncio.wait_for(server.work_lanes._task, 10)
+        assert len(attempts) == 2
+        async def broken_emit(): raise RuntimeError("non-busy fixture")
+        monkeypatch.setattr(server.work_lanes, "emit_if_changed", broken_emit)
+        server.work_lanes.request_emit()
+        await asyncio.wait_for(server.work_lanes._task, 10)
+        assert any(r.levelno == logging.ERROR and r.exc_info for r in caplog.records if "work lanes refresh failed" in r.message)
     run(body, path=str(tmp_path / "routing.db"))
 
 
