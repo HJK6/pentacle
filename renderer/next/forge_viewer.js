@@ -1,34 +1,352 @@
 'use strict';
 
-function createForgeViewer(root, { embedded = false, onNavigate, onFullScreen, onClose }) {
-  const document = root.ownerDocument;
-  const bar = document.createElement('header');
-  bar.className = 'forge-bar';
-  if (!embedded) bar.dataset.grab = 'dash';
-  const title = document.createElement('strong');
-  title.textContent = 'Forge';
-  bar.append(title);
+const { PHONE_WIDTH } = require('./layout');
+const { drawProjectChoices, drawDashboardTile } = require('./dashboard_home');
+const { forgeHome, resolveForgeTarget, age } = require('./forge_catalog');
 
-  function action(label, className, symbol, click) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'icon-button ' + className;
-    button.setAttribute('aria-label', label);
-    button.title = label;
-    button.textContent = symbol;
-    button.addEventListener('click', click);
-    bar.append(button);
-    return button;
+const SEEN = 'pentacle.next.forge.seen';
+const EMPTY = { projects: [] };
+const SEARCH_WIDTH = 860;
+const ICONS = {
+  search: '<circle cx="10" cy="10" r="5"/><path d="m14 14 5 5"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  full: '<path d="M9 4H4v5m11-5h5v5m-5 11h5v-5M4 15v5h5"/>',
+  back: '<path d="m14 5-7 7 7 7"/>',
+  down: '<path d="m7 10 5 5 5-5"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+};
+
+function createForgeViewer(root, options = {}) {
+  const { embedded = false, onNavigate, onFullScreen, onClose } = options;
+  const document = root.ownerDocument;
+  const window = document.defaultView;
+  const fetch = options.fetch ?? window.fetch.bind(window);
+  let open = false, pending, catalog, homeData, wanted, active, notice, failed;
+  let projectFilter = null, query = '', searching = false, pop = null, seen = {};
+  let phone = false, wide = false, recentLimit = 1;
+
+  function add(parent, tag, className = '', text) {
+    const element = document.createElement(tag);
+    element.className = className;
+    if (text !== undefined) element.textContent = text;
+    parent.append(element);
+    return element;
   }
 
-  const full = embedded ? null : action('Full screen', 'fullscreen forge-full', '⤢', onFullScreen);
-  if (!embedded) action('Close', 'forge-close', '×', onClose);
-  root.append(bar);
+  function button(parent, label, className, click, icon) {
+    const element = add(parent, 'button', className);
+    element.type = 'button';
+    if (icon) {
+      element.innerHTML = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[icon] + '</svg>';
+      element.setAttribute('aria-label', label);
+      element.title = label;
+    } else element.textContent = label;
+    element.addEventListener('click', click);
+    return element;
+  }
 
+  const dom = { add, button };
+  const bar = add(root, 'header', 'forge-bar');
+  if (!embedded) bar.dataset.grab = 'dash';
+  const homeBar = add(bar, 'div', 'forge-home-bar');
+  const title = button(homeBar, 'Forge', 'forge-title', () => togglePopup('menu'));
+  const filter = button(homeBar, 'All projects', 'forge-filter', () => togglePopup('projects'));
+  const filterName = add(filter, 'span');
+  filter.firstChild.remove();
+  add(filter, 'span', 'forge-chevron', '⌄').ariaHidden = 'true';
+  const modelBar = add(bar, 'div', 'forge-model-bar');
+  const back = button(modelBar, 'Back', 'icon-button', () => showHome(), 'back');
+  const projectCrumb = button(modelBar, '', 'forge-project-crumb', () => chooseProject(active.project.id));
+  add(modelBar, 'span', 'forge-divider', '/').ariaHidden = 'true';
+  const modelName = button(modelBar, '', 'forge-model-name', () => togglePopup('switch'));
+  const modelMore = button(modelBar, 'Menu', 'icon-button', () => togglePopup('menu'), 'more');
+  const searchArea = add(bar, 'div', 'forge-search-area');
+  const search = add(searchArea, 'input', 'forge-search');
+  search.type = 'search';
+  search.placeholder = 'Search';
+  search.autocomplete = 'off';
+  search.setAttribute('aria-label', 'Search models');
+  search.addEventListener('input', () => { query = search.value; renderHome(); });
+  const searchButton = button(searchArea, 'Search', 'icon-button', () => {
+    searching = true;
+    closePopup();
+    renderBar();
+    search.focus();
+  }, 'search');
+  const searchClose = button(searchArea, 'Close search', 'icon-button', () => {
+    clearSearch();
+    renderBar();
+    renderHome();
+    searchButton.focus();
+  }, 'close');
+  const actions = add(bar, 'div', 'forge-actions');
+  const full = embedded ? null : button(actions, 'Full screen', 'icon-button fullscreen forge-full', onFullScreen, 'full');
+  if (!embedded) button(actions, 'Close', 'icon-button forge-close', onClose, 'close');
+  const popup = add(root, 'div', 'forge-popup');
+  popup.hidden = true;
+  const home = add(root, 'div', 'forge-home');
+  const model = add(root, 'div', 'forge-model');
+
+  function clearSearch() {
+    searching = false;
+    search.value = query = '';
+  }
+
+  function modelKey(project, item) { return project.id + '/' + item.sheet.id; }
+
+  function changed(project, item) {
+    return item.published_at !== seen[modelKey(project, item)];
+  }
+
+  function markOpened({ project, model }) {
+    seen[modelKey(project, model)] = model.published_at;
+    try { window.localStorage.setItem(SEEN, JSON.stringify(seen)); } catch {}
+  }
+
+  function renderBar() {
+    const narrowSearch = !active && searching && !wide;
+    homeBar.hidden = !!active || narrowSearch;
+    modelBar.hidden = !active;
+    searchArea.hidden = !!active;
+    search.hidden = !wide && !searching;
+    searchButton.hidden = wide || searching;
+    searchClose.hidden = !narrowSearch;
+    actions.hidden = narrowSearch;
+    title.setAttribute('aria-expanded', String(!active && pop === 'menu'));
+    filter.setAttribute('aria-expanded', String(pop === 'projects'));
+    filterName.textContent = homeData.content(projectFilter, '').project?.title ?? 'All projects';
+    if (!active) return;
+    projectCrumb.textContent = active.project.title;
+    modelName.textContent = active.model.sheet.title + ' ⌄';
+    modelName.setAttribute('aria-expanded', String(pop === 'switch'));
+    modelMore.setAttribute('aria-expanded', String(pop === 'menu'));
+  }
+
+  function renderMode() {
+    home.hidden = !!active;
+    model.hidden = !active;
+    renderBar();
+  }
+
+  function modelTile(parent, { project, item }, mixed) {
+    const note = age(item.sheet.updated, Date.now());
+    const tile = drawDashboardTile(dom, parent, {
+      title: item.sheet.title, note: mixed ? project.title + ' · ' + note : note,
+      pictures: [item.views[0].picture_url], changed: changed(project, item),
+      choose: () => showModel({ project_id: project.id, model_id: item.sheet.id }),
+    });
+    tile.dataset.model = item.sheet.id;
+  }
+
+  function renderHome({ reset = false } = {}) {
+    const scroll = reset ? 0 : home.scrollTop;
+    home.replaceChildren();
+    if (notice) add(home, 'p', 'forge-notice', notice);
+    if (failed) {
+      add(home, 'p', 'forge-notice', 'Forge did not load');
+      button(home, 'Try again', 'forge-retry', refresh);
+    } else if (catalog) {
+      const state = homeData.content(projectFilter, query);
+      const grid = (className = '') => add(home, 'div', 'dash-home-grid ' + className);
+      if (state.empty) add(home, 'p', 'forge-notice', 'No models yet.');
+      else if (!state.matches.length) add(home, 'p', 'forge-notice', 'Nothing matches.');
+      else if (state.project || state.searching) {
+        const list = grid();
+        state.matches.forEach(entry => modelTile(list, entry, !state.project));
+      } else {
+        add(home, 'h2', 'dash-home-heading', 'Recent');
+        const recent = grid('dash-home-recent');
+        state.recent.slice(0, recentLimit).forEach(entry => modelTile(recent, entry, true));
+        add(home, 'h2', 'dash-home-heading', 'Projects');
+        const projects = grid();
+        for (const project of state.projects) {
+          const items = project.entries.map(entry => entry.item);
+          const count = items.length;
+          const tile = drawDashboardTile(dom, projects, {
+            title: project.title, note: count + (count === 1 ? ' model · ' : ' models · ') + age(items[0].sheet.updated, Date.now()),
+            pictures: items.slice(0, 3).map(item => item.views[0].picture_url),
+            changed: items.some(item => changed(project, item)), choose: () => chooseProject(project.id),
+          });
+          tile.dataset.project = project.id;
+        }
+      }
+    }
+    home.scrollTop = scroll;
+  }
+
+  function closePopup() {
+    pop = null;
+    popup.hidden = true;
+    renderBar();
+  }
+
+  function togglePopup(kind) {
+    if (pop === kind) { closePopup(); return; }
+    pop = kind;
+    popup.hidden = false;
+    popup.dataset.kind = kind;
+    popup.replaceChildren();
+    renderBar();
+    if (kind === 'menu') {
+      button(popup, 'Reload', 'forge-menu-row', () => { closePopup(); void refresh(); });
+      return;
+    }
+
+    const switcher = kind === 'switch';
+    let selected = switcher ? active.project.id : projectFilter;
+    const columns = add(popup, 'div', switcher ? 'forge-switch-columns' : 'forge-filter-list');
+    const left = add(columns, 'div', 'forge-projects');
+    const find = homeData.hasProjectFind ? add(left, 'input', 'forge-search forge-project-find') : null;
+    if (find) {
+      find.placeholder = 'Find a project';
+      find.setAttribute('aria-label', find.placeholder);
+    }
+    const list = add(left, 'div', 'forge-project-options');
+    const items = switcher ? add(columns, 'div', 'forge-switch-models') : null;
+    function paintLeft() {
+      drawProjectChoices(dom, list, homeData.projectChoices(find?.value ?? '', { includeAll: !switcher }), selected, id => {
+        if (!switcher) { chooseProject(id); return; }
+        selected = id;
+        paintLeft();
+        paintRight();
+      });
+    }
+    function paintRight() {
+      if (!items) return;
+      items.replaceChildren();
+      const project = homeData.content(selected, '').project;
+      for (const entry of project?.entries ?? []) modelTile(items, entry, false);
+    }
+    paintLeft();
+    paintRight();
+    if (find) {
+      find.addEventListener('input', paintLeft);
+      if (!phone) find.focus();
+    }
+  }
+
+  function chooseProject(id) {
+    projectFilter = id;
+    showHome();
+  }
+
+  function showHome(missing = false) {
+    active = null;
+    clearSearch();
+    closePopup();
+    notice = missing ? 'This model is no longer available.' : '';
+    renderMode();
+    renderHome({ reset: true });
+    onNavigate?.(null);
+  }
+
+  function showModel(target) {
+    const resolved = resolveForgeTarget(catalog, target);
+    if (!resolved) { showHome(true); return; }
+    active = resolved;
+    markOpened(active);
+    notice = '';
+    clearSearch();
+    closePopup();
+    renderMode();
+    const { project, model: item, index, explicitView } = active;
+    model.textContent = item.sheet.title;
+    onNavigate?.({
+      project_id: project.id, model_id: item.sheet.id,
+      ...(explicitView ? { view_id: item.views[index].id } : {}),
+    });
+    back.focus();
+  }
+
+  function measure() {
+    const nextPhone = embedded || window.innerWidth < PHONE_WIDTH;
+    const nextWide = !nextPhone && root.clientWidth >= SEARCH_WIDTH;
+    const columns = Math.max(1, Math.floor((root.clientWidth - 20) / 152));
+    if (phone !== nextPhone || wide !== nextWide) {
+      phone = nextPhone;
+      wide = nextWide;
+      root.classList.toggle('forge-phone', phone);
+      renderBar();
+    }
+    if (recentLimit !== columns) {
+      recentLimit = columns;
+      if (!active) renderHome();
+    }
+  }
+
+  function outside(event) {
+    const path = event.composedPath();
+    if (pop && ![popup, title, filter, modelName, modelMore].some(node => path.includes(node))) closePopup();
+  }
+
+  async function refresh() {
+    if (!open || pending) return;
+    const request = new window.AbortController();
+    pending = request;
+    try {
+      const response = await fetch('/api/models', { signal: request.signal });
+      if (!response.ok) throw new Error('Forge catalog unavailable');
+      const next = await response.json();
+      if (request.signal.aborted) return;
+      if (next?.schema !== 'model-catalog.v1' || !Array.isArray(next.projects)) throw new Error('Invalid Forge catalog');
+      catalog = next;
+      homeData = forgeHome(next);
+      projectFilter = homeData.content(projectFilter, '').project?.id ?? null;
+      failed = false;
+      if (wanted) {
+        const target = wanted;
+        wanted = null;
+        showModel(target);
+      } else if (!active) {
+        renderBar();
+        renderHome();
+      }
+    } catch {
+      if (request.signal.aborted || catalog) return;
+      failed = true;
+      renderHome();
+    } finally {
+      if (pending === request) pending = null;
+    }
+  }
+
+  homeData = forgeHome(EMPTY);
+  const observer = new window.ResizeObserver(measure);
   return {
-    open(target) { onNavigate(target); },
-    close() {},
-    handleKey() { return false; },
+    open(target) {
+      wanted = target;
+      open = true;
+      try { seen = JSON.parse(window.localStorage.getItem(SEEN)) || {}; } catch { seen = {}; }
+      observer.observe(root);
+      document.addEventListener('click', outside);
+      measure();
+      renderMode();
+      renderHome();
+      onNavigate?.(target);
+      return refresh();
+    },
+    close() {
+      open = false;
+      pending?.abort();
+      pending = catalog = wanted = active = null;
+      homeData = forgeHome(EMPTY);
+      projectFilter = null;
+      failed = false;
+      notice = '';
+      clearSearch();
+      closePopup();
+      observer.disconnect();
+      document.removeEventListener('click', outside);
+    },
+    handleKey(event) {
+      if (event.key !== 'Escape') return false;
+      if (pop) closePopup();
+      else if (active) showHome();
+      else if (projectFilter) chooseProject(null);
+      else if (searching || query) { clearSearch(); renderBar(); renderHome(); }
+      else return false;
+      return true;
+    },
     setFullScreen(active) {
       if (!full) return;
       full.title = active ? 'Leave full screen' : 'Full screen';
