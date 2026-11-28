@@ -3,6 +3,7 @@
 const { PHONE_WIDTH } = require('./layout');
 const { drawProjectChoices, drawDashboardTile } = require('./dashboard_home');
 const { forgeHome, resolveForgeTarget, age } = require('./forge_catalog');
+const { createForgeModel } = require('./forge_model');
 
 const SEEN = 'pentacle.next.forge.seen';
 const EMPTY = { projects: [] };
@@ -12,6 +13,12 @@ const ICONS = {
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   full: '<path d="M9 4H4v5m11-5h5v5m-5 11h5v-5M4 15v5h5"/>',
   back: '<path d="m14 5-7 7 7 7"/>',
+  next: '<path d="m10 5 7 7-7 7"/>',
+  details: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M14 5v14"/>',
+  fit: '<path d="M9 4H4v5m11-5h5v5m-5 11h5v-5M4 15v5h5"/><circle cx="12" cy="12" r="2"/>',
+  explode: '<path d="m10 10-5-5m0 4V5h4m5 9 5 5m0-4v4h-4m-1-9 5-5m-4 0h4v4m-9 5-5 5m4 0H5v-4"/>',
+  eye: '<path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>',
+  eyeOff: '<path d="M3 3l18 18m-4-4a12 12 0 0 1-5 1c-6 0-10-6-10-6a17 17 0 0 1 5-5m4-1h1c6 0 10 6 10 6l-2 2"/>',
   down: '<path d="m7 10 5 5 5-5"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
 };
@@ -60,6 +67,7 @@ function createForgeViewer(root, options = {}) {
   add(modelBar, 'span', 'forge-divider', '/').ariaHidden = 'true';
   const modelName = button(modelBar, '', 'forge-model-name', () => togglePopup('switch'));
   const modelMore = button(modelBar, 'Menu', 'icon-button', () => togglePopup('menu'), 'more');
+  const detailsButton = button(modelBar, 'Details', 'icon-button forge-details-toggle', changeDetails, 'details');
   const searchArea = add(bar, 'div', 'forge-search-area');
   const search = add(searchArea, 'input', 'forge-search');
   search.type = 'search';
@@ -86,6 +94,13 @@ function createForgeViewer(root, options = {}) {
   popup.hidden = true;
   const home = add(root, 'div', 'forge-home');
   const model = add(root, 'div', 'forge-model');
+  const scene = createForgeModel(model, dom, { onStep: showView, fetch, load: options.loadViewer });
+
+  function changeDetails() {
+    if (!scene.toggleDetails()) return false;
+    detailsButton.setAttribute('aria-pressed', String(scene.detailsOpen));
+    return true;
+  }
 
   function clearSearch() {
     searching = false;
@@ -116,6 +131,8 @@ function createForgeViewer(root, options = {}) {
     filter.setAttribute('aria-expanded', String(pop === 'projects'));
     filterName.textContent = homeData.content(projectFilter, '').project?.title ?? 'All projects';
     if (!active) return;
+    detailsButton.hidden = phone;
+    detailsButton.setAttribute('aria-pressed', String(scene.detailsOpen));
     projectCrumb.textContent = active.project.title;
     modelName.textContent = active.model.sheet.title + ' ⌄';
     modelName.setAttribute('aria-expanded', String(pop === 'switch'));
@@ -183,6 +200,7 @@ function createForgeViewer(root, options = {}) {
   function togglePopup(kind) {
     if (pop === kind) { closePopup(); return; }
     pop = kind;
+    scene.setViewsOpen(false);
     popup.hidden = false;
     popup.dataset.kind = kind;
     popup.replaceChildren();
@@ -231,6 +249,7 @@ function createForgeViewer(root, options = {}) {
   }
 
   function showHome(missing = false) {
+    if (active) scene.clear();
     active = null;
     clearSearch();
     closePopup();
@@ -249,13 +268,24 @@ function createForgeViewer(root, options = {}) {
     clearSearch();
     closePopup();
     renderMode();
+    scene.show(active);
+    navigateModel();
+    back.focus();
+  }
+
+  function showView(index) {
+    active = { ...active, index, explicitView: true };
+    closePopup();
+    scene.show(active);
+    navigateModel();
+  }
+
+  function navigateModel() {
     const { project, model: item, index, explicitView } = active;
-    model.textContent = item.sheet.title;
     onNavigate?.({
       project_id: project.id, model_id: item.sheet.id,
       ...(explicitView ? { view_id: item.views[index].id } : {}),
     });
-    back.focus();
   }
 
   function measure() {
@@ -266,6 +296,7 @@ function createForgeViewer(root, options = {}) {
       phone = nextPhone;
       wide = nextWide;
       root.classList.toggle('forge-phone', phone);
+      scene.setPhone(phone);
       renderBar();
     }
     if (recentLimit !== columns) {
@@ -276,6 +307,7 @@ function createForgeViewer(root, options = {}) {
 
   function outside(event) {
     const path = event.composedPath();
+    if (scene.viewsOpen && !path.some(node => node.classList?.contains('forge-view-name') || node.classList?.contains('forge-view-list'))) scene.setViewsOpen(false);
     if (pop && ![popup, title, filter, modelName, modelMore].some(node => path.includes(node))) closePopup();
   }
 
@@ -327,6 +359,7 @@ function createForgeViewer(root, options = {}) {
     },
     close() {
       open = false;
+      scene.clear();
       pending?.abort();
       pending = catalog = wanted = active = null;
       homeData = forgeHome(EMPTY);
@@ -339,13 +372,25 @@ function createForgeViewer(root, options = {}) {
       document.removeEventListener('click', outside);
     },
     handleKey(event) {
-      if (event.key !== 'Escape') return false;
-      if (pop) closePopup();
-      else if (active) showHome();
-      else if (projectFilter) chooseProject(null);
-      else if (searching || query) { clearSearch(); renderBar(); renderHome(); }
-      else return false;
-      return true;
+      if (event.key === 'Escape') {
+        if (pop) closePopup();
+        else if (scene.viewsOpen) scene.setViewsOpen(false);
+        else if (active) showHome();
+        else if (projectFilter) chooseProject(null);
+        else if (searching || query) { clearSearch(); renderBar(); renderHome(); }
+        else return false;
+        return true;
+      }
+      if (!active || event.metaKey || event.ctrlKey || event.altKey ||
+          event.target?.closest?.('input, textarea, select, [contenteditable=true]')) return false;
+      switch (event.key.toLowerCase()) {
+        case 'f': return scene.showEverything();
+        case 'e': return scene.toggleExplode();
+        case 'i': return changeDetails();
+        case 'arrowleft': return scene.step(-1);
+        case 'arrowright': return scene.step(1);
+        default: return false;
+      }
     },
     setFullScreen(active) {
       if (!full) return;
