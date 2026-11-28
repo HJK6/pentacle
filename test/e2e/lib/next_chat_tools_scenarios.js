@@ -57,7 +57,7 @@ async function waitCall(ctx, predicate) {
 
 async function enter(ctx, width) {
   await ctx.session.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
-  await ctx.session.send('Page.navigate', { url: ctx.url + 'next/' });
+  await ctx.session.send('Page.navigate', { url: new URL('/', ctx.url).href });
   await wait(ctx, `!!${query(rail)} && [...window.PentacleChatStore.getState().sessions].some(s=>s.stream_id==='local:${A}')`, 'fixture inventory loaded');
 }
 

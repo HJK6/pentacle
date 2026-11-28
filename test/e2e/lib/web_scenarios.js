@@ -71,6 +71,27 @@ async function pollUntil(read, predicate, timeoutMs, label) {
 
 // ── the scenarios ───────────────────────────────────────────────────────────
 
+async function webDefaultRoutes({ session, report, url, timeoutMs }) {
+  try {
+    await session.send('Page.navigate', { url: new URL('/', url).href });
+    await session.waitFor(`location.pathname === '/' && window.cc && !!document.querySelector('.next-app')`, { timeoutMs });
+    const nextLoaded = await session.eval(`performance.getEntriesByName(location.origin + '/next/bundle.js').length > 0`);
+    report.ok('root runs the new shell and loads its bundle', nextLoaded);
+  } finally {
+    await session.send('Page.navigate', { url });
+    await session.waitFor(`location.pathname === '/legacy/' && window.cc && !!document.querySelector('#session-list')`, { timeoutMs });
+  }
+  const assets = await session.eval(`(async () => {
+    const loaded = ['/bundle.js', '/styles.css'].map(file =>
+      performance.getEntriesByName(location.origin + file).length > 0);
+    const manifest = await fetch(document.querySelector('link[rel="manifest"]').href);
+    const icon = await fetch(document.querySelector('link[rel="icon"]').href);
+    return { loaded, manifest: manifest.status, icon: icon.status };
+  })()`);
+  report.ok('legacy shell loads its script, stylesheet, manifest and icon',
+    assets.loaded.every(Boolean) && assets.manifest === 200 && assets.icon === 200, assets);
+}
+
 // The page installs the bridge and the host-injected config matches HTTP.
 async function transportAndConfig(ctx) {
   const { session, report, cdp, url, timeoutMs } = ctx;
@@ -82,7 +103,7 @@ async function transportAndConfig(ctx) {
   report.ok('the host injected the computed config', injected.hasConfig && !!injected.hostname, injected);
 
   const viaCc = await session.eval('window.cc.getConfig().then(c => ({ appName: c.appName, hostIds: c.hostIds, localHostId: c.localHostId }))', { awaitPromise: true });
-  const viaHttp = await fetch(`${url}api/config`).then((r) => r.json());
+  const viaHttp = await fetch(new URL('/api/config', url)).then((r) => r.json());
   report.ok('getConfig() over the websocket matches GET /api/config',
     viaCc.appName === viaHttp.appName && JSON.stringify(viaCc.hostIds) === JSON.stringify(viaHttp.hostIds),
     { viaCc, viaHttp });
@@ -586,6 +607,7 @@ const SCENARIOS = [
   ['default-pane-assistant', defaultPaneAssistant],
   ['transport-and-config', transportAndConfig],
   ['branding', branding],
+  ['web-default-routes', webDefaultRoutes],
   ['provider-visibility', providerVisibility],
   // Opens and closes its own foreign-origin targets; the served page is untouched.
   ['cross-origin-boundary', crossOriginBoundary],

@@ -121,7 +121,7 @@ async function run(runtimeDir) {
   }));process.env.PENTACLE_CONFIG=config;
   web=await require(path.join(ROOT,'server')).main(['--profile',config,'--bind','127.0.0.1','--port','0']);
   const debug=await getFreePort();const chrome=process.env.PENTACLE_TEST_BROWSER||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  browser=spawn(chrome,[...headlessChromeArgs(),'--disable-gpu','--window-size=1600,1000','--user-data-dir='+path.join(out,'chrome'),'--remote-debugging-port='+debug,web.url],{stdio:'ignore'});
+  browser=spawn(chrome,[...headlessChromeArgs(),'--disable-gpu','--window-size=1600,1000','--user-data-dir='+path.join(out,'chrome'),'--remote-debugging-port='+debug,new URL('/legacy/', web.url).href],{stdio:'ignore'});
   page=await cdp.connect(debug,{timeoutMs:20000});
   await page.waitFor('window.PentacleChatStore?.getState().connected === true',{timeoutMs:20000});
   await page.waitFor(`window.PentacleChatStore.getState().sessions.some(s=>s.stream_id===${JSON.stringify(stream)})`,{timeoutMs:20000});

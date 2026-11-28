@@ -576,7 +576,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       host = await startHostKeepingSignals(['--profile', profile, '--port', '0']);
       hostPort = host.port;
     }
-    const url = args.servedUrl || `http://127.0.0.1:${host.port}/`;
+    const url = args.servedUrl || `http://127.0.0.1:${host.port}/legacy/`;
     report.note(`web host ${url}`);
 
     // Simulate `pentacle-web-start stop && pentacle-web-start`: tear the host
@@ -633,7 +633,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       writeProfile(scratch, daemon.port, runtime.modelerFixture.url, configured === null ? null : catalogFixture);
       hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
       await restartHost();
-      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/' : url });
+      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/legacy/' : url });
     } : null;
     const catalog = catalogFixture ? {
       fixture: catalogFixture,
