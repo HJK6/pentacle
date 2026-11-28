@@ -1528,11 +1528,16 @@ class ScratchRetention(Tmp):
         return code, attempt, events[-1], home.parent, tmp, basetemp
 
     def test_witness_report_only_preserves_subject_result(self):
-        with mock.patch.object(ge.audit, "mapping", side_effect=ValueError("synthetic witness failure")):
+        summary = self.tmp / "summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+                mock.patch.object(ge.audit, "mapping", side_effect=ValueError("synthetic witness failure")):
             code, attempt, terminal, *_ = self.run_case("clean", outcome="pass", witness="--witness-report-only")
         self.assertEqual(code, 0)
         self.assertEqual(attempt["primary_outcome"], "pass")
+        mode = "census" if sys.platform.startswith("linux") else "pth-only"
         self.assertEqual(terminal["secondary"]["import_audit"]["status"], "fail")
+        self.assertEqual(terminal["secondary"]["import_audit"]["mode"], mode)
+        self.assertIn("Import witness (" + mode + "): **fail**", summary.read_text())
 
     def test_ordinary_cli_without_declared_input_retains_existing_entry(self):
         with mock.patch.object(ge, "instruction_snapshot", side_effect=AssertionError("undeclared input was inspected")):

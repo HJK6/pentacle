@@ -1,5 +1,7 @@
 """Test-only installation and analysis of moved-module import records."""
+import codecs
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -58,7 +60,7 @@ def verdict(evidence):
                 starts += 1
             elif not row.get('ok'):
                 errors.append('failed import ' + row['name'])
-            elif Path(row['origin']).resolve().parent != Path(row['allowed']).resolve():
+            elif not row['origin'] or Path(row['origin']).resolve().parent != Path(row['allowed']).resolve():
                 errors.append('wrong origin ' + row['name'])
     if not starts:
         errors.append('no observer starts')
@@ -76,20 +78,29 @@ def trace_verdict(trace, evidence, venv):
                 starts[row['pid']] = starts.get(row['pid'], 0) + 1
     errors, executions = [], {}
     python_execs = 0
-    pattern = re.compile(r'^\s*(\d+)\s+execve(?:at)?\((.*)\)\s+=\s+0\s*$')
-    for line in Path(trace).read_text().splitlines():
-        match = pattern.match(line)
-        if not match:
-            if 'execve' in line and ('<unfinished' in line or 'resumed>' in line):
-                errors.append('incomplete exec trace')
-            continue
-        pid, args = int(match[1]), match[2]
-        quoted = re.findall(r'"(?:\\.|[^"\\])*"', args)
-        if not quoted:
-            errors.append('unparseable exec trace')
-            continue
-        values = [json.loads(item) for item in quoted]
-        executions.setdefault(pid, []).append((values[0], values[1:]))
+    pattern = re.compile(r'^execve(?:at)?\((.*)\)\s+=\s+0\s*$')
+    files = [path for path in Path(trace).parent.glob(Path(trace).name + '.*')
+             if path.name[len(Path(trace).name) + 1:].isdigit()]
+    if not files:
+        raise FileNotFoundError('no per-process exec traces')
+    for file in files:
+        pid = int(file.name.rsplit('.', 1)[1])
+        for line in file.read_text().splitlines():
+            match = pattern.match(line)
+            if not match:
+                if 'execve' in line and ('<unfinished' in line or 'resumed>' in line):
+                    errors.append('incomplete exec trace')
+                continue
+            args = match[1]
+            if re.search(r'"\.\.\.|, \.\.\.\]', args):
+                errors.append('truncated exec trace')
+                continue
+            quoted = re.findall(r'"(?:\\.|[^"\\])*"', args)
+            if not quoted:
+                errors.append('unparseable exec trace')
+                continue
+            values = [os.fsdecode(codecs.escape_decode(item[1:-1].encode('utf-8'))[0]) for item in quoted]
+            executions.setdefault(pid, []).append((values[0], values[1:]))
     for pid, images in executions.items():
         for index, (executable, argv) in enumerate(images):
             if not re.match(r'^(?:python(?:[0-9.]*)?|pypy(?:[0-9.]*)?)$', Path(executable).name):

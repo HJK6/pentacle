@@ -31,4 +31,4 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 
 _record(start=True)
-sys.meta_path.insert(0, _Finder())
+sys.meta_path.insert(sys.meta_path.index(importlib.machinery.PathFinder), _Finder())

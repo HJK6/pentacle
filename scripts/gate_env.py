@@ -1208,8 +1208,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         tracer = shutil.which("strace")
                         if not tracer:
                             raise ValueError("strace is unavailable")
-                        command = [tracer, "-f", "--seccomp-bpf", "-e", "trace=execve,execveat",
-                                   "-s", "4096", "-v", "-qq", "-o", str(trace_file), *command]
+                        command = [tracer, "-ff", "--seccomp-bpf", "-e", "trace=execve,execveat",
+                                   "-s", "4096", "-qq", "-o", str(trace_file), *command]
                 except (OSError, ValueError, KeyError) as exc:
                     audit_errors.append("observer setup: " + str(exc))
                     if args.witness:
@@ -1248,14 +1248,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                         audit_errors.append("missing observer evidence")
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     audit_errors.append("observer verdict: " + str(exc))
-                result = {"status": "fail" if audit_errors else "pass", "errors": audit_errors}
+                result = {"mode": "census" if sys.platform.startswith("linux") else "pth-only",
+                          "status": "fail" if audit_errors else "pass", "errors": audit_errors}
                 (evidence / "import-audit-verdict.json").write_text(json.dumps(result, indent=2) + "\n")
                 state["secondary"]["import_audit"] = result
                 summary = os.environ.get("GITHUB_STEP_SUMMARY")
                 if summary:
                     try:
                         with open(summary, "a", encoding="utf-8") as stream:
-                            stream.write("Import witness: **%s** (%d findings).\n" % (result["status"], len(audit_errors)))
+                            stream.write("Import witness (%s): **%s** (%d findings).\n" %
+                                         (result["mode"], result["status"], len(audit_errors)))
                     except OSError as exc:
                         state["secondary"]["import_audit_summary"] = type(exc).__name__
                 if audit_errors and args.witness and outcome == "pass":

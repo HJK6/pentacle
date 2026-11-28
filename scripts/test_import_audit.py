@@ -86,7 +86,7 @@ class ImportAuditTests(unittest.TestCase):
             no_site = subprocess.run([str(python), '-S', '-c', 'pass'])
             self.assertEqual(no_site.returncode, 0)
             trace = root / 'trace'
-            trace.write_text(f'123 execve("{python}", ["{python}", "-S", "-c", "pass"], 0x0) = 0\n')
+            trace.with_name('trace.123').write_text(f'execve("{python}", ["{python}", "-S", "-c", "pass"], 0x0) = 0\n')
             self.assertIn('unwitnessed Python interpreter', audit.trace_verdict(trace, evidence, envdir))
 
     def test_exec_census_rejects_missing_start_and_foreign_interpreter(self):
@@ -98,19 +98,52 @@ class ImportAuditTests(unittest.TestCase):
             python = envdir / 'bin/python'
             trace = root / 'trace'
             def line(pid, exe, args):
-                return f'{pid} execve({json.dumps(str(exe))}, {json.dumps(args)}, 0x0) = 0\n'
-            trace.write_text(line(11, python, [str(python), '-I', '-c', 'pass']))
+                return f'execve({json.dumps(str(exe))}, {json.dumps(args)}, 0x0) = 0\n'
+            trace.with_name('trace.11').write_text(line(11, python, [str(python), '-I', '-c', 'pass']))
             self.assertIn('Python exec missing observer start', audit.trace_verdict(trace, evidence, envdir))
             (evidence / '11.jsonl').write_text(json.dumps({'start': True, 'pid': 11}) + '\n')
             self.assertEqual(audit.trace_verdict(trace, evidence, envdir), [])
-            trace.write_text(line(12, '/usr/bin/python3', ['/usr/bin/python3', '-c', 'pass']))
+            trace.with_name('trace.11').unlink()
+            trace.with_name('trace.12').write_text(line(12, '/usr/bin/python3', ['/usr/bin/python3', '-c', 'pass']))
             self.assertIn('unwitnessed Python interpreter', audit.trace_verdict(trace, evidence, envdir))
             code = 'signal.signal(signal.SIGINT, signal.SIG_DFL);os.execvp(sys.argv[1], sys.argv[1:])'
-            trace.write_text(line(13, python, [str(python), '-I', '-S', '-c', code]))
+            trace.with_name('trace.12').unlink()
+            trace.with_name('trace.13').write_text(line(13, python, [str(python), '-I', '-S', '-c', code]))
             self.assertIn('trampoline did not exec', audit.trace_verdict(trace, evidence, envdir))
-            with trace.open('a') as stream:
+            with trace.with_name('trace.13').open('a') as stream:
                 stream.write(line(13, '/usr/bin/true', ['/usr/bin/true']))
             self.assertEqual(audit.trace_verdict(trace, evidence, envdir), [])
+
+    def test_frozen_lookup_remains_frozen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            envdir = root / 'venv'
+            venv.EnvBuilder(with_pip=False).create(envdir)
+            (root / '__hello__.py').write_text("raise RuntimeError('source won')\n")
+            audit.install(envdir, root / 'evidence', {'__hello__': str(root)})
+            code = "import sys;sys.path.insert(0,sys.argv[1]);import __hello__;assert __hello__.__spec__.origin == 'frozen'"
+            subprocess.run([str(envdir / 'bin/python'), '-I', '-c', code, str(root)], check=True)
+
+    def test_per_pid_trace_and_c_escaped_argv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / 'evidence'
+            evidence.mkdir()
+            envdir = root / 'venv'
+            python = envdir / 'bin/python'
+            (evidence / '42.jsonl').write_text(json.dumps({'start': True, 'pid': 42}) + '\n')
+            trace = root / 'trace'
+            trace.with_name('trace.42').write_text(
+                f'execve("{python}", ["{python}", "-I", "-c", "pass", "\\303\\251\\v"], 0x0) = 0\n')
+            self.assertEqual(audit.trace_verdict(trace, evidence, envdir), [])
+
+    def test_none_origin_does_not_hide_other_findings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            records = [{'start': True, 'pid': 1}, {'ok': True, 'name': 'n', 'origin': None, 'allowed': '/tmp'},
+                       {'ok': False, 'name': 'missing'}]
+            (root / '1.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in records))
+            self.assertEqual(len(audit.verdict(root)), 2)
 
     def test_release_archive_has_no_installed_hook_files(self):
         repo = Path(__file__).resolve().parent.parent
