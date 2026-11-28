@@ -310,7 +310,8 @@ SHOW_EVENT_BOUND = 100
 
 
 def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
-                     members_after=None, goal_filter=None, sessions_by_stream=None, questions_by_spec=None) -> dict:
+                     members_after=None, goal_filter=None, sessions_by_stream=None, questions_by_spec=None,
+                     _all_members=False) -> dict:
     """A live cursor page; aggregate/goals/revision inputs were computed uncapped."""
     from _shared.specs_parser import WORK_SPEC_ID_RE
     if type(members_limit) is not int or not 1 <= members_limit <= 32:
@@ -326,7 +327,7 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
                       key=lambda member: member["spec_id"])
     total = len(selected)
     remaining = [member for member in selected if members_after is None or member["spec_id"] > members_after]
-    page = remaining[:members_limit]
+    page = remaining if _all_members else remaining[:members_limit]
     cursor = page[-1]["spec_id"] if page and len(remaining) > len(page) else None
     from work_lane_progress import progress_trail
     trail_events, unblocks = shown.get("_trail_events") or [], shown.get("_unblocks") or {}
@@ -371,7 +372,7 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
                 "work_index": shown["_work_index"]}
     # Use the actual normal response encoding's conservative ASCII size too:
     # either encoding must fit the transport ceiling, never truncate goals.
-    if len(json.dumps(response).encode("utf-8")) > 4 * 1024 * 1024:
+    if not _all_members and len(json.dumps(response).encode("utf-8")) > 4 * 1024 * 1024:
         raise ValueError("work_lane_show_too_large")
     return response
 
