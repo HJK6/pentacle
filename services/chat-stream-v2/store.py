@@ -1286,6 +1286,7 @@ SCHEDULE_DDL = (
 
 #: v1 `STREAM_TOKEN_HASH_VERSION`. grant_token persists only the hash.
 STREAM_TOKEN_HASH_VERSION = "sha256:v1"
+SELF_CLOSE_INTENT_PREFIX = "self_close_intent:"
 
 # v2-only. Durable spawn outcome so `await_spawn` answers from the store and is
 # never indeterminate once the row exists (design § spawn / B9).
@@ -2423,6 +2424,33 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return None if row is None else row[0]
 
         return await self.submit(_op)
+
+    async def self_close_intents(self) -> list[tuple[str, str]]:
+        return await self.submit(lambda conn: [tuple(row) for row in conn.execute(
+            "SELECT k, v FROM kv WHERE k GLOB ?", (SELF_CLOSE_INTENT_PREFIX + "*",),
+        )])
+
+    async def settle_self_close_intent(
+        self, key: str, value: str, *, refusal: str | None = None,
+    ) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with conn:
+                deleted = conn.execute("DELETE FROM kv WHERE k=? AND v=?", (key, value))
+                if not deleted.rowcount or refusal is None:
+                    return
+                stream_id, generation = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))
+                row = host_transfer._seat_conn(conn, stream_id)
+                if row and row["status"] == "open" and row["session_generation"] == generation:
+                    host, name = stream_id.split(":", 1)
+                    _insert_close_audit(conn, _close_audit_payload(
+                        host=host, session_name=name, close_kind="session_close",
+                        disposition="refused", reason=refusal, attribution={
+                            "actor_kind": "self", "closed_by": stream_id, "auth_kind": "token_verified",
+                            "request_id": json.loads(value)["request_id"], "defer_if_working": True,
+                        },
+                    ))
+
+        await self.submit(op)
 
     async def configure_assistant_mirror(
         self, *, composite_stream_id: str, source_stream_id: str,
