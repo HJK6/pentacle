@@ -1568,6 +1568,7 @@ try {
       return;
     }
     this._ws = ws;
+    this._handshakeState = 'idle';
     perf.record('chat-stream:ws-connect-attempt', { url, attempt: this._reconnectAttempt });
     ws.on('open', () => {
       perf.record('chat-stream:ws-open');

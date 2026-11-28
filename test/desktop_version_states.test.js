@@ -79,3 +79,21 @@ test('incompatible welcomes use capped retry delays; both successful handshake f
   assert.equal(f.client._reconnectAttempt, 0);
   f.client._connect(); mismatch(); advance(1000);
 });
+
+test('a retry that closes before opening continues reconnecting after a failed handshake', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(Math, 'random', () => 0);
+  for (const failure of ['mismatch', 'malformed welcome']) {
+    const f = fixture(t), first = f.open();
+    if (failure === 'mismatch') f.welcome(first, {min_protocol_version:3, max_protocol_version:3});
+    else first.emit('message', JSON.stringify({type:'not-welcome'}));
+    t.mock.timers.tick(1000);
+    assert.equal(f.Socket.instances.length, 2, failure);
+    const refused = f.Socket.instances.at(-1);
+    refused.emit('error', new Error('connection refused'));
+    refused.emit('close', 1006);
+    t.mock.timers.tick(2000);
+    assert.equal(f.Socket.instances.length, 3, `${failure}: retry after refused socket`);
+    f.client.destroy();
+  }
+});
