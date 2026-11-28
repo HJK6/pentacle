@@ -75,7 +75,7 @@ from seat_token_telemetry import (
 )
 from sessions import VerbError, _finish_despite_cancel, with_bootstrap_state
 from design_links import validate_design_link
-from store import STREAM_TOKEN_HASH_VERSION, role_source_for
+from store import STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
 from daemon_identity import (
     MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION,
 )
@@ -462,13 +462,13 @@ CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "25
 CLIENT_SEND_QUEUE_WARN_RATIO = 0.80
 COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
     "host.status", "session.inventory", "working.state",
-    "schedule.inventory",
+    "schedule.inventory", "work_lanes.inventory",
     "hosts.stats",
     # A complete replacement: a slow client only needs the newest limits frame.
     "limits.update",
 })
 EARLY_COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
-    "session.inventory", "working.state", "hosts.stats",
+    "session.inventory", "working.state", "hosts.stats", "work_lanes.inventory",
 })
 #: Bounded backfill clamp (lifted): a client can never pull more than this many
 #: recent events in one `request_stream_events`. Env-overridable like v1.
@@ -499,6 +499,8 @@ class _EncodedFrame:
 
     frame_type: str
     payload: str
+    event_count: int = 0
+    wire_bytes: int = 0
 
 
 def _encode_frame(payload: Any) -> str:
@@ -645,6 +647,7 @@ def _assemble_event_frames(
         return [_EncodedFrame(
             direct_type,
             (direct_prefix + b",".join(event_json) + direct_suffix).decode("utf-8"),
+            len(events), direct_size,
         )]
 
     chunk_type = "request_stream_events.chunk"
@@ -666,7 +669,7 @@ def _assemble_event_frames(
         payload = chunk_prefix + b",".join(ordered) + chunk_suffix
         if len(payload) > STREAM_EVENTS_FRAME_BUDGET_BYTES:  # pragma: no cover
             raise RuntimeError("request_stream_events chunk exceeded its byte budget")
-        frames.append(_EncodedFrame(chunk_type, payload.decode("utf-8")))
+        frames.append(_EncodedFrame(chunk_type, payload.decode("utf-8"), len(ordered), len(payload)))
 
     for event, encoded_event in zip(reversed(events), reversed(event_json)):
         if base_size + len(encoded_event) > STREAM_EVENTS_FRAME_BUDGET_BYTES:
@@ -695,7 +698,8 @@ def _encoded_stream_events_error(request_id: Any, error: str) -> _EncodedFrame:
     }
     if request_id is not None:
         payload["request_id"] = request_id
-    return _EncodedFrame("request_stream_events.error", _json_bytes(payload).decode("utf-8"))
+    encoded = _json_bytes(payload)
+    return _EncodedFrame("request_stream_events.error", encoded.decode("utf-8"), wire_bytes=len(encoded))
 
 # v1 handshake parity: the daemon SPEAKS FIRST with an unsolicited `welcome`
 # frame the instant a client connects (v1 chat_streamd.py:19120-19139). The
@@ -2017,7 +2021,7 @@ class Server:
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool], list[Any],
         ] = {}
         for websocket in tuple(recipients):
             if websocket in self._client_system_producers:
@@ -2039,6 +2043,7 @@ class Server:
                 # Never reuse an unsupported client's projection for a capable one.
                 bool(self._client_assistant_composite_v1.get(websocket, False)),
                 bool(self._client_work_lanes_v1.get(websocket, False)),
+                frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
             )
             groups.setdefault(key, []).append(websocket)
         for clients in groups.values():
@@ -3535,8 +3540,19 @@ class Server:
         websocket = msg.get("_client_websocket")
         return bool(websocket is not None and self._client_assistant_composite_v1.get(websocket, False))
 
+    def _uses_mobile_summary(self, websocket: Any) -> bool:
+        state = self._connection_diagnostics.get(websocket)
+        return (
+            state is not None
+            and state.client_metadata_source == "verified_credential"
+            and state.client_kind == "mobile"
+            and self._client_events_mode.get(websocket) == "summary"
+        )
+
     @staticmethod
-    def _summary_snapshot_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _summary_snapshot_sessions(
+        sessions: list[dict[str, Any]], *, omit_assistant_activity: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return v1-compatible compact session rows for summary-mode hello.
 
         The full inventory stays authoritative for normal subscribers.  Summary
@@ -3563,6 +3579,8 @@ class Server:
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
         )
+        if omit_assistant_activity:
+            fields = tuple(field for field in fields if field != "assistant_activity")
         legacy = frozenset({
             "stream_id", "host", "session_name", "provider", "display_name", "role",
             "phase", "visibility", "online", "pending", "working", "working_label",
@@ -3664,7 +3682,9 @@ class Server:
             # broadcast. Full-size inventory frames head-of-line-block the
             # focused-liveness pong on a slow link (focused_heartbeat churn).
             if self._client_events_mode.get(websocket) == "summary":
-                projected = self._summary_snapshot_sessions(projected)
+                projected = self._summary_snapshot_sessions(
+                    projected, omit_assistant_activity=self._uses_mobile_summary(websocket),
+                )
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
             event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
@@ -3684,6 +3704,8 @@ class Server:
                 return None
         if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
             return None
+        if frame_type == "working.state" and self._uses_mobile_summary(websocket):
+            return {key: value for key, value in payload.items() if key != "assistant_activity"}
         return dict(payload)
 
     def _scoped_credential_revoked(self, credential_id: str, client_kind: str) -> bool:
@@ -4007,8 +4029,11 @@ class Server:
                 }
                 for row in snapshot_sessions
             ]
+        mobile_summary = self._uses_mobile_summary(websocket)
         if events_mode == "summary":
-            snapshot_sessions = self._summary_snapshot_sessions(snapshot_sessions)
+            snapshot_sessions = self._summary_snapshot_sessions(
+                snapshot_sessions, omit_assistant_activity=mobile_summary,
+            )
         snapshot: dict[str, Any] = {
             "type": "snapshot",
             "events_mode": events_mode,
@@ -4043,7 +4068,10 @@ class Server:
             "updates": [],
             "hosts": hosts,
             "working_states": {
-                stream_id: state
+                stream_id: (
+                    {key: value for key, value in state.items() if key != "assistant_activity"}
+                    if mobile_summary else state
+                )
                 for stream_id, state in working_states.items()
                 if "working.state" not in exclude_event_types
                 and self._stream_is_visible_to_client(
@@ -5427,7 +5455,8 @@ class Server:
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
         lane_id = str(msg.get("lane_id") or "")
-        shown = await self.store.get_work_lane(lane_id) if lane_id else None
+        try: shown = await self.store.get_work_lane(lane_id, read=True) if lane_id else None
+        except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
         if shown is None:
             raise VerbError("work_lane_not_found", "no first-class lane with that id")
         from work_lanes_projection import project_lane, presence_index, _iso_now, page_lane_detail
@@ -5802,12 +5831,14 @@ class Server:
         if requested_chunk_limit:
             page_size = min(page_size, requested_chunk_limit)
 
+        connection = self._connection_diagnostics.get(msg.get("_client_websocket"))
         return self._stream_request_stream_events(
             stream_id=stream_id,
             request_id=msg.get("request_id"),
             limit=effective_limit,
             before_daemon_seq=before_daemon_seq,
             page_size=page_size,
+            client_kind=connection.client_kind if connection is not None else "unknown",
             **({"generation": history_generation} if recovered_history else {}),
         )
 
@@ -5837,22 +5868,38 @@ class Server:
         before_daemon_seq: int | None,
         page_size: int,
         generation: str | None = None,
+        client_kind: str = "unknown",
     ) -> Any:
         """Walk a bounded cursor page at a time, yielding wire-ready frames."""
         remaining = limit
         cursor = before_daemon_seq
         sent_frame = False
         sent_chunks = False
+        timing = RequestTiming()
+        pages = events = wire_bytes = 0
+        frame_s = 0.0
+
+        async def assemble(page, *, force_chunks):
+            nonlocal frame_s
+            started = _monotonic()
+            try:
+                return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
+                                               stream_id=stream_id, force_chunks=force_chunks)
+            finally:
+                frame_s += _monotonic() - started
+
         try:
             while remaining > 0 and page_size > 0:
                 quota = min(page_size, remaining)
                 query_limit = quota + (1 if remaining > quota else 0)
-                rows = await self.store.fetch_session_event_page(
-                    stream_id,
-                    before_daemon_seq=cursor,
-                    limit=query_limit,
-                    **({"generation": generation} if generation is not None else {}),
-                )
+                token = request_timing.set(timing)
+                try:
+                    rows = await self.store.fetch_session_event_page(
+                        stream_id, before_daemon_seq=cursor, limit=query_limit, history=True,
+                        **({"generation": generation} if generation is not None else {}),
+                    )
+                finally:
+                    request_timing.reset(token)
                 has_more = remaining > quota and len(rows) > quota
                 page = rows[-quota:] if has_more else rows[:quota]
                 if not page:
@@ -5861,18 +5908,15 @@ class Server:
                 _page_composite = self._composite_for(stream_id)
                 if _page_composite is not None:
                     page = await _page_composite.enrich_events(page)
-                frames = await asyncio.to_thread(
-                    _assemble_event_frames,
-                    page,
-                    request_id=request_id,
-                    stream_id=stream_id,
-                    force_chunks=sent_chunks or has_more,
-                )
+                frames = await assemble(page, force_chunks=sent_chunks or has_more)
                 for frame in frames:
                     sent_frame = True
                     if frame.frame_type == "request_stream_events.chunk":
                         sent_chunks = True
                     yield frame
+                    events += frame.event_count
+                    wire_bytes += frame.wire_bytes
+                pages += 1
 
                 remaining -= len(page)
                 if not has_more:
@@ -5887,17 +5931,22 @@ class Server:
                 cursor = next_cursor
 
             if sent_chunks or not sent_frame:
-                terminal = await asyncio.to_thread(
-                    _assemble_event_frames,
-                    [],
-                    request_id=request_id,
-                    stream_id=stream_id,
-                    force_chunks=False,
-                )
+                terminal = await assemble([], force_chunks=False)
                 yield terminal[0]
+                wire_bytes += terminal[0].wire_bytes
         except Exception as exc:
             log.exception("request_stream_events failed stream_id=%s", stream_id)
-            yield await asyncio.to_thread(_encoded_stream_events_error, request_id, str(exc))
+            error = await asyncio.to_thread(_encoded_stream_events_error, request_id, str(exc))
+            yield error
+            wire_bytes += error.wire_bytes
+        finally:
+            timing.closed = True
+            request_hash = hashlib.sha256(json.dumps(request_id).encode()).hexdigest()[:16]
+            log.info("wire_history_timing %s", json.dumps({
+                "request_hash": request_hash, "client_kind": client_kind, "pages": pages,
+                "events": events, "bytes": wire_bytes, "frame_ms": round(frame_s * 1000, 3),
+                **timing.fields(),
+            }, separators=(",", ":")))
 
     def _admission_snapshot(self) -> dict[str, Any]:
         """Current holders only; no await, request data, raw identities or history."""

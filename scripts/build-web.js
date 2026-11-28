@@ -232,18 +232,20 @@ async function build({ minify = false } = {}) {
     outfile: path.join(nextOut, 'bundle.js'), minify,
     plugins: [rendererResolvePlugin()], logLevel: 'info',
   });
-  await esbuild.build({
-    entryPoints: [path.join(nextSource, 'design-embed-entry.js')], bundle: true,
-    format: 'iife', target: 'es2020', platform: 'browser',
-    outfile: path.join(nextOut, 'design-embed.bundle.js'), minify, logLevel: 'info',
-  });
+  for (const name of ['design', 'forge']) {
+    await esbuild.build({
+      entryPoints: [path.join(nextSource, name + '-embed-entry.js')], bundle: true,
+      format: 'iife', target: 'es2020', platform: 'browser',
+      outfile: path.join(nextOut, name + '-embed.bundle.js'), minify, logLevel: 'info',
+    });
+    fs.copyFileSync(path.join(nextSource, name + '-embed.html'), path.join(nextOut, name + '-embed.html'));
+  }
   await esbuild.build({
     entryPoints: [path.join(nextSource, 'model_viewer.js')], bundle: true,
     format: 'iife', globalName: 'PentacleModelViewer', target: 'chrome134',
     banner: { js: '/*!\n' + fs.readFileSync(path.join(ROOT, 'node_modules', 'three', 'LICENSE'), 'utf8').trimEnd() + '\n*/' },
     outfile: path.join(nextOut, 'model-viewer.bundle.js'), minify: true, logLevel: 'info',
   });
-  fs.copyFileSync(path.join(nextSource, 'design-embed.html'), path.join(nextOut, 'design-embed.html'));
   fs.copyFileSync(path.join(nextSource, 'index.html'), path.join(nextOut, 'index.html'));
   for (const file of ['melody.css', 'melody_instrument.css']) {
     fs.copyFileSync(path.join(nextSource, file), path.join(nextOut, file));

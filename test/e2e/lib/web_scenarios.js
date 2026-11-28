@@ -662,6 +662,7 @@ const SCENARIOS = [
   ['next-fluid-boundaries', require('./next_scenarios').fluidBoundaries],
   ['next-fluid-phone', require('./next_scenarios').fluidPhone],
   ['next-home-rail', require('./next_scenarios').homeRail],
+  ['next-shell-bridge', require('./next_shell_bridge_scenario').nextShellBridge],
   ['next-chat-card', require('./next_scenarios').chatCard],
   ['next-attachment-thumbnail', require('./next_scenarios').attachmentThumbnail],
   ['next-lanes-fixed-width', require('./next_scenarios').fixedLanesWidth],
@@ -685,6 +686,9 @@ const SCENARIOS = [
   ['next-scroll-focus', require('./next_scenarios').scrollAndFocus],
   ['next-new-chat-parity', require('./next_scenarios').newChatParity],
   ['closed-chat-slot', closedChatSlot],
+  // Forge owns additional Chrome processes for its renderer and publisher.
+  // Run those fixtures after the shared workspace's frame-timing checks.
+  ...require('./next_forge_scenarios.cjs'),
   // Host-restart walk runs LAST: it tears the host process (and briefly the
   // daemon) down, so it must not disturb the deterministic scenarios above.
   ['reliability-viewport-fixture', require('./reliability_fixtures').viewportReliability],
