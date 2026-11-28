@@ -11,7 +11,7 @@ import time
 from collections import deque
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 import prockill
 from assistant_policy import AssistantPolicy
@@ -301,6 +301,8 @@ class Sessions:
         #: Ledger callback for confirmed-dead close resolution. The callback is
         #: optional so the registry remains usable in focused lifecycle tests.
         self._awaiter_resolver: Any = None
+        self._awaiter_wake: Callable[[], None] | None = None
+        self._awaiter_recovery_deadline: Callable[[], None] | None = None
 
     def _alert(self, kind: str, **fields: Any) -> None:
         if self.alerts is not None:
@@ -523,6 +525,12 @@ class Sessions:
                 "confirmed-dead await resolution failed stream=%s",
                 row.get("stream_id"),
             )
+
+    def set_awaiter_wake(
+        self, wake: Callable[[], None], schedule_recovery: Callable[[], None],
+    ) -> None:
+        self._awaiter_wake = wake
+        self._awaiter_recovery_deadline = schedule_recovery
 
     def assert_local(self, host: str, what: str) -> None:
         if host != self.local_host:
@@ -1308,6 +1316,8 @@ class Sessions:
             attribution=attribution,
             request_task=request_task,
         )
+        if row is not None and self._awaiter_wake is not None:
+            self._awaiter_wake()
         # Every close funnels through here — make the close path LOG-audible so a
         # future vanish is nameable from the append-only daemon log even if the DB
         # row is later overwritten by a same-name reopen (the VANISH class was
@@ -1392,6 +1402,8 @@ class Sessions:
                 presumed_dead_at=presumed_dead_at,
                 closed_at=closed_at,
             )
+            if row is not None and self._awaiter_wake is not None:
+                self._awaiter_wake()
             log.info(
                 "session close reconciled_dead stream=%s generation=%s closed=%s",
                 f"{host}:{session_name}", expected_generation or "(current)",
@@ -2035,6 +2047,8 @@ class Sessions:
                 request_task=request_task,
             )
             if committed is not None:
+                if self._awaiter_recovery_deadline is not None:
+                    self._awaiter_recovery_deadline()
                 with self._inventory_context():
                     self._pop_inventory_locked(sid)
             return committed
