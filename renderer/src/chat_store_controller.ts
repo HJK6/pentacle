@@ -151,7 +151,7 @@ export type ChatSendBridge = (args: {
   meta?: VoiceMeta;
   replyToMessageId?: string;
   replyToQuestionId?: string;
-}) => Promise<{ ok?: boolean; error?: string; provider_queued?: boolean } | undefined>;
+}) => Promise<{ ok?: boolean; error?: string; provider_queued?: boolean; reason?: string; delivery?: string; action_committed?: boolean; confirmation_pending?: boolean } | undefined>;
 
 // B3 (chat_send_turn_lifecycle_batch2): how the controller asks main to
 // interrupt the RUNNING turn for a stream (daemon injects Escape into the agent
@@ -208,6 +208,14 @@ export type ReturnedToPromptDraft = {
 
 type QueueEscapeBudget = { generation: string; rows: Set<string> };
 type SendAttempt = { created_at: number; attempt_started_at?: number };
+function approvalWaiting(send: unknown): boolean {
+  return !!(send as { approval_prompt_waiting?: boolean } | undefined)?.approval_prompt_waiting;
+}
+function markApprovalWaiting(state: PentacleStreamState, optimisticId: string): PentacleStreamState {
+  const send = state.optimisticSends?.[optimisticId];
+  if (!send) return state;
+  return { ...state, optimisticSends: { ...state.optimisticSends, [optimisticId]: { ...send, status: 'indeterminate', approval_prompt_waiting: true } } };
+}
 type SummaryFields = Pick<PentacleSessionSummary, 'last_text' | 'last_kind' | 'last_event_at' | 'last_text_provenance'>;
 type SummaryWrite = { streamId: string; generation?: string; previous: SummaryFields; previousOwner?: string; written: SummaryFields };
 
@@ -295,7 +303,7 @@ export class ChatStoreController {
     const rotated = rotateOptimisticSendRequestId(state, optimisticId, requestId);
     const send = rotated.optimisticSends?.[optimisticId];
     return send ? { ...rotated, optimisticSends: { ...rotated.optimisticSends,
-      [optimisticId]: { ...send, attempt_started_at: now } } } : rotated;
+      [optimisticId]: { ...send, attempt_started_at: now, approval_prompt_waiting: false } } } : rotated;
   }
 
   private stopReceiptTracking(requestId: string): void {
@@ -307,11 +315,11 @@ export class ChatStoreController {
   private scheduleExpiredProof(requestId: string, optimisticId: string, proofAt: number): void {
     const send = this.state.optimisticSends?.[optimisticId];
     if (this.proofBoundTimers.has(requestId) || !send || send.request_id !== requestId
-        || send.action_committed !== true || send.status !== 'indeterminate') return;
+        || send.action_committed !== true || send.status !== 'indeterminate' || approvalWaiting(send)) return;
     const finish = () => {
       const current = this.state.optimisticSends?.[optimisticId];
       if (this.disposed || !current || current.request_id !== requestId || current.action_committed !== true
-          || current.status !== 'indeterminate') { this.proofBoundTimers.delete(requestId); return; }
+          || current.status !== 'indeterminate' || approvalWaiting(current)) { this.proofBoundTimers.delete(requestId); return; }
       const remaining = proofAt - Date.now();
       if (remaining > 0) { this.proofBoundTimers.set(requestId, setTimeout(finish, remaining)); return; }
       this.proofBoundTimers.delete(requestId);
@@ -370,7 +378,7 @@ export class ChatStoreController {
     const remaining = this.attemptStartedAt(send) + RECONNECT_REPLAY_MAX_AGE_MS - Date.now();
     if (remaining <= 0) { this.expireReceiptTracking(requestId); return; }
     const backoff = delays[Math.min(tracking.step, delays.length - 1)];
-    const proofRemaining = tracking.committedAt !== undefined && !tracking.assumedSent
+    const proofRemaining = tracking.committedAt !== undefined && !tracking.assumedSent && !approvalWaiting(send)
       ? Math.max(1, tracking.committedAt + 20000 - Date.now()) : Infinity;
     const delay = Math.min(backoff, remaining, proofRemaining);
     // An early wake must re-arm the proof bound without consuming its next backoff.
@@ -381,7 +389,7 @@ export class ChatStoreController {
       if (!send || send.request_id !== requestId || Date.now() - this.attemptStartedAt(send) >= RECONNECT_REPLAY_MAX_AGE_MS) {
         this.expireReceiptTracking(requestId); return;
       }
-      if (tracking.committedAt !== undefined && Date.now() - tracking.committedAt >= 20000 && !tracking.assumedSent) {
+      if (tracking.committedAt !== undefined && Date.now() - tracking.committedAt >= 20000 && !tracking.assumedSent && !approvalWaiting(send)) {
         tracking.assumedSent = true;
         this.setState(markOptimisticAckedByRequestId(this.state, requestId, Date.now()));
       }
@@ -412,12 +420,26 @@ export class ChatStoreController {
           && result.receipts.length === 1 ? result.receipts[0] : null;
         const status = receipt?.state || receipt?.receipt_state || receipt?.delivery;
         if (!this.receiptTracking.has(requestId) && current?.request_id === requestId
-            && current.status === 'indeterminate' && Date.now() - this.attemptStartedAt(current) >= RECONNECT_REPLAY_MAX_AGE_MS
+            && approvalWaiting(current) && receipt?.request_id === requestId && receipt?.to_stream_id === current.stream_id) {
+          if (status === 'landed' || receipt.delivery === 'landed') {
+            this.setState(markOptimisticAckedByRequestId(this.state, requestId, Date.now()));
+            return;
+          }
+          if (status === 'not_landed' || receipt.delivery === 'not_landed') {
+            this.failOptimisticSend(requestId, String(receipt.reason || 'not_landed'));
+            return;
+          }
+        }
+        if (!this.receiptTracking.has(requestId) && current?.request_id === requestId
+            && (current.status === 'indeterminate' || (current.status === 'acked' && tracking.assumedSent && receipt?.reason === 'provider_prompt_waiting'))
+            && Date.now() - this.attemptStartedAt(current) >= RECONNECT_REPLAY_MAX_AGE_MS
             && receipt?.request_id === requestId && receipt?.to_stream_id === current.stream_id
             && receipt?.delivery !== 'not_landed' && receipt?.receipt_state !== 'not_landed'
             && (status === 'accepted' || status === 'committed_pending_proof')) {
           const committedAt = tracking.committedAt ?? Date.now();
-          this.setState(recordOptimisticSendAcceptanceByRequestId(this.state, requestId, { action_committed: true }));
+          let next = recordOptimisticSendAcceptanceByRequestId(this.state, requestId, { action_committed: true });
+          if (receipt.reason === 'provider_prompt_waiting') next = markApprovalWaiting(next, tracking.optimisticId);
+          this.setState(next);
           this.scheduleExpiredProof(requestId, tracking.optimisticId, committedAt + 20000);
         }
         return;
@@ -437,6 +459,9 @@ export class ChatStoreController {
         this.failOptimisticSend(requestId, String(receipt.reason || 'not_landed'));
         this.stopReceiptTracking(requestId);
       } else if (status === 'accepted' || status === 'committed_pending_proof') {
+        if (receipt.reason === 'provider_prompt_waiting') {
+          this.setState(markApprovalWaiting(this.state, tracking.optimisticId));
+        }
         if (tracking.committedAt === undefined) {
           tracking.committedAt = Date.now();
           if (tracking.timer) clearTimeout(tracking.timer);
@@ -607,8 +632,10 @@ export class ChatStoreController {
       const send = item.optimisticId && this.state.optimisticSends?.[item.optimisticId];
       const sent = (send?.status === 'acked' && send.provider_queued !== true)
         || (!!item.optimisticId && this.echoedSentCaptions.get(item.optimisticId)?.streamId === streamId);
-      if (!voice && !sent) return item;
+      const waiting = send?.status === 'indeterminate' && approvalWaiting(send);
+      if (!voice && !sent && !waiting) return item;
       return { ...item,
+        ...(waiting ? { approvalPromptWaiting: true } : {}),
         ...(sent ? { receiptCaption: 'sent' as const } : {}),
         ...(voice && (item.isUser || item.displayRule === 'bubble:user') ? { voice } : {}),
       };
@@ -1100,7 +1127,7 @@ export class ChatStoreController {
 
   discardFailedOptimisticSend(optimisticId: string): boolean {
     const send = this.state.optimisticSends?.[optimisticId];
-    if (!send || send.status !== 'failed') return false;
+    if (!send || (send.status !== 'failed' && !(send.status === 'indeterminate' && approvalWaiting(send)))) return false;
     this.stopReceiptTracking(send.request_id);
     this.webRecovery.delete(send.request_id);
     this.voiceMetas.delete(optimisticId);
@@ -1264,6 +1291,10 @@ export class ChatStoreController {
         if (this.disposed) return;
         if (result && result.ok === false) {
           this.resolveSendDispatchError(streamId, optimisticId, requestId, String('error_code' in result && result.error_code === 'voice_answers_invalid' ? result.error_code : result.error || 'send_error'), reconciling);
+          return;
+        }
+        if (result?.reason === 'provider_prompt_waiting' && result.action_committed === true) {
+          this.applyFrame({ ...result, type: 'send.result', request_id: requestId });
           return;
         }
         let next = markOptimisticDispatchedByRequestId(this.state, requestId, Date.now(), generation);
@@ -1739,6 +1770,7 @@ export class ChatStoreController {
           // Publish commitment atomically with the unresolved state: listeners
           // may synchronously invoke retry as soon as they see that state.
           if (committed) next = recordOptimisticSendAcceptanceByRequestId(next, requestId, { action_committed: true });
+          if (committed && frame.reason === 'provider_prompt_waiting') next = markApprovalWaiting(next, optimisticId!);
           this.setState(next);
           this.trackReceipt(requestId, optimisticId!, committed);
         } else {
