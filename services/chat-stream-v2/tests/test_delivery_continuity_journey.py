@@ -276,6 +276,8 @@ def test_mobile_shaped_working_edge_and_closed_session_slim_summary(monkeypatch)
             composite = await prepare(harness)
             await harness['rpc'](note(harness, 'initial-final', response_state='final'))
             server, sessions = harness['server'], harness['server'].sessions
+            await harness['store'].open_session('smoke-fixture', 'visible', provider='codex', role='lead')
+            await sessions.refresh()
             emitter = InventoryEmitter(sessions, server.broadcast, min_interval_s=0)
             sessions.set_inventory_emitter(emitter)
             emitter.prime()
@@ -285,7 +287,7 @@ def test_mobile_shaped_working_edge_and_closed_session_slim_summary(monkeypatch)
                 client = MobileShaped(harness, port, 'transport_only')
                 async with AsyncExitStack() as stack:
                     await client.open(stack)
-                    target, closed = harness['target'], 'smoke-fixture:fd'
+                    target, closed = harness['target'], 'smoke-fixture:visible'
                     assert snapshot and any(row.get('stream_id') == closed for row in snapshot['sessions'])
                     observations = {'snapshot': snapshot, 'working': [], 'inventories': []}
                     working_state = {}
@@ -309,7 +311,7 @@ def test_mobile_shaped_working_edge_and_closed_session_slim_summary(monkeypatch)
                         frame.get('type') == 'working.state' and frame.get('stream_id') == target
                         and frame.get('tokens_phase') == 'idle'))
                     assert working_state[target]['tokens_phase'] == 'idle'
-                    assert await sessions.mark_closed('smoke-fixture', 'fd', reason='fixture complete')
+                    assert await sessions.mark_closed('smoke-fixture', 'visible', reason='fixture complete')
                     await client.wait_for(lambda frame: seen(frame) or (
                         frame.get('type') == 'session.inventory'
                         and all(row.get('stream_id') != closed for row in frame.get('sessions', []))))
