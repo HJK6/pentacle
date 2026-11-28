@@ -1454,7 +1454,7 @@ raise SystemExit(int(red))
 
 class ScratchRetention(Tmp):
     """Drive the real main/finally with isolated process/preflight counterparts."""
-    def run_case(self, mode, outcome="product_failure", target="v2-pytest", instruction=None):
+    def run_case(self, mode, outcome="product_failure", target="v2-pytest", instruction=None, witness=None):
         co = self.tmp / "co"
         service = co / "services/chat-stream-v2"
         (service / "tests").mkdir(parents=True)
@@ -1516,6 +1516,7 @@ class ScratchRetention(Tmp):
         if target == "v2-pytest": argv += ["--select", "tests/test_x.py"]
         if target == "cli-pytest": argv += ["--select", "tests"]
         if instruction is not None: argv += ["--pass-env", ge.ENV_NAME]
+        if witness is not None: argv.append(witness)
         with mock.patch.multiple(ge, **patches), mock.patch.object(ge.subprocess, "Popen", return_value=Process()):
             code = ge.main(argv)
         attempts = ga.build_index(evidence)["attempts"]
@@ -1525,6 +1526,13 @@ class ScratchRetention(Tmp):
         self.assertEqual([e["state"] for e in events], ["started", "prepared", "subject_started", "terminal"], msg=json.dumps(events[-1], sort_keys=True))
         self.assertEqual(len([e for e in events if e["state"] == "terminal"]), 1)
         return code, attempt, events[-1], home.parent, tmp, basetemp
+
+    def test_witness_report_only_preserves_subject_result(self):
+        with mock.patch.object(ge.audit, "mapping", side_effect=ValueError("synthetic witness failure")):
+            code, attempt, terminal, *_ = self.run_case("clean", outcome="pass", witness="--witness-report-only")
+        self.assertEqual(code, 0)
+        self.assertEqual(attempt["primary_outcome"], "pass")
+        self.assertEqual(terminal["secondary"]["import_audit"]["status"], "fail")
 
     def test_ordinary_cli_without_declared_input_retains_existing_entry(self):
         with mock.patch.object(ge, "instruction_snapshot", side_effect=AssertionError("undeclared input was inspected")):

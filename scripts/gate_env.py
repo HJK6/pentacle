@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 import gate_attempts as ga  # noqa: E402
+import import_audit_gate as audit  # noqa: E402
 from instruction_snapshot import ENV_NAME, instruction_snapshot  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -894,6 +895,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--target")
     parser.add_argument("--select", action="append", default=[], help="run only: test files/nodes; required for pytest targets (never defaults to the full suite)")
     parser.add_argument("--changed-tests", action="store_true")
+    witness = parser.add_mutually_exclusive_group()
+    witness.add_argument("--witness", action="store_true")
+    witness.add_argument("--witness-report-only", action="store_true")
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--pass-env", action="append", default=[], metavar="NAME")
@@ -987,6 +991,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     resolved_selection: Optional[List[str]] = None
     instruction_input = None
     scratch_allocated = False
+    witness_prepared = None
     try:
         if args.history_complete and (missing_identity or args.prior_attempt):
             raise SetupFailure([fail("identity_args", "--history-complete requires full identity and no prior attempt")])
@@ -1075,6 +1080,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise SetupFailure(failures)  # nothing below is safe without a toolchain/layout
 
         prepared_dir = workspace / "prepared" / prepared_key(config, args.profile, profile, toolchain, checkout, bool(target.get("npm_ci")))
+        witness_enabled = args.witness or args.witness_report_only
+        if witness_enabled:
+            prepared_dir = prepared_dir.with_name(prepared_dir.name + "-audit-" + attempt_id)
+            witness_prepared = prepared_dir
+        elif any((prepared_dir / "venv" / "lib").glob("python*/site-packages/" + audit.HOOK)):
+            raise SetupFailure([fail("cache", "non-witness venv contains an import observer")])
         env = build_env(config, profile, target, checkout=checkout, toolchain=toolchain, venv=None, home=home, tmp=tmp, locale_name=locale_name,
                         evidence=evidence, attempt_id=attempt_id, pass_env=pass_env, ambient=dict(os.environ))
         system = "darwin" if sys.platform == "darwin" else "linux"
@@ -1182,9 +1193,36 @@ def main(argv: Optional[List[str]] = None) -> int:
             if target["kind"] == "pytest_files":  # establish ownership before claiming a subject start
                 owner = OwnedProcesses(service_dir, basetemp / ".owned.json")
                 env[OwnedProcesses.ENV] = str(owner.path)
+            original_command = command
+            audit_errors = []
+            audit_evidence = evidence / "import-audit"
+            trace_file = evidence / "import-audit.trace"
+            if witness_enabled:
+                try:
+                    if venv is None:
+                        raise ValueError("target has no Python venv")
+                    audit_names = audit.mapping(checkout)
+                    audit.install(venv, audit_evidence, audit_names)
+                    (evidence / "import-audit-map.json").write_text(json.dumps(sorted(audit_names)) + "\n")
+                    if sys.platform.startswith("linux"):
+                        tracer = shutil.which("strace")
+                        if not tracer:
+                            raise ValueError("strace is unavailable")
+                        command = [tracer, "-f", "--seccomp-bpf", "-e", "trace=execve,execveat",
+                                   "-s", "4096", "-v", "-qq", "-o", str(trace_file), *command]
+                except (OSError, ValueError, KeyError) as exc:
+                    audit_errors.append("observer setup: " + str(exc))
+                    if args.witness:
+                        raise SetupFailure([fail("witness", audit_errors[-1])]) from exc
             writer.emit("subject_started", command_kind=target["kind"], argv_digest=ga.digest_of(command), timeout_s=timeout_s)
             t_start = time.monotonic()
-            proc = subprocess.Popen(command, cwd=str(results["cwd"]), env=env, start_new_session=True, umask=child_umask)
+            try:
+                proc = subprocess.Popen(command, cwd=str(results["cwd"]), env=env, start_new_session=True, umask=child_umask)
+            except OSError as exc:
+                if not args.witness_report_only or command == original_command:
+                    raise
+                audit_errors.append("observer launch: " + type(exc).__name__)
+                proc = subprocess.Popen(original_command, cwd=str(results["cwd"]), env=env, start_new_session=True, umask=child_umask)
             timed_out = False
             try:
                 proc.wait(timeout=results.get("wall_s", timeout_s + config["reserve_s"]))
@@ -1200,6 +1238,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             outcome, ff, more = results["classify"](proc.returncode, timed_out)
             state.update(outcome=outcome, first_failure=ff)
             state["secondary"].update(more)
+            if witness_enabled:
+                try:
+                    if audit_evidence.exists():
+                        audit_errors.extend(audit.verdict(audit_evidence))
+                        if sys.platform.startswith("linux"):
+                            audit_errors.extend(audit.trace_verdict(trace_file, audit_evidence, venv))
+                    else:
+                        audit_errors.append("missing observer evidence")
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    audit_errors.append("observer verdict: " + str(exc))
+                result = {"status": "fail" if audit_errors else "pass", "errors": audit_errors}
+                (evidence / "import-audit-verdict.json").write_text(json.dumps(result, indent=2) + "\n")
+                state["secondary"]["import_audit"] = result
+                summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                if summary:
+                    try:
+                        with open(summary, "a", encoding="utf-8") as stream:
+                            stream.write("Import witness: **%s** (%d findings).\n" % (result["status"], len(audit_errors)))
+                    except OSError as exc:
+                        state["secondary"]["import_audit_summary"] = type(exc).__name__
+                if audit_errors and args.witness and outcome == "pass":
+                    state.update(outcome="product_failure", first_failure={"stage": "subject", "code": "import_witness"})
             state["extra"] = {"subject_elapsed_s": round(time.monotonic() - t_start, 3), "returncode": proc.returncode}
             if outcome == "pass" and state["secondary"].get("cleanup") == "failed":
                 state["outcome"] = "cleanup_failure"
@@ -1266,6 +1326,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     pass
                 except OSError:
                     state["secondary"]["cleanup"] = "failed"
+        if witness_prepared is not None and state["secondary"].get("cleanup") != "failed":
+            shutil.rmtree(witness_prepared, ignore_errors=True)
         if state["secondary"].get("cleanup") == "failed" and state["outcome"] == "pass":
             state["outcome"] = "cleanup_failure"
         if instruction_input is not None:
