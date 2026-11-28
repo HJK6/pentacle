@@ -540,15 +540,16 @@ try {
     }
     if (!msg || typeof msg.request_id !== 'string') return false;
     const type = String(msg.type || '');
+    const pending = this._pending.get(msg.request_id);
     // `close` replies with `close.already_closed` (success) or an honest
     // `close.failed` (row left open); both must settle the pending promise.
     const isSendReceipt = type === 'send.result' || type === 'send.indeterminate';
-    const isOk = type.endsWith('.ok') || type.endsWith('.already_closed') || isSendReceipt;
+    const isOk = type.endsWith('.ok') || type.endsWith('.already_closed') || isSendReceipt
+      || (type === 'work_lanes.show.delta' && pending?.prefix === 'work_lanes.show');
     const isError = type.endsWith('.error') || type.endsWith('.failed');
     if (!isOk && !isError) return false;
     const upload = this._uploadRefusals?.get(msg.request_id);
     if (isError && upload) upload.error = msg;
-    const pending = this._pending.get(msg.request_id);
     if (!pending) return false;
     if (pending.prefix === 'send.receipt.get' && !['send.receipt.get.ok', 'send.receipt.get.error'].includes(type)) {
       if (isSendReceipt) { this._forwardFrame(msg); return true; }

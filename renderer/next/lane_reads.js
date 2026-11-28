@@ -6,6 +6,7 @@ const CANCELLED = Symbol('cancelled lane read');
 // Presence and worked time are outside detail_revision, so without a new
 // revision a held or failed read is read again only once it is this old.
 const SETTLED_REFRESH_MS = 10 * 60 * 1000;
+const INVENTORY_WAIT_MS = 5000;
 // Mirrors the daemon's detail_member_keys; its delta fixture pins this set.
 const DETAIL_ONLY = new Set(['blockers_text', 'blocked_line', 'checkpoint_state', 'checkpoint_deficiencies', 'checkpoint_revision',
   'checkpoint_policy_revision', 'checkpoint_changed_at', 'checkpoint_first_observed_at', 'goal_text', 'goal_text_truncated',
@@ -73,6 +74,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
         version: laneFor(laneId)?.version ?? null,
         fingerprint: laneFingerprint(laneFor(laneId)),
         waitingReply: null,
+        waitingTimer: null,
         startedRevision: null,
         revisionRestarts: 0,
         token: 0,
@@ -133,9 +135,15 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     waiter.resolve(stateFor(entry));
   }
 
+  function clearWaiting(entry) {
+    if (entry.waitingTimer !== null) clearTimeout(entry.waitingTimer);
+    entry.waitingTimer = null;
+    entry.waitingReply = null;
+  }
+
   function fail(entry, error) {
     entry.token += 1;
-    entry.waitingReply = null;
+    clearWaiting(entry);
     if (!currentReply(entry)) {
       entry.reply = null;
       entry.detailRevision = null;
@@ -152,7 +160,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     entry.detailRevision = revision;
     entry.baseReply = reply;
     entry.settledAt = now();
-    entry.waitingReply = null;
+    clearWaiting(entry);
     entry.status = 'held';
     entry.error = null;
     entry.revisionRestarts = 0;
@@ -242,10 +250,11 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     }
     const events = [], eventIds = new Set();
     for (const event of [...base.events, ...delta.events]) {
-      if (!event || typeof event.event_id !== 'string') return null;
-      if (eventIds.has(event.event_id)) continue;
+      if (!event || typeof event.event_id !== 'string' || eventIds.has(event.event_id)) return null;
       eventIds.add(event.event_id); events.push(event);
     }
+    const eventWindow = events.slice(-100);
+    if (eventWindow.length !== Math.min(delta.events_total, 100)) return null;
     const { base_cursor, member_ids, live, lane_id, ...rest } = delta;
     const next = preview && delta.member_ids.length > 1 ? pageIds[0] : null;
     const positions = preview ? Object.fromEntries(pageIds.filter(id => Object.hasOwn(delta.explicit_member_positions || {}, id))
@@ -254,7 +263,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       members, members_total: delta.member_ids.length, members_next: next, explicit_member_positions: positions,
       projection: { ...delta.projection, members: members.map(member => Object.fromEntries(
         Object.entries(member).filter(([key]) => !DETAIL_ONLY.has(key)))), members_total: delta.member_ids.length, members_next: next },
-      events: events.slice(-100) };
+      events: eventWindow };
   }
 
   async function readGoals(entry, token) {
@@ -268,9 +277,17 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     if (token !== entry.token) return CANCELLED;
     let usedFallback = false;
     if (reply?.type === 'work_lanes.show.delta') {
-      const merged = mergeDelta(entry.baseReply, reply, entry.laneId, true);
+      if (options.changedAfter === undefined) throw protocolError();
+      let merged = mergeDelta(entry.baseReply, reply, entry.laneId, true);
+      if (merged) {
+        try { validateReply(merged, entry.laneId); validatePage(merged, entry.laneId, null); }
+        catch { merged = null; }
+      }
       if (merged) reply = merged;
-      else { usedFallback = true; reply = await show(entry.laneId, { membersLimit: 1 }); }
+      else {
+        usedFallback = true; reply = await show(entry.laneId, { membersLimit: 1 });
+        if (reply?.type !== 'work_lanes.show.ok') throw protocolError();
+      }
       if (token !== entry.token) return CANCELLED;
     }
     if (!usedFallback && options.changedAfter !== undefined && typeof reply?.cursor !== 'string') entry.deltaUnsupported = true;
@@ -304,12 +321,12 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       const reply = await show(entry.laneId, options);
       if (token !== entry.token) return CANCELLED;
       if (reply?.type === 'work_lanes.show.delta') {
+        if (!conditional || after) throw protocolError();
         const merged = mergeDelta(entry.baseReply, reply, entry.laneId);
         if (merged) {
           try { validatePage(merged, entry.laneId, entry.kind === 'goal' ? entry.goalId : null); return merged; }
           catch { /* A malformed delta gets one unconditional full read. */ }
         }
-        if (!conditional || after) throw protocolError();
         conditional = false;
         continue;
       }
@@ -377,7 +394,13 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       } else {
         // A hash has no ordering. Keep the checked reply hidden until a frame
         // for its exact revision arrives or another frame supersedes it.
-        entry.waitingReply = { reply, revision };
+        clearWaiting(entry);
+        const waiting = { reply, revision, version: reply.lane?.version ?? null };
+        entry.waitingReply = waiting;
+        entry.waitingTimer = setTimeout(() => {
+          if (entry.waitingReply === waiting) fail(entry, protocolError('Lane detail did not match inventory'));
+        }, INVENTORY_WAIT_MS);
+        entry.waitingTimer.unref?.();
         entry.status = 'loading';
         entry.error = null;
         emit();
@@ -396,7 +419,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       entry.reply = null;
       entry.detailRevision = null;
       entry.error = null;
-      entry.waitingReply = null;
+      clearWaiting(entry);
       settleWaiter(entry);
       emit();
       return Promise.resolve(stateFor(entry));
@@ -406,7 +429,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     entry.revision = laneRevision(lane);
     entry.version = lane.version ?? null;
     entry.fingerprint = laneFingerprint(lane);
-    entry.waitingReply = null;
+    clearWaiting(entry);
     if (resetRestarts) entry.revisionRestarts = 0;
     if (!preserveReply || entry.detailRevision !== entry.revision) {
       entry.reply = null;
@@ -453,7 +476,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
           entry.fingerprint = null;
           entry.reply = null;
           entry.detailRevision = null;
-          entry.waitingReply = null;
+          clearWaiting(entry);
           entry.status = 'idle';
           entry.error = null;
           entry.revisionRestarts = 0;
@@ -490,7 +513,8 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
 
       if (entry.waitingReply) {
         if (entry.waitingReply.revision === nextRevision) {
-          hold(entry, entry.waitingReply.reply, entry.waitingReply.revision);
+          if (entry.waitingReply.version === nextVersion) hold(entry, entry.waitingReply.reply, entry.waitingReply.revision);
+          else restart(entry, { preserveReply: false });
           continue;
         }
         if (oldRevision === nextRevision && oldVersion === nextVersion) continue;

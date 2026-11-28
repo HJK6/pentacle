@@ -85,13 +85,102 @@ test('a matching cursor delta reconstructs the full detail after add remove reor
 });
 
 test('a mismatched delta cursor is discarded and triggers exactly one full read', async () => {
-  const calls=[]; const first={...reply(),cursor:'cursor_a',events:[]};
+  const calls=[]; const first={...reply(),cursor:'cursor_a',events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
   const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options); return calls.length===1 ? first : calls.length===2
-    ? {type:'work_lanes.show.delta',base_cursor:'wrong',cursor:'cursor_b',detail_revision:REV_B} : reply({revision:REV_B});}});
+    ? {type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'wrong',cursor:'cursor_b',detail_revision:REV_B,
+      lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[],members:[],live:{},events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}}
+    : reply({revision:REV_B});}});
   reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
   reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls.length,3); assert.equal(reads.getRead(LANE_ID,'members').detailRevision,REV_B);
   assert.equal(calls[2].changedAfter,undefined,'fallback is an unconditional full read');
+});
+
+test('a successful reply for an unseen revision times out and settles all joined callers', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const reads=createLaneReads({show:async()=>reply({revision:REV_B})});
+  reads.updateInventory(inventory(lane(REV_A)));
+  const first=reads.requestGoals(LANE_ID), joined=reads.requestGoals(LANE_ID);
+  let settled=false; first.then(()=>{settled=true;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reads.getRead(LANE_ID,'goals').status,'loading');
+  t.mock.timers.tick(5000);
+  await Promise.resolve(); assert.equal(settled,true,'the waiting promise settles within the bound');
+  const [a,b]=await Promise.all([first,joined]);
+  assert.equal(a.status,'failed'); assert.equal(b.status,'failed');
+});
+
+test('a waiting reply still settles if a hidden inventory update invalidates its token', async t => {
+  t.mock.timers.enable({apis:['setTimeout']}); const doc=visibilityDocument();
+  const reads=createLaneReads({document:doc,show:async()=>reply({revision:REV_B})});
+  reads.updateInventory(inventory(lane(REV_A))); const pending=reads.requestGoals(LANE_ID);
+  let settled=false; pending.then(()=>{settled=true;}); await new Promise(resolve=>setImmediate(resolve));
+  doc.set('hidden'); reads.updateInventory(inventory(lane(REV_B))); t.mock.timers.tick(5000);
+  await Promise.resolve(); assert.equal(settled,true,'hidden invalidation must not strand the existing waiter');
+  assert.equal((await pending).status,'failed');
+});
+
+test('a waiting reply at an old version is not promoted by a newer inventory version', async () => {
+  let calls=0;
+  const reads=createLaneReads({show:async()=>({...reply({revision:REV_B}),lane:{lane_id:LANE_ID,version:++calls===1?2:3}})});
+  reads.updateInventory(inventory(lane(REV_A,{version:1}))); const pending=reads.requestGoals(LANE_ID);
+  await new Promise(resolve=>setImmediate(resolve));
+  reads.updateInventory(inventory(lane(REV_B,{version:3}))); await pending;
+  assert.equal(calls,2); assert.equal(reads.getRead(LANE_ID,'goals').reply.lane.version,3);
+});
+
+test('a malformed goal delta recovers with one full reply, never another delta', async () => {
+  const calls=[]; const first={...reply(),cursor:'cursor_a',events:[],events_total:0};
+  const malformed={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_A,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:-1},member_ids:[],members:[],live:{},events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?malformed:reply();}});
+  reads.updateInventory(inventory(lane(REV_A,{version:1}))); await reads.requestGoals(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_A,{version:2}))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3); assert.equal(calls[2].changedAfter,undefined);
+  assert.equal(reads.getRead(LANE_ID,'goals').status,'held');
+});
+
+test('an unconditional recovery request must reject a delta even with a matching base', async () => {
+  const calls=[]; const first={...reply(),cursor:'cursor_a',events:[],events_total:0};
+  const valid={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_B,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[],members:[],live:{},events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?{...valid,base_cursor:'wrong'}:valid;}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3); assert.equal(calls[2].changedAfter,undefined);
+  assert.equal(reads.getRead(LANE_ID,'members').status,'failed');
+});
+
+test('goal-preview recovery rejects a delta where a full reply is required', async () => {
+  const calls=[], first={...reply(),cursor:'cursor_a',events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
+  const valid={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_A,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[],members:[],live:{},events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?{...valid,base_cursor:'wrong'}:valid;}});
+  reads.updateInventory(inventory(lane(REV_A,{version:1}))); await reads.requestGoals(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_A,{version:2}))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3); assert.equal(calls[2].changedAfter,undefined);
+  assert.equal(reads.getRead(LANE_ID,'goals').status,'failed');
+});
+
+test('overlapping event IDs force a complete fallback even when totals balance', async () => {
+  const calls=[], first={...reply(),cursor:'cursor_a',events:[{event_id:'event_a'}],events_total:1};
+  const bad={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_B,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[],members:[],live:{},events:[{event_id:'event_a'}],events_total:2,updates:[],work_index:{},explicit_member_positions:{}};
+  const full={...reply({revision:REV_B}),events:[{event_id:'event_a'},{event_id:'event_b'}],events_total:2};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?bad:full;}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3); assert.deepEqual(reads.getRead(LANE_ID,'members').reply.events,full.events);
+});
+
+test('duplicate IDs within a delta force a complete fallback', async () => {
+  const calls=[], first={...reply(),cursor:'cursor_a',events:[],events_total:0};
+  const bad={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_B,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[],members:[],live:{},events:[{event_id:'event_b'},{event_id:'event_b'}],events_total:2,updates:[],work_index:{},explicit_member_positions:{}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?bad:reply({revision:REV_B});}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3); assert.equal(reads.getRead(LANE_ID,'members').status,'held');
 });
 
 test('a delta missing a live field falls back to a complete read', async () => {
