@@ -396,7 +396,7 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
         server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, env._broadcast, refresh_min_s=0)
         auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
-        await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth})
+        initial = await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth, "changed_after": ""})
         await server.work_lanes.emit_if_changed()
         assert any("get_work_lane" in name for name in seen[env.store.read_diag])
         assert any("work_lane_snapshot" in name for name in seen[env.store.read_diag])
@@ -418,7 +418,7 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
             for _ in range(4):
                 waiting.append(await queue_read(env.store, lambda conn: None))
             with pytest.raises(VerbError, match="Lane details are busy; retry") as exc:
-                await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth})
+                await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth, "changed_after": initial["cursor"]})
             assert exc.value.code == "work_lanes_busy"
             assert exc.value.extra == {"retryable": True, "action_committed": False}
             assert await env.store.get_work_lane(lid) and await server.work_lanes.current() and await server.work_lanes.list()
@@ -654,4 +654,71 @@ def test_conditional_show_equivalence_and_shared_fixture(tmp_path):
         evidence = os.environ.get("PENTACLE_GATE_EVIDENCE_DIR")
         if evidence:
             (Path(evidence) / "delta-frames.json").write_text(json.dumps(fixture, indent=2, sort_keys=True) + "\n")
+    run(body)
+
+
+def test_conditional_show_fallbacks_and_validation(monkeypatch):
+    import server as server_module
+    async def body(env):
+        lane = (await env.adopt(key="stream:delta-fallback", members=["spec_demo__a", "spec_demo__b"]))["lane"]
+        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        await sessions.refresh()
+        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        msg = {"lane_id": lane["lane_id"], "_auth_context": {"operator_authenticated": True,
+                                                               "operator_principal": "operator:fixture"}}
+        old = await server._on_work_lanes_show(msg)
+        assert "cursor" not in old
+        initial = await server._on_work_lanes_show({**msg, "changed_after": ""})
+        assert {k: v for k, v in initial.items() if k != "cursor"} == old
+        assert (await server._on_work_lanes_show({**msg, "changed_after": "f" * 64}))["type"] == "work_lanes.show.ok"
+        paged = await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"],
+                                                   "members_after": "spec_demo__a"})
+        assert paged["type"] == "work_lanes.show.ok" and paged["members"][0]["spec_id"] == "spec_demo__b"
+        again = await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"]})
+        assert again["type"] == "work_lanes.show.delta" and again["members"] == []
+        assert (await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"],
+                                                   "events_after": "unknown"}))["type"] == "work_lanes.show.ok"
+        monkeypatch.setattr(server_module, "WS_MAX_SIZE", 1)
+        assert (await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
+        for invalid in ({"changed_after": "bad"}, {"changed_after": 5}, {"events_after": ""}, {"events_after": 5}):
+            with pytest.raises(VerbError):
+                await server._on_work_lanes_show({**msg, **invalid})
+        restarted = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        restarted.work_lanes = WorkLanesInventory(env.store, sessions, restarted.broadcast)
+        assert (await restarted._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
+    run(body)
+
+
+def test_conditional_show_350_member_size_sample():
+    import os
+    async def body(env):
+        members = [f"spec_demo__item{i:03}" for i in range(350)]
+        lane = (await env.adopt(key="stream:delta-size", members=members))["lane"]
+        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        await sessions.refresh()
+        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        msg = {"lane_id": lane["lane_id"], "_auth_context": {"operator_authenticated": True,
+                                                               "operator_principal": "operator:fixture"}}
+        initial = await server._on_work_lanes_show({**msg, "changed_after": ""})
+        await sessions.open("host-a", "delta-size-worker", provider="shell", role="worker", no_watch=True,
+                            parent_stream_id=FD, assigned_spec_id=members[-1], spec_ids=[members[-1]])
+        await sessions.refresh()
+        delta = await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"]})
+        assert delta["type"] == "work_lanes.show.delta" and len(delta["member_ids"]) == 350
+        assert [m["spec_id"] for m in delta["members"]] == [members[-1]]
+        request, pages = msg, []
+        while True:
+            page = await server._on_work_lanes_show(request)
+            pages.append(page)
+            if page["members_next"] is None:
+                break
+            request = {**msg, "members_after": page["members_next"]}
+        assert len(pages) == 11
+        sample = {"members": 350, "pages": 11, "delta_bytes": len(json.dumps(delta).encode()),
+                  "full_pages_bytes": sum(len(json.dumps(p).encode()) for p in pages), "delta": delta}
+        assert sample["delta_bytes"] < sample["full_pages_bytes"]
+        if os.environ.get("PENTACLE_GATE_EVIDENCE_DIR"):
+            (Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"]) / "size-sample.json").write_text(json.dumps(sample, indent=2) + "\n")
     run(body)

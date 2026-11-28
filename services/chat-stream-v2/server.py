@@ -5474,13 +5474,14 @@ class Server:
             options = dict(members_limit=msg.get("members_limit", 32), members_after=msg.get("members_after"),
                            goal_filter=msg.get("goal_id"), sessions_by_stream=open_sessions, questions_by_spec=questions)
             full = page_lane_detail(shown, projected, **options)
-            if "changed_after" not in msg:
-                return full
-            after, event_after = msg["changed_after"], msg.get("events_after")
-            if not isinstance(after, str) or (after and not re.fullmatch(r"[0-9a-f]{64}", after)):
-                raise ValueError("work_lane_changed_after_invalid")
+            event_after = msg.get("events_after")
             if event_after is not None and (not isinstance(event_after, str) or not event_after):
                 raise ValueError("work_lane_events_after_invalid")
+            if "changed_after" not in msg:
+                return full
+            after = msg["changed_after"]
+            if not isinstance(after, str) or (after and not re.fullmatch(r"[0-9a-f]{64}", after)):
+                raise ValueError("work_lane_changed_after_invalid")
             all_options = {**options, "members_after": None, "goal_filter": None, "_all_members": True}
             all_rows = page_lane_detail(shown, projected, **all_options)
             live_fields = ("worked", "status_behind", "lead_seat", "open_questions")
@@ -5511,6 +5512,7 @@ class Server:
                 events = full["events"]
             goal = msg.get("goal_id")
             members = [member for member in all_rows["members"] if goal is None or member.get("goal_id") == goal]
+            selected_ids = {member["spec_id"] for member in members}
             delta = {"type": "work_lanes.show.delta", "lane_id": lane_id, "base_cursor": after, "cursor": cursor,
                      "detail_revision": full["detail_revision"], "lane": lane_header,
                      "projection": {k: v for k, v in full["projection"].items() if k not in {"members", "members_total", "members_next"}},
@@ -5518,7 +5520,7 @@ class Server:
                      "members": [member for member in members if prior.get(member["spec_id"]) != hashes[member["spec_id"]]],
                      "live": {member["spec_id"]: {k: member.get(k) for k in live_fields} for member in members},
                      "explicit_member_positions": {k: v for k, v in all_rows["explicit_member_positions"].items()
-                                                   if k in {member["spec_id"] for member in members}},
+                                                   if k in selected_ids},
                      "updates": full["updates"], "work_index": full["work_index"],
                      "events": events, "events_total": full["events_total"]}
             size_frame = {**delta, **({"request_id": msg["request_id"]} if "request_id" in msg else {})}
