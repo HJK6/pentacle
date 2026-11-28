@@ -582,7 +582,7 @@ class WorkLanesInventory:
                 self._emit_dirty = True
                 if reconcile and not reconciled: self._dirty = True
                 log.warning("work lanes refresh busy; retrying")
-                await asyncio.sleep(max(self.refresh_min_s, BUSY_RETRY_BACKOFF_S))
+                self._last_pass = time.monotonic() + max(0.0, BUSY_RETRY_BACKOFF_S - self.refresh_min_s)
             except Exception:  # noqa: BLE001 - a lane refresh must not break session paths
                 log.exception("work lanes refresh failed")
             finally:
