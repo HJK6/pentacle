@@ -47,7 +47,7 @@ async function run() {
       const original = window.setInterval;
       window.setInterval = (fn, ms, ...args) => original(fn, ms === 600000 ? 100 : ms, ...args);
     }` });
-    await page.send('Page.navigate', { url: web.url });
+    await page.send('Page.navigate', { url: new URL('/legacy/', web.url).href });
     const attach = async () => {
       await page.waitFor(`document.querySelector('.session-item[data-stream-id="${targetId}"]')`, { timeoutMs: 15000 });
       await page.click(`.session-item[data-stream-id="${targetId}"]`);

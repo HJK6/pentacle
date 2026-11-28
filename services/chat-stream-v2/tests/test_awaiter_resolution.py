@@ -47,7 +47,6 @@ async def _wait_for_registered(store: Store, stream_id: str, msg_id: int) -> dic
         row = await store.get_awaiter_result(stream_id, msg_id)
         if row is not None:
             return row
-        await asyncio.sleep(0)
     raise AssertionError("await row was not registered")
 
 
@@ -72,6 +71,100 @@ def test_confirmed_close_resolves_parked_awaiter_and_persists_result() -> None:
             assert durable["resolved_at"]
         finally:
             store.stop()
+
+    asyncio.run(go())
+
+
+def test_one_close_commit_wakes_sweep_before_inventory_callback_returns(monkeypatch) -> None:
+    async def go() -> None:
+        store, sessions, ledger = await _state()
+        tasks = []
+        boot_done = asyncio.Event()
+        close_committed = asyncio.Event()
+        release_inventory = asyncio.Event()
+
+        class BlockInventory:
+            async def emit_if_changed(self, *, immediate: bool) -> None:
+                close_committed.set()
+                await release_inventory.wait()
+
+        try:
+            child = await _open_child(sessions)
+            stream_id = child["stream_id"]
+            sessions.set_inventory_emitter(BlockInventory())
+            job = AwaiterResolutionJob(ledger, AwaiterResolutionConfig(interval_s=3600))
+            original_sweep = job.sweep_once
+
+            async def observe_sweep():
+                result = await original_sweep()
+                boot_done.set()
+                return result
+
+            monkeypatch.setattr(job, "sweep_once", observe_sweep)
+            tasks.append(asyncio.create_task(job.run_forever()))
+            await asyncio.wait_for(boot_done.wait(), timeout=5)
+            waiter = asyncio.create_task(ledger.await_report({
+                "stream_id": stream_id, "msg_id": 16, "timeout": 30,
+            }))
+            tasks.append(waiter)
+            assert (await _wait_for_registered(store, stream_id, 16))["outcome"] == "pending"
+
+            close = asyncio.create_task(sessions.mark_closed(HOST, "worker"))
+            tasks.append(close)
+            await asyncio.wait_for(close_committed.wait(), timeout=5)
+            try:
+                reply = await asyncio.wait_for(asyncio.shield(waiter), timeout=5)
+            except TimeoutError:
+                raise AssertionError("one close commit did not wake the recovery sweep") from None
+            assert reply["type"] == "await_report.closed_without_report"
+            assert reply["result"]["reason"] == "terminal_session_without_report"
+            assert (await store.get_awaiter_result(stream_id, 16))["outcome"] == "closed_without_report"
+            assert not close.done()
+        finally:
+            release_inventory.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_commit_wake_preserves_work_during_pass_and_future_deadline(monkeypatch) -> None:
+    import commit_wake
+
+    async def go() -> None:
+        wake = commit_wake.CommitWake()
+        release_pass = asyncio.Event()
+        next_pass = asyncio.Event()
+        deadline = 10**12
+        armed = asyncio.get_running_loop().create_future()
+
+        def observe_timeout(when):
+            armed.set_result(when)
+            return asyncio.timeout_at(when)
+
+        monkeypatch.setattr(commit_wake, "timeout_at", observe_timeout)
+
+        async def run():
+            await release_pass.wait()
+            await wake.wait(float("inf"))
+            next_pass.set()
+            await wake.wait(float("inf"))
+
+        async with asyncio.timeout(5):
+            await wake.wait(float("inf"))
+            job = asyncio.create_task(run())
+            try:
+                wake.schedule_at(deadline + 1)
+                wake.schedule_at(deadline)
+                wake.wake()
+                release_pass.set()
+                await next_pass.wait()
+                assert await armed == deadline
+            finally:
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
 
     asyncio.run(go())
 

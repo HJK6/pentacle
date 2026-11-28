@@ -51,6 +51,71 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+function visibilityDocument() {
+  let listener;
+  return { visibilityState: 'visible', addEventListener(name, fn) { if (name === 'visibilitychange') listener = fn; },
+    set(state) { this.visibilityState = state; listener?.(); } };
+}
+
+test('hidden inventory revision waits until visible, then reads once only if due', async () => {
+  const doc = visibilityDocument(); let revision = REV_A, calls = 0, clock = 0;
+  const reads = createLaneReads({ document: doc, now: () => clock, show: async () => { calls++; return reply({revision}); } });
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  doc.set('hidden'); revision = REV_B; reads.updateInventory(inventory(lane(REV_B)));
+  assert.equal(calls, 1, 'hidden revision changes do not issue a show');
+  doc.set('visible'); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2, 'one due refresh on becoming visible');
+  assert.equal(reads.getRead(LANE_ID, 'members').detailRevision, REV_B);
+  doc.set('hidden'); doc.set('visible'); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2, 'a visibility flip alone does not refresh');
+  clock += 600001; doc.set('hidden'); doc.set('visible'); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 3, 'a result older than ten minutes refreshes once');
+});
+
+test('a paged lane read pauses its next page while hidden and resumes its original waiter', async () => {
+  const doc = visibilityDocument(), first = deferred(), calls=[];
+  const members = Array.from({length: 33}, (_, i) => member(`spec_fixture__${String(i).padStart(2,'0')}`));
+  const reads = createLaneReads({ document: doc, show: (_lane, options) => {
+    calls.push(options); return calls.length === 1 ? first.promise : Promise.resolve(reply({members:members.slice(32),total:33}));
+  }});
+  reads.updateInventory(inventory(lane()));
+  const waiting=reads.requestMembers(LANE_ID), joined=reads.requestMembers(LANE_ID);
+  doc.set('hidden'); first.resolve(reply({members:members.slice(0,32),total:33,next:members[31].spec_id}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length,1,'no next page while hidden');
+  doc.set('visible'); const [result, shared] = await Promise.all([waiting,joined]);
+  assert.equal(calls.length,2); assert.equal(result.status,'held'); assert.deepEqual(shared,result);
+});
+
+test('new hidden demand waits and a rapid re-hide cannot release a paused page', async () => {
+  const doc=visibilityDocument(), calls=[];
+  const members=Array.from({length:33},(_,i)=>member(`spec_fixture__${String(i).padStart(2,'0')}`));
+  const reads=createLaneReads({document:doc,show:async (_lane, options)=>{
+    calls.push(options); return options.membersAfter ? reply({members:members.slice(32),total:33})
+      : reply({members:members.slice(0,32),total:33,next:members[31].spec_id});
+  }});
+  reads.updateInventory(inventory(lane())); doc.set('hidden');
+  const waiting=reads.requestMembers(LANE_ID);
+  assert.equal(calls.length,0,'new demand is deferred while hidden');
+  doc.set('visible'); doc.set('hidden'); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,1,'the next page stays paused after a rapid re-hide');
+  doc.set('visible'); doc.set('hidden'); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,1,'a second rapid re-hide does not release the paused page');
+  doc.set('visible'); assert.equal((await waiting).status,'held'); assert.equal(calls.length,2);
+});
+
+test('hidden revision change preserves joined waiters and refreshes only the current revision', async () => {
+  const doc=visibilityDocument(), first=deferred(); let calls=0;
+  const reads=createLaneReads({document:doc,show:()=>++calls===1 ? first.promise : Promise.resolve(reply({revision:REV_B}))});
+  reads.updateInventory(inventory(lane()));
+  const waiting=reads.requestMembers(LANE_ID), joined=reads.requestMembers(LANE_ID);
+  doc.set('hidden'); reads.updateInventory(inventory(lane(REV_B)));
+  first.resolve(reply()); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,1,'changed revision does not restart while hidden');
+  doc.set('visible'); const [result, shared]=await Promise.all([waiting,joined]);
+  assert.equal(calls,2); assert.equal(result.detailRevision,REV_B); assert.deepEqual(shared,result);
+});
+
 test('goals read requests one member and accepts only a complete identified projection', async () => {
   const goals = Array.from({ length: 11 }, (_, i) => ({ goal_id: `goal_${i}`, title: `Goal ${i}` }));
   const calls = [];

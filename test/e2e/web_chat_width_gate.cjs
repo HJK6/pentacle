@@ -65,7 +65,7 @@ async function run() {
       executablePath: process.env.PENTACLE_TEST_BROWSER || process.env.PENTACLE_CHROME, args: headlessChromeArgs(['--no-sandbox'], { playwright: true }) });
     const context = await browser.newContext({ viewport: { width: 1800, height: 1000 } });
     const page = await context.newPage();
-    await page.goto(web.url);
+    await page.goto(new URL('/legacy/', web.url).href);
     // Terminal transport is the disposable counterpart; the chat UI is unmodified.
     await page.evaluate(() => { window.cc.createPty = async () => '%width-disposable'; window.cc.resizePty = () => {}; });
     await page.locator('.session-item[data-stream-id="mock-host:live"]').click();
@@ -105,7 +105,7 @@ async function run() {
     const popout = await context.newPage();
     const binding = { stream_id: 'mock-host:assistant', host: 'mock-host', desktop_host: 'mock-host',
       session_name: 'assistant', title: 'Disposable assistant' };
-    await popout.goto(`${web.url}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(binding))}`);
+    await popout.goto(`${new URL('/legacy/', web.url).href}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(binding))}`);
     await popout.waitForFunction(() => document.querySelector('#cell-0 .slot-chat-list')?.textContent.includes('Width popout history'));
     await check(popout, 'popout saved wide', 1000, true);
     fs.writeFileSync(path.join(out, 'verdict.json'), JSON.stringify({ status: 'PASS',

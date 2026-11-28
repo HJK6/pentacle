@@ -10,7 +10,7 @@ const entryRequire = createRequire(entry);
 const laneCore = require('../pentacle-chat-core/src/services/workLanes.ts');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function openShell(t, width = 1440, storedRail = null, storageUnavailable = false, configure = () => {}) {
+function openShell(t, width = 1440, storedRail = null, storageUnavailable = false, configure = () => {}, wire = null) {
   const dom = new JSDOM('<main id="app"></main>', { url: 'https://fixture.invalid/next/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
   t.after(() => window.close());
@@ -86,6 +86,7 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     chatClose: async (...args) => { calls.push(['close', ...args]); return {ok: true}; },
     getBuild: async () => window.servedBuild || null, reloadApp: () => calls.push(['reload']),
   };
+  if (wire) { rows.length = 0; Object.assign(window.cc, wire); }
   onData = (slot, data) => ptyData?.(slot, data);
   window.Function('require', fs.readFileSync(entry,'utf8'))(id => {
     if (id === '../web_cc') return { installWebCc() {} };
@@ -908,4 +909,62 @@ test('a newer build on the host adds one rail control that reloads, and only whi
   await look();
   assert.equal(s.$('.update-button'), null, 'a host rolled back to this build withdraws it');
   assert.equal(names().length, 7);
+});
+
+
+test('real bridge mismatch reaches open and late tabs and clears after compatible handshake', async t => {
+  const { EventEmitter } = require('node:events');
+  const Module = require('node:module');
+  const { createCcHandlers, createCollector } = require('../main/cc_handlers');
+  const { createWsBridge } = require('../server/ws_bridge');
+  class Socket extends EventEmitter {
+    static OPEN = 1; static instances = [];
+    constructor() { super(); this.readyState = 1; this.sent = []; Socket.instances.push(this); }
+    send(raw) { this.sent.push(JSON.parse(raw)); }
+    terminate() { this.readyState = 3; }
+    ping() {}
+  }
+  const clientPath = require.resolve('../main/chat_stream_client');
+  delete require.cache[clientPath];
+  const original = Module._load;
+  Module._load = function(name, parent, isMain) { return name === 'ws' ? Socket : original.call(this, name, parent, isMain); };
+  let client;
+  try { client = require(clientPath); } finally { Module._load = original; }
+  client._readToken = () => '';
+  t.after(() => client.destroy());
+  const CONFIG = { chatStream: { url: 'fixture' } };
+  const collector = createCollector();
+  const stop = createCcHandlers({ CONFIG, chatStreamClient:client }).register(collector);
+  t.after(() => stop());
+  const bridge = createWsBridge({table:collector.table});
+  const hostSource = fs.readFileSync(require.resolve('../server/index'), 'utf8');
+  const start = hostSource.indexOf('  if (CONFIG.chatStream?.url) {');
+  const end = hostSource.indexOf('\n  }', start);
+  assert.ok(start >= 0 && end > start);
+  Function('CONFIG', 'chatStreamClient', 'bridge', hostSource.slice(start, end + 4))(CONFIG, client, bridge);
+  const tab = () => {
+    let listener = () => {};
+    const receiver = { send(raw) { const message = JSON.parse(raw); if (message.event === 'chat-stream:frame') listener(message.args[0]); } };
+    bridge.addSocket(receiver);
+    const wire = { getChatStreamState: async () => collector.table['chat-stream:get-state'].handler(), onChatStreamFrame(fn) { listener = fn; } };
+    return openShell(t, 390, null, false, () => {}, wire);
+  };
+  const first = tab(); await flush();
+  for (const [version, copy] of [
+    [3, 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.'],
+    [1, 'Your Pentacle daemon is too old for this desktop. Update the daemon.'],
+  ]) {
+    let socket = Socket.instances.at(-1); socket.emit('open');
+    socket.emit('message', JSON.stringify({type:'welcome', min_protocol_version:version, max_protocol_version:version}));
+    assert.equal(socket.sent.length, 0);
+    assert.ok(first.window.document.body.textContent.includes(copy));
+    const late = tab(); await flush();
+    assert.ok(late.window.document.body.textContent.includes(copy));
+    client._connect(); socket = Socket.instances.at(-1); socket.emit('open');
+    socket.emit('message', JSON.stringify({type:'welcome', min_protocol_version:2, max_protocol_version:2}));
+    socket.emit('message', JSON.stringify({type:'snapshot', sessions:[], events:[]}));
+    assert.ok(!first.window.document.body.textContent.includes(copy));
+    assert.ok(!late.window.document.body.textContent.includes(copy));
+    client._connect();
+  }
 });

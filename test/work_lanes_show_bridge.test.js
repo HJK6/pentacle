@@ -5,6 +5,48 @@ const assert = require('node:assert/strict');
 const { createCcHandlers, createCollector } = require('../main/cc_handlers');
 const { buildCc } = require('../renderer/web_cc');
 
+test('lane-show summary counts activity and emits no identities once per minute', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const logs=[]; t.mock.method(console,'info',entry=>logs.push(entry));
+  let now=0, revision='a'.repeat(64), finish;
+  const lane='private_lane_fixture';
+  const detail=()=>({type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane},projection:{lane_id:lane}});
+  let fail=false;
+  const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision}]}}),
+    workLanesShow:()=>fail ? Promise.reject(new Error('failed')) : new Promise(resolve=>{finish=resolve;})};
+  const table={}; createCcHandlers({CONFIG:{},chatStreamClient:client,monotonicNow:()=>now}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler, first={sender:{}}, second={sender:{}};
+  const one=show(first,lane,{}), joined=show(first,lane,{}); finish(detail()); await Promise.all([one,joined]);
+  await show(first,lane,{});
+  revision='b'.repeat(64); const changed=show(first,lane,{}); finish(detail()); await changed;
+  now=1800000; const expired=show(first,lane,{}); finish(detail()); await expired;
+  const other=show(second,lane,{}); finish(detail()); await other;
+  fail=true; await assert.rejects(show(second,'private_missing_fixture',{}));
+  t.mock.timers.tick(60000);
+  const summary=logs.find(item=>item.event==='lane_show_summary');
+  assert.deepEqual(summary,{subsystem:'work_lanes',event:'lane_show_summary',calls:7,joins:1,reuse:1,
+    misses:{cold:2,revision_changed:1,expired:1,unknown_revision:1,error:1},senders:2,lanes:2});
+  assert.doesNotMatch(JSON.stringify(summary),/private_/);
+  t.mock.timers.tick(60000);
+  assert.equal(logs.filter(item=>item.event==='lane_show_summary').length,1,'idle windows are silent');
+});
+
+test('lane-show errors are counted even when a request outlives its starting window', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const logs=[]; t.mock.method(console,'info',entry=>logs.push(entry));
+  let reject;
+  const client={snapshot:()=>({work_lanes:{lanes:[]}}),workLanesShow:()=>new Promise((_,fail)=>{reject=fail;})};
+  const table={}; createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const pending=table['chat-stream:work-lanes-show'].handler({sender:{}},'lane',{});
+  t.mock.timers.tick(60000);
+  reject(new Error('offline')); await assert.rejects(pending,/offline/);
+  t.mock.timers.tick(60000);
+  const summaries=logs.filter(item=>item.event==='lane_show_summary');
+  assert.equal(summaries.length,2);
+  assert.equal(summaries[1].calls,0);
+  assert.equal(summaries[1].misses.error,1);
+});
+
 function fakeTransport(reply) {
   const calls = [];
   return {
@@ -190,7 +232,7 @@ test('old-tab replay through the real web bridge isolates stable sender objects'
   bridge.closeAll();
 });
 
-test('known replies expire five minutes after completion while in-flight calls keep joining', async t => {
+test('known replies expire thirty minutes after completion while in-flight calls keep joining', async t => {
   let now=0,calls=0,finish; t.mock.method(Date,'now',()=>now); const revision='a'.repeat(64);
   const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:'lane_fixture',detail_revision:revision}]}}),
     workLanesShow:()=>{calls++;return new Promise(resolve=>{finish=resolve;});}};
@@ -199,8 +241,8 @@ test('known replies expire five minutes after completion while in-flight calls k
   const first=show(event,'lane_fixture',{});now=600000;
   const joined=show(event,'lane_fixture',{});assert.equal(calls,1,'pending work remains joined even after five minutes');
   finish(detail);await Promise.all([first,joined]);
-  now+=299999;await show(event,'lane_fixture',{});assert.equal(calls,1);
-  now+=1;const refreshed=show(event,'lane_fixture',{});assert.equal(calls,2,'a five-minute-old completed reply is refreshed');
+  now+=1799999;const retained=show(event,'lane_fixture',{});assert.equal(calls,1,'reply remains reusable just before thirty minutes');await retained;
+  now+=1;const refreshed=show(event,'lane_fixture',{});assert.equal(calls,2,'a thirty-minute-old completed reply is refreshed');
   finish(detail);await refreshed;
 });
 
@@ -218,7 +260,7 @@ test('per-sender cache keeps only the 64 most recently used completed pages', as
 
 test('unknown-revision counter flushes trailing calls after one minute without more requests', async t => {
   t.mock.timers.enable({apis:['setTimeout']}); let now=100000; t.mock.method(Date,'now',()=>now);
-  const logs=[];t.mock.method(console,'info',(...args)=>logs.push(args));
+  const logs=[];t.mock.method(console,'info',(...args)=>{ if (args[0]?.event === 'unknown_revision_passthrough') logs.push(args); });
   const client={snapshot:()=>({work_lanes:{lanes:[]}}),workLanesShow:async()=>({type:'work_lanes.show.ok'})};
   const table={};createCcHandlers({CONFIG:{},chatStreamClient:client,monotonicNow:()=>now}).register(createCollector(table));
   const show=table['chat-stream:work-lanes-show'].handler,event={sender:{}};
@@ -249,8 +291,8 @@ test('wall-clock steps do not change elapsed expiry or counter rate', async t =>
     workLanesShow:async()=>{calls++;return {type:'work_lanes.show.ok',detail_revision:rev,lane:{lane_id:lane},projection:{lane_id:lane}};}};
   const table={};createCcHandlers({CONFIG:{},chatStreamClient:client,monotonicNow:()=>elapsed}).register(createCollector(table));
   const show=table['chat-stream:work-lanes-show'].handler,event={sender:{}};
-  await show(event,lane,{}); wall-=600000; elapsed+=300000;
-  await show(event,lane,{}); assert.equal(calls,2,'elapsed five minutes expire despite a backward wall step');
+  await show(event,lane,{}); wall-=600000; elapsed+=1800000;
+  await show(event,lane,{}); assert.equal(calls,2,'elapsed thirty minutes expire despite a backward wall step');
   await show(event,'missing_lane',{}); wall+=3600000; elapsed+=1000;
   await show(event,'missing_lane',{}); assert.equal(logs.length,1,'forward wall step does not bypass rate limit');
   elapsed+=59000;t.mock.timers.tick(59000);assert.equal(logs.length,2,'trailing counter flushes on elapsed time');
@@ -268,4 +310,21 @@ test('pending page survives eviction of completed pages', async () => {
   const joined=show(event,lane,{membersAfter:'pending'});
   assert.equal(calls,66,'pending page is retained through completed-page eviction');
   finish(detail);await Promise.all([first,joined]);
+});
+
+
+test('a timed-out lane show is dropped and a later call reissues', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const singleton=require('../main/chat_stream_client');const client=new singleton.constructor();
+  const revision='a'.repeat(64), lane='lane_fixture', sent=[];
+  client._ws={readyState:1,send:raw=>sent.push(JSON.parse(raw))};client.connected=true;
+  client.snapshot=()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision}]}});
+  const table={};createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler,event={sender:{}};
+  let failure=null; const first=show(event,lane,{}).catch(error=>{failure=error;});
+  const joined=show(event,lane,{}).catch(()=>{}); assert.equal(sent.length,1);
+  t.mock.timers.tick(120000); await Promise.resolve(); await Promise.resolve();
+  assert.equal(failure?.error,'timed_out','joined request expires at the bounded timeout');
+  const retried=show(event,lane,{}).catch(()=>{});assert.equal(sent.length,2,'timeout evicts the held entry');
+  client._rejectPending('test cleanup');await Promise.all([first,joined,retried]);
 });

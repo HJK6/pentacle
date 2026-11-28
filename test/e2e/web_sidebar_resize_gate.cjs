@@ -77,7 +77,7 @@ async function run() {
         if (event.target?.id === 'sidebar-resizer') window.__sidebarPointer = event.pointerId;
       }, true);
     });
-    await page.goto(web.url);
+    await page.goto(new URL('/legacy/', web.url).href);
     await page.waitForSelector('body.web-sidebar-resizable #sidebar-resizer[aria-valuenow]');
     let before = await read();
     assert.ok(Math.abs(before.top[0] - before.top[1]) <= 2 && Math.abs(before.bottom[0] - before.bottom[1]) <= 2);
@@ -293,7 +293,7 @@ async function run() {
     try {
       const context = { stream_id: 'mock-host:assistant', host: 'mock-host',
         desktop_host: 'mock-host', session_name: 'assistant', title: 'Disposable assistant' };
-      await popout.goto(`${web.url}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(context))}`);
+      await popout.goto(`${new URL('/legacy/', web.url).href}?pentacle-chat-popout=${encodeURIComponent(JSON.stringify(context))}`);
       await popout.waitForSelector('body.chat-popout #cell-0 .slot-chat-list');
       await popout.locator('#cell-0 .slot-chat-list').getByText('Sidebar popout history probe', { exact: true })
         .waitFor({ state: 'visible', timeout: emptyHistoryNegative ? 3000 : 10000 });

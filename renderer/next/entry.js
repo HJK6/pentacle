@@ -14,6 +14,9 @@ const layout = require('./layout');
 const pictures = require('./picture');
 const { createMelodyViewer } = require('./melody_viewer');
 const { createDesignViewer } = require('./design_viewer');
+const { buildForgePath, initialForgeRoute, replaceForgeAddress } = require('./forge_location');
+const { createForgeViewer } = require('./forge_viewer');
+const { dashboardChoices } = require('./dashboard_choices');
 const { initialDesignRoute, replaceDesignAddress } = require('./design_location');
 const { hydrateDesignPreviews, markDesignLinks } = require('./design_links');
 const { createImageAttachments } = require('./image_attachments');
@@ -62,6 +65,7 @@ function applyLaneFrame(frame) {
   if (!frame) return;
   if (frame.connected === false) {
     if (!applyVersionedConnectionState(laneConnection, frame, () => {})) return;
+    renderVersionNotice();
     laneInventoryCurrent = false;
     lanesControl?.render();
     return;
@@ -71,6 +75,7 @@ function applyLaneFrame(frame) {
   } else {
     // Connection snapshots carry state_version; daemon inventory pushes do not.
     if (frame.connected !== true || !applyVersionedConnectionState(laneConnection, frame, () => {})) return;
+    renderVersionNotice();
     if (!frame.work_lanes) return;
   }
   const next = core.applyWorkLanesFrame(laneInventory, frame);
@@ -130,7 +135,15 @@ function button(label, content, cls = '') {
   const el = document.createElement('button'); el.type = 'button'; el.className = cls; el.setAttribute('aria-label', label); el.title = label; el.innerHTML = content; return el;
 }
 function node(tag, cls, parent) { const el = document.createElement(tag); el.className = cls; parent?.appendChild(el); return el; }
-root.innerHTML = '<div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
+root.classList.add('next-shell');
+root.innerHTML = '<div class="version-notice" role="status" hidden></div><div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
+const versionNotice = root.querySelector('.version-notice');
+function renderVersionNotice() {
+  const copy = { app_too_old: 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.',
+    daemon_too_old: 'Your Pentacle daemon is too old for this desktop. Update the daemon.' }[laneConnection.error] || '';
+  versionNotice.textContent = copy;
+  versionNotice.hidden = !copy;
+}
 const stage = root.querySelector('.stage'); const rail = root.querySelector('.rail');
 const assistant = node('section', 'pane', stage);
 assistant.dataset.pane = 'assistant';
@@ -173,6 +186,13 @@ const melodyCard = node('section', 'card melody-card', stage);
 melodyCard.setAttribute('aria-label', 'Melody');
 melodyCard.dataset.pane = 'dash';
 melodyCard.hidden = true;
+const forgeCard = node('section', 'card forge-card', stage);
+forgeCard.setAttribute('aria-label', 'Forge');
+forgeCard.dataset.pane = 'dash';
+forgeCard.hidden = true;
+let forgeViewer;
+let forgeOpen = false;
+let lastForgeTarget = null;
 let melodyViewer;
 let designOpen = false;
 let currentDesignPath = null;
@@ -582,9 +602,16 @@ function renderPopover() {
   if (state.popover === 'limits' && limitsControl) { limitsControl.update({ limits: store.getLimits(), hosts: state.hosts }); return; }
   popover.replaceChildren();
   if (state.popover === 'dashboards') {
-    for (const [name, open] of [['Design', openDesign], ['Melody', openMelody]]) {
-      const row = button(name, name);
-      row.onclick = () => open();
+    const actions = { Design: openDesign, Forge: openForge, Melody: openMelody };
+    const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
+    for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null)) {
+      const row = button(name, name, 'dashboard-choice');
+      row.setAttribute('aria-pressed', String(active));
+      row.onclick = () => {
+        closePopover();
+        if (active) closeDashboard();
+        else actions[name]();
+      };
       popover.append(row);
     }
   } else if (state.popover === 'questions') {
@@ -693,7 +720,10 @@ function syncLayout(admitted = null) {
       melodyViewer?.hide();
     }
   }
-  const dashboardVisible = !designCard.hidden || melodyVisible;
+  const forgeSelected = state.layout.dash?.startsWith('forge:');
+  forgeCard.hidden = !visible.cards.includes('dash') || !forgeSelected;
+  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible;
+  forgeViewer?.setFullScreen(state.layout.solo === 'dash');
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
   stage.classList.toggle('has-picture', !pictureCard.hidden);
@@ -731,10 +761,16 @@ function syncLayout(admitted = null) {
     designOpen = false;
     currentDesignPath = null;
     designViewer.close();
-    history.replaceState(history.state, '', '/next/');
+    history.replaceState(history.state, '', '/');
   }
+  if (forgeOpen && !forgeSelected) {
+    forgeOpen = false;
+    forgeViewer.close();
+    history.replaceState(history.state, '', '/');
+  }
+  if (state.popover === 'dashboards') renderPopover();
   if (state.layout.dash !== 'melody' && location.hash === '#melody') {
-    history.replaceState(history.state, '', '/next/');
+    history.replaceState(history.state, '', '/');
   }
   if (switchSeat && cards[switchSeat].element.hidden) closePopover();
   paintChatStatus();
@@ -786,11 +822,30 @@ function toggleDashboardFullScreen() {
   syncLayout();
 }
 
+function openForge(target = lastForgeTarget) {
+  closePopover();
+  const path = buildForgePath(target, 'workspace');
+  state.layout = layout.show(state.layout, 'dash', 'forge:' + path, innerWidth);
+  syncLayout();
+  forgeViewer ??= createForgeViewer(forgeCard, {
+    onNavigate(next) {
+      lastForgeTarget = next;
+      state.layout = { ...state.layout, dash: 'forge:' + buildForgePath(next, 'workspace') };
+      replaceForgeAddress(window, next, 'workspace');
+    },
+    onFullScreen: toggleDashboardFullScreen,
+    onClose: closeDashboard,
+  });
+  forgeOpen = true;
+  forgeViewer.setFullScreen(state.layout.solo === 'dash');
+  void forgeViewer.open(target);
+}
+
 function openMelody() {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'melody', innerWidth);
   syncLayout();
-  history.replaceState(history.state, '', '/next/#melody');
+  history.replaceState(history.state, '', '/#melody');
 }
 
 function closeDashboard() {
@@ -800,7 +855,7 @@ function closeDashboard() {
 
 const stageLayout = mountStageLayout({
   stage, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : melodyCard.hidden ? designCard : melodyCard, lanes: lanesCard }),
+    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -877,12 +932,6 @@ function setLanesVisible(visible) {
 }
 lanesButton.onclick = () => setLanesVisible(!lanesVisible());
 dashboardsButton.onclick = () => {
-  if (innerWidth < layout.PHONE_WIDTH) {
-    closePopover();
-    if (designCard.hidden) openDesign();
-    else closeDashboard();
-    return;
-  }
   togglePopover('dashboards');
   dashboardsButton.setAttribute('aria-expanded', String(state.popover === 'dashboards'));
 };
@@ -934,6 +983,10 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     return;
   }
+  if (!forgeCard.hidden && (forgeCard.contains(event.target) || event.target === document.body) && forgeViewer?.handleKey(event)) {
+    event.preventDefault();
+    return;
+  }
   if (event.key === 'Escape' && state.layout.solo && innerWidth >= layout.PHONE_WIDTH) {
     state.layout = layout.toggleFullScreen(state.layout, state.layout.solo, innerWidth);
     syncLayout();
@@ -949,7 +1002,7 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, melodyCard]) {
+for (const dashboard of [designCard, forgeCard, melodyCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
@@ -995,7 +1048,9 @@ cc.onDisconnect?.(({ epoch }) => {
 });
 cc.onReconnect?.(({ epoch }) => { recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
+const forgeRoute = initialForgeRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
+else if (forgeRoute) openForge(forgeRoute.target);
 else if (location.hash === '#melody') openMelody();
 else syncLayout();
 document.addEventListener('visibilitychange', paintChatStatus);
