@@ -31,6 +31,7 @@ const { serveFeaturedScore } = require('./melody');
 const { createPrivateDashboardRoute } = require('./private_dashboards');
 const { createDesignRoutes } = require('./designs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
+const { parseForgeRoute } = require('../lib/forge_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
 
 const DEFAULT_PORT = 7795;
@@ -401,11 +402,19 @@ function resolveProfilePath(profile) {
 }
 
 const DESIGN_EMBED_ENTRY = '/next/design-embed.html';
+const FORGE_EMBED_ENTRY = '/next/forge-embed.html';
 
 function classifyDesignPath(pathname) {
   // Reserve malformed paths in the Design namespaces and the internal HTML
   // filename. Only parseDesignRoute on the unmodified target can admit them.
   const match = /^\/+next\/+(?:(embed\/+)?design(?=\/|$)|(design-embed\.html)$)/
+    .exec(pathname.replace(/\\/g, '/'));
+  if (!match) return null;
+  return match[1] || match[2] ? 'embed' : 'workspace';
+}
+
+function classifyForgePath(pathname) {
+  const match = /^\/+next\/+(?:(embed\/+)?forge(?=\/|$)|(forge-embed\.html)$)/
     .exec(pathname.replace(/\\/g, '/'));
   if (!match) return null;
   return match[1] || match[2] ? 'embed' : 'workspace';
@@ -580,12 +589,14 @@ async function main(argv = process.argv.slice(2)) {
       return;
     }
     const rawDesignMode = classifyDesignPath(rawPath);
-    const urlPath = rawDesignMode ? rawPath : new URL(req.url, 'http://localhost').pathname;
+    const rawForgeMode = classifyForgePath(rawPath);
+    const urlPath = rawDesignMode || rawForgeMode ? rawPath : new URL(req.url, 'http://localhost').pathname;
     const designMode = rawDesignMode || classifyDesignPath(urlPath);
+    const forgeMode = rawForgeMode || classifyForgePath(urlPath);
     const modelPath = isModelPath(rawPath) ? rawPath : isModelPath(urlPath) ? urlPath : null;
     const viewer = forge.viewerFor(req, auth);
     if (modelPath) res.setHeader('cache-control', 'private, no-store');
-    if (designMode === 'embed' && !identityAuth) {
+    if ((designMode === 'embed' || forgeMode === 'embed') && !identityAuth) {
       res.writeHead(404).end('not found');
       return;
     }
@@ -609,6 +620,16 @@ async function main(argv = process.argv.slice(2)) {
       }
     }
     if (modelPath) { models(req, res, modelPath, viewer); return; }
+    if (forgeMode) {
+      const route = parseForgeRoute(req.url);
+      if (!route) { res.writeHead(404).end('not found'); return; }
+      if (route.mode === 'embed' && req.method !== 'GET') {
+        res.writeHead(405, { allow: 'GET' }).end('method not allowed');
+        return;
+      }
+      serveStatic(res, route.mode === 'embed' ? FORGE_EMBED_ENTRY : '/next/', configJson, frozen);
+      return;
+    }
     if (designMode) {
       const route = parseDesignRoute(req.url);
       if (!route) { res.writeHead(404).end('not found'); return; }
