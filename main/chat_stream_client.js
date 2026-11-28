@@ -1730,8 +1730,7 @@ try {
           || (code === 1006 && this._restartRecoveryTimer !== null));
       if (recovering) this._beginRestartRecovery();
       else this._clearRestartRecovery();
-      const message = ['app_too_old', 'daemon_too_old'].includes(this._connectionError)
-        ? this._connectionError : 'Stream disconnected';
+      const message = this._connectionError || 'Stream disconnected';
       this._setConnected(false);
       this._setConnectionError(message);
       this._isAlive = false;
