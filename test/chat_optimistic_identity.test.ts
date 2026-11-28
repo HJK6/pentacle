@@ -974,3 +974,32 @@ test('a fresh Retry on an aged row retains browser-host recovery for its own att
   const fresh=requests[1]; c.webHostReady(2); await flush(); await flush();
   assert.notEqual(fresh,first); assert.deepEqual(requests,[first,fresh,fresh]);
 });
+
+test('pre-input provider approval refusal stays failed and retry uses a new request', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
+  const c=store(t); const requests:string[]=[];
+  c.setSendBridge(async args=>{requests.push(args.requestId);return {ok:false,delivery:'not_landed',error:'provider_prompt_waiting',reason:'provider_prompt_waiting'} as any;});
+  const id=c.sendTurn(STREAM,'approval refusal');await flush();
+  assert.equal(c.getState().optimisticSends![id].status,'failed');
+  let row=c.selectSessionDetail(STREAM).transcriptItems.find(item=>item.optimisticId===id);
+  assert.equal(row?.sendState,'failed');
+  assert.deepEqual(require('../renderer/next/chat_status').sendLine(row?.sendState,false), {label:'Failed sending',glyph:'alert',sendNow:false});
+  t.mock.timers.tick(20000);await flush();assert.equal(c.getState().optimisticSends![id].status,'failed');
+  assert.equal(c.retryOptimisticSend(id),true);await flush();assert.notEqual(requests[1],requests[0]);
+});
+
+test('approval refusal receipt fails while a committed approval result remains unretryable', async t => {
+  const c=store(t);const requests:string[]=[];
+  c.setSendBridge(async args=>{requests.push(args.requestId);return {ok:true};});
+  c.setSendReceiptBridge(async ({streamId,requestId})=>({found:true,receipts:[{to_stream_id:streamId,request_id:requestId,state:'not_landed',delivery:'not_landed',reason:'provider_prompt_waiting'}]}));
+  const refused=c.sendTurn(STREAM,'refused receipt');await flush();
+  c.applyFrame({type:'send.indeterminate',request_id:requests[0]});await flush();await flush();
+  assert.equal(c.getState().optimisticSends![refused].status,'failed');
+  assert.equal(c.retryOptimisticSend(refused),true);await flush();assert.notEqual(requests[1],requests[0]);
+  const committed=c.sendTurn(STREAM,'committed approval');await flush();const request=requests.at(-1)!;
+  c.setSendReceiptBridge(async()=>({ok:false}));
+  c.applyFrame({type:'send.result',request_id:request,state:'accepted',delivery:'committed_pending_proof',action_committed:true,confirmation_pending:true,reason:'provider_prompt_waiting'});
+  assert.equal(c.getState().optimisticSends![committed].status,'indeterminate');
+  const before=requests.length; c.retryOptimisticSend(committed); await flush();
+  assert.equal(requests.length,before,'committed actions must not be resubmitted');
+});
