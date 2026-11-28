@@ -92,6 +92,7 @@ test('a retry that closes before opening continues reconnecting after a failed h
     const refused = f.Socket.instances.at(-1);
     refused.emit('error', new Error('connection refused'));
     refused.emit('close', 1006);
+    if (failure === 'mismatch') assert.equal(f.client.snapshot().error, 'app_too_old', 'the notice persists during a refused retry');
     t.mock.timers.tick(2000);
     assert.equal(f.Socket.instances.length, 3, `${failure}: retry after refused socket`);
     f.client.destroy();

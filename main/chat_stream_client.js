@@ -1730,9 +1730,8 @@ try {
           || (code === 1006 && this._restartRecoveryTimer !== null));
       if (recovering) this._beginRestartRecovery();
       else this._clearRestartRecovery();
-      const message = this._handshakeState === 'failed'
-        ? (this._connectionError || 'operator_auth_v2_required')
-        : 'Stream disconnected';
+      const message = ['app_too_old', 'daemon_too_old'].includes(this._connectionError)
+        ? this._connectionError : 'Stream disconnected';
       this._setConnected(false);
       this._setConnectionError(message);
       this._isAlive = false;
