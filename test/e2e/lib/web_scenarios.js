@@ -635,7 +635,6 @@ const SCENARIOS = [
   ['composer-draft-pending-send', composerDraftPendingSend],
   ['composer-draft-retire', composerDraftRetire],
   ...require('./next_design_scenarios.cjs'),
-  ...require('./next_forge_scenarios.cjs'),
   ...require('./next_picture_scenarios.cjs'),
   ['next-melody', require('./next_scenarios').melody],
   ['next-settings-width', require('./next_settings_scenarios').width],
@@ -687,6 +686,9 @@ const SCENARIOS = [
   ['next-scroll-focus', require('./next_scenarios').scrollAndFocus],
   ['next-new-chat-parity', require('./next_scenarios').newChatParity],
   ['closed-chat-slot', closedChatSlot],
+  // Forge owns additional Chrome processes for its renderer and publisher.
+  // Run those fixtures after the shared workspace's frame-timing checks.
+  ...require('./next_forge_scenarios.cjs'),
   // Host-restart walk runs LAST: it tears the host process (and briefly the
   // daemon) down, so it must not disturb the deterministic scenarios above.
   ['reliability-viewport-fixture', require('./reliability_fixtures').viewportReliability],
