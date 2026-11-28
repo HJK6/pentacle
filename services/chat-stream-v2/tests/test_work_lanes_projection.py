@@ -516,17 +516,17 @@ def test_conditional_show_after_pure_member_reorder():
         auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         msg = {"lane_id": lid, "_auth_context": auth}
         await server.work_lanes.emit_if_changed()
-        before = await server._on_work_lanes_show(msg)
+        before = await server._on_work_lanes_show({**msg, "changed_after": ""})
         changed = await env.op("set_members", {"members": list(reversed(members))},
                                lane=lid, version=lane["version"])
         assert changed["lane"]["version"] == lane["version"] + 1
         await server.work_lanes.emit_if_changed()
         full = await server._on_work_lanes_show(msg)
         assert full["detail_revision"] == before["detail_revision"]
-        delta = await server._on_work_lanes_show({**msg, "changed_after": before["detail_revision"],
+        delta = await server._on_work_lanes_show({**msg, "changed_after": before["cursor"],
                                                   "events_after": before["events"][-1]["event_id"]})
         assert delta["type"] == "work_lanes.show.delta"
-        assert delta["base_revision"] == before["detail_revision"]
+        assert delta["base_cursor"] == before["cursor"]
         assert delta["members"] == []
         assert delta["explicit_member_positions"] == full["explicit_member_positions"]
         assert delta["events"] == full["events"][len(before["events"]):]
