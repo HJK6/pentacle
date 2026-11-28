@@ -164,6 +164,8 @@ event.
 
 ### Loading the latest version
 
+The bridge checks the desktop's supported protocol range against each daemon welcome. If the ranges do not overlap, the new web shows a global notice naming the side to update; it clears after a compatible handshake. Missing both range fields means protocol 2, while malformed ranges fail the handshake. The bridge retries with capped backoff until a handshake succeeds.
+
 A page knows the build it was served (`buildId` in the injected config) and asks
 the host which build it serves now (`cc.getBuild`) on reconnect, when the page
 becomes visible and every ten minutes. While the host serves a different build,

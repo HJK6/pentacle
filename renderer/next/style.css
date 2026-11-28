@@ -764,3 +764,5 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .forge-sheet-actions{display:flex;gap:8px;margin-top:12px}
 .forge-sheet-actions button{background:var(--raised);border-radius:9px;flex:1;padding:7px}
 .forge-sheet-actions button:hover{color:var(--accent)}
+.next-shell{display:flex;flex-direction:column}.next-shell>.next-app{height:auto;flex:1;min-height:0}
+.version-notice:not([hidden]){flex:none;padding:10px 16px;background:var(--amber);color:var(--ink);text-align:center;font:600 14px var(--font)}
