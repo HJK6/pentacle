@@ -2008,9 +2008,9 @@ class Server:
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
         frame_type = str(frame.get("type") or "")
-        queued_policy = getattr(self, "queued_send_now", None)
-        if queued_policy is not None and frame_type == "chat.event":
-            queued_policy.request_tick()
+        chat_wake = getattr(self, "chat_commit_wake", None)
+        if chat_wake is not None and frame_type == "chat.event":
+            chat_wake.wake()
         if frame_type == 'notification' and str((frame.get('notification') or {}).get('producer') or '').startswith('consent.'):
             await self._publish_consent()
             return

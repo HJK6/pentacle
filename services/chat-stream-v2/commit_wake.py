@@ -7,8 +7,8 @@ from math import inf
 class CommitWake:
     """Loop-local signal with one consumer and an initial boot pass."""
 
-    def __init__(self) -> None:
-        self._work = True
+    def __init__(self, *, boot: bool = True) -> None:
+        self._work = boot
         self._deadline = inf
         self._changed = Event()
 
