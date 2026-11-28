@@ -65,6 +65,7 @@ function applyLaneFrame(frame) {
   if (!frame) return;
   if (frame.connected === false) {
     if (!applyVersionedConnectionState(laneConnection, frame, () => {})) return;
+    renderVersionNotice();
     laneInventoryCurrent = false;
     lanesControl?.render();
     return;
@@ -74,6 +75,7 @@ function applyLaneFrame(frame) {
   } else {
     // Connection snapshots carry state_version; daemon inventory pushes do not.
     if (frame.connected !== true || !applyVersionedConnectionState(laneConnection, frame, () => {})) return;
+    renderVersionNotice();
     if (!frame.work_lanes) return;
   }
   const next = core.applyWorkLanesFrame(laneInventory, frame);
@@ -133,7 +135,15 @@ function button(label, content, cls = '') {
   const el = document.createElement('button'); el.type = 'button'; el.className = cls; el.setAttribute('aria-label', label); el.title = label; el.innerHTML = content; return el;
 }
 function node(tag, cls, parent) { const el = document.createElement(tag); el.className = cls; parent?.appendChild(el); return el; }
-root.innerHTML = '<div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
+root.classList.add('next-shell');
+root.innerHTML = '<div class="version-notice" role="status" hidden></div><div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
+const versionNotice = root.querySelector('.version-notice');
+function renderVersionNotice() {
+  const copy = { app_too_old: 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.',
+    daemon_too_old: 'Your Pentacle daemon is too old for this desktop. Update the daemon.' }[laneConnection.error] || '';
+  versionNotice.textContent = copy;
+  versionNotice.hidden = !copy;
+}
 const stage = root.querySelector('.stage'); const rail = root.querySelector('.rail');
 const assistant = node('section', 'pane', stage);
 assistant.dataset.pane = 'assistant';
