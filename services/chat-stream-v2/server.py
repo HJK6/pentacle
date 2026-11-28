@@ -836,6 +836,7 @@ class Server:
         #: its verb handlers are merged into the dispatch table.
         self.notify: Any = None
         self.work_lanes: Any = None
+        self._lane_detail_history: dict[str, dict[str, dict[str, str]]] = {}
         #: Assigned by `main.py` after construction. The blob store owns partial
         #: upload state; the server tears down a closed connection's uploads
         #: through it (spec: the connection is an upload's one owning path).
@@ -5471,9 +5472,60 @@ class Server:
                                  worked_by_spec=self.work_lanes.worked.values if self.work_lanes is not None else None,
                                  questions_by_spec=questions)
         try:
-            return page_lane_detail(shown, projected, members_limit=msg.get("members_limit", 32),
-                                    members_after=msg.get("members_after"), goal_filter=msg.get("goal_id"),
-                                    sessions_by_stream=open_sessions, questions_by_spec=questions)
+            options = dict(members_limit=msg.get("members_limit", 32), members_after=msg.get("members_after"),
+                           goal_filter=msg.get("goal_id"), sessions_by_stream=open_sessions, questions_by_spec=questions)
+            full = page_lane_detail(shown, projected, **options)
+            event_after = msg.get("events_after")
+            if event_after is not None and (not isinstance(event_after, str) or not event_after):
+                raise ValueError("work_lane_events_after_invalid")
+            if "changed_after" not in msg:
+                return full
+            after = msg["changed_after"]
+            if not isinstance(after, str) or (after and not re.fullmatch(r"[0-9a-f]{64}", after)):
+                raise ValueError("work_lane_changed_after_invalid")
+            all_options = {**options, "members_after": None, "goal_filter": None, "_all_members": True}
+            all_rows = page_lane_detail(shown, projected, **all_options)
+            live_fields = ("worked", "status_behind", "lead_seat", "open_questions")
+            def digest(value):
+                return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                                 separators=(",", ":"), default=str).encode()).hexdigest()
+            hashes = {member["spec_id"]: digest({k: v for k, v in member.items() if k not in live_fields})
+                      for member in all_rows["members"]}
+            lane_header = {k: v for k, v in full["lane"].items() if k != "members"}
+            cursor = digest([hashes, all_rows["explicit_member_positions"], full["updates"],
+                             full["work_index"], lane_header])
+            history = self._lane_detail_history.setdefault(lane_id, {})
+            prior = history.get(after)
+            history.pop(cursor, None)
+            history[cursor] = hashes
+            while len(history) > 8:
+                history.pop(next(iter(history)))
+            full["cursor"] = cursor
+            if prior is None or msg.get("members_after") is not None:
+                return full
+            events = shown["events"]
+            if event_after is not None:
+                position = next((i for i, event in enumerate(events) if event.get("event_id") == event_after), None)
+                if position is None:
+                    return full
+                events = events[position + 1:]
+            else:
+                events = full["events"]
+            goal = msg.get("goal_id")
+            members = [member for member in all_rows["members"] if goal is None or member.get("goal_id") == goal]
+            selected_ids = {member["spec_id"] for member in members}
+            delta = {"type": "work_lanes.show.delta", "lane_id": lane_id, "base_cursor": after, "cursor": cursor,
+                     "detail_revision": full["detail_revision"], "lane": lane_header,
+                     "projection": {k: v for k, v in full["projection"].items() if k not in {"members", "members_total", "members_next"}},
+                     "member_ids": [member["spec_id"] for member in members],
+                     "members": [member for member in members if prior.get(member["spec_id"]) != hashes[member["spec_id"]]],
+                     "live": {member["spec_id"]: {k: member.get(k) for k in live_fields} for member in members},
+                     "explicit_member_positions": {k: v for k, v in all_rows["explicit_member_positions"].items()
+                                                   if k in selected_ids},
+                     "updates": full["updates"], "work_index": full["work_index"],
+                     "events": events, "events_total": full["events_total"]}
+            size_frame = {**delta, **({"request_id": msg["request_id"]} if "request_id" in msg else {})}
+            return full if len(json.dumps(size_frame).encode("utf-8")) > WS_MAX_SIZE else delta
         except ValueError as exc:
             log.warning("work_lanes.show refused lane=%s error=%s", lane_id, exc)
             raise VerbError(str(exc), "invalid lane detail request or oversized source projection") from None
