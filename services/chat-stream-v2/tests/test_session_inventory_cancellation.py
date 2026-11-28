@@ -247,7 +247,12 @@ def test_cancelled_metadata_continuation_cannot_resurrect_concurrent_close(tmp_p
         async with daemon(database, seed_host=HOST) as (store, sessions, server, panes):
             async def absent(name):
                 return False
+            async def absence_proof(name):
+                # These rows have no pane. Supply the same positive absence
+                # that tmux reports so the self-close can commit metadata only.
+                return "gone"
             monkeypatch.setattr(panes, "has_session", absent)
+            monkeypatch.setattr(panes, "session_state", absence_proof)
             update, mark_closed = store.update_session, store.mark_closed
             async def commit_then_pause(host, name, **fields):
                 row = await update(host, name, **fields)
