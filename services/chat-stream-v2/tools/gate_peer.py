@@ -18,7 +18,7 @@ sys.path.insert(0, str(SERVICE))
 import machines
 
 
-def closed_env(scratch, venv):
+def closed_env(scratch, venv, tier="contract"):
     sys.path.insert(0, str(scratch / "repo" / "scripts"))
     import gate_env
 
@@ -29,7 +29,8 @@ def closed_env(scratch, venv):
     tools = {n: {"path": p} for n in ("node", "npm", "tmux") if (p := shutil.which(n, path=path))}
     locale = "en_US.UTF-8" if platform == "darwin" else "C.UTF-8"
     return gate_env.build_env(
-        config, profile, profile["targets"]["v2-contract"], checkout=scratch / "repo", toolchain=tools,
+        config, profile, profile["targets"]["v2-pytest" if tier == "file" else "v2-contract"],
+        checkout=scratch / "repo", toolchain=tools,
         venv=venv, home=scratch / "home", tmp=scratch / "tmp", locale_name=locale,
         evidence=scratch / "evidence", attempt_id="peer", pass_env={}, ambient={},
     )
@@ -44,7 +45,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 sys.dont_write_bytecode = True
-venv, url, commit, tier, workers, run_id, min_free_mb = sys.argv[1:]
+venv, url, commit, tier, workers, run_id, min_free_mb, selected = sys.argv[1:]
 lock = Path("/tmp") / "pentacle-peer-gate.lock"
 try:
     lock.mkdir(mode=0o700)
@@ -72,11 +73,21 @@ try:
         runner = repo / "services/chat-stream-v2/tools/run_gate.py"
         cmd = [str(Path(venv) / "bin/python"), str(runner), tier, "--unit-workers", workers,
                "--evidence-dir", str(scratch / "evidence"), "--basetemp", str(scratch / "tmp/gate")]
-        result = subprocess.run(cmd, cwd=repo, env=closed_env(scratch, Path(venv)), capture_output=True)
+        if tier == "file":
+            path = (repo / selected).resolve()
+            if not path.is_file() or not path.is_relative_to((repo / "services/chat-stream-v2/tests").resolve()):
+                raise ValueError("invalid test path")
+            if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=git_env).strip() != commit.encode():
+                raise ValueError("checkout commit mismatch")
+            cmd = [str(Path(venv) / "bin/python"), "-m", "pytest", str(path), "-q", "-p", "no:cacheprovider",
+                   "--junitxml", str(scratch / "evidence/file-junit.xml")]
+        result = subprocess.run(cmd, cwd=repo / "services/chat-stream-v2" if tier == "file" else repo,
+                                env=closed_env(scratch, Path(venv), tier), capture_output=True,
+                                timeout=900 if tier == "file" else None)
         (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
             for path in (scratch / "evidence").iterdir():
-                if path.name not in ("v2-" + tier + "-evidence.json", "runner.log"):
+                if path.name not in ("runner.log", "file-junit.xml") and path.suffix != ".json":
                     continue
                 data = path.read_bytes()
                 for item in (getpass.getuser(), socket.gethostname()):
@@ -103,11 +114,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog="Remove a stale lock only after owner verification.")
     for name in ("peer", "bundle", "commit", "venv"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--tier", choices=("unit", "contract"), required=True)
+    parser.add_argument("--tier", choices=("unit", "contract", "file"), required=True)
+    parser.add_argument("--path")
     parser.add_argument("--evidence-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args(argv)
     try:
+        if (args.tier == "file") != bool(args.path) or (args.path and (".." in Path(args.path).parts or
+                "::" in args.path or not args.path.startswith("services/chat-stream-v2/tests/"))):
+            raise ValueError("invalid path for tier")
         cmd = ["git", "-C", str(ROOT), "bundle"]
         verify = subprocess.run([*cmd, "verify", args.bundle], capture_output=True)
         heads = subprocess.run([*cmd, "list-heads", args.bundle], capture_output=True, text=True)
@@ -119,16 +134,17 @@ def main(argv=None):
         code = "import os, shutil, sys\nfrom pathlib import Path\n" + inspect.getsource(closed_env) + "\n" + REMOTE
         floor = json.loads((ROOT / "scripts/gate-env.json").read_text())["min_free_mb"]
         command = shlex.join(["python3", "-c", code, args.venv, origin, args.commit, args.tier,
-                              str(args.workers), os.urandom(16).hex(), str(floor)])
+                              str(args.workers), os.urandom(16).hex(), str(floor), args.path or ""])
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
                                 input=Path(args.bundle).read_bytes(), capture_output=True,
-                                timeout={"contract": 600, "unit": 18600}[args.tier])
+                                timeout={"contract": 600, "unit": 18600, "file": 1500}[args.tier])
         evidence = {}
         if result.stdout:
             args.evidence_dir.mkdir(parents=True, exist_ok=True)
             with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
                 for item in archive:
-                    if item.isfile() and item.name in ("v2-" + args.tier + "-evidence.json", "runner.log"):
+                    if item.isfile() and (item.name in ("runner.log", "file-junit.xml") or
+                                          Path(item.name).suffix == ".json"):
                         data = archive.extractfile(item).read()
                         for name in (args.peer, peer.ssh_target):
                             data = data.replace(name.encode(), b"[redacted]")
@@ -137,7 +153,7 @@ def main(argv=None):
         if result.returncode:
             print(args.tier + " FAIL: " + result.stderr.decode(errors="replace"), file=sys.stderr)
             return result.returncode
-        if json.loads(evidence["v2-" + args.tier + "-evidence.json"])["sha"] != args.commit:
+        if args.tier != "file" and json.loads(evidence["v2-" + args.tier + "-evidence.json"])["sha"] != args.commit:
             raise ValueError("runner evidence commit mismatch")
         print(args.tier + " PASS")
         return 0

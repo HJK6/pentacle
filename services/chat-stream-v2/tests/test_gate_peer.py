@@ -94,3 +94,63 @@ def test_worker_limit_refuses_before_ssh(candidate, monkeypatch, capsys):
         peer.main([*candidate, "--workers", "5"])
     assert exc.value.code != 0
     assert "worker" in capsys.readouterr().err.lower()
+
+
+def test_file_path_outside_service_refused(candidate, monkeypatch, capsys):
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: pytest.fail("unexpected SSH"))
+    candidate[candidate.index("--tier") + 1] = "file"
+    assert peer.main([*candidate, "--path", "tests/x.py"]) != 0
+    assert "path" in capsys.readouterr().err.lower()
+
+
+def test_path_requires_file_tier(candidate, monkeypatch, capsys):
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: pytest.fail("unexpected SSH"))
+    assert peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"]) != 0
+    assert "path" in capsys.readouterr().err.lower()
+
+
+def test_file_tier_runs_selected_file_and_returns_evidence(candidate, monkeypatch, tmp_path, capsys):
+    repo = tmp_path / "source"
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    (scripts / "gate_env.py").write_text('''
+def load_config():
+    return {"profiles": {"pentacle": {"targets": {"v2-pytest": {}}}},
+            "search_path": {"darwin": [], "linux": []}, "system_path": []}
+def build_env(config, profile, target, **kw):
+    return {"PENTACLE_GATE_EVIDENCE_DIR": str(kw["evidence"])}
+''')
+    test_file = repo / "services/chat-stream-v2/tests/test_x.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("# selected\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x",
+                    "commit", "-m", "fixture"], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                         text=True).stdout.strip()
+    bundle = tmp_path / "candidate.bundle"
+    bundle.unlink()
+    subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD"], check=True)
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(f'''#!{sys.executable}
+import json, os, pathlib, sys
+assert sys.argv[1:3] == ["-m", "pytest"]
+assert sys.argv[3].endswith("services/chat-stream-v2/tests/test_x.py")
+assert sys.argv[4:7] == ["-q", "-p", "no:cacheprovider"]
+assert sys.argv[7] == "--junitxml"
+pathlib.Path(sys.argv[8]).write_text("<testsuites />")
+pathlib.Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"], "extra.json").write_text(json.dumps({{"ok": True}}))
+print("file test ran")
+''')
+    python.chmod(0o755)
+    candidate[candidate.index("--tier") + 1] = "file"
+    candidate[candidate.index("--commit") + 1] = sha
+    candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
+    fake_ssh(monkeypatch, tmp_path)
+    assert peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"]) == 0
+    assert "file PASS" in capsys.readouterr().out
+    evidence = tmp_path / "evidence"
+    assert "file test ran" in (evidence / "runner.log").read_text()
+    assert (evidence / "file-junit.xml").is_file()
+    assert (evidence / "extra.json").is_file()
