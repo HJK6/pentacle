@@ -253,3 +253,79 @@ def test_mobile_shaped_bounded_focused_delivery_continuity(mode, caplog):
             if output:
                 Path(output, 'delivery-continuity-' + mode + '.json').write_text(json.dumps(evidence, indent=2))
     asyncio.run(journey())
+
+
+def test_mobile_shaped_working_edge_and_closed_session_slim_summary(monkeypatch):
+    """A verified mobile-shaped subscriber sees turn edges and a session leave inventory."""
+    from inventory import InventoryEmitter
+    from tools import proactive_note_probe as probe
+
+    async def journey():
+        snapshot = None
+        original_receive = probe.receive
+
+        async def capture(socket, predicate):
+            nonlocal snapshot
+            frame = await original_receive(socket, predicate)
+            if frame.get('type') == 'snapshot':
+                snapshot = frame
+            return frame
+
+        monkeypatch.setattr(probe, 'receive', capture)
+        async with asyncio.timeout(90), disposable_composite(operator_composite='operator-excluded:assistant') as harness:
+            composite = await prepare(harness)
+            await harness['rpc'](note(harness, 'initial-final', response_state='final'))
+            server, sessions = harness['server'], harness['server'].sessions
+            emitter = InventoryEmitter(sessions, server.broadcast, min_interval_s=0)
+            sessions.set_inventory_emitter(emitter)
+            emitter.prime()
+            proxy = Forwarder(server._ws_server.sockets[0].getsockname()[1])
+            try:
+                port = await proxy.start()
+                client = MobileShaped(harness, port, 'transport_only')
+                async with AsyncExitStack() as stack:
+                    await client.open(stack)
+                    target, closed = harness['target'], 'smoke-fixture:fd'
+                    assert snapshot and any(row.get('stream_id') == closed for row in snapshot['sessions'])
+                    observations = {'snapshot': snapshot, 'working': [], 'inventories': []}
+                    working_state = {}
+
+                    def seen(frame):
+                        if frame.get('type') == 'working.state' and frame.get('stream_id') == target:
+                            working_state[target] = frame
+                            observations['working'].append(frame)
+                        elif frame.get('type') == 'session.inventory':
+                            observations['inventories'].append(frame)
+                        return False
+
+                    await composite.accept_input({'text': 'Fixture turn', 'optimistic_id': 'b2b-turn'})
+                    await client.wait_for(lambda frame: seen(frame) or (
+                        frame.get('type') == 'working.state' and frame.get('stream_id') == target
+                        and frame.get('tokens_phase') != 'idle'))
+                    assert working_state[target]['tokens_phase'] != 'idle'
+                    ack = await harness['rpc'](note(harness, 'b2b-final', ref='message:b2b-turn', response_state='final'))
+                    assert ack['type'] == 'assistant.publish.ok' and ack['duplicate'] is False
+                    await client.wait_for(lambda frame: seen(frame) or (
+                        frame.get('type') == 'working.state' and frame.get('stream_id') == target
+                        and frame.get('tokens_phase') == 'idle'))
+                    assert working_state[target]['tokens_phase'] == 'idle'
+                    assert await sessions.mark_closed('smoke-fixture', 'fd', reason='fixture complete')
+                    await client.wait_for(lambda frame: seen(frame) or (
+                        frame.get('type') == 'session.inventory'
+                        and all(row.get('stream_id') != closed for row in frame.get('sessions', []))))
+                    await client.socket.send(json.dumps({'type': 'ping'}))
+                    await client.wait_for(lambda frame: seen(frame) or frame.get('type') == 'pong')
+                    edges = [frame['tokens_phase'] != 'idle' for frame in observations['working']]
+                    assert edges == [True, False], json.dumps(observations)
+                    assert observations['inventories'] and all(
+                        all(row.get('stream_id') != closed for row in frame['sessions'])
+                        for frame in observations['inventories']), json.dumps(observations)
+                    slim = all('assistant_activity' not in row for row in snapshot['sessions']) and all(
+                        'assistant_activity' not in row for row in snapshot.get('working_states', {}).values()) and all(
+                        'assistant_activity' not in frame for frame in observations['working']) and all(
+                        'assistant_activity' not in row for frame in observations['inventories'] for row in frame['sessions'])
+                    assert slim, 'slim summary failed after working edges and session close passed: ' + json.dumps(observations)
+                    await client.stop()
+            finally:
+                await proxy.close()
+    asyncio.run(journey())
