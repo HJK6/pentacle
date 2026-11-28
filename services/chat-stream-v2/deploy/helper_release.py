@@ -220,7 +220,7 @@ def release(args):
     try:
         preflight = plain(args, dry_run=True, work=work)
     except OSError as exc:
-        say("REFUSED: could not invoke plain release:", exc)
+        say("REFUSED: could not invoke plain release:", type(exc).__name__)
         return 2
     if preflight:
         say("REFUSED by plain release preflight; no helper was staged")
@@ -228,7 +228,7 @@ def release(args):
     try:
         work.mkdir(mode=0o700)
     except OSError as exc:
-        say("REFUSED: could not create a new work directory:", exc)
+        say("REFUSED: could not create a new work directory:", type(exc).__name__)
         return 2
     try:
         state, policy = prepare(args, work)
@@ -236,7 +236,7 @@ def release(args):
     except Exception as exc:
         saved = work / "state.json"
         staged = saved.is_file() and bool(read(saved)["hosts"])
-        say("FAILED before the policy write:", type(exc).__name__, exc)
+        say("FAILED before the policy write:", type(exc).__name__)
         if staged:
             say("nothing serving changed; use unstage to remove run-owned copies")
         return 3 if staged else 2
@@ -246,19 +246,19 @@ def release(args):
     try:
         rewrite(work, state, policy)
     except Exception as exc:
-        say("FAILED at the policy write:", exc)
+        say("FAILED at the policy write:", type(exc).__name__)
         if "written_sha256" not in state["policy"]:
             return 3
         try:
             restore_policy(work)
         except Exception as restore_exc:
-            say("NEEDS A HUMAN: policy restore failed:", restore_exc)
+            say("NEEDS A HUMAN: policy restore failed:", type(restore_exc).__name__)
             return 5
         return 3
     try:
         code = plain(args, work=work)
     except OSError as exc:
-        say("NEEDS A HUMAN: could not invoke plain release:", exc)
+        say("NEEDS A HUMAN: could not invoke plain release:", type(exc).__name__)
         return 5
     # The put-back subprocess may have updated the state file.
     state = read(work / "state.json")
@@ -276,7 +276,7 @@ def release(args):
         try:
             restore_policy(work)
         except Exception as exc:
-            say("NEEDS A HUMAN: policy restore failed:", exc)
+            say("NEEDS A HUMAN: policy restore failed:", type(exc).__name__)
             return 5
         return 2
     if code == 4:
@@ -292,7 +292,7 @@ def rehearse(args):
     try:
         work.mkdir(mode=0o700)
     except OSError as exc:
-        say("REFUSED: could not create a new work directory:", exc)
+        say("REFUSED: could not create a new work directory:", type(exc).__name__)
         return 2
     try:
         state, _ = prepare(args, work)
@@ -300,12 +300,12 @@ def rehearse(args):
         say("REHEARSAL: no policy write, no restart")
     except Exception as exc:
         result = 2
-        say("REHEARSAL FAILED:", type(exc).__name__, exc)
+        say("REHEARSAL FAILED:", type(exc).__name__)
     if (work / "state.json").is_file():
         try:
             unstage(work)
         except Exception as exc:
-            say("NEEDS A HUMAN: rehearsal cleanup failed:", exc)
+            say("NEEDS A HUMAN: rehearsal cleanup failed:", type(exc).__name__)
             return 5
         if result:
             return 3
@@ -352,7 +352,7 @@ def main():
     try:
         return (restore_policy if args.command == "restore-policy" else unstage)(args.work)
     except Exception as exc:
-        say("NEEDS A HUMAN:", type(exc).__name__, exc)
+        say("NEEDS A HUMAN:", type(exc).__name__)
         return 5
 
 

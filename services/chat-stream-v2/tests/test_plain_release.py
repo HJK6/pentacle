@@ -408,3 +408,37 @@ def test_probe_waits_for_target_events_or_fails_on_duplicate(rig, tmp_path, dupl
     record = json.loads(next(directory.glob('*.json')).read_text())
     assert isinstance(record['probe_wait_s'], int)
     assert f"probe wait: {record['probe_wait_s']} s" in result.stdout
+
+
+def test_helper_preparation_never_discloses_transport_argv(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from deploy import helper_release as helper
+
+    marker = 'secret-argv-marker'
+    target = 'a' * 40
+    policy = tmp_path / 'policy.json'
+    machines = tmp_path / 'machines.json'
+    policy.write_text(json.dumps({'managed_hosts': ['local'], 'executors': {
+        'local': {'script': str(tmp_path / '.pentacle-account-helpers' / target / 'app' / helper.cr.HELPER), 'python': '/fixture/python'}}}))
+    machines.write_text(json.dumps({'machines': [{'name': 'local'}]}))
+    installer = helper.cr.load_installer(helper.SERVICE.parents[1])
+    monkeypatch.setattr(helper, 'plain', lambda *a, **k: 0)
+    monkeypatch.setattr(helper, 'run', lambda *a, **k: SimpleNamespace(stdout=target))
+    monkeypatch.setattr(helper, 'environment', lambda label: (policy, machines, tmp_path / 'db'))
+    monkeypatch.setattr(helper.cr.Runtime, 'account_snapshot', lambda *a, **k: {'pin': {}, 'pin_digest': 'b' * 64})
+    monkeypatch.setattr(helper.cr, 'code_identity_at', lambda *a: 'c' * 64)
+    monkeypatch.setattr(helper.cr, 'load_installer', lambda *a: installer)
+    monkeypatch.setattr(installer, '_archive', lambda *a, **k: {'archive_sha256': 'd' * 64})
+    monkeypatch.setattr(installer, 'stage_helper_source', lambda *a: str(tmp_path / 'staged'))
+    def remote(*args, **kwargs):
+        if 'test -e' in args[1]:
+            return ''
+        raise subprocess.CalledProcessError(7, ['transport', marker])
+    monkeypatch.setattr(installer, '_remote', remote)
+    monkeypatch.setattr(helper.cr.Runtime, '_helper_proof', lambda prover, entry, *a: prover.remote_json(entry, ['proof']))
+    work = tmp_path / 'work'
+    args = SimpleNamespace(work=work, target=target, label='fixture', runtime=tmp_path, hosts=None, command='release', dry_run=True)
+    assert helper.release(args) == 3
+    captured = capsys.readouterr()
+    assert marker not in captured.out + captured.err
+    assert all(marker.encode() not in p.read_bytes() for p in work.rglob('*') if p.is_file())
