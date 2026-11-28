@@ -684,6 +684,12 @@ def test_conditional_show_fallbacks_and_validation(monkeypatch):
         for invalid in ({"changed_after": "bad"}, {"changed_after": 5}, {"events_after": ""}, {"events_after": 5}):
             with pytest.raises(VerbError):
                 await server._on_work_lanes_show({**msg, **invalid})
+        monkeypatch.undo()
+        for i in range(9):
+            version = (await env.store.get_work_lane(lane["lane_id"]))["lane"]["version"]
+            await env.op("set_text", {"title": f"Changed {i}"}, lane=lane["lane_id"], version=version)
+            await server._on_work_lanes_show({**msg, "changed_after": ""})
+        assert (await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
         restarted = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         restarted.work_lanes = WorkLanesInventory(env.store, sessions, restarted.broadcast)
         assert (await restarted._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
