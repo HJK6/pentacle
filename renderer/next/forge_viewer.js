@@ -357,7 +357,8 @@ function createForgeViewer(root, options = {}) {
   function measure() {
     const nextPhone = embedded || window.innerWidth < PHONE_WIDTH;
     const nextWide = !nextPhone && root.clientWidth >= SEARCH_WIDTH;
-    const columns = nextPhone ? 2 : Math.max(1, Math.floor((root.clientWidth - 14) / 228));
+    const homeWidth = home.clientWidth || root.clientWidth;
+    const columns = nextPhone ? 2 : Math.max(1, Math.floor((homeWidth - 14) / 228));
     if (phone !== nextPhone || wide !== nextWide) {
       phone = nextPhone;
       wide = nextWide;
@@ -436,6 +437,7 @@ function createForgeViewer(root, options = {}) {
       timer = window.setInterval(() => { void refresh(); }, REFRESH_INTERVAL);
       try { seen = JSON.parse(window.localStorage.getItem(SEEN)) || {}; } catch { seen = {}; }
       observer.observe(root);
+      observer.observe(home);
       document.addEventListener('click', outside);
       measure();
       renderMode();

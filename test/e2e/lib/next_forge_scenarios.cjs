@@ -181,6 +181,22 @@ async function homeJourney({ page, origin, report }) {
   await click(page, control('Back'));
   await text(page, filter + ' span', 'Bench fixtures');
   assert.equal(await page.locator(tile() + ' .dash-home-changed').count(), 0);
+  await click(page, filter);
+  await page.locator('.dash-project-choice').first().click();
+  await page.setViewportSize({ width: 1200, height: 320 });
+  // Exercise the width at which the scrollbar takes the second tile's space.
+  await page.addStyleTag({ content: `
+    .stage .forge-card { width: 470px !important; flex: none !important; }
+    .stage .forge-home { overflow-y: scroll; scrollbar-gutter: stable; }
+  ` });
+  const recent = page.locator('.dash-home-recent');
+  await recent.waitFor();
+  await page.waitForFunction(() => {
+    const home = document.querySelector('.forge-home');
+    return home.closest('.forge-card').clientWidth === 470 && home.clientWidth < 470
+      && home.querySelectorAll('.dash-home-recent b').length === 1;
+  });
+  assert.deepEqual(await recent.locator('b').allTextContents(), ['Test spacer']);
   mark(report, 'Recent and project order, filters, search, changed dot, Back and deferred viewer');
 }
 
