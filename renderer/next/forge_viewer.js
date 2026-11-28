@@ -32,7 +32,7 @@ function createForgeViewer(root, options = {}) {
   const fetch = options.fetch ?? window.fetch.bind(window);
   let open = false, pending, catalog, homeData, wanted, active, notice, failed;
   let etag, timer, pullStart;
-  let projectFilter = null, query = '', searching = false, pop = null, seen = {};
+  let projectFilter = null, query = '', searching = false, pop = null, seen = null;
   let phone = false, wide = false, recentLimit = 1, headset = false;
   const xr = window.navigator.xr;
 
@@ -123,9 +123,13 @@ function createForgeViewer(root, options = {}) {
     return item.published_at !== seen[modelKey(project, item)];
   }
 
+  function saveSeen() {
+    try { window.localStorage.setItem(SEEN, JSON.stringify(seen)); } catch {}
+  }
+
   function markOpened({ project, model }) {
     seen[modelKey(project, model)] = model.published_at;
-    try { window.localStorage.setItem(SEEN, JSON.stringify(seen)); } catch {}
+    saveSeen();
   }
 
   function renderBar() {
@@ -394,6 +398,11 @@ function createForgeViewer(root, options = {}) {
       if (request.signal.aborted) return;
       if (next?.schema !== 'model-catalog.v1' || !Array.isArray(next.projects)) throw new Error('Invalid Forge catalog');
       homeData = forgeHome(next);
+      if (seen === null) {
+        seen = Object.fromEntries(next.projects.flatMap(project =>
+          project.models.map(model => [modelKey(project, model), model.published_at])));
+        saveSeen();
+      }
       catalog = next;
       etag = response.headers?.get('ETag');
       projectFilter = homeData.content(projectFilter, '').project?.id ?? null;
@@ -431,11 +440,17 @@ function createForgeViewer(root, options = {}) {
   const observer = new window.ResizeObserver(measure);
   return {
     open(target) {
+      if (!open) {
+        seen = null;
+        try {
+          const saved = JSON.parse(window.localStorage.getItem(SEEN));
+          if (saved && typeof saved === 'object' && !Array.isArray(saved)) seen = saved;
+        } catch {}
+      }
       wanted = target;
       open = true;
       window.clearInterval(timer);
       timer = window.setInterval(() => { void refresh(); }, REFRESH_INTERVAL);
-      try { seen = JSON.parse(window.localStorage.getItem(SEEN)) || {}; } catch { seen = {}; }
       observer.observe(root);
       observer.observe(home);
       document.addEventListener('click', outside);

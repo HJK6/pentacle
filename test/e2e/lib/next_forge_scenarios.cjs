@@ -151,7 +151,7 @@ async function drag(page, from, to, button = 'left') {
   await page.mouse.up({ button });
 }
 
-async function homeJourney({ page, origin, report }) {
+async function homeJourney({ page, origin, report, fixture }) {
   const loads = [];
   page.on('request', req => { if (req.url().includes('/model-viewer.bundle.js')) loads.push(req.url()); });
   await page.setViewportSize({ width: 2000, height: 900 });
@@ -160,7 +160,11 @@ async function homeJourney({ page, origin, report }) {
   assert.deepEqual(await page.locator('.dash-home-recent b').allTextContents(), ['Test spacer', 'Firing jig', 'Bin divider']);
   assert.deepEqual(await page.locator('.forge-home [data-project] b').allTextContents(), ['Bench fixtures', 'Kiln tools', 'Storage bins']);
   assert.equal(loads.length, 0);
+  assert.equal(await page.locator('.forge-home .dash-home-changed').count(), 0);
+  await fixture.revise('Revised test spacer');
+  await goto(page, origin, HOME);
   await visible(page, tile() + ' .dash-home-changed');
+  await visible(page, '.forge-home [data-project=bench] .dash-home-changed');
   await click(page, filter);
   assert.deepEqual(await page.locator('.dash-project-choice').allTextContents(), ['All projects3', 'Bench fixtures1', 'Kiln tools1', 'Storage bins1']);
   await page.locator('.dash-project-choice', { hasText: 'Kiln tools' }).click();
@@ -196,7 +200,7 @@ async function homeJourney({ page, origin, report }) {
     return home.closest('.forge-card').clientWidth === 470 && home.clientWidth < 470
       && home.querySelectorAll('.dash-home-recent b').length === 1;
   });
-  assert.deepEqual(await recent.locator('b').allTextContents(), ['Test spacer']);
+  assert.deepEqual(await recent.locator('b').allTextContents(), ['Revised test spacer']);
   mark(report, 'Recent and project order, filters, search, changed dot, Back and deferred viewer');
 }
 

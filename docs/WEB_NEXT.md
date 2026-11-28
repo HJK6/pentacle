@@ -33,7 +33,7 @@ Save and Save As keep named compositions in this browser profile on this web ori
 
 Theme values are declared at the start of `renderer/next/style.css`. Dark is the default; the other themes are stored under `pentacle.next.theme`, separate from the current Web settings. The CSS after the token block uses those tokens.
 
-Run `npm run build:web` to build both entries. The `next-*` scenarios in `test/e2e/lib/next_scenarios.js` run in the hermetic web gate; for a focused run use `node test/e2e/web_gate.js --scenario next-home-rail` with the prepared gate Python environment. The full release gate uses the `web-gate` target in `scripts/gate_env.py`. The
+Run `npm run build:web` to build the shell and both app pages (Design and Forge). The `next-*` scenarios in `test/e2e/lib/next_scenarios.js` run in the hermetic web gate; for a focused run use `node test/e2e/web_gate.js --scenario next-home-rail` with the prepared gate Python environment. The full release gate uses the `web-gate` target in `scripts/gate_env.py`. The
 `next-forge-*` scenarios use an isolated authenticated library fixture and
 run on native Windows Chrome when `PENTACLE_CHROME` points to its executable.
 

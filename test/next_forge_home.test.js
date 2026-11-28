@@ -41,31 +41,66 @@ test('U1 Recent, project order, counts, filter and search', () => {
     many.slice(0, 8).map(item => item.sheet.id));
 });
 
-function setup(t, data) {
+function setup(t, data, { storageAvailable = true } = {}) {
   const { window } = new JSDOM('<main></main>', { url: 'http://example.test/next/forge' });
+  if (!storageAvailable) Object.defineProperty(window, 'localStorage', {
+    get() { throw new window.DOMException('Storage unavailable', 'SecurityError'); },
+  });
   window.ResizeObserver = class { observe() {} disconnect() {} };
   const root = window.document.querySelector('main');
   Object.defineProperty(root, 'clientWidth', { value: 900 });
   const viewer = createForgeViewer(root, { fetch: async () => ({ ok: true, json: async () => data }) });
   t.after(() => { viewer.close(); window.close(); });
-  return { root, viewer };
+  return { root, viewer, setCatalog(next) { data = next; } };
 }
 
 test('U1 Home renders the recent row, project cards, empty state and clears changed dot after opening', async t => {
-  const { root, viewer } = setup(t, sample);
+  const { root, viewer, setCatalog } = setup(t, sample);
   await viewer.open();
   assert.deepEqual([...root.querySelectorAll('.dash-home-recent [data-model]')].map(el => el.dataset.model), ['clamp', 'spacer', 'spacer']);
   assert.deepEqual([...root.querySelectorAll('[data-project]')].map(el => el.dataset.project), ['bench', 'oven']);
-  assert.equal(root.querySelector('[data-model=clamp] i').className, 'dash-home-changed');
+  const dots = () => [...root.querySelectorAll('.forge-home .dash-home-changed')].map(dot =>
+    dot.closest('button').dataset.model ?? dot.closest('button').dataset.project);
+  assert.deepEqual(dots(), []);
+  const revised = structuredClone(sample);
+  revised.projects[1].models[0].published_at = '2025-02-01T00:00:00Z';
+  setCatalog(revised);
+  root.querySelector('.forge-title').click();
+  root.querySelector('.forge-menu-row').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(dots(), ['clamp', 'bench']);
   root.querySelector('[data-project=bench]').click();
   root.querySelector('[data-model=clamp]').click();
   root.querySelector('[aria-label=Back]').click();
   assert.equal(root.querySelector('.forge-filter span').textContent, 'Bench');
-  assert.equal(root.querySelector('[data-model=clamp] i'), null);
+  assert.deepEqual(dots(), []);
+  root.querySelector('.forge-filter').click();
+  root.querySelector('.dash-project-choice').click();
+  assert.deepEqual(dots(), []);
 
   const empty = setup(t, catalog());
   await empty.viewer.open();
   assert.equal(empty.root.querySelector('.forge-notice').textContent, 'No models yet.');
+});
+
+test('U1 re-entrant Home open retains changed marks when storage is unavailable', async t => {
+  const { root, viewer, setCatalog } = setup(t, sample, { storageAvailable: false });
+  const dots = () => root.querySelectorAll('.forge-home .dash-home-changed').length;
+  await viewer.open();
+  assert.equal(dots(), 0);
+
+  const revised = structuredClone(sample);
+  revised.projects[1].models[0].published_at = '2025-02-01T00:00:00Z';
+  setCatalog(revised);
+  await viewer.open();
+  assert.equal(dots(), 2);
+  root.querySelector('[data-model=clamp]').click();
+  root.querySelector('[aria-label=Back]').click();
+  assert.equal(dots(), 0);
+
+  // Returning to a dashboard hidden by another pane reopens the same viewer.
+  await viewer.open();
+  assert.equal(dots(), 0);
 });
 
 test('U1/U2 project find starts at nine and switcher starts on the model project', async t => {
