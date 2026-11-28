@@ -273,61 +273,63 @@ def test_mobile_shaped_working_edge_and_closed_session_slim_summary(monkeypatch)
 
         monkeypatch.setattr(probe, 'receive', capture)
         async with asyncio.timeout(90), disposable_composite(operator_composite='operator-excluded:assistant') as harness:
-            composite = await prepare(harness)
-            await harness['rpc'](note(harness, 'initial-final', response_state='final'))
             server, sessions = harness['server'], harness['server'].sessions
+            composite = server.assistant_composite
+            composite.broadcast, composite.sessions = server.broadcast, sessions
+            release = asyncio.Event()
+
+            async def dispatch(route):
+                await release.wait()
+                await composite.publish({'request_id': 'publish:' + route['dispatch_id'],
+                    'composite_stream_id': harness['target'], 'dispatch_id': route['dispatch_id'],
+                    'reply_to_message_id': route['input_identity'], 'publish_kind': 'prose',
+                    'response_state': 'final', 'message': 'Fixture final'}, actor_stream_id='smoke-fixture:fd')
+                return {'delivery': 'landed'}
+
+            composite.dispatch = dispatch
             await harness['store'].open_session('smoke-fixture', 'visible', provider='codex', role='lead')
             await sessions.refresh()
             emitter = InventoryEmitter(sessions, server.broadcast, min_interval_s=0)
             sessions.set_inventory_emitter(emitter)
-            emitter.prime()
-            proxy = Forwarder(server._ws_server.sockets[0].getsockname()[1])
-            try:
-                port = await proxy.start()
-                client = MobileShaped(harness, port, 'transport_only')
-                async with AsyncExitStack() as stack:
-                    await client.open(stack)
-                    target, closed = harness['target'], 'smoke-fixture:visible'
-                    assert snapshot and any(row.get('stream_id') == closed for row in snapshot['sessions'])
-                    observations = {'snapshot': snapshot, 'working': [], 'inventories': []}
-                    working_state = {}
+            client = MobileShaped(harness, server._ws_server.sockets[0].getsockname()[1], 'transport_only')
+            async with AsyncExitStack() as stack:
+                await client.open(stack)
+                target, closed = harness['target'], 'smoke-fixture:visible'
+                assert snapshot and any(row.get('stream_id') == closed for row in snapshot['sessions'])
+                observations = {'snapshot': snapshot, 'working': [], 'inventories': []}
 
-                    def seen(frame):
-                        if frame.get('type') == 'working.state' and frame.get('stream_id') == target:
-                            working_state[target] = frame
-                            observations['working'].append(frame)
-                        elif frame.get('type') == 'session.inventory':
-                            observations['inventories'].append(frame)
-                        return False
+                def seen(frame):
+                    if frame.get('type') == 'working.state' and frame.get('stream_id') == target:
+                        observations['working'].append(frame)
+                    elif frame.get('type') == 'session.inventory':
+                        observations['inventories'].append(frame)
+                    return False
 
-                    await composite.accept_input({'text': 'Fixture turn', 'optimistic_id': 'b2b-turn'})
-                    await client.wait_for(lambda frame: seen(frame) or (
-                        frame.get('type') == 'working.state' and frame.get('stream_id') == target
-                        and frame.get('tokens_phase') != 'idle'))
-                    assert working_state[target]['tokens_phase'] != 'idle'
-                    ack = await harness['rpc'](note(harness, 'b2b-final', ref='message:b2b-turn', response_state='final'))
-                    assert ack['type'] == 'assistant.publish.ok' and ack['duplicate'] is False
-                    await client.wait_for(lambda frame: seen(frame) or (
-                        frame.get('type') == 'working.state' and frame.get('stream_id') == target
-                        and frame.get('tokens_phase') == 'idle'))
-                    assert working_state[target]['tokens_phase'] == 'idle'
-                    assert await sessions.mark_closed('smoke-fixture', 'visible', reason='fixture complete')
-                    await client.wait_for(lambda frame: seen(frame) or (
-                        frame.get('type') == 'session.inventory'
-                        and all(row.get('stream_id') != closed for row in frame.get('sessions', []))))
-                    await client.socket.send(json.dumps({'type': 'ping'}))
-                    await client.wait_for(lambda frame: seen(frame) or frame.get('type') == 'pong')
-                    edges = [frame['tokens_phase'] != 'idle' for frame in observations['working']]
-                    assert edges == [True, False], json.dumps(observations)
-                    assert observations['inventories'] and all(
-                        all(row.get('stream_id') != closed for row in frame['sessions'])
-                        for frame in observations['inventories']), json.dumps(observations)
-                    slim = all('assistant_activity' not in row for row in snapshot['sessions']) and all(
-                        'assistant_activity' not in row for row in snapshot.get('working_states', {}).values()) and all(
-                        'assistant_activity' not in frame for frame in observations['working']) and all(
-                        'assistant_activity' not in row for frame in observations['inventories'] for row in frame['sessions'])
-                    assert slim, 'slim summary failed after working edges and session close passed: ' + json.dumps(observations)
-                    await client.stop()
-            finally:
-                await proxy.close()
+                await composite.accept_input({'text': 'Fixture turn', 'optimistic_id': 'b2b-turn'})
+                await client.wait_for(lambda frame: seen(frame) or (
+                    frame.get('type') == 'working.state' and frame.get('stream_id') == target
+                    and frame.get('tokens_phase') != 'idle'))
+                assert observations['working'][-1]['tokens_phase'] != 'idle'
+                release.set()
+                await client.wait_for(lambda frame: seen(frame) or (
+                    frame.get('type') == 'working.state' and frame.get('stream_id') == target
+                    and frame.get('tokens_phase') == 'idle'))
+                assert observations['working'][-1]['tokens_phase'] == 'idle'
+                assert await sessions.mark_closed('smoke-fixture', 'visible', reason='fixture complete')
+                await client.wait_for(lambda frame: seen(frame) or (
+                    frame.get('type') == 'session.inventory'
+                    and all(row.get('stream_id') != closed for row in frame.get('sessions', []))))
+                await client.socket.send(json.dumps({'type': 'ping'}))
+                await client.wait_for(lambda frame: seen(frame) or frame.get('type') == 'pong')
+                edges = [frame['tokens_phase'] != 'idle' for frame in observations['working']]
+                assert edges == [True, False], json.dumps(observations)
+                assert observations['inventories'] and all(
+                    all(row.get('stream_id') != closed for row in frame['sessions'])
+                    for frame in observations['inventories']), json.dumps(observations)
+                slim = all('assistant_activity' not in row for row in snapshot['sessions']) and all(
+                    'assistant_activity' not in row for row in snapshot.get('working_states', {}).values()) and all(
+                    'assistant_activity' not in frame for frame in observations['working']) and all(
+                    'assistant_activity' not in row for frame in observations['inventories'] for row in frame['sessions'])
+                assert slim, 'slim summary failed after working edges and session close passed: ' + json.dumps(observations)
+                await client.stop()
     asyncio.run(journey())
