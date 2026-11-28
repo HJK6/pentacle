@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter
 from contextlib import AsyncExitStack, suppress
 import json
+from itertools import groupby
 import logging
 import os
 from pathlib import Path
@@ -321,8 +322,7 @@ def test_mobile_shaped_working_edge_and_closed_session_slim_summary(monkeypatch)
                     and all(row.get('stream_id') != closed for row in frame.get('sessions', []))))
                 await client.socket.send(json.dumps({'type': 'ping'}))
                 await client.wait_for(lambda frame: seen(frame) or frame.get('type') == 'pong')
-                edges = [frame['tokens_phase'] != 'idle' for frame in observations['working']]
-                assert edges == [True, False], json.dumps(observations)
+                assert [phase for phase, _ in groupby(frame['tokens_phase'] for frame in observations['working'])] == ['down', 'idle'], json.dumps(observations)
                 assert observations['inventories'] and all(
                     all(row.get('stream_id') != closed for row in frame['sessions'])
                     for frame in observations['inventories']), json.dumps(observations)
