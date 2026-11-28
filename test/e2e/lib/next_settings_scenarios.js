@@ -17,7 +17,7 @@ const mouse = (s,type,x,y,held=false) => s.send('Input.dispatchMouseEvent',{type
 
 async function enter(ctx,width=1440) {
   await ctx.session.send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
-  await ctx.session.send('Page.navigate',{url:ctx.url+'next/'});
+  await ctx.session.send('Page.navigate',{url:new URL('/', ctx.url).href});
   await wait(ctx,`!!${q('.chats-button')} && window.PentacleChatStore.getState().sessions.some(s=>s.stream_id==='local:web-gate-1')`,'web fixture inventory');
 }
 async function openChat(ctx) {
