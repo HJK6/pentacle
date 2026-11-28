@@ -74,6 +74,7 @@ function createForgeModel(root, dom, options) {
     if (selected) clearPick();
     else setSheet(!sheetOpen);
   });
+  grip.textContent = '';
   const detailsBody = add(details, 'div', 'forge-details-body');
   const partSheet = add(details, 'div', 'forge-part-sheet');
 
@@ -327,8 +328,7 @@ function createForgeModel(root, dom, options) {
     startCamera = camera;
     const { model, index } = current;
     stepper.hidden = model.views.length < 2;
-    const selected = view();
-    viewName.textContent = selected.title;
+    viewName.textContent = view().title;
     add(viewName, 'small', '', (index + 1) + ' / ' + model.views.length);
     setViewsOpen(false);
     viewList.replaceChildren();
@@ -346,17 +346,15 @@ function createForgeModel(root, dom, options) {
     slider.hidden = true;
     explodeButton.setAttribute('aria-pressed', 'false');
     hidden = new Set();
-    clearPick();
-    setPhone(phone);
+    selected = null;
+    renderSelection();
     void loadMesh();
   }
 
   function clearPick() {
-    const hadPick = !!selected;
-    selected = null;
-    viewer?.select(null);
-    renderSelection();
-    return hadPick;
+    if (!selected) return false;
+    pick(null);
+    return true;
   }
 
   const observer = new window.ResizeObserver(resize);
@@ -376,6 +374,7 @@ function createForgeModel(root, dom, options) {
       picture.removeAttribute('src');
       setViewsOpen(false);
       detailsOpen = true;
+      details.hidden = false;
     },
     snapshot: () => viewer?.snapshot(),
     setPhone, toggleDetails, setViewsOpen, step, toggleExplode, clearPick, hidePicked,

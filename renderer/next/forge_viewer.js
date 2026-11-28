@@ -137,6 +137,7 @@ function createForgeViewer(root, options = {}) {
     searchButton.hidden = wide || searching;
     searchClose.hidden = !narrowSearch;
     actions.hidden = narrowSearch;
+    if (full) full.hidden = phone;
     title.setAttribute('aria-expanded', String(!active && pop === 'menu'));
     filter.setAttribute('aria-expanded', String(pop === 'projects'));
     filterName.textContent = homeData.content(projectFilter, '').project?.title ?? 'All projects';
@@ -356,7 +357,7 @@ function createForgeViewer(root, options = {}) {
   function measure() {
     const nextPhone = embedded || window.innerWidth < PHONE_WIDTH;
     const nextWide = !nextPhone && root.clientWidth >= SEARCH_WIDTH;
-    const columns = Math.max(1, Math.floor((root.clientWidth - 20) / 152));
+    const columns = nextPhone ? 2 : Math.max(1, Math.floor((root.clientWidth - 14) / 228));
     if (phone !== nextPhone || wide !== nextWide) {
       phone = nextPhone;
       wide = nextWide;
@@ -391,9 +392,9 @@ function createForgeViewer(root, options = {}) {
       const next = await response.json();
       if (request.signal.aborted) return;
       if (next?.schema !== 'model-catalog.v1' || !Array.isArray(next.projects)) throw new Error('Invalid Forge catalog');
+      homeData = forgeHome(next);
       catalog = next;
       etag = response.headers?.get('ETag');
-      homeData = forgeHome(next);
       projectFilter = homeData.content(projectFilter, '').project?.id ?? null;
       failed = false;
       if (wanted) {

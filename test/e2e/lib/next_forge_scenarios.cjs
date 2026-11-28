@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { launchOptions } = require('../../../lib/design_record.cjs');
+const { headlessChromeArgs } = require('./chrome_launch.cjs');
 const { operator, tailnetArgs, proxy, request, withHost, writeForgeDashboardFixture } = require('./model_library_fixture.cjs');
 
 const HOME = '/next/forge';
@@ -415,6 +415,9 @@ async function phoneJourney({ browser, origin, report }) {
       await modelFromHome(page);
       await visible(page, '[data-sheet=peek] .forge-details');
       await hidden(page, control('Details'));
+      await hidden(page, control('Full screen'));
+      await hidden(page, '.forge-project-crumb');
+      assert.equal(await page.locator('.forge-sheet-grip').textContent(), '');
       const grip = await page.locator('.forge-sheet-grip').boundingBox();
       await touchDrag(touch, [{ x: grip.x + grip.width/2, y: grip.y + grip.height/2 }],
         [{ x: grip.x + grip.width/2, y: grip.y - 180 }]);
@@ -431,7 +434,11 @@ async function phoneJourney({ browser, origin, report }) {
       assert.notEqual((await camera(page)).turn, start.turn);
       await touchDrag(touch, [{ x: 125, y: 190 }, { x: 210, y: 190 }],
         [{ x: 90, y: 180 }, { x: 250, y: 200 }]);
-      assert.ok((await camera(page)).zoom > start.zoom);
+      const zoomed = await camera(page);
+      assert.ok(zoomed.zoom > start.zoom);
+      await touchDrag(touch, [{ x: 90, y: 185 }, { x: 180, y: 185 }],
+        [{ x: 120, y: 210 }, { x: 210, y: 210 }]);
+      assert.notDeepEqual((await camera(page)).target, zoomed.target);
       await page.screenshot({ path: path.join(report.dir, `forge-phone-${width}.png`) });
       mark(report, `Sheet, part tap, turn, pinch, search and pull refresh at ${width} CSS px`);
     } catch (error) {
@@ -557,7 +564,11 @@ function isolated(journey) {
     let browser;
     try {
       if (chromeBin) process.env.PENTACLE_CHROME = chromeBin;
-      browser = await chromium.launch(launchOptions());
+      browser = await chromium.launch({
+        headless: true, chromiumSandbox: true,
+        executablePath: process.env.PENTACLE_CHROME,
+        args: headlessChromeArgs([], { playwright: true }),
+      });
       mark(report, 'Forge browser and fixture host', { browser: browser.version(), platform: process.platform, release: os.release() });
       const fixture = await writeForgeDashboardFixture(root);
       await withHost(fixture, tailnetArgs(operator, true), async ({ port }) => {

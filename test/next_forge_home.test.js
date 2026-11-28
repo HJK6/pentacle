@@ -36,6 +36,9 @@ test('U1 Recent, project order, counts, filter and search', () => {
   assert.equal(home.content('vanished', '').project, undefined);
   assert.equal(home.content('vanished', '').matches.length, 3);
   assert.equal(forgeHome(catalog()).content(null, '').empty, true);
+  const many = Array.from({ length: 10 }, (_, index) => model('m' + index, 'Model ' + index, '2025-01-01'));
+  assert.deepEqual(forgeHome(catalog(project('test', 'Test', ...many))).content(null, '').recent.map(({ item }) => item.sheet.id),
+    many.slice(0, 8).map(item => item.sheet.id));
 });
 
 function setup(t, data) {
