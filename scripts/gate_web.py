@@ -16,9 +16,17 @@ def main():
     commands = [('browser', ['node', 'test/e2e/web_gate.js', *scenario_args]),
                 ('interrupt', ['node', '--test', 'test/e2e/web_gate_interrupt.test.js'])]
     for name, argv in commands:
+        report_root = summary.parent / 'web-browser-reports'
+        env = {**os.environ, 'PENTACLE_WEB_GATE_REPORT_ROOT': str(report_root)}
         with (summary.parent / ('web-%s.log' % name)).open('w') as log:
-            done = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
-        phases.append({'name': name, 'returncode': done.returncode})
+            done = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, env=env)
+        phase = {'name': name, 'returncode': done.returncode}
+        if name == 'browser':
+            verdicts = sorted(report_root.glob('*/web_gate/verdict.json'))
+            if verdicts:
+                verdict = json.loads(verdicts[0].read_text())
+                phase.update({key: verdict[key] for key in ('scenarios_passed', 'scenarios_failed', 'failed_scenarios') if key in verdict})
+        phases.append(phase)
         summary.write_text(json.dumps({'schema': 'pentacle.web-gate-summary.v1', 'phases': phases}) + '\n')
         if done.returncode:
             return 1
