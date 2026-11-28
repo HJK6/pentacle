@@ -114,7 +114,7 @@ def test_path_requires_file_tier(candidate, monkeypatch, capsys):
     assert "path" in capsys.readouterr().err.lower()
 
 
-@pytest.mark.parametrize("mode", ["success", "no_junit", "mismatch"])
+@pytest.mark.parametrize("mode", ["success", "no_junit", "mismatch", "tool_bin", "missing_tool_bin"])
 def test_file_tier_runs_selected_file_and_returns_evidence(candidate, monkeypatch, tmp_path, capsys, mode):
     repo = tmp_path / "source"
     scripts = repo / "scripts"
@@ -124,7 +124,7 @@ def load_config():
     return {"profiles": {"pentacle": {"targets": {"v2-pytest": {}}}},
             "search_path": {"darwin": [], "linux": []}, "system_path": []}
 def build_env(config, profile, target, **kw):
-    return {"PENTACLE_GATE_EVIDENCE_DIR": str(kw["evidence"])}
+    return {"PENTACLE_GATE_EVIDENCE_DIR": str(kw["evidence"]), "PATH": ":".join(str(__import__("pathlib").Path(v["path"]).parent) for v in kw["toolchain"].values())}
 ''')
     test_file = repo / "services/chat-stream-v2/tests/test_x.py"
     test_file.parent.mkdir(parents=True)
@@ -137,10 +137,18 @@ def build_env(config, profile, target, **kw):
     bundle = tmp_path / "candidate.bundle"
     bundle.unlink()
     subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD"], check=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tool_bin = tmp_path / "gate-tools"
+    if mode == "tool_bin":
+        tool_bin.mkdir()
+        (tool_bin / "tmux").write_text("#!/bin/sh\nexit 0\n")
+        (tool_bin / "tmux").chmod(0o755)
     python = tmp_path / "venv/bin/python"
     python.parent.mkdir(parents=True)
     python.write_text(f'''#!{sys.executable}
 import json, os, pathlib, sys
+if {mode == "tool_bin"!r}:
+    assert os.environ["PATH"].split(os.pathsep)[0] == {str(tool_bin)!r}
 assert sys.argv[1:3] == ["-m", "pytest"]
 assert sys.argv[3].endswith("services/chat-stream-v2/tests/test_x.py")
 assert sys.argv[4:7] == ["-q", "-p", "no:cacheprovider"]
@@ -155,8 +163,9 @@ print("file test ran")
     candidate[candidate.index("--commit") + 1] = sha
     candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
     fake_ssh(monkeypatch, tmp_path, mismatch=mode == "mismatch")
-    result = peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"])
-    if mode != "success":
+    extra = ["--tool-bin", "gate-tools"] if mode in {"tool_bin", "missing_tool_bin"} else []
+    result = peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py", *extra])
+    if mode not in {"success", "tool_bin"}:
         assert result != 0
         assert "PASS" not in capsys.readouterr().out
         return
