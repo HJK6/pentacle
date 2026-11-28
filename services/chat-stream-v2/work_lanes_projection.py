@@ -20,6 +20,7 @@ from typing import Any, Awaitable, Callable
 
 from work_lane_progress import lane_state, lane_progress, seat_live, seat_working, working_spec_ids, member_status_behind
 from store_work_index import member_ids
+from store import StoreReadBusy
 from store_work_lane_episodes import LaneEpisodeSink
 from _shared.lane_icons import resolve_icon
 from _shared.lane_hues import resolve_hue
@@ -43,6 +44,7 @@ def _line(member, field_id, raw_key):
 
 
 LANE_FRAME_CAP = 64
+BUSY_RETRY_BACKOFF_S = 1.0
 # Durable seat fields the lane reconciles read; activity and display fields are not inputs.
 LANE_INPUT_FIELDS = ("stream_id", "session_generation", "status", "presumed_dead_at", "offline_since_ts",
                      "pane_status", "role", "visibility", "provider", "assigned_spec_id", "spec_id", "spec_ids")
@@ -551,6 +553,7 @@ class WorkLanesInventory:
                 continue
             reconcile, self._dirty, self._emit_dirty = self._dirty, False, False
             self._last_pass = time.monotonic()
+            reconciled = False
             try:
                 if not reconcile:
                     await self.emit_if_changed()
@@ -564,6 +567,7 @@ class WorkLanesInventory:
                     # episode alerts and the frame are built from the new state.
                     await self.store.reconcile_lane_lifecycle()
                     await self.store.reconcile_work_lane_episodes(self.episode_sink)
+                    reconciled = True
                 except Exception:
                     # The next inventory observation retries rather than skipping as unchanged.
                     self._input_signature = None
@@ -574,6 +578,11 @@ class WorkLanesInventory:
                     # 600 s default) without decoding observations.
                     self.worked.refresh(await self.store.work_lane_census_spec_ids())
                 await self.emit_if_changed()
+            except StoreReadBusy:
+                self._emit_dirty = True
+                if reconcile and not reconciled: self._dirty = True
+                log.warning("work lanes refresh busy; retrying")
+                self._last_pass = time.monotonic() + max(0.0, BUSY_RETRY_BACKOFF_S - self.refresh_min_s)
             except Exception:  # noqa: BLE001 - a lane refresh must not break session paths
                 log.exception("work lanes refresh failed")
             finally:
