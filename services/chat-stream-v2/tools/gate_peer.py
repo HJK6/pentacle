@@ -33,6 +33,7 @@ def closed_env(scratch, venv, tier="contract", tool_bin=None):
         checkout=scratch / "repo", toolchain=tools,
         venv=venv, home=scratch / "home", tmp=scratch / "tmp", locale_name=locale,
         evidence=scratch / "evidence", attempt_id="peer", pass_env={}, ambient={},
+        extra={"TMUX_TMPDIR": str(scratch / "tmp")},
     )
     if tool_bin:
         env["PATH"] = str(tool_bin) + os.pathsep + env["PATH"]

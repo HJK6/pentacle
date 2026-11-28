@@ -124,7 +124,7 @@ def load_config():
     return {"profiles": {"pentacle": {"targets": {"v2-pytest": {}}}},
             "search_path": {"darwin": [], "linux": []}, "system_path": []}
 def build_env(config, profile, target, **kw):
-    return {"PENTACLE_GATE_EVIDENCE_DIR": str(kw["evidence"]), "PATH": ":".join(str(__import__("pathlib").Path(v["path"]).parent) for v in kw["toolchain"].values())}
+    return {"PENTACLE_GATE_EVIDENCE_DIR": str(kw["evidence"]), "TMPDIR": str(kw["tmp"]), "PATH": ":".join(str(__import__("pathlib").Path(v["path"]).parent) for v in kw["toolchain"].values()), **kw.get("extra", {})}
 ''')
     test_file = repo / "services/chat-stream-v2/tests/test_x.py"
     test_file.parent.mkdir(parents=True)
@@ -149,6 +149,7 @@ def build_env(config, profile, target, **kw):
 import json, os, pathlib, sys
 if {mode == "tool_bin"!r}:
     assert os.environ["PATH"].split(os.pathsep)[0] == {str(tool_bin)!r}
+    assert os.environ.get("TMUX_TMPDIR") == os.environ["TMPDIR"]
 assert sys.argv[1:3] == ["-m", "pytest"]
 assert sys.argv[3].endswith("services/chat-stream-v2/tests/test_x.py")
 assert sys.argv[4:7] == ["-q", "-p", "no:cacheprovider"]
