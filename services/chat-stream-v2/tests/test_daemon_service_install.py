@@ -436,7 +436,8 @@ def test_helper_machines_resolution_matches_daemon(params, home, monkeypatch, ca
     machine_file = home / 'explicit.json' if source == 'explicit' else default_file
     if source != 'missing':
         default_file.write_text('{"machines": [{"name": "local"}]}')
-        machine_file.write_text('{"machines": [{"name": "local"}]}')
+        if source == 'explicit':
+            machine_file.write_text('{"machines": [{"name": "local"}]}')
     if source == 'explicit': env['PENTACLE_MACHINES_FILE'] = str(machine_file)
     if source == 'inline': env['PENTACLE_MACHINES_JSON'] = '{"machines": [{"name": "local"}]}'
     unit.write_bytes(plistlib.dumps(plist))
@@ -474,3 +475,10 @@ def test_helper_uses_daemon_environment(params, home, monkeypatch, tmp_path, sou
     unit.write_bytes(plistlib.dumps(plist))
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
     assert helper.environment(installer.LABEL)[1] == machine_file
+
+
+def test_load_machines_normalizes_repeated_tilde_separator(tmp_path):
+    from machines import load_machines
+    (tmp_path / 'machines.json').write_text('{"machines": [{"name": "selected"}]}')
+    machines = load_machines({'HOME': str(tmp_path), 'PENTACLE_MACHINES_FILE': '~//machines.json'})
+    assert machines[0].name == 'selected'

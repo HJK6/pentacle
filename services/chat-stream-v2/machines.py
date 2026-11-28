@@ -175,12 +175,16 @@ def machines_source(env: dict[str, str] | None = None, cwd: Path | None = None):
         return "inline", inline
     file_name = env.get("PENTACLE_MACHINES_FILE")
     if file_name:
-        config_path = Path(env.get("HOME") or str(Path.home())).expanduser() / file_name[2:] if file_name == "~" or file_name.startswith("~/") else Path(file_name).expanduser()
+        config_path = Path(file_name)
+        if config_path.parts[0] == "~":
+            config_path = Path(env.get("HOME") or str(Path.home())).expanduser().joinpath(*config_path.parts[1:])
+        else:
+            config_path = config_path.expanduser()
         if cwd is not None and not config_path.is_absolute():
             config_path = cwd / config_path
     else:
         home = Path(env.get("HOME") or str(Path.home())).expanduser()
-        config_path = home / ".config/pentacle-stream/machines.json"
+        config_path = home.joinpath(*Path(DEFAULT_MACHINES_FILE).parts[1:])
     return ("file", config_path) if config_path.exists() else ("local", None)
 
 
