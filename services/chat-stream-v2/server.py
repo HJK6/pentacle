@@ -75,7 +75,7 @@ from seat_token_telemetry import (
 )
 from sessions import VerbError, _finish_despite_cancel, with_bootstrap_state
 from design_links import validate_design_link
-from store import STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
+from store import SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
 from daemon_identity import (
     MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION,
 )
@@ -1100,6 +1100,7 @@ class Server:
         self.host_transfer = HostTransfer(self)
         if self.sessions is not None:
             self.sessions.actor_effect_lock = self.host_transfer.actor_lock
+            self.sessions.retry_self_close_intent = self._retry_self_close_intent
         self.handlers['assistant.transfer'] = self.host_transfer.operation
         from watch_wake import WatchWake
         self.watch_wake = WatchWake(getattr(self.sessions, "store", None), self.sessions)
@@ -6030,7 +6031,7 @@ class Server:
         payload = await self.reconciler.status(host=host)
         return {"type": "reconcile.status.ok", **payload}
 
-    async def _on_close(self, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _on_close(self, msg: dict[str, Any], *, retry_self_close: bool = False) -> dict[str, Any]:
         if "progeny_stream_id" in msg:
             log.info("close refused subsystem=sessions "
                      "bug_ref=spec_pentacle__remote_self_close_progeny_2026_09 "
@@ -6156,6 +6157,10 @@ class Server:
             actor_kind, auth_kind = "parent", "token_verified"
         else:
             actor_kind, auth_kind = "self", "token_verified"
+        direct_self = actor_kind == "self" and msg.get("_ruling_release") is None
+        requires_idle = bool(msg.get("requires_idle") or msg.get("reap"))
+        if direct_self and not requires_idle:
+            defer_if_working = True
         # `closed_by` names the caller; an operator connection carries no seat
         # stream id, so fall back to its authenticated principal.
         closed_by = caller_stream_id or str(auth.get("operator_principal") or "")
@@ -6186,14 +6191,15 @@ class Server:
             str(msg.get("reason") or ""),
             expected_generation=expected_generation,
             close_kind=close_kind,
-            requires_idle=bool(msg.get("requires_idle") or msg.get("reap"))
-            or manager_generation is not None,
+            requires_idle=requires_idle or manager_generation is not None,
             operator_override=bool(msg.get("operator_override"))
             and (operator_authenticated or coordinator_authorized)
             and manager_generation is None,
             operator_confirm=msg.get("operator_confirm") is True
             and manager_generation is None,
             defer_if_working=defer_if_working,
+            audit_deferred=not retry_self_close,
+            allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
             # Only an explicit own-busy-child force request may use recovery;
             # ordinary FD closes use the same disposition guard as parents.
@@ -6220,10 +6226,18 @@ class Server:
         # non-error deferral (not a kill, not a generic failure) — intercept it
         # before the `already_closed` read below.
         if result.get("deferred"):
+            generation = auth.get("session_generation")
+            intent_saved = bool(direct_self and generation and not retry_self_close)
+            if intent_saved:
+                key = SELF_CLOSE_INTENT_PREFIX + json.dumps([target_stream_id, generation])
+                await self.store.put(key, json.dumps({
+                    "request_id": attribution["request_id"], "reason": str(msg.get("reason") or ""),
+                }))
             return {
                 "type": "close.deferred", "ok": False, "host": host,
                 "session_name": name, "deferred": True,
                 "reason": result.get("reason"), "session": result.get("session"),
+                **({"intent_saved": True} if intent_saved else {}),
                 **_claim_wire_fields(claim_verified, claim_mismatch),
             }
         # The close ladder replaced `close.degraded` (2026-08-05 ruling): a kill
@@ -6249,6 +6263,48 @@ class Server:
             "warnings": result.get("warnings", []),
             **_claim_wire_fields(claim_verified, claim_mismatch),
         }
+
+    async def _retry_self_close_intent(self, key: str, value: str) -> None:
+        try:
+            parts = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))
+            if not isinstance(parts, list) or not all(isinstance(part, str) and part for part in parts):
+                raise ValueError("invalid self-close intent key")
+            stream_id, generation = parts
+            host, name = stream_id.split(":", 1)
+            if not host or not name:
+                raise ValueError("invalid self-close stream ID")
+        except (ValueError, RecursionError):
+            await self.store.settle_self_close_intent(key, value)
+            return
+        actor = (stream_id, generation)
+        try:
+            await self.store.require_current_actor(*actor)
+            actor_reset = host_transfer.actor_context.set(actor)
+            try:
+                async with self.host_transfer.actor_lock(actor):
+                    await self.store.require_current_actor(*actor)
+                    intent = json.loads(value)
+                    reply = await self._on_close({
+                        "type": "close", "host": host, "session_name": name,
+                        "request_id": intent["request_id"], "reason": intent["reason"],
+                        "expected_generation": generation, "defer_if_working": True,
+                        "_auth_context": {"token_verified": True, "stream_id": stream_id,
+                                          "session_generation": generation},
+                    }, retry_self_close=True)
+            finally:
+                host_transfer.actor_context.reset(actor_reset)
+        except (VerbError, host_transfer.TransferError) as exc:
+            reply = {"type": "close.error", "error_code": exc.code, "error": str(exc)}
+        except Exception:  # recovery settles an unexpected route error
+            log.exception("deferred self-close replay failed")
+            reply = {"type": "close.error", "error_code": "internal_error"}
+        code = reply.get("error_code")
+        if reply["type"] == "close.deferred" or code in {"authority_prepared", "work_observation_changed"}:
+            return
+        if reply["type"] in {"close.ruling_refused", "close.ruling_release_blocked"}:
+            code = reply["type"]
+        refusal = f"{code}: {reply.get('error') or reply.get('reason') or code}" if code else None
+        await self.store.settle_self_close_intent(key, value, refusal=refusal)
 
     async def _seat_close_admission(self, auth, caller, target, row):
         # Runs after acquiring the target lifecycle and graph locks, directly
