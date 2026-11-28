@@ -1,6 +1,6 @@
 # Pentacle Web: next view
 
-The next view is a separate browser entry at `/next/` in the same authenticated web release as `/`. `/next` redirects to the trailing slash. Its assets use root-relative paths under `/next/`; the current entry remains available at `/`.
+The new web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard links and assets under `/next/` keep their existing addresses. The classic web is available at `/legacy/` under the same sign-in.
 
 `renderer/next/entry.js` installs the existing web bridge and uses the shared chat store and transcript renderer. `renderer/next/layout.js` owns the pure card layout transitions, including the shared dashboard or picture slot and lanes rules. The lanes card is independent of chat cards and keeps its navigation state when hidden. `renderer/terminal_view.js` provides the xterm setup shared with the current view. The new composer's capture and delivery paths use the existing browser recorder, voice take and chat bridge.
 
@@ -164,6 +164,8 @@ event.
 
 ### Loading the latest version
 
+The bridge checks the desktop's supported protocol range against each daemon welcome. If the ranges do not overlap, the new web shows a global notice naming the side to update; it clears after a compatible handshake. Missing both range fields means protocol 2, while malformed ranges fail the handshake. The bridge retries with capped backoff until a handshake succeeds.
+
 A page knows the build it was served (`buildId` in the injected config) and asks
 the host which build it serves now (`cc.getBuild`) on reconnect, when the page
 becomes visible and every ten minutes. While the host serves a different build,
@@ -219,7 +221,7 @@ A message displays Sending while delivery is being resolved. A landed receipt di
 ## Desktop shell bridge
 
 A desktop host can expose `window.pentacleShell` in the top-level page before
-`/next/` starts. Version 1 uses these methods.
+`/` starts. Version 1 uses these methods.
 
 | Direction | Method | Contract |
 | --- | --- | --- |

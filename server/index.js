@@ -421,7 +421,8 @@ function classifyForgePath(pathname) {
 }
 
 function serveStatic(res, urlPath, configJson, frozen) {
-  const rel = urlPath === '/' ? 'web.html' : urlPath === '/designs/' ? 'designs.html' : urlPath === '/next/' ? 'next/index.html' : urlPath.replace(/^\/+/, '');
+  const rel = urlPath === '/' ? 'next/index.html' : urlPath === '/legacy/' ? 'web.html'
+    : urlPath === '/designs/' ? 'designs.html' : urlPath.replace(/^\/+/, '');
   // Path traversal guard — a request must not escape the frozen bundle.
   if (path.isAbsolute(rel) || rel.split('/').includes('..')) {
     res.writeHead(403).end('forbidden');
@@ -431,7 +432,7 @@ function serveStatic(res, urlPath, configJson, frozen) {
   // id computed over them (no old-page/new-id skew mid-deploy).
   let body = frozen && frozen.files ? frozen.files.get(rel) : null;
   if (!body) {
-    if (rel === 'web.html') {
+    if (rel === 'web.html' || rel === 'next/index.html') {
       res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
         .end('The web bundle is not built yet. Run `npm run build:web`.');
       return;
@@ -627,7 +628,7 @@ async function main(argv = process.argv.slice(2)) {
         res.writeHead(405, { allow: 'GET' }).end('method not allowed');
         return;
       }
-      serveStatic(res, route.mode === 'embed' ? FORGE_EMBED_ENTRY : '/next/', configJson, frozen);
+      serveStatic(res, route.mode === 'embed' ? FORGE_EMBED_ENTRY : '/', configJson, frozen);
       return;
     }
     if (designMode) {
@@ -637,7 +638,7 @@ async function main(argv = process.argv.slice(2)) {
         res.writeHead(405, { allow: 'GET' }).end('method not allowed');
         return;
       }
-      serveStatic(res, route.mode === 'embed' ? DESIGN_EMBED_ENTRY : '/next/', configJson, frozen);
+      serveStatic(res, route.mode === 'embed' ? DESIGN_EMBED_ENTRY : '/', configJson, frozen);
       return;
     }
     if (urlPath === '/api/melody/featured') {
@@ -657,7 +658,12 @@ async function main(argv = process.argv.slice(2)) {
     }
     if (designs.handle(req, res, urlPath)) return;
     if (urlPath === '/designs') { res.writeHead(302, { location: '/designs/' }).end(); return; }
-    if (urlPath === '/next') { res.writeHead(302, { location: '/next/' }).end(); return; }
+    if (urlPath === '/next' || urlPath === '/next/' || urlPath === '/legacy') {
+      const to = urlPath === '/legacy' ? '/legacy/' : '/';
+      const { search } = new URL(req.url, 'http://localhost');
+      res.writeHead(302, { location: to + search, 'cache-control': 'no-store' }).end();
+      return;
+    }
     if (privateDashboards.handle(req, res, urlPath)) return;
     serveStatic(res, urlPath, configJson, frozen);
   });

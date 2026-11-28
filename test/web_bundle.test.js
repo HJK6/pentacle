@@ -58,15 +58,17 @@ test('the bundle has no runtime Electron or Node requires', async () => {
 test('web.html references only files served from the bundle directory', async () => {
   await ensureBuilt();
   const html = fs.readFileSync(path.join(OUT, 'web.html'), 'utf8');
-  const refs = [...scriptSources(html), ...styleSources(html)];
+  const icons = [...html.matchAll(/<link[^>]+rel="(?:icon|apple-touch-icon|manifest)"[^>]+href="([^"]+)"/g)]
+    .map(([, href]) => href);
+  const refs = [...scriptSources(html), ...styleSources(html), ...icons];
 
-  assert.ok(refs.length > 0);
+  assert.doesNotMatch(html, /<base\b/i);
+  assert.equal(icons.length, 3);
   for (const ref of refs) {
-    assert.ok(!ref.startsWith('/') && !ref.startsWith('..') && !/^[a-z]+:/i.test(ref),
-      `web.html must not reference ${ref} outside the bundle directory`);
+    assert.match(ref, /^\/(?!\/)/, `web.html must use a root-relative URL for ${ref}`);
     assert.ok(fs.existsSync(path.join(OUT, ref)), `web.html references a missing file: ${ref}`);
   }
-  const pageScripts = scriptSources(html);
+  const pageScripts = scriptSources(html).map(ref => ref.slice(1));
   assert.deepEqual(pageScripts, [...Object.values(EXTERNAL_SCRIPTS), 'bundle.js'].filter((s2) => pageScripts.includes(s2)),
     'the page loads the external scripts plus the bundle, in index.html order');
   assert.equal(pageScripts[pageScripts.length - 1], 'bundle.js', 'the bundle runs last');
@@ -77,7 +79,7 @@ test('web.html carries the config injection point and keeps the desktop markup',
   const html = fs.readFileSync(path.join(OUT, 'web.html'), 'utf8');
 
   assert.match(html, /<!--PENTACLE_CONFIG-->/);
-  assert.ok(html.indexOf('<!--PENTACLE_CONFIG-->') < html.indexOf('<script src="bundle.js">'),
+  assert.ok(html.indexOf('<!--PENTACLE_CONFIG-->') < html.indexOf('<script src="/bundle.js">'),
     'the config must be injected before the bundle runs');
   // The page is derived from index.html, so the app's DOM must survive verbatim.
   for (const id of ['settings-btn', 'web-refresh-btn', 'settings-list', 'toast-container']) {

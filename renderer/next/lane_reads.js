@@ -32,13 +32,15 @@ function errorMessage(error) {
   return 'Lane details unavailable';
 }
 
-function createLaneReads({ show, now = () => Date.now() } = {}) {
+function createLaneReads({ show, now = () => Date.now(), document: pageDocument = globalThis.document } = {}) {
   if (typeof show !== 'function') throw new TypeError('show must be a function');
 
   let inventory = null;
   let lanes = new Map();
   const reads = new Map();
   const listeners = new Set();
+  const visibilityWaiters = new Set();
+  const hidden = () => pageDocument?.visibilityState === 'hidden';
 
   function emit() {
     for (const listener of [...listeners]) {
@@ -71,6 +73,8 @@ function createLaneReads({ show, now = () => Date.now() } = {}) {
         token: 0,
         waiter: null,
         settledAt: 0,
+        deferred: false,
+        hiddenRevisionChanged: false,
       };
       reads.set(key, entry);
     }
@@ -216,6 +220,10 @@ function createLaneReads({ show, now = () => Date.now() } = {}) {
     let expectedTotal = null;
 
     for (;;) {
+      while (hidden()) {
+        await new Promise(resolve => visibilityWaiters.add(resolve));
+        if (token !== entry.token) return CANCELLED;
+      }
       const options = { membersLimit: PAGE_SIZE };
       if (entry.kind === 'goal') options.goalId = entry.goalId;
       if (after) options.membersAfter = after;
@@ -324,8 +332,10 @@ function createLaneReads({ show, now = () => Date.now() } = {}) {
     const waiter = makeWaiter(entry);
     entry.token += 1;
     const token = entry.token;
+    entry.deferred = hidden();
+    entry.hiddenRevisionChanged = false;
     emit();
-    void run(entry, token);
+    if (!entry.deferred) void run(entry, token);
     return waiter;
   }
 
@@ -360,6 +370,8 @@ function createLaneReads({ show, now = () => Date.now() } = {}) {
           entry.status = 'idle';
           entry.error = null;
           entry.revisionRestarts = 0;
+          entry.deferred = false;
+          entry.hiddenRevisionChanged = false;
           settleWaiter(entry);
           emit();
         }
@@ -372,6 +384,17 @@ function createLaneReads({ show, now = () => Date.now() } = {}) {
       entry.revision = nextRevision;
       entry.fingerprint = nextFingerprint;
       if (!changed) continue;
+
+      if (hidden()) {
+        if (oldRevision !== nextRevision) {
+          entry.hiddenRevisionChanged = true;
+          if (entry.status === 'loading' && !entry.deferred) {
+            entry.token += 1;
+            entry.deferred = true;
+          }
+        }
+        continue;
+      }
 
       if (entry.waitingReply) {
         if (entry.waitingReply.revision === nextRevision) {
@@ -444,6 +467,20 @@ function createLaneReads({ show, now = () => Date.now() } = {}) {
     listeners.add(listener);
     return () => listeners.delete(listener);
   }
+
+  pageDocument?.addEventListener?.('visibilitychange', () => {
+    if (hidden()) return;
+    for (const entry of reads.values()) {
+      if (!entry.active || !laneFor(entry.laneId)) continue;
+      if (entry.deferred || (entry.status !== 'loading'
+        && (entry.hiddenRevisionChanged || now() - entry.settledAt > SETTLED_REFRESH_MS))) {
+        start(entry, { preserveReply: currentReply(entry) !== null });
+      }
+      entry.hiddenRevisionChanged = false;
+    }
+    for (const resolve of visibilityWaiters) resolve();
+    visibilityWaiters.clear();
+  });
 
   return {
     updateInventory,

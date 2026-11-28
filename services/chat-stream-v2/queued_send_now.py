@@ -17,6 +17,7 @@ from pathlib import Path
 from datetime import datetime
 
 from boot_ready import claude_composer_empty, prompt_in_native_queue
+from commit_wake import CommitWake
 from sessions import VerbError
 
 log = logging.getLogger("chat_streamd_v2.queued_send_now")
@@ -145,7 +146,8 @@ class QueuedSendNow:
         self.source_snapshot = source_snapshot or self._source_snapshot
         self.jobs = {}
         self.reconcile_task = None
-        self.dirty = False
+        # The reconciler already owns boot and idle recovery for this feature.
+        self.commit_wake = CommitWake(boot=False)
         self.closed = False
         self.tick_lock = asyncio.Lock()
         self.scan_offset = 0
@@ -490,17 +492,21 @@ class QueuedSendNow:
         if self.closed:
             return
         self.may_have_work = True
-        self.dirty = True
-        if self.reconcile_task is not None and not self.reconcile_task.done():
+        self.commit_wake.wake()
+
+    def start(self):
+        if self.reconcile_task is not None:
             return
-        async def reconcile():
-            try:
-                while self.dirty and not self.closed:
-                    self.dirty = False
+
+        async def observe_commits():
+            while not self.closed:
+                await self.commit_wake.wait(float("inf"))
+                self.may_have_work = True
+                try:
                     await self.tick()
-            except Exception as exc:
-                log.warning("queued Send now reconcile failed: %s", type(exc).__name__)
-        self.reconcile_task = asyncio.create_task(reconcile())
+                except Exception as exc:
+                    log.warning("queued Send now reconcile failed: %s", type(exc).__name__)
+        self.reconcile_task = asyncio.create_task(observe_commits())
 
     async def tick(self):
         async with self.tick_lock:

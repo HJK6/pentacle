@@ -316,7 +316,7 @@ async function partJourney({ page, origin, report }) {
 async function cardJourney({ page, origin, report }) {
   for (const width of [1440, 1010, 702]) {
     await page.setViewportSize({ width, height: 900 });
-    await goto(page, origin, '/next/');
+    await goto(page, origin, '/');
     assert.equal(await page.evaluate(() => innerWidth), width);
     await click(page, dash);
     assert.deepEqual(await page.locator('.popover .dashboard-choice').allTextContents(), ['Design', 'Forge', 'Melody']);
@@ -326,6 +326,7 @@ async function cardJourney({ page, origin, report }) {
     assert.equal(await page.locator(choice('Design')).getAttribute('aria-pressed'), 'true');
     await click(page, choice('Forge'));
     await visible(page, card);
+    await address(page, HOME);
     await hidden(page, '.design-card');
     await visible(page, '.stage>.pane');
     assert.equal(await page.locator(dash).getAttribute('aria-pressed'), 'true');
@@ -414,7 +415,7 @@ async function phoneJourney({ browser, origin, report }) {
     let requests = 0;
     page.on('request', req => { if (new URL(req.url()).pathname === '/api/models') requests++; });
     try {
-      await goto(page, origin, '/next/');
+      await goto(page, origin, '/');
       assert.equal(await page.evaluate(() => innerWidth), width);
       await click(page, dash);
       assert.deepEqual(await page.locator('.popover .dashboard-choice').allTextContents(), ['Design', 'Forge']);
@@ -481,6 +482,10 @@ async function addressJourney({ page, origin, port, report }) {
     else await visible(page, tile());
     await address(page, HOME + suffix);
   }
+  const reloaded = await page.reload();
+  assert.equal(reloaded.status(), 200);
+  await ready(page);
+  await address(page, HOME + MODEL + '/opposite');
   await goto(page, origin, HOME + MODEL + '/missing');
   await ready(page);
   await address(page, HOME + MODEL + '/front');
@@ -497,7 +502,7 @@ async function addressJourney({ page, origin, port, report }) {
   await address(page, HOME);
   assert.equal(await page.evaluate(() => history.length), length);
   await assertRaw(port, HOME);
-  mark(report, 'Canonical forms, missing view and model fallback, raw denials and address replacement');
+  mark(report, 'Canonical forms, deep reload, missing view and model fallback, raw denials and address replacement');
 }
 
 async function quietJourney({ page, browser, origin, report }) {
@@ -571,7 +576,7 @@ async function tokenEmbedCheck(fixture, root, report) {
     const login = await request(port, '/login', { method: 'POST', body: 'token=fixture-token' });
     assert.equal(login.status, 302);
     const cookie = login.headers['set-cookie'][0].split(';')[0];
-    assert.equal((await request(port, '/next/', { headers: { cookie } })).status, 200);
+    assert.equal((await request(port, '/', { headers: { cookie } })).status, 200);
     assert.equal((await request(port, EMBED, { headers: { cookie } })).status, 404);
   });
   mark(report, 'Identity denial, raw-path 404s and authenticated token-mode refusal');
