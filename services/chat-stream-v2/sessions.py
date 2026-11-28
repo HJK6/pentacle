@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+import shlex
 import signal
 import threading
 import time
@@ -310,7 +311,9 @@ class Sessions:
         if self.alerts is not None:
             await self.alerts.record(kind, **fields)
 
-    async def _live_children(self, parent_stream_id: str) -> list[dict[str, Any]]:
+    async def _live_children(
+        self, parent_stream_id: str, *, include_generation: bool = False,
+    ) -> list[dict[str, Any]]:
         """Read the direct open-child set from the central durable registry."""
         children = await self.store.children_of(parent_stream_id)
         result: list[dict[str, Any]] = []
@@ -328,6 +331,8 @@ class Sessions:
                 "status": str(child.get("status") or "open"),
                 "parent_stream_id": str(child.get("parent_stream_id") or parent_stream_id),
             })
+            if include_generation:
+                result[-1]["session_generation"] = self._row_generation(child)
         return sorted(result, key=lambda item: item["stream_id"])
 
     async def _pending_child_spawns(self, parent_stream_id: str) -> list[dict[str, Any]]:
@@ -342,15 +347,20 @@ class Sessions:
 
     async def _guard_child_preservation(self, parent_stream_id: str) -> None:
         """Called with the graph lock held, before any requested termination."""
-        children = await self._live_children(parent_stream_id)
+        children = await self._live_children(parent_stream_id, include_generation=True)
         pending = await self._pending_child_spawns(parent_stream_id)
         if children or pending:
             code = "close_live_children" if children else "close_pending_spawn"
+            message = "Close or explicitly reparent direct children first; settle pending child spawns"
+            for child in children:
+                stream = shlex.quote(child["stream_id"])
+                generation = shlex.quote(child.pop("session_generation"))
+                message += (f'\nagent-orch reparent {stream} --to <open-parent> --expected-generation {generation}'
+                            ' --reason "Move child before closing its parent"')
             log.info("close refused stream=%s code=%s children=%s pending=%s",
                      parent_stream_id, code, children, pending,
                      extra={"subsystem": "lifecycle", "bug_ref": "close_child_preservation_guard_2026_09"})
-            raise VerbError(code, "Close or explicitly reparent direct children first; settle pending child spawns",
-                            live_children=children, pending_spawns=pending)
+            raise VerbError(code, message, live_children=children, pending_spawns=pending)
 
     def _capture_liveness(self, stream_id: str, row: dict[str, Any] | None) -> str | None:
         """Prefer the live observer overlay over the durable session copy."""
@@ -473,12 +483,12 @@ class Sessions:
     async def _close_deferred(
         self, host: str, session_name: str, row: dict[str, Any] | None, *,
         close_kind: str = "session_close", attribution: dict[str, Any] | None = None,
+        audit_deferred: bool = True,
     ) -> dict[str, Any]:
         """Refuse a close of a working pane (the client's `defer_if_working`
         guard): the pane is NOT killed and the row stays open. Distinct from
         `_reap_fenced` so clients/agent-orch can tell an intentional deferral
-        apart from a reap refusal. The deferred intent's retry stays owned by the
-        client's own pending-close queue — no daemon-side queue is created."""
+        apart from a reap refusal. The request route owns any durable retry."""
         stream_id = f"{host}:{session_name}"
         liveness = self._capture_liveness(stream_id, row) or "unknown"
         working = bool(
@@ -486,14 +496,15 @@ class Sessions:
             or (row or {}).get("working")
         )
         reason = f"defer_if_working: capture_liveness={liveness} working={working}"
-        self._alert(
-            "close_deferred", host=host, session_name=session_name,
-            stream_id=stream_id, capture_liveness=liveness, reason=reason,
-        )
-        await self.store.record_close_audit(
-            host=host, session_name=session_name, close_kind=close_kind,
-            disposition="deferred", attribution=attribution, reason=reason,
-        )
+        if audit_deferred:
+            self._alert(
+                "close_deferred", host=host, session_name=session_name,
+                stream_id=stream_id, capture_liveness=liveness, reason=reason,
+            )
+            await self.store.record_close_audit(
+                host=host, session_name=session_name, close_kind=close_kind,
+                disposition="deferred", attribution=attribution, reason=reason,
+            )
         return {
             "already_closed": False,
             "failed": False,
@@ -1533,6 +1544,7 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        audit_deferred: bool = True,
         attribution: dict[str, Any] | None = None,
         admission_guard: Any = None,
         busy_override_recovery: bool = False,
@@ -1647,7 +1659,7 @@ class Sessions:
                         operator_override=operator_override,
                         operator_confirm=operator_confirm,
                         attendance_guard=check_attendance,
-                        defer_if_working=defer_if_working, attribution=attribution,
+                        defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
                     )
                     if warnings:
                         result["warnings"] = warnings
@@ -1684,6 +1696,7 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        audit_deferred: bool = True,
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1716,7 +1729,7 @@ class Sessions:
                 operator_override=operator_override,
                 operator_confirm=operator_confirm,
                 attendance_guard=attendance_guard,
-                defer_if_working=defer_if_working, attribution=attribution,
+                defer_if_working=defer_if_working, audit_deferred=audit_deferred, attribution=attribution,
             )
         self.assert_local(host, "close")
         sid = f"{host}:{session_name}"
@@ -1773,7 +1786,7 @@ class Sessions:
                 if defer_if_working:
                     return await self._close_deferred(
                         host, session_name, row, close_kind=close_kind,
-                        attribution=attribution,
+                        attribution=attribution, audit_deferred=audit_deferred,
                     )
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
@@ -2138,6 +2151,7 @@ class Sessions:
         operator_override: bool = False,
         operator_confirm: bool = False,
         defer_if_working: bool = False,
+        audit_deferred: bool = True,
         attendance_guard=None,
         attribution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -2211,7 +2225,7 @@ class Sessions:
                 if defer_if_working:
                     return await self._close_deferred(
                         host, session_name, row, close_kind=close_kind,
-                        attribution=attribution,
+                        attribution=attribution, audit_deferred=audit_deferred,
                     )
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
