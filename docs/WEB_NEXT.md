@@ -4,7 +4,7 @@ The next view is a separate browser entry at `/next/` in the same authenticated 
 
 `renderer/next/entry.js` installs the existing web bridge and uses the shared chat store and transcript renderer. `renderer/next/layout.js` owns the pure card layout transitions, including the shared dashboard or picture slot and lanes rules. The lanes card is independent of chat cards and keeps its navigation state when hidden. `renderer/terminal_view.js` provides the xterm setup shared with the current view. The new composer's capture and delivery paths use the existing browser recorder, voice take and chat bridge.
 
-Lane inventory uses the existing pushed frames and chat-core normalizer. The additive `cc.workLanesShow` bridge supplies complete lane, goal and member details; `renderer/next/lane_reads.js` validates pagination and holds replies only at the current inventory revision. Inventory pushes mostly change presence and working counts, which `detail_revision` excludes, so a held or failed read is read again only when the revision changes or once its result is ten minutes old (worked time is outside the revision too). Failed reads remain explicit and Retry reads at once. The lanes view model uses the pinned mobile readability helper, preserves daemon order for lanes without a road, and never infers absent membership from incomplete data.
+Lane inventory uses the existing pushed frames and chat-core normalizer. The additive `cc.workLanesShow` bridge supplies complete lane, goal and member details; `renderer/next/lane_reads.js` validates pagination and holds replies only at the current inventory revision. Inventory pushes mostly change presence and working counts, which `detail_revision` excludes, so a held or failed read is read again only when the revision changes or once its result is ten minutes old (worked time is outside the revision too). The host may reuse an unchanged-revision detail reply for up to thirty minutes. Failed reads remain explicit and Retry reads at once. The lanes view model uses the pinned mobile readability helper, preserves daemon order for lanes without a road, and never infers absent membership from incomplete data.
 
 The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. The shared durable-question model supplies the current and next views; transcript name links are limited to unambiguous known lane and goal titles.
 
@@ -56,9 +56,26 @@ Lanes. The phone layout still shows one section at a time and does not change.
 Use a chat's title to switch it in place. Picking the chat already in the
 other card swaps the two sessions without moving their seats. The rail still
 opens chats with its existing placement rules. Both lists show working and
-unread state and reveal Rename and Delete on hover or keyboard focus. Rename
-saves on Enter or blur; Escape cancels. Delete asks in the row before closing
-the actual session, and the configured assistant cannot be renamed or deleted.
+unread state and reveal Rename and Delete on hover or keyboard focus. An open
+chat's header also shows Rename and Delete, beside Status, Terminal, full screen
+and close. Rename edits the title in place. It saves on Enter or blur, and
+Escape cancels. Delete asks in the row or the header before closing the actual
+session, and the configured assistant cannot be renamed or deleted. Full screen
+and Leave full screen have different icons: arrows pointing out, and arrows
+pointing in.
+
+A chat closed anywhere else (another client, the agent itself, or the daemon)
+leaves the screen too. Its card closes when the daemon's open inventory marks the
+chat closed, or when the chat drops out between two inventories on the same
+connection. Every snapshot, with or without sessions, and every reconnect start a
+fresh view: only a later inventory sets the baseline, because a new view can see a
+different set of chats. A chat
+that was just started, and is not listed yet, stays open.
+
+An open Delete question closes if the card is covered (including by the
+Assistant overlay), hidden or changes full screen, and Escape answers it before
+anything else. Rename and Delete show only
+for a listed chat that the list could also rename or delete.
 
 An unread chat has a latest non-operator message different from the one last
 displayed while the page and the card were visible. The Assistant has the same
@@ -90,8 +107,9 @@ visibility, so a covered chat is not read while hidden. `renderer/next/chat_hist
 rules through `renderer/chat_events_lazy.js`. A chat is read once the daemon is
 connected and again after it returns to the screen, after the page reconnects,
 and after the daemon reconnects (its `__reconnect` frame), including when the
-daemon's restart grace hid the disconnect. A failed or empty read retries after 1,
-2, 4, 8 and 16 seconds. Until messages arrive the transcript says **Loading
+daemon's restart grace hid the disconnect. A complete read with no events shows
+**No messages yet.** without a retry. A failed or incomplete read retries after
+1, 2, 4, 8 and 16 seconds. Until messages arrive the transcript says **Loading
 messages…** or **Reconnecting…**; when the retries are spent it offers
 **Retry**.
 
@@ -178,3 +196,31 @@ Ordinary images use the existing attachment read and stay separate from typed
 Design previews, which take over the same slot. Ordinary Markdown links,
 including `/designs/`, continue opening in a new tab. The current web's
 attachment viewer, file downloads, and the terminal remain unchanged.
+
+A message displays Sending while delivery is being resolved. A landed receipt displays Sent; a committed send still awaiting proof displays Sent after 20 seconds, and remains checked for later receipt changes. A not-landed receipt displays Failed sending with Retry and an X to discard the local message. Failed retries use a new request ID. Receipt checks run after the reply, at 20 seconds, then after 15, 30, 60, 120 and up to 240 seconds between checks, and on reconnect. A successful lookup with no receipt after reconnect marks the send Failed once no dispatch is in flight; lookup errors leave it unresolved. Tracking ends on proof, failure, discard, or after 30 minutes.
+
+## Desktop shell bridge
+
+A desktop host can expose `window.pentacleShell` in the top-level page before
+`/next/` starts. Version 1 uses these methods.
+
+| Direction | Method | Contract |
+| --- | --- | --- |
+| Page to shell | `ready({version, chats, assistant, questions})` | Called once after the first inventory paint. This is the page's support signal. |
+| Page to shell | `setAttention({chats, assistant, questions})` | Called only when a count changes. `assistant` is 0 or 1. |
+| Shell to page | `onNavigate(callback)` | Register for `assistant`, `lanes`, `dashboards`, `chats`, or `questions`. Repeating a destination leaves it open. |
+| Shell to page | `onShowing(callback)` | Register for the Boolean indicating whether the native panel is on screen. |
+
+Send navigation before showing, with both delivered in order. Send showing
+false before hiding, reloading, or replacing a destination. The page starts
+hidden for read tracking and waits for a showing signal and a visible frame.
+Only the exposed chat can be marked seen, and the Messages and Questions
+lists protect the chat behind them. The shell badge counts chats plus the
+Assistant. Questions have their own count.
+
+The bridge is inactive in an ordinary browser, where seen marks still follow
+page visibility. The shell stores its seen marks in its own browser profile.
+Change the interface version on both sides when changing the contract.
+
+The focused checks are `node scripts/run-tests.js test/next_shell_bridge.test.js`
+and `node test/e2e/web_gate.js --scenario next-shell-bridge`.

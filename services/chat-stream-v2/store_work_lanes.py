@@ -24,7 +24,7 @@ from work_lane_members import validate_members, validate_title
 from _shared.lane_icons import validate_icon
 from _shared.work_goals import EPIC_ID, derive_lane_id, goal_id, goal_progress, lane_work_status
 from work_lane_progress import lane_lead_lost, seat_live, seat_working, working_spec_ids
-from store_work_index import (ensure_work_index_schema, member_ids, members_conn, _state_conn,
+from store_work_index import (ensure_work_index_schema, member_ids, members_conn, _state_conn, _SPEC_ID_CHUNK,
                               effective_membership_conn, effective_membership_ids_conn,
                               effective_member_ids, enrich_goals_conn)
 from store_work_lane_episodes import (ensure_work_lane_episodes_schema, lead_reported_done_conn,
@@ -350,14 +350,20 @@ def record_latest_report_conn(conn, report: dict) -> bool:
 
 
 def enrich_latest_reports_conn(conn, members: list[dict]) -> None:
-    for member in members:
-        row = conn.execute("""SELECT l.kind,l.at,l.report_id,
+    ids = list(dict.fromkeys(member["spec_id"] for member in members))
+    reports = {}
+    for start in range(0, len(ids), _SPEC_ID_CHUNK):
+        chunk = ids[start:start + _SPEC_ID_CHUNK]
+        marks = ",".join("?" for _ in chunk)
+        reports.update((row[0], row[1:]) for row in conn.execute(f"""SELECT l.spec_id,l.kind,l.at,l.report_id,
             json_extract(r.status_freshness,'$.covers_event'),
             json_extract(r.status_freshness,'$.spec_id'),
             json_extract(r.status_freshness,'$.report_id'),
             json_extract(r.status_freshness,'$.source_revisions'), r.created_at
             FROM v2_work_item_latest_report l LEFT JOIN v2_reports r USING(report_id)
-            WHERE l.spec_id=?""", (member["spec_id"],)).fetchone()
+            WHERE l.spec_id IN ({marks})""", chunk))
+    for member in members:
+        row = reports.get(member["spec_id"])
         member["_latest_event"] = {"kind": row[0], "at": row[1]} if row else None
         member["_latest_report_id"] = row[2] if row else None
         member["_latest_report_epoch"] = row[7] if row else None
@@ -721,10 +727,11 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
                                     decoded=snapshot["members"] if reuse else None,
                                     decoded_ids=set(named) if reuse else None), False
     for lane in lanes:
+        lane["_members"] = members_conn(conn, lane, snapshot)
+    enrich_latest_reports_conn(conn, [member for lane in lanes for member in lane["_members"]])
+    for lane in lanes:
         lane["_external_packets"] = external
         lane["_activity_external_known"] = external_known
-        lane["_members"] = members_conn(conn, lane, snapshot)
-        enrich_latest_reports_conn(conn, lane["_members"])
         enrich_goals_conn(conn, lane, snapshot)
         lane["_work_index_available"] = index_available
         lane["_has_work_seat"] = _has_work_seat_conn(conn, lane)
@@ -833,7 +840,7 @@ class _WorkLanesStoreMixin:
         return await self.submit(check)
 
 
-    async def get_work_lane(self, lane_id: str) -> dict[str, Any] | None:
+    async def get_work_lane(self, lane_id: str, *, read: bool = False) -> dict[str, Any] | None:
         def _op(conn):
             # Match the base early-out: an absent lane returns before any global
             # read, so a fault reading unrelated index state cannot turn a missing
@@ -851,10 +858,8 @@ class _WorkLanesStoreMixin:
             updates = [{"update_id": e["update_id"], "kind": e["update_kind"],
                         "event_id": e["publication_event_id"], "ts": e["created_at"],
                         "source_id": e["source_id"]} for e in events if e.get("update_kind")]
-            prepare_hues_conn(conn, [lane_id])
             row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id,
                        external_config=getattr(self, "external_work_config", None), ids_snapshot=snapshot)), None)
-            lane = lane_row_conn(conn, lane_id, snapshot)
             internal_members = row["_members"] if row is not None else members_conn(conn, lane, snapshot)
             # Public Store members retain the observation contract. Projection
             # keeps its private last-good/freshness inputs in _projection_row.
@@ -865,9 +870,9 @@ class _WorkLanesStoreMixin:
                     "_projection_row": row, "_work_index": index_status_conn(conn),
                     "_trail_events": trail_events_conn(conn, lane_id), "_unblocks": unblocks_conn(conn)}
         def coherent(conn):
-            with hue_transaction(conn):
+            with hue_transaction(conn, begin="BEGIN"):
                 return _op(conn)
-        return await self.submit(coherent)
+        return await (self.read if read else self.submit)(coherent)
 
     async def work_item_lane_membership(self, spec_id: str) -> dict:
         """Admission uses effective membership in every state, in one store read."""
@@ -906,26 +911,13 @@ class _WorkLanesStoreMixin:
         """Spec IDs the due worked-time census reads; no enriched projection."""
         return await self.submit(work_lane_census_ids_conn)
 
-    async def work_lane_snapshot(self, *, include_done: bool = False,
-                                 select_rows: Callable | None = None):
-        """Select wire rows before lazy allocation, in one coherent writer turn.
-
-        The projection supplies a pure selection function; all rows remain in
-        the snapshot for uncapped inventory counts and membership aggregates.
-        """
+    async def work_lane_snapshot(self, *, include_done: bool = False, read: bool = False):
+        """Read rows and index status in one coherent transaction."""
         def _op(conn):
-            with hue_transaction(conn):
+            with hue_transaction(conn, begin="BEGIN"):
                 rows = work_lane_rows_conn(conn, include_done=include_done, external_config=getattr(self, "external_work_config", None))
-                if select_rows is not None:
-                    selected = select_rows(rows)
-                    prepare_hues_conn(conn, [row["lane_id"] for row in selected])
-                    # Authorized collider repair can affect an existing colour
-                    # outside this page; refresh colours without allocating it.
-                    hues = dict(conn.execute("SELECT lane_id,hue FROM v2_assistant_composite_lanes"))
-                    for row in rows:
-                        row["hue"] = hues.get(row["lane_id"])
                 return rows, index_status_conn(conn)
-        return await self.submit(_op)
+        return await (self.read if read else self.submit)(_op)
 
     async def work_lane_handoff(self, predecessor: str, successor: str) -> list[dict[str, Any]]:
         """Decision D-2: lanes led by ``predecessor`` follow the handoff successor; state unchanged."""
