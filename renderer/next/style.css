@@ -733,3 +733,14 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 }
 .forge-phone .forge-details{position:absolute;inset:auto 0 0;max-height:68%;z-index:3;border-radius:17px 17px 0 0;box-shadow:0 -10px 32px var(--shade)}
 .forge-phone .forge-details-toggle{display:none}
+.forge-part-label{position:absolute;z-index:2;width:min(268px,calc(100% - 24px));padding:10px 12px 12px;border-radius:13px;background:var(--float);box-shadow:0 0 0 1px var(--line),0 9px 28px var(--shade);overflow-wrap:anywhere}
+.forge-label-head{display:flex;align-items:center;gap:5px}
+.forge-label-head b{flex:1;min-width:0;font-size:14px}
+.forge-label-head .forge-icon{width:25px;min-width:25px;height:27px;padding:0;color:var(--faint)}
+.forge-label-head .forge-icon:hover{color:var(--text)}
+.forge-part-label p{margin:5px 0;font-size:13.5px;line-height:1.45}
+.forge-part-label small{font-size:12px;color:var(--faint)}
+.forge-part-dot{position:absolute;width:8px;height:8px;transform:translate(-50%,-50%);border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--forge-view-background);pointer-events:none}
+.forge-card:has(.forge-model-bar:not([hidden])) .forge-popup:is([data-kind=menu],[data-kind=controls]){left:auto;right:12px}
+.forge-controls{display:grid;grid-template-columns:minmax(120px,1fr) auto;gap:4px 14px;margin:0;padding:5px;font-size:13px}
+.forge-controls dd{margin:0;color:var(--dim);text-align:right}

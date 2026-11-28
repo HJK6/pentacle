@@ -18,6 +18,7 @@ const ICONS = {
   fit: '<path d="M9 4H4v5m11-5h5v5m-5 11h5v-5M4 15v5h5"/><circle cx="12" cy="12" r="2"/>',
   explode: '<path d="m10 10-5-5m0 4V5h4m5 9 5 5m0-4v4h-4m-1-9 5-5m-4 0h4v4m-9 5-5 5m4 0H5v-4"/>',
   eye: '<path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/>',
+  solo: '<rect x="7" y="7" width="10" height="10" rx="1"/><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/>',
   eyeOff: '<path d="M3 3l18 18m-4-4a12 12 0 0 1-5 1c-6 0-10-6-10-6a17 17 0 0 1 5-5m4-1h1c6 0 10 6 10 6l-2 2"/>',
   down: '<path d="m7 10 5 5 5-5"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
@@ -30,7 +31,8 @@ function createForgeViewer(root, options = {}) {
   const fetch = options.fetch ?? window.fetch.bind(window);
   let open = false, pending, catalog, homeData, wanted, active, notice, failed;
   let projectFilter = null, query = '', searching = false, pop = null, seen = {};
-  let phone = false, wide = false, recentLimit = 1;
+  let phone = false, wide = false, recentLimit = 1, headset = false;
+  const xr = window.navigator.xr;
 
   function add(parent, tag, className = '', text) {
     const element = document.createElement(tag);
@@ -94,7 +96,9 @@ function createForgeViewer(root, options = {}) {
   popup.hidden = true;
   const home = add(root, 'div', 'forge-home');
   const model = add(root, 'div', 'forge-model');
-  const scene = createForgeModel(model, dom, { onStep: showView, fetch, load: options.loadViewer });
+  const scene = createForgeModel(model, dom, {
+    onStep: showView, onPick: closePopup, onOpenViews: closePopup, fetch, load: options.loadViewer,
+  });
 
   function changeDetails() {
     if (!scene.toggleDetails()) return false;
@@ -206,7 +210,18 @@ function createForgeViewer(root, options = {}) {
     popup.replaceChildren();
     renderBar();
     if (kind === 'menu') {
-      button(popup, 'Reload', 'forge-menu-row', () => { closePopup(); void refresh(); });
+      drawMenu();
+      return;
+    }
+    if (kind === 'controls') {
+      const list = add(popup, 'dl', 'forge-controls');
+      for (const [action, shortcut] of [
+        ['Turn', 'Drag'], ['Slide', 'Right-drag'], ['Zoom', 'Scroll'], ['Pick a part', 'Click'],
+        ['Show everything', 'F'], ['Pull apart', 'E'], ['Hide the part', 'H'], ['Change view', '← →'], ['Details', 'I'],
+      ]) {
+        add(list, 'dt', '', action);
+        add(list, 'dd', '', shortcut);
+      }
       return;
     }
 
@@ -241,6 +256,23 @@ function createForgeViewer(root, options = {}) {
       find.addEventListener('input', paintLeft);
       if (!phone) find.focus();
     }
+  }
+
+  function drawMenu() {
+    popup.replaceChildren();
+    if (active && !phone) button(popup, 'Controls', 'forge-menu-row', () => togglePopup('controls'));
+    button(popup, 'Reload', 'forge-menu-row', () => { closePopup(); void refresh(); });
+    if (active && headset) button(popup, 'View in headset', 'forge-menu-row', () => {
+      closePopup();
+      void scene.enterHeadset(xr)?.catch(() => {});
+    });
+  }
+
+  async function checkHeadset() {
+    try {
+      headset = !!(await xr?.isSessionSupported?.('immersive-vr'));
+    } catch { headset = false; }
+    if (open && pop === 'menu') drawMenu();
   }
 
   function chooseProject(id) {
@@ -297,6 +329,8 @@ function createForgeViewer(root, options = {}) {
       wide = nextWide;
       root.classList.toggle('forge-phone', phone);
       scene.setPhone(phone);
+      if (phone && pop === 'controls') closePopup();
+      if (pop === 'menu') drawMenu();
       renderBar();
     }
     if (recentLimit !== columns) {
@@ -355,6 +389,7 @@ function createForgeViewer(root, options = {}) {
       renderMode();
       renderHome();
       onNavigate?.(target);
+      void checkHeadset();
       return refresh();
     },
     close() {
@@ -375,6 +410,7 @@ function createForgeViewer(root, options = {}) {
       if (event.key === 'Escape') {
         if (pop) closePopup();
         else if (scene.viewsOpen) scene.setViewsOpen(false);
+        else if (active && scene.clearPick()) { /* leave the model open */ }
         else if (active) showHome();
         else if (projectFilter) chooseProject(null);
         else if (searching || query) { clearSearch(); renderBar(); renderHome(); }
@@ -387,6 +423,11 @@ function createForgeViewer(root, options = {}) {
         case 'f': return scene.showEverything();
         case 'e': return scene.toggleExplode();
         case 'i': return changeDetails();
+        case 'h': return scene.hidePicked();
+        case '?':
+          if (phone) return false;
+          togglePopup('controls');
+          return true;
         case 'arrowleft': return scene.step(-1);
         case 'arrowright': return scene.step(1);
         default: return false;

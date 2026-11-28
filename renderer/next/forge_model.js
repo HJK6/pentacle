@@ -1,6 +1,7 @@
 'use strict';
 
-const { renderDetails } = require('./forge_details');
+const { partSize, renderDetails } = require('./forge_details');
+const { placeForgeLabel } = require('./forge_label');
 
 const viewerLoads = new WeakMap();
 
@@ -34,10 +35,11 @@ function forgeTheme(window, element) {
 
 function createForgeModel(root, dom, options) {
   const { add, button } = dom;
-  const { onStep, fetch, load = loadViewer } = options;
+  const { onStep, onPick, onOpenViews, fetch, load = loadViewer } = options;
   const document = root.ownerDocument;
   const window = document.defaultView;
-  let current, viewer, request, explode = 0;
+  let current, viewer, request, explode = 0, selected = null;
+  let hidden = new Set();
   let detailsOpen = true, phone = false, viewsOpen = false;
   const well = add(root, 'div', 'forge-well');
   const picture = add(well, 'img', 'forge-picture');
@@ -63,10 +65,16 @@ function createForgeModel(root, dom, options) {
   const error = add(well, 'div', 'forge-mesh-error');
   add(error, 'p', '', 'This model did not load');
   button(error, 'Try again', 'forge-retry', () => { void loadMesh(); });
+  const label = add(well, 'div', 'forge-part-label');
+  label.hidden = true;
+  const dot = add(well, 'i', 'forge-part-dot');
+  dot.hidden = true;
   const details = add(root, 'aside', 'forge-details');
   const view = () => current.model.views[current.index];
+  const picked = () => selected;
 
   function setViewsOpen(next) {
+    if (next) onOpenViews?.();
     viewsOpen = next;
     viewList.hidden = !next;
     viewName.setAttribute('aria-expanded', String(next));
@@ -97,18 +105,100 @@ function createForgeModel(root, dom, options) {
 
   function resize() {
     viewer?.resize(well.clientWidth, well.clientHeight);
+    positionLabel();
   }
 
   function setPhone(next) {
     phone = next;
     details.hidden = !phone && !detailsOpen;
+    renderSelection();
   }
 
   function toggleDetails() {
     if (phone) return false;
     detailsOpen = !detailsOpen;
     details.hidden = !detailsOpen;
+    window.requestAnimationFrame(positionLabel);
     return true;
+  }
+
+  function positionLabel() {
+    if (!selected || phone || !viewer) { label.hidden = dot.hidden = true; return; }
+    const box = viewer.projectedPartBox(selected.id, selected.copy);
+    const width = well.clientWidth, height = well.clientHeight;
+    label.hidden = dot.hidden = !box || box.right < 0 || box.bottom < 0 || box.left > width || box.top > height;
+    if (label.hidden) return;
+    const position = placeForgeLabel(box, { width, height }, { width: label.offsetWidth, height: label.offsetHeight });
+    label.style.left = position.left + 'px';
+    label.style.top = position.top + 'px';
+    dot.style.left = Math.min(width, Math.max(0, (box.left + box.right)/2)) + 'px';
+    dot.style.top = Math.min(height, Math.max(0, (box.top + box.bottom)/2)) + 'px';
+  }
+
+  function renderSelection({ scroll = false } = {}) {
+    if (!current) return;
+    const part = view().parts?.find(part => part.id === selected?.id);
+    const detailsScroll = details.scrollTop;
+    renderDetails(dom, details, current.model.sheet, view(), {
+      selected: selected?.id, hidden, onSelect: id => pick(selected?.id === id && selected.copy === undefined ? null : { id }),
+      onHide: toggleHidden, onShowAll: showAll,
+    });
+    details.scrollTop = detailsScroll;
+    if (scroll && !phone) details.querySelector('.forge-part-choice[aria-pressed=true]')?.scrollIntoView?.({ block: 'nearest' });
+
+    label.replaceChildren();
+    if (part) {
+      const head = add(label, 'div', 'forge-label-head');
+      const swatch = add(head, 'i', 'forge-swatch');
+      swatch.style.backgroundColor = part.color;
+      add(head, 'b', '', part.name);
+      button(head, 'Hide', 'forge-icon', hidePicked, 'eyeOff');
+      button(head, 'Show only this', 'forge-icon', solo, 'solo');
+      button(head, 'Close part', 'forge-icon', () => pick(null), 'close');
+      add(label, 'p', '', part.about);
+      if (part.dimensions?.length || part.material) add(label, 'small', '', [partSize(part) && partSize(part) + ' mm', part.material].filter(Boolean).join(' · '));
+    }
+    positionLabel();
+  }
+
+  function pick(hit) {
+    if (hit && hidden.has(hit.id)) return;
+    selected = hit;
+    if (hit) {
+      setViewsOpen(false);
+      onPick?.();
+    }
+    renderSelection({ scroll: !!hit });
+    viewer?.select(hit?.id, hit?.copy);
+  }
+
+  function toggleHidden(id) {
+    if (hidden.has(id)) hidden.delete(id);
+    else hidden.add(id);
+    if (selected?.id === id && hidden.has(id)) pick(null);
+    else renderSelection();
+    viewer?.hideParts(hidden);
+  }
+
+  function hidePicked() {
+    if (!selected) return false;
+    toggleHidden(selected.id);
+    return true;
+  }
+
+  function solo() {
+    if (!selected) return;
+    hidden = new Set(view().parts.filter(part => part.id !== selected.id).map(part => part.id));
+    renderSelection();
+    viewer?.hideParts(hidden);
+    viewer?.fit();
+  }
+
+  function showAll() {
+    hidden.clear();
+    renderSelection();
+    viewer?.hideParts(hidden);
+    viewer?.fit();
   }
 
   function stopMesh() {
@@ -143,16 +233,20 @@ function createForgeModel(root, dom, options) {
       canvas.width = Math.max(1, well.clientWidth);
       canvas.height = Math.max(1, well.clientHeight);
       viewer = core.openModelViewer(canvas, {
-        up: current.model.sheet.up, view: selected, bytes, theme: forgeTheme(window, root),
+        up: current.model.sheet.up, view: selected, bytes, theme: forgeTheme(window, root), onDraw: positionLabel, onPick: pick,
       });
+      if (hidden.size) viewer.hideParts(hidden);
       if (explode) viewer.explode(explode);
       if (camera) viewer.restore(camera);
+      if (picked()) viewer.select(picked().id, picked().copy);
       scale.textContent = viewer.gridStep + ' mm';
       scale.hidden = false;
       picture.hidden = true;
       root.dataset.mesh = 'ready';
     } catch {
       if (signal.aborted) return;
+      viewer?.dispose();
+      viewer = null;
       drawing.replaceChildren();
       error.hidden = false;
       root.dataset.mesh = 'error';
@@ -183,9 +277,18 @@ function createForgeModel(root, dom, options) {
     explode = 0;
     slider.hidden = true;
     explodeButton.setAttribute('aria-pressed', 'false');
-    renderDetails(dom, details, model.sheet, selected);
+    hidden = new Set();
+    clearPick();
     setPhone(phone);
     void loadMesh(camera);
+  }
+
+  function clearPick() {
+    const hadPick = !!selected;
+    selected = null;
+    viewer?.select(null);
+    renderSelection();
+    return hadPick;
   }
 
   const observer = new window.ResizeObserver(resize);
@@ -200,13 +303,14 @@ function createForgeModel(root, dom, options) {
       observer.disconnect();
       themes.disconnect();
       stopMesh();
-      current = null;
+      current = selected = null;
       picture.removeAttribute('src');
       setViewsOpen(false);
       detailsOpen = true;
     },
     snapshot: () => viewer?.snapshot(),
-    setPhone, toggleDetails, setViewsOpen, step, toggleExplode,
+    setPhone, toggleDetails, setViewsOpen, step, toggleExplode, clearPick, hidePicked,
+    enterHeadset(xr) { return viewer?.enterXR(xr); },
     showEverything() { viewer?.fit(); return !!current; },
     get detailsOpen() { return detailsOpen; },
     get viewsOpen() { return viewsOpen; },

@@ -2,7 +2,7 @@
 import {
   AmbientLight, Box3, BufferGeometry, Color, DirectionalLight, DoubleSide, EdgesGeometry, Float32BufferAttribute,
   GridHelper, Group, LineBasicMaterial, LineSegments, Mesh, MeshStandardMaterial,
-  Matrix4, OrthographicCamera, Quaternion, Scene, Vector3, WebGLRenderer,
+  Matrix4, OrthographicCamera, PerspectiveCamera, Quaternion, Raycaster, Scene, Vector2, Vector3, WebGLRenderer,
 } from 'three';
 import { makeMeshReader } from '../../lib/model_mesh.cjs';
 
@@ -14,7 +14,7 @@ const STROKE_RADIUS = 2;
 const COVERAGE_ALPHA = 32;
 const STROKE_TOLERANCE = 3;
 
-export function openModelViewer(canvas, { up, view, bytes, picture = false, theme, onDraw }) {
+export function openModelViewer(canvas, { up, view, bytes, picture = false, theme, onDraw, onPick }) {
   let renderer;
   try { renderer = new WebGLRenderer({ canvas, alpha:true, antialias:true, preserveDrawingBuffer:picture }); }
   catch { throw new Error('Model viewer needs WebGL 2'); }
@@ -25,14 +25,16 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
     renderer.setClearAlpha(0);
     const scene = new Scene();
     const camera = new OrthographicCamera();
-    const content = new Group();
+    const stage = new Group(), content = new Group();
     // Convert model coordinates to a Y-up staging space. +X is screen-right
     // at zero turn, and model-front maps to world +Z under both up conventions.
     if (up === 'z') content.rotation.x = -Math.PI/2;
-    scene.add(content);
+    scene.add(stage);
+    stage.add(content);
     const { geometry } = readMesh(new Uint8Array(bytes));
     const byName = new Map(geometry.map(m => [m.name,m]));
     const groups = new Map();
+    const pickTargets = [];
     const owned = new Set();
     const make = resource => { owned.add(resource); return resource; };
     const thin = make(new LineBasicMaterial({ color:new Color(0x252a30), transparent:true, opacity:0.36 }));
@@ -40,7 +42,7 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
     for (const part of view.parts) {
       const copies = [];
       const material = make(new MeshStandardMaterial({ color:new Color(part.color), roughness:1, metalness:0, side:DoubleSide }));
-      for (const name of part.nodes) {
+      for (const [copy, name] of part.nodes.entries()) {
         const data = byName.get(name);
         const frame = new Group(), placement = new Group();
         placement.matrixAutoUpdate = false;
@@ -53,6 +55,7 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
           g.computeVertexNormals();
           g.computeBoundingBox();
           const mesh = new Mesh(g,material);
+          if (!picture) pickTargets.push({ mesh, frame, id: part.id, copy });
           const edges = make(new EdgesGeometry(g,28));
           if (!picture) mesh.add(new LineSegments(edges,thin));
           const outline = new LineSegments(edges,highlight);
@@ -76,7 +79,7 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
     if (!picture) {
       grid = new GridHelper(16*step,16,0x57616a,0x39434b);
       grid.position.set(center.x,assembled.min.y-radius*0.005,center.z);
-      scene.add(grid); make(grid);
+      stage.add(grid); make(grid);
     }
     const target = center.clone();
     let sceneBounds = assembled;
@@ -94,7 +97,10 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
     applyTheme(theme);
     let turn = view.camera?.turn ?? -35, tilt = view.camera?.tilt ?? 25, zoom = 1;
     const focus = new Vector3();
+    let xrSession, disposed = false;
+    const rays = new Raycaster();
     function render() {
+      if (renderer.xr.isPresenting) return;
       const t = turn*rad, e = tilt*rad;
       const visibleBounds = sceneBounds;
       const span = visibleBounds.getSize(new Vector3()).length();
@@ -108,25 +114,69 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
       renderer.render(scene,camera);
       onDraw?.();
     }
-    function bounds() {
-      content.updateMatrixWorld(true);
-      camera.updateMatrixWorld(true);
-      return [...groups].map(([id,{copies}])=>{
-        const s = new Box3();
-        for (const {frame} of copies) frame.traverse(obj=>{
+    function partBox(id, copy) {
+      const group = groups.get(id);
+      if (!group) return null;
+      const projection = new Box3(), point = new Vector3();
+      const copies = copy === undefined ? group.copies : group.copies.slice(copy, copy + 1);
+      for (const { frame } of copies) {
+        if (!frame.visible) continue;
+        frame.traverse(obj => {
           if (!obj.isMesh) return;
-          const pos = obj.geometry.getAttribute('position');
-          const point = new Vector3();
-          for (let i=0;i<pos.count;i++) {
-            point.fromBufferAttribute(pos,i).applyMatrix4(obj.matrixWorld).project(camera);
-            s.expandByPoint(point);
-          }
+          const vertices = obj.geometry.getAttribute('position');
+          const matrix = new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(obj.matrixWorld);
+          for (let i = 0; i < vertices.count; i++) projection.expandByPoint(point.fromBufferAttribute(vertices,i).applyMatrix4(matrix));
         });
-        return { id, left: (1+s.min.x)*width/2, right:(1+s.max.x)*width/2,
-          top:(1-s.max.y)*height/2, bottom:(1-s.min.y)*height/2 };
-      });
+      }
+      if (projection.isEmpty()) return null;
+      return {
+        id, left: (1+projection.min.x)*width/2, right: (1+projection.max.x)*width/2,
+        top: (1-projection.max.y)*height/2, bottom: (1-projection.min.y)*height/2,
+      };
     }
+
+    function pick(x,y) {
+      const targets = pickTargets.filter(({ frame }) => frame.visible);
+      rays.setFromCamera(new Vector2(x/width*2-1,1-y/height*2),camera);
+      const [hit] = rays.intersectObjects(targets.map(target => target.mesh),false);
+      if (!hit) return null;
+      const { id, copy } = targets.find(target => target.mesh === hit.object);
+      return { id, copy };
+    }
+
+    function endXR() {
+      renderer.setAnimationLoop(null);
+      renderer.xr.enabled = false;
+      stage.scale.setScalar(1);
+      stage.position.set(0,0,0);
+      xrSession = null;
+      if (!disposed) render();
+    }
+
+    async function enterXR(xr) {
+      if (xrSession || disposed) return;
+      const session = await xr.requestSession('immersive-vr');
+      if (xrSession || disposed) { await session.end(); return; }
+      xrSession = session;
+      session.addEventListener('end', endXR, { once: true });
+      renderer.xr.enabled = true;
+      renderer.xr.setReferenceSpaceType('local');
+      const camera = new PerspectiveCamera(60,1,0.01,100);
+      // Library coordinates are millimetres, WebXR coordinates are metres.
+      stage.scale.setScalar(0.001);
+      stage.position.copy(center).multiplyScalar(-0.001);
+      stage.position.z -= Math.max(0.6, radius * 0.002);
+      try {
+        await renderer.xr.setSession(session);
+        if (!disposed) renderer.setAnimationLoop(() => renderer.render(scene,camera));
+      } catch (error) {
+        if (xrSession === session) await session.end().catch(endXR);
+        throw error;
+      }
+    }
+
     const pointers = new Map();
+    let tap = null;
     function orbit(dx,dy) { turn+=dx; tilt=Math.max(-89,Math.min(89,tilt+dy)); render(); }
     function shift(dx,dy) {
       target.addScaledVector(new Vector3().setFromMatrixColumn(camera.matrixWorld,0),-dx*(camera.right-camera.left)/width);
@@ -152,6 +202,7 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
       const id = event.pointerId;
       const at = point(event);
       if (event.type === 'pointerdown') {
+        tap = pointers.size === 0 && event.button === 0 && !event.shiftKey ? { id, ...at } : null;
         pointers.set(id, at);
         canvas.setPointerCapture(id);
         return;
@@ -159,12 +210,15 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
       if (!pointers.has(id)) return;
       if (event.type !== 'pointermove') {
         pointers.delete(id);
+        if (tap?.id === id && event.type === 'pointerup' && Math.hypot(at.x-tap.x,at.y-tap.y) < 5) onPick?.(pick(at.x,at.y));
+        tap = null;
         return;
       }
-      const before = [...pointers.values()];
+      if (tap?.id === id && Math.hypot(at.x-tap.x,at.y-tap.y) >= 5) tap = null;
+      const before = pointers.size >= 2 ? [...pointers.values()] : null;
       const previous = pointers.get(id);
       pointers.set(id, at);
-      if (event.pointerType === 'touch' && pointers.size >= 2) {
+      if (event.pointerType === 'touch' && before) {
         const after = [...pointers.values()];
         const [x0,y0] = midpoint(before), [x,y] = midpoint(after);
         shift(x-x0,y-y0);
@@ -199,7 +253,8 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
     }
     render();
     return {
-      render, orbit, slide, zoom:magnify, projectedPartBoxes:bounds,
+      render, orbit, slide, zoom:magnify, pick, projectedPartBox:partBox, enterXR,
+      projectedPartBoxes: () => [...groups.keys()].map(id => partBox(id)).filter(Boolean),
       gridStep: step,
       resize(w,h) {
         if (w < 1 || h < 1 || (width === w && height === h)) return;
@@ -228,11 +283,25 @@ export function openModelViewer(canvas, { up, view, bytes, picture = false, them
         measureVisible();
         render();
       },
-      select(id) {
-        for (const [key,{copies}] of groups) for (const {outlines} of copies) for (const o of outlines) o.visible = key===id;
+      select(id, copy) {
+        for (const [key,{copies}] of groups) copies.forEach(({outlines}, i) => {
+          for (const outline of outlines) outline.visible = key === id && (copy === undefined || copy === i);
+        });
+        render();
+      },
+      hideParts(ids) {
+        for (const [id,{copies}] of groups) for (const {frame} of copies) frame.visible = !ids.has(id);
+        measureVisible();
         render();
       },
       dispose() {
+        disposed = true;
+        if (xrSession) {
+          const session = xrSession;
+          session.removeEventListener('end',endXR);
+          endXR();
+          void session.end().catch(() => {});
+        }
         drags.forEach(e=>canvas.removeEventListener(e,drag));
         canvas.removeEventListener('wheel',wheel); canvas.removeEventListener('contextmenu',menu);
         for (const res of owned) res.dispose();
