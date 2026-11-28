@@ -6198,6 +6198,7 @@ class Server:
             and manager_generation is None,
             defer_if_working=defer_if_working,
             audit_deferred=not retry_self_close,
+            allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
             # Only an explicit own-busy-child force request may use recovery;
             # ordinary FD closes use the same disposition guard as parents.

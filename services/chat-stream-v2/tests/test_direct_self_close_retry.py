@@ -14,13 +14,97 @@ from test_approved_close_retry import HOST as RULING_HOST, ControlledTmux, journ
 from test_close_defer_and_attribution import HOST, WorkingTmux, _build, _operator
 
 
-async def _direct_request(store, request_id):
-    row = await store.fetch_session(HOST, "target")
+async def _direct_request(store, request_id, *, host=HOST):
+    row = await store.fetch_session(host, "target")
     return {
-        "type": "close", "host": HOST, "session_name": "target", "request_id": request_id,
-        "_auth_context": {"token_verified": True, "stream_id": f"{HOST}:target",
+        "type": "close", "host": host, "session_name": "target", "request_id": request_id,
+        "_auth_context": {"token_verified": True, "stream_id": f"{host}:target",
                           "session_generation": row["session_generation"]},
     }
+
+
+class NonlivePane(ControlledTmux):
+    def __init__(self, state):
+        super().__init__()
+        self.alive = self.capture_ok = False
+        self.state = state
+        self.probes = self.captures = 0
+
+    async def session_state(self, _name):
+        self.probes += 1
+        return self.state
+
+    async def capture_checked(self, name, **kwargs):
+        self.captures += 1
+        return await super().capture_checked(name, **kwargs)
+
+
+@pytest.mark.parametrize("peer", [False, True], ids=["local", "peer"])
+@pytest.mark.parametrize("state", ["gone", "unreachable"])
+def test_self_close_distinguishes_confirmed_absence_from_unknown(state, peer, monkeypatch):
+    async def run():
+        tmux = NonlivePane(state)
+        store, sessions, server = await _build(tmux, "target")
+        try:
+            hosts = Hosts(local_host=HOST)
+            host = "fixture-peer" if peer else HOST
+            if peer:
+                monkeypatch.setattr(hosts, "known", lambda _host: True)
+                monkeypatch.setattr(hosts, "tmux_for", lambda _host: tmux)
+                sessions.hosts = hosts
+                await store.open_session(host, "target")
+            request = await _direct_request(store, "self-close", host=host)
+            generation = request["_auth_context"]["session_generation"]
+            reply = await server._on_close(request)
+            if state == "gone":
+                assert reply["type"] == "close.ok", reply
+                assert tmux.probes == 1 and tmux.captures == 0
+            else:
+                assert reply["type"] == "close.deferred" and reply["intent_saved"] is True
+                assert tmux.probes == 1
+                pending, = await store.self_close_intents()
+                reconciler = SessionReconciler(sessions, hosts)
+                # Even a frame that looks idle cannot prove absence after an
+                # unknown existence probe.
+                tmux.capture_ok, tmux.text = True, "ready\n"
+                await reconciler.reconcile_once()
+                row = await store.fetch_session(host, "target")
+                assert row["status"] == "open" and await store.self_close_intents() == [pending]
+                assert tmux.probes == 2
+                captures = tmux.captures
+                tmux.state = "gone"
+                await reconciler.reconcile_once()
+                assert tmux.probes == 3 and tmux.captures == captures
+            row = await store.fetch_session(host, "target")
+            assert (row["status"], row["session_generation"]) == ("closed", generation)
+            assert tmux.kills == 0 and await store.self_close_intents() == []
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("actor", ["operator", "parent"])
+def test_nonself_metadata_close_keeps_existing_no_pane_path(actor):
+    async def run():
+        tmux = NonlivePane("unreachable")
+        store, _, server = await _build(tmux, "target")
+        try:
+            request = await _direct_request(store, "control")
+            if actor == "parent":
+                parent = await store.open_session(HOST, "parent")
+                await store.update_session(HOST, "target", parent_stream_id=f"{HOST}:parent")
+                request["_auth_context"] = {"token_verified": True, "stream_id": f"{HOST}:parent",
+                                            "session_generation": parent["session_generation"]}
+            else:
+                request["_auth_context"] = _operator()
+            assert (await server._on_close(request))["type"] == "close.ok"
+            assert tmux.probes == tmux.captures == tmux.kills == 0
+            assert await store.self_close_intents() == []
+        finally:
+            store.stop()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("fault", ["malformed-key", "settlement-error", "scan-error"])
