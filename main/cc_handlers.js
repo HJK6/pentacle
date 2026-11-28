@@ -307,8 +307,11 @@ function createCcHandlers({
           && reply.lane?.lane_id === laneId && reply.projection?.lane_id === laneId;
         const validDelta = conditional && reply?.type === 'work_lanes.show.delta';
         if (!validDetail && !validDelta) laneShowError();
+        // Reuse is keyed by the inventory pair seen at request start; retain the
+        // reply only when its own identity is that same pair.
+        const sameIdentity = validDetail && reply.detail_revision === revision && (reply.lane.version ?? null) === version;
         if (entries.get(key) === entry) {
-          if (conditionalRefresh || revision === null || !validDetail) entries.delete(key);
+          if (conditionalRefresh || revision === null || !sameIdentity) entries.delete(key);
           else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries); }
         }
         return reply;

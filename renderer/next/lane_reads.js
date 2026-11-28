@@ -304,6 +304,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     let expectedRevision = null;
     let expectedTotal = null;
     let conditional = !entry.deltaUnsupported;
+    let recovering = false;
 
     for (;;) {
       while (hidden()) {
@@ -328,10 +329,12 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
           catch { /* A malformed delta gets one unconditional full read. */ }
         }
         conditional = false;
+        recovering = true;
         continue;
       }
       if (!after && conditional && typeof reply?.cursor !== 'string') entry.deltaUnsupported = true;
       const revision = validateReply(reply, entry.laneId);
+      if (recovering && reply.type !== 'work_lanes.show.ok') throw protocolError();
       if (expectedRevision !== null && revision !== expectedRevision) {
         const moved = new Error('Lane detail revision changed between pages');
         moved.revisionChange = true;

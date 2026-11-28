@@ -23,7 +23,7 @@ test('authorized web sessions share a lane page while unknown sockets cannot acc
   assert.equal(calls,1,'two authorized sessions join the same daemon request');
   await bridge.handleMessage(unknown,message);
   assert.equal(calls,1,'an unregistered socket cannot reach the cache or daemon');
-  const detail={type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane},projection:{lane_id:lane}};
+  const detail={type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane,version},projection:{lane_id:lane}};
   finish(detail); await Promise.all([first,joined]);
   assert.deepEqual(sentA[0].result,detail); assert.deepEqual(sentB[0].result,detail); assert.equal(sentUnknown.length,0);
   await bridge.handleMessage(b,message); assert.equal(calls,1,'a second session reuses the completed reply');
@@ -34,7 +34,7 @@ test('authorized web sessions share a lane page while unknown sockets cannot acc
   finish({...detail,detail_revision:revision}); await changed;
   version=2; const reordered=bridge.handleMessage(b,message);
   assert.equal(calls,4,'a version-only change never reuses the old reply');
-  finish({...detail,detail_revision:revision}); await reordered;
+  finish({...detail,detail_revision:revision,lane:{lane_id:lane,version}}); await reordered;
   bridge.removeSocket(a); const before=snapshots;
   await assert.rejects(collector.table['chat-stream:work-lanes-show'].handler({sender:senderA},lane,{}),/unauthorized/);
   assert.equal(snapshots,before,'a disconnected sender is rejected before cache lookup');
@@ -63,7 +63,7 @@ test('conditional requests share only matching cursors in flight and refresh aft
 
 test('initial empty-cursor full reads are shared across sequential authorized sessions', async () => {
   const revision='a'.repeat(64), lane='lane_fixture'; let calls=0;
-  const detail={type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane},projection:{lane_id:lane},cursor:'cursor_a'};
+  const detail={type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane,version:1},projection:{lane_id:lane},cursor:'cursor_a'};
   const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision,version:1}]}}),
     workLanesShow:async()=>{calls++;return detail;}};
   const table={};createCcHandlers({authorizeLaneShow:()=>true,CONFIG:{},chatStreamClient:client}).register(createCollector(table));
@@ -72,6 +72,25 @@ test('initial empty-cursor full reads are shared across sequential authorized se
   await show({sender:{}},lane,{membersLimit:32,changedAfter:''});
   assert.equal(calls,1,'a second initial page shares the completed full reply');
 });
+
+for (const [label, replyRevision, replyVersion] of [['revision', 'b'.repeat(64), 1], ['version', 'a'.repeat(64), 2], ['missing version', 'a'.repeat(64), undefined]]) {
+  test('a completed initial full reply with a different ' + label + ' is returned but never reused', async () => {
+    const revision='a'.repeat(64), lane='lane_fixture'; let calls=0;
+    const full=(rev,version)=>({type:'work_lanes.show.ok',detail_revision:rev,lane:{lane_id:lane,...(version===undefined?{}:{version})},
+      projection:{lane_id:lane},cursor:'cursor_a'});
+    const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision,version:1}]}}),
+      workLanesShow:async()=>{calls++;return calls===1?full(replyRevision,replyVersion):full(revision,1);}};
+    const table={};createCcHandlers({authorizeLaneShow:()=>true,CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+    const show=table['chat-stream:work-lanes-show'].handler;
+    const first=await show({sender:{}},lane,{membersLimit:32,changedAfter:''});
+    assert.equal(first.detail_revision,replyRevision,'the requesting caller still receives its reply');
+    const next=await show({sender:{}},lane,{membersLimit:32,changedAfter:''});
+    assert.equal(calls,2,'a sequential tab reads fresh instead of replaying the mismatch');
+    assert.equal(next.detail_revision,revision); assert.equal(next.lane.version,1);
+    await show({sender:{}},lane,{membersLimit:32,changedAfter:''});
+    assert.equal(calls,2,'a matching reply is retained for reuse');
+  });
+}
 
 test('lane-show summary counts activity and emits no identities once per minute', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

@@ -151,6 +151,18 @@ test('an unconditional recovery request must reject a delta even with a matching
   assert.equal(reads.getRead(LANE_ID,'members').status,'failed');
 });
 
+test('member recovery accepts only the lane-show full reply type', async () => {
+  const calls=[], first={...reply(),cursor:'cursor_a',events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
+  const wrongBase={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'wrong',cursor:'cursor_b',detail_revision:REV_B,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[],members:[],live:{},events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?wrongBase
+    :{...reply({revision:REV_B}),type:'unrelated.ok'};}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3); assert.equal(calls[2].changedAfter,undefined);
+  assert.equal(reads.getRead(LANE_ID,'members').status,'failed');
+});
+
 test('goal-preview recovery rejects a delta where a full reply is required', async () => {
   const calls=[], first={...reply(),cursor:'cursor_a',events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
   const valid={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_A,
