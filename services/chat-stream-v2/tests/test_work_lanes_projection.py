@@ -531,3 +531,127 @@ def test_conditional_show_after_pure_member_reorder():
         assert delta["explicit_member_positions"] == full["explicit_member_positions"]
         assert delta["events"] == full["events"][len(before["events"]):]
     run(body)
+
+
+def test_conditional_show_equivalence_and_shared_fixture(tmp_path):
+    import os
+    import shutil
+    from ledger import Ledger
+    from _shared.work_goals import goal_id
+    from test_work_lane_goals import write_goal, write_item, scanner, reconcile
+    from work_lanes_projection import detail_member_keys
+    from test_report_disposition_context import payload
+
+    async def body(env):
+        root = tmp_path / "memory"
+        legacy = ["spec_demo__x", "spec_demo__y"]
+        lane = (await env.adopt(key="stream:delta-equivalence", members=legacy))["lane"]
+        lid = lane["lane_id"]
+        write_goal(root, lid)
+        item = write_item(root, "a")
+        write_item(root, "b")
+        source = scanner(root)
+        await reconcile(env.store, source)
+        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        await sessions.refresh()
+        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
+        base = {"lane_id": lid, "_auth_context": auth}
+        goals = [None, goal_id("epic_fixture")]
+        fixture = {"detail_member_keys": sorted(detail_member_keys()), "steps": []}
+        states, cursors, last_events = {}, {}, {}
+
+        async def pages(goal):
+            request = {**base, "goal_id": goal, "members_limit": 2}
+            pages = []
+            while True:
+                page = await server._on_work_lanes_show(request)
+                pages.append(page)
+                if page["members_next"] is None:
+                    return pages
+                request = {**request, "members_after": page["members_next"]}
+
+        def joined(pages):
+            first = pages[0]
+            return {"lane": {**{k: v for k, v in first["lane"].items() if k != "members"},
+                             "members": [i for p in pages for i in p["lane"]["members"]]},
+                    "projection": {**{k: v for k, v in first["projection"].items()
+                                       if k not in {"members", "members_total", "members_next"}},
+                                   "members": [m for p in pages for m in p["projection"]["members"]]},
+                    "members": [m for p in pages for m in p["members"]],
+                    "explicit_member_positions": {k: v for p in pages for k, v in p["explicit_member_positions"].items()},
+                    **{k: first[k] for k in ("updates", "work_index", "events", "events_total", "detail_revision")}}
+
+        def apply(previous, delta):
+            rows = {m["spec_id"]: m for m in previous["members"]}
+            rows.update({m["spec_id"]: m for m in delta["members"]})
+            members = [{**rows[i], **delta["live"][i]} for i in delta["member_ids"]]
+            return {"lane": {**delta["lane"], "members": delta["member_ids"]},
+                    "projection": {**delta["projection"], "members": [
+                        {k: v for k, v in m.items() if k not in detail_member_keys()} for m in members]},
+                    "members": members, "explicit_member_positions": delta["explicit_member_positions"],
+                    "events": (previous["events"] + delta["events"])[-100:],
+                    **{k: delta[k] for k in ("updates", "work_index", "events_total", "detail_revision")}}
+
+        async def capture(label):
+            for goal in goals:
+                full_pages = await pages(goal)
+                full = joined(full_pages)
+                request = {"changed_after": cursors.get(goal, ""), "goal_id": goal,
+                           "events_after": last_events.get(goal), "members_limit": 2,
+                           "request_id": f"{label}-{'goal' if goal else 'all'}"}
+                reply = await server._on_work_lanes_show({**base, **request})
+                reply["request_id"] = request["request_id"]  # dispatcher correlation
+                if goal in states:
+                    assert reply["type"] == "work_lanes.show.delta"
+                    assert reply["base_cursor"] == cursors[goal]
+                    assert apply(states[goal], reply) == full
+                else:
+                    assert reply["type"] == "work_lanes.show.ok"
+                fixture["steps"].append({"step": label, "request": request, "reply": reply, "full_ok_pages": full_pages})
+                states[goal], cursors[goal] = full, reply["cursor"]
+                last_events[goal] = full["events"][-1]["event_id"] if full["events"] else None
+
+        await capture("initial")
+        (item / "summary.md").write_text((item / "summary.md").read_text() + "\n**Next:** A changed member.\n")
+        await reconcile(env.store, source)
+        await capture("member-edit")
+        destination = root / "work" / "in_progress" / "demo__a"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(item), str(destination))
+        await reconcile(env.store, source)
+        await capture("status-change")
+        old_revision = states[None]["detail_revision"]
+        await sessions.open("host-a", "delta-reporter", provider="shell", role="worker", no_watch=True,
+                            parent_stream_id=FD, assigned_spec_id="spec_demo__a", spec_ids=["spec_demo__a"])
+        await sessions.refresh()
+        await capture("seat-change")
+        assert states[None]["detail_revision"] == old_revision
+        assert fixture["steps"][-2]["reply"]["members"]
+        routing = await Ledger(env.store, sessions=sessions)._report_routing_snapshot("host-a:delta-reporter")
+        report = {**payload("delta-report", qa_verdict="accept"), "from_stream_id": "host-a:delta-reporter",
+                  "to_stream_id": FD}
+        await env.store.put_report(report, routing_snapshot=routing, announce=False)
+        await capture("report")
+        version = (await env.store.get_work_lane(lid))["lane"]["version"]
+        await env.op("set_members", {"members": ["spec_demo__y", "spec_demo__x", "spec_demo__a", "spec_demo__b"]},
+                     lane=lid, version=version)
+        await capture("reorder")
+        version = (await env.store.get_work_lane(lid))["lane"]["version"]
+        await env.op("set_members", {"members": ["spec_demo__y", "spec_demo__x", "spec_demo__z", "spec_demo__a", "spec_demo__b"]},
+                     lane=lid, version=version)
+        await capture("add")
+        version = (await env.store.get_work_lane(lid))["lane"]["version"]
+        await env.op("set_members", {"members": ["spec_demo__y", "spec_demo__z", "spec_demo__a", "spec_demo__b"]},
+                     lane=lid, version=version)
+        await capture("remove")
+        version = (await env.store.get_work_lane(lid))["lane"]["version"]
+        await env.op("update", {"kind": "milestone", "source_id": "delta-event", "summary": "A new event"},
+                     lane=lid, version=version)
+        await capture("new-event")
+        assert fixture["detail_member_keys"] == sorted(detail_member_keys())
+        evidence = os.environ.get("PENTACLE_GATE_EVIDENCE_DIR")
+        if evidence:
+            (Path(evidence) / "delta-frames.json").write_text(json.dumps(fixture, indent=2, sort_keys=True) + "\n")
+    run(body)

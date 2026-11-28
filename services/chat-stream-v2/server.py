@@ -5513,7 +5513,7 @@ class Server:
             members = [member for member in all_rows["members"] if goal is None or member.get("goal_id") == goal]
             delta = {"type": "work_lanes.show.delta", "lane_id": lane_id, "base_cursor": after, "cursor": cursor,
                      "detail_revision": full["detail_revision"], "lane": lane_header,
-                     "projection": {k: v for k, v in full["projection"].items() if k != "members"},
+                     "projection": {k: v for k, v in full["projection"].items() if k not in {"members", "members_total", "members_next"}},
                      "member_ids": [member["spec_id"] for member in members],
                      "members": [member for member in members if prior.get(member["spec_id"]) != hashes[member["spec_id"]]],
                      "live": {member["spec_id"]: {k: member.get(k) for k in live_fields} for member in members},
