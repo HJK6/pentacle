@@ -2,6 +2,8 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
+const { fork } = require('node:child_process');
+const { once } = require('node:events');
 const {drop,forgeDashboardDrops}=require('../../fixtures/model_library.cjs');
 
 const operator='forge-operator@example.test', general='forge-general@example.test';
@@ -55,30 +57,35 @@ function request(port, url, {headers={},method='GET',body}={}) {
     req.end(body);
   });
 }
-async function withHost(fixture,flags,fn) {
-  const {main}=require('../../../server/index.js');
-  const env={ PENTACLE_MODEL_LIBRARY_ROOT:fixture.library, PENTACLE_DESIGN_LIBRARY_ROOT:fixture.design };
-  const saved=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));
-  for (const [k,v] of Object.entries(env)) {
-    if (v === undefined) delete process.env[k]; else process.env[k]=v;
-  }
-  let host;
-  const listeners = Object.fromEntries(['SIGINT','SIGTERM'].map(signal=>[signal,process.listeners(signal)]));
+async function withHost(fixture, flags, fn) {
+  // The web server owns a process-wide chat client. An in-process fixture
+  // would destroy the full gate's chat connection on close.
+  const env = { ...process.env, PENTACLE_MODEL_LIBRARY_ROOT: fixture.library };
+  if (fixture.design) env.PENTACLE_DESIGN_LIBRARY_ROOT = fixture.design;
+  else delete env.PENTACLE_DESIGN_LIBRARY_ROOT;
+  const child = fork(path.join(__dirname, 'model_library_fixture_host.cjs'),
+    ['--port', '0', '--profile', fixture.profile, ...flags],
+    { env, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  const exited = new Promise(resolve => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+    child.once('error', error => resolve({ code: null, signal: error.message }));
+  });
+  let ready = false;
   try {
-    try { host=await main(['--port','0','--profile',fixture.profile,...flags]); }
-    finally {
-      for (const [signal,previous] of Object.entries(listeners)) {
-        for (const listener of process.listeners(signal)) if (!previous.includes(listener)) process.removeListener(signal,listener);
-      }
-    }
-    return await fn(host);
+    const message = once(child, 'message', { signal: AbortSignal.timeout(15_000) }).then(([message]) => message);
+    const hello = await Promise.race([message, exited.then(({ code, signal }) => {
+      throw new Error('Model library fixture host exited before starting: ' + (signal || code));
+    })]);
+    if (hello.error) throw new Error(hello.error);
+    if (!Number.isInteger(hello.port)) throw new Error('Model library fixture host did not send a port');
+    ready = true;
+    return await fn({ port: hello.port });
   } finally {
-    try { if (host) await host.close(); }
-    finally {
-      for (const [k,v] of Object.entries(saved)) {
-        if (v === undefined) delete process.env[k]; else process.env[k]=v;
-      }
-    }
+    if (child.connected) child.disconnect();
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 5000);
+    const { code, signal } = await exited;
+    clearTimeout(deadline);
+    if (ready && code !== 0) throw new Error('Model library fixture host cleanup failed: ' + (signal || code));
   }
 }
 module.exports={operator,general,origin,proxy,tailnetArgs,writeFixture,writeForgeDashboardFixture,request,withHost};
