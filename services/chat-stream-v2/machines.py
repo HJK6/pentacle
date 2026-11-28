@@ -167,22 +167,32 @@ def _machines_from_payload(payload: object) -> tuple[MachineConfig, ...]:
     return machines
 
 
+def machines_source(env: dict[str, str] | None = None, cwd: Path | None = None):
+    """Select inline JSON, a file, or the local-only fallback in daemon order."""
+    env = env or os.environ
+    inline = env.get("PENTACLE_MACHINES_JSON")
+    if inline:
+        return "inline", inline
+    file_name = env.get("PENTACLE_MACHINES_FILE")
+    if file_name:
+        config_path = Path(env.get("HOME") or str(Path.home())).expanduser() / file_name[2:] if file_name == "~" or file_name.startswith("~/") else Path(file_name).expanduser()
+        if cwd is not None and not config_path.is_absolute():
+            config_path = cwd / config_path
+    else:
+        home = Path(env.get("HOME") or str(Path.home())).expanduser()
+        config_path = home / ".config/pentacle-stream/machines.json"
+    return ("file", config_path) if config_path.exists() else ("local", None)
+
+
 def load_machines(env: dict[str, str] | None = None) -> tuple[MachineConfig, ...]:
     """v1's resolution order, verbatim: inline `PENTACLE_MACHINES_JSON`, then
     `PENTACLE_MACHINES_FILE`, then `~/.config/pentacle-stream/machines.json`,
     else a single local machine. No peers configured => v2 is localhost-only."""
-    env = env or os.environ
-    inline = env.get("PENTACLE_MACHINES_JSON")
-    if inline:
-        return _machines_from_payload(json.loads(inline))
-    file_name = env.get("PENTACLE_MACHINES_FILE")
-    if file_name:
-        config_path = Path(file_name).expanduser()
-    else:
-        home = Path(env.get("HOME") or str(Path.home())).expanduser()
-        config_path = home / ".config/pentacle-stream/machines.json"
-    if config_path.exists():
-        return _machines_from_payload(json.loads(config_path.read_text(encoding="utf-8")))
+    source, value = machines_source(env)
+    if source == "inline":
+        return _machines_from_payload(json.loads(value))
+    if source == "file":
+        return _machines_from_payload(json.loads(value.read_text(encoding="utf-8")))
     return (_default_local_machine(),)
 
 

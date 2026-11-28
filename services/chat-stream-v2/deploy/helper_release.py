@@ -21,7 +21,7 @@ PLAIN = SERVICE / "deploy/plain_release.sh"
 sys.path[:0] = [str(SERVICE), str(SERVICE.parent)]
 from deploy import coordinated_runtime as cr  # noqa: E402
 from deploy.coordinated import Invalid  # noqa: E402
-from machines import DEFAULT_MACHINES_FILE, load_machines  # noqa: E402
+from machines import machines_source  # noqa: E402
 
 PREFIX = "PENTACLE_RELEASE_"
 SETTINGS = ("RUNTIME_CHECKOUT", "LAUNCHD_LABEL", "RUNTIME_PYTHON", "DAEMON_URL")
@@ -30,6 +30,10 @@ SHA = re.compile(r"[0-9a-f]{40}")
 
 def say(*parts):
     print(time.strftime("%H:%M:%S"), *parts, flush=True)
+
+
+def diagnostic(exc):
+    return " ".join([type(exc).__name__] + ([str(exc.returncode)] if isinstance(getattr(exc, "returncode", None), int) else []) + ([str(exc)] if isinstance(exc, Invalid) else []))
 
 
 def read(path):
@@ -68,11 +72,14 @@ def environment(label):
     if not policy:
         say("REFUSED: PENTACLE_PROVIDER_ACCOUNT_POLICY is missing; provider accounts are disabled on this install. Configure the policy in the daemon environment.")
         raise Invalid("missing policy")
-    machine_file = Path(env["PENTACLE_MACHINES_FILE"]).expanduser() if env.get("PENTACLE_MACHINES_FILE") else Path.home() / DEFAULT_MACHINES_FILE.removeprefix("~/")
-    if env.get("PENTACLE_MACHINES_JSON") or not machine_file.is_file():
+    explicit = env.get("PENTACLE_MACHINES_FILE")
+    if not env.get("PENTACLE_MACHINES_JSON") and explicit and not Path(explicit).expanduser().is_absolute() and not plist.get("WorkingDirectory"):
+        say("REFUSED: relative machines file requires WorkingDirectory in the daemon plist.")
+        raise Invalid("relative machines file requires WorkingDirectory")
+    source, machine_file = machines_source({"HOME": str(Path.home()), **env}, Path(plist["WorkingDirectory"]) if plist.get("WorkingDirectory") else None)
+    if source != "file" or not machine_file.is_file():
         say("REFUSED: configure a file-backed machines configuration for the daemon; inline or local-only machines cannot be used.")
         raise Invalid("missing machines file")
-    load_machines({**env, "HOME": str(Path.home())})
     return (Path(policy), machine_file, Path(argv[argv.index("--db") + 1]))
 
 
@@ -229,7 +236,7 @@ def release(args):
     try:
         preflight = plain(args, dry_run=True, work=work)
     except OSError as exc:
-        say("REFUSED: could not invoke plain release:", type(exc).__name__)
+        say("REFUSED: could not invoke plain release:", diagnostic(exc))
         return 2
     if preflight:
         say("REFUSED by plain release preflight; no helper was staged")
@@ -237,7 +244,7 @@ def release(args):
     try:
         work.mkdir(mode=0o700)
     except OSError as exc:
-        say("REFUSED: could not create a new work directory:", type(exc).__name__)
+        say("REFUSED: could not create a new work directory:", diagnostic(exc))
         return 2
     try:
         state, policy = prepare(args, work)
@@ -245,7 +252,7 @@ def release(args):
     except Exception as exc:
         saved = work / "state.json"
         staged = saved.is_file() and bool(read(saved)["hosts"])
-        say("FAILED before the policy write:", type(exc).__name__)
+        say("FAILED before the policy write:", diagnostic(exc))
         if staged:
             say("nothing serving changed; use unstage to remove run-owned copies")
         return 3 if staged else 2
@@ -255,19 +262,19 @@ def release(args):
     try:
         rewrite(work, state, policy)
     except Exception as exc:
-        say("FAILED at the policy write:", type(exc).__name__)
+        say("FAILED at the policy write:", diagnostic(exc))
         if "written_sha256" not in state["policy"]:
             return 3
         try:
             restore_policy(work)
         except Exception as restore_exc:
-            say("NEEDS A HUMAN: policy restore failed:", type(restore_exc).__name__)
+            say("NEEDS A HUMAN: policy restore failed:", diagnostic(restore_exc))
             return 5
         return 3
     try:
         code = plain(args, work=work)
     except OSError as exc:
-        say("NEEDS A HUMAN: could not invoke plain release:", type(exc).__name__)
+        say("NEEDS A HUMAN: could not invoke plain release:", diagnostic(exc))
         return 5
     # The put-back subprocess may have updated the state file.
     state = read(work / "state.json")
@@ -285,7 +292,7 @@ def release(args):
         try:
             restore_policy(work)
         except Exception as exc:
-            say("NEEDS A HUMAN: policy restore failed:", type(exc).__name__)
+            say("NEEDS A HUMAN: policy restore failed:", diagnostic(exc))
             return 5
         return 2
     if code == 4:
@@ -301,7 +308,7 @@ def rehearse(args):
     try:
         work.mkdir(mode=0o700)
     except OSError as exc:
-        say("REFUSED: could not create a new work directory:", type(exc).__name__)
+        say("REFUSED: could not create a new work directory:", diagnostic(exc))
         return 2
     try:
         state, _ = prepare(args, work)
@@ -309,12 +316,12 @@ def rehearse(args):
         say("REHEARSAL: no policy write, no restart")
     except Exception as exc:
         result = 2
-        say("REHEARSAL FAILED:", type(exc).__name__)
+        say("REHEARSAL FAILED:", diagnostic(exc))
     if (work / "state.json").is_file():
         try:
             unstage(work)
         except Exception as exc:
-            say("NEEDS A HUMAN: rehearsal cleanup failed:", type(exc).__name__)
+            say("NEEDS A HUMAN: rehearsal cleanup failed:", diagnostic(exc))
             return 5
         if result:
             return 3
@@ -361,7 +368,7 @@ def main():
     try:
         return (restore_policy if args.command == "restore-policy" else unstage)(args.work)
     except Exception as exc:
-        say("NEEDS A HUMAN:", type(exc).__name__)
+        say("NEEDS A HUMAN:", diagnostic(exc))
         return 5
 
 

@@ -431,14 +431,28 @@ def test_helper_preparation_never_discloses_transport_argv(tmp_path, monkeypatch
     monkeypatch.setattr(installer, '_archive', lambda *a, **k: {'archive_sha256': 'd' * 64})
     monkeypatch.setattr(installer, 'stage_helper_source', lambda *a: str(tmp_path / 'staged'))
     def remote(*args, **kwargs):
-        if 'test -e' in args[1]:
+        if 'test -e' in args[1] or 'helper_release_path_invalid' in args[1]:
             return ''
         raise subprocess.CalledProcessError(7, ['transport', marker])
     monkeypatch.setattr(installer, '_remote', remote)
-    monkeypatch.setattr(helper.cr.Runtime, '_helper_proof', lambda prover, entry, *a: prover.remote_json(entry, ['proof']))
     work = tmp_path / 'work'
     args = SimpleNamespace(work=work, target=target, label='fixture', runtime=tmp_path, hosts=None, command='release', dry_run=True)
     assert helper.release(args) == 3
     captured = capsys.readouterr()
     assert marker not in captured.out + captured.err
+    assert 'CalledProcessError 7' in captured.out
+    assert 'FAILED before the policy write' in captured.out
     assert all(marker.encode() not in p.read_bytes() for p in work.rglob('*') if p.is_file())
+
+
+def test_unstage_reports_restore_instruction(tmp_path, monkeypatch, capsys):
+    from deploy import helper_release as helper
+    work = tmp_path / 'work'
+    work.mkdir()
+    policy = tmp_path / 'policy.json'
+    script = str(tmp_path / 'release/app/services/helper')
+    policy.write_text(json.dumps({'executors': {'local': {'script': script}}}))
+    helper.save(work, {'policy': {'path': str(policy)}, 'hosts': {'local': {'script': script, 'created': True}}})
+    monkeypatch.setattr(sys, 'argv', ['helper_release', 'unstage', '--work', str(work)])
+    assert helper.main() == 5
+    assert 'restore the policy first' in capsys.readouterr().out

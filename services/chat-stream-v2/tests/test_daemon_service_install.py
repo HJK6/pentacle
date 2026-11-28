@@ -431,12 +431,14 @@ def test_helper_machines_resolution_matches_daemon(params, home, monkeypatch, ca
     plist = plistlib.loads(installer.render_launchd(params)[unit.name])
     env = plist['EnvironmentVariables']
     env['PENTACLE_PROVIDER_ACCOUNT_POLICY'] = '/fixture/policy'
-    machine_file = home / '.config/pentacle-stream/machines.json'
-    machine_file.parent.mkdir(parents=True)
-    if source in ('explicit', 'default'):
+    default_file = home / '.config/pentacle-stream/machines.json'
+    default_file.parent.mkdir(parents=True)
+    machine_file = home / 'explicit.json' if source == 'explicit' else default_file
+    if source != 'missing':
+        default_file.write_text('{"machines": [{"name": "local"}]}')
         machine_file.write_text('{"machines": [{"name": "local"}]}')
     if source == 'explicit': env['PENTACLE_MACHINES_FILE'] = str(machine_file)
-    if source == 'inline': env['PENTACLE_MACHINES_JSON'] = '{"machines": []}'
+    if source == 'inline': env['PENTACLE_MACHINES_JSON'] = '{"machines": [{"name": "local"}]}'
     unit.write_bytes(plistlib.dumps(plist))
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
     if source in ('explicit', 'default'):
@@ -444,3 +446,31 @@ def test_helper_machines_resolution_matches_daemon(params, home, monkeypatch, ca
     else:
         with pytest.raises(helper.Invalid): helper.environment(installer.LABEL)
         assert 'machines' in capsys.readouterr().out.lower()
+
+
+@pytest.mark.parametrize('source', ['home', 'relative', 'tilde'])
+def test_helper_uses_daemon_environment(params, home, monkeypatch, tmp_path, source):
+    from deploy import helper_release as helper
+    unit = home / 'Library/LaunchAgents' / (installer.LABEL + '.plist')
+    unit.parent.mkdir(parents=True)
+    plist = plistlib.loads(installer.render_launchd(params)[unit.name])
+    env = plist['EnvironmentVariables']
+    env['PENTACLE_PROVIDER_ACCOUNT_POLICY'] = '/fixture/policy'
+    other = tmp_path / 'daemon-home'
+    machine_file = other / ('.config/pentacle-stream/machines.json' if source == 'home' else 'machines.json')
+    machine_file.parent.mkdir(parents=True)
+    machine_file.write_text('{"machines": [{"name": "local"}]}')
+    if source == 'home':
+        env['HOME'] = str(other)
+        default = home / '.config/pentacle-stream/machines.json'
+        default.parent.mkdir(parents=True)
+        default.write_text(machine_file.read_text())
+    elif source == 'relative':
+        env['PENTACLE_MACHINES_FILE'] = 'machines.json'
+        plist['WorkingDirectory'] = str(other)
+    else:
+        env['HOME'] = str(other)
+        env['PENTACLE_MACHINES_FILE'] = '~/machines.json'
+    unit.write_bytes(plistlib.dumps(plist))
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
+    assert helper.environment(installer.LABEL)[1] == machine_file
