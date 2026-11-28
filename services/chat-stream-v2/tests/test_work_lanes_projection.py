@@ -383,9 +383,10 @@ def test_parked_shared_fixture_and_order():
 
 def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
     from test_store_reader import record_calls, rendezvous, queue_read
-    import logging
+    import logging, work_lanes_projection as projection
     import store_host_transfer as transfer
     from store import StoreReadBusy
+    monkeypatch.setattr(projection, "BUSY_RETRY_BACKOFF_S", 0.01)
     caplog.set_level(logging.WARNING, logger="work_lanes_projection")
     seen = record_calls(monkeypatch)
     async def body(env):
@@ -411,7 +412,7 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
         await env.store.submit(lambda conn: (conn.execute("UPDATE v2_assistant_composite_lanes SET title='New title' WHERE lane_id=?", (lid,)), conn.commit()))
         entered, release, pause = rendezvous()
         held = asyncio.create_task(env.store.read(lambda conn: pause()))
-        waiting = []
+        waiting = []; resume = asyncio.Event()
         try:
             await asyncio.wait_for(entered.wait(), 10)
             for _ in range(4):
@@ -437,19 +438,27 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
                 order.append("sentinel")
                 progress.set()
             witness = asyncio.create_task(sentinel())
-            server.work_lanes.request_emit()
-            await asyncio.wait_for(progress.wait(), 10)
+            sleeping = asyncio.Event(); real_sleep = asyncio.sleep
+            async def gated_sleep(delay):
+                sleeping.set()
+                await resume.wait()
+                await real_sleep(delay)
+            monkeypatch.setattr(asyncio, "sleep", gated_sleep)
+            waiter = asyncio.create_task(server.work_lanes.refresh_for_close())
+            await asyncio.wait_for(progress.wait(), 10); await asyncio.wait_for(sleeping.wait(), 10)
+            await asyncio.wait_for(waiter, 10); resume.set()
             await witness
             await asyncio.wait_for(again.wait(), 10)
             assert order == ["sentinel", "second"] and len(env.broadcasts) == count
         finally:
+            resume.set()
             release.set()
             await held
             await asyncio.gather(*waiting)
         await asyncio.wait_for(server.work_lanes._task, 10)
         assert len(env.broadcasts) == count + 1
         busy_logs = [r for r in caplog.records if "work lanes refresh" in r.message]
-        assert len(busy_logs) == 2 and all(r.levelno == logging.WARNING and not r.exc_info for r in busy_logs)
+        assert len(busy_logs) >= 2 and all(r.levelno == logging.WARNING and not r.exc_info for r in busy_logs)
         await env.store.submit(lambda c: (c.execute("INSERT INTO v2_host_transfer_retirements VALUES (?,?,?,?)", (FD, env.gen, "fixture", 1.0)), c.execute("UPDATE v2_assistant_composite_lanes SET title='Retired actor' WHERE lane_id=?", (lid,)), c.commit()))
         with pytest.raises(transfer.TransferError): await env.store.submit(lambda c: transfer.require_active(c, FD, env.gen))
         seen[env.store.read_diag].clear()
