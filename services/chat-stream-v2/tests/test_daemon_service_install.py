@@ -407,3 +407,40 @@ def test_installed_unit_command_starts_the_daemon_and_the_documented_health_chec
     finally:
         terminate_process_group(proc)
     assert proc.poll() is not None
+
+
+def test_helper_fresh_render_refuses_disabled_accounts(params, home, monkeypatch, capsys):
+    from deploy import helper_release as helper
+    unit = home / 'Library/LaunchAgents' / (installer.LABEL + '.plist')
+    unit.parent.mkdir(parents=True)
+    unit.write_bytes(installer.render_launchd(params)[unit.name])
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
+    with pytest.raises(helper.Invalid):
+        helper.environment(installer.LABEL)
+    message = capsys.readouterr().out
+    assert 'PENTACLE_PROVIDER_ACCOUNT_POLICY' in message
+    assert 'disabled' in message and 'configure' in message.lower()
+    assert 'KeyError' not in message
+
+
+@pytest.mark.parametrize('source', ['explicit', 'default', 'inline', 'missing'])
+def test_helper_machines_resolution_matches_daemon(params, home, monkeypatch, capsys, source):
+    from deploy import helper_release as helper
+    unit = home / 'Library/LaunchAgents' / (installer.LABEL + '.plist')
+    unit.parent.mkdir(parents=True)
+    plist = plistlib.loads(installer.render_launchd(params)[unit.name])
+    env = plist['EnvironmentVariables']
+    env['PENTACLE_PROVIDER_ACCOUNT_POLICY'] = '/fixture/policy'
+    machine_file = home / '.config/pentacle-stream/machines.json'
+    machine_file.parent.mkdir(parents=True)
+    if source in ('explicit', 'default'):
+        machine_file.write_text('{"machines": [{"name": "local"}]}')
+    if source == 'explicit': env['PENTACLE_MACHINES_FILE'] = str(machine_file)
+    if source == 'inline': env['PENTACLE_MACHINES_JSON'] = '{"machines": []}'
+    unit.write_bytes(plistlib.dumps(plist))
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
+    if source in ('explicit', 'default'):
+        assert helper.environment(installer.LABEL)[1] == machine_file
+    else:
+        with pytest.raises(helper.Invalid): helper.environment(installer.LABEL)
+        assert 'machines' in capsys.readouterr().out.lower()

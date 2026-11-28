@@ -21,6 +21,7 @@ PLAIN = SERVICE / "deploy/plain_release.sh"
 sys.path[:0] = [str(SERVICE), str(SERVICE.parent)]
 from deploy import coordinated_runtime as cr  # noqa: E402
 from deploy.coordinated import Invalid  # noqa: E402
+from machines import DEFAULT_MACHINES_FILE, load_machines  # noqa: E402
 
 PREFIX = "PENTACLE_RELEASE_"
 SETTINGS = ("RUNTIME_CHECKOUT", "LAUNCHD_LABEL", "RUNTIME_PYTHON", "DAEMON_URL")
@@ -63,8 +64,16 @@ def environment(label):
     plist_path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
     plist = plistlib.loads(plist_path.read_bytes())
     env, argv = plist["EnvironmentVariables"], plist["ProgramArguments"]
-    return (Path(env["PENTACLE_PROVIDER_ACCOUNT_POLICY"]), Path(env["PENTACLE_MACHINES_FILE"]),
-            Path(argv[argv.index("--db") + 1]))
+    policy = env.get("PENTACLE_PROVIDER_ACCOUNT_POLICY")
+    if not policy:
+        say("REFUSED: PENTACLE_PROVIDER_ACCOUNT_POLICY is missing; provider accounts are disabled on this install. Configure the policy in the daemon environment.")
+        raise Invalid("missing policy")
+    machine_file = Path(env["PENTACLE_MACHINES_FILE"]).expanduser() if env.get("PENTACLE_MACHINES_FILE") else Path.home() / DEFAULT_MACHINES_FILE.removeprefix("~/")
+    if env.get("PENTACLE_MACHINES_JSON") or not machine_file.is_file():
+        say("REFUSED: configure a file-backed machines configuration for the daemon; inline or local-only machines cannot be used.")
+        raise Invalid("missing machines file")
+    load_machines({**env, "HOME": str(Path.home())})
+    return (Path(policy), machine_file, Path(argv[argv.index("--db") + 1]))
 
 
 def prepare(args, work):
