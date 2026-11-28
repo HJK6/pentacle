@@ -459,13 +459,13 @@ CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "25
 CLIENT_SEND_QUEUE_WARN_RATIO = 0.80
 COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
     "host.status", "session.inventory", "working.state",
-    "schedule.inventory",
+    "schedule.inventory", "work_lanes.inventory",
     "hosts.stats",
     # A complete replacement: a slow client only needs the newest limits frame.
     "limits.update",
 })
 EARLY_COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
-    "session.inventory", "working.state", "hosts.stats",
+    "session.inventory", "working.state", "hosts.stats", "work_lanes.inventory",
 })
 #: Bounded backfill clamp (lifted): a client can never pull more than this many
 #: recent events in one `request_stream_events`. Env-overridable like v1.
