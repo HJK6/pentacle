@@ -8,6 +8,7 @@ const { createForgeModel } = require('./forge_model');
 const SEEN = 'pentacle.next.forge.seen';
 const EMPTY = { projects: [] };
 const SEARCH_WIDTH = 860;
+const REFRESH_INTERVAL = 10_000;
 const ICONS = {
   search: '<circle cx="10" cy="10" r="5"/><path d="m14 14 5 5"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
@@ -30,6 +31,7 @@ function createForgeViewer(root, options = {}) {
   const window = document.defaultView;
   const fetch = options.fetch ?? window.fetch.bind(window);
   let open = false, pending, catalog, homeData, wanted, active, notice, failed;
+  let etag, timer, pullStart;
   let projectFilter = null, query = '', searching = false, pop = null, seen = {};
   let phone = false, wide = false, recentLimit = 1, headset = false;
   const xr = window.navigator.xr;
@@ -96,6 +98,10 @@ function createForgeViewer(root, options = {}) {
   popup.hidden = true;
   const home = add(root, 'div', 'forge-home');
   const model = add(root, 'div', 'forge-model');
+  const version = add(model, 'div', 'forge-version forge-pill');
+  add(version, 'span', '', 'New version');
+  button(version, 'Show', 'forge-version-show', showVersion);
+  version.hidden = true;
   const scene = createForgeModel(model, dom, {
     onStep: showView, onPick: closePopup, onOpenViews: closePopup, fetch, load: options.loadViewer,
   });
@@ -147,6 +153,7 @@ function createForgeViewer(root, options = {}) {
     home.hidden = !!active;
     model.hidden = !active;
     renderBar();
+    renderVersion();
   }
 
   function modelTile(parent, { project, item }, mixed) {
@@ -193,6 +200,32 @@ function createForgeViewer(root, options = {}) {
       }
     }
     home.scrollTop = scroll;
+  }
+
+  function getUpdate() {
+    if (!active || !catalog) return null;
+    const { project, model, index } = active;
+    const next = resolveForgeTarget(catalog, {
+      project_id: project.id, model_id: model.sheet.id, view_id: model.views[index].id,
+    });
+    if (!next) return { missing: true };
+    return next.model.revision !== model.revision ? next : null;
+  }
+
+  function renderVersion() { version.hidden = !getUpdate(); }
+
+  function showVersion() {
+    const next = getUpdate();
+    if (!next) return;
+    if (next.missing) { showHome(true); return; }
+    const same = next.model.views[next.index].id === active.model.views[active.index].id;
+    const camera = same ? scene.snapshot() : undefined;
+    active = { ...next, explicitView: active.explicitView || next.index !== 0 };
+    markOpened(active);
+    closePopup();
+    renderMode();
+    scene.show(active, camera);
+    navigateModel();
   }
 
   function closePopup() {
@@ -350,12 +383,16 @@ function createForgeViewer(root, options = {}) {
     const request = new window.AbortController();
     pending = request;
     try {
-      const response = await fetch('/api/models', { signal: request.signal });
+      const response = await fetch('/api/models', {
+        signal: request.signal, headers: etag ? { 'If-None-Match': etag } : {},
+      });
+      if (request.signal.aborted || response.status === 304) return;
       if (!response.ok) throw new Error('Forge catalog unavailable');
       const next = await response.json();
       if (request.signal.aborted) return;
       if (next?.schema !== 'model-catalog.v1' || !Array.isArray(next.projects)) throw new Error('Invalid Forge catalog');
       catalog = next;
+      etag = response.headers?.get('ETag');
       homeData = forgeHome(next);
       projectFilter = homeData.content(projectFilter, '').project?.id ?? null;
       failed = false;
@@ -366,7 +403,7 @@ function createForgeViewer(root, options = {}) {
       } else if (!active) {
         renderBar();
         renderHome();
-      }
+      } else renderVersion();
     } catch {
       if (request.signal.aborted || catalog) return;
       failed = true;
@@ -376,12 +413,26 @@ function createForgeViewer(root, options = {}) {
     }
   }
 
+  home.addEventListener('touchstart', event => {
+    pullStart = phone && !home.scrollTop && event.touches.length === 1 ? event.touches[0].clientY : null;
+  }, { passive: true });
+  home.addEventListener('touchmove', event => {
+    if (event.touches.length !== 1 || home.scrollTop > 0) pullStart = null;
+  }, { passive: true });
+  home.addEventListener('touchcancel', () => { pullStart = null; });
+  home.addEventListener('touchend', event => {
+    if (pullStart !== null && pullStart !== undefined && event.changedTouches[0].clientY - pullStart >= 60) void refresh();
+    pullStart = null;
+  }, { passive: true });
+
   homeData = forgeHome(EMPTY);
   const observer = new window.ResizeObserver(measure);
   return {
     open(target) {
       wanted = target;
       open = true;
+      window.clearInterval(timer);
+      timer = window.setInterval(() => { void refresh(); }, REFRESH_INTERVAL);
       try { seen = JSON.parse(window.localStorage.getItem(SEEN)) || {}; } catch { seen = {}; }
       observer.observe(root);
       document.addEventListener('click', outside);
@@ -394,6 +445,9 @@ function createForgeViewer(root, options = {}) {
     },
     close() {
       open = false;
+      window.clearInterval(timer);
+      pullStart = null;
+      etag = null;
       scene.clear();
       pending?.abort();
       pending = catalog = wanted = active = null;

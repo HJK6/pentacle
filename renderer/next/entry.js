@@ -182,6 +182,7 @@ forgeCard.dataset.pane = 'dash';
 forgeCard.hidden = true;
 let forgeViewer;
 let forgeOpen = false;
+let lastForgeTarget = null;
 let melodyViewer;
 let designOpen = false;
 let currentDesignPath = null;
@@ -811,13 +812,14 @@ function toggleDashboardFullScreen() {
   syncLayout();
 }
 
-function openForge(target = null) {
+function openForge(target = lastForgeTarget) {
   closePopover();
   const path = buildForgePath(target, 'workspace');
   state.layout = layout.show(state.layout, 'dash', 'forge:' + path, innerWidth);
   syncLayout();
   forgeViewer ??= createForgeViewer(forgeCard, {
     onNavigate(next) {
+      lastForgeTarget = next;
       state.layout = { ...state.layout, dash: 'forge:' + buildForgePath(next, 'workspace') };
       replaceForgeAddress(window, next, 'workspace');
     },
