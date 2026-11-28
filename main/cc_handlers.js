@@ -136,11 +136,12 @@ function createCcHandlers({
 }) {
   const telemetry = [];
   const laneShowsBySender = new WeakMap();
+  const laneShowEvictionsBySender = new WeakMap();
   let laneShowSummary = null;
   function ensureLaneShowSummary() {
     if (!laneShowSummary) {
       laneShowSummary = { calls: 0, joins: 0, reuse: 0,
-        misses: { cold: 0, revision_changed: 0, expired: 0, unknown_revision: 0, error: 0 },
+        misses: { new_or_older: 0, evicted_recent: 0, revision_changed: 0, expired: 0, unknown_revision: 0, error: 0 },
         senders: new Set(), lanes: new Set() };
       const timer = setTimeout(() => {
         const { senders, lanes, ...counts } = laneShowSummary;
@@ -179,11 +180,15 @@ function createCcHandlers({
       unknownRevisionTimer.unref?.();
     }
   }
-  function trimLaneShows(entries) {
+  function trimLaneShows(entries, evicted) {
     let completed = [...entries.values()].filter(entry => !entry.pending).length;
     for (const [key, entry] of entries) {
-      if (completed <= 64) break;
-      if (!entry.pending) { entries.delete(key); completed -= 1; }
+      if (completed <= 256) break;
+      if (!entry.pending) {
+        entries.delete(key); completed -= 1;
+        evicted.delete(key); evicted.add(key);
+        if (evicted.size > 128) evicted.delete(evicted.values().next().value);
+      }
     }
   }
 
@@ -265,13 +270,15 @@ function createCcHandlers({
         ?.find(lane => lane.lane_id === laneId)?.detail_revision;
       const revision = typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
       if (!sender || (typeof sender !== 'object' && typeof sender !== 'function')) {
-        laneShowSummary.misses[revision === null ? 'unknown_revision' : 'cold']++;
+        laneShowSummary.misses[revision === null ? 'unknown_revision' : 'new_or_older']++;
         if (revision === null) countUnknownRevision();
         try { return Promise.resolve(chatStreamClient.workLanesShow(laneId, page)).catch(error => { laneShowError(); throw error; }); }
         catch (error) { laneShowError(); throw error; }
       }
       let entries = laneShowsBySender.get(sender);
       if (!entries) { entries = new Map(); laneShowsBySender.set(sender, entries); }
+      let evicted = laneShowEvictionsBySender.get(sender);
+      if (!evicted) { evicted = new Set(); laneShowEvictionsBySender.set(sender, evicted); }
       const key = JSON.stringify([laneId, page.goalId ?? null, page.membersAfter ?? null, page.membersLimit ?? 32]);
       const previous = entries.get(key);
       if (previous?.revision === revision && (previous.pending
@@ -280,8 +287,9 @@ function createCcHandlers({
         entries.delete(key); entries.set(key, previous);
         return previous.promise;
       }
-      laneShowSummary.misses[revision === null ? 'unknown_revision' : !previous ? 'cold'
+      laneShowSummary.misses[revision === null ? 'unknown_revision' : !previous ? (evicted.has(key) ? 'evicted_recent' : 'new_or_older')
         : previous.revision !== revision ? 'revision_changed' : 'expired']++;
+      if (revision !== null) evicted.delete(key);
       if (revision === null) countUnknownRevision();
       const entry = { revision, pending: true, completedAt: null, promise: null };
       entries.delete(key);
@@ -297,7 +305,7 @@ function createCcHandlers({
         if (!validDetail) laneShowError();
         if (entries.get(key) === entry) {
           if (revision === null || !validDetail) entries.delete(key);
-          else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries); }
+          else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries, evicted); }
         }
         return reply;
       }, error => {

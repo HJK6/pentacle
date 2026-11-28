@@ -5,6 +5,54 @@ const assert = require('node:assert/strict');
 const { createCcHandlers, createCollector } = require('../main/cc_handlers');
 const { buildCc } = require('../renderer/web_cc');
 
+test('summary distinguishes recently evicted pages from new or older keys', async t => {
+  t.mock.timers.enable({apis:['setTimeout']}); const logs=[];
+  t.mock.method(console,'info',entry=>logs.push(entry));
+  const lane='lane_fixture', revision='a'.repeat(64), event={sender:{}};
+  const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision}]}}),
+    workLanesShow:async()=>({type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane},projection:{lane_id:lane}})};
+  const table={}; createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler;
+  for(let i=0;i<257;i++) await show(event,lane,{membersAfter:`page_${i}`});
+  await show({sender:{}},lane,{membersAfter:'page_0'});
+  await show(event,lane,{membersAfter:'page_0'});
+  t.mock.timers.tick(60000);
+  const summary=logs.find(entry=>entry.event==='lane_show_summary');
+  assert.equal(summary.misses.new_or_older,258,'eviction history is isolated by sender');
+  assert.equal(summary.misses.evicted_recent,1);
+});
+
+test('54 goal keys and 11 page keys stay cached for a sender', async () => {
+  const revision='a'.repeat(64), event={sender:{}}; let calls=0;
+  const lanes=Array.from({length:54},(_,i)=>({lane_id:`lane_${i}`,detail_revision:revision}));
+  const client={snapshot:()=>({work_lanes:{lanes}}),workLanesShow:async lane=>{
+    calls++; return {type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane},projection:{lane_id:lane}};
+  }};
+  const table={}; createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler;
+  for(const lane of lanes) await show(event,lane.lane_id,{membersLimit:1});
+  for(let i=0;i<11;i++) await show(event,'lane_0',{membersLimit:32,membersAfter:`page_${i}`});
+  await show(event,'lane_0',{membersLimit:1});
+  assert.equal(calls,65,'all 65 distinct keys remain cached');
+});
+
+test('eviction history holds only the latest 128 keys per sender', async t => {
+  t.mock.timers.enable({apis:['setTimeout']}); const logs=[];
+  t.mock.method(console,'info',entry=>logs.push(entry));
+  const lane='lane_fixture', revision='a'.repeat(64), event={sender:{}};
+  const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:lane,detail_revision:revision}]}}),
+    workLanesShow:async()=>({type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:lane},projection:{lane_id:lane}})};
+  const table={}; createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
+  const show=table['chat-stream:work-lanes-show'].handler;
+  for(let i=0;i<385;i++) await show(event,lane,{membersAfter:`page_${i}`});
+  await show(event,lane,{membersAfter:'page_0'});
+  await show(event,lane,{membersAfter:'page_2'});
+  t.mock.timers.tick(60000);
+  const summary=logs.find(entry=>entry.event==='lane_show_summary');
+  assert.equal(summary.misses.new_or_older,386,'the oldest discarded breadcrumb is not called a known eviction');
+  assert.equal(summary.misses.evicted_recent,1);
+});
+
 test('lane-show summary counts activity and emits no identities once per minute', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const logs=[]; t.mock.method(console,'info',entry=>logs.push(entry));
@@ -25,7 +73,7 @@ test('lane-show summary counts activity and emits no identities once per minute'
   t.mock.timers.tick(60000);
   const summary=logs.find(item=>item.event==='lane_show_summary');
   assert.deepEqual(summary,{subsystem:'work_lanes',event:'lane_show_summary',calls:7,joins:1,reuse:1,
-    misses:{cold:2,revision_changed:1,expired:1,unknown_revision:1,error:1},senders:2,lanes:2});
+    misses:{new_or_older:2,evicted_recent:0,revision_changed:1,expired:1,unknown_revision:1,error:1},senders:2,lanes:2});
   assert.doesNotMatch(JSON.stringify(summary),/private_/);
   t.mock.timers.tick(60000);
   assert.equal(logs.filter(item=>item.event==='lane_show_summary').length,1,'idle windows are silent');
@@ -246,16 +294,16 @@ test('known replies expire thirty minutes after completion while in-flight calls
   finish(detail);await refreshed;
 });
 
-test('per-sender cache keeps only the 64 most recently used completed pages', async () => {
+test('per-sender cache keeps only the 256 most recently used completed pages', async () => {
   const revision='a'.repeat(64);let calls=0;
   const client={snapshot:()=>({work_lanes:{lanes:[{lane_id:'lane_fixture',detail_revision:revision}]}}),workLanesShow:async()=>{calls++;return {type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:'lane_fixture'},projection:{lane_id:'lane_fixture'}}}};
   const table={};createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
   const show=table['chat-stream:work-lanes-show'].handler,event={sender:{}};
-  for(let i=0;i<64;i++) await show(event,'lane_fixture',{membersAfter:'spec_fixture__'+i});
+  for(let i=0;i<256;i++) await show(event,'lane_fixture',{membersAfter:'spec_fixture__'+i});
   await show(event,'lane_fixture',{membersAfter:'spec_fixture__0'});
-  await show(event,'lane_fixture',{membersAfter:'spec_fixture__64'});assert.equal(calls,65);
-  await show(event,'lane_fixture',{membersAfter:'spec_fixture__0'});assert.equal(calls,65,'recently used page remains');
-  await show(event,'lane_fixture',{membersAfter:'spec_fixture__1'});assert.equal(calls,66,'least recently used page was evicted');
+  await show(event,'lane_fixture',{membersAfter:'spec_fixture__256'});assert.equal(calls,257);
+  await show(event,'lane_fixture',{membersAfter:'spec_fixture__0'});assert.equal(calls,257,'recently used page remains');
+  await show(event,'lane_fixture',{membersAfter:'spec_fixture__1'});assert.equal(calls,258,'least recently used page was evicted');
 });
 
 test('unknown-revision counter flushes trailing calls after one minute without more requests', async t => {
@@ -275,8 +323,8 @@ test('the completed-entry cap never evicts an in-flight request', async () => {
     workLanesShow:()=>{calls++;return new Promise(resolve=>pending.push(resolve));}};
   const table={};createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
   const show=table['chat-stream:work-lanes-show'].handler,event={sender:{}},promises=[];
-  for(let i=0;i<65;i++) promises.push(show(event,'lane_fixture',{membersAfter:'spec_fixture__'+i}));
-  const joined=show(event,'lane_fixture',{membersAfter:'spec_fixture__0'});assert.equal(calls,65);
+  for(let i=0;i<257;i++) promises.push(show(event,'lane_fixture',{membersAfter:'spec_fixture__'+i}));
+  const joined=show(event,'lane_fixture',{membersAfter:'spec_fixture__0'});assert.equal(calls,257);
   const reply={type:'work_lanes.show.ok',detail_revision:revision,lane:{lane_id:'lane_fixture'},projection:{lane_id:'lane_fixture'}};
   pending.forEach(resolve=>resolve(reply));await Promise.all([...promises,joined]);
 });
@@ -306,9 +354,9 @@ test('pending page survives eviction of completed pages', async () => {
   const table={};createCcHandlers({CONFIG:{},chatStreamClient:client}).register(createCollector(table));
   const show=table['chat-stream:work-lanes-show'].handler,event={sender:{}};
   const first=show(event,lane,{membersAfter:'pending'});
-  for(let i=0;i<65;i++) await show(event,lane,{membersAfter:'page'+i});
+  for(let i=0;i<257;i++) await show(event,lane,{membersAfter:'page'+i});
   const joined=show(event,lane,{membersAfter:'pending'});
-  assert.equal(calls,66,'pending page is retained through completed-page eviction');
+  assert.equal(calls,258,'pending page is retained through completed-page eviction');
   finish(detail);await Promise.all([first,joined]);
 });
 
