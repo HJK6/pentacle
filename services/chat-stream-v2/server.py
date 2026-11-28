@@ -462,13 +462,13 @@ CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "25
 CLIENT_SEND_QUEUE_WARN_RATIO = 0.80
 COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
     "host.status", "session.inventory", "working.state",
-    "schedule.inventory",
+    "schedule.inventory", "work_lanes.inventory",
     "hosts.stats",
     # A complete replacement: a slow client only needs the newest limits frame.
     "limits.update",
 })
 EARLY_COALESCIBLE_BROADCAST_FRAME_TYPES = frozenset({
-    "session.inventory", "working.state", "hosts.stats",
+    "session.inventory", "working.state", "hosts.stats", "work_lanes.inventory",
 })
 #: Bounded backfill clamp (lifted): a client can never pull more than this many
 #: recent events in one `request_stream_events`. Env-overridable like v1.
@@ -2021,7 +2021,7 @@ class Server:
         # projected frame. Render it once per subscription group instead of
         # rebuilding and JSON-encoding a fleet inventory for every socket.
         groups: dict[
-            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool], list[Any],
+            tuple[bool, frozenset[str] | None, frozenset[str], bool, str, bool, bool, bool], list[Any],
         ] = {}
         for websocket in tuple(recipients):
             if websocket in self._client_system_producers:
@@ -2043,6 +2043,7 @@ class Server:
                 # Never reuse an unsupported client's projection for a capable one.
                 bool(self._client_assistant_composite_v1.get(websocket, False)),
                 bool(self._client_work_lanes_v1.get(websocket, False)),
+                frame_type in {"session.inventory", "working.state"} and self._uses_mobile_summary(websocket),
             )
             groups.setdefault(key, []).append(websocket)
         for clients in groups.values():
@@ -3539,8 +3540,19 @@ class Server:
         websocket = msg.get("_client_websocket")
         return bool(websocket is not None and self._client_assistant_composite_v1.get(websocket, False))
 
+    def _uses_mobile_summary(self, websocket: Any) -> bool:
+        state = self._connection_diagnostics.get(websocket)
+        return (
+            state is not None
+            and state.client_metadata_source == "verified_credential"
+            and state.client_kind == "mobile"
+            and self._client_events_mode.get(websocket) == "summary"
+        )
+
     @staticmethod
-    def _summary_snapshot_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _summary_snapshot_sessions(
+        sessions: list[dict[str, Any]], *, omit_assistant_activity: bool = False,
+    ) -> list[dict[str, Any]]:
         """Return v1-compatible compact session rows for summary-mode hello.
 
         The full inventory stays authoritative for normal subscribers.  Summary
@@ -3567,6 +3579,8 @@ class Server:
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
         )
+        if omit_assistant_activity:
+            fields = tuple(field for field in fields if field != "assistant_activity")
         legacy = frozenset({
             "stream_id", "host", "session_name", "provider", "display_name", "role",
             "phase", "visibility", "online", "pending", "working", "working_label",
@@ -3668,7 +3682,9 @@ class Server:
             # broadcast. Full-size inventory frames head-of-line-block the
             # focused-liveness pong on a slow link (focused_heartbeat churn).
             if self._client_events_mode.get(websocket) == "summary":
-                projected = self._summary_snapshot_sessions(projected)
+                projected = self._summary_snapshot_sessions(
+                    projected, omit_assistant_activity=self._uses_mobile_summary(websocket),
+                )
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
             event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
@@ -3688,6 +3704,8 @@ class Server:
                 return None
         if frame_type == "work_lanes.inventory" and not self._client_work_lanes_v1.get(websocket, False):
             return None
+        if frame_type == "working.state" and self._uses_mobile_summary(websocket):
+            return {key: value for key, value in payload.items() if key != "assistant_activity"}
         return dict(payload)
 
     def _scoped_credential_revoked(self, credential_id: str, client_kind: str) -> bool:
@@ -4011,8 +4029,11 @@ class Server:
                 }
                 for row in snapshot_sessions
             ]
+        mobile_summary = self._uses_mobile_summary(websocket)
         if events_mode == "summary":
-            snapshot_sessions = self._summary_snapshot_sessions(snapshot_sessions)
+            snapshot_sessions = self._summary_snapshot_sessions(
+                snapshot_sessions, omit_assistant_activity=mobile_summary,
+            )
         snapshot: dict[str, Any] = {
             "type": "snapshot",
             "events_mode": events_mode,
@@ -4047,7 +4068,10 @@ class Server:
             "updates": [],
             "hosts": hosts,
             "working_states": {
-                stream_id: state
+                stream_id: (
+                    {key: value for key, value in state.items() if key != "assistant_activity"}
+                    if mobile_summary else state
+                )
                 for stream_id, state in working_states.items()
                 if "working.state" not in exclude_event_types
                 and self._stream_is_visible_to_client(
@@ -5324,7 +5348,8 @@ class Server:
                     existing = set(shown["lane"]["members"])
                     specs = self.work_lanes.specs if self.work_lanes is not None else None
                     for identity in members:
-                        if identity not in existing and (specs is None or specs.resolution_for(identity) != "resolved"):
+                        if identity not in existing and (
+                                specs is None or await asyncio.to_thread(specs.resolution_for, identity) != "resolved"):
                             raise VerbError("work_lane_member_unresolved", f"{identity} is not a resolved spec")
             return await composite.operation(msg, actor_stream_id=str(auth.get("stream_id") or "") or None)
         except (WorkLaneCloseBlocked, WorkLanePauseRefused) as exc:

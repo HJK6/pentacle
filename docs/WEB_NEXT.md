@@ -164,6 +164,8 @@ event.
 
 ### Loading the latest version
 
+The bridge checks the desktop's supported protocol range against each daemon welcome. If the ranges do not overlap, the new web shows a global notice naming the side to update; it clears after a compatible handshake. Missing both range fields means protocol 2, while malformed ranges fail the handshake. The bridge retries with capped backoff until a handshake succeeds.
+
 A page knows the build it was served (`buildId` in the injected config) and asks
 the host which build it serves now (`cc.getBuild`) on reconnect, when the page
 becomes visible and every ten minutes. While the host serves a different build,
@@ -214,7 +216,7 @@ Design previews, which take over the same slot. Ordinary Markdown links,
 including `/designs/`, continue opening in a new tab. The current web's
 attachment viewer, file downloads, and the terminal remain unchanged.
 
-A message displays Sending while delivery is being resolved. A landed receipt displays Sent; a committed send still awaiting proof displays Sent after 20 seconds, and remains checked for later receipt changes. A not-landed receipt displays Failed sending with Retry and an X to discard the local message. Failed retries use a new request ID. Receipt checks run after the reply, at 20 seconds, then after 15, 30, 60, 120 and up to 240 seconds between checks, and on reconnect. A successful lookup with no receipt after reconnect marks the send Failed once no dispatch is in flight; lookup errors leave it unresolved. Tracking ends on proof, failure, discard, or after 30 minutes.
+A message displays Sending while delivery is being resolved. A landed receipt displays Sent; a committed send still awaiting proof displays Sent after 20 seconds, and remains checked for later receipt changes. When an approval prompt interrupts a committed send, the row instead remains Not delivered: approval prompt waiting without Retry; X removes it locally, and later definitive receipts still update it. A not-landed receipt displays Failed sending with Retry and an X to discard the local message. Failed retries use a new request ID. Receipt checks run after the reply, at 20 seconds, then after 15, 30, 60, 120 and up to 240 seconds between checks, and on reconnect. A successful lookup with no receipt after reconnect marks the send Failed once no dispatch is in flight; lookup errors leave it unresolved. Tracking ends on proof, failure, discard, or after 30 minutes.
 
 ## Desktop shell bridge
 
