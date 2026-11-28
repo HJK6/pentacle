@@ -552,7 +552,9 @@ async function main(argv = process.argv.slice(2)) {
 
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = freezeWebDist(WEB_DIST);
+  let bridge;
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
+    authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
     startMicServer: createMicStarter(CONFIG),
     micRequest: createMicRequest(CONFIG),
@@ -560,7 +562,7 @@ async function main(argv = process.argv.slice(2)) {
     terminalOptions: { maxPtysPerConnection: MAX_PTYS_PER_CONNECTION } });
   const collector = createCollector();
   const stopTerminals = ccHandlers.register(collector);
-  const bridge = createWsBridge({ table: collector.table });
+  bridge = createWsBridge({ table: collector.table });
 
   // One daemon connection per host process, exactly as the desktop does; every
   // browser tab shares it and receives the frames as `chat-stream:frame` pushes.

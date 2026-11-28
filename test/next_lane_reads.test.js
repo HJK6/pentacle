@@ -51,6 +51,148 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+test('a version-only change refreshes active detail even when its revision is unchanged', async () => {
+  let calls=0;
+  const reads=createLaneReads({show:async()=>{calls++;return reply();}});
+  reads.updateInventory(inventory(lane(REV_A,{version:1}))); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_A,{version:2})));
+  assert.equal(calls,2,'a version-only change refreshes');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reads.getRead(LANE_ID,'members').status,'held');
+});
+
+test('a matching cursor delta reconstructs the full detail after add remove reorder and live changes', async () => {
+  const a=member('spec_fixture__a'), b=member('spec_fixture__b'), c=member('spec_fixture__c');
+  const calls=[], events=[{event_id:'event_a'}];
+  const first={...reply({members:[a,b]}),cursor:'cursor_a',events,events_total:1,updates:[],work_index:{available:true},explicit_member_positions:{[a.spec_id]:0,[b.spec_id]:1}};
+  const bChanged={...b,status:'blocked'}, live={
+    [b.spec_id]:{worked:11,status_behind:false,lead_seat:null,open_questions:0},
+    [c.spec_id]:{worked:12,status_behind:true,lead_seat:null,open_questions:1},
+  };
+  const delta={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_B,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[b.spec_id,c.spec_id],
+    members:[bChanged,c],live,events:[{event_id:'event_b'}],events_total:2,updates:[{id:'u'}],work_index:{available:true},
+    explicit_member_positions:{[b.spec_id]:1,[c.spec_id]:0}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options); return calls.length===1 ? first : delta;}});
+  reads.updateInventory(inventory(lane(REV_A,{version:1}))); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B,{version:2}))); await new Promise(resolve=>setImmediate(resolve));
+  const bFull={...bChanged,...live[b.spec_id]}, cFull={...c,...live[c.spec_id]};
+  const expected={...reply({revision:REV_B,members:[bFull,cFull]}),cursor:'cursor_b',events:[...events,{event_id:'event_b'}],events_total:2,
+    updates:[{id:'u'}],work_index:{available:true},explicit_member_positions:delta.explicit_member_positions,
+    projection:{...delta.projection,members:[bFull,cFull].map(({status_behind,summary_line,...row})=>row),members_total:2,members_next:null}};
+  assert.deepEqual(reads.getRead(LANE_ID,'members').reply,expected);
+  assert.deepEqual(calls[1],{membersLimit:32,changedAfter:'cursor_a',eventsAfter:'event_a'});
+});
+
+test('a mismatched delta cursor is discarded and triggers exactly one full read', async () => {
+  const calls=[]; const first={...reply(),cursor:'cursor_a',events:[]};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options); return calls.length===1 ? first : calls.length===2
+    ? {type:'work_lanes.show.delta',base_cursor:'wrong',cursor:'cursor_b',detail_revision:REV_B} : reply({revision:REV_B});}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3); assert.equal(reads.getRead(LANE_ID,'members').detailRevision,REV_B);
+  assert.equal(calls[2].changedAfter,undefined,'fallback is an unconditional full read');
+});
+
+test('a delta missing a live field falls back to a complete read', async () => {
+  const item=member('spec_fixture__a'),calls=[];
+  const first={...reply({members:[item]}),cursor:'cursor_a',events:[],events_total:0};
+  const delta={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_B,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[item.spec_id],members:[],
+    live:{[item.spec_id]:{worked:1}},events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?delta:reply({revision:REV_B,members:[item]});}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3,'incomplete live data cannot silently reuse stale fields');
+  assert.equal(reads.getRead(LANE_ID,'members').detailRevision,REV_B);
+});
+
+test('a delta with a gap in the event sequence falls back to a complete read', async () => {
+  const calls=[], first={...reply(),cursor:'cursor_a',events:[{event_id:'event_a'}],events_total:1};
+  const delta={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_B,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[],members:[],live:{},
+    events:[{event_id:'event_c'}],events_total:3,updates:[],work_index:{},explicit_member_positions:{}};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:calls.length===2?delta:reply({revision:REV_B});}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,3,'a missing event cannot silently truncate the held history');
+  assert.equal(reads.getRead(LANE_ID,'members').detailRevision,REV_B);
+});
+
+test('an unknown daemon cursor falls back to a full reply without an extra request', async () => {
+  const calls=[]; const first={...reply(),cursor:'old_cursor',events:[]};
+  const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options); return calls.length===1 ? first
+    : {...reply({revision:REV_B}),cursor:'new_cursor',events:[]};}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,2); assert.equal(calls[1].changedAfter,'old_cursor');
+  assert.equal(reads.getRead(LANE_ID,'members').reply.cursor,'new_cursor');
+});
+
+test('a daemon without cursors continues with full reads after the initial capability probe', async () => {
+  const calls=[]; const reads=createLaneReads({show:async (_lane,options)=>{calls.push(options);return reply({revision:calls.length===1?REV_A:REV_B});}});
+  reads.updateInventory(inventory(lane())); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory(lane(REV_B))); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls[0].changedAfter,''); assert.equal(calls[1].changedAfter,undefined);
+  assert.equal(reads.getRead(LANE_ID,'members').detailRevision,REV_B);
+});
+
+test('settled goal previews use the cheap delta and preserve the one-member page shape', async () => {
+  const a=member('spec_fixture__a'), b=member('spec_fixture__b'), calls=[];
+  const first={...reply({members:[a],total:2,next:a.spec_id}),cursor:'cursor_a',events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{[a.spec_id]:0}};
+  const live={worked:1,status_behind:false,lead_seat:null,open_questions:0};
+  const delta={type:'work_lanes.show.delta',lane_id:LANE_ID,base_cursor:'cursor_a',cursor:'cursor_b',detail_revision:REV_A,
+    lane:{lane_id:LANE_ID},projection:{lane_id:LANE_ID,goals:[],goals_total:0},member_ids:[a.spec_id,b.spec_id],members:[],
+    live:{[a.spec_id]:live,[b.spec_id]:live},events:[],events_total:0,updates:[],work_index:{},explicit_member_positions:{[a.spec_id]:0,[b.spec_id]:1}};
+  let now=0; const reads=createLaneReads({now:()=>now,show:async (_lane,options)=>{calls.push(options);return calls.length===1?first:delta;}});
+  reads.updateInventory(inventory(lane(REV_A,{version:1}))); await reads.requestGoals(LANE_ID);
+  now=600001; reads.updateInventory(inventory(lane(REV_A,{version:1,working:1}))); await new Promise(resolve=>setImmediate(resolve));
+  const result=reads.getRead(LANE_ID,'goals').reply;
+  assert.equal(calls[1].changedAfter,'cursor_a'); assert.equal(calls.length,2);
+  assert.equal(result.members.length,1); assert.equal(result.members_total,2); assert.equal(result.members_next,a.spec_id);
+  assert.equal(result.members[0].worked,1); assert.deepEqual(result.explicit_member_positions,{[a.spec_id]:0});
+});
+
+test('daemon delta fixture reconstructs the same full state across every scripted change and goal scope', async () => {
+  const fixture=require('./fixtures/lane_delta_frames.json');
+  const detailOnly=new Set(['blockers_text','blocked_line','checkpoint_state','checkpoint_deficiencies','checkpoint_revision',
+    'checkpoint_policy_revision','checkpoint_changed_at','checkpoint_first_observed_at','goal_text','goal_text_truncated',
+    'goal_source','progress_at','summary_line','estimate_first','unblocks','recent','latest_event','status_behind']);
+  assert.deepEqual([...detailOnly].sort(),[...fixture.detail_member_keys].sort());
+  const scopes=[null,fixture.steps.find(step=>step.request.goal_id).request.goal_id];
+  for (const goalId of scopes) {
+    const steps=fixture.steps.filter(step=>(step.request.goal_id || null)===goalId);
+    let current=steps[0], page=0, now=0, calls=[];
+    const laneId=current.reply.lane.lane_id;
+    const reads=createLaneReads({now:()=>now,show:async (_lane,options)=>{
+      calls.push(options);
+      if (options.membersAfter) return current.full_ok_pages[++page];
+      page=0; return current.reply;
+    }});
+    const expected=pages=>{
+      const first=pages[0], members=pages.flatMap(item=>item.members), summaries=pages.flatMap(item=>item.projection.members);
+      const positions=Object.assign({},...pages.map(item=>item.explicit_member_positions || {}));
+      return {...first,lane:{...first.lane,members:members.map(item=>item.spec_id)},members,members_total:members.length,members_next:null,
+        explicit_member_positions:positions,projection:{...first.projection,members:summaries,members_total:members.length,members_next:null}};
+    };
+    const clean=value=>{const {request_id,cursor,...rest}=value; return rest;};
+    for (let index=0;index<steps.length;index++) {
+      current=steps[index]; now+=600001; const row=current.reply.lane;
+      reads.updateInventory({lanes:[{...row,detail_revision:current.reply.detail_revision,working:index}]});
+      if(index===0) await (goalId ? reads.requestGoal(laneId,goalId) : reads.requestMembers(laneId));
+      else await new Promise(resolve=>setImmediate(resolve));
+      const state=reads.getRead(laneId,goalId?'goal':'members',goalId);
+      assert.equal(state.status,'held',`${current.step} is held`);
+      assert.deepEqual(clean(state.reply),clean(expected(current.full_ok_pages)),`${current.step} matches the full read`);
+      if(index>0) {
+        const request=calls.findLast(item=>!item.membersAfter);
+        assert.equal(request.changedAfter,current.request.changed_after,`${current.step} uses held cursor`);
+        assert.equal(request.eventsAfter ?? null,current.request.events_after ?? null,`${current.step} uses held event cursor`);
+      }
+    }
+  }
+});
+
 function visibilityDocument() {
   let listener;
   return { visibilityState: 'visible', addEventListener(name, fn) { if (name === 'visibilitychange') listener = fn; },
@@ -124,7 +266,7 @@ test('goals read requests one member and accepts only a complete identified proj
 
   const state = await reads.requestGoals(LANE_ID);
 
-  assert.deepEqual(calls, [[LANE_ID, { membersLimit: 1 }]]);
+  assert.deepEqual(calls, [[LANE_ID, { membersLimit: 1, changedAfter: '' }]]);
   assert.equal(state.status, 'held');
   assert.equal(state.reply.projection.goals.length, 11);
   assert.equal(state.detailRevision, REV_A);
@@ -188,7 +330,7 @@ test('members read pages at 32, validates cursors, and holds a complete aggregat
   const state = await reads.requestMembers(LANE_ID);
 
   assert.deepEqual(calls, [
-    [LANE_ID, { membersLimit: 32 }],
+    [LANE_ID, { membersLimit: 32, changedAfter: '' }],
     [LANE_ID, { membersLimit: 32, membersAfter: members[31].spec_id }],
   ]);
   assert.equal(state.status, 'held');
@@ -216,7 +358,7 @@ test('goal read filters every page and holds the selected goal with its complete
   const state = await reads.requestGoal(LANE_ID, GOAL_ID);
 
   assert.deepEqual(calls, [
-    [LANE_ID, { membersLimit: 32, goalId: GOAL_ID }],
+    [LANE_ID, { membersLimit: 32, goalId: GOAL_ID, changedAfter: '' }],
     [LANE_ID, { membersLimit: 32, goalId: GOAL_ID, membersAfter: first.spec_id }],
   ]);
   assert.equal(state.status, 'held');
@@ -309,7 +451,7 @@ test('a goals demand coalesces into the restarted in-flight B members read', asy
   const members = reads.requestMembers(LANE_ID);
   reads.updateInventory(inventory(lane(REV_B)));
   const goals = reads.requestGoals(LANE_ID);
-  assert.deepEqual(requests.map(row => row.options), [{ membersLimit: 32 }, { membersLimit: 32 }]);
+  assert.deepEqual(requests.map(row => row.options), [{ membersLimit: 32, changedAfter: '' }, { membersLimit: 32, changedAfter: '' }]);
   assert.equal(reads.getRead(LANE_ID, 'goals').status, 'loading');
   requests[0].resolve(reply({ revision: REV_A, goals: [{goal_id: 'old'}] }));
   await new Promise(resolve => setImmediate(resolve));

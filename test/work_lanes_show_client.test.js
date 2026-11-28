@@ -3,6 +3,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const clientSingleton = require('../main/chat_stream_client');
 
+test('workLanesShow forwards an opaque cursor and event cursor without dropping an empty start cursor', async () => {
+  const client=new clientSingleton.constructor(), sent=[];
+  client.sendCommand=async payload=>{sent.push(payload);return {type:'work_lanes.show.ok'};};
+  await client.workLanesShow('lane_fixture',{goalId:'goal_fixture',changedAfter:'',eventsAfter:'event_fixture'});
+  assert.deepEqual(sent[0],{type:'work_lanes.show',lane_id:'lane_fixture',goal_id:'goal_fixture',changed_after:'',events_after:'event_fixture'});
+});
+
 test('workLanesShow maps options to one daemon request and preserves success and failure', async () => {
   const client = new clientSingleton.constructor();
   const requests = [];
