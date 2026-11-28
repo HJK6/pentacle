@@ -76,6 +76,8 @@ async function run() {
     await main.click(`.session-item[data-stream-id="${sourceId}"]`);
     await main.click('#cell-0 .cell-view-toggle[data-mode="chat"]');
     await main.waitFor(`document.querySelector('#cell-0 .slot-chat-list')?.textContent.includes('Target history 204')`,{timeoutMs:15000});
+    await main.click('[data-pane-count-button="4"]');
+    await main.waitFor(`document.querySelector('.grid')?.dataset.paneCount === '4'`, { timeoutMs: 15000 });
     // Populate the browser's bounded reducer through ordinary UI navigation.
     // The fixture alone stores these rows server-side; without the following
     // fetches there is no competing stream traffic in the actual browser.
@@ -237,7 +239,7 @@ async function run() {
     await asset.waitFor(`document.querySelector('#pentacle-popout-return')?.textContent.includes('Open Pentacle main window')`,{timeoutMs:5000});
     const openerLost = await asset.eval(`(() => ({returnHref:document.querySelector('#pentacle-popout-return')?.getAttribute('href'),
       bodyStillVisible:document.querySelector('#asset-popout-content')?.textContent.includes('Disposable report body for popout proof')}))()`);
-    assert.equal(openerLost.returnHref,'/');
+    assert.equal(openerLost.returnHref,'/legacy/');
     assert.equal(openerLost.bodyStillVisible,true);
     const result={status:'PASS',source:require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
       opened:{...opened,url:new URL(opened.url).pathname},docked,assetOpened,assetDocked,

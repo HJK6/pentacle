@@ -59,6 +59,7 @@ test('dock requires same origin, registered source, and exact chat identity befo
   parent.nextChild = child;
   const owner = createBrowserPopouts({ win: parent, location: { origin, href: `${origin}/` } });
   const opened = await owner.openChat(chat);
+  assert.equal(new URL(parent.opened[0].url).pathname, '/legacy/');
   const detached = createBrowserPopouts({ win: child, location: { origin, href: `${origin}/` }, chatPopoutContext: chat });
   let docks = 0;
   owner.onChatDock(payload => { docks++; assert.equal(payload.transfer_state.draft, 'kept'); return true; });
@@ -125,7 +126,7 @@ test('lost opener leaves a visible return path and keeps the asset window open',
   const detached = createBrowserPopouts({ win: child, location: { origin, href: `${origin}/` }, assetPopoutContext: asset });
   assert.deepEqual(await detached.dockAsset(asset), { ok: false, error: 'opener_unavailable' });
   assert.equal(child.closed, false);
-  assert.equal(nodes[0].href, '/');
+  assert.equal(nodes[0].href, '/legacy/');
   assert.match(nodes[0].textContent, /Open Pentacle main window/);
   detached.destroy();
 });
