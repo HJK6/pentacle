@@ -136,6 +136,28 @@ function createCcHandlers({
 }) {
   const telemetry = [];
   const laneShowsBySender = new WeakMap();
+  let laneShowSummary = null;
+  function ensureLaneShowSummary() {
+    if (!laneShowSummary) {
+      laneShowSummary = { calls: 0, joins: 0, reuse: 0,
+        misses: { cold: 0, revision_changed: 0, expired: 0, unknown_revision: 0, error: 0 },
+        senders: new Set(), lanes: new Set() };
+      const timer = setTimeout(() => {
+        const { senders, lanes, ...counts } = laneShowSummary;
+        laneShowSummary = null;
+        console.info({ subsystem: 'work_lanes', event: 'lane_show_summary', ...counts,
+          senders: senders.size, lanes: lanes.size });
+      }, 60000);
+      timer.unref?.();
+    }
+  }
+  function laneShowCall(sender, laneId) {
+    ensureLaneShowSummary();
+    laneShowSummary.calls++;
+    if (sender) laneShowSummary.senders.add(sender);
+    laneShowSummary.lanes.add(laneId);
+  }
+  function laneShowError() { ensureLaneShowSummary(); laneShowSummary.misses.error++; }
   let unknownRevisionCount = 0;
   let unknownRevisionLastLog = -Infinity;
   let unknownRevisionTimer = null;
@@ -238,12 +260,15 @@ function createCcHandlers({
     target.handle('chat-stream:work-lanes-show', (event, laneId, options = {}) => {
       const page = options || {};
       const sender = event?.sender;
+      laneShowCall(sender, laneId);
       const value = chatStreamClient.snapshot?.({ includeEvents: false }).work_lanes?.lanes
         ?.find(lane => lane.lane_id === laneId)?.detail_revision;
       const revision = typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
       if (!sender || (typeof sender !== 'object' && typeof sender !== 'function')) {
+        laneShowSummary.misses[revision === null ? 'unknown_revision' : 'cold']++;
         if (revision === null) countUnknownRevision();
-        return chatStreamClient.workLanesShow(laneId, page);
+        try { return Promise.resolve(chatStreamClient.workLanesShow(laneId, page)).catch(error => { laneShowError(); throw error; }); }
+        catch (error) { laneShowError(); throw error; }
       }
       let entries = laneShowsBySender.get(sender);
       if (!entries) { entries = new Map(); laneShowsBySender.set(sender, entries); }
@@ -251,24 +276,32 @@ function createCcHandlers({
       const previous = entries.get(key);
       if (previous?.revision === revision && (previous.pending
         || (revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
+        laneShowSummary[previous.pending ? 'joins' : 'reuse']++;
         entries.delete(key); entries.set(key, previous);
         return previous.promise;
       }
+      laneShowSummary.misses[revision === null ? 'unknown_revision' : !previous ? 'cold'
+        : previous.revision !== revision ? 'revision_changed' : 'expired']++;
       if (revision === null) countUnknownRevision();
       const entry = { revision, pending: true, completedAt: null, promise: null };
       entries.delete(key);
-      entry.promise = Promise.resolve(chatStreamClient.workLanesShow(laneId, page)).then(reply => {
+      let request;
+      try { request = chatStreamClient.workLanesShow(laneId, page); }
+      catch (error) { laneShowError(); throw error; }
+      entry.promise = Promise.resolve(request).then(reply => {
         entry.pending = false;
         entry.completedAt = monotonicNow();
         const validDetail = reply?.type === 'work_lanes.show.ok'
           && typeof reply.detail_revision === 'string' && /^[a-f0-9]{64}$/.test(reply.detail_revision)
           && reply.lane?.lane_id === laneId && reply.projection?.lane_id === laneId;
+        if (!validDetail) laneShowError();
         if (entries.get(key) === entry) {
           if (revision === null || !validDetail) entries.delete(key);
           else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries); }
         }
         return reply;
       }, error => {
+        laneShowError();
         if (entries.get(key) === entry) entries.delete(key);
         throw error;
       });
