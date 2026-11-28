@@ -87,7 +87,9 @@ try:
         (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
             for path in (scratch / "evidence").iterdir():
-                if path.name not in ("runner.log", "file-junit.xml") and path.suffix != ".json":
+                if path.name not in ("v2-" + tier + "-evidence.json", "runner.log") and not (
+                    tier == "file" and (path.name == "file-junit.xml" or path.suffix == ".json")
+                ):
                     continue
                 data = path.read_bytes()
                 for item in (getpass.getuser(), socket.gethostname()):
@@ -120,8 +122,8 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args(argv)
     try:
-        if (args.tier == "file") != bool(args.path) or (args.path and (".." in Path(args.path).parts or
-                "::" in args.path or not args.path.startswith("services/chat-stream-v2/tests/"))):
+        if (args.tier == "file") != bool(args.path) or (args.path and
+                not args.path.startswith("services/chat-stream-v2/tests/")):
             raise ValueError("invalid path for tier")
         cmd = ["git", "-C", str(ROOT), "bundle"]
         verify = subprocess.run([*cmd, "verify", args.bundle], capture_output=True)
@@ -143,8 +145,10 @@ def main(argv=None):
             args.evidence_dir.mkdir(parents=True, exist_ok=True)
             with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
                 for item in archive:
-                    if item.isfile() and (item.name in ("runner.log", "file-junit.xml") or
-                                          Path(item.name).suffix == ".json"):
+                    if item.isfile() and Path(item.name).name == item.name and (
+                        item.name in ("v2-" + args.tier + "-evidence.json", "runner.log") or
+                        (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json")))
+                    ):
                         data = archive.extractfile(item).read()
                         for name in (args.peer, peer.ssh_target):
                             data = data.replace(name.encode(), b"[redacted]")
@@ -153,6 +157,8 @@ def main(argv=None):
         if result.returncode:
             print(args.tier + " FAIL: " + result.stderr.decode(errors="replace"), file=sys.stderr)
             return result.returncode
+        if args.tier == "file" and not evidence.get("file-junit.xml"):
+            raise ValueError("missing or empty file-junit.xml")
         if args.tier != "file" and json.loads(evidence["v2-" + args.tier + "-evidence.json"])["sha"] != args.commit:
             raise ValueError("runner evidence commit mismatch")
         print(args.tier + " PASS")

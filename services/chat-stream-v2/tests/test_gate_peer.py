@@ -1,8 +1,10 @@
 """Exercise bundle admission and the peer's real lock through a fake SSH transport."""
 import importlib.util
+import io
 import shlex
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,7 +33,7 @@ def candidate(tmp_path, monkeypatch):
             "--venv", "/missing", "--evidence-dir", str(tmp_path / "evidence")]
 
 
-def fake_ssh(monkeypatch, tmp_path, takeover=False):
+def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False):
     def command(_target, remote, **_kwargs):
         parts = shlex.split(remote)
         code = parts[2].replace('Path("/tmp")', f'Path({str(tmp_path)!r})')
@@ -39,6 +41,9 @@ def fake_ssh(monkeypatch, tmp_path, takeover=False):
         if takeover:
             code = code.replace('(lock / "owner").write_text(run_id)',
                                 '(lock / "owner").write_text(run_id)\n    (lock / "owner").write_text("other")')
+        if mismatch:
+            code = code.replace('path = (repo / selected).resolve()',
+                                'commit = "0" * 40\n            path = (repo / selected).resolve()')
         return [sys.executable, "-c", code, *parts[3:]]
 
     monkeypatch.setattr(peer.machines, "ssh_command", command)
@@ -109,7 +114,8 @@ def test_path_requires_file_tier(candidate, monkeypatch, capsys):
     assert "path" in capsys.readouterr().err.lower()
 
 
-def test_file_tier_runs_selected_file_and_returns_evidence(candidate, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("mode", ["success", "no_junit", "mismatch"])
+def test_file_tier_runs_selected_file_and_returns_evidence(candidate, monkeypatch, tmp_path, capsys, mode):
     repo = tmp_path / "source"
     scripts = repo / "scripts"
     scripts.mkdir()
@@ -139,7 +145,8 @@ assert sys.argv[1:3] == ["-m", "pytest"]
 assert sys.argv[3].endswith("services/chat-stream-v2/tests/test_x.py")
 assert sys.argv[4:7] == ["-q", "-p", "no:cacheprovider"]
 assert sys.argv[7] == "--junitxml"
-pathlib.Path(sys.argv[8]).write_text("<testsuites />")
+if {mode != "no_junit"!r}:
+    pathlib.Path(sys.argv[8]).write_text("<testsuites />")
 pathlib.Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"], "extra.json").write_text(json.dumps({{"ok": True}}))
 print("file test ran")
 ''')
@@ -147,10 +154,29 @@ print("file test ran")
     candidate[candidate.index("--tier") + 1] = "file"
     candidate[candidate.index("--commit") + 1] = sha
     candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
-    fake_ssh(monkeypatch, tmp_path)
-    assert peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"]) == 0
+    fake_ssh(monkeypatch, tmp_path, mismatch=mode == "mismatch")
+    result = peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"])
+    if mode != "success":
+        assert result != 0
+        assert "PASS" not in capsys.readouterr().out
+        return
+    assert result == 0
     assert "file PASS" in capsys.readouterr().out
     evidence = tmp_path / "evidence"
     assert "file test ran" in (evidence / "runner.log").read_text()
     assert (evidence / "file-junit.xml").is_file()
     assert (evidence / "extra.json").is_file()
+
+
+def test_file_evidence_rejects_archive_member_with_path(candidate, monkeypatch, tmp_path):
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for name, data in (("../x.json", b"{}"), ("file-junit.xml", b"<testsuites />")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    code = "import sys; sys.stdout.buffer.write(bytes.fromhex(%r))" % archive.getvalue().hex()
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: [sys.executable, "-c", code])
+    candidate[candidate.index("--tier") + 1] = "file"
+    assert peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"]) == 0
+    assert not (tmp_path / "x.json").exists()
