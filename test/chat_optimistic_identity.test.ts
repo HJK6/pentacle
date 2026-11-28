@@ -991,6 +991,7 @@ test('pre-input provider approval refusal stays failed and retry uses a new requ
 });
 
 test('approval refusal receipt fails while a committed approval result remains unretryable', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
   const c=store(t);const requests:string[]=[];
   c.setSendBridge(async args=>{requests.push(args.requestId);return {ok:true};});
   c.setSendReceiptBridge(async ({streamId,requestId})=>({found:true,receipts:[{to_stream_id:streamId,request_id:requestId,state:'not_landed',delivery:'not_landed',reason:'provider_prompt_waiting'}]}));
@@ -1002,6 +1003,63 @@ test('approval refusal receipt fails while a committed approval result remains u
   c.setSendReceiptBridge(async()=>({ok:false}));
   c.applyFrame({type:'send.result',request_id:request,state:'accepted',delivery:'committed_pending_proof',action_committed:true,confirmation_pending:true,do_not_resubmit:true,reason:'provider_prompt_waiting'});
   assert.equal(c.getState().optimisticSends![committed].status,'indeterminate');
+  t.mock.timers.tick(20001); await flush();
+  assert.equal(c.getState().optimisticSends![committed].status,'indeterminate','approval prompt must not become Sent');
   const before=requests.length; c.retryOptimisticSend(committed); await flush();
   assert.equal(requests.length,before,'committed actions must not be resubmitted');
 });
+
+for (const outcome of ['landed', 'not_landed', 'discard'] as const) {
+  test(`committed approval prompt remains visible without Retry, then ${outcome}`, async t => {
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
+    const c=store(t), requests:string[]=[];
+    c.setSendBridge(async args=>{requests.push(args.requestId);return {ok:true,delivery:'committed_pending_proof',action_committed:true,confirmation_pending:true,reason:'provider_prompt_waiting'};});
+    c.setSendReceiptBridge(async()=>({ok:false}));
+    const id=c.sendTurn(STREAM,'approval pending');await flush();await flush();
+    t.mock.timers.tick(20001);await flush();
+    assert.equal(c.getState().optimisticSends![id].status,'indeterminate');
+    const row=c.selectSessionDetail(STREAM).transcriptItems.find(item=>item.optimisticId===id)!;
+    const html=renderTranscriptItemHtml(row,undefined,{allowFailedDiscard:true});
+    assert.match(html,/Not delivered: approval prompt waiting/);
+    assert.match(html,/slot-chat-send-discard/);assert.doesNotMatch(html,/slot-chat-send-retry/);
+    const doc=new (require('jsdom').JSDOM)(`<div id="root">${html}</div>`).window.document;
+    const status=require('../renderer/next/chat_status');status.decorateSendLines(doc.getElementById('root'),c);
+    assert.equal(doc.querySelector('.slot-chat-send-status')?.textContent?.replace(/×/g,'').trim(),'!Not delivered: approval prompt waiting');
+    assert.deepEqual(status.sendLine('approval-waiting',false),{label:'Not delivered: approval prompt waiting',glyph:'alert',sendNow:false});
+    const count=requests.length;c.retryOptimisticSend(id);await flush();assert.equal(requests.length,count);
+    if(outcome==='discard') {
+      assert.equal(c.discardFailedOptimisticSend(id),true);
+      assert.equal(c.getState().optimisticSends?.[id],undefined);
+    } else {
+      c.applyFrame({type:'send.result',request_id:requests[0],delivery:outcome});
+      assert.equal(c.getState().optimisticSends![id].status,outcome==='landed'?'acked':'failed');
+    }
+  });
+}
+
+test('receipt learns an approval prompt and never assumes Sent even after tracking expires', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
+  const c=store(t);let request='';
+  c.setSendBridge(async args=>{request=args.requestId;return {ok:true};});
+  c.setSendReceiptBridge(async ({streamId,requestId})=>({found:true,receipts:[{to_stream_id:streamId,request_id:requestId,state:'accepted',delivery:'committed_pending_proof',reason:'provider_prompt_waiting'}]}));
+  const id=c.sendTurn(STREAM,'receipt approval');await flush();
+  c.applyFrame({type:'send.indeterminate',request_id:request});await flush();await flush();
+  t.mock.timers.tick(1800001);await flush();
+  assert.equal(c.getState().optimisticSends![id].status,'indeterminate');
+  const row=c.selectSessionDetail(STREAM).transcriptItems.find(item=>item.optimisticId===id)!;
+  assert.match(renderTranscriptItemHtml(row,undefined,{allowFailedDiscard:true}),/Not delivered: approval prompt waiting/);
+});
+
+for (const outcome of ['landed','not_landed'] as const) {
+  test(`late approval-prompt receipt after tracking expiry still resolves ${outcome}`, async t => {
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:1800000000000});
+    const c=store(t);let request='',finish:(value:any)=>void=()=>{};
+    c.setSendBridge(async args=>{request=args.requestId;return {ok:true};});
+    c.setSendReceiptBridge(async()=>new Promise(resolve=>{finish=resolve;}));
+    const id=c.sendTurn(STREAM,'late approval receipt');await flush();
+    c.applyFrame({type:'send.result',request_id:request,delivery:'committed_pending_proof',action_committed:true,reason:'provider_prompt_waiting'});await flush();
+    t.mock.timers.tick(1800001);await flush();assert.equal(c.getState().optimisticSends![id].status,'indeterminate');
+    finish({found:true,receipts:[{to_stream_id:STREAM,request_id:request,state:outcome,delivery:outcome}]});await flush();
+    assert.equal(c.getState().optimisticSends![id].status,outcome==='landed'?'acked':'failed');
+  });
+}
