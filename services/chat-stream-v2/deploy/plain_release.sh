@@ -54,13 +54,12 @@ git -C "$RT" merge-base --is-ancestor "$PRIOR" "$TARGET" || refuse "prior is not
 git -C "$RT" diff --quiet "$PRIOR" "$TARGET" -- services/chat-stream-v2/requirements.txt ||
   refuse "requirements changed"
 if [[ -z "$PUTBACK_WORK" ]]; then
-  helper_rc=0
   PYTHONPATH="${SCRIPT_DIR:h}:${SCRIPT_DIR:h:h}" "$PY" -c '
 import subprocess, sys
 from deploy.coordinated_runtime import code_identity_at
 run = lambda args, cwd: subprocess.run(args, cwd=cwd, capture_output=True, text=True)
 sys.exit(3 * (code_identity_at(sys.argv[1], sys.argv[2], run) != code_identity_at(sys.argv[1], sys.argv[3], run)))
-' "$RT" "$PRIOR" "$TARGET" || helper_rc=$?
+' "$RT" "$PRIOR" "$TARGET"; helper_rc=$?
   # Accounts are off only when neither the on-disk plist nor the loaded job names a policy.
   if (( helper_rc == 3 )) && job=$(launchctl print "$LABEL" 2>/dev/null) && print -r -- "$job" | "$PY" -c '
 import pathlib, plistlib, re, sys
