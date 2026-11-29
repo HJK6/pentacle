@@ -24,6 +24,7 @@ import pytest
 
 import retention as r
 from assistant_composite import AssistantCompositeConfig
+from main import assemble_retention
 from store import Store
 
 NOW = datetime(2026, 10, 10, 12, tzinfo=timezone.utc)
@@ -342,7 +343,7 @@ def test_archive_outage_is_gap_and_allocator_survives_restart(tmp_path, damage):
                 with sqlite3.connect(path) as a:
                     a.execute("DROP TABLE v2_send_receipts" if damage == "schema" else "UPDATE v2_receipt_route_archive SET pair_id='wrong'")
             with pytest.raises((r.RetentionError, sqlite3.Error)): await store.get_send_receipt(TARGET, "absent")
-            with pytest.raises((r.RetentionError, sqlite3.Error)): await r.RetentionJob(store).run_pass()
+            with pytest.raises((r.RetentionError, sqlite3.Error)): await assemble_retention(store).run_pass()
             newer = await append(store, "during-outage")
             assert newer["receipt_rowid"] > first["receipt_rowid"]
             store.stop(); store = running(tmp_path)
@@ -566,7 +567,7 @@ def test_incident_fixture_bounded_batches_and_twenty_interleaved_reads(tmp_path,
             def total_bytes(c):
                 return {table: c.execute('SELECT SUM(' + '+'.join('COALESCE(octet_length("'+column+'"),0)' for column in r._columns(c,table)) + '+8) FROM '+table).fetchone()[0] for table in r.HISTORY_TABLES}
             family_bytes=await store.submit(total_bytes)
-            job = r.RetentionJob(store)
+            job = assemble_retention(store)
             submit_batch = job._submit
             read_between_batches = False
             async def submit_with_read(fn):
@@ -834,13 +835,13 @@ def test_unsupported_byte_preflight_and_live_compaction_fail_closed(tmp_path):
             await append(store)
             statements=[]
             await store.submit(lambda c:c.set_trace_callback(statements.append))
-            result=await r.RetentionJob(store,r.RetentionConfig(vacuum_min_bytes=0)).run_pass()
+            result=await assemble_retention(store,r.RetentionConfig(vacuum_min_bytes=0)).run_pass()
             assert not result.vacuumed
             assert not any(sql.upper().startswith('VACUUM') or 'WAL_CHECKPOINT(TRUNCATE)' in sql.upper() for sql in statements)
             await append(store,'after')
             def unavailable(value):raise RuntimeError('unsupported SQLite octet_length')
             await store.submit(lambda c:c.create_function('octet_length',1,unavailable))
-            with pytest.raises(sqlite3.OperationalError):await r.RetentionJob(store).run_pass()
+            with pytest.raises(sqlite3.OperationalError):await assemble_retention(store).run_pass()
             assert await hot_count(store)==1
         finally:store.stop()
     asyncio.run(run())

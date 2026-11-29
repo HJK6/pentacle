@@ -825,7 +825,8 @@ def test_k_loss_ack_is_ordered_per_satellite_process(tmp_path):
 # --- (l) history retention at the real hook -----------------------------------------------
 
 def test_l_history_retention(tmp_path):
-    from retention import RetentionConfig, RetentionJob
+    from main import assemble_retention
+    from retention import RetentionConfig
     from usage_admission import iso_ms
 
     async def body(rig: _Rig) -> None:
@@ -840,7 +841,7 @@ def test_l_history_retention(tmp_path):
                                  (HOST, name, "g", PANE, "claude", iso_ms(now - 60 * 86400), "ms",
                                   iso_ms(closed) if closed else None, None, None))
         await rig.store.submit(seed)
-        result = await RetentionJob(rig.store, RetentionConfig(archive_path=None)).run_pass()
+        result = await assemble_retention(rig.store, RetentionConfig(archive_path=None)).run_pass()
         assert result.history_pruned == 1
         assert sorted(r[0] for r in rig.q("SELECT session_name FROM v2_session_generation_history "
                                           "WHERE host=?", (HOST,))) == ["closed-29.9d", "closed-8d", "open-60d"]

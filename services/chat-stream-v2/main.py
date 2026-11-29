@@ -137,6 +137,38 @@ async def _deliver_composite_notice(
     return "handoff"
 
 
+def assemble_retention(store, config=None) -> RetentionJob:
+    """The construction path for RetentionJob that `run()` uses; the usage-history
+    prune and the managed-attachment sweep follow their archive stages."""
+    import attachment_retention
+    import store_usage
+    from retention import RetentionHooks
+    job = RetentionJob(store, config)
+    cursor = [""]
+
+    async def sessions_archived(result) -> None:
+        # Usage generation history (AC10) is never archived with its session:
+        # a row is deleted only 30 days after its close, open rows never.
+        result.history_pruned = await store.submit(
+            lambda conn: store_usage.prune_generation_history_conn(conn, time.time()))
+
+    async def events_archived(result, archive_path) -> None:
+        cfg = job.config
+        if cfg.blob_root is None:
+            return
+        # Advance past pinned digests so bounded batches cannot starve later orphans.
+        counts = await store.submit(lambda conn: attachment_retention.sweep_managed(
+            conn, cfg.blob_root, archive_path=archive_path,
+            limit=min(cfg.batch_size, 500), after_sha=cursor[0]))
+        cursor[0] = counts["next_cursor"]
+        result.managed_blobs_deleted = counts["deleted"]
+        result.managed_uploads_reconciled = counts["reconciled"]
+        result.managed_uploads_promoted = counts["promoted"]
+
+    job.hooks = RetentionHooks(on_sessions_archived=sessions_archived, on_events_archived=events_archived)
+    return job
+
+
 async def _start_restart_notice(*, enabled: bool, **kwargs: Any) -> "asyncio.Task | None":
     """Capture the startup snapshot and schedule the restart notice, or do nothing.
 
@@ -418,8 +450,19 @@ def loop_stall_reaction(alerts: Any) -> Callable[..., Awaitable[Any]]:
 def assemble_blobs(*args, **kwargs) -> BlobStore:
     """The one construction path for BlobStore, shared by `run()` and tests.
     A bare `BlobStore(...)` has no voice uploads."""
+    from blobs import BlobHooks
     from voice_uploads import VoiceUploadStore
     blobs = BlobStore(*args, **kwargs)
+
+    async def blob_committed(msg: dict, sha: str) -> None:
+        finisher = getattr(blobs.error_alerts, "finisher", None)
+        if finisher is not None:
+            await finisher.kick_blob(await blobs.error_alerts.principal(msg), sha)
+
+    async def voice_upload_committed(voice_operation: tuple, sha: str) -> None:
+        await blobs.error_alerts.store.voice_milestone(*voice_operation, 'upload_committed', blob_sha=sha)
+
+    blobs.hooks = BlobHooks(on_blob_committed=blob_committed, on_voice_upload_committed=voice_upload_committed)
     blobs.voice_uploads = VoiceUploadStore(blobs)
     return blobs
 
@@ -1286,7 +1329,7 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_retention:
         cfg = RetentionConfig.from_env()
         cfg.blob_root = Path(args.blob_root)
-        tasks.append(asyncio.create_task(RetentionJob(store, cfg).run_forever(), name="retention"))
+        tasks.append(asyncio.create_task(assemble_retention(store, cfg).run_forever(), name="retention"))
         log.info("retention: every %.0fs, cap %d rows/pass", cfg.interval_s, cfg.max_rows_per_pass)
     # Structured transcript ingest owns local transcript event persistence and
     # activity.

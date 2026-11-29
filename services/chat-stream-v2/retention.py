@@ -39,7 +39,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Sequence
 from v2_runtime import env_number
 
 TERMINAL_STATUSES = ("closed", "closed_without_report")
@@ -1530,6 +1530,18 @@ class PassResult:
         return self._capped
 
 
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class RetentionHooks:
+    """Archive stages a pass just committed; `main.assemble_retention` attaches
+    the maintenance that follows each, awaited in pass order."""
+    on_sessions_archived: Callable[[PassResult], Awaitable[None]] = _ignore_async
+    on_events_archived: Callable[[PassResult, Path], Awaitable[None]] = _ignore_async
+
+
 class RetentionJob:
     """The archival passes on a cadence, driven from the asyncio loop but
     executed entirely on `store.py`'s worker thread.
@@ -1546,6 +1558,7 @@ class RetentionJob:
     def __init__(self, store: Any, config: RetentionConfig | None = None) -> None:
         self._store = store
         self.config = config or RetentionConfig()
+        self.hooks = RetentionHooks()
 
     # -- one pass ----------------------------------------------------------
 
@@ -1643,12 +1656,7 @@ class RetentionJob:
         result.sessions_moved = moved
         budget -= moved
 
-        # Usage generation history (AC10) is never archived with its session:
-        # a row is deleted only 30 days after its close, open rows never.
-        from store_usage import prune_generation_history_conn
-        result.history_pruned = await self._submit(
-            lambda conn: prune_generation_history_conn(conn, time.time())
-        )
+        await self.hooks.on_sessions_archived(result)
 
         if wants_events and budget > 0:
             retained: set = set()
@@ -1676,18 +1684,8 @@ class RetentionJob:
             result.events_retained = len(retained)
             budget -= result.events_moved
 
-        if cfg.blob_root is not None:
-            from attachment_retention import sweep_managed
-            # Advance past pinned digests so bounded batches cannot starve later
-            # orphans. Inspect archive owners only after this pass's migration.
-            cursor = getattr(self, "_managed_attachment_cursor", "")
-            counts = await self._submit(lambda conn: sweep_managed(
-                conn, cfg.blob_root, archive_path=archive_path,
-                limit=min(cfg.batch_size, 500), after_sha=cursor))
-            self._managed_attachment_cursor = counts["next_cursor"]
-            result.managed_blobs_deleted = counts["deleted"]
-            result.managed_uploads_reconciled = counts["reconciled"]
-            result.managed_uploads_promoted = counts["promoted"]
+        # Inspect archive owners only after this pass's migration.
+        await self.hooks.on_events_archived(result, archive_path)
 
         result._capped = budget <= 0 or any(
             count >= SCHEDULE_RETENTION_BATCH
