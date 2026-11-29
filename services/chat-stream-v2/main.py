@@ -29,7 +29,7 @@ import time
 import uuid
 
 import socket
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from module_paths import install as install_module_paths
@@ -78,7 +78,7 @@ from routing_integrity import RoutingIntegrity
 from send_timing import send_counter
 from server import RECENT_LIMIT, Server, ServerHooks
 from shutdown_budget import ShutdownBudget, configured_budget_s
-from sessions import Sessions
+from sessions import Sessions, SessionsHooks
 from spawnctl import SHUTDOWN_SPAWN_DRAIN_S, SpawnCtl
 from tmux_transport import Tmux
 from store import Store
@@ -359,9 +359,37 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     """The one construction path for Sessions, shared by `run()` and tests.
     A bare `Sessions(...)` has no assistant policy."""
     from assistant_policy import AssistantPolicy
+    from routing_integrity import overlay_inventory_episode
     sessions = Sessions(store, **kwargs)
     sessions.assistant = AssistantPolicy(store, sessions.local_host)
+
+    def condition(kind: str, **fields: Any) -> None:
+        if sessions.alerts is not None:
+            sessions.alerts.emit(kind, **fields)
+
+    async def durable_condition(kind: str, **fields: Any) -> None:
+        if sessions.alerts is not None:
+            await sessions.alerts.record(kind, **fields)
+
+    sessions.hooks = SessionsHooks(
+        on_condition=condition, on_durable_condition=durable_condition,
+        on_row_rebuilt=lambda sid, row: overlay_inventory_episode(sessions.store, sid, row),
+    )
     return sessions
+
+
+def slow_call_reaction(error: Callable[[Any], Awaitable[Any]]) -> Callable[[str, str], Awaitable[None]]:
+    """A Store call past the alert bound becomes one typed daemon fact."""
+    from error_adapters import ErrorFact
+
+    async def slow_call(name: str, day: str) -> None:
+        await error(ErrorFact("daemon_runtime.v1", "store_call_slow", f"{name}:{day}"))
+    return slow_call
+
+
+def loop_stall_reaction(alerts: Any) -> Callable[..., Awaitable[Any]]:
+    """A stalled-loop episode is recorded as the `daemon_loop_stalled` alert."""
+    return lambda **fields: alerts.record("daemon_loop_stalled", **fields)
 
 
 def assemble_blobs(*args, **kwargs) -> BlobStore:
@@ -383,6 +411,10 @@ def assemble_server(**kwargs) -> Server:
     from seat_token_telemetry import SeatTokenTelemetry
     from watch_wake import WatchWake
     server = Server(**kwargs)
+    if server.sessions is not None:
+        from notify import offline_close_notification
+        server.sessions.hooks.on_offline_close = (
+            lambda deferred: offline_close_notification(server.notify, server.sessions.store, deferred))
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)
@@ -435,9 +467,9 @@ async def run(args: argparse.Namespace) -> int:
     lifecycle = DaemonLifecycle(store, host=args.local_host)
     tmux = Tmux(args.tmux_bin)
     alerts = Alerts(store)
-    store.call_diag.alert = alerts.error
-    store.read_diag.alert = store.history_read_diag.alert = alerts.error
-    watchdog = LoopWatchdog.from_env(store, alerts)
+    store.call_diag.on_slow_call = store.read_diag.on_slow_call = store.history_read_diag.on_slow_call = (
+        slow_call_reaction(alerts.error))
+    watchdog = LoopWatchdog.from_env(store, loop_stall_reaction(alerts))
     # Peers come from `machines.json` (lifted v1 config: PENTACLE_MACHINES_JSON /
     # PENTACLE_MACHINES_FILE / ~/.config/pentacle-stream/machines.json). Every
     # machine with an ssh_target that is not this host is a peer; with none, v2

@@ -11,8 +11,9 @@ import threading
 import time
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import prockill
 from store_lifecycle_authority import AuthorityError
@@ -259,6 +260,24 @@ class VerbError(Exception):
         self.extra: dict[str, Any] = extra
 
 
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class SessionsHooks:
+    """Facts the registry just recorded; `main.py` attaches the reactions.
+    Each runs at its stage with the caller's await and handling."""
+    on_condition: Callable[..., None] = _ignore
+    on_durable_condition: Callable[..., Awaitable[None]] = _ignore_async
+    on_row_rebuilt: Callable[[str, dict[str, Any]], Awaitable[None]] = _ignore_async
+    on_offline_close: Callable[[dict[str, Any]], Awaitable[None]] = _ignore_async
+
+
 class Sessions:
     """Registry + lifecycle. All persistence goes through `store.py`.
 
@@ -280,6 +299,7 @@ class Sessions:
         #: Where the close ladder's carcass/failed rungs raise an operator alert.
         #: Optional so unit tests can construct a registry without one.
         self.alerts = alerts
+        self.hooks = SessionsHooks()
         #: The probe pool + transport seam. When present, `close` of a peer row
         #: runs the kill ladder over that peer's ssh-scoped tmux; None keeps
         #: close localhost-only (a foreign host is refused by `assert_local`).
@@ -312,12 +332,10 @@ class Sessions:
         self._awaiter_recovery_deadline: Callable[[], None] | None = None
 
     def _alert(self, kind: str, **fields: Any) -> None:
-        if self.alerts is not None:
-            self.alerts.emit(kind, **fields)
+        self.hooks.on_condition(kind, **fields)
 
     async def _record_alert(self, kind: str, **fields: Any) -> None:
-        if self.alerts is not None:
-            await self.alerts.record(kind, **fields)
+        await self.hooks.on_durable_condition(kind, **fields)
 
     async def _live_children(
         self, parent_stream_id: str, *, include_generation: bool = False,
@@ -609,18 +627,7 @@ class Sessions:
             if title is not None:
                 row["display_name"] = title
             sid = row["stream_id"]
-            episode = await self.store.routing_integrity_episode(sid)
-            if isinstance(episode, dict):
-                row.update({
-                    "requested_model": episode.get("requested_model"),
-                    "requested_effort": episode.get("requested_effort"),
-                    "effective_model": episode.get("effective_model"),
-                    "effective_effort": episode.get("effective_effort"),
-                    "routing_integrity": "mismatch",
-                    "routing_integrity_reason": episode.get("reason"),
-                    "routing_integrity_event_id": episode.get("episode_id"),
-                    "routing_integrity_updated_at": episode.get("updated_at"),
-                })
+            await self.hooks.on_row_rebuilt(sid, row)
             rebuilt[sid] = row
         return rebuilt
 
@@ -2106,21 +2113,8 @@ class Sessions:
         return {"already_closed": False, "closed": True, "failed": False,
                 "session": closed, "reap_status": "deferred_host_offline", "survivors": []}
 
-    async def surface_offline_close(self, notify: Any, deferred: dict[str, Any]) -> None:
-        if notify is None:
-            return
-        sid = deferred["stream_id"]
-        audit = await self.store.latest_close_audit(sid) or {}
-        try:
-            await notify.create_internal_notification(
-                producer="session_close", title="Offline session closed",
-                body=f"{audit.get('closed_by') or 'Authorized caller'} closed {sid} on "
-                     f"{deferred['host']} at {deferred['requested_at']}. Pane cleanup is deferred "
-                     "until the host returns; process death has not been verified.",
-                dedup_key=f"operator_offline_close:{sid}:{deferred['generation']}",
-            )
-        except Exception:  # notification failure cannot undo committed intent
-            log.exception("offline close notification failed stream=%s", sid)
+    async def surface_offline_close(self, deferred: dict[str, Any]) -> None:
+        await self.hooks.on_offline_close(deferred)
 
     async def reap_deferred(self, deferred: dict[str, Any]) -> None:
         """One bounded attempt on a reachable peer, serialized with open/close."""
