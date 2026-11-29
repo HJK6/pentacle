@@ -18,22 +18,26 @@ sys.path.insert(0, str(SERVICE))
 import machines
 
 
-def closed_env(scratch, venv, tier="contract"):
+def closed_env(scratch, venv, tier="contract", tool_bin=None):
     sys.path.insert(0, str(scratch / "repo" / "scripts"))
     import gate_env
 
     config = gate_env.load_config()
     profile = config["profiles"]["pentacle"]
     platform = "darwin" if sys.platform == "darwin" else "linux"
-    path = os.pathsep.join([str(venv / "bin"), *config["search_path"][platform], *config["system_path"]])
+    path = os.pathsep.join([*([str(tool_bin)] if tool_bin else []), str(venv / "bin"), *config["search_path"][platform], *config["system_path"]])
     tools = {n: {"path": p} for n in ("node", "npm", "tmux") if (p := shutil.which(n, path=path))}
     locale = "en_US.UTF-8" if platform == "darwin" else "C.UTF-8"
-    return gate_env.build_env(
+    env = gate_env.build_env(
         config, profile, profile["targets"]["v2-pytest" if tier == "file" else "v2-contract"],
         checkout=scratch / "repo", toolchain=tools,
         venv=venv, home=scratch / "home", tmp=scratch / "tmp", locale_name=locale,
         evidence=scratch / "evidence", attempt_id="peer", pass_env={}, ambient={},
+        extra={"TMUX_TMPDIR": str(scratch / "tmp")},
     )
+    if tool_bin:
+        env["PATH"] = str(tool_bin) + os.pathsep + env["PATH"]
+    return env
 
 
 REMOTE = r'''
@@ -45,7 +49,13 @@ import tarfile
 import tempfile
 from pathlib import Path
 sys.dont_write_bytecode = True
-venv, url, commit, tier, workers, run_id, min_free_mb, selected = sys.argv[1:]
+venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin = sys.argv[1:]
+if tool_bin:
+    relative = Path(tool_bin)
+    home = Path.home().resolve()
+    tool_bin = (home / relative).resolve()
+    if relative.is_absolute() or not tool_bin.is_relative_to(home) or not tool_bin.is_dir():
+        raise ValueError("invalid tool-bin")
 lock = Path("/tmp") / "pentacle-peer-gate.lock"
 try:
     lock.mkdir(mode=0o700)
@@ -82,7 +92,7 @@ try:
             cmd = [str(Path(venv) / "bin/python"), "-m", "pytest", str(path), "-q", "-p", "no:cacheprovider",
                    "--junitxml", str(scratch / "evidence/file-junit.xml")]
         result = subprocess.run(cmd, cwd=repo / "services/chat-stream-v2" if tier == "file" else repo,
-                                env=closed_env(scratch, Path(venv), tier), capture_output=True,
+                                env=closed_env(scratch, Path(venv), tier, tool_bin), capture_output=True,
                                 timeout=900 if tier == "file" else None)
         (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
@@ -118,6 +128,7 @@ def main(argv=None):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--tier", choices=("unit", "contract", "file"), required=True)
     parser.add_argument("--path")
+    parser.add_argument("--tool-bin", help="peer-home-relative tool directory")
     parser.add_argument("--evidence-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args(argv)
@@ -136,7 +147,7 @@ def main(argv=None):
         code = "import os, shutil, sys\nfrom pathlib import Path\n" + inspect.getsource(closed_env) + "\n" + REMOTE
         floor = json.loads((ROOT / "scripts/gate-env.json").read_text())["min_free_mb"]
         command = shlex.join(["python3", "-c", code, args.venv, origin, args.commit, args.tier,
-                              str(args.workers), os.urandom(16).hex(), str(floor), args.path or ""])
+                              str(args.workers), os.urandom(16).hex(), str(floor), args.path or "", args.tool_bin or ""])
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
                                 input=Path(args.bundle).read_bytes(), capture_output=True,
                                 timeout={"contract": 600, "unit": 18600, "file": 1500}[args.tier])
