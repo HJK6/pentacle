@@ -618,6 +618,7 @@ class Ingest:
         cfg = self.config
         delay = cfg.interval_s if cfg.first_delay_s is None else cfg.first_delay_s
         failures = 0
+        swept = False
         while True:
             try:
                 await asyncio.sleep(delay)
@@ -625,6 +626,11 @@ class Ingest:
                 raise
             try:
                 await self.run_pass()
+                if not swept:
+                    # Once per boot, after the first pass: input an earlier boot
+                    # already ingested is never replayed to the ingest hook.
+                    await self.store.reconcile_prior_boot_tells()
+                    swept = True
                 failures = 0
                 # sleep(0) still yields between bounded round-robin passes.
                 delay = 0 if self._replay_backlog() else cfg.interval_s

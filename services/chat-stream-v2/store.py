@@ -1676,6 +1676,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                  archive_path: str | None = None, daemon_start: bool = False) -> None:
         self._path = path
         self._daemon_start = daemon_start
+        # Process-local; stamped only inside a tell preparation's stored delivery
+        # so a later boot can tell an abandoned preparation from live custody.
+        self.boot_id = uuid.uuid4().hex
         # Shared with Sessions: ownership/binding writes cannot outrun a close
         # between its final authoritative admission and process termination.
         self.session_graph_lock = asyncio.Lock()
@@ -7556,14 +7559,42 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if not isinstance(tell_id, str) or not tell_id:
             return
         prior = await self.get_tell_delivery(tell_id)
-        if (prior is not None and isinstance(prior.get("delivery"), dict)
-                and isinstance(prior.get("payload_digest"), str)
-                and prior["delivery"].get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES | {"delivered"}
-                and not (prior["delivery"].get("delivery_status") == "proof_unavailable"
-                         and prior["delivery"].get("submission_attempts") == 0)
-                and not prior["delivery"].get("notification_answer_generation")
+        if (prior is not None and self._late_proof_eligible(prior)
                 and prior["delivery"].get("to_stream_id") == event.get("stream_id")):
             await self.promote_tell_delivery(tell_id, prior["payload_digest"], reconcile=True)
+
+    def _late_proof_eligible(self, prior: dict[str, Any]) -> bool:
+        """A row the ordinary late-proof transition may retry; proof still decides."""
+        delivery = prior.get("delivery")
+        if (not isinstance(delivery, dict) or not isinstance(prior.get("payload_digest"), str)
+                or delivery.get("delivery_status") not in COMMITTED_PENDING_PROOF_STATUSES | {"delivered"}
+                or delivery.get("notification_answer_generation")):
+            return False
+        if delivery.get("delivery_status") == "proof_unavailable" and delivery.get("submission_attempts") == 0:
+            # A preparation is its own boot's live custody. Only one stamped by
+            # an earlier boot is abandoned; an unstamped row stays excluded.
+            boot = delivery.get("prepared_boot_id")
+            return isinstance(boot, str) and bool(boot) and boot != self.boot_id
+        return True
+
+    async def reconcile_prior_boot_tells(self) -> int:
+        """Once per boot: retry exact proof for preparations an earlier boot left.
+
+        Covers input the old process ingested before it died, which no later
+        ingest replays. Returns the number of rows promoted.
+        """
+        def candidates(conn):
+            return [(row[0], json.loads(row[1])) for row in conn.execute(
+                "SELECT tell_id, reply FROM v2_tell_deliveries WHERE CASE WHEN json_valid(reply) THEN "
+                "json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
+                "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
+                "AND json_extract(reply,'$.delivery.prepared_boot_id') IS NOT NULL END")]
+        promoted = 0
+        for tell_id, prior in await self.submit(candidates):
+            if self._late_proof_eligible(prior) and await self.promote_tell_delivery(
+                    tell_id, prior["payload_digest"], reconcile=True):
+                promoted += 1
+        return promoted
 
     async def tell_event_identity(
         self, stream_id: str, identity: str, event: dict[str, Any] | None = None,
