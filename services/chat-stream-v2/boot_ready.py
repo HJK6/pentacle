@@ -63,6 +63,85 @@ def approval_prompt_visible(pane_text: str) -> bool:
     return options >= 2 and any(_CLAUDE_APPROVAL_HEADING.match(line.lstrip()) for line in tail)
 
 
+# A14b Step 2 only observes these. Composer contents stay opaque, and nothing
+# but the fixed tokens and chrome glyphs below leaves this module.
+_WORKING_ROW = re.compile(r"^(?:[•◦]\s*Working\b|\S\s*\w+…\s*\()")
+_PICKER_FOOTERS = ("Esc to cancel", "Press enter to confirm")
+_NON_CHROME = re.compile("[^" + re.escape("─╌│└⎿❯›⏵⏸⏺◯◦•✻✶✳✽✢·⚠↓■✗✔✓◐") + "]+")
+
+
+def _claude_bottom_composer(rows: list[str]) -> bool:
+    """Divider, caret row and opaque draft rows, divider, then the mode footer."""
+    while rows and (_is_claude_update_footer(rows[-1]) or rows[-1] == "⏺ main"
+                    or rows[-1].startswith("◯ ")):
+        rows = rows[:-1]
+    if len(rows) < 4 or not rows[-1].startswith(_CLAUDE_PERMISSION_FOOTERS) or set(rows[-2]) != {"─"}:
+        return False
+    top = len(rows) - 3
+    while top >= 0 and set(rows[top]) != {"─"}:
+        top -= 1
+    return 0 <= top < len(rows) - 3 and rows[top + 1].startswith("❯")
+
+
+def _codex_bottom_composer(rows: list[str]) -> bool:
+    """The last unnumbered caret, indented draft rows, then the model footer."""
+    if len(rows) < 2 or not _CODEX_MODEL_FOOTER.fullmatch(rows[-1].strip()):
+        return False
+    index = len(rows) - 2
+    while index > 0 and rows[index].startswith("  ") and not _codex_input_line(rows[index]):
+        index -= 1
+    return _codex_input_line(rows[index])
+
+
+def positive_composer_decision(pane_text: str, provider: str) -> str:
+    """Step 2: `allow` only when the bottom of this frame is the provider composer."""
+    rows = [line.rstrip() for line in (pane_text or "").splitlines() if line.strip()]
+    if not rows:
+        return "not_ready"
+    if approval_prompt_visible(pane_text):
+        return "prompt_waiting"
+    if provider == "claude":
+        return "allow" if _claude_bottom_composer([row.strip() for row in rows]) else "not_ready"
+    if provider == "codex":
+        return "allow" if _codex_bottom_composer(rows) else "not_ready"
+    return "not_ready"
+
+
+def _shape_token(row: str) -> str:
+    content = row.strip()
+    if set(content) <= {"─", "╌"}:
+        return "divider"
+    if _APPROVAL_OPTION.match(row):
+        return "choice"
+    if content.startswith(("❯", "›")):
+        return "caret"
+    if content.startswith(_CLAUDE_PERMISSION_FOOTERS):
+        return "footer_working" if "esc to interrupt" in content else "footer_idle"
+    if _CODEX_MODEL_FOOTER.fullmatch(content):
+        return "footer_idle"
+    if content == _CLAUDE_NATIVE_QUEUE_HINT or _CODEX_NATIVE_QUEUE_HEADER_RE.match(content):
+        return "queue"
+    if content.startswith(_PICKER_FOOTERS):
+        return "picker_footer"
+    if _WORKING_ROW.match(content) or "esc to interrupt" in content:
+        return "working"
+    return "other"
+
+
+def composer_shape(pane_text: str) -> tuple[str, ...]:
+    """Fixed tokens for the lowest eight nonblank rows; no text or text hash."""
+    rows = [line for line in (pane_text or "").splitlines() if line.strip()]
+    return tuple(_shape_token(row) for row in rows[-8:]) or ("unavailable",)
+
+
+def composer_redacted_tail(pane_text: str) -> list[str]:
+    """The last three rows as `token:skeleton`. Each run of other characters,
+    spaces included, becomes one `_`, and a repeated glyph collapses to `glyph*`."""
+    rows = [line for line in (pane_text or "").splitlines() if line.strip()][-3:]
+    skeletons = (re.sub(r"(.)\1{2,}", r"\1*", _NON_CHROME.sub("_", row))[:40] for row in rows)
+    return [f"{_shape_token(row)}:{skeleton}" for row, skeleton in zip(rows, skeletons)]
+
+
 # A Codex reset interstitial is an operator-only decision point: accepting it
 # consumes provider quota, so automated input stops while that surface replaces
 # the composer.  Availability text may remain in scrollback after the normal
