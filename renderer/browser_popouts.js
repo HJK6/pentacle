@@ -5,6 +5,7 @@
 const PROTOCOL = 'pentacle.browser-popout.v1';
 const CHAT_PARAM = 'pentacle-chat-popout';
 const ASSET_PARAM = 'pentacle-asset-popout';
+const LEGACY_PATH = '/legacy/';
 
 function chatContext(args = {}) {
   const stream_id = String(args.stream_id || '').trim();
@@ -78,7 +79,7 @@ function createBrowserPopouts({ win, location, chatPopoutContext = null,
     if (!win.document?.body || win.document.getElementById('pentacle-popout-return')) return;
     const link = win.document.createElement('a');
     link.id = 'pentacle-popout-return';
-    link.href = '/';
+    link.href = LEGACY_PATH;
     link.textContent = 'Open Pentacle main window';
     link.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;padding:9px 13px;border-radius:8px;background:#173725;color:#fff;font:14px system-ui,sans-serif';
     win.document.body.appendChild(link);
@@ -98,7 +99,7 @@ function createBrowserPopouts({ win, location, chatPopoutContext = null,
       } catch { /* navigated away; open the canonical served page again */ }
     }
     registry.delete(key);
-    const url = new URL(kind === 'chat' ? '/' : '/asset-popout.html', location.href);
+    const url = new URL(kind === 'chat' ? LEGACY_PATH : '/asset-popout.html', location.href);
     url.searchParams.set(kind === 'chat' ? CHAT_PARAM : ASSET_PARAM, JSON.stringify(context));
     // This call must execute before any await: popup blockers require the
     // actual operator click gesture, not a later websocket callback.

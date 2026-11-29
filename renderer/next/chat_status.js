@@ -115,6 +115,7 @@ const DRAWINGS = {
   queued: ['Queued', 'chevron'],
   cancelled: ['Cancelled', null],
   failed: ['Failed sending', 'alert'],
+  'approval-waiting': ['Not delivered: approval prompt waiting', 'alert'],
   indeterminate: ['Sending', 'stream'],
 };
 function sendLine(state, sendNowAllowed) {

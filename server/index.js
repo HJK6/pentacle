@@ -31,6 +31,7 @@ const { serveFeaturedScore } = require('./melody');
 const { createPrivateDashboardRoute } = require('./private_dashboards');
 const { createDesignRoutes } = require('./designs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
+const { parseForgeRoute } = require('../lib/forge_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
 
 const DEFAULT_PORT = 7795;
@@ -401,6 +402,7 @@ function resolveProfilePath(profile) {
 }
 
 const DESIGN_EMBED_ENTRY = '/next/design-embed.html';
+const FORGE_EMBED_ENTRY = '/next/forge-embed.html';
 
 function classifyDesignPath(pathname) {
   // Reserve malformed paths in the Design namespaces and the internal HTML
@@ -411,8 +413,16 @@ function classifyDesignPath(pathname) {
   return match[1] || match[2] ? 'embed' : 'workspace';
 }
 
+function classifyForgePath(pathname) {
+  const match = /^\/+next\/+(?:(embed\/+)?forge(?=\/|$)|(forge-embed\.html)$)/
+    .exec(pathname.replace(/\\/g, '/'));
+  if (!match) return null;
+  return match[1] || match[2] ? 'embed' : 'workspace';
+}
+
 function serveStatic(res, urlPath, configJson, frozen) {
-  const rel = urlPath === '/' ? 'web.html' : urlPath === '/designs/' ? 'designs.html' : urlPath === '/next/' ? 'next/index.html' : urlPath.replace(/^\/+/, '');
+  const rel = urlPath === '/' ? 'next/index.html' : urlPath === '/legacy/' ? 'web.html'
+    : urlPath === '/designs/' ? 'designs.html' : urlPath.replace(/^\/+/, '');
   // Path traversal guard — a request must not escape the frozen bundle.
   if (path.isAbsolute(rel) || rel.split('/').includes('..')) {
     res.writeHead(403).end('forbidden');
@@ -422,7 +432,7 @@ function serveStatic(res, urlPath, configJson, frozen) {
   // id computed over them (no old-page/new-id skew mid-deploy).
   let body = frozen && frozen.files ? frozen.files.get(rel) : null;
   if (!body) {
-    if (rel === 'web.html') {
+    if (rel === 'web.html' || rel === 'next/index.html') {
       res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
         .end('The web bundle is not built yet. Run `npm run build:web`.');
       return;
@@ -542,7 +552,9 @@ async function main(argv = process.argv.slice(2)) {
 
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = freezeWebDist(WEB_DIST);
+  let bridge;
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
+    authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
     startMicServer: createMicStarter(CONFIG),
     micRequest: createMicRequest(CONFIG),
@@ -550,7 +562,7 @@ async function main(argv = process.argv.slice(2)) {
     terminalOptions: { maxPtysPerConnection: MAX_PTYS_PER_CONNECTION } });
   const collector = createCollector();
   const stopTerminals = ccHandlers.register(collector);
-  const bridge = createWsBridge({ table: collector.table });
+  bridge = createWsBridge({ table: collector.table });
 
   // One daemon connection per host process, exactly as the desktop does; every
   // browser tab shares it and receives the frames as `chat-stream:frame` pushes.
@@ -580,12 +592,14 @@ async function main(argv = process.argv.slice(2)) {
       return;
     }
     const rawDesignMode = classifyDesignPath(rawPath);
-    const urlPath = rawDesignMode ? rawPath : new URL(req.url, 'http://localhost').pathname;
+    const rawForgeMode = classifyForgePath(rawPath);
+    const urlPath = rawDesignMode || rawForgeMode ? rawPath : new URL(req.url, 'http://localhost').pathname;
     const designMode = rawDesignMode || classifyDesignPath(urlPath);
+    const forgeMode = rawForgeMode || classifyForgePath(urlPath);
     const modelPath = isModelPath(rawPath) ? rawPath : isModelPath(urlPath) ? urlPath : null;
     const viewer = forge.viewerFor(req, auth);
     if (modelPath) res.setHeader('cache-control', 'private, no-store');
-    if (designMode === 'embed' && !identityAuth) {
+    if ((designMode === 'embed' || forgeMode === 'embed') && !identityAuth) {
       res.writeHead(404).end('not found');
       return;
     }
@@ -609,6 +623,16 @@ async function main(argv = process.argv.slice(2)) {
       }
     }
     if (modelPath) { models(req, res, modelPath, viewer); return; }
+    if (forgeMode) {
+      const route = parseForgeRoute(req.url);
+      if (!route) { res.writeHead(404).end('not found'); return; }
+      if (route.mode === 'embed' && req.method !== 'GET') {
+        res.writeHead(405, { allow: 'GET' }).end('method not allowed');
+        return;
+      }
+      serveStatic(res, route.mode === 'embed' ? FORGE_EMBED_ENTRY : '/', configJson, frozen);
+      return;
+    }
     if (designMode) {
       const route = parseDesignRoute(req.url);
       if (!route) { res.writeHead(404).end('not found'); return; }
@@ -616,7 +640,7 @@ async function main(argv = process.argv.slice(2)) {
         res.writeHead(405, { allow: 'GET' }).end('method not allowed');
         return;
       }
-      serveStatic(res, route.mode === 'embed' ? DESIGN_EMBED_ENTRY : '/next/', configJson, frozen);
+      serveStatic(res, route.mode === 'embed' ? DESIGN_EMBED_ENTRY : '/', configJson, frozen);
       return;
     }
     if (urlPath === '/api/melody/featured') {
@@ -636,7 +660,12 @@ async function main(argv = process.argv.slice(2)) {
     }
     if (designs.handle(req, res, urlPath)) return;
     if (urlPath === '/designs') { res.writeHead(302, { location: '/designs/' }).end(); return; }
-    if (urlPath === '/next') { res.writeHead(302, { location: '/next/' }).end(); return; }
+    if (urlPath === '/next' || urlPath === '/next/' || urlPath === '/legacy') {
+      const to = urlPath === '/legacy' ? '/legacy/' : '/';
+      const { search } = new URL(req.url, 'http://localhost');
+      res.writeHead(302, { location: to + search, 'cache-control': 'no-store' }).end();
+      return;
+    }
     if (privateDashboards.handle(req, res, urlPath)) return;
     serveStatic(res, urlPath, configJson, frozen);
   });

@@ -1286,6 +1286,7 @@ SCHEDULE_DDL = (
 
 #: v1 `STREAM_TOKEN_HASH_VERSION`. grant_token persists only the hash.
 STREAM_TOKEN_HASH_VERSION = "sha256:v1"
+SELF_CLOSE_INTENT_PREFIX = "self_close_intent:"
 
 # v2-only. Durable spawn outcome so `await_spawn` answers from the store and is
 # never indeterminate once the row exists (design § spawn / B9).
@@ -2231,14 +2232,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     self._read_ready.wait_for(lambda: reader.queue or self._closing)
                     if not reader.queue:
                         return
-                    fn, fut, loop, queued, name, quiet, caller, deadline = reader.queue.popleft()
+                    fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
                     reader.active = True
-                    closing = self._closing
+                    is_closing = self._closing
                 started = time.monotonic()
                 if fut.cancelled() or (deadline is not None and started >= deadline):
                     reader.diag.expired += 1
                     complete, outcome = _set_exception, TimeoutError("store read expired before execution")
-                elif closing:
+                elif is_closing:
                     complete, outcome = _set_exception, RuntimeError("store stopped before this read ran")
                 else:
                     try:
@@ -2269,7 +2270,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         complete, outcome = _set_exception, exc
                     else:
                         complete = _set_result
-                    reader.diag.record(name, quiet, loop, queued, started, time.monotonic(), caller)
+                    finished = time.monotonic()
+                    reader.diag.record(name, quiet, loop, queued, started, finished, caller)
+                    if timing is not None:
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(timing.add, queued, started, finished)
                 # A caller can cancel its future and close its loop mid-read.
                 with suppress(RuntimeError):
                     loop.call_soon_threadsafe(complete, fut, outcome)
@@ -2320,7 +2325,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                           name=f"store-{reader.diag.worker}", daemon=True)
                 thread.start()
                 reader.thread = thread
-            reader.queue.append((fn, fut, loop, time.monotonic(), name, quiet, caller, deadline))
+            timing = request_timing.get() if reader is self._history else None
+            reader.queue.append((fn, fut, loop, time.monotonic(), name, quiet, caller, deadline, timing))
             self._read_ready.notify_all()
         return await fut
 
@@ -2418,6 +2424,33 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return None if row is None else row[0]
 
         return await self.submit(_op)
+
+    async def self_close_intents(self) -> list[tuple[str, str]]:
+        return await self.submit(lambda conn: [tuple(row) for row in conn.execute(
+            "SELECT k, v FROM kv WHERE k GLOB ?", (SELF_CLOSE_INTENT_PREFIX + "*",),
+        )])
+
+    async def settle_self_close_intent(
+        self, key: str, value: str, *, refusal: str | None = None,
+    ) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with conn:
+                deleted = conn.execute("DELETE FROM kv WHERE k=? AND v=?", (key, value))
+                if not deleted.rowcount or refusal is None:
+                    return
+                stream_id, generation = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))
+                row = host_transfer._seat_conn(conn, stream_id)
+                if row and row["status"] == "open" and row["session_generation"] == generation:
+                    host, name = stream_id.split(":", 1)
+                    _insert_close_audit(conn, _close_audit_payload(
+                        host=host, session_name=name, close_kind="session_close",
+                        disposition="refused", reason=refusal, attribution={
+                            "actor_kind": "self", "closed_by": stream_id, "auth_kind": "token_verified",
+                            "request_id": json.loads(value)["request_id"], "defer_if_working": True,
+                        },
+                    ))
+
+        await self.submit(op)
 
     async def configure_assistant_mirror(
         self, *, composite_stream_id: str, source_stream_id: str,
@@ -7381,7 +7414,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             finally:
                 conn.execute("RELEASE session_history_snapshot")
 
-        return await (self.read_history if history else self.submit)(snapshot)
+        if history:
+            snapshot.__qualname__ = store_call_diag.WIRE_HISTORY_PAGE
+            return await self.read_history(snapshot)
+        return await self.submit(snapshot)
 
     def _session_event_page_reader(
         self,

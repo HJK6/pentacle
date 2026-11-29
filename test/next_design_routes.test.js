@@ -102,7 +102,7 @@ test('parser accepts only canonical Design addresses and returns the target iden
 test('identity mode serves the exact workspace and standalone shells with their assets', async t => {
   const port = await startHost(t, 'identity');
   const headers = IDENTITY;
-  const next = await request(port, '/next/', { headers });
+  const next = await request(port, '/', { headers });
   assert.equal(next.status, 200);
   assert.match(next.body, /window\.__PENTACLE_CONFIG__=.*"appName":"DesignRouteFixture"/);
 
@@ -175,7 +175,7 @@ test('token login opens ordinary Next and workspace Design while standalone retu
     assert.equal((await request(port, EMBED + suffix, { headers: { cookie } })).status, 404);
     assert.equal((await request(port, EMBED + suffix)).status, 404);
   }
-  assert.equal((await request(port, '/next/', { headers: { cookie } })).status, 200);
+  assert.equal((await request(port, '/', { headers: { cookie } })).status, 200);
   assert.equal((await request(port, WORKSPACE + '/../../../login', { headers: { cookie } })).status, 404);
   assert.equal((await request(port, '/next/design-embed.html', { headers: { cookie } })).status, 404);
 });

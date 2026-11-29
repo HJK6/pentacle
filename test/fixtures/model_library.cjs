@@ -60,6 +60,43 @@ function drop(dir,{edit=()=>{},mesh=glb()}={}) {
   if (mesh) fs.writeFileSync(path.join(dir,'Sample_A.glb'),mesh);
   return value;
 }
+function forgeDashboardDrops(root) {
+  const primary = path.join(root, 'bench');
+  const model = drop(primary, {
+    mesh: glb([
+      { points: box(12, 13, 12), node: { translation: [-23, 0, 0] } },
+      { points: box(12, 13, 12), node: { translation: [23, 0, 0] } },
+      { points: box(12, 8, 16) },
+    ]),
+    edit(value) {
+      value.up = 'y';
+      value.views[0].camera = { turn: 0, tilt: 12 };
+      value.views[0].parts[0].nodes.push('Spacer B');
+      value.views[0].parts[0].explode = [0, 15, 0];
+      value.views[0].parts.push({
+        id: 'bracket', name: 'Bracket', role: 'hardware', material: 'Steel', color: '#9a724c',
+        about: 'The bracket holds the test blocks in place.', nodes: ['Spacer C'], explode: [0, -12, 0],
+      });
+      value.views.push({
+        id: 'opposite', title: 'Opposite', file: 'Side.glb', camera: { turn: 145, tilt: 20 },
+        parts: [{ ...value.views[0].parts[0], nodes: ['Spacer A'] }],
+      });
+    },
+  });
+  fs.writeFileSync(path.join(primary, 'Side.glb'), glb());
+  const additional = [
+    ['kiln', 'Kiln tools', 'jig', 'Firing jig', '2025-01-10'],
+    ['storage', 'Storage bins', 'divider', 'Bin divider', '2025-01-05'],
+  ].map(([id, title, modelId, name, updated]) => {
+    const dir = path.join(root, id);
+    drop(dir, { edit(value) {
+      value.project = { id, title };
+      Object.assign(value, { id: modelId, title: name, updated });
+    } });
+    return dir;
+  });
+  return { primary, additional, model };
+}
 function temp(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'model-library-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
@@ -86,4 +123,4 @@ function png(pixel = 200) {
   return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',hdr),chunk('IDAT',zlib.deflateSync(rows)),chunk('IEND',Buffer.alloc(0))]);
 }
 const fakeCapture = async views=>views.map(()=>png());
-module.exports={sheet,box,glb,drop,temp,png,fakeCapture};
+module.exports={sheet,box,glb,drop,temp,png,fakeCapture,forgeDashboardDrops};
