@@ -76,7 +76,7 @@ from usage_provenance import ProvenanceSink
 from retention import RetentionConfig, RetentionJob
 from routing_integrity import RoutingIntegrity
 from send_timing import send_counter
-from server import RECENT_LIMIT, Server
+from server import RECENT_LIMIT, Server, ServerHooks
 from shutdown_budget import ShutdownBudget, configured_budget_s
 from sessions import Sessions
 from spawnctl import SHUTDOWN_SPAWN_DRAIN_S, SpawnCtl
@@ -394,7 +394,35 @@ def assemble_server(**kwargs) -> Server:
     server.handlers.update(server.watch_wake.wire_handlers())
     # Operator-only adapter to the Cosmo household store (Pentacle Personal).
     server.handlers.update(Household().wire_handlers())
+    _attach_server_reactions(server)
     return server
+
+
+def _attach_server_reactions(server: Server) -> None:
+    """Reactions to facts the server recorded, read late so tests and
+    `run()` may replace the feature after assembly."""
+    from datetime import datetime, timezone
+    from error_adapters import ErrorFact
+
+    async def broadcast_failed(site: str) -> None:
+        if server.error_alerts is not None:
+            await server.error_alerts.emit(ErrorFact("daemon_runtime.v1", "broadcast_failed",
+                                                     f"{site}:{datetime.now(timezone.utc):%Y-%m-%d}", stage=site))
+
+    async def scoped_blob_uploaded(sha: str, credential_id: str) -> None:
+        await server.store.record_scoped_owner(kind="blob", key=sha, credential_id=credential_id)
+
+    async def spawn_unfrozen() -> None:
+        if server.lane_rulings is not None:
+            await server.lane_rulings.tick()
+
+    server.hooks = ServerHooks(
+        on_broadcast_failed=broadcast_failed,
+        on_scoped_blob_uploaded=scoped_blob_uploaded,
+        on_token_checked=lambda **fields: server.token_telemetry.record_verification(**fields),
+        on_spawn_unfrozen=spawn_unfrozen,
+        on_assistant_rebound=lambda composite: composite.wake_route_worker(),
+    )
 
 
 async def run(args: argparse.Namespace) -> int:
