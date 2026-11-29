@@ -6,7 +6,19 @@ CONFIG=${NIGHTLY_SOAK_CONFIG:-$HOME/.pentacle/nightly-soak/config.zsh}
 source "$CONFIG" || exit 70
 : ${CHECKOUT:?local config must set CHECKOUT to the deployed runtime checkout}
 : ${MEMORY_ROOT:?local config must set MEMORY_ROOT}
-PY=$CHECKOUT/services/chat-stream-v2/.venv/bin/python
+VENV=${JOB_VENV:-$HOME/.pentacle/nightly-soak/venv}
+BASE_PYTHON=${BASE_PYTHON:-/opt/homebrew/opt/python@3.13/bin/python3.13}
+ensure_venv() {  # the job's own venv, matching the requirements file in $1; never the runtime checkout's venv
+  local want; want=$(shasum -a 256 "$1" | cut -d' ' -f1) || return 70
+  [[ -n $want ]] || return 70
+  [[ -x $VENV/bin/python && $(cat "$VENV/.requirements.sha256" 2>/dev/null) == $want ]] && return 0
+  [[ ! -e $VENV || -f $VENV/pyvenv.cfg ]] || return 70  # remove only a real venv
+  rm -rf -- "$VENV" && "$BASE_PYTHON" -m venv "$VENV" &&
+    "$VENV/bin/python" -m pip install -q --disable-pip-version-check -r "$1" &&
+    print -r -- "$want" > "$VENV/.requirements.sha256"
+}
+ensure_venv "$CHECKOUT/services/chat-stream-v2/requirements.txt" || exit 70
+PY=$VENV/bin/python
 TOOLS=$CHECKOUT/services/chat-stream-v2/tools
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export NIGHTLY_PUBLISHER_CMD=${NIGHTLY_PUBLISHER_CMD:-"$PY $MEMORY_ROOT/scripts/new_work_item.py"}
@@ -45,7 +57,13 @@ end = start + timedelta(seconds=window['duration_s'])
 print(max(1, min(7200, int((end - now).total_seconds()) - 600)))
 PYBOUND
 )
-cd "$CHECKOUT/services/chat-stream-v2" || exit 70
+# The soak tests run from a fresh clone at the serving commit, never inside the runtime checkout.
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/nightly-soak.XXXXXXXX") || exit 70
+trap 'rm -rf -- "$WORK"' EXIT
+SERVING=$(git -C "$CHECKOUT" rev-parse HEAD) || exit 70
+git clone --quiet "$(git -C "$CHECKOUT" remote get-url origin)" "$WORK/checkout" &&
+  git -C "$WORK/checkout" checkout --quiet --detach "$SERVING" || exit 70
+cd "$WORK/checkout/services/chat-stream-v2" || exit 70
 PYTHONDONTWRITEBYTECODE=1 PENTACLE_FORCE_LIVE_DAEMON=1 $PY $TOOLS/scheduled_admission.py --envelope-s "$soak_bound" --receipt "$RUN/evidence/soak-bound.json" -- \
   $PY -m pytest tests/soak -m '' -p no:cacheprovider -q --junitxml="$RUN/evidence/soak.xml" > "$RUN/evidence/soak.log" 2>&1
 soak_rc=$?
