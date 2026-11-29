@@ -223,6 +223,20 @@ def test_defer_if_working_flag_reaches_close_once(patched_close):
     assert patched_close.calls[0]["defer_if_working"] is True
 
 
+@pytest.mark.parametrize("saved", [False, True])
+def test_deferred_close_succeeds_only_with_saved_intent(patched_close, capsys, saved):
+    reply = {"type": "close.deferred", "ok": False}
+    if saved:
+        reply["intent_saved"] = True
+    patched_close.set_response(reply)
+    assert cli.close(_close_args(operator_confirm=True)) == (0 if saved else 1)
+    output = capsys.readouterr().out
+    if saved:
+        assert output == "Close saved. The daemon closes this seat when the current turn ends.\n"
+    else:
+        assert json.loads(output) == reply
+
+
 def test_explicit_from_stream_id_takes_precedence(patched_close):
     rc = cli.close(
         _close_args(

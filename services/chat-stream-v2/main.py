@@ -363,6 +363,7 @@ async def run(args: argparse.Namespace) -> int:
     tmux = Tmux(args.tmux_bin)
     alerts = Alerts(store)
     store.call_diag.alert = alerts.error
+    store.read_diag.alert = store.history_read_diag.alert = alerts.error
     watchdog = LoopWatchdog.from_env(store, alerts)
     # Peers come from `machines.json` (lifted v1 config: PENTACLE_MACHINES_JSON /
     # PENTACLE_MACHINES_FILE / ~/.config/pentacle-stream/machines.json). Every
@@ -790,6 +791,8 @@ async def run(args: argparse.Namespace) -> int:
     from queued_send_now import QueuedSendNow
     queued_send_now = QueuedSendNow(store, sessions, comms, tmux, owner=lifecycle.instance_id)
     uiverbs.queued_send_now = comms.queued_send_now = server.queued_send_now = queued_send_now
+    server.chat_commit_wake = queued_send_now.commit_wake
+    queued_send_now.start()
     server.handlers["capacity_retry.control"] = capacity_retry.control
     # Presence remains observation-only; the durable reconciler owns the
     # thresholded state transition and the read-only reconcile.status verb.

@@ -28,6 +28,9 @@ sys.path.insert(0, str(HERE / "lib"))
 _spec = importlib.util.spec_from_file_location("gate_env", HERE / "gate_env.py")
 ge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ge)
+_web_spec = importlib.util.spec_from_file_location('gate_web', HERE / 'gate_web.py')
+gw = importlib.util.module_from_spec(_web_spec)
+_web_spec.loader.exec_module(gw)
 ga = ge.ga
 REAL_CONFIG = json.loads((HERE / "gate-env.json").read_text())
 
@@ -529,6 +532,36 @@ class PreparedCache(Tmp):
 
 
 class Classification(Tmp):
+    def test_web_scenario_verdict_read(self):
+        self.assertEqual(gw.read_scenario_results(None), {})
+        verdict = self.tmp / 'run/web_gate/verdict.json'
+        verdict.parent.mkdir(parents=True)
+        verdict.write_text('{')
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        verdict.write_text('[]')
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        verdict.unlink()
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        results = {'scenarios_passed': 3, 'scenarios_failed': 1, 'failed_scenarios': ['first']}
+        verdict.write_text(json.dumps(dict(results, status='FAIL')))
+        self.assertEqual(gw.read_scenario_results(self.tmp), results)
+
+    def test_web_scenario_outcomes(self):
+        summary = self.tmp / 'web.json'
+        results = {'scenarios_passed': 3, 'scenarios_failed': 2, 'failed_scenarios': ['first', 'second']}
+        summary.write_text(json.dumps({'phases': [dict(name='browser', returncode=1, **results)]}))
+        outcome, failure, secondary = ge.classify_web(summary, 1, False)
+        self.assertEqual((outcome, failure), ('product_failure', {'stage': 'subject', 'code': 'test_failures'}))
+        for key, value in results.items():
+            self.assertEqual(secondary[key], value)
+        for extra in ({}, {'scenarios_passed': 1, 'scenarios_failed': 0, 'failed_scenarios': []}):
+            summary.write_text(json.dumps({'phases': [dict(name='browser', returncode=1, **extra)]}))
+            self.assertEqual(ge.classify_web(summary, 1, False)[:2],
+                             ('harness_failure', {'stage': 'subject', 'code': 'web_gate_failed'}))
+        summary.write_text(json.dumps({'phases': [{'name': 'browser', 'returncode': 0},
+                                                   {'name': 'interrupt', 'returncode': 0}]}))
+        self.assertEqual(ge.classify_web(summary, 0, False), ('pass', None, {'phases': 2}))
+
     def evidence(self, tier):
         path = self.tmp / "e.json"
         path.write_text(json.dumps({"tiers": [tier]}))

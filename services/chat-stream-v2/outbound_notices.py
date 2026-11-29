@@ -46,26 +46,8 @@ NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT = "assistant_lane_ruling_result"
 ASSISTANT_AUTHORITY_REQUEST_TOKEN = object()
 TRACKING_INPUT_TOKEN = object()
 
-_NON_URGENT_KINDS = frozenset({
-    NOTICE_KIND_FD_TURN_BUDGET,
-    "error_alert",
-    "codex_capacity_exhausted",
-    NOTICE_KIND_REPORT,
-    NOTICE_KIND_RECONCILER,
-    NOTICE_KIND_SPAWN_FAILURE,
-    "watch", "wake", "wake_missed",
-    NOTICE_KIND_TREE_IDLE,
-    NOTICE_KIND_LANE_DIGEST,
-    NOTICE_KIND_EXTERNAL_WORK_DUE,
-    "owed_due", "work_item_tracking",
-    NOTICE_KIND_NOTIFICATION_ANSWER,
-    NOTICE_KIND_STATUS_CARD,
-    NOTICE_KIND_STATUS_CARD_COMBINED,
-    NOTICE_KIND_ASSISTANT_COMPOSITE_AUTHORITY,
-    NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST,
-    NOTICE_KIND_ASSISTANT_LANE_RULING,
-    NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT,
-})
+# Only kinds explicitly intended to interrupt an active turn belong here.
+_URGENT_KINDS = frozenset({"wake_urgent", "screen_lease_revoked"})
 
 _TERMINAL_CODES = frozenset({
     "pool_at_cap", "pool_blocked", "pool_usage_unknown",
@@ -355,10 +337,7 @@ class OutboundNoticeQueue:
                 "stream_id": str(row["recipient_stream_id"]),
                 "to_stream_id": str(row["recipient_stream_id"]),
                 "message": str(row["body"]),
-                # Report and reconciler notices are informational queue
-                # deliveries; only an explicitly urgent notice may interrupt
-                # an in-flight provider turn.
-                "urgent": kind not in _NON_URGENT_KINDS,
+                "urgent": kind in _URGENT_KINDS,
             }
             import json
             metadata = row.get('metadata') or '{}'
@@ -432,6 +411,15 @@ class OutboundNoticeQueue:
         except Exception as exc:  # noqa: BLE001 - durable failure state below
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
+            if code == "provider_prompt_waiting":
+                action = "wait for the seat's terminal approval decision"
+                if exc.extra.get("phase") == "not_started":
+                    await self.store.fail_outbound_notice(
+                        str(row["notice_id"]), owner=self.owner, error=code,
+                        next_attempt_at=time.time() + NOTICE_INTERVAL_S, next_action=action, count_attempt=False,
+                    )
+                    return "retry"
+                return await self._retry(row, code, "retry evidence-only recipient readback", proof_pending=True)
             if code=="pool_notice_deferred":
                 await self.store.fail_outbound_notice(str(row['notice_id']),owner=self.owner,error=code,
                     next_attempt_at=time.time()+NOTICE_INTERVAL_S,next_action='wait for fresh autonomous evidence',count_attempt=False)
@@ -609,6 +597,6 @@ class OutboundNoticeQueue:
                 failures += 1
                 delay = min(
                     NOTICE_BACKOFF_MAX_S,
-                    NOTICE_BACKOFF_BASE_S * (2 ** max(0, failures - 1)),
+                    NOTICE_BACKOFF_BASE_S * (2 ** min(failures - 1, 1023)),
                 )
                 log.exception("outbound notice sweep failed; retrying in %.1fs", delay)

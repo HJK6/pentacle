@@ -3737,6 +3737,13 @@ def _resolve_self_terminate(config, self_stream_id: str) -> dict[str, object]:
     )
 
 
+_CLOSE_SAVED_NOTICE = "Close saved. The daemon closes this seat when the current turn ends."
+
+
+def _close_intent_saved(response: dict[str, Any]) -> bool:
+    return response.get("type") == "close.deferred" and response.get("intent_saved") is True
+
+
 def close(args: argparse.Namespace) -> int:
     """Close (delete) a chat_streamd session by connecting directly to the daemon.
 
@@ -3811,6 +3818,9 @@ def close(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"agent-orch close: connection dropped after request may have been sent: {exc}", file=sys.stderr)
         return 65
+    if _close_intent_saved(response):
+        print(_CLOSE_SAVED_NOTICE)
+        return 0
     _print_response(response)
     return 0 if response.get("type") in {"close.ok", "close.already_closed"} else 1
 
@@ -5127,6 +5137,9 @@ def report(args: argparse.Namespace) -> int:
             except Exception as exc:
                 print(f"agent-orch report: terminate close failed: {exc}", file=sys.stderr)
                 return 5
+            if _close_intent_saved(close_response):
+                print(_CLOSE_SAVED_NOTICE, file=sys.stderr)
+                return 0
             if close_response.get("type") != "close.ok":
                 print(
                     f"agent-orch report: terminate close failed: {close_response.get('error') or close_response.get('error_code') or close_response.get('type')}",
@@ -6737,7 +6750,7 @@ def build_parser() -> argparse.ArgumentParser:
     close_mode.add_argument(
         "--defer-if-working",
         action="store_true",
-        help="Persist an idempotent close intent when the target is still working.",
+        help="Defer while the target is working. The daemon remembers and retries a verified self-close.",
     )
     close_parser.add_argument(
         "--from-stream-id",

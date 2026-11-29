@@ -14,6 +14,9 @@ const layout = require('./layout');
 const pictures = require('./picture');
 const { createMelodyViewer } = require('./melody_viewer');
 const { createDesignViewer } = require('./design_viewer');
+const { buildForgePath, initialForgeRoute, replaceForgeAddress } = require('./forge_location');
+const { createForgeViewer } = require('./forge_viewer');
+const { dashboardChoices } = require('./dashboard_choices');
 const { initialDesignRoute, replaceDesignAddress } = require('./design_location');
 const { hydrateDesignPreviews, markDesignLinks } = require('./design_links');
 const { createImageAttachments } = require('./image_attachments');
@@ -30,7 +33,7 @@ const { createQuestions } = require('./questions');
 const { createQuestionNotifications } = require('./question_notifications');
 const { mountLanesCard, renderLaneIcon } = require('./lanes');
 const { applyVersionedConnectionState } = require('../chat_stream_connection_state');
-const { mountChatList } = require('./chat_list');
+const { mountChatList, PENCIL, TRASH } = require('./chat_list');
 const { isProtectedAssistant } = require('../chat_presentation');
 const { configuredAssistantRole } = require('../assistant_role');
 const { isWorking, hasConfirmedWork, workingClock, createSeenMarks, mountWorkingRow, decorateSendLines, decorateAgentRows } = require('./chat_status');
@@ -38,6 +41,7 @@ const { createReadingWidth } = require('./reading_width');
 const { createMicrophonePreference } = require('./microphone');
 const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
+const { createShellBridge } = require('./shell_bridge');
 const { FIRST_ROWS, PAGE_ROWS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
@@ -61,6 +65,7 @@ function applyLaneFrame(frame) {
   if (!frame) return;
   if (frame.connected === false) {
     if (!applyVersionedConnectionState(laneConnection, frame, () => {})) return;
+    renderVersionNotice();
     laneInventoryCurrent = false;
     lanesControl?.render();
     return;
@@ -70,6 +75,7 @@ function applyLaneFrame(frame) {
   } else {
     // Connection snapshots carry state_version; daemon inventory pushes do not.
     if (frame.connected !== true || !applyVersionedConnectionState(laneConnection, frame, () => {})) return;
+    renderVersionNotice();
     if (!frame.work_lanes) return;
   }
   const next = core.applyWorkLanesFrame(laneInventory, frame);
@@ -92,9 +98,15 @@ let settingsFields = null;
 const microphone = createMicrophonePreference(window, storage, () => settingsFields?.paintMicrophone());
 trackScroll(document);
 const seen = createSeenMarks(storage);
+const shellTransport = window.pentacleShell;
+const shellBridge = createShellBridge(shellTransport, {
+  navigate: showShellView, repaint: paintChatStatus, nextFrame: callback => requestAnimationFrame(callback),
+});
 const clock = workingClock();
 const pendingNames = new Map();
 const pendingDeletes = new Set();
+const closingCards = new Set();
+let inventoryIds = null;
 const hiddenClosed = new Set();
 const role = configuredAssistantRole(config.features);
 const isProtected = session => isProtectedAssistant([session], role);
@@ -113,6 +125,9 @@ const icons = {
   update: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg>',
   close: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   full: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 9V4h5m6 0h5v5M20 15v5h-5M9 20H4v-5"/></svg>',
+  unfull: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 4v5H4m11-5v5h5M9 20v-5H4m11 5v-5h5"/></svg>',
+  rename: PENCIL,
+  trash: TRASH,
   terminal: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="4.5" width="17" height="15" rx="1"/><path d="m7 9 3 3-3 3m5 0h4"/></svg>',
   status: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m3 6 1.5 1.5L7 5m3 1h10M3 12l1.5 1.5L7 11m3 1h10M4.5 18h.1M10 18h10"/></svg>'
 };
@@ -120,7 +135,15 @@ function button(label, content, cls = '') {
   const el = document.createElement('button'); el.type = 'button'; el.className = cls; el.setAttribute('aria-label', label); el.title = label; el.innerHTML = content; return el;
 }
 function node(tag, cls, parent) { const el = document.createElement(tag); el.className = cls; parent?.appendChild(el); return el; }
-root.innerHTML = '<div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
+root.classList.add('next-shell');
+root.innerHTML = '<div class="version-notice" role="status" hidden></div><div class="next-app"><div class="stage"></div><nav class="rail" aria-label="Navigation"></nav></div>';
+const versionNotice = root.querySelector('.version-notice');
+function renderVersionNotice() {
+  const copy = { app_too_old: 'This Pentacle desktop is too old for your daemon. Update Pentacle desktop.',
+    daemon_too_old: 'Your Pentacle daemon is too old for this desktop. Update the daemon.' }[laneConnection.error] || '';
+  versionNotice.textContent = copy;
+  versionNotice.hidden = !copy;
+}
 const stage = root.querySelector('.stage'); const rail = root.querySelector('.rail');
 const assistant = node('section', 'pane', stage);
 assistant.dataset.pane = 'assistant';
@@ -143,6 +166,9 @@ const cards = Object.fromEntries(['chat', 'chat2'].map((key, slot) => [key, moun
   paintTranscript, attachTranscript, transcriptPlace, catalogLoader, hostPresentation,
   terminalDeps: { Terminal, FitAddon, Unicode11Addon, WebglAddon },
   onClose: closeCard, onFullScreen: toggleChatFullScreen, onStarted: admitChat, onUse: usePane,
+  // The header offers only what renameChat and deleteChat will act on.
+  onRename: renameChat, onDelete: deleteChat, canEdit: s => !isProtected(s) && visibleChats().some(row => row.stream_id === s.stream_id),
+  isPending: id => pendingNames.has(id) || pendingDeletes.has(id),
   onSwitch: openChatSwitch, nameFor: chatName, recorderOptions: microphone.recorderOptions, onMode: () => paintWorking(),
 })]));
 // The bridge keeps one listener per event, so both cards' terminals are fed from here.
@@ -160,6 +186,13 @@ const melodyCard = node('section', 'card melody-card', stage);
 melodyCard.setAttribute('aria-label', 'Melody');
 melodyCard.dataset.pane = 'dash';
 melodyCard.hidden = true;
+const forgeCard = node('section', 'card forge-card', stage);
+forgeCard.setAttribute('aria-label', 'Forge');
+forgeCard.dataset.pane = 'dash';
+forgeCard.hidden = true;
+let forgeViewer;
+let forgeOpen = false;
+let lastForgeTarget = null;
 let melodyViewer;
 let designOpen = false;
 let currentDesignPath = null;
@@ -196,17 +229,25 @@ let assistantComposerControl = null; let assistantComposerStream = null; let lim
 let unmountQuestionList = null;
 function mountAssistantComposer(id) { if (!id || id === assistantComposerStream) return; assistantComposerControl?.dispose(); assistantComposerStream = id; assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id, drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions }); }
 function closePopover() {
+  if (shellBridge && (state.popover === 'chats' || state.popover === 'questions')) {
+    queueMicrotask(paintChatStatus);
+  }
   settingsFields?.destroy(); settingsFields = null;
   chatList?.destroy(); chatList = null;
   if (switchSeat) cards[switchSeat].title.setAttribute('aria-expanded', 'false');
   switchSeat = null;
   chatsButton.setAttribute('aria-expanded', 'false');
   unmountQuestionList?.(); unmountQuestionList = null; limitsControl?.destroy(); limitsControl = null; state.popover = null; popover.hidden = true; dashboardsButton.classList.remove('open'); dashboardsButton.setAttribute('aria-expanded', 'false'); chatsButton.classList.remove('open'); questionsButton.classList.remove('open'); limitsButton.classList.remove('open'); settingsButton.classList.remove('open'); }
-function togglePopover(name) { if (state.popover === name) { closePopover(); return; } closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, chats: chatsButton, questions: questionsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('questions-popover', name === 'questions'); popover.classList.toggle('limits-popover', name === 'limits'); renderPopover(); anchorPopover(); }
+function showPopover(name) { if (state.popover === name) return; closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, chats: chatsButton, questions: questionsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('questions-popover', name === 'questions'); popover.classList.toggle('limits-popover', name === 'limits'); renderPopover(); anchorPopover(); }
+function togglePopover(name) {
+  if (state.popover === name) closePopover();
+  else showPopover(name);
+}
 function sessions() { return store.getState().sessions || []; }
+const isClosed = s => !!s.closed || s.status === 'closed' || s.session_state === 'closed' || s.state === 'closed';
 function visibleChats() {
   return filterSidebarSessions(sessions()).filter(s => s.session_kind !== 'assistant_composite' &&
-    !hiddenClosed.has(s.stream_id) && !s.closed && s.status !== 'closed' && s.session_state !== 'closed' && s.state !== 'closed');
+    !hiddenClosed.has(s.stream_id) && !isClosed(s));
 }
 function chatName(s) { return pendingNames.get(s.stream_id)?.name || s.display_name || s.title || s.session_name; }
 function draftFor(s) { return s ? store.getState().drafts?.[s.stream_id] : undefined; }
@@ -253,11 +294,26 @@ async function deleteChat(id) {
   }
 }
 function beforeStoreFrame(frame) {
+  // A new or lost connection can see a different scope of sessions (for example the
+  // opener filter), so absence only counts between inventories on one connection.
+  // Every snapshot, with or without sessions, starts a fresh view; only inventories compare.
+  if (frame && (frame.connected === false || frame.type === '__reconnect' || frame.type === 'snapshot')) inventoryIds = null;
   if (!frame || frame.connected === false || !Array.isArray(frame.sessions) ||
       !['snapshot', 'session.inventory'].includes(frame.type)) return;
   const rows = frame.sessions;
   const ids = new Set(rows.map(s => s.stream_id));
   for (const id of hiddenClosed) if (!ids.has(id)) hiddenClosed.delete(id);
+  // A chat closed anywhere leaves the screen: its row says closed, or it drops out of the
+  // daemon's open inventory between two inventories on the same connection. A snapshot
+  // starts a fresh view, and a chat not listed yet (just started) stays.
+  const closed = new Set(rows.filter(isClosed).map(s => s.stream_id));
+  const inventory = frame.type === 'session.inventory';
+  for (const key of Object.keys(cards)) {
+    const id = state.layout[key];
+    if (id && id !== NEW_CHAT && (closed.has(id) || (inventory && inventoryIds?.has(id) && !ids.has(id)))) closingCards.add(key);
+  }
+  if (inventory) inventoryIds = ids;
+  if (closingCards.size) queueMicrotask(closeGoneCards);
   for (const s of rows) {
     const p = pendingNames.get(s.stream_id);
     if (p && (s.display_name || s.title || s.session_name) === p.name) {
@@ -266,16 +322,20 @@ function beforeStoreFrame(frame) {
     }
   }
   inventorySeen ||= rows.length > 0;
+  shellBridge?.receiveInventory();
 }
 function paintChatStatus() {
   const a = assistantSession();
   const active = new Set(Object.values(cards).filter(card => !card.element.hidden && card.id !== NEW_CHAT).map(card => card.id));
   if (a && !assistant.hidden) active.add(a.stream_id);
-  seen.update(sessions().filter(s => !hiddenClosed.has(s.stream_id)), active, !document.hidden, inventorySeen);
+  const pageVisible = shellTransport ? shellBridge?.canMarkSeen(document.hidden, state.popover) === true : !document.hidden;
+  seen.update(sessions().filter(s => !hiddenClosed.has(s.stream_id)), active, pageVisible, inventorySeen);
   const unread = visibleChats().filter(s => seen.unread(s)).length;
   if (unread) chatsButton.dataset.count = String(unread); else delete chatsButton.dataset.count;
   chatsButton.setAttribute('aria-label', unread ? 'Chats, ' + unread + ' unread' : 'Chats');
-  brand.classList.toggle('assistant-unread', assistant.hidden && seen.unread(a));
+  const assistantUnread = seen.unread(a);
+  brand.classList.toggle('assistant-unread', assistant.hidden && assistantUnread);
+  shellBridge?.publish({ chats: unread, assistant: Number(assistantUnread) });
   clock.retain(new Set(sessions().filter(s => {
     const turn = store.getTurnState?.(s.stream_id);
     return hasConfirmedWork(s, draftFor(s), turn?.phase);
@@ -404,7 +464,7 @@ function paintRows(element, id) {
   const arrived = stick ? 0 : newTailRows(detail?.transcriptItems, pane.tail);
   if (arrived) { pane.rows += arrived; detail = select(); }
   pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
-  const transcript = view.renderTranscriptTimelineHtml(detail, undefined, { showDashboardLinks: true, pictureCards: true, streamId: id, allowQueuedSendNow: true });
+  const transcript = view.renderTranscriptTimelineHtml(detail, undefined, { showDashboardLinks: true, pictureCards: true, streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true });
   const status = historyReads.status(id);
   pane.waiting = !!status.message;
   const note = historyNote(id, detail, status);
@@ -518,6 +578,8 @@ function attachTranscript(transcript, source) {
   }
   const retry = event.target.closest('.slot-chat-send-retry');
   if (retry) store.retryOptimisticSend(retry.dataset.optimisticId);
+  const discard = event.target.closest('.slot-chat-send-discard');
+  if (discard) store.discardFailedOptimisticSend(discard.dataset.optimisticId);
   const sendNow = event.target.closest('.slot-chat-send-now');
   if (sendNow && store.canSendQueuedNow(sendNow.dataset.streamId, sendNow.dataset.optimisticId)) store.sendQueuedNow(sendNow.dataset.streamId, sendNow.dataset.optimisticId);
   });
@@ -540,9 +602,16 @@ function renderPopover() {
   if (state.popover === 'limits' && limitsControl) { limitsControl.update({ limits: store.getLimits(), hosts: state.hosts }); return; }
   popover.replaceChildren();
   if (state.popover === 'dashboards') {
-    for (const [name, open] of [['Design', openDesign], ['Melody', openMelody]]) {
-      const row = button(name, name);
-      row.onclick = () => open();
+    const actions = { Design: openDesign, Forge: openForge, Melody: openMelody };
+    const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
+    for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null)) {
+      const row = button(name, name, 'dashboard-choice');
+      row.setAttribute('aria-pressed', String(active));
+      row.onclick = () => {
+        closePopover();
+        if (active) closeDashboard();
+        else actions[name]();
+      };
       popover.append(row);
     }
   } else if (state.popover === 'questions') {
@@ -637,7 +706,7 @@ function syncLayout(admitted = null) {
   for (const [key, card] of Object.entries(cards)) {
     const id = state.layout[key];
     card.setStream(id, id && admitted?.stream_id === id ? admitted : null);
-    card.setVisible(visible.cards.includes(key), state.layout.solo === key);
+    card.setVisible(visible.cards.includes(key), state.layout.solo === key, overlay);
   }
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
   const melodyVisible = visible.cards.includes('dash') && state.layout.dash === 'melody';
@@ -651,7 +720,10 @@ function syncLayout(admitted = null) {
       melodyViewer?.hide();
     }
   }
-  const dashboardVisible = !designCard.hidden || melodyVisible;
+  const forgeSelected = state.layout.dash?.startsWith('forge:');
+  forgeCard.hidden = !visible.cards.includes('dash') || !forgeSelected;
+  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible;
+  forgeViewer?.setFullScreen(state.layout.solo === 'dash');
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
   stage.classList.toggle('has-picture', !pictureCard.hidden);
@@ -689,10 +761,16 @@ function syncLayout(admitted = null) {
     designOpen = false;
     currentDesignPath = null;
     designViewer.close();
-    history.replaceState(history.state, '', '/next/');
+    history.replaceState(history.state, '', '/');
   }
+  if (forgeOpen && !forgeSelected) {
+    forgeOpen = false;
+    forgeViewer.close();
+    history.replaceState(history.state, '', '/');
+  }
+  if (state.popover === 'dashboards') renderPopover();
   if (state.layout.dash !== 'melody' && location.hash === '#melody') {
-    history.replaceState(history.state, '', '/next/');
+    history.replaceState(history.state, '', '/');
   }
   if (switchSeat && cards[switchSeat].element.hidden) closePopover();
   paintChatStatus();
@@ -744,11 +822,30 @@ function toggleDashboardFullScreen() {
   syncLayout();
 }
 
+function openForge(target = lastForgeTarget) {
+  closePopover();
+  const path = buildForgePath(target, 'workspace');
+  state.layout = layout.show(state.layout, 'dash', 'forge:' + path, innerWidth);
+  syncLayout();
+  forgeViewer ??= createForgeViewer(forgeCard, {
+    onNavigate(next) {
+      lastForgeTarget = next;
+      state.layout = { ...state.layout, dash: 'forge:' + buildForgePath(next, 'workspace') };
+      replaceForgeAddress(window, next, 'workspace');
+    },
+    onFullScreen: toggleDashboardFullScreen,
+    onClose: closeDashboard,
+  });
+  forgeOpen = true;
+  forgeViewer.setFullScreen(state.layout.solo === 'dash');
+  void forgeViewer.open(target);
+}
+
 function openMelody() {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'melody', innerWidth);
   syncLayout();
-  history.replaceState(history.state, '', '/next/#melody');
+  history.replaceState(history.state, '', '/#melody');
 }
 
 function closeDashboard() {
@@ -758,7 +855,7 @@ function closeDashboard() {
 
 const stageLayout = mountStageLayout({
   stage, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : melodyCard.hidden ? designCard : melodyCard, lanes: lanesCard }),
+    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -799,6 +896,11 @@ function admitChat(key, id, session) {
   cards[state.layout.last]?.focus();
   render();
 }
+function closeGoneCards() {
+  const keys = [...closingCards];
+  closingCards.clear();
+  for (const key of keys) if (state.layout[key] && state.layout[key] !== NEW_CHAT) closeCard(key);
+}
 function closeCard(key) {
   state.layout = layout.shut(state.layout, key, innerWidth);
   syncLayout();
@@ -808,30 +910,55 @@ function toggleChatFullScreen(key) {
   state.layout = layout.toggleFullScreen(state.layout, key, innerWidth);
   syncLayout();
 }
-brand.onclick = () => {
+function showAssistant() {
   closePopover();
   const wasOnStage = layout.fits(state.layout, innerWidth).assistant;
   const wasOverlay = state.layout.overlay;
   state.layout = layout.toAssistant(state.layout, innerWidth);
   syncLayout();
   if (!wasOnStage && !wasOverlay && !assistant.hidden && innerWidth >= layout.PHONE_WIDTH) assistantComposerControl?.focus();
-};
+}
+brand.onclick = showAssistant;
 keepButton.onclick = () => {
   state.layout = layout.keepAssistant(state.layout, innerWidth);
   syncLayout();
   if (!assistant.hidden) assistantComposerControl?.focus();
 };
-lanesButton.onclick = () => { closePopover(); state.layout = layout.fits(state.layout, innerWidth).cards.includes('lanes') ? layout.shut(state.layout, 'lanes', innerWidth) : layout.show(state.layout, 'lanes', true, innerWidth); syncLayout(); };
+function lanesVisible() { return layout.fits(state.layout, innerWidth).cards.includes('lanes'); }
+function setLanesVisible(visible) {
+  closePopover();
+  state.layout = visible ? layout.show(state.layout, 'lanes', true, innerWidth) : layout.shut(state.layout, 'lanes', innerWidth);
+  syncLayout();
+}
+lanesButton.onclick = () => setLanesVisible(!lanesVisible());
 dashboardsButton.onclick = () => {
-  if (innerWidth < layout.PHONE_WIDTH) {
-    closePopover();
-    if (designCard.hidden) openDesign();
-    else closeDashboard();
-    return;
-  }
   togglePopover('dashboards');
   dashboardsButton.setAttribute('aria-expanded', String(state.popover === 'dashboards'));
 };
+function showShellView(destination) {
+  switch (destination) {
+    case 'assistant':
+      showAssistant();
+      break;
+    case 'lanes':
+      if (lanesVisible()) closePopover();
+      else setLanesVisible(true);
+      break;
+    case 'dashboards':
+      if (innerWidth < layout.PHONE_WIDTH) {
+        if (designCard.hidden) openDesign();
+        else closePopover();
+      } else {
+        showPopover('dashboards');
+        dashboardsButton.setAttribute('aria-expanded', 'true');
+      }
+      break;
+    case 'chats':
+    case 'questions':
+      showPopover(destination);
+      break;
+  }
+}
 chatsButton.onclick = () => togglePopover('chats');
 questionsButton.onclick = () => togglePopover('questions');
 limitsButton.onclick = () => togglePopover('limits');
@@ -856,6 +983,10 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     return;
   }
+  if (!forgeCard.hidden && (forgeCard.contains(event.target) || event.target === document.body) && forgeViewer?.handleKey(event)) {
+    event.preventDefault();
+    return;
+  }
   if (event.key === 'Escape' && state.layout.solo && innerWidth >= layout.PHONE_WIDTH) {
     state.layout = layout.toggleFullScreen(state.layout, state.layout.solo, innerWidth);
     syncLayout();
@@ -871,7 +1002,7 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, melodyCard]) {
+for (const dashboard of [designCard, forgeCard, melodyCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
@@ -880,7 +1011,7 @@ questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, ge
   onOpenSpec: specId => { const placement = questionsControl.getSnapshot().list.find(item => item.placement?.specId === specId)?.placement; closePopover(); if (placement?.laneId) { openLaneTarget(placement.laneId, placement.goalId); lanesControl?.openSpec(placement.laneId, placement.goalId, specId); } },
   onOpenChat: streamId => { closePopover(); openChat(streamId); } });
 let laneRenderPending = false;
-questionsControl.subscribe(snapshot => { questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
+questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
 lanesControl = mountLanesCard(lanesCard, { getState: () => ({ inventory: laneInventory, current: laneInventoryCurrent }), reads: laneReads, questions: questionsControl,
   navigation: { onClose: () => { state.layout = layout.shut(state.layout, 'lanes', innerWidth); syncLayout(); } } });
 store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); });
@@ -907,6 +1038,7 @@ async function loadSnapshot() {
 }
 cc.onDisconnect?.(({ epoch }) => {
   recoveryEpoch = null;
+  inventoryIds = null;
   laneInventoryCurrent = false;
   laneConnection.connected = false;
   laneConnection.stateVersion = null;
@@ -914,12 +1046,15 @@ cc.onDisconnect?.(({ epoch }) => {
   lanesControl?.render();
   store.webHostDisconnected?.(epoch);
 });
-cc.onReconnect?.(({ epoch }) => { recoveryEpoch = epoch; void loadSnapshot().catch(() => {}); checkForUpdate(); });
+cc.onReconnect?.(({ epoch }) => { recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
+const forgeRoute = initialForgeRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
+else if (forgeRoute) openForge(forgeRoute.target);
 else if (location.hash === '#melody') openMelody();
 else syncLayout();
 document.addEventListener('visibilitychange', paintChatStatus);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });
 document.addEventListener('selectionchange', () => { if (transcripts.some(transcript => paneFor(transcript).deferred && !selecting(transcript))) render(); });
+shellBridge?.bind();
 void loadSnapshot().catch(() => render());
