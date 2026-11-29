@@ -262,3 +262,33 @@ def test_chat_core_gap_is_explicit_and_not_a_fictitious_npm_selection(repo):
     client = report["boundaries"][0]
     assert any("standalone" in gap and "npm-test" in gap for gap in client["missing_coverage"])
     assert all(not selection.startswith("pentacle-chat-core/") for t in report["selected_targets"] for selection in t["select"])
+
+
+def test_moved_path_alias_retains_hosted_selection(repo):
+    old = V2 + 'event_push.py'
+    new = V2 + 'features/ingest/event_push.py'
+    mapping_path = repo.root / 'scripts/test-selection.json'
+    mapping = json.loads(mapping_path.read_text())
+    mapping['module_aliases'][new] = old
+    repo.write('scripts/test-selection.json', json.dumps(mapping))
+    base = repo.commit()
+    repo.write(old, 'changed before move\n')
+    before = repo.run(base=base, head=repo.commit())
+    (repo.root / new).parent.mkdir(parents=True, exist_ok=True)
+    repo.git('mv', old, new)
+    moved = repo.commit()
+    repo.write(new, 'changed after move\n')
+    after = repo.run(base=moved, head=repo.commit())
+    assert ids(before) == ids(after) == {'client_wire_render', 'satellite_transition'}
+    assert before['classification'] == after['classification'] == 'mapped'
+    assert before['selected_targets'] == after['selected_targets']
+
+
+def test_moved_paths_keep_coverage_scope():
+    from select_tests import coverage_suites
+
+    for name in ('retention.py', 'native_input_lookup.py'):
+        old, new = V2 + name, V2 + 'features/history/' + name
+        expected = {'daemon', 'cli', 'shared'}
+        assert coverage_suites({old: ''}, {})[0] == expected
+        assert coverage_suites({new: ''}, {new: old})[0] == expected

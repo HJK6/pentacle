@@ -24,6 +24,9 @@ for _path in reversed((SERVICE_DIR, TESTS_DIR, SERVICES_ROOT, AGENT_ORCH_DIR, TO
     if _text not in sys.path:
         sys.path.insert(0, _text)
 
+from module_paths import install as install_module_paths
+install_module_paths()
+
 # Some tools resolve host identity at import. Pin an invented identity before
 # collection so results never depend on the operator's machine config.
 os.environ["PENTACLE_HOST_ID"] = "test-host"

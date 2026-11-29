@@ -134,3 +134,22 @@ def test_unselected_empty_unit_collection_fails(tmp_path):
     report = json.loads((evidence / 'v2-unit-evidence.json').read_text())
     assert report['passed'] is False
     assert report['tiers'][0]['reason'] == 'no_tests_collected'
+
+
+def test_moved_flat_module_keeps_transitive_selection(tmp_path):
+    import json
+
+    prefix = 'services/chat-stream-v2/'
+    service = tmp_path / prefix
+    (service / 'tests').mkdir(parents=True)
+    (service / 'features/workflow').mkdir(parents=True)
+    (service / 'features/workflow/recurrence.py').write_text('VALUE = 1\n')
+    (service / 'scheduler.py').write_text('import recurrence\n')
+    (service / 'tests/test_schedule.py').write_text('import scheduler\n')
+    (tmp_path / 'scripts').mkdir()
+    old, new = prefix + 'recurrence.py', prefix + 'features/workflow/recurrence.py'
+    (tmp_path / 'scripts/test-selection.json').write_text(json.dumps({'module_aliases': {new: old}}))
+    assert resolve(tmp_path, [old]) == resolve(tmp_path, [new]) == (['tests/test_schedule.py'], [])
+    (service / 'features/workflow/recurrence.py').unlink()
+    assert resolve(tmp_path, [new]) == (['tests/test_schedule.py'], [])
+    assert resolve(tmp_path, [prefix + 'features/workflow/unknown.py'])[1] == [prefix + 'features/workflow/unknown.py']
