@@ -115,6 +115,9 @@ class StoreCallDiag:
         self._queue_wait = 0.0
         self._window_origin: float | None = window_origin
         self._totals: dict[str, list] = {}
+        #: Cumulative (calls, queue_s, execution_s) per operation, never reset.
+        #: Values are replaced, not mutated, so a copy from another thread is consistent.
+        self.ops: dict[str, tuple[int, float, float]] = {}
         self._window_start: float | None = None
         self._alert_day: str | None = None
         self._alerted: set[str] = set()
@@ -138,6 +141,8 @@ class StoreCallDiag:
             totals = self._totals.setdefault(name, [0, 0.0])
             totals[0] += 1
             totals[1] += execution
+            calls, queued_s, executed_s = self.ops.get(name, (0, 0.0, 0.0))
+            self.ops[name] = (calls + 1, queued_s + queue_wait, executed_s + execution)
             if execution > SLOW_LINE_S:
                 log.info("store_call_slow %s", json.dumps(
                     {"name": name, "caller": caller, "queue_ms": round(queue_wait * 1000, 3),
