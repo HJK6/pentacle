@@ -59,6 +59,8 @@ from _shared import operator_auth
 from _shared.asset_schema import hosted_dashboard_policy
 from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
 from tmux_transport import sanitize_injectable
+from error_adapters import ErrorFact
+from ingest import BROADCAST_FAILED
 import store_lifecycle_authority as lifecycle_authority
 from loop_watchdog import RequestTiming, request_timing
 import store_consent as consent
@@ -851,6 +853,8 @@ class Server:
         #: through it (spec: the connection is an upload's one owning path).
         self.blobs: Any = None
         self.error_alerts: Any = None
+        #: Monotonic time of the last broadcast-failure close, daemon-wide.
+        self._broadcast_failure_closed_at: float | None = None
         #: Assigned by `main.py` after construction. Its fixed-order cache is
         #: projected into subscribed hello snapshots as `limits`.
         self.limits: Any = None
@@ -2019,6 +2023,9 @@ class Server:
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
         frame_type = str(frame.get("type") or "")
+        if frame_type == BROADCAST_FAILED:
+            await self._close_failed_broadcast_stream(frame)
+            return
         chat_wake = getattr(self, "chat_commit_wake", None)
         if chat_wake is not None and frame_type == "chat.event":
             chat_wake.wake()
@@ -2308,14 +2315,36 @@ class Server:
                 self._evict_superseded_queue_frames(queue)
         return True
 
-    def _drop_slow_consumer(self, websocket: Any) -> None:
+    def _drop_slow_consumer(self, websocket: Any, reason: str = "slow_consumer") -> None:
         state = self._connection_diagnostics.get(websocket)
         if state is not None:
             state.local_close = True
-        self._diag_force(websocket, initiator="server", cause="slow_consumer",
-                         cause_source="server_policy", code=1011, reason="slow_consumer")
+        self._diag_force(websocket, initiator="server", cause=reason,
+                         cause_source="server_policy", code=1011, reason=reason)
         self._unregister_client(websocket)
-        asyncio.create_task(self._close_ws(websocket, 1011, "slow_consumer"))
+        asyncio.create_task(self._close_ws(websocket, 1011, reason))
+
+    async def _close_failed_broadcast_stream(self, frame: dict[str, Any]) -> None:
+        """Drop the stream's subscribers (1011) to refetch, at most once per 60 s daemon-wide; then alert."""
+        stream_id, site = str(frame.get("stream_id") or ""), str(frame.get("site") or "")
+        now, last = _monotonic(), self._broadcast_failure_closed_at
+        if last is None or now - last >= 60:
+            self._broadcast_failure_closed_at = now
+            probe = {"event": {"stream_id": stream_id}}
+            for websocket in tuple(self._clients):
+                # The recipients `broadcast` would choose; the sync filter after the await rechecks rejection.
+                if websocket in self._client_system_producers or not (
+                        self._is_loopback_client(websocket) or self._operator_authenticated(websocket)
+                        or (await self._auth_context(websocket, {})).get("token_verified")):
+                    continue
+                if self._frame_for_client(websocket, "chat.event", probe) is not None:
+                    self._drop_slow_consumer(websocket, "broadcast_failed")
+        if self.error_alerts is not None:
+            try:
+                await self.error_alerts.emit(ErrorFact("daemon_runtime.v1", "broadcast_failed",
+                                                       f"{site}:{datetime.now(timezone.utc):%Y-%m-%d}", stage=site))
+            except Exception as exc:  # noqa: BLE001 - a stopping Store must not mask the caller's failure
+                log.error("broadcast failure alert failed stream=%s: %s", stream_id, exc)
 
     @staticmethod
     async def _close_ws(websocket: Any, code: int, reason: str) -> None:

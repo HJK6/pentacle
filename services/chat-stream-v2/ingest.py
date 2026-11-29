@@ -278,6 +278,17 @@ async def broadcast_assistant_mirror(
         await broadcast({"type": "chat.event", "event": event})
 
 
+BROADCAST_FAILED = "chat.broadcast_failed"
+
+
+async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str) -> None:
+    """Committed rows a replay never re-sends: one ERROR per stream, then the server drops its subscribers to refetch."""
+    for stream_id, event in {str(e.get("stream_id") or ""): e for e in reversed(events)}.items():
+        log.error("broadcast failed after commit stream=%s daemon_seq=%s kind=%s site=%s",
+                  stream_id, event.get("daemon_seq"), event.get("kind"), site)
+        await broadcast({"type": BROADCAST_FAILED, "stream_id": stream_id, "site": site})
+
+
 async def append_ingested_event(
     store: Any,
     broadcast: Broadcast,
@@ -331,16 +342,20 @@ async def append_ingested_event(
                 on_incomplete("routing_observation")
             log.warning("routing-integrity Claude observation failed sid=%s: %s", stream_id, exc)
     if seq is not None:
-        projected = await store.project_session_events([
-            {**corrected, "daemon_seq": seq},
-        ])
-        if sessions is not None:
-            sessions.apply_genuine_activity_event(
-                stream_id, projected[0],
-                expected_generation=lifecycle["generation"] if lifecycle else None,
-            )
-        await broadcast({"type": "chat.event", "event": projected[0]})
-        await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
+        try:
+            projected = await store.project_session_events([
+                {**corrected, "daemon_seq": seq},
+            ])
+            if sessions is not None:
+                sessions.apply_genuine_activity_event(
+                    stream_id, projected[0],
+                    expected_generation=lifecycle["generation"] if lifecycle else None,
+                )
+            await broadcast({"type": "chat.event", "event": projected[0]})
+            await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
+        except Exception:
+            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest")
+            raise
     return seq
 
 
@@ -1212,14 +1227,14 @@ class Ingest:
                     except Exception as exc:  # noqa: BLE001 - existing best-effort observer
                         self._hold_position(sid, st, "routing_observation")
                         log.warning("routing-integrity local observation failed sid=%s: %s", sid, exc)
+            inserted = [
+                {**entry["event"], "daemon_seq": seq}
+                for entry, seq in zip(entries, sequences)
+                if seq is not None
+            ]
+            projected_index = 0
             try:
-                inserted = [
-                    {**entry["event"], "daemon_seq": seq}
-                    for entry, seq in zip(entries, sequences)
-                    if seq is not None
-                ]
                 projected = await self.store.project_session_events(inserted)
-                projected_index = 0
                 for entry, seq in zip(entries, sequences):
                     if seq is not None:
                         self.sessions.apply_genuine_activity_event(
@@ -1238,6 +1253,7 @@ class Ingest:
             except Exception as exc:  # noqa: BLE001 - never claim the failed batch
                 self._hold_position(sid, st, "projection_publication")
                 log.warning("local Codex broadcast failed sid=%s: %s", sid, exc)
+                await report_broadcast_failure(self.broadcast, inserted[projected_index:], "codex_batch")
                 return 0
             st.offset = consumed_to
             return sum(seq is not None for seq in sequences)

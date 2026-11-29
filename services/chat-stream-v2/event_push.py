@@ -54,7 +54,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from usage_admission import iso_ms
 from store_usage import is_store_contention
 
-from ingest import _identity_key, broadcast_assistant_mirror, codex_source_pane_pid, validate_event_payload
+from ingest import _identity_key, broadcast_assistant_mirror, codex_source_pane_pid, report_broadcast_failure, validate_event_payload
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
 from store import ENTRY_DROPPED
@@ -751,14 +751,14 @@ class EventPush:
         # Broadcast only after every submitted append has committed.  A replay
         # remains durable but has a None sequence and therefore never replays a
         # live frame.
+        inserted_events = [
+            {**entry["event"], "daemon_seq": seq}
+            for entry, seq in zip(entries, sequences)
+            if seq is not None
+        ]
+        projected_index = 0
         try:
-            inserted_events = [
-                {**entry["event"], "daemon_seq": seq}
-                for entry, seq in zip(entries, sequences)
-                if seq is not None
-            ]
             projected = await self.store.project_session_events(inserted_events)
-            projected_index = 0
             for entry, seq in zip(entries, sequences):
                 if seq is not None:
                     if self.sessions is not None:
@@ -775,6 +775,7 @@ class EventPush:
                     projected_index += 1
         except Exception as exc:  # noqa: BLE001 - never acknowledge a failed push
             log.warning("event.push broadcast failed host=%s: %s", host, exc)
+            await report_broadcast_failure(self.broadcast, inserted_events[projected_index:], "event_push")
             return err("ingest_failed")
         if self.sessions is not None:
             from store_capacity_retry import refresh_after_broadcast
