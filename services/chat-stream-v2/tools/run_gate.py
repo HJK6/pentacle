@@ -626,7 +626,7 @@ def main() -> int:
                                                reason="contract_base_unavailable", error=type(exc).__name__))
                 if usage_pending:
                     results.append(_run_usage_manifest(args.usage_manifest, evidence, args.usage_deployment_contract))
-                selection = None
+                unit_selection = None
                 if args.changed_tests:
                     try:
                         from tools.gate_selection import stack
@@ -635,13 +635,19 @@ def main() -> int:
                     selection, unmapped = stack(REPO_ROOT, _merge_contract_base(merge_bounds.get("merge_base", MERGE_BASE_TIMEOUT_S)))
                     print("[v2-gate] selected:", *selection, sep="\n  ")
                     print("[v2-gate] unmapped:", *unmapped, sep="\n  ")
+                    unit_selection = [p for p in selection if not p.startswith(("tests/contract/", "tests/smoke/", "tests/soak/"))]
+                    # A change to the gate or CI harness can break unit execution itself, so it runs every unit test.
+                    harness = [p for p in unmapped if p.startswith((".github/workflows/", "scripts/gate_env.py", "scripts/select_tests.py", "scripts/quarantine_list.py",
+                                                                    "services/chat-stream-v2/tools/run_gate.py", "services/chat-stream-v2/tools/gate_selection.py"))]
+                    if harness or not unit_selection:
+                        print("[v2-gate] full unit tier:", f"harness change {harness[0]}" if harness else "empty selection")
+                        unit_selection = None
                 for index, (tier, limit) in enumerate(limits):
                     if _TERMINATION_REQUESTED:
                         raise KeyboardInterrupt
                     if (index or merge_bounds) and (refusal := _deadline_check(deadline, clock_start, "deadline", pending[index:], usage_pending=False)):
                         results.append(refusal)
                         break
-                    unit_selection = [p for p in selection if not p.startswith(("tests/contract/", "tests/smoke/", "tests/soak/"))] if selection is not None else None
                     options = {"selection": unit_selection} if unit_selection is not None else {}
                     if args.shard_index is not None:
                         options.update(shard_index=args.shard_index, shard_count=args.shard_count)
