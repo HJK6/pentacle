@@ -101,7 +101,7 @@ test('older pages are asked for only while the daemon has more, with the store t
   const loading = s.history.loadOlder('a:1', () => true);
   assert.equal(s.history.loadingOlder('a:1'), true);
   await loading;
-  assert.deepEqual(s.calls[1], { streamId: 'a:1', beforeDaemonSeq: 900, limit: 500 });
+  assert.deepEqual(s.calls[1], { streamId: 'a:1', beforeDaemonSeq: 900, limit: 64 });
   assert.deepEqual(s.expanded, ['a:1']);
   assert.equal(s.history.hasOlder('a:1'), false);
   assert.equal(s.history.loadingOlder('a:1'), false);
@@ -120,7 +120,7 @@ test('a chat read back to its start offers earlier messages again after it leave
   await flush();
   assert.equal(s.history.hasOlder('a:1'), true, 'the store may have dropped the older rows, so they can be asked for again');
   await s.history.loadOlder('a:1', () => true);
-  assert.deepEqual(s.calls.at(-1), { streamId: 'a:1', beforeDaemonSeq: 900, limit: 500 }, 'paging restarts from the fresh read');
+  assert.deepEqual(s.calls.at(-1), { streamId: 'a:1', beforeDaemonSeq: 900, limit: 64 }, 'paging restarts from the fresh read');
 });
 
 test('a preview or an answered question is not history, and only rows below the last newest one extend the window', () => {
@@ -150,7 +150,7 @@ test('an empty first read does not hide older history once a retry reaches it', 
   assert.deepEqual(s.history.status('a:1'), { message: '', retry: false });
   assert.equal(s.history.hasOlder('a:1'), true, 'the full reply sets the older boundary');
   await s.history.loadOlder('a:1', () => true);
-  assert.deepEqual(s.calls.at(-1), { streamId: 'a:1', beforeDaemonSeq: 1000, limit: 500 });
+  assert.deepEqual(s.calls.at(-1), { streamId: 'a:1', beforeDaemonSeq: 1000, limit: 64 });
 });
 
 test('a fresh read after paging keeps the deeper place it reached', async () => {
@@ -164,7 +164,7 @@ test('a fresh read after paging keeps the deeper place it reached', async () => 
   s.history.reconnected();
   await flush();
   await s.history.loadOlder('a:1', () => true);
-  assert.deepEqual(s.calls.at(-1), { streamId: 'a:1', beforeDaemonSeq: 400, limit: 500 }, 'the store still holds the rows above 400');
+  assert.deepEqual(s.calls.at(-1), { streamId: 'a:1', beforeDaemonSeq: 400, limit: 64 }, 'the store still holds the rows above 400');
 });
 
 test('older pages stop when the chat that asked for them is no longer wanted', async () => {
