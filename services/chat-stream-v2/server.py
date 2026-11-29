@@ -5963,8 +5963,6 @@ class Server:
                 read = (rows.session_created_at, rows.session_generation)
                 if lifecycle is None:
                     lifecycle = read
-                elif read != lifecycle:
-                    raise RuntimeError("request_stream_events session lifecycle changed")
             return rows
 
         async def assemble(page, *, force_chunks):
