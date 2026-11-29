@@ -5,6 +5,7 @@ import json
 import pytest
 
 from error_alerts_fixture import ErrorAlertsHarness
+from helpers.error_alert_clock import advance_error_alert_clock
 from test_error_adapters import expected_episode
 from test_error_adapters_ingress import (
     CD, BACKUP, BOT, OPERATION, TOKENS, TOKEN_ENVS,
@@ -63,6 +64,8 @@ async def test_five_producer_delivery(tmp_path, monkeypatch, row_id, actor, fami
         assert (row['error_context']['family'], row['error_context']['code']) == (family, code)
         if actor is None:
             assert row['notification_id'] == nid
+        # The pump's first drain may have run the alert pass before the fact.
+        advance_error_alert_clock(h.queue)
         await h.queue.drain_once()
         # The frozen fixture starts its own pump; it can own this notice's
         # lease while drain_once returns. Wait for that same synthetic paste.
