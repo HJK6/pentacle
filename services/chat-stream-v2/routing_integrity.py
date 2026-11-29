@@ -416,11 +416,7 @@ class RoutingIntegrity:
         }
 
     async def observe_claude_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
-        """Lift v1's streamed Claude observer onto normalized v2 ingest events.
-
-        An eligible payload wakes its stream; the observer applies the durable
-        rows after the stream's saved position, so a lost observation is redone.
-        """
+        """Wake the stream on an eligible Claude event; durable rows after its saved position are applied."""
         if _claude_raw(payload) is None:
             return None
         stream_id = str(payload.get("stream_id") or "")
@@ -465,8 +461,8 @@ class RoutingIntegrity:
                 effective = [_tuple_value(raw.get("model")), _tuple_value(raw.get("effort"))]
                 if all(effective) and effective != last:
                     last = effective
-                    plan.append((self._observe_tuple_locked, self._staged_tuple,
-                                 {"effective": tuple(effective), "observed_at": at}))
+                    plan.append((self._observe_tuple_locked, lambda held: functools.partial(
+                        self.store.apply_routing_integrity, stage=held), {"effective": tuple(effective), "observed_at": at}))
             ops, staged = [], []
             for method, defer, kwargs in plan:
                 held: list = []
@@ -507,9 +503,6 @@ class RoutingIntegrity:
                     outcome = {**(outcome or {}), "incomplete_effect": "routing_notification"}
             if len(page) < ROUTING_PAGE_LIMIT:
                 return outcome
-
-    def _staged_tuple(self, held: list):
-        return functools.partial(self.store.apply_routing_integrity, stage=held)
 
     async def _notify_episode_locked(self, episode: dict[str, Any], *, reason: str) -> bool | None:
         stream_id = str(episode.get("stream_id") or "")
