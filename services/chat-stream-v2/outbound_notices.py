@@ -69,6 +69,12 @@ NOTICE_BACKOFF_BASE_S = 2.0
 NOTICE_BACKOFF_MAX_S = 60.0
 NOTICE_MAX_ATTEMPTS = 10
 NOTICE_FIRST_DELAY_S = 0.0
+# Each reconcile pass reads every error row, so it runs on a slower cadence
+# than notice delivery. Error alerts and their recovered/cancelled suppression
+# can lag by about 30-35 s (one interval plus up to one drain period); a
+# deferred voice alert can be delivered for up to that long after its receipt
+# confirmed. Server-owned send recovery still runs on every drain.
+ERROR_ALERT_RECONCILE_INTERVAL_S = 30.0
 
 
 def _iso_from_epoch(value: float) -> str:
@@ -163,6 +169,8 @@ class OutboundNoticeQueue:
         self.external_work = None
         self.owed = []
         self.error_alerts = None
+        self.monotonic = time.monotonic
+        self._error_alerts_reconciled_at: float | None = None
         self._guards: dict[str, Guard] = {}
         self._terminal_callbacks: dict[str, TerminalCallback] = {}
         self._delivered_callbacks: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -255,11 +263,19 @@ class OutboundNoticeQueue:
         force: bool = False,
     ) -> int:
         """Claim due notices atomically and process one bounded batch."""
-        if self.error_alerts is not None:
+        if self.error_alerts is not None and self._error_alerts_due(force):
+            self._error_alerts_reconciled_at = self.monotonic()
             try:
                 await self.error_alerts.reconcile()
             except Exception:
                 log.warning("subsystem=error_alerts bug_ref=error_alerts_v1 action=reconcile_failed")
+        elif self.error_alerts is not None and self.error_alerts.finisher is not None:
+            # Reconcile runs this pass first; a gated drain still runs it so
+            # dead send workers and ambiguous submissions recover every drain.
+            try:
+                await self.error_alerts.finisher.reconcile_pass()
+            except Exception:
+                log.warning("subsystem=error_alerts bug_ref=outbound_commit_v1 action=finisher_pass_failed")
         if self.front_desk_digest is not None:
             await self.front_desk_digest.tick()
         if self.external_work is not None:
@@ -293,6 +309,12 @@ class OutboundNoticeQueue:
             if (await self._deliver_claimed(row)) == "delivered":
                 completed += 1
         return completed
+
+    def _error_alerts_due(self, force: bool) -> bool:
+        # Only explicit drains pass force (the periodic loop never does), and
+        # they mean "ignore timers now", so they also skip the reconcile gate.
+        last = self._error_alerts_reconciled_at
+        return force or last is None or self.monotonic() - last >= ERROR_ALERT_RECONCILE_INTERVAL_S
 
     async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
         kind = str(row.get("kind") or "")

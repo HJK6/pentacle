@@ -15,6 +15,7 @@ import uuid
 import pytest
 
 from alerts import Alerts
+from helpers.error_alert_clock import advance_error_alert_clock
 from error_adapters import ErrorFact, adapt
 from loop_watchdog import (LoopWatchdog, RequestTiming, StoreProgress, cause_at, episode_id,
                            read_json, request_timing, validate_handoff, validate_snapshot, write_json)
@@ -294,7 +295,7 @@ async def test_real_typed_initial_attempt_then_one_recovery(subject, tmp_path, m
     write_json(ep_path, handoff(recovered=True, cause='loop_store'))
     await asyncio.to_thread(w._exchange, w.snapshot()); await w.consume_once()
     monkeypatch.setenv('PENTACLE_FRONT_DESK_DIGEST_ENABLED', '0')
-    for _ in range(3): await s.queue.drain_once()
+    for _ in range(3): advance_error_alert_clock(s.queue); await s.queue.drain_once()
     assert len(s.provider.pastes) == 2
     assert 'condition=recovered' in s.provider.pastes[-1]
     await w.consume_once(); await s.queue.drain_once()

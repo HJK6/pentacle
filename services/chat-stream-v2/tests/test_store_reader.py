@@ -12,6 +12,7 @@ import pytest
 
 import store as store_module
 import store_call_diag
+from helpers.error_alert_clock import advance_error_alert_clock
 from store import Store
 from test_error_alerts_pass_reads import (
     emit,
@@ -268,6 +269,7 @@ async def test_fifth_waiting_read_is_refused_and_next_alert_pass_runs(
             await asyncio.wait_for(read(lambda conn: None), 10)
 
         await emit(subject, "during-full-reader")
+        advance_error_alert_clock(subject.queue)
         await asyncio.wait_for(subject.queue.drain_once(), 10)
         assert sum("action=reconcile_failed" in record.getMessage() for record in caplog.records) == 1
         assert not await subject.service.notice_rows()
@@ -276,6 +278,7 @@ async def test_fifth_waiting_read_is_refused_and_next_alert_pass_runs(
         assert await reader == "running"
         assert await asyncio.gather(*waiting) == list(range(len(waiting)))
 
+    advance_error_alert_clock(subject.queue)
     await subject.queue.drain_once()
     assert len(await subject.service.notice_rows()) == 1
 
