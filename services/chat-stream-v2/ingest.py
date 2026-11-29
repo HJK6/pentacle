@@ -267,11 +267,12 @@ Broadcast = Callable[[dict[str, Any]], Awaitable[None]]
 
 async def broadcast_assistant_mirror(
     store: Any, broadcast: Broadcast, source_event_id: int, *, sessions: Any = None,
+    failed: list[dict[str, Any]] | None = None,
 ) -> None:
     """Fan out the already-committed canonical projection of one source row.
 
     The mirror row lands on the composite stream without touching the session
-    registry, so it advances that stream's preview here.
+    registry, so it advances that stream's preview here. A batch caller folds a failed row into its report via `failed`.
     """
     event = await store.assistant_mirror_event_for_source(source_event_id)
     if event is not None:
@@ -280,7 +281,10 @@ async def broadcast_assistant_mirror(
                 sessions.apply_genuine_activity_event(str(event.get("stream_id") or ""), event)
             await broadcast({"type": "chat.event", "event": event})
         except Exception:
-            await report_broadcast_failure(broadcast, [event], "assistant_mirror")
+            if failed is None:
+                await report_broadcast_failure(broadcast, [event], "assistant_mirror")
+            else:
+                failed.append(event)
             raise
 
 
@@ -288,11 +292,13 @@ BROADCAST_FAILED = "chat.broadcast_failed"
 
 
 async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str) -> None:
-    """Committed rows a replay never re-sends: one ERROR per stream, then the server drops its subscribers to refetch."""
-    for stream_id, event in {str(e.get("stream_id") or ""): e for e in reversed(events)}.items():
+    """Committed rows a replay never re-sends: one ERROR per stream, then one frame drops all their subscribers to refetch."""
+    streams = {str(e.get("stream_id") or ""): e for e in reversed(events)}
+    for stream_id, event in streams.items():
         log.error("broadcast failed after commit stream=%s daemon_seq=%s kind=%s site=%s",
                   stream_id, event.get("daemon_seq"), event.get("kind"), site)
-        await broadcast({"type": BROADCAST_FAILED, "stream_id": stream_id, "site": site})
+    if streams:
+        await broadcast({"type": BROADCAST_FAILED, "stream_ids": list(streams), "site": site})
 
 
 async def append_ingested_event(
@@ -1263,7 +1269,7 @@ class Ingest:
                 for entry, seq in zip(entries, sequences)
                 if seq is not None
             ]
-            projected_index = 0
+            projected_index, mirror_failed = 0, []
             try:
                 projected = await self.store.project_session_events(inserted)
                 for entry, seq in zip(entries, sequences):
@@ -1275,7 +1281,8 @@ class Ingest:
                             "type": "chat.event",
                             "event": projected[projected_index],
                         })
-                        await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions)
+                        await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
+                                                         failed=mirror_failed)
                         projected_index += 1
                 from store_capacity_retry import refresh_after_broadcast
                 await refresh_after_broadcast(self.store, self.sessions, sid)
@@ -1284,7 +1291,7 @@ class Ingest:
             except Exception as exc:  # noqa: BLE001 - never claim the failed batch
                 self._hold_position(sid, st, "projection_publication")
                 log.warning("local Codex broadcast failed sid=%s: %s", sid, exc)
-                await report_broadcast_failure(self.broadcast, inserted[projected_index:], "codex_batch")
+                await report_broadcast_failure(self.broadcast, inserted[projected_index:] + mirror_failed, "codex_batch")
                 return 0
             st.offset = consumed_to
             return sum(seq is not None for seq in sequences)
