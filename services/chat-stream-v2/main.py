@@ -353,18 +353,45 @@ def open_spawn_gate(server: Server) -> None:
 
 
 def assemble_sessions(store, **kwargs) -> Sessions:
-    """The one construction path for Sessions, shared by `run()` and tests."""
-    return Sessions(store, **kwargs)
+    """The one construction path for Sessions, shared by `run()` and tests.
+    A bare `Sessions(...)` has no assistant policy."""
+    from assistant_policy import AssistantPolicy
+    sessions = Sessions(store, **kwargs)
+    sessions.assistant = AssistantPolicy(store, sessions.local_host)
+    return sessions
 
 
 def assemble_blobs(*args, **kwargs) -> BlobStore:
-    """The one construction path for BlobStore, shared by `run()` and tests."""
-    return BlobStore(*args, **kwargs)
+    """The one construction path for BlobStore, shared by `run()` and tests.
+    A bare `BlobStore(...)` has no voice uploads."""
+    from voice_uploads import VoiceUploadStore
+    blobs = BlobStore(*args, **kwargs)
+    blobs.voice_uploads = VoiceUploadStore(blobs)
+    return blobs
 
 
 def assemble_server(**kwargs) -> Server:
-    """The one construction path for Server, shared by `run()` and tests."""
-    return Server(**kwargs)
+    """The one construction path for Server, shared by `run()` and tests.
+    A bare `Server(...)` has no telemetry fallback, lane rulings, host
+    transfer, watch/wake or household verbs."""
+    from assistant_lane_rulings import AssistantLaneRulings
+    from host_transfer import HostTransfer
+    from household import Household
+    from seat_token_telemetry import SeatTokenTelemetry
+    from watch_wake import WatchWake
+    server = Server(**kwargs)
+    server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
+    if server.store is not None:
+        server.lane_rulings = AssistantLaneRulings(server)
+    server.host_transfer = HostTransfer(server)
+    if server.sessions is not None:
+        server.sessions.actor_effect_lock = server.host_transfer.actor_lock
+    server.handlers['assistant.transfer'] = server.host_transfer.operation
+    server.watch_wake = WatchWake(getattr(server.sessions, "store", None), server.sessions)
+    server.handlers.update(server.watch_wake.wire_handlers())
+    # Operator-only adapter to the Cosmo household store (Pentacle Personal).
+    server.handlers.update(Household().wire_handlers())
+    return server
 
 
 async def run(args: argparse.Namespace) -> int:

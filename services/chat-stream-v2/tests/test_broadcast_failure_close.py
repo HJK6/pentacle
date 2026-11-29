@@ -15,6 +15,7 @@ from comms import Comms
 from event_push import EventPush
 from ingest import Ingest, IngestConfig, append_ingested_event
 from sessions import Sessions
+from main import assemble_server, assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_codex_event_tail_restart import _write_rollout
@@ -72,8 +73,8 @@ async def _subscriber(daemon, **subscribe):
 
 async def _run(site, tmp_path, *, fail=True, clock=None):
     store = Store(":memory:"); store.start()
-    sessions, facts = Sessions(store, local_host="h"), []
-    daemon = server_module.Server(port=0, store=store, sessions=sessions, local_host="h")
+    sessions, facts = assemble_sessions(store, local_host="h"), []
+    daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="h")
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
     async def failing(frame):
         if frame.get("type") == "chat.event":
