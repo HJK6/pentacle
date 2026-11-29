@@ -36,7 +36,7 @@ fi
 source "${DAILY_MAIN_CONFIG:-$ROOT/config.zsh}" || exit 70
 : ${CHECKOUT:?set CHECKOUT to the service checkout}
 : ${REPOSITORY:?set REPOSITORY to the public repository URL}
-VENV=${JOB_VENV:-$ROOT/venv}
+VENV=$ROOT/venv
 BASE_PYTHON=${BASE_PYTHON:-/opt/homebrew/opt/python@3.13/bin/python3.13}
 ensure_venv() {  # the job's own venv, matching the requirements file in $1; never the runtime checkout's venv
   local want; want=$(shasum -a 256 "$1" | cut -d' ' -f1) || return 70
@@ -48,7 +48,7 @@ ensure_venv() {  # the job's own venv, matching the requirements file in $1; nev
     print -r -- "$want" > "$VENV/.requirements.sha256"
 }
 detail=reason=venv
-ensure_venv "$CHECKOUT/services/chat-stream-v2/requirements.txt" || exit 70
+[[ ${1:-} == --execute ]] || ensure_venv "$CHECKOUT/services/chat-stream-v2/requirements.txt" || exit 70
 PY=$VENV/bin/python
 TOOLS=$CHECKOUT/services/chat-stream-v2/tools
 WINDOW=$HOME/.pentacle/nightly-journey/window.json

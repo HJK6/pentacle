@@ -6,7 +6,7 @@ CONFIG=${NIGHTLY_SOAK_CONFIG:-$HOME/.pentacle/nightly-soak/config.zsh}
 source "$CONFIG" || exit 70
 : ${CHECKOUT:?local config must set CHECKOUT to the deployed runtime checkout}
 : ${MEMORY_ROOT:?local config must set MEMORY_ROOT}
-VENV=${JOB_VENV:-$HOME/.pentacle/nightly-soak/venv}
+VENV=$HOME/.pentacle/nightly-soak/venv
 BASE_PYTHON=${BASE_PYTHON:-/opt/homebrew/opt/python@3.13/bin/python3.13}
 ensure_venv() {  # the job's own venv, matching the requirements file in $1; never the runtime checkout's venv
   local want; want=$(shasum -a 256 "$1" | cut -d' ' -f1) || return 70
@@ -59,7 +59,7 @@ PYBOUND
 )
 # The soak tests run from a fresh clone at the serving commit, never inside the runtime checkout.
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/nightly-soak.XXXXXXXX") || exit 70
-trap 'rm -rf -- "$WORK"' EXIT
+trap 'rm -rf -- "$WORK"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 SERVING=$(git -C "$CHECKOUT" rev-parse HEAD) || exit 70
 git clone --quiet "$(git -C "$CHECKOUT" remote get-url origin)" "$WORK/checkout" &&
   git -C "$WORK/checkout" checkout --quiet --detach "$SERVING" || exit 70

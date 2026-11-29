@@ -313,12 +313,12 @@ def test_nightly_publishes_original_receipt_before_reconciling_work(tmp_path, mo
     assert saved['item'] == item and saved['scorecard_items'] == [item]
 
 
-def job_venv(checkout):
-    """A stub job venv that ensure_venv reuses, because its stamp matches the checkout's requirements file."""
-    requirements = checkout / "services/chat-stream-v2/requirements.txt"
+def job_venv(home):
+    """A stub daily-main venv that ensure_venv reuses, because its stamp matches the checkout's requirements file."""
+    requirements = home / "services/chat-stream-v2/requirements.txt"
     requirements.parent.mkdir(parents=True, exist_ok=True)
     requirements.write_text("fixture\n")
-    venv = checkout / "job-venv"
+    venv = home / ".pentacle/daily-main/venv"
     (venv / "bin").mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text("")
     (venv / ".requirements.sha256").write_text(hashlib.sha256(requirements.read_bytes()).hexdigest() + "\n")
@@ -351,7 +351,7 @@ df() {
 """)
     result = subprocess.run(["zsh", str(launcher)], text=True, capture_output=True, timeout=10,
                             env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config),
-                                 "FREE_KIB": str(free_kib), "JOB_VENV": str(python.parents[1])})
+                                 "FREE_KIB": str(free_kib)})
     assert result.returncode == expected_rc, result.stderr
     runs = tmp_path / ".pentacle/daily-main/runs"
     lines = (runs.parent / "results.log").read_text().splitlines()
@@ -384,7 +384,6 @@ def test_daily_launcher_fits_full_gate_inside_supervisor(tmp_path, monkeypatch, 
     config.write_text('sleep 0.2\nCHECKOUT="$HOME"\nREPOSITORY="$HOME/fixture"\n')
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("DAILY_MAIN_CONFIG", str(config))
-    monkeypatch.setenv("JOB_VENV", str(python.parents[1]))
     rc = sa.bounded(["zsh", str(launcher), "--execute", str(tmp_path)], envelope, tmp_path / "bound.json")
     assert rc == expected_rc
     assert (tmp_path / "started").exists() == (expected_rc == 0)
@@ -402,8 +401,7 @@ def test_daily_launcher_refuses_unsafe_job_venv(tmp_path, refusal):
     config = tmp_path / "config.zsh"
     config.write_text('CHECKOUT="$HOME"\nREPOSITORY=unused\n')
     result = subprocess.run(["zsh", str(launcher)], text=True, capture_output=True, timeout=10,
-                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config), "JOB_VENV": str(venv),
-                                 "BASE_PYTHON": "/usr/bin/false"})
+                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config), "BASE_PYTHON": "/usr/bin/false"})
     assert result.returncode == 70, result.stderr
     assert sorted(venv.rglob("*")) == before
     assert "result=NOT_LAUNCHED reason=venv" in result.stdout
@@ -412,6 +410,7 @@ def test_daily_launcher_refuses_unsafe_job_venv(tmp_path, refusal):
 @pytest.mark.parametrize("evidence, peer_rc, expected_rc, launch", [
     ({"passed": True}, 0, 0, "source=abc123 comparison=abc123 profile=merge"),
     ({"passed": False}, 1, 1, "source=abc123 comparison=abc123 profile=merge"),
+    ({"passed": False}, 0, 1, "source=abc123 comparison=abc123 profile=merge"),
     (None, 73, 2, "reason=peer_busy"),
     (None, 1, 2, "reason=peer_unavailable"),
 ])
@@ -433,6 +432,6 @@ def test_daily_launcher_classifies_peer_runner_by_returned_evidence(tmp_path, ev
     run = tmp_path / "run"
     run.mkdir()
     result = subprocess.run(["zsh", str(launcher), "--execute", str(run)], text=True, capture_output=True, timeout=10,
-                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config), "JOB_VENV": str(python.parents[1])})
+                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config)})
     assert result.returncode == expected_rc, result.stderr
     assert (run / "launch").read_text().strip() == launch

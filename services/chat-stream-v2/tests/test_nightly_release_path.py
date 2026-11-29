@@ -63,7 +63,7 @@ def test_wrapper_uses_deployed_checkout_and_existing_schedule():
     assert 'TOOLS_ROOT' not in wrapper and 'soak_gate.py' not in wrapper
     assert not (service / 'deploy/com.pentacle.spawn-fleet-smoke.plist').exists()
 
-def run_soak(tmp_path, soak_result):
+def run_soak(tmp_path, soak_result, real_venv=True):
     import os
     import sys
 
@@ -71,10 +71,11 @@ def run_soak(tmp_path, soak_result):
     requirements = checkout / 'services/chat-stream-v2/requirements.txt'
     requirements.parent.mkdir(parents=True)
     requirements.write_text('fixture\n')
-    venv = tmp_path / 'job-venv'
+    venv = tmp_path / '.pentacle/nightly-soak/venv'
     (venv / 'bin').mkdir(parents=True)
-    (venv / 'pyvenv.cfg').write_text('')
-    (venv / '.requirements.sha256').write_text(hashlib.sha256(requirements.read_bytes()).hexdigest() + '\n')
+    (venv / ('pyvenv.cfg' if real_venv else 'not-a-venv')).write_text('')
+    stamp = hashlib.sha256(requirements.read_bytes()).hexdigest() if real_venv else 'stale'
+    (venv / '.requirements.sha256').write_text(stamp + '\n')
     python = venv / 'bin/python'
     python.write_text(f'''#!{sys.executable}
 import json, os, pathlib, sys
@@ -110,7 +111,7 @@ sys.exit(99)
     launcher = Path(__file__).resolve().parents[1] / 'deploy/nightly-soak/run-nightly-soak.sh'
     run = subprocess.run(['zsh', str(launcher)], capture_output=True, text=True, timeout=30,
                          env={**os.environ, 'HOME': str(tmp_path), 'NIGHTLY_SOAK_CONFIG': str(config),
-                              'SOAK_CASE': soak_result, 'JOB_VENV': str(venv)})
+                              'SOAK_CASE': soak_result, 'BASE_PYTHON': '/usr/bin/false'})
     return run
 
 
@@ -137,3 +138,11 @@ def test_soak_runs_from_a_clone_at_the_serving_head(tmp_path):
     assert f'-C {clone} checkout --quiet --detach serving-sha' in log
     assert Path((tmp_path / 'soak-cwd').read_text()) == Path(clone).resolve() / 'services/chat-stream-v2'
     assert not Path(clone).exists()
+
+
+def test_soak_refuses_a_job_venv_that_is_not_a_venv(tmp_path):
+    run = run_soak(tmp_path, 'passed', real_venv=False)
+    venv = tmp_path / '.pentacle/nightly-soak/venv'
+    assert run.returncode == 70, run.stdout + run.stderr
+    assert sorted(p.name for p in venv.iterdir()) == ['.requirements.sha256', 'bin', 'not-a-venv']
+    assert not (tmp_path / 'soak-cwd').exists()
