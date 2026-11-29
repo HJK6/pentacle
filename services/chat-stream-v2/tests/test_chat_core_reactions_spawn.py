@@ -41,7 +41,7 @@ class _Runtime:
         self.calls.append(("signal", verb, target))
 
 
-def _refuse(*, eligible=True, retained=None, **msg):
+def _refuse(*, eligible=True, retained=None, role="worker", **msg):
     from main import attach_spawnctl_reactions
 
     async def run():
@@ -61,7 +61,7 @@ def _refuse(*, eligible=True, retained=None, **msg):
         ctl.account_runtime = runtime = _Runtime(eligible)
         attach_spawnctl_reactions(ctl)
         await ctl.hooks.on_spawn_refused(RuntimeError("account_unavailable"),
-                                         {"request_id": "spawn-1", **msg}, "fixture", "seat", "worker")
+                                         {"request_id": "spawn-1", **msg}, "fixture", "seat", role)
         return runtime.calls, reads
 
     return asyncio.run(run())
@@ -77,3 +77,17 @@ def test_ineligible_or_replayed_refusal_reads_nothing_and_signals_nothing():
     assert _refuse(_account_admitted_replay=True) == (["eligible"], [])
     assert _refuse(handoff=True) == (["eligible"], [])
     assert _refuse(retained={"key": "spawn-1"}) == (["eligible"], [("record", "spawn-1")])
+
+
+def test_provisioning_form_lead_refusal_reads_its_binding_only_when_eligible():
+    """A promptless, commandless lead is the provisioning form: its spec binding
+    is resolved before the replay check, and only after eligibility passes."""
+    assert _refuse(eligible=False, role="lead") == (["eligible"], [])
+    assert _refuse(role="lead") == (
+        ["eligible", ("arm", "spawn", "fixture:seat"), ("signal", "spawn", "fixture:seat")],
+        ["binding", ("record", "spawn-1")])
+
+
+def test_provision_only_and_qa_refusals_read_nothing_and_signal_nothing():
+    assert _refuse(role="lead", provision_only=True) == (["eligible"], [])
+    assert _refuse(role="qa") == (["eligible"], [])
