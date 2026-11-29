@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from commit_wake import CommitWake
 from sessions import TITLE_SOURCE_PLACEHOLDER, VerbError, _finish_despite_cancel
 from store import (
     QAAttestationUnverified,
@@ -1378,7 +1379,8 @@ def _await_timeout(raw: object) -> float:
 # durable awaiter-resolution sweep (C5)
 # --------------------------------------------------------------------------- #
 
-AWAITER_RESOLUTION_DEFAULT_INTERVAL_S = 30.0
+AWAITER_RESOLUTION_DEFAULT_INTERVAL_S = 300.0
+AWAITER_RESOLUTION_RECOVERY_DELAY_S = 30.0
 AWAITER_RESOLUTION_DEFAULT_MAX_PER_PASS = 500
 AWAITER_RESOLUTION_DEFAULT_BACKOFF_S = 5.0
 
@@ -1411,13 +1413,20 @@ class AwaiterResolutionConfig:
 
 
 class AwaiterResolutionJob:
-    """Periodic re-drive for pending await rows whose target is terminal."""
+    """Re-drive pending await rows at boot, on close, and on recovery deadlines."""
 
     def __init__(
         self, ledger: Ledger, config: AwaiterResolutionConfig | None = None,
     ) -> None:
         self.ledger = ledger
         self.config = config or AwaiterResolutionConfig.from_env()
+        self._wake = CommitWake()
+        bind_wake = getattr(ledger.sessions, "set_awaiter_wake", None)
+        if callable(bind_wake):
+            bind_wake(self._wake.wake, self._schedule_recovery)
+
+    def _schedule_recovery(self) -> None:
+        self._wake.schedule_at(asyncio.get_running_loop().time() + AWAITER_RESOLUTION_RECOVERY_DELAY_S)
 
     async def sweep_once(self) -> dict[str, int]:
         return await self.ledger.sweep_awaited_unreported(
@@ -1426,15 +1435,17 @@ class AwaiterResolutionJob:
 
     async def run_forever(self) -> None:
         while True:
+            await self._wake.wait(self.config.interval_s)
             try:
-                await self.sweep_once()
+                result = await self.sweep_once()
+                if result["checked"] >= max(1, self.config.max_per_pass):
+                    self._schedule_recovery()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - recovery stays supervised
                 log.exception("awaiter resolution pass failed")
                 await asyncio.sleep(self.config.error_backoff_s)
-                continue
-            await asyncio.sleep(self.config.interval_s)
+                self._wake.wake()
 
 
 # --------------------------------------------------------------------------- #
@@ -2404,5 +2415,5 @@ class NudgeJob:
                 raise
             except Exception as exc:  # noqa: BLE001
                 failures += 1
-                delay = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** (failures - 1)))
+                delay = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** min(failures - 1, 1023)))
                 log.warning("nudge pass failed (%d): %s; retrying in %.0fs", failures, exc, delay)

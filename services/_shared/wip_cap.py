@@ -9,7 +9,7 @@ from typing import Any
 
 from .spec_reader import SpecReader
 from .tracking_lines import parse_tracking_line
-from .specs_service import SOURCE_READ_ERRORS, _resolve_specs_memory_root
+from .specs_service import SOURCE_READ_ERRORS, SpecResolutionUnavailable, _resolve_specs_memory_root
 
 INSTRUCTION = "Add to this spec's Tracking section: - wip_override: YYYY-MM-DD <authority-ref> — <reason>"
 _DATE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
@@ -73,7 +73,12 @@ def check_lead_spawn(root: str | Path | None, spec_id: str) -> dict[str, Any]:
     if policy is None:
         return result
     try:
-        reader = SpecReader(root)
+        try:
+            reader = SpecReader(root)
+        except SpecResolutionUnavailable as exc:
+            if exc.args != ('spec_identity_changed',):
+                raise
+            reader = SpecReader(root)
         _, candidate_folder, identity, candidate_text = reader.read(spec_id)
     except SOURCE_READ_ERRORS as exc:
         # The resolver can race an edit; an unreadable candidate must fail closed.

@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from boot_ready import approval_prompt_visible
 from machines import ssh_command, ssh_tmux_command
 from prockill import terminate_and_reap
 from sessions import VerbError
@@ -27,6 +28,15 @@ RECEIPT_TIMEOUT_S = 15.0
 POLL_INTERVAL_S = 0.1
 CAPTURE_LINES = "-200"
 NEEDLE_MAX = 24
+PROVIDER_PROMPT_WAITING = "provider_prompt_waiting"
+_PROMPT_WAITING_MESSAGE = "The seat is waiting on an approval prompt in its terminal"
+
+
+def approval_prompt_refusal(stream_id: str, path: str, phase: str) -> VerbError:
+    stream_hash = hashlib.sha256(stream_id.encode()).hexdigest()[:16]
+    log.info("%s stream_hash=%s path=%s phase=%s", PROVIDER_PROMPT_WAITING, stream_hash, path, phase)
+    detail = " and nothing was sent" if phase == "not_started" else ""
+    return VerbError(PROVIDER_PROMPT_WAITING, _PROMPT_WAITING_MESSAGE + detail, phase=phase)
 
 TRANSCRIPT_DIRS = ("/.claude/projects/", "/.codex/sessions/", "/.gemini/sessions/", "/.cursor/sessions/")
 #: A delayed-restart adoption means the brief was among the LAST things
@@ -182,16 +192,27 @@ def _stage_timeout(nbytes: int) -> float:
     return min(STAGE_TIMEOUT_CEILING_S, scaled)
 
 
-# The daemon's own assistant configuration. tmux takes its global environment
-# from the first client that starts the server and every pane inherits it, so
-# these must not travel with the daemon's local tmux calls.
+# tmux takes its global environment from the client that starts the server.
+# Keep daemon-only settings out of the environment inherited by its panes.
 _ASSISTANT_CONFIG_PREFIX = "PENTACLE_ASSISTANT_"
+_DAEMON_ENV_KEYS = (
+    "PENTACLE_DAEMON_PROGRESS_PATH",
+    "PENTACLE_DAEMON_INSTANCE_ID",
+    "PENTACLE_DAEMON_STDOUT_PATH",
+    "PENTACLE_DAEMON_STDERR_PATH",
+    "PENTACLE_DOT_TLS_PORT",
+    "PENTACLE_DOT_TLS_BINDS",
+    "PENTACLE_DOT_TLS_CERT",
+    "PENTACLE_DOT_TLS_KEY",
+)
 
 
 def _local_tmux_env() -> dict[str, str]:
-    """A copy of the daemon environment without its assistant configuration."""
-    return {key: value for key, value in os.environ.items()
-            if not key.startswith(_ASSISTANT_CONFIG_PREFIX)}
+    """Copy the environment without daemon-only settings."""
+    return {
+        key: value for key, value in os.environ.items()
+        if key not in _DAEMON_ENV_KEYS and not key.startswith(_ASSISTANT_CONFIG_PREFIX)
+    }
 
 
 class Tmux:
@@ -469,8 +490,8 @@ class Tmux:
 
     async def paste(self, name: str, text: str, *, reject_mode: bool = False) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
-        paste of the whole message, then Enter. No chunking, no readiness
-        gating, no stray control sequences. tmux 3.4 does not treat `-` as a
+        paste of the whole message, then Enter unless an approval menu is focused.
+        No chunking or stray control sequences. tmux 3.4 does not treat `-` as a
         portable stdin path for `load-buffer`, so stage one private local or
         remote file and load that path instead."""
         assert_injectable(text)  # the one chokepoint every injection passes
@@ -513,6 +534,13 @@ class Tmux:
                     "pane_mode_active", "pane mode changed after compaction paste",
                     phase=phase,
                 )
+            try:
+                pane = await self.capture_checked(name)
+            except VerbError as exc:
+                log.warning("pre_enter_capture_failed code=%s", exc.code)
+                pane = ""
+            if approval_prompt_visible(pane):
+                raise VerbError(PROVIDER_PROMPT_WAITING, _PROMPT_WAITING_MESSAGE, phase=phase)
             phase = "enter_failed"
             rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
             if rc != 0:

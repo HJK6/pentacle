@@ -265,7 +265,7 @@ async def test_report_retries_changed_referenced_verdict_without_stale_success()
 
 
 @pytest.mark.asyncio
-async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(tmp_path):
+async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(tmp_path, monkeypatch):
     for name in ['one', 'two', 'three']:
         path = tmp_path / f'work/in_progress/fixture__{name}/spec.md'; path.parent.mkdir(parents=True)
         path.write_text(f'---\nid: spec_fixture__{name}\n---\n')
@@ -273,19 +273,19 @@ async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(t
     store = Store(':memory:'); store.start()
     entered, release = threading.Event(), threading.Event()
     calls = []
-    original = subject.spec_resolution_snapshot
-    def capture():
+    original = subject._strict_capture
+    def capture(*, admission):
         calls.append(1)
         if len(calls) == 1:
             entered.set(); assert release.wait(5)
-        return original()
-    subject.spec_resolution_snapshot = capture
+        return original(admission=admission)
+    monkeypatch.setattr(subject, '_strict_capture', capture)
     try:
         sessions = Sessions(store, local_host='fixture')
         await sessions.open('fixture', 'lead', spec_id='spec_fixture__one')
         verbs = UIVerbs(store, sessions, SpawnCtl(store, sessions, tmux=object(), specs=subject), specs=subject)
         task = asyncio.create_task(verbs.session_spec_update({'action':'attach', 'host':'fixture', 'session_name':'lead', 'spec_id':'fixture__two'}))
-        await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, 2)
         await store.update_session('fixture', 'lead', spec_ids=['spec_fixture__one', 'spec_fixture__three'])
         release.set(); result = await task
         assert len(calls) == 2

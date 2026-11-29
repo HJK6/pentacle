@@ -34,8 +34,8 @@ def board(tmp_path):
     return tmp_path, target, other
 
 
-def during_scan(monkeypatch, target, mutate):
-    """Mutate exactly once after the early file is captured, then assert it ran."""
+def during_scan(monkeypatch, target, mutate, *, writes=1):
+    """Mutate after the early file is captured in each requested scan."""
     original_parse = specs_service._parse_identity_bytes
     original_iterdir = Path.iterdir
     applied = []
@@ -46,7 +46,7 @@ def during_scan(monkeypatch, target, mutate):
 
     def parsed(path, content):
         front = original_parse(path, content)
-        if path == target and not applied:
+        if path == target and len(applied) < writes:
             applied.append(True)
             mutate()
         return front
@@ -79,7 +79,7 @@ def test_unrelated_body_publication_keeps_checkpoint_valid(board, monkeypatch, m
     assert result["facts"]["ac_total"] == 1
 
 
-@pytest.mark.parametrize("consumer", ["reader", "wip"])
+@pytest.mark.parametrize("consumer", ["reader", "wip_recovers", "wip_refuses"])
 def test_default_reader_and_wip_still_seal_unrelated_bytes(board, monkeypatch, consumer):
     from _shared.wip_cap import check_lead_spawn
 
@@ -87,13 +87,48 @@ def test_default_reader_and_wip_still_seal_unrelated_bytes(board, monkeypatch, c
     (root / "work/wip_policy.json").write_text(json.dumps({
         "schema_version": 1, "cap": 3, "snapshot_at": "2026-10-26", "grandfather": {},
     }))
-    applied = during_scan(monkeypatch, target, lambda: other.write_text(OTHER + "Published.\n"))
+    writes = 2 if consumer == "wip_refuses" else 1
+    applied = during_scan(monkeypatch, target,
+                          lambda: other.write_text(other.read_text() + "Published.\n"), writes=writes)
     if consumer == "reader":
         with pytest.raises(ValueError, match="spec_identity_changed"):
             SpecReader(root)
+    elif consumer == "wip_recovers":
+        decision = check_lead_spawn(root, TARGET_ID)
+        assert decision["error_code"] is None, decision
+        assert decision["E_R"] == 2
     else:
-        assert check_lead_spawn(root, TARGET_ID)["error_code"] == "wip_spec_unreadable"
-    assert applied == [True]
+        decision = check_lead_spawn(root, TARGET_ID)
+        assert decision["error_code"] == "wip_spec_unreadable"
+        assert decision["message"] == f"wip_spec_unreadable: spec={TARGET_ID} exception=SpecResolutionUnavailable"
+    assert applied == [True] * writes
+
+
+@pytest.mark.parametrize("error,reason", [
+    (PermissionError, "fixture read denied"),
+    (specs_service.SpecResolutionUnavailable, "spec_identity_unavailable"),
+    (ValueError, "spec_identity_changed"),
+])
+def test_wip_other_scan_errors_are_not_retried(board, monkeypatch, error, reason):
+    from _shared import wip_cap
+
+    root, _target, _other = board
+    (root / "work/wip_policy.json").write_text(json.dumps({
+        "schema_version": 1, "cap": 3, "snapshot_at": "2026-10-26", "grandfather": {},
+    }))
+    scans = []
+
+    def fail_once(root):
+        scans.append(root)
+        if len(scans) == 1:
+            raise error(reason)
+        return SpecReader(root)
+
+    monkeypatch.setattr(wip_cap, "SpecReader", fail_once)
+    decision = wip_cap.check_lead_spawn(root, TARGET_ID)
+    assert decision["error_code"] == "wip_spec_unreadable"
+    assert decision["message"] == f"wip_spec_unreadable: spec={TARGET_ID} exception={error.__name__}"
+    assert scans == [root]
 
 
 @pytest.mark.parametrize("change", [

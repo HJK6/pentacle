@@ -411,6 +411,15 @@ class OutboundNoticeQueue:
         except Exception as exc:  # noqa: BLE001 - durable failure state below
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
+            if code == "provider_prompt_waiting":
+                action = "wait for the seat's terminal approval decision"
+                if exc.extra.get("phase") == "not_started":
+                    await self.store.fail_outbound_notice(
+                        str(row["notice_id"]), owner=self.owner, error=code,
+                        next_attempt_at=time.time() + NOTICE_INTERVAL_S, next_action=action, count_attempt=False,
+                    )
+                    return "retry"
+                return await self._retry(row, code, "retry evidence-only recipient readback", proof_pending=True)
             if code=="pool_notice_deferred":
                 await self.store.fail_outbound_notice(str(row['notice_id']),owner=self.owner,error=code,
                     next_attempt_at=time.time()+NOTICE_INTERVAL_S,next_action='wait for fresh autonomous evidence',count_attempt=False)
@@ -588,6 +597,6 @@ class OutboundNoticeQueue:
                 failures += 1
                 delay = min(
                     NOTICE_BACKOFF_MAX_S,
-                    NOTICE_BACKOFF_BASE_S * (2 ** max(0, failures - 1)),
+                    NOTICE_BACKOFF_BASE_S * (2 ** min(failures - 1, 1023)),
                 )
                 log.exception("outbound notice sweep failed; retrying in %.1fs", delay)
