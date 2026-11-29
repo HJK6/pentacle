@@ -120,7 +120,7 @@ python3 scripts/gate_env.py run --profile pentacle --workspace OWNED_ROOT --evid
 python3 scripts/gate_env.py run --profile pentacle --workspace OWNED_ROOT --evidence-dir EVIDENCE \
   --target web-gate --spec SPEC --series SERIES --purpose acceptance --attempt-manifest MANIFEST
 
-# Final daemon merge gate.
+# Final daemon merge gate. On a host that serves the live daemon it refuses without a window; run it on hosted CI or a peer.
 python3 scripts/gate_env.py run --profile pentacle --workspace OWNED_ROOT --evidence-dir EVIDENCE \
   --target v2-merge --spec SPEC --series SERIES --purpose acceptance --attempt-manifest MANIFEST
 

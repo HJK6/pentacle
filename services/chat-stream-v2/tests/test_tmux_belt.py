@@ -162,17 +162,23 @@ def test_resource_ledger_never_names_the_default_socket(monkeypatch):
     assert ledger._list_local_tmux_sessions() == set() and len(calls) == 1
 
 
-def _session(tmp_path, root, *, installed=True, python=sys.executable):
-    """An inner pytest session with the belt plugin, a temp HOME and, when installed, the host-local runtime config."""
-    config = tmp_path / "home/.config/pentacle-stream/runtime-checkout"
+def _session(tmp_path, root, *, installed=True, python=sys.executable, content=None, args=("test_ok.py",), window=""):
+    """An inner pytest session with the belt plugin and, when installed, the host-local runtime config.
+
+    The config sits in the account home, which the test-only override stands in for. HOME is a
+    separate scratch home, as gate wrappers set it, so a reader of HOME finds nothing."""
+    config = tmp_path / "account/.config/pentacle-stream/runtime-checkout"
     config.parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "home").mkdir(exist_ok=True)
     if installed:
-        config.write_text(f"# host-local\n{tmp_path / 'runtime'}\n")
+        config.write_text(f"# host-local\n{tmp_path / 'runtime'}\n" if content is None else content)
     root.mkdir(parents=True, exist_ok=True)
     (root / "test_ok.py").write_text("def test_ok():\n    pass\n")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
-    env.update(HOME=str(tmp_path / "home"), PYTHONPATH=str(REPO_ROOT / "services"))
-    return subprocess.run([str(python), "-m", "pytest", "-p", "_shared.tmux_belt", "-p", "no:cacheprovider", "-q", str(root / "test_ok.py")],
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_") and key != "PENTACLE_GATE_WINDOW"}
+    env.update(HOME=str(tmp_path / "home"), PENTACLE_TEST_ACCOUNT_HOME=str(tmp_path / "account"), PYTHONPATH=str(REPO_ROOT / "services"))
+    if window:
+        env["PENTACLE_GATE_WINDOW"] = window
+    return subprocess.run([str(python), "-m", "pytest", "-p", "_shared.tmux_belt", "-p", "no:cacheprovider", "-q", *args],
                           cwd=root, env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -195,3 +201,28 @@ def test_session_with_the_runtime_venv_is_refused_before_collection(tmp_path):
 def test_clone_with_the_shared_venv_or_no_config_runs(tmp_path, root, installed):
     result = _session(tmp_path, tmp_path / root, installed=installed)
     assert result.returncode == 0 and "1 passed" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("args, window, refused", [
+    ((), "", True), (("-k", "ok"), "", True),  # no test path: the whole tier
+    ((), "peer run", False), (("-n", "2"), "peer run", False),  # a window; xdist workers inherit it and are exempt
+    (("-n", "2", "test_ok.py"), "", False),
+])
+def test_session_with_no_test_path_needs_a_window_on_a_live_daemon_host(tmp_path, args, window, refused):
+    result = _session(tmp_path, tmp_path / "clone", args=args, window=window)
+    if refused:
+        assert result.returncode == 4 and "no test path" in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr
+    else:
+        assert result.returncode == 0 and "passed" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("content", ["", "# only a comment\n", "relative/runtime\n", "~/runtime\n", b"\xff\n", None])
+def test_config_that_names_no_absolute_path_refuses_naming_the_file(tmp_path, content):
+    config = tmp_path / "account/.config/pentacle-stream/runtime-checkout"
+    if content is None:
+        config.mkdir(parents=True)  # unreadable as a file
+    elif isinstance(content, bytes):
+        config.parent.mkdir(parents=True)
+        config.write_bytes(content)
+    result = _session(tmp_path, tmp_path / "clone", installed=isinstance(content, str), content=content)
+    assert result.returncode == 4 and str(config) in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr

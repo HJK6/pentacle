@@ -39,8 +39,6 @@ UNIT_SEPARATE_MARKERS = ("repin_exhaustive",)
 DEFAULT_TIMEOUTS = {"contract": 300.0, "unit": 18000.0, "smoke": 600.0, "soak": 7200.0}
 MERGE_TIERS = ("contract", "unit", "smoke")
 MERGE_BASE_TIMEOUT_S = 20.0
-# Host-local; present only on a host that serves the live daemon (the same file the test belt reads).
-LIVE_DAEMON_CONFIG = Path(".config") / "pentacle-stream" / "runtime-checkout"
 WINDOW_ENV = "PENTACLE_GATE_WINDOW"
 # Component bounds for the --deadline-seconds envelope. The reserve covers this
 # runner's own terminate (5s TERM, 20s final reap), reader drain (READER_JOIN_S), reap and evidence writes.
@@ -565,10 +563,17 @@ def main() -> int:
     old_handlers, ready = {}, False
     blocking_frozen = False
     try:
-        if args.gate in {"unit", "merge"} and not os.environ.get(WINDOW_ENV) and (Path.home() / LIVE_DAEMON_CONFIG).exists():
-            print(f"[v2-gate] pentacle test rule: on a live-daemon host the unit tier and the merge profile run on hosted CI or a peer; set {WINDOW_ENV}=<reason> for a deliberate run", file=sys.stderr)
-            results.append(_result("setup", code=2, passed=False, reason="live_daemon_host_needs_window"))
-            raise PreflightFailure
+        if args.gate in {"unit", "merge"} and not os.environ.get(WINDOW_ENV):
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # services/: the test belt owns the host-local config reader
+            from _shared.tmux_belt import runtime_checkout
+            try:
+                live = runtime_checkout()
+            except (OSError, ValueError) as error:
+                live = str(error)  # an unreadable or malformed config refuses, naming the file
+            if live:
+                print(f"[v2-gate] pentacle test rule: on a live-daemon host ({live}) the unit tier and the merge profile run on hosted CI or a peer; set {WINDOW_ENV}=<reason> for a deliberate run", file=sys.stderr)
+                results.append(_result("setup", code=2, passed=False, reason="live_daemon_host_needs_window"))
+                raise PreflightFailure
         # Qualify the child context before any selectors, tiers, or Git children.
         # The wrapper qualified its direct child. A nested invocation needs
         # fresh checks in its own HOME, tool path and socket directory.
