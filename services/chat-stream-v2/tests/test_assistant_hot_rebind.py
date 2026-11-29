@@ -629,3 +629,109 @@ def test_live_clear_returns_to_env_and_partial_durable_pair_fails_closed():
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def _move(request_id, revision, target, generation, **auth):
+    return {**_request(request_id, revision, target), "target_generation": generation,
+            **({"_auth_context": auth} if auth else {})}
+
+
+def test_bound_front_desk_cannot_rebind_or_clear_itself_but_may_undo_its_own_bind():
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        try:
+            a, c = await _seat(store, A), await _seat(store, C)
+            b = await _seat(store, B, handoff_from_stream_id=A)
+            composite = AssistantComposite(store, config=_config(a["session_generation"]))
+            await composite.load_binding()
+            refused = "assistant_rebind_unauthorized"
+            # The bound FD (env-bound A) can neither move nor clear its binding.
+            for msg in (_move("a-to-c", 0, C, c["session_generation"]),
+                        _move("a-to-a", 0, A, a["session_generation"]), _request("a-clear", 0, clear=True)):
+                with pytest.raises(ValueError, match=refused):
+                    await composite.rebind(msg, actor_stream_id=A)
+            # An ordinary verified seat and a stale FD generation are refused.
+            with pytest.raises(ValueError, match=refused):
+                await composite.rebind(_move("c-self", 0, C, c["session_generation"]), actor_stream_id=C)
+            with pytest.raises(ValueError, match="assistant_rebind_actor_generation_mismatch"):
+                await composite.rebind(_move("a-stale", 0, C, c["session_generation"], session_generation="old-gen"),
+                                       actor_stream_id=A)
+            # Managed handoff: the incoming successor binds itself with its proof.
+            moved = await composite.rebind(_move("b-handoff", 0, B, b["session_generation"]), actor_stream_id=B)
+            assert moved["new_binding"]["stream_id"] == B
+            # Now bound, B may not clear, move on, or undo to the wrong pair.
+            for msg in (_request("b-clear", 1, clear=True), _move("b-to-c", 1, C, c["session_generation"]),
+                        _move("b-to-a-stale", 1, A, "stale-generation")):
+                with pytest.raises(ValueError, match=refused):
+                    await composite.rebind(msg, actor_stream_id=B)
+            # The one exception: back to the exact pair it replaced (rollback).
+            undone = await composite.rebind(_move("b-undo", 1, A, a["session_generation"]), actor_stream_id=B)
+            assert (undone["new_binding"]["stream_id"], undone["new_binding"]["revision"]) == (A, 2)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_retired_front_desk_cannot_undo_or_clear():
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        try:
+            a = await _seat(store, A)
+            b = await _seat(store, B, handoff_from_stream_id=A)
+            composite = AssistantComposite(store, config=_config(a["session_generation"]))
+            await composite.load_binding()
+            await composite.rebind(_move("b-handoff", 0, B, b["session_generation"]), actor_stream_id=B)
+            # Emergency revoke retires B's generation and leaves the binding pinned to it
+            # (store_host_transfer.emergency_revoke); seed only that retirement row.
+            await store.submit(lambda conn: (conn.execute(
+                "INSERT INTO v2_host_transfer_retirements VALUES(?,?,?,?)",
+                (B, b["session_generation"], "fixture-revoke", 0.0)), conn.commit()))
+            for msg in (_move("retired-undo", 1, A, a["session_generation"]),
+                        _request("retired-clear", 1, clear=True)):
+                with pytest.raises(ValueError, match="assistant_rebind_unauthorized"):
+                    await composite.rebind(msg, actor_stream_id=B)
+            assert (await composite.binding())["stream_id"] == B
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("auth", [
+    {"operator_authenticated": True, "operator_principal": "operator:fixture"},
+    {"peer_loopback": True, "local_admin_verified": True},
+    {"service_authenticated": True, "service_actor": "service:fixture"},
+    {"scoped_principal": True, "scope_stream": CHAT, "credential_id": "fixture-scope"},
+    {"token_verified": True, "stream_id": C, "dot_principal": True},
+    {"token_verified": True, "stream_id": A},
+    {"token_verified": True, "stream_id": A, "operator_authenticated": True,
+     "operator_principal": "agent:" + A, "operator_authority_source": "stream_token"},
+], ids=["operator-connection", "local-admin", "service", "scoped", "dot", "fd-opt-in-unset", "fd-opt-in-set"])
+def test_rebind_verb_admits_no_principal_to_move_the_bound_front_desk(auth):
+    from main import assemble_server, assemble_sessions
+    from sessions import VerbError
+
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        server = None
+        try:
+            a, c = await _seat(store, A), await _seat(store, C)
+            composite = AssistantComposite(store, config=_config(a["session_generation"]))
+            await composite.load_binding()
+            server = assemble_server(host="127.0.0.1", port=0, store=store,
+                                     sessions=assemble_sessions(store, local_host="fixture-chat"),
+                                     local_host="fixture-chat")
+            server.assistant_composite = composite
+            context = {**auth, "session_generation": a["session_generation"]} if auth.get("stream_id") == A else auth
+            with pytest.raises(VerbError) as exc:
+                await server._on_assistant_rebind({**_move("principal", 0, C, c["session_generation"]),
+                                                   "_auth_context": context})
+            assert exc.value.code == "assistant_rebind_unauthorized"
+            assert (await composite.binding())["revision"] == 0
+        finally:
+            if server is not None:
+                await server.close()
+            store.stop()
+    asyncio.run(run())
