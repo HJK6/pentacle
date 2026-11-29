@@ -238,10 +238,11 @@ async function prototypes(ctx) {
 
 async function cardJourney(ctx) {
   for (const width of [1440, 1010, 702]) {
-    await open(ctx, '/next/', width);
+    await open(ctx, '/', width);
     await click(ctx, '[aria-label="Dashboards"]');
     await click(ctx, '.popover button[aria-label="Design"]');
     await homeReady(ctx);
+    await atPath(ctx, design);
     await check(ctx, 'Design occupies the dash card and lights the rail at ' + width,
       '!document.querySelector(".design-card").hidden && document.querySelector("[aria-label=Dashboards]").classList.contains("on") && !document.querySelector(".design-card .card-head") && document.querySelector(".design-menu").hidden');
     await click(ctx, '.design-card [aria-label="Full screen"]');
@@ -251,12 +252,12 @@ async function cardJourney(ctx) {
       await check(ctx, 'Design uses the surface token in ' + theme, 'getComputedStyle(document.querySelector(".design-card")).backgroundColor === getComputedStyle(document.documentElement).getPropertyValue("--surface").trim().replace(/#([0-9a-f]{6})/, (_, hex) => "rgb(" + hex.match(/../g).map(a=>parseInt(a,16)).join(", ") + ")")');
     }
     await click(ctx, '.design-card [aria-label="Close"]');
-    await atPath(ctx, '/next/');
+    await atPath(ctx, '/');
     await click(ctx, '[aria-label="Dashboards"]');
     await click(ctx, '.popover button[aria-label="Design"]');
     await homeReady(ctx);
     await click(ctx, '.design-card [aria-label="Close"]');
-    await atPath(ctx, '/next/');
+    await atPath(ctx, '/');
   }
 }
 
@@ -446,6 +447,13 @@ async function linkAddresses(ctx) {
     await check(ctx, 'canonical workspace address and shipped assets for ' + address,
       `!location.hash && !!window.cc && !!document.querySelector('link[href="/next/style.css"]') && performance.getEntriesByType("resource").some(x=>x.name.endsWith("/next/bundle.js"))`);
   }
+  const screenAddress = design + route + '/prototype';
+  await open(ctx, screenAddress);
+  await boardReady(ctx);
+  await ctx.session.send('Page.reload');
+  await wait(ctx, 'performance.getEntriesByType("navigation")[0]?.type === "reload"', 'Design screen reload');
+  await boardReady(ctx);
+  await atPath(ctx, screenAddress);
 }
 
 async function designServer(ctx, token = null) {
@@ -481,7 +489,7 @@ async function standalone(ctx) {
     const cookie = login.headers.get('set-cookie').split(';', 1)[0];
     const options = { redirect: 'manual', headers: { cookie } };
     const [shell, standalone] = await Promise.all([
-      fetch(token.origin + '/next/', options),
+      fetch(token.origin + '/', options),
       fetch(token.origin + embed + route + '/' + prototype, options),
     ]);
     ctx.report.ok('same valid token cookie opens normal Next and gets standalone 404', shell.status === 200 && standalone.status === 404);
@@ -619,7 +627,7 @@ async function pictureDesignSwitch(ctx) {
   const picture = '.picture-card:not([hidden])';
   const visibleDesign = '.design-card:not([hidden])';
   const mark = selector => `document.querySelector('${selector}').getAttribute('aria-pressed') === 'true'`;
-  await open(ctx, '/next/');
+  await open(ctx, '/');
   await seedDesignLinks(ctx, { includePicture: true });
   await wait(ctx, `document.querySelector('${thumbnail} img')?.naturalWidth > 0 &&
     document.querySelector('${preview} img')?.naturalWidth > 0`, 'ordinary and Design previews decoded');
@@ -634,7 +642,7 @@ async function pictureDesignSwitch(ctx) {
       ${mark(preview)} && !(${mark(thumbnail)}) && !document.querySelector('${picture}') &&
       !document.querySelector('.picture-image').hasAttribute('src')`);
   await click(ctx, thumbnail);
-  await atPath(ctx, '/next/');
+  await atPath(ctx, '/');
   await wait(ctx, `document.querySelector('${picture} .picture-image')?.naturalWidth > 0`, 'picture decoded after switching');
   await check(ctx, 'the picture takes the slot and clears the Design selection',
     `!document.querySelector('${visibleDesign}') && !(${mark(preview)}) && ${mark(thumbnail)}`);
@@ -647,7 +655,7 @@ async function pictureDesignSwitch(ctx) {
 async function designLinkJourney(ctx) {
   const preview = linkSelector(pinnedScreen);
   for (const width of [1440, 1010, 702]) {
-    await open(ctx, '/next/', width);
+    await open(ctx, '/', width);
     await seedDesignLinks(ctx);
     await wait(ctx, `document.querySelector('${preview} img')?.naturalWidth > 0`, 'recorded preview loaded');
     await check(ctx, `preview caption, titles and size at ${width} px`, `(() => {
@@ -674,7 +682,7 @@ async function designLinkJourney(ctx) {
   await click(ctx, preview);
   await atPath(ctx, pinnedScreen);
   await click(ctx, preview);
-  await atPath(ctx, '/next/');
+  await atPath(ctx, '/');
   await check(ctx, 'second click closes the exact target', 'document.querySelector(".design-card").hidden');
 
   await click(ctx, linkSelector(design + route + '/missing-screen'));
@@ -690,7 +698,7 @@ async function designLinkJourney(ctx) {
   await atPath(ctx, design);
   await homeReady(ctx);
   await click(ctx, linkSelector(design));
-  await atPath(ctx, '/next/');
+  await atPath(ctx, '/');
 
   await click(ctx, '.chats-button');
   await click(ctx, `.popover [data-stream-id="${linkChat}"]`);
@@ -717,7 +725,7 @@ async function designLinkJourney(ctx) {
 }
 
 async function designLinkPhone(ctx) {
-  await open(ctx, '/next/', 440);
+  await open(ctx, '/', 440);
   await seedDesignLinks(ctx);
   const selector = linkSelector(pinnedScreen);
   await wait(ctx, `document.querySelector('${selector} img')?.naturalWidth > 0`, 'phone Design preview');
@@ -737,7 +745,7 @@ async function designLinkPhone(ctx) {
     await ctx.session.send('Emulation.setTouchEmulationEnabled', { enabled: false });
   }
   await click(ctx, '.design-card [aria-label="Close"]');
-  await atPath(ctx, '/next/');
+  await atPath(ctx, '/');
   await check(ctx, 'closing Design restores the phone chat', '!document.querySelector(".pane").hidden');
 }
 

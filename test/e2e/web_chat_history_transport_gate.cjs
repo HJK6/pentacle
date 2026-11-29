@@ -95,7 +95,7 @@ async function run() {
     const debugPort = await getFreePort();
     browser = spawn(browserBinary, [...headlessChromeArgs(), '--no-sandbox',
       '--disable-gpu', '--window-size=1600,900', `--user-data-dir=${path.join(out, 'browser-profile')}`,
-      `--remote-debugging-port=${debugPort}`, web.url], { stdio: 'ignore' });
+      `--remote-debugging-port=${debugPort}`, new URL('/legacy/', web.url).href], { stdio: 'ignore' });
     page = await cdp.connect(debugPort, { timeoutMs: 15000 });
     await page.waitFor(`document.querySelector('.session-item[data-stream-id=${JSON.stringify(targetId)}]')`, { timeoutMs: 15000 });
     await page.click(`.session-item[data-stream-id="${targetId}"]`);
