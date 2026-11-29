@@ -27,6 +27,16 @@ version, raise the maximum, add a table row and its contract test, and add a
 CHANGELOG line in one PR. To drop one, raise the minimum, mark its row `dropped`,
 remove its contract test, and add a CHANGELOG line in one PR.
 
+Changes within version 2 are additive. Old daemons omit these fields, and old
+clients may ignore them:
+
+- `session_generation` on `request_stream_events` success frames
+  ([Event backfill](#event-backfill)), advertised by the snapshot capability
+  `history_session_generation: true`.
+- `summary_source_event` on session rows
+  ([Session message previews](#session-message-previews)), advertised by the
+  snapshot capability `summary_source_event: true`.
+
 ## Frame sizes and client allowance
 
 Inventory, lane and snapshot frames are complete replacements. Measurements as
@@ -103,6 +113,18 @@ ordinary events and cursor ordering are unchanged. This bound covers backfill,
 not live pushes or `inspect_stream` replies, and assumes valid bounded identity
 and request-envelope fields.
 
+Every `request_stream_events.chunk` and `request_stream_events.ok` carries
+`session_generation`: the lifecycle generation its events were read from. It is
+the same value as the session row's `session_generation` for that lifecycle,
+including on an empty or zero-limit reply. An authorized historical read
+(`generation`) is labelled with the generation actually read; a work-lane read
+without a recovered checkpoint reads, and is labelled with, the current
+lifecycle. The first page's read fixes the generation for the request. If a
+later page finds that the stream has moved to another lifecycle, the request
+ends with `request_stream_events.error` rather than a `complete` reply, so one
+request never mixes generations. Errors carry no generation, and the field is
+absent when no generation is known. It counts toward the 900 KiB frame budget.
+
 ## Session message previews
 
 `list_sessions`, summary-mode hello snapshots and `session.inventory` carry
@@ -112,6 +134,16 @@ status, system and sidechain events do not replace it. Registered USER message
 envelopes reuse their render policy: only `chat_prose` qualifies. Notice cards
 remain in the transcript. `last_event_at` still advances for other durable
 activity, so its timestamp can be newer than the preview message.
+
+The same rows carry `summary_source_event: {"daemon_seq": <positive integer>}`,
+the durable sequence of the event that supplied `last_text` and `last_kind`.
+Both come from one preview decision, including after the startup rebuild, and
+a new lifecycle clears all three. The member is absent when there is no preview
+or the selected event has no durable sequence; absent and null mean the same.
+The daemon never substitutes an older event. A client that restores a preview
+after discarding a message uses its own transcript and this sequence. A mobile
+summary client's compact rows omit the field, and its snapshot omits the
+`summary_source_event` capability.
 
 Visible messages are ordered by event timestamp, then durable `daemon_seq`.
 The assistant composite stream's rows reach the store without a provider ingest

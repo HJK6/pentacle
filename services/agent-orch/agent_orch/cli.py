@@ -3433,7 +3433,7 @@ def role_set(args: argparse.Namespace) -> int:
             role_set_once(
                 config, stream_id, role,
                 baseline_content=baseline_content,
-                timeout=float(getattr(args, "timeout", 30.0) or 30.0),
+                timeout=float(getattr(args, "timeout", 90.0) or 90.0),
             )
         )
     except TimeoutError:
@@ -6489,7 +6489,7 @@ def build_parser() -> argparse.ArgumentParser:
     role_set_parser = role_sub.add_parser("set")
     role_set_parser.add_argument("stream_id")
     role_set_parser.add_argument("role")
-    role_set_parser.add_argument("--timeout", type=float, default=30.0)
+    role_set_parser.add_argument("--timeout", type=float, default=90.0)
     role_set_parser.set_defaults(func=role_set)
     role_get_parser = role_sub.add_parser("get")
     role_get_parser.add_argument("stream_id")

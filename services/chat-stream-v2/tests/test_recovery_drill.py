@@ -90,7 +90,7 @@ def test_restore_public_rpc_reconnect_restart_once_only_and_teardown(tmp_path):
     assert result["rpc"]["lanes"] == result["restart_rpc"]["lanes"] == 1
     assert result["foreign_stale_refused"]
     assert result["binding_after"]["stream_id"] == recovery_drill.DRILL_STREAM
-    assert result["rebind_caller"] == "fixture-a:assistant"
+    assert result["rebind_caller"] == recovery_drill.DRILL_STREAM
     assert result["final_replies"] == 1 and result["external_dispatches"] == 0
     assert result["port_closed"] and result["state_dir_removed"] and not state.exists()
     encoded = json.dumps(result)

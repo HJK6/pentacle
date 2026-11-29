@@ -107,8 +107,10 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             assert len(sink.calls) == 1
             # Rebind the real binding store without a model or credential provisioning.
             binding = await composite.binding()
-            await store.rebind_assistant(env_binding=composite._env_binding(), actor_stream_id=first,
-                actor_generation=seats[first]["session_generation"], target_stream_id=second,
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, second, first)
+            await store.rebind_assistant(env_binding=composite._env_binding(), actor_stream_id=second,
+                actor_generation=seats[second]["session_generation"], target_stream_id=second,
                 target_generation=seats[second]["session_generation"], request_id="fixture-handoff",
                 expected_revision=binding["revision"], authorized_spec_ids=frozenset())
             await store.update_session(host, "desk-a", status="closed", pane_status="pane_dead")
