@@ -4,7 +4,8 @@ Usage: preimage_clone_pair.py <dest-folder> <daemon --db path>
 The live directory is the parent of the daemon's --db. clonefile(2) only (no copy fallback), same volume,
 destination outside the live directory and not yet existing, no -journal present, and lsof must prove no
 process holds any file. Reads no pages; prints a receipt with sizes and each header's page count only.
-A failure after the destination exists leaves a FAILED file there holding the STOP text.
+A failure after the destination exists leaves a FAILED file there holding the STOP text; success leaves
+receipt.json, so a directory with neither is incomplete.
 """
 import ctypes
 import json
@@ -74,7 +75,9 @@ def clone(live, dest, sources):
                                  "source_bytes": os.stat(src).st_size})
     for store in STORES:
         receipt["headers"][store] = header(dest / store)
-    print(json.dumps(receipt, indent=2))
+    text = json.dumps(receipt, indent=2)
+    (dest / "receipt.json").write_text(text + "\n")
+    print(text)
 
 
 main()

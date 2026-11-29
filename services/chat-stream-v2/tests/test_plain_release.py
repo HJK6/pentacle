@@ -158,6 +158,9 @@ if pathlib.Path(sys.argv[1]).name == 'preimage_clone_pair.py':
     if 'FIXTURE_CLONE_SLEEP' in os.environ:
         import time
         time.sleep(float(os.environ['FIXTURE_CLONE_SLEEP']))
+        data = json.loads(state.read_text())
+        data['calls'].append(['clone_done'])
+        state.write_text(json.dumps(data))
     if 'FIXTURE_CLONE_FAIL' in os.environ:
         sys.exit('STOP: sessions.db-journal present')
     pathlib.Path(sys.argv[2]).mkdir()
@@ -637,6 +640,7 @@ def test_preimage_old_pid_outliving_bootout_needs_a_human_without_clone(rig, tmp
 @pytest.mark.parametrize(("case", "reason"), [
     ("relative", "absolute path that does not exist"), ("exists", "absolute path that does not exist"),
     ("no_plist", "needs the launchd plist"), ("no_db", "names no absolute --db"),
+    ("db_name", "ending in sessions.db"), ("log_exists", "nor its .log"),
 ])
 def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason):
     env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
@@ -646,6 +650,11 @@ def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason)
         (tmp_path / "preimage").mkdir()
     elif case == "no_db":
         (Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist").write_bytes(plistlib.dumps(UNCONFIGURED))
+    elif case == "db_name":
+        (Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist").write_bytes(plistlib.dumps(
+            {**UNCONFIGURED, "ProgramArguments": ["daemon", "--db", str(tmp_path / "state/other.db")]}))
+    elif case == "log_exists":
+        (tmp_path / "preimage.log").write_text("earlier attempt\n")
     else:
         (Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist").unlink()
     result = invoke(env, shas["target"], "--dry-run")
@@ -659,28 +668,71 @@ def test_preimage_clone_takes_the_plist_db_directory(rig, tmp_path):
     assert json.loads(state.read_text())["clone_db"] == [str(tmp_path / "state/sessions.db")]
 
 
-def test_preimage_signal_after_bootout_starts_prior(rig, tmp_path):
-    import signal
+def wait_for_call(state, call, proc):
     import time
+
+    deadline = time.monotonic() + 15
+    while call not in json.loads(state.read_text()).get("calls", []):
+        assert time.monotonic() < deadline and proc.poll() is None
+        time.sleep(0.05)
+
+
+def test_preimage_term_during_clone_lets_it_finish_then_starts_prior(rig, tmp_path):
+    import signal
 
     env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
     env["FIXTURE_CLONE_SLEEP"] = "3"
     proc = subprocess.Popen([str(DEPLOY / "plain_release.sh"), shas["target"]], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    deadline = time.monotonic() + 15
-    while ["clone", str(tmp_path / "preimage")] not in json.loads(state.read_text()).get("calls", []):
-        assert time.monotonic() < deadline and proc.poll() is None
-        time.sleep(0.05)
+    wait_for_call(state, calls["clone"], proc)
     proc.send_signal(signal.SIGTERM)
     out, err = proc.communicate(timeout=30)
     assert proc.returncode == 4 and "PRIOR RESTORED" in out, (out, err)
     assert git(rt, "rev-parse", "HEAD") == shas["prior"]
     observed = json.loads(state.read_text())
-    assert observed["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"]]
+    assert observed["calls"] == [calls["bootout"], calls["clone"], ["clone_done"], calls["bootstrap"]]
     assert observed["restarts"] == [shas["prior"]] and observed["serving"] == shas["prior"]
     record = only_record(records)
     assert record["outcome"] == "put_back" and record["new_pid"] == 101
+    assert record["preimage"]["dest"] == str(tmp_path / "preimage")
     assert record["preimage_recovery"] == "exit 130 after bootout; prior bootstrapped and serving"
+
+
+def test_preimage_ctrl_c_through_the_helper_waits_for_the_recovery(rig, tmp_path):
+    import signal
+
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    env.update({"FIXTURE_CLONE_SLEEP": "3", "PYTHONPATH": str(DEPLOY.parent)})
+    driver = ("import sys, types\nfrom deploy import helper_release as helper\n"
+              "sys.exit(helper.plain(types.SimpleNamespace(target=sys.argv[1])))")
+    proc = subprocess.Popen([sys.executable, "-c", driver, shas["target"]], env=env, start_new_session=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for_call(state, calls["clone"], proc)
+    os.killpg(proc.pid, signal.SIGINT)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 4 and "interrupt: waiting for plain release" in out, (out, err)
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"][-1] == calls["bootstrap"] and observed["serving"] == shas["prior"]
+    record = only_record(records)
+    assert record["outcome"] == "put_back"
+    assert record["preimage_recovery"] == "exit 130 after bootout; prior bootstrapped and serving"
+
+
+def test_preimage_signal_while_old_pid_lingers_checks_out_prior(rig, tmp_path):
+    import signal
+
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    change(state, mode="linger")
+    proc = subprocess.Popen([str(DEPLOY / "plain_release.sh"), shas["target"]], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for_call(state, calls["bootout"], proc)
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 5 and "NEEDS A HUMAN" in out, (out, err)
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    assert json.loads(state.read_text())["calls"] == [calls["bootout"]]
+    assert "prior checked out, nothing started" in only_record(records)["preimage_recovery"]
 
 
 def test_preimage_job_still_loaded_after_bootout_starts_prior_and_refuses(rig, tmp_path):
@@ -747,6 +799,7 @@ def test_preimage_clone_pair_guards(tmp_path):
     done = run(tmp_path / "first")
     assert done.returncode == 0, done
     receipt = json.loads(done.stdout)
+    assert json.loads((tmp_path / "first/receipt.json").read_text()) == receipt
     assert receipt["live_dir"] == str(live.resolve())
     assert [f["name"] for f in receipt["files"]] == ["sessions.db", "sessions_archive.db"]
     assert receipt["headers"]["sessions.db"]["page_count"] >= 1

@@ -29,14 +29,15 @@ WAIT_S=90
 PREIMAGE_DIR=${PENTACLE_RELEASE_PREIMAGE_DIR:-}
 PLIST=$HOME/Library/LaunchAgents/$UNIT.plist
 if [[ -n "$PREIMAGE_DIR" ]]; then
-  [[ "$PREIMAGE_DIR" == /* && ! -e "$PREIMAGE_DIR" && ! -L "$PREIMAGE_DIR" ]] ||
-    refuse "preimage dir must be an absolute path that does not exist yet"
+  [[ "$PREIMAGE_DIR" == /* && ! -e "$PREIMAGE_DIR" && ! -L "$PREIMAGE_DIR" && ! -e "$PREIMAGE_DIR.log" ]] ||
+    refuse "preimage dir must be an absolute path that does not exist yet, nor its .log"
   [[ -f "$PLIST" ]] || refuse "preimage release needs the launchd plist $PLIST"
   PREIMAGE_DB=$("$PY" -c '
 import pathlib, plistlib, sys
 argv = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())["ProgramArguments"]
 print(argv[argv.index("--db") + 1])
-' "$PLIST" 2>/dev/null) && [[ "$PREIMAGE_DB" == /* ]] || refuse "the launchd plist names no absolute --db"
+' "$PLIST" 2>/dev/null) && [[ "$PREIMAGE_DB" == /* && ${PREIMAGE_DB:t} == sessions.db ]] ||
+    refuse "the launchd plist names no absolute --db ending in sessions.db"
 fi
 
 pid_of() { launchctl print "$LABEL" 2>/dev/null | awk '$1=="pid" && $3 ~ /^[1-9][0-9]*$/ {print $3; exit}'; }
@@ -125,7 +126,8 @@ finish() {
       "$PY" "$SCRIPT_DIR/helper_release.py" restore-policy --work "$PUTBACK_WORK" || policy_ok=
     fi
     if ! old_pid_gone; then
-      PREIMAGE_RECOVERY="exit $code after bootout; old pid $OLD_PID still running, nothing started" recovered=5
+      git -C "$RT" checkout -q --detach "$PRIOR" || say "could not check out prior"
+      PREIMAGE_RECOVERY="exit $code after bootout; old pid $OLD_PID still running, prior checked out, nothing started" recovered=5
     elif start_prior; then
       NEW_PID=$(pid_of)
       SERVING_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -177,6 +179,8 @@ except (OSError, ValueError, AttributeError, KeyError): pass
   [[ -n "$STOP_TIME" && -z "$NEW_PID" ]] && NEW_PID=$(pid_of)
   if [[ -n "${PENTACLE_RELEASE_RECORD_DIR:-}" ]]; then
     local -a preimage=()
+    # A signal during the clone exits before PREIMAGE_OUT is read; the log still holds the result.
+    [[ -n "$PREIMAGE_DIR" && -z "$PREIMAGE_OUT" && -f "$PREIMAGE_DIR.log" ]] && PREIMAGE_OUT=$(<"$PREIMAGE_DIR.log")
     [[ -n "$PREIMAGE_DIR" ]] && preimage=("$PREIMAGE_DIR" "$PREIMAGE_RC" "$PREIMAGE_OUT" "$PREIMAGE_RECOVERY")
     "$PY" -c '
 import json, os, pathlib, sys, tempfile
@@ -235,7 +239,10 @@ else
   if launchctl print "$LABEL" >/dev/null 2>&1; then
     PREIMAGE_RC=1 PREIMAGE_OUT="STOP: $UNIT is still loaded after bootout"
   else
-    PREIMAGE_OUT=$("$PY" "$SCRIPT_DIR/preimage_clone_pair.py" "$PREIMAGE_DIR" "$PREIMAGE_DB" 2>&1); PREIMAGE_RC=$?
+    # A plain foreground command: zsh runs the signal trap only after the clone has returned.
+    "$PY" "$SCRIPT_DIR/preimage_clone_pair.py" "$PREIMAGE_DIR" "$PREIMAGE_DB" >"$PREIMAGE_DIR.log" 2>&1
+    PREIMAGE_RC=$?
+    PREIMAGE_OUT=$(<"$PREIMAGE_DIR.log")
   fi
   if (( PREIMAGE_RC != 0 )); then
     say "preimage clone failed (rc=$PREIMAGE_RC): $PREIMAGE_OUT; starting $PRIOR again"
