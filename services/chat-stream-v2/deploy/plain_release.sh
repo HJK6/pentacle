@@ -32,6 +32,11 @@ if [[ -n "$PREIMAGE_DIR" ]]; then
   [[ "$PREIMAGE_DIR" == /* && ! -e "$PREIMAGE_DIR" && ! -L "$PREIMAGE_DIR" ]] ||
     refuse "preimage dir must be an absolute path that does not exist yet"
   [[ -f "$PLIST" ]] || refuse "preimage release needs the launchd plist $PLIST"
+  PREIMAGE_DB=$("$PY" -c '
+import pathlib, plistlib, sys
+argv = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())["ProgramArguments"]
+print(argv[argv.index("--db") + 1])
+' "$PLIST" 2>/dev/null) && [[ "$PREIMAGE_DB" == /* ]] || refuse "the launchd plist names no absolute --db"
 fi
 
 pid_of() { launchctl print "$LABEL" 2>/dev/null | awk '$1=="pid" && $3 ~ /^[1-9][0-9]*$/ {print $3; exit}'; }
@@ -46,6 +51,22 @@ wait_for() {
     sleep 1
   done
   return 1
+}
+# Preimage path only: bounded wait for the old pid to exit after bootout.
+old_pid_gone() {
+  local i
+  for i in {1..60}; do ps -p "$OLD_PID" >/dev/null 2>&1 || return 0; sleep 0.5; done
+  ! ps -p "$OLD_PID" >/dev/null 2>&1
+}
+# Preimage path only: check out the prior and start it, whether or not the job is still loaded.
+start_prior() {
+  git -C "$RT" checkout -q --detach "$PRIOR" || return 1
+  if launchctl print "$LABEL" >/dev/null 2>&1; then
+    launchctl kickstart -k "$LABEL" || say "kickstart returned nonzero; checking what serves"
+  else
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" || say "bootstrap returned nonzero; checking what serves"
+  fi
+  wait_for "$PRIOR" "$OLD_PID"
 }
 
 PRIOR=$(git -C "$RT" rev-parse --verify HEAD) || refuse "runtime checkout unreadable"
@@ -90,10 +111,36 @@ fi
 
 PREFLIGHT=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
 STOP_TIME= SERVING_TIME= NEW_PID= BOOT_ID= PROBE_VERDICT=skipped PROBE_PID= PROBE_FILE= PROBE_WAIT_S=
-PREIMAGE_RC= PREIMAGE_OUT=
+PREIMAGE_RC= PREIMAGE_OUT= PREIMAGE_RECOVERY= BOOTED_OUT=
 finish() {
   local code=$? outcome
   trap - EXIT
+  local recovered=
+  if [[ -n "$BOOTED_OUT" ]] && ! launchctl print "$LABEL" >/dev/null 2>&1; then
+    # Never leave the daemon down: a signal or a failed step after bootout left no job loaded.
+    trap '' INT TERM HUP
+    say "exit $code left $UNIT unloaded after bootout; starting $PRIOR"
+    local policy_ok=1
+    if [[ -n "$PUTBACK_WORK" ]]; then
+      "$PY" "$SCRIPT_DIR/helper_release.py" restore-policy --work "$PUTBACK_WORK" || policy_ok=
+    fi
+    if ! old_pid_gone; then
+      PREIMAGE_RECOVERY="exit $code after bootout; old pid $OLD_PID still running, nothing started" recovered=5
+    elif start_prior; then
+      NEW_PID=$(pid_of)
+      SERVING_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+      PREIMAGE_RECOVERY="exit $code after bootout; prior bootstrapped and serving"
+      say "PRIOR RESTORED: pid $NEW_PID serves $PRIOR after exit $code"
+      (( code == 130 )) && recovered=4
+    else
+      PREIMAGE_RECOVERY="exit $code after bootout; prior did not come back" recovered=5
+    fi
+    if [[ -z "$policy_ok" ]]; then
+      PREIMAGE_RECOVERY+="; policy restore failed" recovered=5
+    fi
+    (( recovered == 5 )) && say "NEEDS A HUMAN: $PREIMAGE_RECOVERY (serving='$(serving)', pid='$(pid_of)')"
+    trap 'exit 130' INT TERM HUP
+  fi
   if [[ -n "$PROBE_PID" ]]; then
     (( code == 130 )) && kill "$PROBE_PID" 2>/dev/null
     wait "$PROBE_PID"; local probe_run=$?
@@ -112,6 +159,7 @@ finish() {
       (( code == 0 )) && code=6
     fi
   fi
+  [[ -n "$recovered" ]] && code=$recovered
   case $code in 0|6) outcome=released;; 2) outcome=refused;; 4) outcome=put_back;; *) outcome=needs_human;; esac
   if [[ -n "$NEW_PID" ]]; then
   BOOT_ID=$(launchctl print "$LABEL" | "$PY" -c '
@@ -129,7 +177,7 @@ except (OSError, ValueError, AttributeError, KeyError): pass
   [[ -n "$STOP_TIME" && -z "$NEW_PID" ]] && NEW_PID=$(pid_of)
   if [[ -n "${PENTACLE_RELEASE_RECORD_DIR:-}" ]]; then
     local -a preimage=()
-    [[ -n "$PREIMAGE_DIR" ]] && preimage=("$PREIMAGE_DIR" "$PREIMAGE_RC" "$PREIMAGE_OUT")
+    [[ -n "$PREIMAGE_DIR" ]] && preimage=("$PREIMAGE_DIR" "$PREIMAGE_RC" "$PREIMAGE_OUT" "$PREIMAGE_RECOVERY")
     "$PY" -c '
 import json, os, pathlib, sys, tempfile
 keys = ("target", "prior", "outcome", "exit_code", "preflight", "stop", "serving", "old_pid", "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s")
@@ -138,12 +186,13 @@ for i in (3, 7, 8, 12): values[i] = int(values[i]) if values[i] is not None else
 path = pathlib.Path(sys.argv[1]) / (values[4] + "-" + values[0][:12] + ".json")
 record = dict(zip(keys, values))
 if len(sys.argv) > 15:
-    directory, rc, output = sys.argv[15:]
+    directory, rc, output, recovery = sys.argv[15:]
     try:
         receipt = json.loads(output)
     except ValueError:
         receipt = output or None
-    record.update(preimage_dir=directory, preimage_rc=int(rc) if rc else None, preimage=receipt)
+    record.update(preimage_dir=directory, preimage_rc=int(rc) if rc else None, preimage=receipt,
+                  preimage_recovery=recovery or None)
 with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
     json.dump(record, f, indent=2); f.write("\n")
 os.replace(f.name, path)
@@ -175,23 +224,26 @@ STOP_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
 if [[ -z "$PREIMAGE_DIR" ]]; then
 launchctl kickstart -k "$LABEL" || say "kickstart returned nonzero; checking what serves"
 else
+  BOOTED_OUT=1
   launchctl bootout "$LABEL" || say "bootout returned nonzero; checking the old pid"
-  for i in {1..60}; do ps -p "$OLD_PID" >/dev/null 2>&1 || break; sleep 0.5; done
-  if ps -p "$OLD_PID" >/dev/null 2>&1; then
+  if ! old_pid_gone; then
+    # Starting another daemon beside the old process would share the DB.
+    BOOTED_OUT=
     git -C "$RT" checkout -q --detach "$PRIOR" || human "old pid $OLD_PID outlived bootout and could not check out prior"
     human "old pid $OLD_PID still running after bootout; prior checked out, nothing started"
   fi
-  PREIMAGE_OUT=$("$PY" "$SCRIPT_DIR/preimage_clone_pair.py" "$PREIMAGE_DIR" 2>&1); PREIMAGE_RC=$?
+  if launchctl print "$LABEL" >/dev/null 2>&1; then
+    PREIMAGE_RC=1 PREIMAGE_OUT="STOP: $UNIT is still loaded after bootout"
+  else
+    PREIMAGE_OUT=$("$PY" "$SCRIPT_DIR/preimage_clone_pair.py" "$PREIMAGE_DIR" "$PREIMAGE_DB" 2>&1); PREIMAGE_RC=$?
+  fi
   if (( PREIMAGE_RC != 0 )); then
     say "preimage clone failed (rc=$PREIMAGE_RC): $PREIMAGE_OUT; starting $PRIOR again"
-    if [[ -n "$PUTBACK_WORK" ]]; then
-      "$PY" "$SCRIPT_DIR/helper_release.py" restore-policy --work "$PUTBACK_WORK" ||
-        human "pre-putback step failed"
+    if [[ -n "$PUTBACK_WORK" ]] && ! "$PY" "$SCRIPT_DIR/helper_release.py" restore-policy --work "$PUTBACK_WORK"; then
+      start_prior || say "prior is not serving either (serving='$(serving)', pid='$(pid_of)')"
+      human "pre-putback step failed; $PRIOR was started under the candidate policy"
     fi
-    git -C "$RT" checkout -q --detach "$PRIOR" || human "clone failed and could not check out prior"
-    launchctl bootstrap "gui/$(id -u)" "$PLIST" || say "bootstrap returned nonzero; checking what serves"
-    wait_for "$PRIOR" "$OLD_PID" ||
-      human "clone failed and prior is not serving (serving='$(serving)', pid='$(pid_of)')"
+    start_prior || human "clone failed and prior is not serving (serving='$(serving)', pid='$(pid_of)')"
     NEW_PID=$(pid_of)
     SERVING_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
     refuse "preimage clone failed; pid $NEW_PID serves $PRIOR again, release stopped"

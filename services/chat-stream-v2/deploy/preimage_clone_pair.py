@@ -1,9 +1,10 @@
 """DB preimage by APFS clonefile of both stores while the daemon is stopped.
 
-Usage: preimage_clone_pair.py <dest-folder>
-clonefile(2) only (no copy fallback), same volume, destination outside the live directory and not yet
-existing, no -journal present, and lsof must prove no process holds any file. Reads no pages; prints a
-receipt with sizes and each header's page count only.
+Usage: preimage_clone_pair.py <dest-folder> <daemon --db path>
+The live directory is the parent of the daemon's --db. clonefile(2) only (no copy fallback), same volume,
+destination outside the live directory and not yet existing, no -journal present, and lsof must prove no
+process holds any file. Reads no pages; prints a receipt with sizes and each header's page count only.
+A failure after the destination exists leaves a FAILED file there holding the STOP text.
 """
 import ctypes
 import json
@@ -12,7 +13,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-LIVE = Path.home() / ".local/share/pentacle-stream"
 STORES = ("sessions.db", "sessions_archive.db")
 LIBC = ctypes.CDLL("libc.dylib", use_errno=True)
 
@@ -32,24 +32,40 @@ def header(path):
 
 
 def main():
+    if len(sys.argv) != 3:
+        fail("usage: preimage_clone_pair.py <dest-folder> <daemon --db path>")
+    db = Path(sys.argv[2])
+    if not db.is_absolute() or db.name != STORES[0]:
+        fail(f"--db must be an absolute path to {STORES[0]}")
+    live = db.parent.resolve()
     dest = Path(sys.argv[1]).absolute()
-    if dest == LIVE or LIVE in dest.parents:
+    dest = dest.parent.resolve() / dest.name
+    if dest == live or live in dest.parents:
         fail("destination is inside the live directory")
     sources = []
     for store in STORES:
-        if not (LIVE / store).exists():
+        if not (live / store).exists():
             fail(f"{store} missing")
-        if (LIVE / f"{store}-journal").exists():
+        if (live / f"{store}-journal").exists():
             fail(f"{store}-journal present")
-        sources += [LIVE / n for n in (store, f"{store}-wal", f"{store}-shm") if (LIVE / n).exists()]
+        sources += [live / n for n in (store, f"{store}-wal", f"{store}-shm") if (live / n).exists()]
     proc = subprocess.run(["/usr/sbin/lsof", "-t", "--", *map(str, sources)],
                           capture_output=True, text=True, timeout=30)
     if not (proc.returncode == 1 and not proc.stdout.strip() and not proc.stderr.strip()):
         fail(f"not quiescent (rc={proc.returncode}, pids={proc.stdout.split()}, err={proc.stderr.strip()[:120]!r})")
     dest.mkdir(parents=True, exist_ok=False)
-    if os.stat(dest).st_dev != os.stat(LIVE).st_dev:
+    try:
+        clone(live, dest, sources)
+    except BaseException as exc:
+        message = str(exc) if isinstance(exc, SystemExit) else f"STOP: {type(exc).__name__}: {exc}"
+        (dest / "FAILED").write_text(message + "\n")
+        raise
+
+
+def clone(live, dest, sources):
+    if os.stat(dest).st_dev != os.stat(live).st_dev:
         fail("destination is on a different volume")
-    receipt = {"live_dir": str(LIVE), "dest": str(dest), "files": [], "headers": {}}
+    receipt = {"live_dir": str(live), "dest": str(dest), "files": [], "headers": {}}
     for src in sources:
         target = dest / src.name
         if LIBC.clonefile(str(src).encode(), str(target).encode(), 0) != 0:

@@ -96,7 +96,8 @@ if sys.argv[1] == 'print':
 data.setdefault('calls', []).append(sys.argv[1:])
 if sys.argv[1] == 'bootout':
     assert sys.argv[2:] == [label] and data.get('loaded', True)
-    data['loaded'] = False
+    # linger: the old process outlives bootout; stays_loaded: bootout fails and the job stays loaded.
+    data['loaded'] = data['mode'] == 'stays_loaded'
     if data['mode'] != 'linger':
         data['pid'] = None
     starts = False
@@ -124,7 +125,7 @@ if starts:
         data['serving'] = sha
     pathlib.Path(os.environ['FIXTURE_LOG']).write_text('generation=' + json.dumps({'pid': data['pid'], 'start': 'Fri Nov 27 08:00:00 2026', 'boot_uuid': '12345678-1234-4234-8234-123456789abc'}, separators=(',', ':')) + ' chat_streamd_v2 listening on fixture\\n')
 state.write_text(json.dumps(data))
-sys.exit(0 if starts or sys.argv[1] == 'bootout' else 5)
+sys.exit(0 if starts or (sys.argv[1] == 'bootout' and not data['loaded']) else 5)
 ''')
     executable(bins / "ps", common + '''
 assert sys.argv[1] == '-p'
@@ -152,7 +153,11 @@ if pathlib.Path(sys.argv[1]).name == 'restart_probe.py':
 if pathlib.Path(sys.argv[1]).name == 'preimage_clone_pair.py':
     assert data['pid'] is None and not data.get('loaded', True), 'clone while the daemon runs'
     data.setdefault('calls', []).append(['clone', sys.argv[2]])
+    data['clone_db'] = sys.argv[3:]
     state.write_text(json.dumps(data))
+    if 'FIXTURE_CLONE_SLEEP' in os.environ:
+        import time
+        time.sleep(float(os.environ['FIXTURE_CLONE_SLEEP']))
     if 'FIXTURE_CLONE_FAIL' in os.environ:
         sys.exit('STOP: sessions.db-journal present')
     pathlib.Path(sys.argv[2]).mkdir()
@@ -541,7 +546,7 @@ def preimage_rig(rig, tmp_path):
     env, rt, state, shas = rig
     plist = Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist"
     plist.parent.mkdir(parents=True)
-    plist.write_bytes(plistlib.dumps(UNCONFIGURED))
+    plist.write_bytes(plistlib.dumps({**UNCONFIGURED, "ProgramArguments": ["daemon", "--db", str(tmp_path / "state/sessions.db")]}))
     records = tmp_path / "records"
     records.mkdir()
     env.update({PREFIX + "PREIMAGE_DIR": str(tmp_path / "preimage"), PREFIX + "RECORD_DIR": str(records)})
@@ -582,7 +587,8 @@ def test_preimage_release_stops_once_clones_then_bootstraps(rig, tmp_path):
     assert observed["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"]]
     assert observed["restarts"] == [shas["target"]] and observed["serving"] == shas["target"]
     record = only_record(records)
-    assert list(record) == RECORD_KEYS + ["preimage_dir", "preimage_rc", "preimage"]
+    assert list(record) == RECORD_KEYS + ["preimage_dir", "preimage_rc", "preimage", "preimage_recovery"]
+    assert record["preimage_recovery"] is None
     assert record["outcome"] == "released" and record["new_pid"] == 101
     assert record["preimage_dir"] == str(tmp_path / "preimage") and record["preimage_rc"] == 0
     assert record["preimage"]["dest"] == str(tmp_path / "preimage")
@@ -630,7 +636,7 @@ def test_preimage_old_pid_outliving_bootout_needs_a_human_without_clone(rig, tmp
 
 @pytest.mark.parametrize(("case", "reason"), [
     ("relative", "absolute path that does not exist"), ("exists", "absolute path that does not exist"),
-    ("no_plist", "needs the launchd plist"),
+    ("no_plist", "needs the launchd plist"), ("no_db", "names no absolute --db"),
 ])
 def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason):
     env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
@@ -638,6 +644,8 @@ def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason)
         env[PREFIX + "PREIMAGE_DIR"] = "preimage"
     elif case == "exists":
         (tmp_path / "preimage").mkdir()
+    elif case == "no_db":
+        (Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist").write_bytes(plistlib.dumps(UNCONFIGURED))
     else:
         (Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist").unlink()
     result = invoke(env, shas["target"], "--dry-run")
@@ -645,26 +653,117 @@ def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason)
     clean_prior(rt, state, shas["prior"])
 
 
+def test_preimage_clone_takes_the_plist_db_directory(rig, tmp_path):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    assert invoke(env, shas["target"]).returncode == 0
+    assert json.loads(state.read_text())["clone_db"] == [str(tmp_path / "state/sessions.db")]
+
+
+def test_preimage_signal_after_bootout_starts_prior(rig, tmp_path):
+    import signal
+    import time
+
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    env["FIXTURE_CLONE_SLEEP"] = "3"
+    proc = subprocess.Popen([str(DEPLOY / "plain_release.sh"), shas["target"]], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 15
+    while ["clone", str(tmp_path / "preimage")] not in json.loads(state.read_text()).get("calls", []):
+        assert time.monotonic() < deadline and proc.poll() is None
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 4 and "PRIOR RESTORED" in out, (out, err)
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"]]
+    assert observed["restarts"] == [shas["prior"]] and observed["serving"] == shas["prior"]
+    record = only_record(records)
+    assert record["outcome"] == "put_back" and record["new_pid"] == 101
+    assert record["preimage_recovery"] == "exit 130 after bootout; prior bootstrapped and serving"
+
+
+def test_preimage_job_still_loaded_after_bootout_starts_prior_and_refuses(rig, tmp_path):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    change(state, mode="stays_loaded")
+    result = invoke(env, shas["target"])
+    assert result.returncode == 2 and "REFUSED: preimage clone failed" in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [calls["bootout"], calls["kickstart"]]
+    assert observed["restarts"] == [shas["prior"]] and observed["serving"] == shas["prior"]
+    record = only_record(records)
+    assert record["preimage_rc"] == 1 and "still loaded after bootout" in record["preimage"]
+
+
+@pytest.mark.parametrize("failure", ["clone", "target_bootstrap"])
+def test_preimage_policy_restore_failure_still_starts_prior(rig, tmp_path, failure):
+    from deploy import helper_release as helper
+
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    policy = tmp_path / "account policy"
+    policy.write_bytes(b"candidate\n")
+    work = tmp_path / "recovery state"
+    work.mkdir()
+    (work / "policy.before").write_bytes(b"damaged\n")
+    helper.save(work, {"policy": {"path": str(policy), "sha256": helper.digest(b"prior\n"),
+                                 "written_sha256": helper.digest(b"candidate\n"), "mode": 0o600}})
+    env[PREFIX + "PUTBACK_WORK"] = str(work)
+    if failure == "clone":
+        env["FIXTURE_CLONE_FAIL"] = "1"
+    else:
+        change(state, mode="bootstrap_failure")
+    result = invoke(env, shas["target"])
+    assert result.returncode == 5 and "pre-putback step failed" in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"][-1] == calls["bootstrap"]
+    assert observed["restarts"] == [shas["prior"]] and observed["serving"] == shas["prior"]
+    assert only_record(records)["outcome"] == "needs_human"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="clonefile(2) is macOS only")
-def test_preimage_clone_pair_clones_both_stores_and_refuses_a_journal(tmp_path):
+def test_preimage_clone_pair_guards(tmp_path):
     import sqlite3
 
-    live = tmp_path / "home/.local/share/pentacle-stream"
-    live.mkdir(parents=True)
-    for name in ("sessions.db", "sessions_archive.db"):
-        db = sqlite3.connect(live / name)
-        db.execute("create table t (x)")
-        db.commit()
-        db.close()
+    def store(directory, value):
+        directory.mkdir(parents=True)
+        for name in ("sessions.db", "sessions_archive.db"):
+            db = sqlite3.connect(directory / name)
+            db.execute("create table t (x)")
+            db.execute("insert into t values (?)", (value,))
+            db.commit()
+            db.close()
+
+    live, stale = tmp_path / "state", tmp_path / "home/.local/share/pentacle-stream"
+    store(live, "live")
+    store(stale, "stale")
     env = {**os.environ, "HOME": str(tmp_path / "home")}
-    tool = [sys.executable, "-I", str(DEPLOY / "preimage_clone_pair.py")]
-    done = subprocess.run([*tool, str(tmp_path / "first")], env=env, capture_output=True, text=True, timeout=60)
+
+    def run(dest):
+        return subprocess.run([sys.executable, "-I", str(DEPLOY / "preimage_clone_pair.py"), str(dest), str(live / "sessions.db")],
+                              env=env, capture_output=True, text=True, timeout=60)
+
+    done = run(tmp_path / "first")
     assert done.returncode == 0, done
     receipt = json.loads(done.stdout)
+    assert receipt["live_dir"] == str(live.resolve())
     assert [f["name"] for f in receipt["files"]] == ["sessions.db", "sessions_archive.db"]
     assert receipt["headers"]["sessions.db"]["page_count"] >= 1
     assert (tmp_path / "first/sessions.db").read_bytes() == (live / "sessions.db").read_bytes()
+
+    (tmp_path / "link").symlink_to(live)
+    for inside in (tmp_path / "link/inner", tmp_path / "first/../state/inner"):
+        refused = run(inside)
+        assert refused.returncode == 1 and "inside the live directory" in refused.stderr, refused
+    assert not (live / "inner").exists()
+
+    (live / "sessions_archive.db").write_bytes(b"not sqlite" * 20)
+    broken = run(tmp_path / "broken")
+    assert broken.returncode == 1 and "not SQLite" in broken.stderr
+    assert "not SQLite" in (tmp_path / "broken/FAILED").read_text()
+
     (live / "sessions.db-journal").write_bytes(b"")
-    refused = subprocess.run([*tool, str(tmp_path / "second")], env=env, capture_output=True, text=True, timeout=60)
+    refused = run(tmp_path / "second")
     assert refused.returncode == 1 and "sessions.db-journal present" in refused.stderr
     assert not (tmp_path / "second").exists()
