@@ -13,8 +13,8 @@ certifies warmed median execution only, not a cold first read or the tail.
 
 PASS needs all three reads to run within budget version 2. A breach or the
 deadline is FAIL; anything that keeps a read from running is NOT_EVALUATED.
-FAIL exits 1, NOT_EVALUATED exits 2. ``deploy.py`` admits a forward daemon
-deploy only with a passing receipt for its exact SHA (``check_receipt``).
+FAIL exits 1, NOT_EVALUATED exits 2. ``check_receipt`` validates a receipt for
+an exact SHA; no release step requires one.
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ EXIT = {PASS: 0, FAIL: 1, NOT_EVALUATED: 2}
 HOT_COPY, ARCHIVE_COPY = "sessions.db", "sessions_archive.db"
 
 
-# -- admission (imported by deploy.py) ----------------------------------------
+# -- receipt validation ------------------------------------------------------
 
 def _number(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
@@ -665,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
         return child_main(json.loads(argv[1]))
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--candidate", type=Path, required=True, help="clean checkout of the release candidate")
-    parser.add_argument("--out", type=Path, required=True, help="receipt path for deploy.py --read-timing-receipt")
+    parser.add_argument("--out", type=Path, required=True, help="receipt path")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="hot database to copy (read-only)")
     args = parser.parse_args(argv)
     receipt = run(args.candidate, args.out, db=args.db)

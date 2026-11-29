@@ -1,5 +1,5 @@
 #!/bin/zsh
-# The existing nightly slot checks the deployed release, never a frozen soak copy.
+# The existing nightly slot soaks the deployed release, never a frozen copy.
 emulate -L zsh
 setopt pipe_fail no_unset
 CONFIG=${NIGHTLY_SOAK_CONFIG:-$HOME/.pentacle/nightly-soak/config.zsh}
