@@ -675,7 +675,12 @@ def wait_for_call(state, call, proc):
     import time
 
     deadline = time.monotonic() + 15
-    while call not in json.loads(state.read_text()).get("calls", []):
+    while True:
+        try:  # a stub may be mid-rewrite: an empty or partial file means "not yet"
+            if call in json.loads(state.read_text()).get("calls", []):
+                return
+        except json.JSONDecodeError:
+            pass
         assert time.monotonic() < deadline and proc.poll() is None
         time.sleep(0.05)
 
