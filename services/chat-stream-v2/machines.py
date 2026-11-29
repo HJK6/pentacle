@@ -176,7 +176,7 @@ def machines_source(env: dict[str, str] | None = None, cwd: Path | None = None):
     file_name = env.get("PENTACLE_MACHINES_FILE")
     if file_name:
         config_path = Path(file_name)
-        if config_path.parts[0] == "~":
+        if config_path.parts[:1] == ("~",):
             config_path = Path(env.get("HOME") or str(Path.home())).expanduser().joinpath(*config_path.parts[1:])
         else:
             config_path = config_path.expanduser()
