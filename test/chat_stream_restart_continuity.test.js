@@ -37,6 +37,24 @@ function fixture(t) {
   return { client, frames, socket, Socket, open, ready, drop };
 }
 
+test('a lane-show delta from the daemon socket settles the matching command', async t => {
+  const f=fixture(t), frames=require('./fixtures/lane_delta_frames.json');
+  const full=frames.steps.find(step=>step.reply.type==='work_lanes.show.ok').reply;
+  const delta=frames.steps.find(step=>step.reply.type==='work_lanes.show.delta').reply;
+  const initial=f.client.workLanesShow(full.lane.lane_id,{changedAfter:''});
+  let request=f.socket.sent.findLast(item=>item.type==='work_lanes.show');
+  f.socket.emit('message',JSON.stringify({...full,request_id:request.request_id}));
+  assert.equal((await initial).type,'work_lanes.show.ok');
+  const pending=f.client.workLanesShow(delta.lane_id,{changedAfter:delta.base_cursor});
+  request=f.socket.sent.findLast(item=>item.type==='work_lanes.show');
+  let result=null; const outcome=pending.then(value=>{result=value;},()=>{});
+  f.socket.emit('message',JSON.stringify({...delta,request_id:request.request_id}));
+  await new Promise(resolve=>setImmediate(resolve));
+  if (!result) f.client._rejectPending('test cleanup');
+  assert.equal(result?.type,'work_lanes.show.delta','the socket message reaches the command router');
+  await outcome;
+});
+
 test('normal daemon shutdown preserves the current view through a brief authenticated recovery', t => {
   const f = fixture(t);
   f.drop();
@@ -277,4 +295,21 @@ test('renderer disconnected status preserves drafts until an explicit snapshot r
  assert.equal(h.draft(), draft); assert.equal(h.rendered.at(-1), draft.text);
  h.apply({ type: 'ready', snapshot: false, connected: true });
  assert.equal(h.draft(), draft);
+});
+
+test('actual restart handshake marks restart survivors for receipt lookup', t => {
+  const f=fixture(t); f.drop(); f.client._connect(); const next=f.open(); f.ready(next);
+  assert.equal(f.frames.filter(frame=>frame.type==='__reconnect').at(-1).daemon_restarted,true);
+});
+
+test('restart marker survives recovery grace expiry until authenticated handshake', t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture(t); f.drop(); t.mock.timers.tick(5000);
+  f.client._connect(); const next=f.open(); f.ready(next);
+  assert.equal(f.frames.filter(frame=>frame.type==='__reconnect').at(-1).daemon_restarted,true);
+});
+
+test('ordinary non-restart reconnect does not claim a daemon restart', t => {
+  const f=fixture(t); f.drop(1011); f.client._connect(); const next=f.open(); f.ready(next);
+  assert.equal(f.frames.filter(frame=>frame.type==='__reconnect').at(-1).daemon_restarted,undefined);
 });

@@ -28,6 +28,7 @@ function errorPayload(id, code, message) {
 
 function createWsBridge({ table, logger = console } = {}) {
   const connections = new Map();
+  const authorizedSenders = new WeakSet();
   let nextSenderId = 1;
 
   function rawSend(socket, payload) {
@@ -67,6 +68,7 @@ function createWsBridge({ table, logger = console } = {}) {
 
     addSocket(socket, { micStartAllowed = false } = {}) {
       const sender = createSender(socket);
+      authorizedSenders.add(sender);
       connections.set(socket, { sender, event: { sender }, micStartAllowed });
       return sender;
     },
@@ -74,10 +76,13 @@ function createWsBridge({ table, logger = console } = {}) {
     removeSocket(socket) {
       const connection = connections.get(socket);
       connections.delete(socket);
+      if (connection) authorizedSenders.delete(connection.sender);
       // Tears down this tab's terminal attachments through the adapter's own
       // lifecycle hook, so a reload cannot leak them.
       connection?.sender.destroy();
     },
+
+    isAuthorizedSender(sender) { return !!sender && authorizedSenders.has(sender); },
 
     /** Handle one raw websocket frame from `socket`. */
     async handleMessage(socket, raw) {

@@ -103,7 +103,10 @@ function buildHtml(html) {
   for (const [href, local] of Object.entries(EXTERNAL_CSS)) {
     out = out.split(`href="${href}"`).join(`href="${local}"`);
   }
-  return out.replace('</head>', '  <!--PENTACLE_CONFIG-->\n</head>');
+  // Keep asset URLs at the root and preserve document-relative navigation.
+  return out.replace(/<(?:script|link)\b[^>]*>/g, tag =>
+    tag.replace(/(\b(?:src|href)=")(?![/#?]|[a-z][a-z\d+.-]*:)([^"]+)"/gi, '$1/$2"'))
+    .replace('</head>', '  <!--PENTACLE_CONFIG-->\n</head>');
 }
 
 function buildAssetPopoutHtml(html) {
@@ -219,10 +222,10 @@ async function build({ minify = false } = {}) {
     fs.readFileSync(path.join(RENDERER, 'asset_popout.html'), 'utf8')));
   copyExternalScripts();
   copyStyles(html);
+  fs.copyFileSync(path.join(RENDERER, 'chat_popout.css'), path.join(OUT, 'chat_popout.css'));
   copyIcons(html);
 
-  // The redesign is a separate entry in the same frozen release. Its assets
-  // remain relative to /next/ so the entry can later move without rewriting.
+  // The new shell and dashboard app pages keep their assets under /next/.
   const nextSource = path.join(RENDERER, 'next');
   const nextOut = path.join(OUT, 'next');
   fs.mkdirSync(nextOut, { recursive: true });
@@ -232,18 +235,20 @@ async function build({ minify = false } = {}) {
     outfile: path.join(nextOut, 'bundle.js'), minify,
     plugins: [rendererResolvePlugin()], logLevel: 'info',
   });
-  await esbuild.build({
-    entryPoints: [path.join(nextSource, 'design-embed-entry.js')], bundle: true,
-    format: 'iife', target: 'es2020', platform: 'browser',
-    outfile: path.join(nextOut, 'design-embed.bundle.js'), minify, logLevel: 'info',
-  });
+  for (const name of ['design', 'forge']) {
+    await esbuild.build({
+      entryPoints: [path.join(nextSource, name + '-embed-entry.js')], bundle: true,
+      format: 'iife', target: 'es2020', platform: 'browser',
+      outfile: path.join(nextOut, name + '-embed.bundle.js'), minify, logLevel: 'info',
+    });
+    fs.copyFileSync(path.join(nextSource, name + '-embed.html'), path.join(nextOut, name + '-embed.html'));
+  }
   await esbuild.build({
     entryPoints: [path.join(nextSource, 'model_viewer.js')], bundle: true,
     format: 'iife', globalName: 'PentacleModelViewer', target: 'chrome134',
     banner: { js: '/*!\n' + fs.readFileSync(path.join(ROOT, 'node_modules', 'three', 'LICENSE'), 'utf8').trimEnd() + '\n*/' },
     outfile: path.join(nextOut, 'model-viewer.bundle.js'), minify: true, logLevel: 'info',
   });
-  fs.copyFileSync(path.join(nextSource, 'design-embed.html'), path.join(nextOut, 'design-embed.html'));
   fs.copyFileSync(path.join(nextSource, 'index.html'), path.join(nextOut, 'index.html'));
   for (const file of ['melody.css', 'melody_instrument.css']) {
     fs.copyFileSync(path.join(nextSource, file), path.join(nextOut, file));

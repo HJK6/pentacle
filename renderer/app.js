@@ -9435,7 +9435,7 @@ async function bindChatPopout() {
   document.body.classList.add('chat-popout');
   const stylesheet = document.createElement('link');
   stylesheet.rel = 'stylesheet';
-  stylesheet.href = 'chat_popout.css';
+  stylesheet.href = window.PentacleWebPopoutBridge ? '/chat_popout.css' : 'chat_popout.css';
   document.head.appendChild(stylesheet);
   let direct = null;
   if (CHAT_POPOUT_CONTEXT.assistant_source_stream_id) {
