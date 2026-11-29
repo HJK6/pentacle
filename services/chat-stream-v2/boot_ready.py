@@ -368,7 +368,6 @@ def codex_tui_session_visible(pane_text: str) -> bool:
 # composer. idle: composer + placeholder over the footer; draft: the prompt IS
 # the composer; submitted: the prompt is echoed above while the composer
 # returns to the placeholder (maybe with a `Thinking...` line between).
-_GEMINI_COMPOSER_PLACEHOLDER = "Type your message or @path/to/file"
 
 
 def _gemini_composer_index(lines: list[str]) -> int | None:
@@ -720,13 +719,6 @@ def codex_prompt_submitted(pane_text: str, prompt: str) -> bool:
     return any(_codex_non_draft_line_after_input(line) for line in lines[input_start + 1:])
 
 
-def _codex_active_draft_has_collapsed_paste(lines: list[str], input_start: int) -> bool:
-    return any(
-        re.search(r"\[Pasted Content \d+ chars\]", line)
-        for line in lines[input_start:]
-    )
-
-
 def _codex_composer_lines(lines: list[str], input_start: int) -> list[str]:
     """Limit draft matching to the editable composer, before native queue UI."""
     tail = lines[input_start:]
@@ -766,25 +758,6 @@ def codex_prompt_in_active_draft(
     if not _codex_prompt_in_lines(composer_lines, prompt):
         return False
     return not any(_codex_non_draft_line_after_input(line) for line in composer_lines[1:])
-
-
-def _codex_draft_chrome_line(line: str) -> bool:
-    """Return true for known non-content lines below an editable Codex draft."""
-    stripped = line.strip()
-    lowered = stripped.casefold()
-    if not stripped:
-        return True
-    if _CODEX_NATIVE_QUEUE_HEADER_RE.match(stripped):
-        return True
-    if lowered.startswith(("tab to queue message", "shift+tab to queue message")):
-        return True
-    # The model/effort footer is rendered below the composer and is not part of
-    # the message.  Restrict this to the stable Codex footer prefix; a prompt
-    # containing arbitrary text must still compare as a whole below.
-    if lowered.startswith("gpt-"):
-        return True
-    # A divider is persistent TUI chrome, not draft content.
-    return not any(character.isalnum() for character in stripped)
 
 
 
