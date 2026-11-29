@@ -787,6 +787,9 @@ def classify_web(summary: Path, returncode: int, timed_out: bool) -> Tuple[str, 
     failed = next((p for p in phases if p.get("returncode") != 0), None)
     if not failed and returncode == 0 and len(phases) == 2:
         return "pass", None, {"phases": len(phases)}
+    if failed and failed.get("failed_scenarios"):
+        return "product_failure", {"stage": "subject", "code": "test_failures"}, {
+            key: failed[key] for key in ("scenarios_passed", "scenarios_failed", "failed_scenarios") if key in failed}
     # A nonzero browser exit without assertion evidence is not a product assertion.
     return "harness_failure", {"stage": "subject", "code": "web_gate_failed"}, {"phases": phases}
 

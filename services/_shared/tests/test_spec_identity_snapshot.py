@@ -21,6 +21,10 @@ def document(root, folder='fixture__one', identity='spec_fixture__one', status='
     return path
 
 
+def admission(subject, *ids):
+    return asyncio.run(spec_resolution_view(subject, ids=ids, admission=True))
+
+
 def test_incremental_snapshot_is_immutable_and_retains_only_current_inputs(tmp_path, monkeypatch):
     first = document(tmp_path)
     second = document(tmp_path, 'fixture__two', 'spec_fixture__two')
@@ -52,14 +56,28 @@ def test_incremental_snapshot_is_immutable_and_retains_only_current_inputs(tmp_p
     assert len(subject._identity_cache) == 1
 
 
-@pytest.mark.parametrize('change', ['rename', 'status', 'duplicate', 'remove_duplicate', 'replace_inode', 'replace_id', 'missing_file'])
-def test_polling_matches_cold_uncached_identity_oracle(tmp_path, change):
+@pytest.mark.parametrize('change', ['rename', 'case_rename', 'case_spec', 'status', 'duplicate',
+                                    'remove_duplicate', 'replace_inode', 'replace_id', 'missing_file', 'add_file'])
+def test_polling_matches_cold_uncached_identity_oracle(tmp_path, monkeypatch, change):
     path = document(tmp_path)
     duplicate = document(tmp_path, 'fixture__other', 'spec_fixture__one', 'completed') if change == 'remove_duplicate' else None
     subject = service(tmp_path)
-    subject.spec_resolution_snapshot()
+    if change == 'add_file':
+        new_path = tmp_path / 'work/in_progress/fixture__new/spec.md'
+        new_path.parent.mkdir()
+    admission(subject)
+    scan = subject._scan_folders_by_id
+    probes = []
+    def record(*args, **kwargs):
+        probes.append(kwargs.get('probe', False))
+        return scan(*args, **kwargs)
+    monkeypatch.setattr(subject, '_scan_folders_by_id', record)
     if change == 'rename':
         path.parent.rename(path.parent.with_name('fixture__renamed'))
+    elif change in ('case_rename', 'case_spec'):
+        source = path.parent if change == 'case_rename' else path
+        intermediate = source.rename(source.with_name('temporary_name'))
+        intermediate.rename(source.with_name(source.name.upper()))
     elif change == 'status':
         target = tmp_path / 'work/completed'
         target.mkdir(); path.parent.rename(target / path.parent.name)
@@ -73,8 +91,12 @@ def test_polling_matches_cold_uncached_identity_oracle(tmp_path, change):
         path.write_text('---\nid: spec_fixture__new\n---\n')
     elif change == 'missing_file':
         path.unlink()
+    elif change == 'add_file':
+        document(tmp_path, 'fixture__new', 'spec_fixture__new')
     values = ['fixture__one', 'spec_fixture__one', 'spec_fixture__new', 'fixture__renamed', 'spec_fixture__missing']
-    assert subject.canonical_spec_identities(values) == service(tmp_path).canonical_spec_identities(values)
+    warm = admission(subject, *values)
+    assert probes == [True, False]
+    assert {value: warm.canonical_spec_identity(value) for value in values} == service(tmp_path).canonical_spec_identities(values)
 
 
 def test_read_failure_never_authorizes_last_success(tmp_path, monkeypatch):
@@ -130,6 +152,224 @@ def test_async_capture_coalesces_and_bounds_waiters_without_worker_queue(tmp_pat
         assert sum(isinstance(item, asyncio.CancelledError) for item in results) == 1
         assert len(calls) == 1
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('synchronous_owner', [False, True])
+def test_strict_callers_wait_for_one_fresh_walk(tmp_path, monkeypatch, synchronous_owner):
+    path = document(tmp_path)
+    subject = service(tmp_path)
+    scan = subject._scan_folders_by_id
+    first_captured, release_first = threading.Event(), threading.Event()
+    lock = threading.Lock()
+    calls, active, peak = 0, 0, 0
+
+    def observe(*args, **kwargs):
+        nonlocal calls, active, peak
+        with lock:
+            calls += 1
+            active += 1
+            peak = max(peak, active)
+            first = calls == 1
+        try:
+            captured = scan(*args, **kwargs)
+            if first:
+                first_captured.set()
+                assert release_first.wait(5)
+            return captured
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(subject, '_scan_folders_by_id', observe)
+
+    async def run():
+        owner_call = asyncio.to_thread(subject.spec_resolution_snapshot) if synchronous_owner else spec_resolution_view(subject)
+        owner = asyncio.create_task(owner_call)
+        arrivals = [asyncio.Event() for _ in range(6)]
+
+        async def follow(arrived):
+            arrived.set()
+            return await spec_resolution_view(subject)
+
+        try:
+            assert await asyncio.to_thread(first_captured.wait, 5)
+            path.write_text('---\nid: spec_fixture__new\n---\n')
+            followers = [asyncio.create_task(follow(arrived)) for arrived in arrivals]
+            for arrived in arrivals:
+                await arrived.wait()
+        finally:
+            release_first.set()
+        original, *fresh = await asyncio.gather(owner, *followers)
+        assert original.canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+        assert all(view.canonical_spec_identity('fixture__new') == 'spec_fixture__new' for view in fresh)
+
+    asyncio.run(run())
+    assert (calls, peak) == (2, 1)
+
+
+def test_failed_walk_only_fails_its_own_waiters_and_caches_nothing(tmp_path, monkeypatch):
+    document(tmp_path)
+    subject = service(tmp_path)
+    scan, statuses = subject._scan_folders_by_id, subject._capture_statuses_input
+    first_captured, release_first = threading.Event(), threading.Event()
+    attempts = []
+    fail_status_recheck = False
+
+    def observe(*args, **kwargs):
+        nonlocal fail_status_recheck
+        attempts.append((bool(subject._identity_cache), subject._admission_seal is not None))
+        captured = scan(*args, **kwargs)
+        if len(attempts) == 1:
+            first_captured.set()
+            assert release_first.wait(5)
+        fail_status_recheck = len(attempts) <= 2
+        return captured
+
+    def read_statuses():
+        nonlocal fail_status_recheck
+        if fail_status_recheck:
+            fail_status_recheck = False
+            raise OSError('fixture status recheck failed')
+        return statuses()
+
+    monkeypatch.setattr(subject, '_scan_folders_by_id', observe)
+    monkeypatch.setattr(subject, '_capture_statuses_input', read_statuses)
+
+    async def run():
+        first = [asyncio.create_task(spec_resolution_view(subject, admission=True)) for _ in range(2)]
+        arrived = asyncio.Event()
+
+        async def follow():
+            arrived.set()
+            return await spec_resolution_view(subject, admission=True)
+
+        try:
+            assert await asyncio.to_thread(first_captured.wait, 5)
+            next_walk = asyncio.create_task(follow())
+            await arrived.wait()
+        finally:
+            release_first.set()
+        left, right, fresh = await asyncio.gather(*first, next_walk, return_exceptions=True)
+        assert isinstance(left, SpecResolutionUnavailable)
+        assert isinstance(right, SpecResolutionUnavailable)
+        assert fresh.canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+
+    asyncio.run(run())
+    assert attempts == [(False, False)] * 3
+
+
+@pytest.mark.parametrize('verb', ['assistant.advise', 'work_lane.set_members'])
+def test_daemon_spec_walk_does_not_block_loop_behind_cold_capture(tmp_path, monkeypatch, verb):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'chat-stream-v2'))
+    from server import Server
+
+    spec_id = 'spec_fixture__one'
+    document(tmp_path)
+    monkeypatch.setenv('PENTACLE_MEMORY_ROOT', str(tmp_path))
+    subject = service(tmp_path)
+    scan = SpecsSubsystem._scan_folders_by_id
+    release_cold = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
+        cold_entered, lookup_entered = asyncio.Event(), asyncio.Event()
+
+        def observe(resolver, *args, **kwargs):
+            if resolver is subject and kwargs.get('manifest') is not None:
+                # _run_capture already holds the real process-wide walk lock here.
+                loop.call_soon_threadsafe(cold_entered.set)
+                assert release_cold.wait(5)
+            else:
+                loop.call_soon_threadsafe(lookup_entered.set)
+                assert threading.current_thread() is not loop_thread, 'daemon loop entered a contended identity walk'
+            return scan(resolver, *args, **kwargs)
+
+        monkeypatch.setattr(SpecsSubsystem, '_scan_folders_by_id', observe)
+        store = SimpleNamespace(submit=AsyncMock(return_value=None), get_work_lane=AsyncMock(return_value={
+            'lane': {'version': 1, 'members': []}, 'members': [],
+        }))
+        server = Server(store=store)
+        server.work_lanes = SimpleNamespace(specs=subject)
+        server.assistant_composite = SimpleNamespace(is_stream=lambda _: True, operation=AsyncMock(
+            return_value={'type': 'assistant.operation.ok'}))
+        rulings = server.lane_rulings
+        rulings.request_binding = AsyncMock(return_value={})
+        rulings._create = AsyncMock(return_value={'state': 'done', 'ruling_request_id': 'fixture'})
+
+        cold = asyncio.create_task(spec_resolution_view(subject))
+        try:
+            await asyncio.wait_for(cold_entered.wait(), 5)
+            if verb == 'assistant.advise':
+                lookup = rulings.advise({'work_item': spec_id, 'body': 'Fixture advice'},
+                                        actor_stream_id='fixture:lead', actor_generation='generation')
+            else:
+                lookup = server._on_assistant_operation({
+                    'operation': verb, 'lane_id': 'fixture', 'expected_lane_version': 1,
+                    'payload': {'members': [spec_id]},
+                    '_auth_context': {'token_verified': True, 'stream_id': 'fixture:lead'},
+                })
+            response = asyncio.create_task(lookup)
+            await asyncio.wait_for(lookup_entered.wait(), 5)
+            lookup_waited = not response.done()
+        finally:
+            release_cold.set()
+            await cold
+        result = await response
+        assert lookup_waited
+        assert result['type'] == ('assistant.advise.ok' if verb == 'assistant.advise' else 'assistant.operation.ok')
+
+    asyncio.run(run())
+
+
+def test_overlapping_warm_admissions_share_probe_but_read_each_bound_spec(tmp_path, monkeypatch):
+    first = document(tmp_path)
+    second = document(tmp_path, 'fixture__two', 'spec_fixture__two')
+    subject = service(tmp_path)
+    admission(subject)
+    scan, read = subject._scan_folders_by_id, subject._read_identity_input
+    entered, release = threading.Event(), threading.Event()
+    probes, bound_reads = [], []
+
+    def block(*args, **kwargs):
+        probes.append(kwargs.get('probe', False))
+        entered.set()
+        assert release.wait(5)
+        return scan(*args, **kwargs)
+
+    def observe(path, **kwargs):
+        captured = read(path, **kwargs)
+        if kwargs.get('directory_fd') is not None and captured[1] is not None:
+            bound_reads.append(path)
+        return captured
+
+    monkeypatch.setattr(subject, '_scan_folders_by_id', block)
+    monkeypatch.setattr(subject, '_read_identity_input', observe)
+
+    async def run():
+        started = asyncio.Event()
+
+        async def follow():
+            started.set()
+            return await spec_resolution_view(subject, ids=('fixture__two',), admission=True)
+
+        owner = asyncio.create_task(spec_resolution_view(subject, ids=('fixture__one',), admission=True))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            follower = asyncio.create_task(follow())
+            await started.wait()
+        finally:
+            release.set()
+        left, right = await asyncio.gather(owner, follower)
+        assert left.canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+        assert right.canonical_spec_identity('fixture__two') == 'spec_fixture__two'
+
+    asyncio.run(run())
+    assert probes == [True]
+    assert sorted(bound_reads) == sorted([first, second])
 
 
 def test_environment_root_status_config_preserved_mtime_matches_cold_oracle(tmp_path, monkeypatch):
@@ -197,6 +437,55 @@ def test_same_metadata_changed_id_matches_current_bytes(tmp_path, monkeypatch):
     assert before.canonical_spec_identity('spec_fixture__one') == 'spec_fixture__one'
 
 
+@pytest.mark.parametrize('bound', [False, True])
+def test_same_metadata_warm_edit_reseals_on_bound_read_or_expiry(tmp_path, monkeypatch, bound):
+    path = document(tmp_path)
+    document(tmp_path, 'fixture__other', 'spec_fixture__other')
+    alias_file_timestamps(path, monkeypatch)
+    subject = service(tmp_path)
+    now = [0]
+    monkeypatch.setattr(subject, '_monotonic', lambda: now[0])
+    ids = ('fixture__one',) if bound else ('fixture__other',)
+    before = admission(subject, *ids)
+    fingerprint = subject._identity_fingerprint(path)
+    path.write_text('---\nid: spec_fixture__new\n---\n')
+    assert subject._identity_fingerprint(path) == fingerprint
+    now[0] = 599
+    current = admission(subject, *ids)
+    if not bound:
+        assert current.canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+        now[0] = 600
+        current = admission(subject, *ids)
+    assert current.canonical_spec_identity('fixture__one') is None
+    assert current.canonical_spec_identity('fixture__new') == 'spec_fixture__new'
+    assert before.canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+
+
+def test_early_tuple_change_during_probe_reseals_before_binding(tmp_path, monkeypatch):
+    first = document(tmp_path, 'fixture__aaa')
+    second = document(tmp_path, 'fixture__zzz', 'spec_fixture__two')
+    subject = service(tmp_path)
+    admission(subject, 'fixture__two')
+    iterdir = Path.iterdir
+    read = subject._read_identity_input
+
+    def ordered(path):
+        entries = iterdir(path)
+        return iter(sorted(entries)) if path == first.parent.parent else entries
+
+    def mutate_late(path, **kwargs):
+        result = read(path, **kwargs)
+        if path == second and kwargs.get('metadata_only'):
+            first.write_text('---\nid: spec_fixture__new\n---\n\nChanged during the probe.\n')
+        return result
+
+    monkeypatch.setattr(Path, 'iterdir', ordered)
+    monkeypatch.setattr(subject, '_read_identity_input', mutate_late)
+    current = admission(subject, 'fixture__two')
+    assert current.canonical_spec_identity('fixture__one') is None
+    assert current.canonical_spec_identity('fixture__new') == 'spec_fixture__new'
+
+
 def test_same_metadata_changed_status_never_authorizes_removed_bucket(tmp_path, monkeypatch):
     import json
     document(tmp_path, status='allowed')
@@ -205,11 +494,11 @@ def test_same_metadata_changed_status_never_authorizes_removed_bucket(tmp_path, 
     alias_file_timestamps(config, monkeypatch)
     monkeypatch.setenv('PENTACLE_MEMORY_ROOT', str(tmp_path.resolve()))
     subject = SpecsSubsystem(session_summaries=lambda: [], changed_callback=lambda ids: None)
-    assert subject.canonical_spec_identity('spec_fixture__one') == 'spec_fixture__one'
+    assert admission(subject, 'spec_fixture__one').canonical_spec_identity('spec_fixture__one') == 'spec_fixture__one'
     fingerprint = subject._identity_fingerprint(config)
     config.write_text(json.dumps({'statuses': [{'name': 'removed', 'order': 1}]}))
     assert subject._identity_fingerprint(config) == fingerprint
-    assert subject.canonical_spec_identity('spec_fixture__one') is None
+    assert admission(subject, 'spec_fixture__one').canonical_spec_identity('spec_fixture__one') is None
     assert subject._statuses_fingerprint[0] == fingerprint
 
 
@@ -225,6 +514,21 @@ def test_same_metadata_scan_to_consume_changed_identity_is_rejected(tmp_path, mo
     with pytest.raises(ValueError, match='spec_changed'):
         reader.read('spec_fixture__one')
     assert reader.service._identity_cache[path][0] == fingerprint
+
+
+def test_snapshot_tag_read_keeps_its_captured_digest_after_new_snapshot(tmp_path, monkeypatch):
+    path = document(tmp_path)
+    alias_file_timestamps(path, monkeypatch)
+    subject = service(tmp_path)
+    before = admission(subject, 'spec_fixture__one')
+    path.write_text(path.read_text().replace('id:', 'ID:'))
+    subject.spec_resolution_snapshot()
+    with pytest.raises(ValueError, match='spec_changed'):
+        before.read_spec_text('spec_fixture__one')
+    with pytest.raises(ValueError, match='spec_changed'):
+        asyncio.run(spec_resolution_view(subject, admission=True, tag_view=before,
+                                         read_tags=lambda: before.read_spec_text('spec_fixture__one')))
+    assert admission(subject).canonical_spec_identity('spec_fixture__one') is None
 
 
 def deny_fixture_open(path, monkeypatch, *, alternating=False):
@@ -251,10 +555,90 @@ def deny_fixture_open(path, monkeypatch, *, alternating=False):
 def test_same_metadata_warm_unreadable_spec_never_authorizes(tmp_path, monkeypatch):
     path = document(tmp_path)
     subject = service(tmp_path)
-    subject.spec_resolution_snapshot()
-    deny_fixture_open(path, monkeypatch)
+    admission(subject)
+    calls = deny_fixture_open(path, monkeypatch)
+    with pytest.raises(SpecResolutionUnavailable):
+        admission(subject)
+    assert len(calls) == 3  # Warm open, then both strict attempts.
+    assert subject._admission_seal is None
+
+
+@pytest.mark.parametrize('operation', ['list', 'stat'])
+def test_probe_errors_fall_back_to_strict(tmp_path, monkeypatch, operation):
+    path = document(tmp_path)
+    subject = service(tmp_path)
+    admission(subject)
+    calls = []
+    parent = path.parent.stat()
+    original_list, original_stat = os.listdir, os.stat
+    def fail_once(fd):
+        if isinstance(fd, int) and os.fstat(fd).st_ino == parent.st_ino and not calls:
+            calls.append(1)
+            raise OSError('fixture listing failed')
+        return original_list(fd)
+    def fail_stat(name, *args, **kwargs):
+        fd = kwargs.get('dir_fd')
+        if name == path.name and fd is not None and os.fstat(fd).st_ino == parent.st_ino and not calls:
+            calls.append(1)
+            raise OSError('fixture stat failed')
+        return original_stat(name, *args, **kwargs)
+    scan = subject._scan_folders_by_id
+    probes = []
+    def record(*args, **kwargs):
+        probes.append(kwargs.get('probe', False))
+        return scan(*args, **kwargs)
+    monkeypatch.setattr(subject, '_scan_folders_by_id', record)
+    if operation == 'list':
+        monkeypatch.setattr(os, 'listdir', fail_once)
+    else:
+        monkeypatch.setattr(os, 'stat', fail_stat)
+    assert admission(subject, 'fixture__one').canonical_spec_identity('fixture__one') == 'spec_fixture__one'
+    assert calls == [1]
+    assert probes == [True, False]
+
+
+def test_post_open_read_error_is_delayed_only_for_unbound_spec(tmp_path, monkeypatch):
+    document(tmp_path)
+    path = document(tmp_path, 'fixture__other', 'spec_fixture__other')
+    subject = service(tmp_path)
+    admission(subject, 'fixture__one')
+    inode, fdopen = path.stat().st_ino, os.fdopen
+    class BrokenData:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            raise OSError('fixture data read failed')
+
+    monkeypatch.setattr(os, 'fdopen', lambda fd, *a, **k: BrokenData() if os.fstat(fd).st_ino == inode else fdopen(fd, *a, **k))
+    assert admission(subject, 'fixture__one').canonical_spec_identity('fixture__one') == 'spec_fixture__one'
     with pytest.raises(SpecResolutionUnavailable):
         subject.spec_resolution_snapshot()
+    with pytest.raises(SpecResolutionUnavailable):
+        admission(subject, 'fixture__other')
+    assert subject._admission_seal is None
+
+
+def test_coarse_ctime_disables_reuse_until_next_precise_capture(tmp_path, monkeypatch, caplog):
+    document(tmp_path)
+    subject = service(tmp_path)
+    opened = subject._opened_fingerprint
+    def coarse(path, value):
+        *parts, ctime = opened(path, value)
+        return (*parts, ctime - ctime % 1_000_000_000)
+    caplog.set_level('INFO', logger='_shared.specs_service')
+    with monkeypatch.context() as patch:
+        patch.setattr(SpecsSubsystem, '_opened_fingerprint', staticmethod(coarse))
+        admission(subject)
+        admission(subject)
+    admission(subject)
+    admission(subject)
+    results = [record.getMessage().split()[1] for record in caplog.records
+               if record.getMessage().startswith('qa_spec_capture ')]
+    assert results == ['outcome=strict', 'outcome=strict', 'outcome=strict', 'outcome=reuse']
 
 
 def patch_identity_parse(monkeypatch, after_parse):
@@ -306,9 +690,11 @@ def test_same_metadata_perpetual_mutation_exhausts_two_attempts(tmp_path, monkey
         identity = 'new' if len(calls) % 2 else 'one'
         path.write_text(f'---\nid: spec_fixture__{identity}\n---\n')
     patch_identity_parse(monkeypatch, mutate)
+    subject = service(tmp_path)
     with pytest.raises(SpecResolutionUnavailable):
-        service(tmp_path).spec_resolution_snapshot()
+        admission(subject)
     assert len(calls) == 2
+    assert subject._admission_seal is None
 
 
 @pytest.mark.parametrize('alternating', [False, True])

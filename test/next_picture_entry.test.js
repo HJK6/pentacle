@@ -17,7 +17,7 @@ const ids = { assistant: 'fixture:assistant', first: 'fixture:one', second: 'fix
 
 function start({ decode = async () => {} } = {}) {
   const dom = new JSDOM('<!doctype html><main id="app"></main>', {
-    url: 'https://fixture.invalid/next/', runScripts: 'outside-only', pretendToBeVisual: true,
+    url: 'https://fixture.invalid/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const { window } = dom;
   window.innerWidth = 1440;
@@ -135,7 +135,7 @@ test('real entry clears pictures and Design on switching, and rail exits a pictu
     click('.pane .slot-chat-media-button');
     assert.ok(find('.design-card[hidden]'));
     assert.equal(closes(), 1);
-    assert.equal(dom.window.location.pathname, '/next/');
+    assert.equal(dom.window.location.pathname, '/');
     click('.rail [aria-label="Dashboards"]');
     click('.popover [aria-label="Design"]');
     assert.ok(find('.picture-card[hidden]'));

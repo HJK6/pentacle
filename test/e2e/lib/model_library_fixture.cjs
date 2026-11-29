@@ -2,7 +2,9 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const http=require('node:http');
-const {drop}=require('../../fixtures/model_library.cjs');
+const { fork } = require('node:child_process');
+const { once } = require('node:events');
+const {drop,forgeDashboardDrops}=require('../../fixtures/model_library.cjs');
 
 const operator='forge-operator@example.test', general='forge-general@example.test';
 const origin='https://fixture.example.test';
@@ -20,6 +22,27 @@ function writeFixture(root) {
     s.views.push({...structuredClone(s.views[0]),id:'opposite',title:'Opposite',camera:{turn:140,tilt:20}});
   }});
   return {source,library,profile};
+}
+async function writeForgeDashboardFixture(root) {
+  const fixture = writeFixture(root);
+  fixture.design = path.join(root, 'design-library');
+  fs.mkdirSync(fixture.design);
+  const drops = forgeDashboardDrops(path.join(root, 'forge-drops'));
+  const { createLibrary } = require('../../../lib/model_library.cjs');
+  const library = createLibrary(fixture.library);
+  for (const source of [drops.primary, ...drops.additional]) {
+    const result = await library.publish(source);
+    if (!result.ok) throw new Error('Forge fixture publish failed: ' + JSON.stringify(result));
+  }
+  return {
+    ...fixture,
+    async revise(title) {
+      drops.model.title = title;
+      fs.writeFileSync(path.join(drops.primary, 'model.json'), JSON.stringify(drops.model));
+      const result = await library.publish(drops.primary);
+      if (!result.ok) throw new Error('Forge fixture revision failed: ' + JSON.stringify(result));
+    },
+  };
 }
 function request(port, url, {headers={},method='GET',body}={}) {
   return new Promise((resolve,reject)=>{
@@ -60,4 +83,35 @@ async function withHost(fixture,flags,fn) {
     }
   }
 }
-module.exports={operator,general,origin,proxy,tailnetArgs,writeFixture,request,withHost};
+async function withIsolatedHost(fixture, flags, fn) {
+  // The web server owns a process-wide chat client. An in-process fixture
+  // would destroy the full gate's chat connection on close.
+  const env = { ...process.env, PENTACLE_MODEL_LIBRARY_ROOT: fixture.library };
+  if (fixture.design) env.PENTACLE_DESIGN_LIBRARY_ROOT = fixture.design;
+  else delete env.PENTACLE_DESIGN_LIBRARY_ROOT;
+  const child = fork(path.join(__dirname, 'model_library_fixture_host.cjs'),
+    ['--port', '0', '--profile', fixture.profile, ...flags],
+    { env, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  const exited = new Promise(resolve => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+    child.once('error', error => resolve({ code: null, signal: error.message }));
+  });
+  let ready = false;
+  try {
+    const message = once(child, 'message', { signal: AbortSignal.timeout(15_000) }).then(([message]) => message);
+    const hello = await Promise.race([message, exited.then(({ code, signal }) => {
+      throw new Error('Model library fixture host exited before starting: ' + (signal || code));
+    })]);
+    if (hello.error) throw new Error(hello.error);
+    if (!Number.isInteger(hello.port)) throw new Error('Model library fixture host did not send a port');
+    ready = true;
+    return await fn({ port: hello.port });
+  } finally {
+    if (child.connected) child.disconnect();
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 5000);
+    const { code, signal } = await exited;
+    clearTimeout(deadline);
+    if (ready && code !== 0) throw new Error('Model library fixture host cleanup failed: ' + (signal || code));
+  }
+}
+module.exports={operator,general,origin,proxy,tailnetArgs,writeFixture,writeForgeDashboardFixture,request,withHost,withIsolatedHost};

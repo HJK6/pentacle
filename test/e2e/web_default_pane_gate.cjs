@@ -80,7 +80,7 @@ async function firstVisit(name, { omitAssistant }) {
     browser = spawn(browserBinary, [...headlessChromeArgs(), '--disable-gpu',
       '--window-size=1600,900', `--user-data-dir=${path.join(dir, 'chrome')}`, `--remote-debugging-port=${port}`, 'about:blank'], { stdio: 'ignore' });
     page = await cdp.connect(port, { timeoutMs: 15000 });
-    await page.send('Page.navigate', { url: web.url });
+    await page.send('Page.navigate', { url: new URL('/legacy/', web.url).href });
     await page.waitFor("document.querySelectorAll('#session-list .session-item').length > 0", { timeoutMs: 15000 });
     await wait(1500);
     const observed = await page.eval(`(() => ({
