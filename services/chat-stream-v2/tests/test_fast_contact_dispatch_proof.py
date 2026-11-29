@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from server import ASSISTANT_ALIAS, Server, VerbError
+from main import assemble_server
 from test_system_notification_producer import Peer
 
 DISPATCH = "assistant-direct-" + "a" * 32
@@ -31,7 +32,7 @@ def test_proof_requires_current_fd_and_matching_operator_dispatch():
         row = fixture_row()
         async def find(dispatch):
             return row if dispatch == DISPATCH else None
-        server = Server(store=SimpleNamespace(find_assistant_composite_route_by_dispatch=find))
+        server = assemble_server(store=SimpleNamespace(find_assistant_composite_route_by_dispatch=find))
         config = SimpleNamespace(stream_id="fixture:assistant", direct_primary=True, direct_primary_stream_id=FD, direct_primary_generation=GEN)
         server._composites = lambda: {ASSISTANT_ALIAS: SimpleNamespace(enabled=True, config=config)}
         msg = {"dispatch_id": DISPATCH, "input_id": INPUT,
@@ -52,7 +53,7 @@ def test_proof_requires_current_fd_and_matching_operator_dispatch():
 
 def test_proof_connection_refuses_other_verbs_and_does_not_emit_tokens(caplog):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer("127.0.0.1")
         server._contact_proof_clients.add(peer)
         for verb in ("send", "report", "hello", "list_sessions", "unknown.verb"):
@@ -70,7 +71,7 @@ def test_proof_connection_uses_seat_token_once_without_logging(tmp_path, caplog)
     async def run():
         store = Store(str(tmp_path / "state.db"))
         store.start()
-        server = Server(store=store)
+        server = assemble_server(store=store)
         peer = Peer("127.0.0.1")
         token = "synthetic-proof-seat-token"
         try:

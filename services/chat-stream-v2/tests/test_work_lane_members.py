@@ -42,7 +42,9 @@ def test_fresh_service_imports_do_not_require_pytest_path_bootstrap():
 
 def test_server_set_members_checks_only_new_catalog_members(tmp_path):
     from server import Server
+    from main import assemble_server
     from sessions import Sessions, VerbError
+    from main import assemble_sessions
     from _shared.specs_service import SpecsSubsystem
     from test_work_lanes import ASSISTANT, FD, run
     from work_lanes_projection import WorkLanesInventory
@@ -54,9 +56,9 @@ def test_server_set_members_checks_only_new_catalog_members(tmp_path):
 
     async def body(env):
         lane = (await env.adopt(state="paused", owner="operator", members=["spec_demo__existing_missing"]))["lane"]
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(store=env.store, sessions=sessions, local_host="fixture-root")
         server.assistant_composite = env.composite
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast, specs=scanner)
         message = {"type": "assistant.operation", "request_id": "new-unresolved", "composite_stream_id": ASSISTANT,

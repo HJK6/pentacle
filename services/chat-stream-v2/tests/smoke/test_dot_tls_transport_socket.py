@@ -16,7 +16,9 @@ import pytest
 import websockets
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import STREAM_TOKEN_HASH_VERSION, Store
 
 DOT_ID = "amaterasu:dot"
@@ -62,16 +64,16 @@ def test_dot_token_works_over_wss_and_is_refused_over_plain_ws(tmp_path):
                 "amaterasu", "dot",
                 hashlib.sha256(TOKEN.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION,
             )
-            sessions = Sessions(store, local_host="thoth")
+            sessions = assemble_sessions(store, local_host="host-a")
             await sessions.refresh()
             cert, key = _self_signed(tmp_path)
-            server = Server(
+            server = assemble_server(
                 host="127.0.0.1", port=0, store=store, sessions=sessions,
                 dot_principal_stream_ids=[DOT_ID],
                 dot_tls_port=0, dot_tls_cert=cert, dot_tls_key=key, dot_tls_binds=["127.0.0.1"],
             )
             # Seed host telemetry so a leaked hosts.stats hello frame would show.
-            server._host_stats["thoth"] = {"cpu": 0.9, "secret_host_metric": "LEAKME"}
+            server._host_stats["host-a"] = {"cpu": 0.9, "secret_host_metric": "LEAKME"}
             await server.bind()
             plain_port = server.port
             tls_port = server.dot_tls_port
@@ -179,10 +181,10 @@ def test_dot_wss_send_ack_sanitized_and_live_revocation(tmp_path):
                 "amaterasu", "dot",
                 hashlib.sha256(TOKEN.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION,
             )
-            sessions = Sessions(store, local_host="thoth")
+            sessions = assemble_sessions(store, local_host="host-a")
             await sessions.refresh()
             cert, key = _self_signed(tmp_path)
-            server = Server(
+            server = assemble_server(
                 host="127.0.0.1", port=0, store=store, sessions=sessions,
                 dot_principal_stream_ids=[DOT_ID],
                 dot_tls_port=0, dot_tls_cert=cert, dot_tls_key=key, dot_tls_binds=["127.0.0.1"],

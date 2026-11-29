@@ -12,6 +12,7 @@ import comms as comms_module
 import spawnctl as spawnctl_module
 from comms import Comms
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from tmux_transport import Tmux
 from store import Store
@@ -175,7 +176,7 @@ def test_send_cancels_copy_mode_once_then_confirms_submission(tmp_path) -> None:
     tmux = CopyModeClaudeTmux()
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux), attachment_root=tmp_path)
     try:
         async def go() -> dict[str, object]:
@@ -194,7 +195,7 @@ def test_send_reports_pane_mode_after_attempting_submission(tmp_path) -> None:
     tmux = CopyModeClaudeTmux(cancel_succeeds=False)
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux), attachment_root=tmp_path)
     try:
         async def go() -> dict[str, object]:
@@ -218,7 +219,7 @@ def test_claude_active_draft_redelivery_is_enter_only_and_reports_reason(
     tmux = ClaudeDraftTmux()
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux), attachment_root=tmp_path)
     try:
         async def go() -> dict[str, object]:

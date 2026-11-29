@@ -5,6 +5,7 @@ import pytest
 
 from ledger import Ledger
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 HOST = "fixture"
@@ -28,7 +29,7 @@ def memory(tmp_path, monkeypatch):
 async def ledger_with(owner_fields):
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, local_host=HOST)
+    sessions = assemble_sessions(store, local_host=HOST)
     await store.open_session(HOST, "owner", visibility="hidden", spec_ids=["spec_demo__bridge"], **owner_fields)
     await sessions.refresh()
     return store, Ledger(store, sessions=sessions)

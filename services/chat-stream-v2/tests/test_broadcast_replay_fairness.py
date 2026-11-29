@@ -10,7 +10,9 @@ from websockets.exceptions import ConnectionClosed
 
 from ingest import _identity_key
 from server import CLIENT_SEND_QUEUE_MAX, Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -56,8 +58,8 @@ async def _exercise(count, blocked=False):
     assert CLIENT_SEND_QUEUE_MAX == 256
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, local_host="h")
-    daemon = Server(port=0, store=store, sessions=sessions, local_host="h")
+    sessions = assemble_sessions(store, local_host="h")
+    daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="h")
     held_peer = None
     try:
         await store.open_session("h", "history", visibility="visible", pane_pid="8123")

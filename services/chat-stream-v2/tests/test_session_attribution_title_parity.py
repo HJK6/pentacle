@@ -5,6 +5,7 @@ import pytest
 import ingest as ingest_module
 from ingest import Ingest, _StreamIngest
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from ledger import NudgeJob
 from test_nudges import Harness
@@ -23,7 +24,7 @@ def test_foreign_descendant_transcript_cannot_first_bind(monkeypatch):
         monkeypatch.setattr(ingest_module, "process_tree", tree)
         monkeypatch.setattr(ingest_module, "_open_transcripts", transcripts)
         try:
-            sessions = Sessions(store, local_host="h")
+            sessions = assemble_sessions(store, local_host="h")
             await sessions.open("h", "v2-new", provider="codex", pane_pid="8123", created_at="2026-09-09T16:19:32Z")
             ingest = Ingest(store, sessions, Tmux(), lambda frame: asyncio.sleep(0), local_host="h", recent_limit=500)
             row = sessions.get("h:v2-new")
@@ -38,7 +39,7 @@ def test_old_history_does_not_restore_new_generation_engagement():
     async def run():
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, local_host="h")
+            sessions = assemble_sessions(store, local_host="h")
             await sessions.open("h", "v2-new", provider="codex", created_at="2026-09-09T16:19:32Z")
             await store.append_session_event("h:v2-new", {"kind":"USER", "text":"D2 actor READY", "timestamp":"2026-09-08T22:24:44Z"}, identity="old-history", limit=500)
             sessions.restore_genuine_activity("h:v2-new", await store.fetch_session_event_tail("h:v2-new",limit=500))
@@ -116,7 +117,7 @@ def _actual_provider_descriptor_case(tmp_path, mode, expected):
             async def pane_pid(self,name): return str(proc.pid)
         try:
             started_at=subprocess.check_output(["ps","-p",str(proc.pid),"-o","lstart="],text=True,timeout=2).strip()
-            sessions=Sessions(store,local_host="h")
+            sessions=assemble_sessions(store,local_host="h")
             await sessions.open("h","v2-descriptor",provider="codex",pane_pid=str(proc.pid),
                 observer_binding={"executable":os.path.realpath(actor_executable),
                     "pane_started_at":started_at})
@@ -183,7 +184,7 @@ def test_spawn_retains_readable_current_process_birth():
     async def run():
         store=Store(":memory:"); store.start()
         try:
-            sessions=Sessions(store,local_host="h")
+            sessions=assemble_sessions(store,local_host="h")
             ctl=SpawnCtl(store,sessions)
             assert await ctl._pane_started_at(str(os.getpid()),host="h") == " ".join(expected.split())
         finally: store.stop()
@@ -263,7 +264,7 @@ def test_remote_restart_restores_user_grace_and_preserves_cooldown(tmp_path,monk
             await capture(h.sessions)
             assert (await NudgeJob(h.sessions,Comms(),store).run_pass()).sent==1
             before=time.time();store.stop();store=Store(db);store.start()
-            sessions=Sessions(store,local_host="hosta");await sessions.refresh();await capture(sessions)
+            sessions=assemble_sessions(store,local_host="hosta");await sessions.refresh();await capture(sessions)
             job=NudgeJob(sessions,Comms(),store)
             assert (await job.run_pass()).sent==0
             monkeypatch.setattr(ledger.time,"time",lambda:before+3601)

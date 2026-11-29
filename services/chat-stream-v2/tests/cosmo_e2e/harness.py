@@ -37,10 +37,13 @@ import websockets
 from _shared import operator_auth
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from blobs import BlobStore, DEFAULT_BLOB_ROOT
+from main import assemble_blobs
 from comms import Comms
 from cosmo_push import CosmoPush
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from transcribe import Transcriber
 
@@ -401,13 +404,13 @@ class FoundationHarness:
         await composite.ensure_projection()
         self.composite = composite
 
-        sessions = Sessions(store, tmux=None, local_host=LOCAL)
+        sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
         await sessions.refresh()
-        blob_store = BlobStore(self.blob_root, attachment_store=store)
+        blob_store = assemble_blobs(self.blob_root, attachment_store=store)
         await blob_store.start()
         self.blob_store = blob_store
         comms = Comms(store, sessions, None, blob_store=blob_store)
-        server = Server(host="127.0.0.1", port=port, store=store, sessions=sessions,
+        server = assemble_server(host="127.0.0.1", port=port, store=store, sessions=sessions,
                         comms=comms, local_host=LOCAL)
         server.assistant_composite = composite
         server.assistant_composites = {"daff": composite}

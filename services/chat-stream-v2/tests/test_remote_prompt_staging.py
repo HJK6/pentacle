@@ -13,6 +13,7 @@ import pytest
 
 import spawnctl as spawnctl_mod  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from tmux_transport import Tmux
 from store import Store  # noqa: E402
@@ -165,7 +166,7 @@ def test_staging_failure_persists_structured_receipt_and_await_exposes_it(tmp_pa
         store.start()
         try:
             tmux = FailingStageTmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=host), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=host), tmux=tmux)
             with pytest.raises(VerbError) as exc:
                 await ctl.spawn(
                     {"objective": "Exercise the existing spawn contract", "command": "stub", "session_name": name, "request_id": request_id, "prompt": brief},

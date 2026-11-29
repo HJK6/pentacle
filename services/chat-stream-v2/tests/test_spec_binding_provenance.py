@@ -12,7 +12,9 @@ import pytest
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store, normalize_spec_ids  # noqa: E402
 from uiverbs import UIVerbs  # noqa: E402
@@ -260,7 +262,7 @@ def test_cross_host_resolution_uses_daemon_local_synced_memory_root(
         store.start()
         try:
             ctl = SpawnCtl(
-                store, Sessions(store, local_host="hosta"), tmux=object(), specs=catalog,
+                store, assemble_sessions(store, local_host="hosta"), tmux=object(), specs=catalog,
             )
             binding = await ctl._resolve_spec_binding(
                 {"spec_id": SPEC_ID}, "hostc", "cross-host",
@@ -313,7 +315,7 @@ def test_unknown_spawn_spec_fails_before_reservation() -> None:
     async def go() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         try:
             ctl = SpawnCtl(store, sessions, tmux=object(), specs=Catalog())
             with pytest.raises(VerbError) as raised:
@@ -344,7 +346,7 @@ def test_fresh_spec_missing_from_cached_catalog_resolves_from_live_tree(
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
             binding = await ctl._resolve_spec_binding({"spec_id": SPEC_ID}, "alpha", "fresh")
             assert binding["spec_resolution"] == "resolved"
         finally:
@@ -372,7 +374,7 @@ def test_peer_moved_spec_repro_ignores_nonexistent_cached_path(
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
             binding = await ctl._resolve_spec_binding({"spec_id": SPEC_ID}, "alpha", "moved")
             assert binding["spec_resolution"] == "resolved"
             resolution = catalog.resolve_for_spawn(SPEC_ID)
@@ -423,7 +425,7 @@ def test_true_live_tree_ambiguity_errors_with_candidates(
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
             with pytest.raises(VerbError) as raised:
                 await ctl._resolve_spec_binding({"spec_id": SPEC_ID}, "alpha", "ambiguous")
             assert raised.value.code == "spec_unresolved"
@@ -454,7 +456,7 @@ def test_unknown_spec_error_names_catalog_and_live_tree_lookup(
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host="alpha"), tmux=object(), specs=catalog)
             with pytest.raises(VerbError) as raised:
                 await ctl._resolve_spec_binding({"spec_id": missing}, "alpha", "missing")
             assert raised.value.extra == {
@@ -495,10 +497,10 @@ def test_cataloged_spawn_persists_binding_and_inspect_reads_it(
 
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         tmux = SpawnTmux()
         ctl = SpawnCtl(store, sessions, tmux=tmux, specs=catalog)
-        server = Server(store=store, sessions=sessions, spawnctl=ctl, local_host="alpha")
+        server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host="alpha")
         try:
             (spawned,) = await server._dispatch(json.dumps({"objective": "Exercise the existing spawn contract",
                 "type": "spawn",
@@ -556,7 +558,7 @@ def test_spawn_materializes_resolver_canonical_binding_after_store_restart(
         store.start()
         try:
             binding = await SpawnCtl(
-                store, Sessions(store, local_host="alpha"), tmux=object(), specs=catalog,
+                store, assemble_sessions(store, local_host="alpha"), tmux=object(), specs=catalog,
             )._resolve_spec_binding({"spec_id": folder_alias}, "alpha", "canonical")
             assert binding["spec_id"] == canonical_id
             assert binding["spec_ids"] == [canonical_id]
@@ -586,12 +588,12 @@ def test_attach_updates_inspect_and_ledger_agreement() -> None:
         store = Store(":memory:")
         store.start()
         await link_specs(store, CANONICAL_SPEC_ID)
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         await sessions.open("alpha", "attach", visibility="hidden")
         catalog = Catalog()
         spawnctl = SpawnCtl(store, sessions, tmux=object(), specs=catalog)
         uiverbs = UIVerbs(store, sessions, spawnctl, specs=catalog)
-        server = Server(store=store, sessions=sessions)
+        server = assemble_server(store=store, sessions=sessions)
         server.handlers.update(uiverbs.wire_handlers())
         try:
             (attached,) = await server._dispatch(json.dumps({
@@ -627,7 +629,7 @@ def test_report_qa_attestation_round_trips() -> None:
         store.start()
         try:
             await store.open_session("alpha", "worker", visibility="hidden")
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             attestation = {"stream_id": "hosta:review", "report_id": "review-123"}
             evidence = {
                 "subject_sha": "0" * 40,

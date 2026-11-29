@@ -11,6 +11,7 @@ import pytest
 import spawn_creation
 from machines import MachineConfig
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl, VerbError
 from store import Store
 from tests.test_spawn_cancel_fence_holes import ReconTmux
@@ -42,7 +43,7 @@ class Hosts:
 
 def controller(store, tmux, owner="owner"):
     hosts = Hosts(tmux)
-    return SpawnCtl(store, Sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
+    return SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
                     tmux=tmux, hosts=hosts, owner_instance_id=owner)
 
 

@@ -443,12 +443,14 @@ def test_readonly_work_owed_rpc_and_real_cli_transport(tmp_path):
     from pathlib import Path
     import sys
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from store import STREAM_TOKEN_HASH_VERSION
     async def run():
         store = Store(); store.start()
-        sessions = Sessions(store, local_host=HOST)
-        server = Server(store=store, sessions=sessions, local_host=HOST, port=0)
+        sessions = assemble_sessions(store, local_host=HOST)
+        server = assemble_server(store=store, sessions=sessions, local_host=HOST, port=0)
         try:
             await observe(store, "in_progress", "start", 100)
             owner = await lead(store)

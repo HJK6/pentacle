@@ -12,6 +12,7 @@ from account_runtime import AccountRuntime
 from account_store import AccountStore
 from provider_accounts import AccountError
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 from test_account_rotation import binding, observation, NOW
 from test_account_runtime import AUTH, setup
@@ -384,7 +385,7 @@ def test_runtime_restart_terminalizes_pending_only_and_fences_late_old_completio
             connection.close()
             composite = runtime.server.assistant_composite
             store.stop(); store = Store(str(path)); store.start()
-            restarted = AccountRuntime(store, Sessions(store, local_host="host-a"), policy={"enabled": False}, clock=lambda: NOW)
+            restarted = AccountRuntime(store, assemble_sessions(store, local_host="host-a"), policy={"enabled": False}, clock=lambda: NOW)
             restarted.attach(SimpleNamespace(assistant_composite=composite, handlers={}), SimpleNamespace(), SimpleNamespace())
             await restarted.start()
             current = await state(restarted, account)

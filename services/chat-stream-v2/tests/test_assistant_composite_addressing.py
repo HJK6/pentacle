@@ -16,6 +16,7 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import ASSISTANT_ALIAS, Server
+from main import assemble_server
 from sessions import Sessions, VerbError
 from test_send_semantics import FakeTmux, HOST, _new_comms
 
@@ -64,7 +65,7 @@ class _Harness:
         await self.composite.load_binding()
         await self.composite.ensure_projection()
         await self.sessions.refresh()
-        self.server = Server(store=self.store, sessions=self.sessions, comms=self.comms, local_host=HOST)
+        self.server = assemble_server(store=self.store, sessions=self.sessions, comms=self.comms, local_host=HOST)
         self.server.assistant_composites = {ALIAS: self.composite}
         self.server.assistant_composite = self.composite
         if front_desk:

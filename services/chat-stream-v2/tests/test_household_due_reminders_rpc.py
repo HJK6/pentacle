@@ -12,7 +12,9 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from comms import Comms
 from ledger import Ledger
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 import household_due_reminders as tool
 
@@ -78,11 +80,11 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             async def push(**payload):
                 pushed.append(payload)
             composite.reply_push = push
-            sessions = Sessions(store, tmux=None, local_host=host)
+            sessions = assemble_sessions(store, tmux=None, local_host=host)
             sink = DeskSink(store, sessions)
             sessions.assistant.front_desk = composite
             await sessions.refresh()
-            server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=sink, ledger=Ledger(store, sessions, sink), local_host=host)
+            server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=sink, ledger=Ledger(store, sessions, sink), local_host=host)
             server.assistant_composite = composite
             port = await server.bind()
             # The real CLI authenticates only through these fixture seat token files.

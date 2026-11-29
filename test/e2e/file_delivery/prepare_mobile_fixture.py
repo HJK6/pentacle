@@ -19,8 +19,11 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT/'services/chat-stream-v2'), str(ROOT/'services')]
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from blobs import BlobStore, Promptless
+from main import assemble_blobs
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 BODY = b'%PDF synthetic mobile file gate'
@@ -34,7 +37,7 @@ async def prepare(destination):
     (root/'synthetic-fixture.json').write_text(json.dumps({'schema': 1, 'synthetic_only': True}))
     store = Store(str(root/'sessions.db'))
     store.start()
-    blobs = BlobStore(str(root/'blobs'), attachment_store=store)
+    blobs = assemble_blobs(str(root/'blobs'), attachment_store=store)
     await blobs.start()
     try:
         seat = await store.open_session('fixture','publisher',provider='codex',role='assistant',visibility='default',pane_status='pane_alive',effective_model='gpt-6-sol',effective_effort='high')
@@ -43,7 +46,7 @@ async def prepare(destination):
                'PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID':SEAT,'PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION':generation}
         composite = AssistantComposite(store,config=AssistantCompositeConfig.from_env(env))
         await composite.ensure_projection()
-        server = Server(store=store,sessions=Sessions(store,tmux=None,local_host='fixture'),comms=SimpleNamespace(blob_store=blobs),local_host='fixture')
+        server = assemble_server(store=store,sessions=assemble_sessions(store,tmux=None,local_host='fixture'),comms=SimpleNamespace(blob_store=blobs),local_host='fixture')
         server.assistant_composite = composite
         composite.publication_attachments = server._assistant_publication_attachments
         auth = {'token_verified':True,'stream_id':SEAT,'session_generation':generation}

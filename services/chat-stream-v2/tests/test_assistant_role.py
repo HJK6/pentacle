@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -22,7 +23,7 @@ def scenario(fn):
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=GoneTmux(), local_host=HOST)
+            sessions = assemble_sessions(store, tmux=GoneTmux(), local_host=HOST)
             await fn(store, sessions)
         finally:
             store.stop()
@@ -66,7 +67,7 @@ def test_duplicate_role_grant_refused_and_holder_survives_restart(monkeypatch):
         await store.open_session(HOST, "first", role="assistant")
         await store.open_session(HOST, "second", role="lead")
         await sessions.refresh()
-        restarted = Sessions(store, local_host=HOST)
+        restarted = assemble_sessions(store, local_host=HOST)
         await restarted.refresh()
         with pytest.raises(VerbError) as exc:
             await restarted.set_role(HOST, "second", "assistant", auth_context=OPERATOR)
@@ -128,7 +129,7 @@ def test_pending_spawn_blocks_replacement_after_restart(monkeypatch):
     async def check(store, sessions):
         assert await store.reserve_stream_id(HOST,"pending",ttl_s=180,request_id="pending-1",nonce="n1")
         assert await store.record_spawn_intent(HOST,"pending",{"open_fields":{"role":"assistant"}},request_id="pending-1",nonce="n1")
-        restarted = Sessions(store, tmux=LiveTmux(), local_host=HOST)
+        restarted = assemble_sessions(store, tmux=LiveTmux(), local_host=HOST)
         await restarted.refresh()
         ctl = SpawnCtl(store,restarted,tmux=restarted.tmux)
         with pytest.raises(VerbError) as exc:
@@ -236,9 +237,10 @@ def test_close_rpc_cannot_supply_managed_kind(monkeypatch):
     monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
     async def check(store,sessions):
         from server import Server
+        from main import assemble_server
         await store.open_session(HOST,"helper",role="assistant")
         await sessions.refresh()
-        server=Server(store=store,sessions=sessions,local_host=HOST)
+        server=assemble_server(store=store,sessions=sessions,local_host=HOST)
         with pytest.raises(VerbError) as exc:
             await server._on_close({"stream_id":"hosta:helper","close_kind":"handed_off","operator_confirm":True,"_auth_context":OPERATOR})
         assert exc.value.code=="close_protected"
@@ -328,7 +330,7 @@ def test_front_desk_handoff_persists_hidden_without_role_env(monkeypatch, tmp_pa
                                            visibility="hidden", pane_status="pane_alive",
                                            effective_model="claude-opus-5-5", effective_effort="medium")
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             await sessions.refresh()
             _front_desk_composite(store, sessions, bound=("localhost:old", old["session_generation"]))
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=_machine(tmp_path))
@@ -362,7 +364,7 @@ def test_front_desk_recovery_spec_hides_parentless_seat_before_binding_loads(mon
             await store.open_session("localhost", "parent", provider="claude", role="lead",
                                      visibility="default", pane_status="pane_alive")
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             await sessions.refresh()
             _front_desk_composite(store, sessions)  # binding not loaded: nothing bound
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=_machine(tmp_path), specs=_FdCatalog())

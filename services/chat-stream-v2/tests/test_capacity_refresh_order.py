@@ -11,6 +11,7 @@ import asyncio
 import pytest
 
 from sessions import Sessions
+from main import assemble_sessions
 from test_event_push import CURRENT_CODEX_ROLLOUT, _proven_codex_ev, _push, _sink
 from test_ingest import FIXTURES, _StreamIngest, _codex_ingest, _codex_row, _open_store
 
@@ -53,7 +54,7 @@ async def _remote(store, *, sessions=True):
                              provider="codex", pane_pid="8123")
     registry = None
     if sessions:
-        registry = Sessions(store, local_host="hostd")
+        registry = assemble_sessions(store, local_host="hostd")
         await registry.refresh()
     ep, frames, _ = _sink(store, sessions=registry)
     return ep, frames
@@ -149,7 +150,7 @@ def test_registry_refresh_still_precedes_the_inventory_emit(monkeypatch):
         try:
             await store.open_session(REMOTE_HOST, REMOTE_NAME, visibility="visible",
                                      provider="codex", pane_pid="8123")
-            registry = Sessions(store, local_host="hostd")
+            registry = assemble_sessions(store, local_host="hostd")
             await registry.refresh()
             ep, frames, _ = _sink(store, sessions=registry, emit_inventory=True)
             import store_capacity_retry

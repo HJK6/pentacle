@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager
 import pytest
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 @asynccontextmanager
@@ -25,8 +27,8 @@ async def fixture(tmp_path, monkeypatch):
                 if self.failures: raise VerbError(self.failures.pop(0),'Synthetic transient failure')
                 return {'type':'spawn.ok','stream_id':'fixture:created'}
         spawned=Spawn()
-        sessions=Sessions(store,tmux=None,local_host='fixture')
-        server=Server(store=store,sessions=sessions,spawnctl=spawned,local_host='fixture')
+        sessions=assemble_sessions(store,tmux=None,local_host='fixture')
+        server=assemble_server(store=store,sessions=sessions,spawnctl=spawned,local_host='fixture')
         server.assistant_composite=AssistantComposite(store,config=AssistantCompositeConfig.from_env({
             'PENTACLE_ASSISTANT_COMPOSITE_ENABLED':'1','PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID':'fixture:assistant',
             'PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID':'fixture:primary',

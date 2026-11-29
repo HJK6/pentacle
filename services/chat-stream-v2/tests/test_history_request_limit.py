@@ -10,7 +10,9 @@ import websockets
 
 from _shared import operator_auth
 from server import RECENT_LIMIT, Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 STREAM = "fixture-host:history"
@@ -81,13 +83,13 @@ async def history(tmp_path):
         for name in ("history", "other"):
             await store.open_session("fixture-host", name, provider="codex", pane_status="pane_alive",
                 created_at="2026-01-01T00:00:00Z")
-        sessions = Sessions(store, tmux=None, local_host="fixture-host")
+        sessions = assemble_sessions(store, tmux=None, local_host="fixture-host")
         await sessions.refresh()
         registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operator.json")
         registry.initialize()
         _, envelope = registry.issue("pentacle", label="History fixture")
         operator = operator_auth.decode_envelope(envelope)
-        server = Server(host="127.0.0.1", port=0, dot_tls_port=0, store=store,
+        server = assemble_server(host="127.0.0.1", port=0, dot_tls_port=0, store=store,
             sessions=sessions, local_host="fixture-host")
         server.operator_credential_registry = registry
         port = await server.bind()

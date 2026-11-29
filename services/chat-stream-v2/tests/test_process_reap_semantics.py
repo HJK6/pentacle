@@ -129,6 +129,7 @@ def test_saved_sessions_capture_reopens_and_reaps_with_recording_sink(tmp_path, 
     import subprocess
     import sys
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     from tmux_transport import Tmux
     from tests.tmux_isolation import isolate_tmux
@@ -173,7 +174,7 @@ def test_saved_sessions_capture_reopens_and_reaps_with_recording_sink(tmp_path, 
             # Birth/capture second equality must not accidentally qualify an
             # alternate. Let the disposable process precede capture by >1s.
             await asyncio.sleep(1.05)
-            sessions = Sessions(store, tmux=terminal, local_host="local")
+            sessions = assemble_sessions(store, tmux=terminal, local_host="local")
             pane = await terminal.close_pane_identity("owned")
             assert pane is not None
             tracked, records, proofs, complete = await sessions._capture_tree_identity("owned", str(root), pane)
@@ -246,6 +247,7 @@ def test_saved_alternate_proof_reaches_only_the_allowed_signal_sink(tmp_path, ca
     from collections import Counter
     import json
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     from v2_runtime import iso_now
 
@@ -300,7 +302,7 @@ def test_saved_alternate_proof_reaches_only_the_allowed_signal_sink(tmp_path, ca
                 {"pid": 42420, "ownership_proof_v2": proof}])
             assert store.stop()
             store.start()
-            owner = SessionReconciler(Sessions(store, local_host="local"), Hosts())
+            owner = SessionReconciler(assemble_sessions(store, local_host="local"), Hosts())
             await owner._reconcile_closed_survivors(Counter())
             row = await store.get_session_reap("local:owned")
             assert deliveries == ([("local", [42420], 15)] if reason is None else [])

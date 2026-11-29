@@ -73,6 +73,7 @@ def test_historical_routing_ack_columns_remain_readable_without_startup_migratio
 # the routing write itself fails or races without patching the observer.
 from ingest import append_ingested_event  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from test_event_push import _push, _sink  # noqa: E402
 
 SONNET = ("claude-sonnet-4-8", "low")
@@ -85,7 +86,7 @@ async def _broadcast(_frame: dict) -> None:
 async def _claude(tmp_path, name: str = "claude-routing", **fields):
     store = Store(str(tmp_path / "positions.db"))
     store.start()
-    sessions = Sessions(store, local_host=HOST)
+    sessions = assemble_sessions(store, local_host=HOST)
     await sessions.open(
         HOST, name, provider="claude", requested_model="claude-opus-4-8",
         requested_effort="high", pane_status="pane_alive", **fields,

@@ -11,6 +11,7 @@ import pytest
 
 import server as server_module
 from server import Server
+from main import assemble_server
 
 
 class _Socket:
@@ -45,7 +46,7 @@ def test_all_requested_bind_failure_reports_errno(
     monkeypatch.setattr(server_module, "serve", fake_serve)
 
     async def exercise() -> None:
-        daemon = Server(port=0, binds=["192.0.2.1"])
+        daemon = assemble_server(port=0, binds=["192.0.2.1"])
         with caplog.at_level(logging.ERROR, logger=server_module.log.name):
             with pytest.raises(OSError) as failure:
                 await daemon.bind()
@@ -70,7 +71,7 @@ def test_requested_bind_failure_is_fatal_and_closes_survivor(
     monkeypatch.setattr(server_module, "serve", fake_serve)
 
     async def exercise() -> None:
-        daemon = Server(
+        daemon = assemble_server(
             port=7791,
             binds=["127.0.0.1", "192.0.2.1"],
         )
