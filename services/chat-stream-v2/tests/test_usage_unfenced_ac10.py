@@ -21,6 +21,7 @@ import pytest
 
 from event_push import EventPush
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 pytestmark = pytest.mark.usefixtures("fixed_satellite_stats")
@@ -82,7 +83,7 @@ class _Rig:
         self.db = tmp_path / "sessions.db"
         self.store = Store(str(self.db))
         self.store.start()
-        self.sessions = Sessions(self.store, local_host="coordinator")
+        self.sessions = assemble_sessions(self.store, local_host="coordinator")
 
         async def stats_handler(_host, _stats):
             return None

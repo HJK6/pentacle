@@ -625,7 +625,9 @@ def test_projection_unavailable_rolls_source_insert_back():
 
 def test_inspect_readback_exposes_effective_toggle_and_binding():
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     async def _go():
         store = Store(":memory:")
         store.start()
@@ -633,9 +635,9 @@ def test_inspect_readback_exposes_effective_toggle_and_binding():
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
             composite = AssistantComposite(store, config=_config(root["session_generation"]))
             await composite.ensure_projection()
-            sessions = Sessions(store, tmux=None, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=None, local_host="fixture-chat")
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, local_host="fixture-chat")
             server.assistant_composite = composite
             before = await server._on_inspect_stream({
                 "host": "fixture-chat", "session_name": "assistant", "event_tail": 0,
@@ -1040,7 +1042,9 @@ def test_isolated_socket_publishes_one_markdown_reply_and_keeps_next_mirror(tmp_
     import json
     import websockets
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from store import STREAM_TOKEN_HASH_VERSION
     from ingest import broadcast_assistant_mirror
 
@@ -1057,9 +1061,9 @@ def test_isolated_socket_publishes_one_markdown_reply_and_keeps_next_mirror(tmp_
                 return {"delivery": "landed"}
             composite = AssistantComposite(store, config=_config(root["session_generation"]), dispatch=dispatch)
             await composite.ensure_projection()
-            sessions = Sessions(store, local_host="fixture-chat")
+            sessions = assemble_sessions(store, local_host="fixture-chat")
             await sessions.refresh()
-            server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host="fixture-chat")
+            server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host="fixture-chat")
             server.assistant_composite = composite
             composite.broadcast = server.broadcast
             port = await server.bind()

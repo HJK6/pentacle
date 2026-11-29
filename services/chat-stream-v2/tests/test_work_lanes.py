@@ -1322,6 +1322,7 @@ def test_reviewed_lane_rotating_presence_resumes_once_without_widening_stale(tmp
     from presence import PresenceConfig, PresenceObservation, RemotePresence
     from reconciler import ReconcileConfig, SessionReconciler
     from sessions import Sessions
+    from main import assemble_sessions
     from test_work_lane_completion import build_lane
 
     clock = [2_000_000_000.]
@@ -1336,7 +1337,7 @@ def test_reviewed_lane_rotating_presence_resumes_once_without_widening_stale(tmp
         monkeypatch.setattr(time, "time", lambda: clock[0])
         workers = [await env.seat(f"rotation-{n}", role="worker", assigned_spec_id=identity,
                                   pane_status="pane_alive") for n, identity in enumerate(ids)]
-        sessions = Sessions(env.store, local_host="host-a")
+        sessions = assemble_sessions(env.store, local_host="host-a")
         await sessions.refresh()
         for sid, _ in workers:
             sessions.apply_live(sid, online=True, pane_status="pane_alive")

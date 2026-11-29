@@ -11,6 +11,7 @@ import pytest
 
 from _shared.specs_service import SpecsSubsystem
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_spawn_error_no_phantom_row import BootReadyTmux
@@ -68,7 +69,7 @@ class CountingTmux(BootReadyTmux):
 
 async def setup(root, store, monkeypatch, resolved_role=None):
     tmux = CountingTmux()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     specs = SpecsSubsystem(memory_root=root, session_summaries=lambda: [], changed_callback=lambda _: None)
     ctl = SpawnCtl(store, sessions, tmux=tmux, specs=specs)
     from test_work_owed import observe

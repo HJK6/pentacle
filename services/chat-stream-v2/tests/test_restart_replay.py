@@ -8,6 +8,7 @@ import pytest
 from ingest import Ingest, IngestConfig, _close_stream, append_ingested_event
 from routing_integrity import RoutingIntegrity
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from store_call_diag import call_name
 
@@ -36,7 +37,7 @@ def records(provider, count=6):
 async def fixture(path, provider):
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, local_host="fixture")
+    sessions = assemble_sessions(store, local_host="fixture")
     await sessions.open("fixture", "replay", provider=provider, jsonl_path=str(path),
                         pane_pid="4321", claude_session_id="native",
                         session_generation="fixed-generation")

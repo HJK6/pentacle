@@ -377,11 +377,12 @@ def test_drain_rereads_membership_after_index_scan_and_membership_clear_is_atomi
 def test_periodic_drain_and_session_inventory_emit_trigger_episodes():
     from inventory import InventoryEmitter
     from sessions import Sessions
+    from main import assemble_sessions
     from work_lanes_projection import WorkLanesInventory
     async def body(env):
         lane = (await env.adopt(state="paused", lead=False, owner="operator", members=["spec_demo__span"]))["lane"]
         await seed_observations(env.store, [obs("in_progress")])
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
         frames = []
         async def broadcast(frame):

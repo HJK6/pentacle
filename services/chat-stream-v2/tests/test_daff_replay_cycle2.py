@@ -13,7 +13,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -78,9 +80,9 @@ async def _build(store, *, dispatch, question_answer=None):
         dispatch=dispatch, question_answer=question_answer)
     await daff.load_binding()
     await daff.ensure_projection()
-    sessions = Sessions(store, tmux=None, local_host=LOCAL)
+    sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
     await sessions.refresh()
-    server = Server(store=store, sessions=sessions, local_host=LOCAL)
+    server = assemble_server(store=store, sessions=sessions, local_host=LOCAL)
     server.assistant_composites = {"daff": daff}
     server.assistant_composite = daff
     return daff, daff_seat, sessions, server

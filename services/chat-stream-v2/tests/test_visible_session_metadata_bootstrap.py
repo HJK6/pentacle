@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -19,9 +21,9 @@ def test_operator_send_bootstraps_visible_title_and_card() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             await sessions.open("local", "visible", provider="claude", visibility="default")
-            server = Server(store=store, sessions=sessions, comms=_Comms(), local_host="local")
+            server = assemble_server(store=store, sessions=sessions, comms=_Comms(), local_host="local")
             reply = await server._on_send({
                 "host": "local",
                 "session_name": "visible",
@@ -44,10 +46,10 @@ def test_non_operator_or_hidden_send_does_not_bootstrap_metadata() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             await sessions.open("local", "hidden", provider="claude", visibility="hidden")
             await sessions.open("local", "seat", provider="claude", visibility="default")
-            server = Server(store=store, sessions=sessions, comms=_Comms(), local_host="local")
+            server = assemble_server(store=store, sessions=sessions, comms=_Comms(), local_host="local")
             await server._on_send({
                 "host": "local", "session_name": "hidden", "text": "Hidden work",
                 "_auth_context": {"operator_authenticated": True},

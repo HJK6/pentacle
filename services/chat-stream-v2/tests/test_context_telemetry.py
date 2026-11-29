@@ -5,15 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 
-from ingest import Ingest
+from ingest import Ingest, append_ingested_event
 from context_adapters import ContextReading
 from routing_integrity import RoutingIntegrity
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
 HOST = "hostb"
+
+
+async def _no_broadcast(_frame: dict) -> None:
+    return None
 
 
 class _Tmux:
@@ -45,9 +51,9 @@ def test_claude_events_populate_status_list_and_inspect_context_fields(tmp_path)
     async def run() -> None:
         store = Store(str(tmp_path / "claude.db"))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         observer = RoutingIntegrity(store, sessions)
-        server = Server(store=store, sessions=sessions)
+        server = assemble_server(store=store, sessions=sessions)
         stream_id = f"{HOST}:claude-context"
         try:
             await sessions.open(
@@ -60,13 +66,16 @@ def test_claude_events_populate_status_list_and_inspect_context_fields(tmp_path)
                 pane_status="pane_alive",
             )
 
-            await observer.observe_claude_event(
+            # The observer reads durable rows, so append through ingest as production does.
+            await append_ingested_event(
+                store, _no_broadcast,
                 {
                     "stream_id": stream_id,
                     "provider": "claude",
                     "kind": "ASSIST_TEXT",
                     "timestamp": "2026-08-14T12:25:10Z",
                     "raw": {
+                        "jsonl_record_uuid": "context-1",
                         "model": "claude-fable-5",
                         "effort": "high",
                         "source_session_identity": "claude-main-1",
@@ -77,16 +86,19 @@ def test_claude_events_populate_status_list_and_inspect_context_fields(tmp_path)
                             "cache_creation_input_tokens": 5_000,
                         },
                     },
-                }
+                },
+                recent_limit=500, routing_integrity=observer,
             )
 
-            await observer.observe_claude_event(
+            await append_ingested_event(
+                store, _no_broadcast,
                 {
                     "stream_id": stream_id,
                     "provider": "claude",
                     "kind": "ASSIST_TEXT",
                     "timestamp": "2026-08-14T12:26:10Z",
                     "raw": {
+                        "jsonl_record_uuid": "context-2",
                         "model": "claude-fable-5",
                         "effort": "high",
                         "source_session_identity": "claude-main-1",
@@ -97,7 +109,8 @@ def test_claude_events_populate_status_list_and_inspect_context_fields(tmp_path)
                             "cache_creation_input_tokens": 5_000,
                         },
                     },
-                }
+                },
+                recent_limit=500, routing_integrity=observer,
             )
 
             listed, inspect, status = await _surfaces(server, stream_id)
@@ -144,9 +157,9 @@ def test_fd_bound_codex_token_count_populates_context_without_event_tail_row(tmp
         )
         store = Store(str(tmp_path / "fd-bound.db"))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         observer = RoutingIntegrity(store, sessions)
-        server = Server(store=store, sessions=sessions)
+        server = assemble_server(store=store, sessions=sessions)
         stream_id = f"{HOST}:codex-fd-context"
         try:
             await sessions.open(
@@ -205,9 +218,9 @@ def test_fd_bound_codex_token_count_without_session_identity_stays_null(tmp_path
         )
         store = Store(str(tmp_path / "unbound-fd.db"))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         observer = RoutingIntegrity(store, sessions)
-        server = Server(store=store, sessions=sessions)
+        server = assemble_server(store=store, sessions=sessions)
         stream_id = f"{HOST}:codex-unbound-context"
         try:
             await sessions.open(
@@ -242,7 +255,7 @@ def test_configured_assistant_backend_keeps_telemetry_without_pressure(tmp_path)
     async def run() -> None:
         store = Store(str(tmp_path / "assistant-context.db"))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         configured = f"{HOST}:assistant-authority"
         observer = RoutingIntegrity(
             store, sessions,

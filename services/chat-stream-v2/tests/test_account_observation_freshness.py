@@ -17,6 +17,7 @@ from provider_accounts import AccountError
 from account_executor import AccountExecutor
 from account_runtime import AccountRuntime
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_account_rotation import binding, observation, policy, NOW
 
@@ -113,7 +114,7 @@ def test_actual_stale_observer_preserves_existing_daemon_health(tmp_path,monkeyp
     f=fixture_native(tmp_path,monkeypatch)
     async def journey():
         store=Store(':memory:');store.start()
-        runtime=AccountRuntime(store,Sessions(store),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store),policy=policy(),clock=lambda:NOW)
         async def execute(account,action,*args):
             try: f.observe(f.account,collect_usage=lambda *_:None,run=f.run)
             except AccountError as exc:return {'outcome':str(exc)}
@@ -246,7 +247,7 @@ def test_daemon_timeout_never_becomes_identity_failure():
 
 def test_existing_host_slot_serializes_cells_other_host_progresses_after_caller_timeout():
     async def journey():
-        store=Store(':memory:');store.start();runtime=AccountRuntime(store,Sessions(store),policy=policy(),clock=lambda:NOW)
+        store=Store(':memory:');store.start();runtime=AccountRuntime(store,assemble_sessions(store),policy=policy(),clock=lambda:NOW)
         first=binding();peer=binding('spare');other=binding(host='host-b');entered=asyncio.Event();release=asyncio.Event();seen=[]
         async def execute(account,*_):
             seen.append(account.key)

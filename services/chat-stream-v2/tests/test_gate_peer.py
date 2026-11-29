@@ -1,6 +1,7 @@
 """Exercise bundle admission and the peer's real lock through a fake SSH transport."""
 import importlib.util
 import io
+import os
 import shlex
 import subprocess
 import sys
@@ -114,7 +115,7 @@ def test_path_requires_file_tier(candidate, monkeypatch, capsys):
     assert "path" in capsys.readouterr().err.lower()
 
 
-@pytest.mark.parametrize("mode", ["success", "no_junit", "mismatch", "tool_bin", "missing_tool_bin"])
+@pytest.mark.parametrize("mode", ["success", "no_junit", "mismatch", "tool_bin", "missing_tool_bin", "umask"])
 def test_file_tier_runs_selected_file_and_returns_evidence(candidate, monkeypatch, tmp_path, capsys, mode):
     repo = tmp_path / "source"
     scripts = repo / "scripts"
@@ -150,6 +151,8 @@ import json, os, pathlib, sys
 if {mode == "tool_bin"!r}:
     assert os.environ["PATH"].split(os.pathsep)[0] == {str(tool_bin)!r}
     assert os.environ.get("TMUX_TMPDIR") == os.environ["TMPDIR"]
+if {mode == "umask"!r}:
+    assert os.umask(0o022) == 0o022, "file tier must run pytest under the gate umask"
 assert sys.argv[1:3] == ["-m", "pytest"]
 assert sys.argv[3].endswith("services/chat-stream-v2/tests/test_x.py")
 assert sys.argv[4:7] == ["-q", "-p", "no:cacheprovider"]
@@ -165,8 +168,12 @@ print("file test ran")
     candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
     fake_ssh(monkeypatch, tmp_path, mismatch=mode == "mismatch")
     extra = ["--tool-bin", "gate-tools"] if mode in {"tool_bin", "missing_tool_bin"} else []
-    result = peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py", *extra])
-    if mode not in {"success", "tool_bin"}:
+    ambient = os.umask(0o002 if mode == "umask" else 0o022)  # a peer whose SSH session has umask 002
+    try:
+        result = peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py", *extra])
+    finally:
+        os.umask(ambient)
+    if mode not in {"success", "tool_bin", "umask"}:
         assert result != 0
         assert "PASS" not in capsys.readouterr().out
         return

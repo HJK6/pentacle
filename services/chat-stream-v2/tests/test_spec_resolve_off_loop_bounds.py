@@ -13,6 +13,7 @@ from pathlib import Path
 
 from _shared.specs_service import SpecsSubsystem
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from uiverbs import UIVerbs
@@ -61,7 +62,7 @@ def test_spawn_binding_and_attach_detach_walk_off_loop_once(tmp_path) -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             await sessions.open("alpha", "lead", role="lead", spec_id=f"spec_{attached[0]}",
                                 spec_ids=[f"spec_{s}" for s in attached])
             ctl = SpawnCtl(store, sessions, tmux=object(), specs=service)

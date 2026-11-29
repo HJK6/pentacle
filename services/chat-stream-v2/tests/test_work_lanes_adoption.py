@@ -149,7 +149,9 @@ def test_adopt_member_conflict_is_atomic(routing, state):
 def test_final_preview_conflicts_after_epic_substitution(epic_members):
     from types import SimpleNamespace
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from work_lanes_projection import WorkLanesInventory
     from test_work_lane_progress import A, a1_holder, a1_snapshot
     async def body(env):
@@ -157,9 +159,9 @@ def test_final_preview_conflicts_after_epic_substitution(epic_members):
         # Provenance-qualified membership is hydrated by the real preview builder.
         sid, _ = await env.seat("preview-lead", role="lead", parent_stream_id=FD)
         await _admit_routing_lane(env, "preview-route", "Candidate", "preview-request")
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(store=env.store, sessions=sessions, local_host="fixture-root")
         server.assistant_composite = env.composite
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast,
             specs=SimpleNamespace(epic_spec_members=lambda epic: epic_members))
@@ -194,14 +196,16 @@ def test_store_preview_always_has_conflict_flags():
 
 def test_typed_wire_error_and_unchanged_value_error_mapping():
     from server import Server
+    from main import assemble_server
     from sessions import Sessions, VerbError
+    from main import assemble_sessions
     from test_work_lane_progress import A, a1_holder
     async def body(env):
         holder = await a1_holder(env)
         target = (await env.adopt("stream:target", state="paused", owner="operator"))["lane"]
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(store=env.store, sessions=sessions, local_host="fixture-root")
         server.assistant_composite = env.composite
         # These transport-error fixtures use catalog-resolved members.
         from types import SimpleNamespace

@@ -16,6 +16,7 @@ from deploy.first_qualification import change_admission
 from provider_cli_fixtures import seed_pin
 from satellite import Satellite, SatelliteConfig
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_account_rotation import binding
@@ -38,7 +39,7 @@ def exercise_prompted_qualification(tmp_path, monkeypatch, window):
             tmux = ReconTmux()
             tmux.stage_text = AsyncMock()
             tmux.capture = AsyncMock(return_value="❯\n⏵⏵ bypass permissions")
-            sessions = Sessions(store, local_host="coordinator", tmux=tmux)
+            sessions = assemble_sessions(store, local_host="coordinator", tmux=tmux)
             runtime = AccountRuntime(store, sessions, policy={"enabled": True})
             account = binding("ours", host=host, provider="claude")
             await runtime.run(lambda ledger: ledger.register(account))

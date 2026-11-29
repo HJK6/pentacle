@@ -13,8 +13,10 @@ from assets import Assets
 from _shared.assets_store import AssetStore
 from _shared.operator_auth import ConnectionTrust
 from server import Server
+from main import assemble_server
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from sessions import Sessions
+from main import assemble_sessions
 
 SPEC = "example__catalog"
 OWNER, TARGET, FD, WORKER = (f"node-a:{name}" for name in ("old", "new", "fd", "worker"))
@@ -263,14 +265,14 @@ def test_real_dispatch_distinguishes_connection_operator_from_elevated_seat(tmp_
         token = "synthetic-transfer-token"
         store = Store(str(tmp_path / "wire-sessions.db"))
         store.start()
-        sessions = Sessions(store, local_host="node-a")
+        sessions = assemble_sessions(store, local_host="node-a")
         for stream in (FD, TARGET, WORKER):
             await sessions.open("node-a", stream.split(":")[1], provider="codex", pane_status="pane_alive")
             f.rows[stream] = sessions.get(stream)
         f.binding = {"stream_id": FD, "generation": f.rows[FD]["session_generation"]}
         await store.grant_stream_token("node-a", sid.split(":")[1],
             hashlib.sha256(token.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION)
-        server = Server(store=store, sessions=sessions, local_host="node-a", seat_operator_authority=True)
+        server = assemble_server(store=store, sessions=sessions, local_host="node-a", seat_operator_authority=True)
         server.handlers.update(f.assets.wire_handlers())
         class Peer:
             remote_address = ("192.0.2.10", 12345)
@@ -333,7 +335,7 @@ def test_cli_operator_handshake_reaches_real_registry_and_transfer(tmp_path, mon
         if case == "bad_proof": envelope = operator_auth.encode_envelope(cid, "pentacle", b"x" * 32)
         store = Store(str(tmp_path / "wire-operator.db"))
         store.start()
-        sessions = Sessions(store, local_host="node-a")
+        sessions = assemble_sessions(store, local_host="node-a")
         sid = FD if case == "revoked_fd" else WORKER
         await sessions.open("node-a", sid.split(":")[1], provider="codex", pane_status="pane_alive")
         if case in {"operator_seat", "revoked_fd"}:
@@ -341,7 +343,7 @@ def test_cli_operator_handshake_reaches_real_registry_and_transfer(tmp_path, mon
             if sid == FD: f.binding["generation"] = f.rows[sid]["session_generation"]
             await store.grant_stream_token("node-a", sid.split(":")[1], hashlib.sha256(b"operator-seat-token").hexdigest(), STREAM_TOKEN_HASH_VERSION)
             monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN", "operator-seat-token")
-        server = Server(store=store, sessions=sessions, local_host="node-a", seat_operator_authority=True)
+        server = assemble_server(store=store, sessions=sessions, local_host="node-a", seat_operator_authority=True)
         server.operator_credential_registry = registry
         server.handlers.update(f.assets.wire_handlers())
         class Socket:

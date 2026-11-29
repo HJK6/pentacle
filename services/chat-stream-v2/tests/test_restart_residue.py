@@ -12,6 +12,7 @@ from notify import Notify  # noqa: E402
 from presence import PresenceConfig, RemotePresence  # noqa: E402
 from reconciler import ReconcileConfig, SessionReconciler  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 
@@ -116,7 +117,7 @@ def test_terminal_report_honors_self_close_on_completion() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session(
                 "hosta", "auto-close", parent_stream_id="hosta:leader",
                 visibility="hidden", self_close_on_completion=True,

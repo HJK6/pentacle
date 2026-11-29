@@ -13,6 +13,7 @@ import pytest
 import spawnctl as spawnctl_mod
 from satellite import Satellite, SatelliteConfig, _DiscoveredPane
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -195,7 +196,7 @@ def test_resume_discovers_original_project_cwd_when_machine_default_moved(tmp_pa
         try:
             tmux = ResumeTmux()
             ctl = SpawnCtl(
-                store, Sessions(store, tmux=tmux, local_host="localhost"),
+                store, assemble_sessions(store, tmux=tmux, local_host="localhost"),
                 tmux=tmux, machine=machine,
             )
             _name, found_path, found_cwd, _prior = await ctl._resolve_resume_target(
@@ -261,7 +262,7 @@ def test_resume_rejects_provider_lineage_and_launcher_overrides(
             machine = _machine(tmp_path)
             _write_transcript(machine)
             tmux = ResumeTmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux, machine=machine)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux, machine=machine)
             with pytest.raises(VerbError) as raised:
                 await ctl._resolve_resume_target(message, "localhost", tmux)
             return raised.value.code
@@ -279,7 +280,7 @@ def test_resume_rejects_missing_foreign_cross_host_and_live_targets(tmp_path: Pa
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux, machine=machine)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux, machine=machine)
             msg = {"provider": "claude", "resume_session_id": RESUME_ID}
             with pytest.raises(VerbError) as raised:
                 await ctl._resolve_resume_target(msg, "localhost", tmux)
@@ -311,7 +312,7 @@ def test_resume_rejects_missing_foreign_cross_host_and_live_targets(tmp_path: Pa
             tmux.alive.add("v2-live")
             ctl = SpawnCtl(
                 live_store,
-                Sessions(live_store, tmux=tmux, local_host="localhost"),
+                assemble_sessions(live_store, tmux=tmux, local_host="localhost"),
                 tmux=tmux,
                 machine=machine,
             )
@@ -339,7 +340,7 @@ def test_retained_row_resume_reuses_identity_and_descriptive_metadata(tmp_path: 
         try:
             prior = await _closed_prior(store, path)
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             commands = _install_successful_spawn(ctl, sessions, tmux)
             await ctl.spawn(
@@ -392,7 +393,7 @@ def test_only_internal_restore_normalizes_a_preserved_unavailable_parent(tmp_pat
                 conn.commit()
             await store.submit(seed)
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             commands = _install_successful_spawn(ctl, sessions, tmux)
             msg = dict(provider="claude", model="claude-fable-5-1", effort="high",
@@ -445,7 +446,7 @@ def test_service_generation_without_resume_cannot_promote_a_new_child(tmp_path):
             await store.mark_closed("localhost", "historical-parent", closed_at="2026-10-08T00:00:00Z",
                                     pane_status="pane_dead", expected_generation=parent["session_generation"])
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             commands = _install_successful_spawn(ctl, sessions, tmux)
             with pytest.raises(VerbError) as caught:
@@ -477,7 +478,7 @@ def test_resume_normalizes_legacy_daff_visibility_after_preserving_metadata(monk
             await store.update_session("localhost", prior["session_name"],
                                        role="partner-assistant", visibility="default")
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             commands = _install_successful_spawn(ctl, sessions, tmux)
             result = await ctl.spawn({"provider": "claude", "model": "claude-opus-5-5", "effort": "medium",
@@ -509,7 +510,7 @@ def test_resume_of_bound_primary_stream_persists_hidden(monkeypatch, tmp_path):
         try:
             prior = await _closed_prior(store, path)
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             sessions.assistant.front_desk = AssistantComposite(store, config=AssistantCompositeConfig(
                 enabled=True, stream_id="fixture-chat:assistant",
                 direct_primary_stream_id=f"localhost:{prior['session_name']}",
@@ -537,7 +538,7 @@ def test_purged_row_fallback_uses_normal_lifecycle_and_surfaces_history(tmp_path
         store.start()
         try:
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             commands = _install_successful_spawn(ctl, sessions, tmux)
             reply = await ctl.spawn(
@@ -587,7 +588,7 @@ def test_concurrent_resume_admits_only_one_native_launch(tmp_path: Path) -> None
         store.start()
         try:
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             commands = _install_successful_spawn(ctl, sessions, tmux)
             base = {
@@ -619,8 +620,8 @@ def test_cross_controller_loser_cannot_overwrite_winner_token(tmp_path: Path) ->
         store.start()
         try:
             tmux = ResumeTmux()
-            sessions_a = Sessions(store, tmux=tmux, local_host="localhost")
-            sessions_b = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions_a = assemble_sessions(store, tmux=tmux, local_host="localhost")
+            sessions_b = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl_a = SpawnCtl(store, sessions_a, tmux=tmux, machine=machine)
             ctl_b = SpawnCtl(store, sessions_b, tmux=tmux, machine=machine)
             winner_entered = asyncio.Event()
@@ -685,7 +686,7 @@ def test_launch_failure_releases_resume_reservation_for_new_request(tmp_path: Pa
         try:
             await _closed_prior(store, path)
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             attempts = 0
 
@@ -766,7 +767,7 @@ def test_open_row_with_confirmed_gone_pane_resumes_same_stream(tmp_path: Path) -
         try:
             prior = await _open_prior(store, path)
             tmux = _StateTmux("gone")
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             commands = _install_successful_spawn(ctl, sessions, tmux)
             await ctl.spawn(
@@ -804,7 +805,7 @@ def test_open_row_without_death_proof_still_refuses_resume(tmp_path: Path, state
             await _open_prior(store, path)
             tmux = _StateTmux(state)
             ctl = SpawnCtl(
-                store, Sessions(store, tmux=tmux, local_host="localhost"),
+                store, assemble_sessions(store, tmux=tmux, local_host="localhost"),
                 tmux=tmux, machine=machine,
             )
             with pytest.raises(VerbError) as raised:

@@ -16,7 +16,9 @@ from mirror import Mirror, MirrorConfig
 from presence import RemotePresence
 from routing_integrity import RoutingIntegrity
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -80,7 +82,7 @@ def _rows() -> list[dict]:
 
 def test_projection_filters_hidden_workers_but_keeps_the_opted_in_positive_control() -> None:
     async def run() -> None:
-        server = Server(sessions=_Rows(_rows()))
+        server = assemble_server(sessions=_Rows(_rows()))
         prehello_client, default_client, opted_in_client = LocalSocket(), LocalSocket(), LocalSocket()
         prehello_queue = _attach(server, prehello_client)
         default_queue = _attach(server, default_client)
@@ -123,7 +125,7 @@ def test_projection_filters_hidden_workers_but_keeps_the_opted_in_positive_contr
 
 def test_subscribe_rpc_mode_suppresses_the_unsolicited_snapshot_and_excludes_pushes() -> None:
     async def run() -> None:
-        server = Server(sessions=_Rows(_rows()))
+        server = assemble_server(sessions=_Rows(_rows()))
         client = LocalSocket()
         queue = _attach(server, client)
         replies = await server._dispatch(
@@ -194,7 +196,7 @@ def test_subscribe_rpc_mode_suppresses_the_unsolicited_snapshot_and_excludes_pus
 
 def test_broadcast_serializes_once_per_projection_group() -> None:
     async def run() -> None:
-        server = Server(sessions=_Rows(_rows()))
+        server = assemble_server(sessions=_Rows(_rows()))
         default_a, default_b, opted_in = LocalSocket(), LocalSocket(), LocalSocket()
         for websocket in (default_a, default_b, opted_in):
             _attach(server, websocket)
@@ -340,7 +342,7 @@ def test_inventory_signature_excludes_volatile_activity_fields() -> None:
 def test_prehello_list_sessions_defaults_to_restrictive_projection() -> None:
     async def scenario() -> None:
         rows = [row for row in _rows() if row["stream_id"] != "host:other"]
-        server = Server(sessions=_Rows(rows))
+        server = assemble_server(sessions=_Rows(rows))
         websocket = LocalSocket()
         _attach(server, websocket)
 
@@ -375,8 +377,8 @@ def test_context_only_update_flushes_to_an_already_connected_client() -> None:
     async def run() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="host")
-        server = Server(store=store, sessions=sessions)
+        sessions = assemble_sessions(store, local_host="host")
+        server = assemble_server(store=store, sessions=sessions)
         client = LocalSocket()
         queue = _attach(server, client)
 

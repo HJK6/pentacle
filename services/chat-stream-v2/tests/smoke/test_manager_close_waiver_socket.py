@@ -11,7 +11,9 @@ import websockets
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from tmux_transport import Tmux
 
@@ -26,8 +28,8 @@ async def daemon(tmp_path, *, lane_owned=False):
     store = Store(str(tmp_path / "sessions.db"))
     store.start()
     tmux = Tmux()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
-    server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+    server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host=HOST)
     try:
         await tmux.new_session("manager", COMMAND)
         manager = await sessions.open(HOST, "manager", provider="codex", role="lead",

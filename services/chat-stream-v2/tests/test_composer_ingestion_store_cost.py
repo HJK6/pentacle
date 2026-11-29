@@ -9,6 +9,7 @@ import pytest
 
 from assets import Assets
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 import store as store_module
 
@@ -132,7 +133,7 @@ def test_question_scope_keeps_phantom_cycles_and_depth_bound():
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             await store.open_session("fixture", "phantom-child", provider="claude", visibility="hidden",
                                      parent_stream_id="fixture:phantom")
             assert await sessions.visible_question_scope_stream_ids("fixture:phantom") == [
@@ -170,7 +171,7 @@ def test_real_store_scope_keeps_current_and_missing_generation_fences(tmp_path):
             async def roots(viewer):
                 return [binding]
             assets = Assets(str(tmp_path / "generation-assets.db"),
-                            sessions=Sessions(store, local_host="fixture"), chat_roots=roots)
+                            sessions=assemble_sessions(store, local_host="fixture"), chat_roots=roots)
             await assets.start()
             first = await assets._chat_scope("assistant:chat")
             assert STREAM in first and "fixture:z_child" in first
@@ -240,7 +241,7 @@ def test_scope_uses_one_lineage_select_without_hydration(tmp_path, monkeypatch, 
         assets = None
         try:
             await _scope_fixture(store)
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             assets = Assets(str(tmp_path / "assets.db"), sessions=sessions)
             await assets.start()
             async def call():

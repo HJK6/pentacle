@@ -16,6 +16,7 @@ import send_timing
 from comms import Comms
 from send_timing import SendTiming
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -129,7 +130,7 @@ def _new_comms(
 ) -> tuple[Comms, Store, Sessions]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(
         store,
         sessions,

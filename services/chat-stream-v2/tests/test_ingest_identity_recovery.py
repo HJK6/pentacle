@@ -222,10 +222,11 @@ async def test_store_noop_uses_presentation_equality_but_cas_is_exact(tmp_path, 
 async def test_remote_capture_uses_public_start_helper(monkeypatch, raw):
     from spawnctl import SpawnCtl
     from sessions import Sessions
+    from main import assemble_sessions
     store = Store(":memory:"); store.start()
     try:
         async def command(*args, **kwargs): return 0, raw
-        ctl = SpawnCtl(store, Sessions(store, local_host="local"), hosts=SimpleNamespace(run_command=command))
+        ctl = SpawnCtl(store, assemble_sessions(store, local_host="local"), hosts=SimpleNamespace(run_command=command))
         assert await ctl._pane_started_at("42420", host="remote") == canonical_start(raw)
     finally:
         store.stop()

@@ -10,6 +10,7 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from external_work import ASSISTANT_NAME, CONFIG_ENV, ExternalWork, ExternalWorkConfig, install, load_config
 from outbound_notices import OutboundNoticeConfig, OutboundNoticeQueue
 from server import Server
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION, Store
 from test_nudges import HOST, Harness
 
@@ -202,7 +203,7 @@ def test_startup_wiring_loads_the_configured_file(tmp_path, content, status):
         composite = AssistantComposite(rig.store, config=AssistantCompositeConfig(
             enabled=True, name=ASSISTANT_NAME, stream_id=f"{HOST}:assistant", direct_primary_stream_id=DESK,
             direct_primary_generation=generation, astra_stream_id=DESK))
-        server = Server(store=rig.store, sessions=rig.h.sessions, comms=rig.h.comms, local_host=HOST)
+        server = assemble_server(store=rig.store, sessions=rig.h.sessions, comms=rig.h.comms, local_host=HOST)
         outbound = OutboundNoticeQueue(rig.store, rig.h.comms)
         runtime = install(server, rig.store, rig.h.sessions, outbound, composite, {CONFIG_ENV: str(path)})
         assert server.external_work is outbound.external_work is runtime and runtime.config.status == status
@@ -334,10 +335,10 @@ def test_only_the_current_front_desk_generation_is_authorized():
                                  ({"stream_id": worker, "token_verified": True}, {"from_stream_id": DESK})):
                 reply = await rig.runtime.handle({**base, **fields, "_auth_context": auth})
                 assert reply["error_code"] == "not_authenticated", (verb, auth)
-        assert (await Server()._dispatch(json.dumps({
+        assert (await assemble_server()._dispatch(json.dumps({
             "type": "external_work.show", "_auth_context": {"stream_id": DESK, "token_verified": True}})))[0][
                 "error_code"] == "unsupported_in_v2"
-        server = Server(store=rig.store, sessions=rig.h.sessions)
+        server = assemble_server(store=rig.store, sessions=rig.h.sessions)
         server.handlers.update(rig.runtime.wire_handlers())
         forged = await server._dispatch(json.dumps({
             "type": "external_work.show", "request_id": "forged", "stream_token": rig.tokens[DESK],
@@ -502,7 +503,7 @@ def test_trusted_reminder_bypasses_the_digest_hold_and_a_forged_marker_cannot():
         (row,) = await rig.notices()
         assert rig.h.tmux.pasted == [row["body"]]
         await comms.tell({"stream_id": DESK, "message": "Routine work", "tell_id": "held-routine"})
-        server = Server(store=rig.store, sessions=rig.h.sessions, comms=comms, local_host=HOST)
+        server = assemble_server(store=rig.store, sessions=rig.h.sessions, comms=comms, local_host=HOST)
         forged = await server._dispatch(json.dumps({
             "type": "tell", "to_stream_id": DESK, "tell_id": "forged", "from_stream_id": f"{HOST}:peer",
             "message": row["body"].replace(row["notice_id"], "xw:" + "0" * 64),
@@ -631,7 +632,7 @@ def test_real_cli_round_trip_over_a_loopback_socket(tmp_path, monkeypatch, capsy
         rig.runtime.clock = time.time
         await rig.seat()
         worker, _ = await rig.seat("worker", bind=False)
-        server = Server(host="127.0.0.1", port=0, store=rig.store, sessions=rig.h.sessions, local_host=HOST)
+        server = assemble_server(host="127.0.0.1", port=0, store=rig.store, sessions=rig.h.sessions, local_host=HOST)
         server.handlers.update(rig.runtime.wire_handlers())
         port = await server.bind()
         monkeypatch.setattr(cli, "load_config", lambda: Config(f"ws://127.0.0.1:{port}", "", HOST, tmp_path))
@@ -932,7 +933,7 @@ def test_mail_operator_no_stream_token_through_server_dispatch():
     from _shared.operator_auth import ConnectionTrust
     from test_remote_rpc_admission import Peer
     async def check(rig):
-        server = Server(store=rig.store, sessions=rig.h.sessions)
+        server = assemble_server(store=rig.store, sessions=rig.h.sessions)
         server.handlers.update(rig.runtime.wire_handlers())
         peer = Peer()
         server._connection_trust[peer] = ConnectionTrust('v2', 'fixture-mail-credential', 'pentacle-mobile')
@@ -1007,7 +1008,7 @@ def test_mail_seat_dispatch_cannot_impersonate_operator(operator_authority):
     from test_remote_rpc_admission import Peer
     async def check(rig):
         await rig.seat()
-        server = Server(store=rig.store, sessions=rig.h.sessions,
+        server = assemble_server(store=rig.store, sessions=rig.h.sessions,
                         seat_operator_authority=operator_authority)
         server.handlers.update(rig.runtime.wire_handlers())
         peer = Peer('127.0.0.1')

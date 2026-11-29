@@ -75,13 +75,14 @@ def test_missing_surface_uses_own_spec_phase_counter():
 def test_unscoped_qa_spawn_warns_and_keeps_commission():
     import hashlib
     from sessions import Sessions
+    from main import assemble_sessions
     from spawnctl import SpawnCtl
     from store import Store
     from test_spec_binding_provenance import SpawnTmux
 
     async def run():
         store = Store(); store.start(); tmux = SpawnTmux()
-        sessions = Sessions(store, tmux=tmux, local_host='localhost')
+        sessions = assemble_sessions(store, tmux=tmux, local_host='localhost')
         ctl = SpawnCtl(store, sessions, tmux=tmux)
         try:
             await sessions.open('localhost', 'lead', role='worker', token_hash=hashlib.sha256(TOKEN.encode()).hexdigest(),

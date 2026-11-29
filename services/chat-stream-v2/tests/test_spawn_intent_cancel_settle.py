@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl, VerbError
 from store import Store
 
@@ -65,7 +66,7 @@ class HostTmux:
 
 
 def new_ctl(store: Store, tmux: HostTmux, instance_id: str) -> SpawnCtl:
-    ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+    ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
     ctl.instance_id = instance_id
     return ctl
 

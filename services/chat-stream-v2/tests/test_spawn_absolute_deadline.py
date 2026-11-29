@@ -12,6 +12,7 @@ import pytest
 
 import spawnctl as spawnctl_mod
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from submission_events import EventProof, EventWatermark, PROOF_TERMINAL_BOUND_S
@@ -111,7 +112,7 @@ def test_submission_proof_uses_only_remaining_release_budget() -> None:
             proof = Proof()
             ctl = SpawnCtl(
                 store,
-                Sessions(store, tmux=tmux, local_host=HOST),
+                assemble_sessions(store, tmux=tmux, local_host=HOST),
                 tmux=tmux,
                 submission_proof=proof,
             )
@@ -158,7 +159,7 @@ def test_provider_ready_poll_cannot_extend_past_release_deadline(monkeypatch) ->
         try:
             tmux = LoadingTmux()
             tmux.alive = True
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             return await ctl._await_provider_ready(
                 NAME,
                 "codex",
@@ -202,7 +203,7 @@ def test_boot_marker_poll_cannot_extend_past_release_deadline(monkeypatch) -> No
         try:
             tmux = LoadingTmux()
             tmux.alive = True
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             return await ctl._await_marker(
                 NAME, "READY", 30, tmux=tmux, absolute_deadline=100.5,
             )

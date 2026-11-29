@@ -10,7 +10,9 @@ import server as server_module
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from comms import Comms
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_system_notification_producer import Peer
@@ -67,7 +69,7 @@ class Harness:
     async def __aenter__(self):
         self.store.start()
         self.tmux = ScriptedClaude(start=IDLE_PLACEHOLDER)
-        self.sessions = Sessions(self.store, tmux=self.tmux, local_host="localhost")
+        self.sessions = assemble_sessions(self.store, tmux=self.tmux, local_host="localhost")
         self.comms = Comms(self.store, self.sessions, SpawnCtl(self.store, self.sessions, tmux=self.tmux))
         await self.sessions.open("localhost", "ops", provider="claude")
         if self.bound:
@@ -81,7 +83,7 @@ class Harness:
         await self.composite.load_binding()
         await self.composite.ensure_projection()
         await self.sessions.refresh()
-        self.server = Server(store=self.store, sessions=self.sessions, comms=self.comms, local_host="localhost")
+        self.server = assemble_server(store=self.store, sessions=self.sessions, comms=self.comms, local_host="localhost")
         self.server.assistant_composites = {"briefdesk": self.composite}
         return self
 
@@ -187,7 +189,7 @@ def test_bad_envelope_has_no_delivery_or_queue_effect(credentials, tmp_path, pat
 @pytest.mark.parametrize("address", ["127.0.0.1", "192.0.2.10"])
 def test_hello_cannot_borrow_loopback_identity_or_subscription(credentials, patch, address):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer(address)
         reply = await dispatch(server, peer, frame("hello", **patch))
         assert reply["error_code"] == "system_producer_auth_required", reply
@@ -202,7 +204,7 @@ def test_hello_cannot_borrow_loopback_identity_or_subscription(credentials, patc
 def test_revocation_invalidates_bound_tokenless_and_fresh_sockets(credentials, monkeypatch, mutation):
     token, config = credentials
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer("127.0.0.1")
         await authenticate(server, peer)
         if mutation == "token_removed": token.unlink()
@@ -236,7 +238,7 @@ def test_invalid_private_config_is_disabled(credentials, patch):
     value = json.loads(config.read_text()); value.update(patch)
     config.write_text(json.dumps(value))
     async def run():
-        reply = await dispatch(Server(), Peer("127.0.0.1"), frame("hello"))
+        reply = await dispatch(assemble_server(), Peer("127.0.0.1"), frame("hello"))
         assert reply["error_code"] == "system_producer_auth_required", reply
     asyncio.run(run())
 
@@ -258,7 +260,7 @@ def test_distinct_existing_service_credentials_and_reserved_report_identity(cred
     report_config = write_config(tmp_path, token_file=str(report_token))
     monkeypatch.setenv("PENTACLE_REPORT_PRODUCER_CONFIG", str(report_config))
     async def run():
-        server = Server()
+        server = assemble_server()
         for index, (actor, _) in enumerate(actors):
             peer = Peer()
             hello = frame("hello", from_stream_id=actor, stream_token=f"synthetic-other-{index}")
@@ -383,7 +385,7 @@ def test_absent_or_unreadable_config_never_uses_seat_or_loopback(credentials, mo
     else: config.write_text("[]")
     async def run():
         for address in ("127.0.0.1", "192.0.2.10"):
-            reply = await dispatch(Server(), Peer(address), frame("hello"))
+            reply = await dispatch(assemble_server(), Peer(address), frame("hello"))
             assert reply["error_code"] == "system_producer_auth_required"
     asyncio.run(run())
 

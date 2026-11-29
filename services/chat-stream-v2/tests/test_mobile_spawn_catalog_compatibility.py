@@ -108,12 +108,13 @@ def test_local_visibility_round_trips_through_client_projections(monkeypatch, tm
 def test_real_dispatch_uses_hello_label_and_strips_rpc_auth_context(catalog, hello_client, forged_client):
     import json
     from server import Server
+    from main import assemble_server
 
     class Socket:
         remote_address = ('127.0.0.1', 12345)
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         socket = Socket()
         daemon.handlers['spawn_catalog_get'] = uiverbs.UIVerbs(None, None, None).spawn_catalog_get
         try:

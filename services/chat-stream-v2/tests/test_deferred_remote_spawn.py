@@ -6,6 +6,7 @@ import asyncio
 
 from reconciler import ReconcileConfig, SessionReconciler
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -84,7 +85,7 @@ def test_existing_reconciler_owns_one_recurring_intent_per_pass() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             spy = _IntentSpy()
             reconciler = SessionReconciler(
                 sessions, _Hosts(_RemoteTmux({}), online=False),
@@ -105,7 +106,7 @@ def test_offline_peer_defers_without_remote_transport_then_adopts_online() -> No
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=False)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="new-instance")
             await _intent(store, "seat", "nonce-seat")
             deferred = await ctl.reconcile_spawn_intents(limit=1, recurring=True)
@@ -130,7 +131,7 @@ def test_stale_terminal_outcome_does_not_suppress_new_request_generation() -> No
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="daemon-B")
             assert await store.reserve_stream_id(
                 "peer", "seat", ttl_s=60.0, request_id="new-request",
@@ -154,7 +155,7 @@ def test_empty_legacy_request_ids_do_not_suppress_recurring_reconciliation() -> 
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="daemon-B")
             assert await store.reserve_stream_id(
                 "peer", "seat", ttl_s=60.0, request_id="",
@@ -178,7 +179,7 @@ def test_matching_terminal_outcome_still_suppresses_recurring_reconciliation() -
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="daemon-B")
             assert await store.reserve_stream_id(
                 "peer", "seat", ttl_s=60.0, request_id="same-request",
@@ -207,7 +208,7 @@ def test_startup_reconcile_keeps_terminal_and_settles_indeterminate_outcomes() -
         try:
             tmux = _RemoteTmux({}, state="gone")
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="daemon-B")
             for name, request_id, ttl_s, state in (
                 ("fresh-terminal", "request-fresh", 60.0, "indeterminate"),
@@ -245,7 +246,7 @@ def test_past_deadline_failed_reservation_is_released() -> None:
         try:
             tmux = _RemoteTmux({}, state="gone")
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="daemon-B")
             assert await store.reserve_stream_id(
                 "peer", "expired-failed", ttl_s=-1.0, request_id="request-failed",
@@ -276,7 +277,7 @@ def test_recurring_rotation_does_not_starve_later_ambiguous_intent() -> None:
         try:
             tmux = _RemoteTmux({"a": None, "b": None})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="new-instance")
             await _intent(store, "a", "nonce-a")
             await _intent(store, "b", "nonce-b")
@@ -296,7 +297,7 @@ def test_overlapping_passes_claim_one_adoption() -> None:
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="new-instance")
             await _intent(store, "seat", "nonce-seat")
             calls = 0
@@ -326,7 +327,7 @@ def test_startup_passes_from_two_daemon_instances_have_one_reservation_cas_winne
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             first = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="first")
             second = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="second")
             await _intent(store, "seat", "nonce-seat")
@@ -358,7 +359,7 @@ def test_indeterminate_adoption_settlement_retains_reservation_and_restores_owne
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="new-instance")
             await _intent(store, "seat", "nonce-seat")
 
@@ -402,7 +403,7 @@ def test_remote_adoption_reads_process_and_transcript_on_peer() -> None:
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _TranscriptHosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="new")
             result = await ctl._settle_adoption("peer", "seat", "deliver peer brief", tmux)
             return result, hosts.commands
@@ -421,7 +422,7 @@ def test_remote_registration_failure_rolls_back_on_peer_tmux() -> None:
         try:
             tmux = _RemoteTmux({"seat": "nonce-seat"})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
 
             async def fail_open(*_args: object, **_kwargs: object) -> dict[str, object]:
                 raise RuntimeError("registration failed")
@@ -453,7 +454,7 @@ def test_unreadable_live_remote_past_deadline_is_quarantined_not_released() -> N
         try:
             tmux = _RemoteTmux({"seat": None})
             hosts = _Hosts(tmux, online=True)
-            sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=None, hosts=hosts, owner_instance_id="new-instance")
             await _intent(store, "seat", "nonce-seat", ttl_s=0.01)
             await asyncio.sleep(0.03)

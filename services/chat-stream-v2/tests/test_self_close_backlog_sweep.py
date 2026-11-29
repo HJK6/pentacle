@@ -14,6 +14,7 @@ import asyncio
 from ledger import Ledger
 from reconciler import ReconcileConfig, SessionReconciler
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -45,7 +46,7 @@ def _install_idle_capture(sessions: Sessions, working_streams: object = ()) -> N
 def _build(
     store: Store, *, working_streams: object = ()
 ) -> tuple[Sessions, SessionReconciler]:
-    sessions = Sessions(store, tmux=None, local_host="hosta")
+    sessions = assemble_sessions(store, tmux=None, local_host="hosta")
     _install_idle_capture(sessions, working_streams)
     reconciler = SessionReconciler(
         sessions, _NoHosts(), config=ReconcileConfig(interval_s=60, threshold_checks=2)
@@ -308,7 +309,7 @@ def test_generation_fenced_close_refuses_mismatch() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "worker-h", visibility="hidden")
             await sessions.refresh()
 
@@ -401,7 +402,7 @@ def test_real_close_result_marks_closed() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "worker-r", visibility="hidden")
             await sessions.refresh()
 
@@ -425,7 +426,7 @@ def test_close_requires_hidden_refuses_now_visible_row() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "worker-vf", visibility="hidden")
             await sessions.refresh()
             generation = Sessions._row_generation(

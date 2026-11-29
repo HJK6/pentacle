@@ -316,8 +316,10 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
     from assistant_composite import AssistantComposite, AssistantCompositeConfig
     from _shared import operator_auth
     from server import Server
+    from main import assemble_server
     from ledger import Ledger
     from sessions import Sessions
+    from main import assemble_sessions
     from store import STREAM_TOKEN_HASH_VERSION, Store
     from work_lanes_projection import WorkLanesInventory
 
@@ -406,9 +408,9 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
             composite = AssistantComposite(store, config=config, dispatch=dispatch)
             await composite.load_binding()
             await composite.ensure_projection()
-            sessions = Sessions(store, local_host=composite_stream.split(":", 1)[0])
+            sessions = assemble_sessions(store, local_host=composite_stream.split(":", 1)[0])
             await sessions.refresh()
-            server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions,
+            server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions,
                 local_host=composite_stream.split(":", 1)[0], dot_tls_port=0)
             server.assistant_composite = composite
             server.operator_credential_registry = registry

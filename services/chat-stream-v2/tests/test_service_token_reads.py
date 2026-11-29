@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import server as auth
+import main
 from store import Store
 from test_report_producer_principal import config as report_config
 from test_system_notification_producer import Peer
@@ -88,7 +89,7 @@ def test_seat_auth_opens_each_service_file_once(credentials, monkeypatch, tmp_pa
             seat_token = "synthetic-ordinary-seat-credential"
             await store.grant_stream_token("examplehost", "seat", hashlib.sha256(seat_token.encode()).hexdigest(),
                                            auth.STREAM_TOKEN_HASH_VERSION)
-            daemon = auth.Server(store=store)
+            daemon = main.assemble_server(store=store)
             monkeypatch.setattr(Path, "open", counted_open)
             result = await daemon._auth_context(Peer(), {"type": "ping", "stream_token": seat_token,
                                                          "from_stream_id": "examplehost:seat"})
@@ -122,7 +123,7 @@ def test_service_auth_parity(credentials, monkeypatch, actor, case):
         else:
             monkeypatch.delenv(FILE_ENVS[actor])
 
-    result = asyncio.run(auth.Server()._auth_context(Peer(), hello(actor, supplied)))
+    result = asyncio.run(main.assemble_server()._auth_context(Peer(), hello(actor, supplied)))
     # Established before the change. Only the fixed producer accepts a loose
     # file or keeps its token when a file principal is configured with it too.
     accepted = case == "own" or (actor == SYSTEM and case in {"nonprivate", "shared"})
@@ -135,7 +136,7 @@ def test_service_auth_parity(credentials, monkeypatch, actor, case):
 def test_brief_actor_cannot_overlap_report_config(credentials):
     paths, configs = credentials
     configs[REPORT].write_text(json.dumps(report_config(stream_id=BRIEF, token_file=str(paths[REPORT]))))
-    result = asyncio.run(auth.Server()._auth_context(Peer(), hello(BRIEF, token(BRIEF))))
+    result = asyncio.run(main.assemble_server()._auth_context(Peer(), hello(BRIEF, token(BRIEF))))
     assert result["service_attempted"] and not result["service_authenticated"]
 
 
@@ -145,7 +146,7 @@ def test_bound_service_socket_rechecks_token_on_next_message(credentials, change
     paths, _ = credentials
 
     async def run():
-        daemon, peer = auth.Server(), Peer()
+        daemon, peer = main.assemble_server(), Peer()
         result = await daemon._auth_context(peer, hello(BRIEF, token(BRIEF)))
         assert result["service_authenticated"]
         msg = {"type": "tell", "from_stream_id": BRIEF}

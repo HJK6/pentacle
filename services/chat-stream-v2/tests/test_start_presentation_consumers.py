@@ -3,6 +3,7 @@ import os
 import time
 import pytest
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_ingest_provider_root_binding import BIRTH
@@ -24,7 +25,7 @@ async def test_cancelled_spawn_legacy_start_comparison(monkeypatch, stored, expe
     monkeypatch.setattr(prockill, "process_record", record)
     store = Store(":memory:"); store.start()
     try:
-        terminal = Terminal(); ctl = SpawnCtl(store, Sessions(store, local_host="local"), tmux=terminal)
+        terminal = Terminal(); ctl = SpawnCtl(store, assemble_sessions(store, local_host="local"), tmux=terminal)
         result = await ctl._cleanup_cancelled_spawn({"host":"local", "session_name":"cancelled", "request_id":"cancel-one",
             "pane_pid":"42420", "pane_started_at":stored})
         assert result == expected and terminal.killed == int(expected == "released")
@@ -39,7 +40,7 @@ async def test_reconciler_reap_compares_nonempty_canonical_starts(stored, signal
     from reconciler import SessionReconciler
     store = Store(":memory:"); store.start()
     try:
-        sessions = Sessions(store, local_host="example-host")
+        sessions = assemble_sessions(store, local_host="example-host")
         await store.open_session("example-host", "closed-survivor", pane_status="pane_dead")
         await store.update_session("example-host", "closed-survivor", status="closed", closed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         proof = _proof(pid=100, session="closed-survivor", pane="%1", tty="/dev/ttys001", socket="/tmp/synthetic-socket",
