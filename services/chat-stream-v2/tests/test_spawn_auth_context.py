@@ -37,6 +37,7 @@ from spawnctl import (  # noqa: E402
     SpawnCtl,
     )
 from tmux_transport import Tmux  # noqa: E402
+from _shared.tmux_spawn_guard import register_wrapper  # noqa: E402
 from store import Store  # noqa: E402
 
 HOST = "localhost"
@@ -125,6 +126,7 @@ def test_private_tmux_real_shim_reaches_spawnctl_durable_recognition(
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
+    register_wrapper(wrapper)
 
     name = f"auth-context-durable-{uuid.uuid4().hex[:10]}"
     digest = hashlib.sha256(f"hostc:{name}".encode("utf-8")).hexdigest()

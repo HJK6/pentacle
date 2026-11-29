@@ -18,6 +18,9 @@ SERVICES_ROOT = ROOT.parent
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
+# The tmux spawn guard refuses any tmux exec that could reach a live server.
+pytest_plugins = ["_shared.tmux_spawn_guard"]
+
 import _ao_basetemp  # noqa: E402
 from _shared import xfail_lint  # noqa: E402
 from _shared.test_resource_ledger import ResourceLedger, resource_cleanup_audit  # noqa: E402

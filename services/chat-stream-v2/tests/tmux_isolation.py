@@ -5,6 +5,7 @@ import shlex
 import shutil
 import uuid
 
+from _shared.tmux_spawn_guard import register_wrapper
 from tools.gate_owner_manifest import resolve_tmux_socket
 
 
@@ -21,5 +22,6 @@ def isolate_tmux(tmp_path: Path, monkeypatch) -> tuple[str, Path]:
     wrapper.write_text('#!/bin/sh\nunset TMUX TMUX_TMPDIR\n'
                        f'exec {shlex.quote(real)} -L {socket} -f /dev/null "$@"\n')
     wrapper.chmod(0o700)
+    register_wrapper(wrapper)
     monkeypatch.setenv('PATH', str(bindir) + os.pathsep + os.environ['PATH'])
     return str(wrapper), resolve_tmux_socket(socket)

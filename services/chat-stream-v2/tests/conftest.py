@@ -15,7 +15,8 @@ TESTS_DIR = Path(__file__).resolve().parent
 SERVICES_ROOT = SERVICE_DIR.parent
 AGENT_ORCH_DIR = SERVICES_ROOT / "agent-orch"
 TOOLS_DIR = SERVICE_DIR / "tools"
-pytest_plugins = ["capabilities"]
+# The tmux spawn guard refuses any tmux exec that could reach a live server.
+pytest_plugins = ["capabilities", "_shared.tmux_spawn_guard"]
 
 PUBLIC_SHARED_DIR = Path(__file__).resolve().parents[2] / "_shared"
 
