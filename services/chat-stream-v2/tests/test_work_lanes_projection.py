@@ -701,6 +701,29 @@ def test_conditional_show_fallbacks_and_validation(monkeypatch):
     run(body)
 
 
+def test_removed_lane_history_is_purged():
+    async def body(env):
+        lanes = [(await env.adopt(key=f"stream:delta-purge-{i}", members=[f"spec_demo__purge{i}"]))["lane"]["lane_id"]
+                 for i in range(2)]
+        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        await sessions.refresh()
+        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
+        for lane_id in lanes:
+            await server._on_work_lanes_show({"lane_id": lane_id, "changed_after": "", "_auth_context": auth})
+        assert set(server._lane_detail_history) == set(lanes)
+
+        def remove(conn):
+            conn.execute("DELETE FROM v2_assistant_composite_lanes WHERE lane_id=?", (lanes[0],))
+            conn.commit()
+        await env.store.submit(remove)
+        with pytest.raises(VerbError):
+            await server._on_work_lanes_show({"lane_id": lanes[0], "changed_after": "", "_auth_context": auth})
+        assert set(server._lane_detail_history) == {lanes[1]}
+    run(body)
+
+
 def test_conditional_show_350_member_size_sample():
     import os
     async def body(env):

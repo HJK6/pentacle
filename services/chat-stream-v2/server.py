@@ -5463,12 +5463,11 @@ class Server:
                  and after in self._lane_detail_history.get(lane_id, {}))
         try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None) if lane_id else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
-        if shown is None:
+        if shown is None or shown["_projection_row"] is None:
+            self._lane_detail_history.pop(lane_id, None)
             raise VerbError("work_lane_not_found", "no first-class lane with that id")
         from work_lanes_projection import project_lane, presence_index, _iso_now, page_lane_detail
         row = shown["_projection_row"]
-        if row is None:
-            raise VerbError("work_lane_not_found", "no first-class lane with that id")
         open_sessions = presence_index(self.sessions.list_open())
         questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
         projected = project_lane(row, open_sessions.get(str(row.get("bound_stream_id") or "")), _iso_now(),
