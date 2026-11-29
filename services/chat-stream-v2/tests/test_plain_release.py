@@ -641,6 +641,7 @@ def test_preimage_old_pid_outliving_bootout_needs_a_human_without_clone(rig, tmp
     ("relative", "absolute path that does not exist"), ("exists", "absolute path that does not exist"),
     ("no_plist", "needs the launchd plist"), ("no_db", "names no absolute --db"),
     ("db_name", "ending in sessions.db"), ("log_exists", "nor its .log"),
+    ("no_parent", "must be an existing directory"),
 ])
 def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason):
     env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
@@ -655,6 +656,8 @@ def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason)
             {**UNCONFIGURED, "ProgramArguments": ["daemon", "--db", str(tmp_path / "state/other.db")]}))
     elif case == "log_exists":
         (tmp_path / "preimage.log").write_text("earlier attempt\n")
+    elif case == "no_parent":
+        env[PREFIX + "PREIMAGE_DIR"] = str(tmp_path / "missing/preimage")
     else:
         (Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist").unlink()
     result = invoke(env, shas["target"], "--dry-run")
@@ -717,6 +720,38 @@ def test_preimage_ctrl_c_through_the_helper_waits_for_the_recovery(rig, tmp_path
     record = only_record(records)
     assert record["outcome"] == "put_back"
     assert record["preimage_recovery"] == "exit 130 after bootout; prior bootstrapped and serving"
+
+
+def test_preimage_dead_stdout_reader_after_bootout_still_starts_prior(rig, tmp_path):
+    import signal
+
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    env["FIXTURE_CLONE_SLEEP"] = "3"
+    proc = subprocess.Popen([str(DEPLOY / "plain_release.sh"), shas["target"]], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for_call(state, calls["clone"], proc)
+    proc.stdout.close()
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(timeout=30)
+    proc.stderr.close()
+    assert proc.returncode == 4, proc.returncode
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [calls["bootout"], calls["clone"], ["clone_done"], calls["bootstrap"]]
+    assert observed["serving"] == shas["prior"]
+    record = only_record(records)
+    assert record["outcome"] == "put_back"
+    assert record["preimage_recovery"] == "exit 130 after bootout; prior bootstrapped and serving"
+
+
+def test_preimage_dir_trailing_slash_is_normalised(rig, tmp_path):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    env[PREFIX + "PREIMAGE_DIR"] = str(tmp_path / "preimage") + "/"
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    assert json.loads(state.read_text())["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"]]
+    assert (tmp_path / "preimage.log").is_file()
+    assert only_record(records)["preimage_dir"] == str(tmp_path / "preimage")
 
 
 def test_preimage_signal_while_old_pid_lingers_checks_out_prior(rig, tmp_path):

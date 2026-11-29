@@ -29,8 +29,11 @@ WAIT_S=90
 PREIMAGE_DIR=${PENTACLE_RELEASE_PREIMAGE_DIR:-}
 PLIST=$HOME/Library/LaunchAgents/$UNIT.plist
 if [[ -n "$PREIMAGE_DIR" ]]; then
-  [[ "$PREIMAGE_DIR" == /* && ! -e "$PREIMAGE_DIR" && ! -L "$PREIMAGE_DIR" && ! -e "$PREIMAGE_DIR.log" ]] ||
+  [[ "$PREIMAGE_DIR" == /* ]] || refuse "preimage dir must be an absolute path that does not exist yet, nor its .log"
+  PREIMAGE_DIR=${PREIMAGE_DIR:a}
+  [[ ! -e "$PREIMAGE_DIR" && ! -L "$PREIMAGE_DIR" && ! -e "$PREIMAGE_DIR.log" ]] ||
     refuse "preimage dir must be an absolute path that does not exist yet, nor its .log"
+  [[ -d "${PREIMAGE_DIR:h}" ]] || refuse "preimage dir parent ${PREIMAGE_DIR:h} must be an existing directory"
   [[ -f "$PLIST" ]] || refuse "preimage release needs the launchd plist $PLIST"
   PREIMAGE_DB=$("$PY" -c '
 import pathlib, plistlib, sys
@@ -228,6 +231,8 @@ STOP_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
 if [[ -z "$PREIMAGE_DIR" ]]; then
 launchctl kickstart -k "$LABEL" || say "kickstart returned nonzero; checking what serves"
 else
+  # A dead stdout reader must not kill the run while the daemon is down: writes fail instead.
+  trap '' PIPE
   BOOTED_OUT=1
   launchctl bootout "$LABEL" || say "bootout returned nonzero; checking the old pid"
   if ! old_pid_gone; then
