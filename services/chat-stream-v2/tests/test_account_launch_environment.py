@@ -90,3 +90,4 @@ def test_managed_claude_launch_turns_own_memory_off(tmp_path, provider, resume):
         assert '"autoMemoryEnabled":false' in command
     else:
         assert "AUTO_MEMORY" not in command and "autoMemoryEnabled" not in command
+        assert "--dangerously-bypass-approvals-and-sandbox" in command
