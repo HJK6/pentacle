@@ -194,7 +194,9 @@ def test_rebind_then_fd_close_stale_tell_and_held_digest_follow_binding(tmp_path
                 return proc.returncode, json.loads(stdout.decode().strip().splitlines()[-1])
             code, held = await cli("worker", "tell", FD, "Routine synthetic message before swap")
             assert code == 0 and held["delivery_status"] == "persisted", held
-            code, rebound = await cli("front-desk", "assistant", "rebind", "--target", HOST + ":desk-b",
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, HOST + ":desk-b", FD)
+            code, rebound = await cli("desk-b", "assistant", "rebind", "--target", HOST + ":desk-b",
                                       "--request-id", "socket-a-to-b", "--expected-revision", "0")
             assert code == 0 and rebound["type"] == "assistant.rebind.ok", rebound
             code, closed = await cli("desk-b", "close", HOST + ":target", "--reason", REASON,

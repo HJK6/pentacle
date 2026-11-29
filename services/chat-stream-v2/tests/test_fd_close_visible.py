@@ -387,8 +387,10 @@ async def swap(env):
     env.sessions.assistant.front_desk = composite
     await env.open("front-desk-b", role="lead", provider="codex", effective_model="fixture-model",
                    effective_effort="medium")
+    from test_assistant_hot_rebind import record_handoff_proof
+    await record_handoff_proof(env.store, B, FD)
     await composite.rebind({"type": "assistant.rebind", "request_id": "a-to-b", "expected_revision": 0,
-                            "target_stream_id": B}, actor_stream_id=FD)
+                            "target_stream_id": B}, actor_stream_id=B)
     await composite.load_binding()
     return auth_a, await env.seat("front-desk-b")
 
@@ -466,9 +468,9 @@ def test_rebind_audits_one_transition_and_replay_adds_none():
         await swap(env)
         changes = await fd_changes(env)
         assert [(r["prior_stream_id"], r["target_stream_id"], r["actor_identity"], r["request_id"], r["reason"])
-                for r in changes] == [(FD, B, FD, "a-to-b", "assistant rebind")]
+                for r in changes] == [(FD, B, B, "a-to-b", "managed handoff")]
         replay = await env.server.assistant_composite.rebind({"type": "assistant.rebind", "request_id": "a-to-b",
-            "expected_revision": 0, "target_stream_id": B}, actor_stream_id=FD)
+            "expected_revision": 0, "target_stream_id": B}, actor_stream_id=B)
         assert replay["duplicate"] is True and len(await fd_changes(env)) == 1
     scenario(run)
 

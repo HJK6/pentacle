@@ -558,6 +558,21 @@ class AssistantBindingStoreMixin:
                     ):
                         raise ValueError("assistant_rebind_unauthorized")
                     handoff_proved = handoff is not None
+                else:
+                    # The bound FD never rebinds or clears itself. It may only undo
+                    # the rebind that bound it (recovery rollback), while unretired.
+                    from store_host_transfer import authority_state
+                    replaced = conn.execute(
+                        "SELECT old_binding_json FROM v2_assistant_rebind_audit WHERE outcome='ok' "
+                        "AND json_extract(new_binding_json,'$.stream_id')=? AND json_extract(new_binding_json,'$.generation')=? "
+                        "AND json_extract(new_binding_json,'$.revision')=? ORDER BY audit_id DESC LIMIT 1",
+                        (old["stream_id"], old["generation"], old["revision"]),
+                    ).fetchone()
+                    replaced = json.loads(replaced[0]) if replaced else {}
+                    live = (_seat_conn(conn, str(target_stream_id or "")) or {}).get("session_generation")
+                    if (clear or not replaced.get("stream_id") or authority_state(conn, actor_stream_id, actor_generation)
+                            or (replaced["stream_id"], replaced.get("generation")) != (target_stream_id, target_generation or live)):
+                        raise ValueError("assistant_rebind_unauthorized")
                 if clear:
                     if old["source"] != "durable":
                         raise ValueError("assistant_rebind_clear_unavailable")

@@ -59,10 +59,12 @@ class RetirementHarness:
 
     async def bind(self, actor, target):
         current = await self.composite.load_binding()
+        from test_assistant_hot_rebind import record_handoff_proof
+        await record_handoff_proof(self.store, target, actor)
         # The composite owns the supported binding transition and its primary audit.
         return await self.composite.rebind(
             {"request_id": str(uuid.uuid4()), "expected_revision": current["revision"],
-             "target_stream_id": target}, actor_stream_id=actor,
+             "target_stream_id": target}, actor_stream_id=target,
         )
 
     async def row(self, rid):

@@ -155,7 +155,7 @@ def run(out):
         replay = json.loads(proof['duplicate']['stdout'])
         assert first['event_id'] == replay['event_id'], (first, replay)
         assert proof['stale_generation']['exit'] != 0
-        assert 'generation' in proof['stale_generation']['stdout'] + proof['stale_generation']['stderr']
+        assert 'assistant_rebind_unauthorized' in proof['stale_generation']['stdout'] + proof['stale_generation']['stderr']
         assert proof['dispatch']['target_generation'] == receipt['backend_generation']
         assert proof['dispatch']['target_stream_id'] == receipt['backend_stream_id']
         with authenticated_operator_connection(endpoint, out / 'operator-auth/token', 20) as operator:

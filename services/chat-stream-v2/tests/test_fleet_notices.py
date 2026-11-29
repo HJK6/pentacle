@@ -443,10 +443,12 @@ def test_durable_hot_rebind_moves_notice_root_while_old_root_remains_open():
                 "SELECT * FROM v2_outbound_notices WHERE kind='tree_idle'"
             ).fetchone()))
             assert old_notice["recipient_stream_id"] == "hosta:old-root"
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, "hosta:new-root", "hosta:old-root")
             receipt = await composite.rebind({
                 "type": "assistant.rebind", "request_id": "move-notice-root",
                 "expected_revision": 0, "target_stream_id": "hosta:new-root", "clear": False,
-            }, actor_stream_id="hosta:old-root")
+            }, actor_stream_id="hosta:new-root")
             assert receipt["new_binding"]["generation"] == new_root["session_generation"]
             assert composite.config.direct_primary_stream_id == "hosta:new-root"
             assert (await watch.delivery_guard(old_notice)).action == "terminal"

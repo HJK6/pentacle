@@ -202,7 +202,9 @@ def test_concurrent_replay_and_hot_rebind_keep_one_file_card(tmp_path):
             await store.open_session('fixture-new','publisher',provider='codex',role='assistant',visibility='default',pane_status='pane_alive',effective_model='gpt-6-sol',effective_effort='high')
             composite=server.assistant_composite
             await composite.load_binding()
-            await composite.rebind(dict(type='assistant.rebind',request_id='move-root',expected_revision=0,target_stream_id='fixture-new:publisher',clear=False),actor_stream_id=ROOT)
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store,'fixture-new:publisher',ROOT)
+            await composite.rebind(dict(type='assistant.rebind',request_id='move-root',expected_revision=0,target_stream_id='fixture-new:publisher',clear=False),actor_stream_id='fixture-new:publisher')
             retry=await server._on_assistant_publish(msg)
             assert retry['duplicate'] and retry['event_id']==first['event_id']
             events=[e for e in await store.fetch_session_event_tail(ASSISTANT,limit=10) if e['kind']=='ASSIST_TEXT']
@@ -279,8 +281,10 @@ def test_proactive_publish_carries_managed_attachment(tmp_path):
                 pane_status='pane_alive', effective_model='gpt-6-sol', effective_effort='high')
             composite = server.assistant_composite
             await composite.load_binding()
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, 'fixture-new:publisher', ROOT)
             await composite.rebind(dict(type='assistant.rebind', request_id='move-root', expected_revision=0,
-                target_stream_id='fixture-new:publisher', clear=False), actor_stream_id=ROOT)
+                target_stream_id='fixture-new:publisher', clear=False), actor_stream_id='fixture-new:publisher')
             with pytest.raises(Exception) as caught:
                 await server._on_assistant_publish(dict(proactive, request_id='proactive-after-rebind',
                     _auth_context=dict(proactive['_auth_context'])))

@@ -402,7 +402,7 @@ def test_rebind_keeps_members_with_their_seat_and_stale_generation_gets_no_membe
     """Rule 1 controls: after a rebind the new seat's input never joins the old seat's open
     dispatches (stale target generation); the old seat's members keep dispatch authority like any
     route, and one id of the new seat cannot be closed by the old seat."""
-    from test_assistant_hot_rebind import CHAT, A, B, _seat, _config as _rebind_config, _request
+    from test_assistant_hot_rebind import CHAT, A, B, _seat, _config as _rebind_config, _request, record_handoff_proof
 
     async def _go():
         store = _Store(str(tmp_path / "sessions.db"))
@@ -430,7 +430,8 @@ def test_rebind_keeps_members_with_their_seat_and_stale_generation_gets_no_membe
             head = await _landed("in-a", "first")
             member = await _landed("in-b", "second")
             assert member["batched_into_dispatch_id"] == head["dispatch_id"]
-            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=A)
+            await record_handoff_proof(store, B, A)
+            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=B)
             fresh = await _landed("in-c", "third, after the rebind")
             assert fresh["route_target"] == B and not fresh.get("batched_into_dispatch_id")
             assert "<assistant-dispatch-batch-json>" not in json.loads(fresh["route_json"])["direct_envelope"]["wire_body"]
