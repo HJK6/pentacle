@@ -576,7 +576,7 @@ class WorkLanesInventory:
                 if self.worked.needs_refresh():
                     # The census only needs the member spec IDs, not enriched lane
                     # rows; resolve them once per TTL window (WorkedCache.ttl_s,
-                    # 600 s default) without decoding observations.
+                    # 1800 s default) without decoding observations.
                     self.worked.refresh(await self.store.work_lane_census_spec_ids())
                 await self.emit_if_changed()
             except StoreReadBusy:
