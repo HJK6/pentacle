@@ -172,10 +172,10 @@ def test_gated_drain_still_claims_and_delivers_due_notice() -> None:
             await queue.enqueue(
                 kind="test",
                 dedupe_key="test:notice-1",
-                recipient_stream_id="hosta:parent",
+                recipient_stream_id="test:parent",
                 tell_id="notice-1",
                 body="durable body",
-                source_stream_id="hosta:child",
+                source_stream_id="test:child",
             )
             clock.now += 5.0
             assert await queue.drain_once() == 1
