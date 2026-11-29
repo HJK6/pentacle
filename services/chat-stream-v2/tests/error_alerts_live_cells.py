@@ -15,6 +15,7 @@ import time
 
 from error_alerts_fixture import require
 from error_alerts_transport import OwnedProvider, process_record
+from helpers.error_alert_clock import advance_error_alert_clock
 from transcribe import Transcriber
 from cosmo_e2e.harness import StubTranscriberPoster
 
@@ -90,6 +91,7 @@ async def rebind_follows_generation(h):
         old_pastes = len(h.provider.pastes)
         origin = await second.start(h.store, h.sessions)
         admission = await admit_and_rebind(h, second, origin, "r01-rebind")
+        advance_error_alert_clock(h.queue)  # the rebind happens inside the alert pass
         h.resume_pump()
 
         async def landed():
@@ -191,6 +193,7 @@ async def qualify_second_target(h):
         episode = uuid.uuid4().hex
         nid = await h.server.error_alerts.emit(ErrorFact(family, "marker", episode))
         require(nid, "Q01 marker fact not recorded")
+        advance_error_alert_clock(h.queue)  # delivery follows the alert pass
         h.resume_pump()
 
         async def proved():

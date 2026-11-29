@@ -73,6 +73,9 @@ DEFAULT_MAX_EVENTS_PER_PASS = 500
 #: Cap the bytes read from one transcript per pass so a multi-GB log never lands
 #: on the loop thread in one gulp; the tail advances over successive passes.
 DEFAULT_MAX_READ_BYTES = 4 * 1024 * 1024
+#: One line longer than the read window grows that read (doubling) up to this
+#: cap; a line past it is dropped like an unparseable record instead of wedging.
+MAX_LINE_READ_BYTES = 64 * 1024 * 1024
 DEFAULT_BACKOFF_BASE_S = 1.0
 DEFAULT_BACKOFF_MAX_S = 30.0
 
@@ -1073,9 +1076,9 @@ class Ingest:
                     return 0
             return 0
 
-        read_to = min(size, st.offset + self.config.max_read_bytes)
         read = await asyncio.to_thread(
-            _read_bound_span, st.path, st.fd, st.offset, read_to
+            _read_line_span, st.path, st.fd, st.offset, size,
+            self.config.max_read_bytes, MAX_LINE_READ_BYTES,
         )
         if read is None:
             _close_stream(st)
@@ -1108,7 +1111,9 @@ class Ingest:
         # left for the next pass (advance offset by the consumed byte count).
         last_nl = chunk.rfind(b"\n")
         if last_nl < 0:
-            return 0  # no complete line yet
+            if len(chunk) < MAX_LINE_READ_BYTES or st.offset + len(chunk) >= size:
+                return 0  # no complete line yet
+            return await self._drop_overlong_line(row, st, size, chunk)
         consumed = chunk[: last_nl + 1]
         st.checkpoint_span = (st.offset, consumed)
         new_offset = st.offset + len(consumed)
@@ -1368,6 +1373,33 @@ class Ingest:
         if appended and self.inventory_emitter is not None:
             await self.inventory_emitter.emit_if_changed()
         return appended
+
+    async def _drop_overlong_line(self, row: dict[str, Any], st: _StreamIngest, size: int, chunk: bytes) -> int:
+        """Drop a line past `MAX_LINE_READ_BYTES` exactly as an unparseable record:
+        a malformed usage span with no records, offset past its newline. The
+        checkpoint digest advances over the dropped bytes without holding them."""
+        synced = st.checkpoint_offset == st.offset
+        dropped = await asyncio.to_thread(
+            _line_end, st.fd, st.offset, size, chunk, st.checkpoint_hash.copy() if synced else None,
+        )
+        if dropped is None:
+            return 0  # its newline has not arrived yet
+        end, digest = dropped
+        if row.get("provider") in {"codex", "claude"}:
+            usage = await self.store.record_usage(
+                row, [], native_session_id=st.session_id,
+                collection_host=self.local_host, malformed=True,
+            )
+            if usage is None:
+                return 0
+            self.sessions.apply_durable(row["stream_id"], usage=usage)
+        log.error("ingest_line_dropped sid=%s offset=%d bytes=%d reason=over_line_cap",
+                  row["stream_id"], st.offset, end - st.offset,
+                  extra={"subsystem": "ingest", "stream_id": row["stream_id"]})
+        if synced:
+            st.checkpoint_hash, st.checkpoint_offset = digest, end
+        st.offset = end
+        return 0
 
     async def _provider_root(self, row: dict[str, Any], name: str, *, observation: dict | None = None) -> tuple[str, str] | None:
         started = monotonic()
@@ -1753,6 +1785,48 @@ def _read_bound_span(
         return chunk, consumed_id, path_id
     except OSError:
         return None
+
+
+def _read_line_span(
+    path: str,
+    fd: int,
+    start: int,
+    size: int,
+    window: int,
+    cap: int,
+) -> tuple[bytes, tuple[int, int, int], tuple[int, int, int]] | None:
+    """`_read_bound_span` of one window; only a window cut short of `size` with no
+    newline grows, doubling up to `cap`, so one long line cannot wedge the seat."""
+    end = min(size, start + window)
+    read = _read_bound_span(path, fd, start, end)
+    while read is not None and end < size and window < cap and b"\n" not in read[0]:
+        window = min(cap, window * 2)
+        end = min(size, start + window)
+        more = _read_bound_span(path, fd, start + len(read[0]), end)
+        read = None if more is None else (read[0] + more[0], more[1], more[2])
+    return read
+
+
+def _line_end(fd: int, start: int, size: int, head: bytes, digest: Any) -> tuple[int, Any] | None:
+    """Offset just past the newline ending the line that `head` begins at `start`,
+    with `digest` (when given) advanced over those bytes; None before its newline."""
+    if digest is not None:
+        digest.update(head)
+    pos = start + len(head)
+    try:
+        while pos < size:
+            block = os.pread(fd, min(1024 * 1024, size - pos), pos)
+            if not block:
+                return None
+            newline = block.find(b"\n")
+            if digest is not None:
+                digest.update(block if newline < 0 else block[:newline + 1])
+            if newline >= 0:
+                return pos + newline + 1, digest
+            pos += len(block)
+    except OSError:
+        return None
+    return None
 
 
 def _codex_session_identity_from_fd(fd: int) -> str | None:
