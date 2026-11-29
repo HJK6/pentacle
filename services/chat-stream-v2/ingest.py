@@ -628,9 +628,13 @@ class Ingest:
                 await self.run_pass()
                 if not swept:
                     # Once per boot, after the first pass: input an earlier boot
-                    # already ingested is never replayed to the ingest hook.
-                    await self.store.reconcile_prior_boot_tells()
+                    # already ingested is never replayed to the ingest hook. Its
+                    # failure is not a pass failure, so it never slows ingest.
                     swept = True
+                    try:
+                        await self.store.reconcile_prior_boot_tells()
+                    except Exception as exc:  # noqa: BLE001 - one attempt per boot
+                        log.warning("prior-boot tell sweep failed; not retried this boot: %s", exc)
                 failures = 0
                 # sleep(0) still yields between bounded round-robin passes.
                 delay = 0 if self._replay_backlog() else cfg.interval_s

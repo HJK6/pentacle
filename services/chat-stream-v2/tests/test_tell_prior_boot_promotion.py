@@ -1,6 +1,8 @@
 """A preparation abandoned by an earlier daemon boot reconciles on exact proof."""
 import asyncio
 import json
+import logging
+import sqlite3
 
 import pytest
 
@@ -203,6 +205,42 @@ def test_current_boot_preparation_stays_excluded(tmp_path, ingress):
     asyncio.run(run())
 
 
+def test_boot_sweep_skips_a_raising_row_and_promotes_the_rest(tmp_path, caplog):
+    async def run():
+        path = tmp_path / "boot.db"
+        tmux, request, prepared, seq = await killed_before_finalize(path, ingest_before_death="single")
+        store, sessions, comms = await reboot(path, tmux)
+        try:
+            def plant_bad_rows(conn):
+                # Earlier-boot candidates on another target, on both sides of the
+                # good row, so one raises before it whatever the scan order.
+                payload = json.loads(conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id=?",
+                                                  (request["tell_id"],)).fetchone()[0])
+                for rowid, tell_id in ((-1, "bad-before"), (1_000_000, "bad-after")):
+                    payload["delivery"].update(tell_id=tell_id, to_stream_id="localhost:v2-other")
+                    conn.execute("INSERT INTO v2_tell_deliveries(rowid,tell_id,reply,created_at) "
+                                 "VALUES (?,?,?,0)", (rowid, tell_id, json.dumps(payload)))
+                conn.commit()
+            await store.submit(plant_bad_rows)
+            promote, tried = store.promote_tell_delivery, []
+            async def writer_error(tell_id, *args, **kwargs):
+                tried.append(tell_id)
+                if tell_id.startswith("bad-"):
+                    raise sqlite3.OperationalError("disk I/O error")
+                return await promote(tell_id, *args, **kwargs)
+            store.promote_tell_delivery = writer_error
+            with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
+                assert await store.reconcile_prior_boot_tells() == 1
+            assert sorted(tried) == ["bad-after", "bad-before", request["tell_id"]]
+            assert_promoted(await store.get_tell_delivery(request["tell_id"]), prepared, seq)
+            for tell_id in ("bad-before", "bad-after"):
+                assert f"skipped tell_id={tell_id}: disk I/O error" in caplog.text
+            assert "candidates=3 promoted=1 elapsed_ms=" in caplog.text
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
 def test_boot_id_is_absent_from_client_and_cli_surfaces(tmp_path):
     async def run():
         path = tmp_path / "boot.db"
@@ -229,6 +267,7 @@ def test_boot_id_is_absent_from_client_and_cli_surfaces(tmp_path):
             }
             assert surfaces["tell.ok replay"]["proof_event_id"] == seq
             assert surfaces["ledger_get"]["tell"]["delivery_status"] == "delivered"
+            assert surfaces["send-receipt"] is None  # tells write no send receipt
             for name, frame in surfaces.items():
                 text = json.dumps(frame, default=str)
                 for boot in (dead_boot, store.boot_id):
@@ -265,3 +304,33 @@ def test_ingest_sweeps_once_after_its_first_completed_pass(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(job.run_forever())
     assert calls == [("sweep", 2)]
+
+
+def test_failing_sweep_is_not_an_ingest_pass_failure(monkeypatch, caplog):
+    calls, delays = [], []
+
+    class SweepStore:
+        async def reconcile_prior_boot_tells(self):
+            calls.append(("sweep", passes))
+            raise RuntimeError("sweep fails")
+
+    job = Ingest(SweepStore(), None, None, None, local_host="test", recent_limit=1,
+                 config=IngestConfig(first_delay_s=0, interval_s=7, backoff_base_s=1))
+    passes = 0
+    async def run_pass():
+        nonlocal passes
+        passes += 1
+        if passes == 3:
+            raise asyncio.CancelledError
+        return 0
+    async def record_sleep(delay):
+        delays.append(delay)
+    monkeypatch.setattr(job, "run_pass", run_pass)
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.ingest"):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(job.run_forever())
+    assert calls == [("sweep", 1)]  # one attempt per boot, not repeated
+    assert delays == [0, 7, 7]  # the next pass keeps the ordinary cadence: no backoff
+    assert "prior-boot tell sweep failed; not retried this boot: sweep fails" in caplog.text
+    assert "ingest pass failed" not in caplog.text

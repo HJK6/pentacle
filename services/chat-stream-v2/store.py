@@ -7589,11 +7589,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "json_extract(reply,'$.delivery.delivery_status')='proof_unavailable' "
                 "AND json_extract(reply,'$.delivery.submission_attempts')=0 "
                 "AND json_extract(reply,'$.delivery.prepared_boot_id') IS NOT NULL END")]
+        started = time.monotonic()
+        rows = await self.submit(candidates)
         promoted = 0
-        for tell_id, prior in await self.submit(candidates):
-            if self._late_proof_eligible(prior) and await self.promote_tell_delivery(
-                    tell_id, prior["payload_digest"], reconcile=True):
-                promoted += 1
+        for tell_id, prior in rows:
+            try:
+                if self._late_proof_eligible(prior) and await self.promote_tell_delivery(
+                        tell_id, prior["payload_digest"], reconcile=True):
+                    promoted += 1
+            except Exception as exc:  # noqa: BLE001 - one bad row never blocks the rest
+                log.warning("prior-boot tell sweep skipped tell_id=%s: %s", tell_id, exc)
+        log.info("prior-boot tell sweep candidates=%d promoted=%d elapsed_ms=%.1f",
+                 len(rows), promoted, (time.monotonic() - started) * 1000)
         return promoted
 
     async def tell_event_identity(
