@@ -715,7 +715,7 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
     # reconcile pass), so the rows it reads are the ones that transaction sees.
     named = [identity for lane in lanes for identity in effective_member_ids(conn, lane, ids_snapshot)]
     snapshot = effective_membership_conn(conn, spec_ids=named, snapshot=ids_snapshot)
-    route_dispatch_map = resolved_route_dispatch_map(conn)
+    route_dispatch_map = resolved_route_dispatch_map(conn, [lane["lane_id"] for lane in lanes])
     if activity_inputs:
         external, external_known = _activity_packets_conn(conn, external_config)
     else:
