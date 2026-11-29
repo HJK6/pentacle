@@ -46,6 +46,9 @@ async def run(root):
         if '--brief' in sys.argv:
             await store.update_session('fixture-host','v2-test',role='assistant',pane_status='pane_alive')
             successor=await sessions.open('fixture-host','desk-next',provider='codex',role='assistant',visibility='visible',pane_status='pane_alive',pane_pid='4244',effective_model='gpt-6-sol',effective_effort='high')
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store,'fixture-host:desk-next',target)
+            await store.grant_stream_token('fixture-host','desk-next',hashlib.sha256(b'synthetic-successor-token').hexdigest(),STREAM_TOKEN_HASH_VERSION)
             await sessions.refresh()
         port=await server.bind();counter=0
         async def user(text):

@@ -74,13 +74,14 @@ def run():
                 '--response-state', 'final', '--message', response]
             published = command(argv)
             duplicate = command(argv)
-            stale = command(['assistant', 'rebind', '--request-id', 'stale:' + fields['dispatch_id'],
+            # The bound backend may not rebind itself (the front-desk self-rebind fence).
+            self_rebind = command(['assistant', 'rebind', '--request-id', 'self:' + fields['dispatch_id'],
                 '--expected-revision', '0', '--target', fields['target_stream_id'],
-                '--generation', fields['target_generation'] + '-stale'])
+                '--generation', fields['target_generation']])
             result = {'dispatch': fields, 'display_name': display, 'original_input': original,
                 'publish': {'exit': published.returncode, 'stdout': published.stdout, 'stderr': published.stderr},
                 'duplicate': {'exit': duplicate.returncode, 'stdout': duplicate.stdout, 'stderr': duplicate.stderr},
-                'stale_generation': {'exit': stale.returncode, 'stdout': stale.stdout, 'stderr': stale.stderr},
+                'self_rebind': {'exit': self_rebind.returncode, 'stdout': self_rebind.stdout, 'stderr': self_rebind.stderr},
                 'token_source': 'daemon-issued stream-token file', 'publisher': 'backend counterpart'}
             (scratch / 'provider-proof.json').write_text(json.dumps(result, indent=2))
             record('assistant', response)

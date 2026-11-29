@@ -1170,7 +1170,7 @@ class Sessions:
             or ""
         ).strip()
 
-        by_front_desk = await self.assistant.authorize_role(target, role, auth)
+        holder, by_front_desk = await self.assistant.authorize_role(target, role, auth)
 
         if role == "nexus":
             # `operator` is the daemon-minted operator_authenticated context: a
@@ -1212,7 +1212,7 @@ class Sessions:
             raise VerbError("role_authority_denied", "front-desk authority changed before the role was written") from None
         if updated is None or str(updated.get("status") or "open") != "open":
             raise VerbError("unknown_session", f"{stream_id} is no longer open")
-        if by_front_desk:
+        if holder:
             log.info("role set by front desk actor=%s generation=%s target=%s old=%s new=%s",
                      caller, auth.get("session_generation"), stream_id, target.get("role"), role)
         cached = self._cache(updated)

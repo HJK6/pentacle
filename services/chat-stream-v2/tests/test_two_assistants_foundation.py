@@ -172,6 +172,10 @@ def test_independent_bindings_do_not_cross(tmp_path):
             assistant_seat = await _seat(store, ASSISTANT_SEAT)
             daff_seat = await _seat(store, DAFF_SEAT)
             other = await _seat(store, OTHER_SEAT)
+            await _seat(store, "fixture-other2:visible")  # a proof names one successor generation
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, OTHER_SEAT, DAFF_SEAT)
+            await record_handoff_proof(store, "fixture-other2:visible", ASSISTANT_SEAT)
             assistant = AssistantComposite(store, config=_config(
                 "assistant", "", ASSISTANT_CHAT, ASSISTANT_SEAT, assistant_seat["session_generation"]))
             daff = AssistantComposite(store, config=_config(
@@ -181,7 +185,7 @@ def test_independent_bindings_do_not_cross(tmp_path):
                 await c.ensure_projection()
 
             # Rebind daff to OTHER; assistant's binding and generation are untouched.
-            await daff.rebind(_rebind("daff-move", 0, OTHER_SEAT), actor_stream_id=DAFF_SEAT)
+            await daff.rebind(_rebind("daff-move", 0, OTHER_SEAT), actor_stream_id=OTHER_SEAT)
             assistant_binding = await assistant.binding()
             daff_binding = await daff.binding()
             assert assistant_binding["stream_id"] == ASSISTANT_SEAT
@@ -190,8 +194,9 @@ def test_independent_bindings_do_not_cross(tmp_path):
             assert daff_binding["generation"] == other["session_generation"]
 
             # Rebind assistant; daff unaffected.
-            await assistant.rebind(_rebind("assistant-move", 0, OTHER_SEAT), actor_stream_id=ASSISTANT_SEAT)
-            assert (await assistant.binding())["stream_id"] == OTHER_SEAT
+            await assistant.rebind(_rebind("assistant-move", 0, "fixture-other2:visible"),
+                                   actor_stream_id="fixture-other2:visible")
+            assert (await assistant.binding())["stream_id"] == "fixture-other2:visible"
             assert (await daff.binding())["stream_id"] == OTHER_SEAT  # daff still where we left it
             assert (await daff.binding())["revision"] == 1  # one rebind only
             assert (await assistant.binding())["revision"] == 1

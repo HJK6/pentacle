@@ -38,6 +38,11 @@ def test_socket_rebind_preserves_old_dispatch_and_daemon_pid(tmp_path):
             await store.grant_stream_token("fixture-a", "assistant",
                                            hashlib.sha256(token.encode()).hexdigest(),
                                            STREAM_TOKEN_HASH_VERSION)
+            await store.grant_stream_token("fixture-b", "assistant",
+                                           hashlib.sha256(b"fixture-b-token").hexdigest(),
+                                           STREAM_TOKEN_HASH_VERSION)
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, B, A)
             config = AssistantCompositeConfig.from_env({
                 "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1",
                 "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": CHAT,
@@ -95,11 +100,18 @@ def test_socket_rebind_preserves_old_dispatch_and_daemon_pid(tmp_path):
                 })
                 old = await resolved("old-input")
                 assert old["route_target"] == A
-                changed = await rpc({
-                    "type": "assistant.rebind", "request_id": "move-a-b",
-                    "expected_revision": 0, "target_stream_id": B,
-                    "target_generation": b["session_generation"],
-                })
+                async with websockets.connect(f"ws://127.0.0.1:{port}") as successor:
+                    assert json.loads(await successor.recv())["type"] == "welcome"
+                    await successor.send(json.dumps({"type": "hello", "client": "hot-rebind-smoke",
+                                                     "stream_token": "fixture-b-token", "from_stream_id": B}))
+                    await successor.send(json.dumps({
+                        "type": "assistant.rebind", "request_id": "move-a-b",
+                        "expected_revision": 0, "target_stream_id": B,
+                        "target_generation": b["session_generation"],
+                    }))
+                    async with asyncio.timeout(3):
+                        while (changed := json.loads(await successor.recv())).get("request_id") != "move-a-b":
+                            pass
                 assert changed["type"] == "assistant.rebind.ok"
                 assert changed["new_binding"]["stream_id"] == B
                 after = await rpc({"type": "assistant.binding", "request_id": "binding-after"})

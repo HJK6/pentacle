@@ -84,8 +84,10 @@ def test_exact_upload_handoff_retry_fetch_commands(tmp_path,monkeypatch,capsys,f
             await store.open_session('fixture-next','publisher',provider='codex',role='assistant',
                 visibility='default',pane_status='pane_alive',effective_model='gpt-6-sol',effective_effort='high')
             await server.assistant_composite.load_binding()
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store,'fixture-next:publisher',ROOT)
             await server.assistant_composite.rebind(dict(type='assistant.rebind',request_id='roundtrip-rebind',
-                expected_revision=0,target_stream_id='fixture-next:publisher',clear=False),actor_stream_id=ROOT)
+                expected_revision=0,target_stream_id='fixture-next:publisher',clear=False),actor_stream_id='fixture-next:publisher')
             assert await asyncio.to_thread(cli.main,retry)==0
             rebound=json.loads(capsys.readouterr().out)
             assert rebound['duplicate'] and rebound['event_id']==first['event_id']

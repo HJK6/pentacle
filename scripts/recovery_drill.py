@@ -375,7 +375,7 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
         bound = _direct(db, "SELECT stream_id,generation FROM v2_assistant_direct_binding WHERE name=?", (binding_name,))
         require(bound, "binding:missing_current_holder")
         holder, generation = bound
-        token, stale_token, drill_token = (os.urandom(32).hex() for _ in range(3))
+        token, stale_token, drill_token, other_token = (os.urandom(32).hex() for _ in range(4))
         store = Store(str(db), archive_path=str(state_dir.absolute() / "sessions_archive.db"))
         store.start()
         changed = await store.submit(lambda conn: conn.execute(
@@ -384,8 +384,12 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
         await store.submit(lambda conn: conn.commit())
         require(changed == 1, "fixture:holder_token")
         result["holder_token_replaced_in_copy"] = True
+        # The drill seat is the holder's handoff successor and moves the binding with that proof.
         drill = await store.open_session(DRILL_HOST, DRILL_SESSION, provider="codex", role="assistant",
-            effective_model="gpt-6-sol", effective_effort="high", pane_status="pane_alive")
+            effective_model="gpt-6-sol", effective_effort="high", pane_status="pane_alive", handoff_from_stream_id=holder)
+        await store.open_session(DRILL_HOST, "other", provider="codex", role="worker", pane_status="pane_alive")
+        require(await store.grant_stream_token(DRILL_HOST, "other", hashlib.sha256(other_token.encode()).hexdigest(),
+            STREAM_TOKEN_HASH_VERSION) == "ok", "fixture:other_token")
         require(await store.grant_stream_token(DRILL_HOST, DRILL_SESSION, hashlib.sha256(stale_token.encode()).hexdigest(),
             STREAM_TOKEN_HASH_VERSION) == "ok", "fixture:old_token")
         await store.submit(lambda conn: conn.execute(
@@ -468,19 +472,22 @@ async def run_drill(state_dir: Path, *, composite_stream: str, binding_name: str
         async with _connection(port, holder, token) as rpc:
             result["rpc"] = await _projections(rpc, expected, composite_stream)
             before = await rpc("assistant.binding", "binding")
-            for foreign, identity, credential in (("foreign", DRILL_STREAM, drill_token), ("stale", DRILL_STREAM, stale_token)):
+            for refused_kind, identity, credential in (("holder_self", holder, token), ("foreign", f"{DRILL_HOST}:other", other_token),
+                                                       ("stale", DRILL_STREAM, stale_token)):
                 async with _connection(port, identity, credential) as refused_rpc:
-                    refused = await refused_rpc("assistant.rebind", foreign, expected_revision=before.get("revision") or 0,
+                    refused = await refused_rpc("assistant.rebind", refused_kind, expected_revision=before.get("revision") or 0,
                         target_stream_id=DRILL_STREAM, target_generation=drill["session_generation"])
-                    require(refused.get("type") != "assistant.rebind.ok" and bool(refused.get("error_code")),
-                            "auth:" + foreign + "_rebind_refused")
+                    require(refused.get("type") != "assistant.rebind.ok" and bool(refused.get("error_code")) and (
+                        refused_kind == "stale" or refused["error_code"] == "assistant_rebind_unauthorized"),
+                            "auth:" + refused_kind + "_rebind_refused")
             require((await rpc("assistant.binding", "unchanged")).get("revision") == before.get("revision"),
                     "auth:zero_binding_mutations")
-            moved = await rpc("assistant.rebind", "rebind", expected_revision=before.get("revision") or 0,
-                target_stream_id=DRILL_STREAM, target_generation=drill["session_generation"])
-            require(moved.get("type") == "assistant.rebind.ok", "rebind:current_holder")
+            async with _connection(port, DRILL_STREAM, drill_token) as successor_rpc:
+                moved = await successor_rpc("assistant.rebind", "rebind", expected_revision=before.get("revision") or 0,
+                    target_stream_id=DRILL_STREAM, target_generation=drill["session_generation"])
+            require(moved.get("type") == "assistant.rebind.ok", "rebind:handoff_successor")
             result["binding_after"] = moved["new_binding"]
-            result["rebind_caller"] = holder
+            result["rebind_caller"] = DRILL_STREAM
             # Ordinary public send on the isolated loopback client; recording dispatcher only.
             async with _connection(port, holder, token, operator=operator) as operator_rpc:
                 sent = await operator_rpc("send", "send", stream_id=composite_stream, text="recovery drill ping",
