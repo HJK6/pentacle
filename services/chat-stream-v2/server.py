@@ -2326,26 +2326,26 @@ class Server:
         asyncio.create_task(self._close_ws(websocket, 1011, reason))
 
     async def _close_failed_broadcast_stream(self, frame: dict[str, Any]) -> None:
-        """Drop the stream's subscribers (1011) to refetch, at most once per 60 s daemon-wide; then alert."""
-        stream_id, site = str(frame.get("stream_id") or ""), str(frame.get("site") or "")
+        """Drop the subscribers of every listed stream (1011) to refetch, at most once per 60 s daemon-wide; then alert."""
+        stream_ids, site = [str(s) for s in frame.get("stream_ids") or ()], str(frame.get("site") or "")
         now, last = _monotonic(), self._broadcast_failure_closed_at
         if last is None or now - last >= 60:
             self._broadcast_failure_closed_at = now
-            probe = {"event": {"stream_id": stream_id}}
+            probes = [{"event": {"stream_id": s}} for s in stream_ids]
             for websocket in tuple(self._clients):
                 # The recipients `broadcast` would choose; the sync filter after the await rechecks rejection.
                 if websocket in self._client_system_producers or not (
                         self._is_loopback_client(websocket) or self._operator_authenticated(websocket)
                         or (await self._auth_context(websocket, {})).get("token_verified")):
                     continue
-                if self._frame_for_client(websocket, "chat.event", probe) is not None:
+                if any(self._frame_for_client(websocket, "chat.event", p) is not None for p in probes):
                     self._drop_slow_consumer(websocket, "broadcast_failed")
         if self.error_alerts is not None:
             try:
                 await self.error_alerts.emit(ErrorFact("daemon_runtime.v1", "broadcast_failed",
                                                        f"{site}:{datetime.now(timezone.utc):%Y-%m-%d}", stage=site))
             except Exception as exc:  # noqa: BLE001 - a stopping Store must not mask the caller's failure
-                log.error("broadcast failure alert failed stream=%s: %s", stream_id, exc)
+                log.error("broadcast failure alert failed streams=%s: %s", ",".join(stream_ids), exc)
 
     @staticmethod
     async def _close_ws(websocket: Any, code: int, reason: str) -> None:

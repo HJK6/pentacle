@@ -30,6 +30,10 @@ const OPERATOR_AUTH_V2_WELCOME_TIMEOUT_MS = 5000;
 // A normal daemon shutdown is usually shorter than one native turn. Keep its
 // current chat view while reconnecting; a persistent outage still surfaces.
 const RESTART_RECOVERY_MS = 5000;
+// The daemon reads history 8 events a page on one worker shared by every
+// client, so a 500-event read is 63 pages. Every tab's read passes through
+// here, including tabs still running older script that ask with no limit.
+const HISTORY_REQUEST_MAX_EVENTS = 64;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const { nullLimits, validatedLimits, limitsHealthFromFrame } = require('./limits_contract');
 
@@ -1041,7 +1045,8 @@ try {
     const payload = { type: 'request_stream_events', stream_id };
     // A closed lane chat is served only for the exact visible-chat generation.
     if (generation) payload.generation = String(generation);
-    if (Number.isFinite(limit)) payload.limit = Number(limit);
+    const effectiveLimit = Number.isFinite(limit) ? Math.min(Number(limit), HISTORY_REQUEST_MAX_EVENTS) : HISTORY_REQUEST_MAX_EVENTS;
+    payload.limit = effectiveLimit;
     if (Number.isFinite(beforeDaemonSeq)) payload.before_daemon_seq = Number(beforeDaemonSeq);
     if (Number.isFinite(chunkLimit)) payload.chunk_limit = Number(chunkLimit);
     try {
@@ -1051,7 +1056,7 @@ try {
       if (events.length > 0) {
         this._forwardFrame({ type: 'stream_events', stream_id, events });
       }
-      const exhausted = Number.isFinite(limit) && events.length < Number(limit);
+      const exhausted = events.length < effectiveLimit;
       return { ok: true, stream_id, count: merged, received: events.length, complete: reply?.complete === true && Array.isArray(reply.events), exhausted, nextBeforeDaemonSeq: events.length ? Math.min(...events.map((event) => Number(event?.daemon_seq)).filter(Number.isFinite)) : null };
     } catch (err) {
       return { ok: false, error: err?.error || err?.message || String(err) };

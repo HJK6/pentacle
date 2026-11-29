@@ -389,7 +389,7 @@ test('a full 64-event initial window retains older navigation', async () => {
   assert.equal(historyHasOlder(state, 'a'), true);
   cc.requestStreamEvents = async args => { cc.calls.push(args); return { ok: true, nextBeforeDaemonSeq: null, exhausted: true }; };
   await requestOlderHistory(state, 'a', cc, silentLogger, { hasNewRows: () => true });
-  assert.deepEqual(cc.calls[1], { streamId: 'a', beforeDaemonSeq: 900, limit: 500 });
+  assert.deepEqual(cc.calls[1], { streamId: 'a', beforeDaemonSeq: 900, limit: 64 });
   assert.equal(historyHasOlder(state, 'a'), false);
   const short = await loaded({ received: 63, nextBeforeDaemonSeq: 900 });
   assert.equal(historyHasOlder(short.state, 'a'), false);

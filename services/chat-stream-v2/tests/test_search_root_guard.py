@@ -62,6 +62,15 @@ def test_host_roots_file_adds_exact_roots_only(tmp_path, state, command):
     assert run_guard(bash_call(command.format(extra=extra)), home).returncode == expected, (state, command)
 
 
+# rg --files takes no pattern, so every operand is a path; rg's -d/--max-depth take a value, grep's -d an ACTION.
+@pytest.mark.parametrize("expected,command", [(2, "rg --files ~"), (2, "rg --files /"), (2, "rg --files ~ --max-depth 0"),
+    (2, "rg --files {extra}"), (2, "rg foo ~ --max-depth 0"), (2, "rg foo ~ -d 1"), (0, "rg --files {home}/sub"),
+    (0, "rg --files"), (0, "rg foo ~/sub"), (0, "rg --files-with-matches / src"), (0, "grep -r foo ~ -d skip")])
+def test_rg_file_listing_refuses_only_roots(tmp_path, expected, command):
+    home, extra = make_home(tmp_path, ROOTS_FILES["good"])
+    assert run_guard(bash_call(command.format(home=home, extra=extra)), home).returncode == expected, command
+
+
 @pytest.mark.parametrize("stdin", ["not json", "[]", bash_call("rg 'unterminated ~"), json.dumps({"tool_input": None})])
 def test_guard_fails_open_on_bad_input(tmp_path, stdin):
     assert run_guard(stdin, str(tmp_path)).returncode == 0

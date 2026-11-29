@@ -32,7 +32,9 @@ def db(tmp_path):
     try:
         yield store
     finally:
-        assert store.stop()
+        # Teardown headroom over a healthy millisecond stop; the product stop
+        # deadline is tested with short configured values in test_store_stop_deadline.
+        assert store.stop(timeout=60)
 
 
 def value(conn, key):
