@@ -537,3 +537,12 @@ def test_service_created_rule_template_update_is_not_refused_by_the_create_owner
         assert updated["recurring"]["recurring_id"] == rid
     finally:
         store.stop()
+
+
+def test_scheduler_uses_flat_recurrence_patch():
+    from unittest.mock import patch
+
+    rule = {'every': 'daily', 'at_time': '02:00'}
+    with patch('recurrence.next_occurrence', return_value=OCCURRENCE) as next_occurrence:
+        assert WindowSchedule._next_fire(rule, OCCURRENCE) == OCCURRENCE_ISO
+    next_occurrence.assert_called_once_with(rule, OCCURRENCE)

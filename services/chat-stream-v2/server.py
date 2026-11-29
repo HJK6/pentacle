@@ -84,7 +84,6 @@ from daemon_identity import (
 )
 from machine_stats import validate_machine_stats
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
-from assistant_lane_rulings import AssistantLaneRulings
 from v2_runtime import primary_assistant_name
 
 log = logging.getLogger("chat_streamd_v2.server")
@@ -816,11 +815,7 @@ class Server:
         self.store = store
         self.sessions = sessions
         self.spawnctl = spawnctl
-        self.token_telemetry = (
-            token_telemetry
-            or getattr(spawnctl, "token_telemetry", None)
-            or SeatTokenTelemetry()
-        )
+        self.token_telemetry = token_telemetry or getattr(spawnctl, "token_telemetry", None)
         self.comms = comms
         # Attached by main after the durable store is available.  Keeping it
         # optional makes old deployments and focused unit servers unchanged.
@@ -829,7 +824,7 @@ class Server:
         # only the single alias, so the resolver below falls back to it.
         self.assistant_composite: Any = None
         self.assistant_composites: dict[str, Any] = {}
-        self.lane_rulings = AssistantLaneRulings(self) if store is not None else None
+        self.lane_rulings = None
         #: The peer probe pool. When present, `hello`/`snapshot` serves its live
         #: hosts dict (local entry + every peer's binary reachability); absent,
         #: the snapshot carries the local-only entry (unit tests).
@@ -1111,18 +1106,10 @@ class Server:
             "reconcile.status": self._on_reconcile_status,
         }
         self.local_host = local_host
-        from host_transfer import HostTransfer
-        self.host_transfer = HostTransfer(self)
+        self.host_transfer: Any = None
+        self.watch_wake: Any = None
         if self.sessions is not None:
-            self.sessions.actor_effect_lock = self.host_transfer.actor_lock
             self.sessions.retry_self_close_intent = self._retry_self_close_intent
-        self.handlers['assistant.transfer'] = self.host_transfer.operation
-        from watch_wake import WatchWake
-        self.watch_wake = WatchWake(getattr(self.sessions, "store", None), self.sessions)
-        self.handlers.update(self.watch_wake.wire_handlers())
-        # Operator-only adapter to the Cosmo household store (Pentacle Personal).
-        from household import Household
-        self.handlers.update(Household().wire_handlers())
         self.runtime_sha = ""
         self._host_stats: dict[str, dict[str, Any]] = {}
         self._host_stats_order_lock = asyncio.Lock()

@@ -1,5 +1,8 @@
 {
   "schema": "pentacle.test-selection.v1",
+  "module_aliases": {
+    "services/chat-stream-v2/features/workflow/recurrence.py": "services/chat-stream-v2/recurrence.py"
+  },
   "docs_only": [
     "README.md",
     "CHANGELOG.md",

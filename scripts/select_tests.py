@@ -252,6 +252,33 @@ def _collect_coverage(repo, revision, root, python, remaining, *, historical, er
     return inventory
 
 
+def coverage_suites(scopes, aliases):
+    suites = set()
+    # Suite roots correspond to the targets in scripts/gate-env.json.
+    roots = {"daemon": "services/chat-stream-v2/", "cli": "services/agent-orch/",
+             "shared": "services/_shared/"}
+    common = {"scripts/select_tests.py", "scripts/gate_env.py", "scripts/gate-env.json",
+              "scripts/quarantine_plugin.py", "scripts/quarantine_list.py",
+              "scripts/quarantine-v2.json", "scripts/quarantine.json"}
+    for physical in scopes:
+        path = aliases.get(physical, physical)
+        if path in common:
+            suites.update((*roots, "npm"))
+        if path in {"pytest.ini", "pyproject.toml", "setup.cfg", "conftest.py", "services/conftest.py",
+                    "services/chat-stream-v2/native_input_lookup.py",
+                    "services/chat-stream-v2/retention.py"}:
+            suites.update(roots)
+        for suite, root in roots.items():
+            if path.startswith(root + "tests/") or path in {root + name for name in
+                    ("pytest.ini", "pyproject.toml", "setup.cfg", "conftest.py", "requirements.txt")}:
+                suites.add(suite)
+        if path.startswith(("test/", "scripts/lib/")) or path in {"package.json", "package-lock.json"}:
+            suites.add("npm")
+    if not scopes:  # Full nightly on main retains its existing coverage collection.
+        suites.update((*roots, "npm"))
+    return suites, roots
+
+
 def check_coverage(repo: Path, base: str, head: str, *, python: str, timeout: float) -> None:
     """Compare full blocking membership at pinned merge refs."""
     repo = repo.resolve()
@@ -284,28 +311,9 @@ def check_coverage(repo: Path, base: str, head: str, *, python: str, timeout: fl
         scopes = {path: " ".join([change["status"], " -> ".join(change["paths"])])
                   for change in changes(base, head, repo=repo, timeout=remaining())
                   for path in change["paths"]}
-        suites = set()
-        # Suite roots correspond to the targets in scripts/gate-env.json.
-        roots = {"daemon": "services/chat-stream-v2/", "cli": "services/agent-orch/",
-                 "shared": "services/_shared/"}
-        common = {"scripts/select_tests.py", "scripts/gate_env.py", "scripts/gate-env.json",
-                  "scripts/quarantine_plugin.py", "scripts/quarantine_list.py",
-                  "scripts/quarantine-v2.json", "scripts/quarantine.json"}
-        for path in scopes:
-            if path in common:
-                suites.update((*roots, "npm"))
-            if path in {"pytest.ini", "pyproject.toml", "setup.cfg", "conftest.py", "services/conftest.py",
-                        "services/chat-stream-v2/native_input_lookup.py",
-                        "services/chat-stream-v2/retention.py"}:
-                suites.update(roots)
-            for suite, root in roots.items():
-                if path.startswith(root + "tests/") or path in {root + name for name in
-                        ("pytest.ini", "pyproject.toml", "setup.cfg", "conftest.py", "requirements.txt")}:
-                    suites.add(suite)
-            if path.startswith(("test/", "scripts/lib/")) or path in {"package.json", "package-lock.json"}:
-                suites.add("npm")
-        if not scopes:  # Full nightly on main retains its existing coverage collection.
-            suites.update((*roots, "npm"))
+        aliases = object_json(git("show", f"{head}:scripts/test-selection.json", repo=repo,
+                                  timeout=remaining())).get("module_aliases", {})
+        suites, roots = coverage_suites(scopes, aliases)
         for suite in (*roots, "npm"):
             if suite not in suites:
                 print(f"coverage: {suite} unchanged, not collected", flush=True)
@@ -356,9 +364,17 @@ def check_coverage(repo: Path, base: str, head: str, *, python: str, timeout: fl
 
 def validate_map(mapping, targets):
     require(isinstance(mapping, dict) and set(mapping) == {
-        "schema", "docs_only", "broad_paths", "external_inputs", "full_gates", "boundaries"
+        "schema", "module_aliases", "docs_only", "broad_paths", "external_inputs", "full_gates", "boundaries"
     }, "invalid map fields")
     require(mapping["schema"] == "pentacle.test-selection.v1", "unsupported map schema")
+    aliases = mapping["module_aliases"]
+    require(isinstance(aliases, dict) and len(set(aliases.values())) == len(aliases), "invalid module aliases")
+    for physical, logical in aliases.items():
+        path_pattern(physical)
+        path_pattern(logical)
+        require(physical.startswith("services/chat-stream-v2/") and
+                logical == "services/chat-stream-v2/" + PurePosixPath(physical).name and
+                physical != logical, "invalid module alias")
     require(isinstance(mapping["boundaries"], dict) and set(mapping["boundaries"]) == BOUNDARIES,
             "map must define exactly the four boundaries")
     for label in ("docs_only", "broad_paths"):
@@ -442,17 +458,18 @@ def select(args, report):
     fallback = []
     docs = []
     for path in paths:
+        logical = mapping["module_aliases"].get(path, path)
         if base_tree.get(path) == "160000" or head_tree.get(path) == "160000":
             fallback.append("unknown gitlink contents: " + path)
-        if matches(path, mapping["broad_paths"]):
+        if matches(logical, mapping["broad_paths"]):
             fallback.append("shared dependency/tooling: " + path)
             continue
-        owners = [name for name, entry in mapping["boundaries"].items() if matches(path, entry["paths"])]
+        owners = [name for name, entry in mapping["boundaries"].items() if matches(logical, entry["paths"])]
         if owners:
             for name in owners:
                 selected.add(name)
                 reasons[name].append("path: " + path)
-        elif matches(path, mapping["docs_only"]):
+        elif matches(logical, mapping["docs_only"]):
             docs.append(path)
         else:
             fallback.append("unmapped path: " + path)

@@ -99,7 +99,7 @@ try:
             for path in (scratch / "evidence").iterdir():
                 if path.name not in ("v2-" + tier + "-evidence.json", "runner.log") and not (
                     tier == "file" and (path.name == "file-junit.xml" or path.suffix == ".json")
-                ):
+                ) and not (tier == "merge" and path.name.endswith((".junit.xml", ".log"))):
                     continue
                 data = path.read_bytes()
                 for item in (getpass.getuser(), socket.gethostname()):
@@ -126,7 +126,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog="Remove a stale lock only after owner verification.")
     for name in ("peer", "bundle", "commit", "venv"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--tier", choices=("unit", "contract", "file"), required=True)
+    parser.add_argument("--tier", choices=("unit", "contract", "file", "merge"), required=True)
     parser.add_argument("--path")
     parser.add_argument("--tool-bin", help="peer-home-relative tool directory")
     parser.add_argument("--evidence-dir", type=Path, required=True)
@@ -150,7 +150,7 @@ def main(argv=None):
                               str(args.workers), os.urandom(16).hex(), str(floor), args.path or "", args.tool_bin or ""])
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
                                 input=Path(args.bundle).read_bytes(), capture_output=True,
-                                timeout={"contract": 600, "unit": 18600, "file": 1500}[args.tier])
+                                timeout={"contract": 600, "unit": 18600, "file": 1500, "merge": 11400}[args.tier])
         evidence = {}
         if result.stdout:
             args.evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -158,7 +158,8 @@ def main(argv=None):
                 for item in archive:
                     if item.isfile() and Path(item.name).name == item.name and (
                         item.name in ("v2-" + args.tier + "-evidence.json", "runner.log") or
-                        (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json")))
+                        (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json"))) or
+                        (args.tier == "merge" and item.name.endswith((".junit.xml", ".log")))
                     ):
                         data = archive.extractfile(item).read()
                         for name in (args.peer, peer.ssh_target):

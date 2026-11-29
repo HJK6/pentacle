@@ -8,7 +8,9 @@ import pytest
 import server as server_module
 from assistant_composite import AssistantComposite
 from server import STREAM_EVENTS_FRAME_BUDGET_BYTES, Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_connection_logging import connected, daemon, signed_hello  # noqa: F401
 from test_session_summary_preview import CREATED, event as preview_event, registry
@@ -105,14 +107,14 @@ def test_summary_source_wire_list_snapshot_inventory_and_restart(tmp_path):
             store.start()
             server = emitter = None
             try:
-                sessions = Sessions(store, local_host="fixture")
+                sessions = assemble_sessions(store, local_host="fixture")
                 if not restart:
                     await sessions.open("fixture", "chat", provider="claude", created_at=CREATED)
                     await sessions.open("fixture", "empty", provider="claude", created_at=CREATED)
                     await store.append_session_event("fixture:chat", preview_event("Same"), identity="first",
                                                      limit=500)
                 await sessions.refresh()
-                server = Server(port=0, store=store, sessions=sessions, local_host="fixture")
+                server = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture")
                 server.inventory_ready.set()
                 port = await server.bind()
                 emitter = InventoryEmitter(sessions, server.broadcast, min_interval_s=0)

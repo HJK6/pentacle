@@ -15,7 +15,6 @@ from datetime import datetime
 from typing import Any, Callable
 
 import prockill
-from assistant_policy import AssistantPolicy
 from store_lifecycle_authority import AuthorityError
 from store_qa import SpecInputsUnavailable, spec_binding_source
 from mirror import _extract_live_state, _provider_from_session_name
@@ -272,7 +271,7 @@ class Sessions:
                  alerts: Any = None, hosts: Any = None,
                  capture_timeout_s: float = DECISION_CAPTURE_TIMEOUT_S) -> None:
         self.store = store
-        self.assistant = AssistantPolicy(store, local_host)
+        self.assistant: Any = None
         self.tmux = tmux
         # Local tmux can only ever speak for THIS host. Verbs that touch panes
         # must refuse a row belonging to another host rather than read local

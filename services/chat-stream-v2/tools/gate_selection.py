@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -25,12 +26,21 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
         return '.'.join(parts[:-1] if parts[-1] == '__init__' else parts)
 
     modules = {module_key(p): p for p in files}
+    config = root / 'scripts/test-selection.json'
+    mapped = json.loads(config.read_text()).get('module_aliases', {}) if config.exists() else {}
+    moved = {module_key(root / physical): module_key(root / logical)
+             for physical, logical in mapped.items()
+             if (root / physical).is_file() or not (root / logical).is_file()}
     aliases = {}
     for name in modules:
         aliases.setdefault(name, set()).add(name)
+        if name in moved:
+            aliases.setdefault(moved[name], set()).add(name)
         if name.startswith('tests.'):
             aliases.setdefault(name.removeprefix('tests.'), set()).add(name)
             aliases.setdefault(name.rsplit('.', 1)[-1], set()).add(name)
+    for physical, logical in moved.items():
+        aliases.setdefault(logical, set()).add(physical)
     reverse: dict[str, set[str]] = {}
     for name, path in modules.items():
         try:
@@ -54,7 +64,8 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
     for path in changed:
         rel = path.removeprefix(SERVICE) if path.startswith(SERVICE) else ''
         module = module_key(service / rel) if rel.endswith('.py') else ''
-        seen = {module} if module else set()
+        physical = next((key for key, alias in moved.items() if alias == module), module)
+        seen = {physical} if physical else set()
         pending = list(seen)
         while pending:
             for dependent in reverse.get(pending.pop(), set()) - seen:
