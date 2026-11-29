@@ -337,7 +337,7 @@ def test_advisor_accept_survives_restart_and_tell_retention(tmp_path, monkeypatc
 
         store = Store(str(tmp_path / "advisor-rules.db"))
         store.start()
-        server = Server(host="127.0.0.1", port=0, store=store)
+        server = assemble_server(host="127.0.0.1", port=0, store=store)
         try:
             assert await store.get_tell_delivery(TELL_ID) == expired
             await server.bind()

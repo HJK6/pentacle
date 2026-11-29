@@ -705,9 +705,9 @@ def test_removed_lane_history_is_purged():
     async def body(env):
         lanes = [(await env.adopt(key=f"stream:delta-purge-{i}", members=[f"spec_demo__purge{i}"]))["lane"]["lane_id"]
                  for i in range(2)]
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         for lane_id in lanes:

@@ -17,6 +17,7 @@ from codex_rollout_norm import normalize_codex_rollout_record
 from comms import Comms
 from ledger import Ledger
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from smoke.test_connection_logging_socket import _connection
 from store import Store, STREAM_TOKEN_HASH_VERSION
@@ -34,7 +35,7 @@ class RuleHarness(_Harness):
         self.tmux = _NamedTmux()
         self.store = Store(str(tmp_path / "advisor-rules.db"))
         self.store.start()
-        self.sessions = Sessions(self.store, tmux=self.tmux, local_host=HOST)
+        self.sessions = assemble_sessions(self.store, tmux=self.tmux, local_host=HOST)
         self.comms = Comms(self.store, self.sessions,
                           SpawnCtl(self.store, self.sessions, tmux=self.tmux),
                           attachment_root=tmp_path / "attachments")

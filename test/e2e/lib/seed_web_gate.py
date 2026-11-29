@@ -36,6 +36,9 @@ _SERVICE_DIR = os.path.abspath(_SERVICE_DIR)
 sys.path.insert(0, _SERVICE_DIR)
 sys.path.insert(0, os.path.dirname(_SERVICE_DIR))
 
+from module_paths import install as install_module_paths
+install_module_paths()
+
 from store import Store  # noqa: E402
 from ingest import _identity_key  # noqa: E402
 import recurrence  # noqa: E402

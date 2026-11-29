@@ -178,6 +178,11 @@ class Rehearsal:
             destination.mkdir(parents=True, exist_ok=True)
             for path in (self.controller / relative).glob("*.py"):
                 shutil.copy2(path, destination / path.name)
+        leaf = Path("features/workflow/recurrence.py")
+        destination = self.repo / "services/chat-stream-v2" / leaf
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / leaf, destination)
+        assert destination.read_bytes() == (source / leaf).read_bytes()
         shutil.copytree(source / "tools", self.repo / "services/chat-stream-v2/tools", ignore=shutil.ignore_patterns("__pycache__"))
         for relative in ("pentacle-chat-core/lane_icons.json", "pentacle-chat-core/lane_hues.json",
                          "pentacle-chat-core/tests/fixtures/summary_prose_cases.json",

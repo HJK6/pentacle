@@ -26,3 +26,5 @@
 
 6. **Document how to rebuild derived state.** Name its source of truth and the rebuild procedure.
    This makes the derived state recoverable.
+
+7. **Load the path list in every new entry point.** Call [`module_paths.install()`](module_paths.py) before its first flat import, so modules in domain folders keep their flat import names.

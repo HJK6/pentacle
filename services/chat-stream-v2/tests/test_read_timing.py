@@ -58,6 +58,10 @@ def real_candidate(tmp_path_factory):
     target.mkdir(parents=True)
     for source in SERVICE.glob("*.py"):
         shutil.copy2(source, target / source.name)
+    leaf = Path("features/workflow/recurrence.py")
+    (target / leaf).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(SERVICE / leaf, target / leaf)
+    assert (target / leaf).read_bytes() == (SERVICE / leaf).read_bytes()
     shutil.copy2(SERVICE / "daemon_identity.json", target / "daemon_identity.json")
     shutil.copytree(SERVICE.parent / "_shared", root / "services/_shared",
                     ignore=shutil.ignore_patterns("__pycache__", "tests"))

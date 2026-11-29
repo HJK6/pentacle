@@ -228,7 +228,13 @@ def plain(args, *, dry_run=False, work=None):
     argv = [str(PLAIN), args.target]
     if dry_run:
         argv.append("--dry-run")
-    return subprocess.run(argv, env=env).returncode
+    # Ctrl-C reaches plain_release too; wait for its own recovery rather than killing it.
+    child = subprocess.Popen(argv, env=env)
+    while True:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            say("interrupt: waiting for plain release to finish")
 
 
 def release(args):

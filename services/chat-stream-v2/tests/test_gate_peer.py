@@ -197,3 +197,51 @@ def test_file_evidence_rejects_archive_member_with_path(candidate, monkeypatch, 
     candidate[candidate.index("--tier") + 1] = "file"
     assert peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"]) == 0
     assert not (tmp_path / "x.json").exists()
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_merge_tier_returns_tier_junit_and_logs(candidate, monkeypatch, tmp_path, capsys, passed):
+    repo = tmp_path / "source"
+    (repo / "scripts").mkdir()
+    (repo / "scripts/gate_env.py").write_text('''
+def load_config():
+    return {"profiles": {"pentacle": {"targets": {"v2-contract": {}}}},
+            "search_path": {"darwin": [], "linux": []}, "system_path": []}
+def build_env(config, profile, target, **kw):
+    return {"PATH": "/usr/bin:/bin"}
+''')
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x",
+                    "commit", "-m", "fixture"], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                         text=True).stdout.strip()
+    bundle = tmp_path / "candidate.bundle"
+    bundle.unlink()
+    subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD"], check=True, capture_output=True)
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(f'''#!{sys.executable}
+import getpass, json, pathlib, sys
+assert sys.argv[1].endswith("tools/run_gate.py") and sys.argv[2:5] == ["merge", "--unit-workers", "2"]
+evidence = pathlib.Path(sys.argv[sys.argv.index("--evidence-dir") + 1])
+(evidence / "v2-merge-evidence.json").write_text(json.dumps({{"sha": {sha!r}, "passed": {passed!r}}}))
+for name in ("unit.junit.xml", "unit-advisory.junit.xml", "smoke.log", "daemon_contract.log"):
+    (evidence / name).write_text("user=" + getpass.getuser())
+(evidence / "unit.progress.jsonl").write_text("{{}}")
+sys.exit(0 if {passed!r} else 1)
+''')
+    python.chmod(0o755)
+    timeouts = []
+    run = subprocess.run
+    monkeypatch.setattr(peer.subprocess, "run", lambda *a, **kw: (timeouts.append(kw.get("timeout")), run(*a, **kw))[1])
+    candidate[candidate.index("--tier") + 1] = "merge"
+    candidate[candidate.index("--commit") + 1] = sha
+    candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
+    fake_ssh(monkeypatch, tmp_path)
+    assert peer.main(candidate) == (0 if passed else 1)
+    assert ("merge PASS" in capsys.readouterr().out) == passed
+    assert 11400 in timeouts
+    evidence = tmp_path / "evidence"
+    assert sorted(p.name for p in evidence.iterdir()) == ["daemon_contract.log", "runner.log", "smoke.log",
+        "unit-advisory.junit.xml", "unit.junit.xml", "v2-merge-evidence.json"]
+    assert (evidence / "unit.junit.xml").read_text() == "user=[redacted]"

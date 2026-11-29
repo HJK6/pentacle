@@ -14,6 +14,7 @@ import server as server_module
 from assistant_composite import AssistantComposite
 from assistant_lane_rulings import AssistantLaneRulings
 from sessions import Sessions
+from main import assemble_server, assemble_sessions
 from store import Store
 from event_push import EventPush
 from ingest import Ingest, report_broadcast_failure
@@ -63,8 +64,8 @@ async def _run(site, *, fail=True):
     dispatch = lambda _route: asyncio.sleep(0, {"delivery": "landed"})  # noqa: E731
     config = replace(_config(root["session_generation"]), strict_publication_default=site == "unanswered")
     composite = AssistantComposite(store, config=config, dispatch=dispatch)
-    sessions, facts = Sessions(store, local_host="fixture-chat"), []
-    daemon = server_module.Server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
+    sessions, facts = assemble_sessions(store, local_host="fixture-chat"), []
+    daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
     daemon.assistant_composite = composite
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
     async def failing(frame):
@@ -128,8 +129,8 @@ async def _batch(site, tmp_path, *, fail="mirror"):
                                     visibility="hidden", jsonl_path=str(rollout))
     composite = AssistantComposite(store, config=_config(root["session_generation"]),
                                    dispatch=lambda _route: asyncio.sleep(0, {"delivery": "landed"}))
-    sessions, facts = Sessions(store, local_host="fixture-chat"), []
-    daemon = server_module.Server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
+    sessions, facts = assemble_sessions(store, local_host="fixture-chat"), []
+    daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
     daemon.assistant_composite = composite
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
     lookups, lookup, parked = [], store.assistant_mirror_event_for_source, asyncio.Event()
