@@ -87,7 +87,19 @@ class ImportAuditTests(unittest.TestCase):
             self.assertEqual(no_site.returncode, 0)
             trace = root / 'trace'
             trace.with_name('trace.123').write_text(f'execve("{python}", ["{python}", "-S", "-c", "pass"], 0x0) = 0\n')
-            self.assertIn('unwitnessed Python interpreter', audit.trace_verdict(trace, evidence, envdir))
+            self.assertIn('unwitnessed Python interpreter: python no_site', audit.trace_verdict(trace, evidence, envdir))
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('strace'), 'Linux exec census')
+    def test_real_trace_keeps_maximal_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            envdir = root / 'venv'
+            venv.EnvBuilder(with_pip=False).create(envdir)
+            audit.install(envdir, root / 'evidence', {})
+            trace = root / 'trace'
+            subprocess.run([shutil.which('strace'), *audit.TRACE_OPTIONS, '-o', str(trace),
+                            str(envdir / 'bin/python'), '-c', 'pass', 'x' * 131071], check=True)
+            self.assertEqual(audit.trace_verdict(trace, root / 'evidence', envdir), [])
 
     def test_exec_census_rejects_missing_start_and_foreign_interpreter(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,9 +115,15 @@ class ImportAuditTests(unittest.TestCase):
             self.assertIn('Python exec missing observer start', audit.trace_verdict(trace, evidence, envdir))
             (evidence / '11.jsonl').write_text(json.dumps({'start': True, 'pid': 11}) + '\n')
             self.assertEqual(audit.trace_verdict(trace, evidence, envdir), [])
+            # killed before site ran: nothing could import, so no start is owed; a normal exit still owes one
+            trace.with_name('trace.14').write_text(line(14, python, [str(python), '-c', 'pass']) + '+++ killed by SIGKILL +++\n')
+            self.assertEqual(audit.trace_verdict(trace, evidence, envdir), [])
+            trace.with_name('trace.14').write_text(line(14, python, [str(python), '-c', 'pass']) + '+++ exited with 0 +++\n')
+            self.assertEqual(audit.trace_verdict(trace, evidence, envdir), ['Python exec missing observer start'])
+            trace.with_name('trace.14').unlink()
             trace.with_name('trace.11').unlink()
             trace.with_name('trace.12').write_text(line(12, '/usr/bin/python3', ['/usr/bin/python3', '-c', 'pass']))
-            self.assertIn('unwitnessed Python interpreter', audit.trace_verdict(trace, evidence, envdir))
+            self.assertIn('unwitnessed Python interpreter: python3 outside_venv', audit.trace_verdict(trace, evidence, envdir))
             code = 'signal.signal(signal.SIGINT, signal.SIG_DFL);os.execvp(sys.argv[1], sys.argv[1:])'
             trace.with_name('trace.12').unlink()
             trace.with_name('trace.13').write_text(line(13, python, [str(python), '-I', '-S', '-c', code]))

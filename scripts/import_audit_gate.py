@@ -9,6 +9,8 @@ HERE = Path(__file__).resolve().parent
 HOOK = '00_import_audit.pth'
 OBSERVER = 'import_audit_observer.py'
 CONFIG = 'import_audit_config.json'
+# 131072 is Linux's per-argument limit, so no argv string is cut; -q (not -qq) keeps "+++ killed by" exit lines.
+TRACE_OPTIONS = ['-ff', '--seccomp-bpf', '-e', 'trace=execve,execveat', '-s', '131072', '-q']
 
 
 def site_packages(venv):
@@ -76,7 +78,7 @@ def trace_verdict(trace, evidence, venv):
             row = json.loads(line)
             if row.get('start'):
                 starts[row['pid']] = starts.get(row['pid'], 0) + 1
-    errors, executions = [], {}
+    errors, executions, killed = [], {}, set()
     python_execs = 0
     pattern = re.compile(r'^execve(?:at)?\((.*)\)\s+=\s+0\s*$')
     files = [path for path in Path(trace).parent.glob(Path(trace).name + '.*')
@@ -88,6 +90,8 @@ def trace_verdict(trace, evidence, venv):
         for line in file.read_text().splitlines():
             match = pattern.match(line)
             if not match:
+                if line.startswith('+++ killed by'):
+                    killed.add(pid)
                 if 'execve' in line and ('<unfinished' in line or 'resumed>' in line):
                     errors.append('incomplete exec trace')
                 continue
@@ -121,10 +125,10 @@ def trace_verdict(trace, evidence, venv):
                     errors.append('trampoline did not exec')
                 continue
             if no_site or Path(executable).parent != Path(venv) / 'bin':
-                errors.append('unwitnessed Python interpreter')
+                errors.append('unwitnessed Python interpreter: %s %s' % (Path(executable).name, 'no_site' if no_site else 'outside_venv'))
             elif starts.get(pid, 0):
                 starts[pid] -= 1
-            else:
+            elif not (pid in killed and index + 1 == len(images)):  # a kill before site leaves no start
                 errors.append('Python exec missing observer start')
     if not python_execs:
         errors.append('trace contains no Python execs')
