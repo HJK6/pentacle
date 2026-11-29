@@ -91,14 +91,14 @@ def resolved_route_dispatch_map(conn, lane_ids) -> dict[tuple[str, str], set[str
     Identical association to ``lead_reported_done_conn``'s per-lane predicate:
     a resolved route whose ``route_json`` names the lane (the partial index
     ``idx_v2_assistant_composite_routes_lane``), or whose dispatch is bound to
-    the lane by a ``lane.admit`` receipt."""
+    the lane by a ``lane.admit`` receipt. A malformed ``route_json`` names no lane."""
     ids = list(dict.fromkeys(lane_ids))
     marks = ",".join("?" for _ in ids)
     once: dict[tuple[str, str], set[str]] = {}
     for row in conn.execute(
         "SELECT r.stream_id, r.dispatch_id, "
         "json_extract(COALESCE(NULLIF(r.route_json,''),'{}'),'$.lane_id') AS lane_id "
-        "FROM v2_assistant_composite_routes AS r WHERE r.routing_state='resolved' "
+        "FROM v2_assistant_composite_routes AS r WHERE r.routing_state='resolved' AND json_valid(r.route_json, 2) "
         f"AND json_extract(COALESCE(NULLIF(r.route_json,''),'{{}}'),'$.lane_id') IN ({marks})", ids):
         once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
     for row in conn.execute(
