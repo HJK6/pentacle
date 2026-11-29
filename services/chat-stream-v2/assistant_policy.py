@@ -119,15 +119,17 @@ class AssistantPolicy:
                 raise self._error("assistant_exists", "assistant spawn is unresolved; reconcile its receipt before retrying")
 
     async def authorize_role(self, target, role, auth):
-        """Admit a protected role change; True when admitted by the front-desk authority."""
+        """Admit a role change; True when a protected change rests on the front-desk authority."""
+        operator = self.operator(auth)
+        holder = not operator and await self.manager_holds(auth)
+        # The configured authority itself (the holder's own seat, or the primary
+        # role) stays operator-only; the holder may change any other seat's role.
+        if holder and target.get("stream_id") == auth.get("stream_id"):
+            raise self._error("role_authority_denied", "the front-desk authority cannot change its own role")
         if not self.roles or (role not in self.roles and not self.protects(target)):
             return False
-        # The authority holder may change another seat's role, but the configured
-        # authority itself (its own seat, or the primary role) stays operator-only.
-        front_desk = (not self.operator(auth) and await self.manager_holds(auth)
-                      and target.get("stream_id") != auth.get("stream_id")
-                      and not (self.role and self.role in (role, target.get("role"))))
-        if not (self.operator(auth) or front_desk):
+        front_desk = holder and not (self.role and self.role in (role, target.get("role")))
+        if not (operator or front_desk):
             raise self._error("role_authority_denied", "assistant role changes require authenticated operator authority")
         if role in self.roles:
             if target.get("parent_stream_id"):

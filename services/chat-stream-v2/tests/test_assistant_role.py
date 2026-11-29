@@ -445,7 +445,8 @@ def test_unverified_front_desk_claim_cannot_set_daff_role(monkeypatch):
     scenario(check)
 
 
-@pytest.mark.parametrize("target,role", [("fd", "partner-assistant"), ("daff", "assistant"), ("imposter", "worker")])
+@pytest.mark.parametrize("target,role", [("fd", "partner-assistant"), ("fd", "worker"), ("daff", "assistant"),
+                                         ("imposter", "worker")])
 def test_front_desk_cannot_change_configured_authority(monkeypatch, target, role):
     _fd_roles(monkeypatch)
 
@@ -456,4 +457,53 @@ def test_front_desk_cannot_change_configured_authority(monkeypatch, target, role
             await sessions.set_role(HOST, target, role, auth_context=await _seat_auth(store, "fd"))
         assert exc.value.code == "role_authority_denied"
         assert (await store.fetch_session(HOST, target))["role"] == before
+    scenario(check)
+
+
+async def _end_authority(store, how):
+    """Revoke the front-desk policy (operator) or retire the holder's generation."""
+    if how == "revoked":
+        await store.lifecycle_authority_mutate(
+            {"action": "revoke", "request_id": "fixture-revoke", "reason": "fixture revoke", "expected_revision": 0},
+            {**OPERATOR, "_consent_id": "fixture-consent"}, "assistant")
+    else:
+        generation = (await store.fetch_session(HOST, "fd"))["session_generation"]
+        await store.submit(lambda c: (c.execute("INSERT INTO v2_host_transfer_retirements VALUES (?,?,?,?)",
+                                                (f"{HOST}:fd", generation, "fixture", 1.0)), c.commit()))
+
+
+@pytest.mark.parametrize("how", ["revoked", "retired"])
+def test_former_holder_cannot_set_daff_role(monkeypatch, how):
+    _fd_roles(monkeypatch)
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        await _end_authority(store, how)
+        with pytest.raises(VerbError) as exc:
+            await sessions.set_role(HOST, "daff", "worker", auth_context=await _seat_auth(store, "fd"))
+        assert exc.value.code == "role_authority_denied"
+        assert (await store.fetch_session(HOST, "daff"))["role"] == "partner-assistant"
+    scenario(check)
+
+
+@pytest.mark.parametrize("how", ["revoked", "retired"])
+def test_authority_lost_between_admission_and_commit_writes_nothing(monkeypatch, how):
+    _fd_roles(monkeypatch)
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        admit = sessions.assistant.authorize_role
+        admitted = asyncio.Event()
+
+        async def admit_then_lose(target, role, auth):
+            result = await admit(target, role, auth)
+            admitted.set()
+            await _end_authority(store, how)
+            return result
+        monkeypatch.setattr(sessions.assistant, "authorize_role", admit_then_lose)
+        with pytest.raises(VerbError) as exc:
+            await sessions.set_role(HOST, "daff", "worker", auth_context=await _seat_auth(store, "fd"))
+        assert admitted.is_set() and exc.value.code == "role_authority_denied"
+        assert (await store.fetch_session(HOST, "daff"))["role"] == "partner-assistant"
+        assert await store.fetch_role_source(HOST, "daff") is None
     scenario(check)
