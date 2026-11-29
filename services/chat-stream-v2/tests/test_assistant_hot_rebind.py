@@ -686,6 +686,9 @@ def test_bound_front_desk_cannot_rebind_or_clear_itself_but_may_undo_its_own_bin
             # The one exception: back to the exact pair it replaced (rollback).
             undone = await composite.rebind(_move("b-undo", 1, A, a["session_generation"]), actor_stream_id=B)
             assert (undone["new_binding"]["stream_id"], undone["new_binding"]["revision"]) == (A, 2)
+            # Rollback is one-shot: the row it wrote anchors no rollback by A.
+            with pytest.raises(ValueError, match=refused):
+                await composite.rebind(_move("a-redo", 2, B, b["session_generation"]), actor_stream_id=A)
         finally:
             store.stop()
     asyncio.run(run())
@@ -751,5 +754,39 @@ def test_rebind_verb_admits_no_principal_to_move_the_bound_front_desk(auth):
         finally:
             if server is not None:
                 await server.close()
+            store.stop()
+    asyncio.run(run())
+
+
+def test_rollback_reads_only_its_own_named_binding_history():
+    from v2_runtime import primary_assistant_name
+
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        try:
+            p, s, x = await _seat(store, A), await _seat(store, B), await _seat(store, C)
+            gen = {A: p["session_generation"], B: s["session_generation"], C: x["session_generation"]}
+            await record_handoff_proof(store, C, A)
+            await _persist_recovery_claim(store, C, [RECOVERY_SPEC], [{
+                "spec_id": RECOVERY_SPEC, "provenance": "spawn_explicit", "granting_principal": "operator",
+                "granted_at": "2026-01-01T00:00:00Z"}])
+            env = {primary_assistant_name(): {"stream_id": A, "generation": gen[A]},
+                   "secondary": {"stream_id": B, "generation": gen[B]}}
+
+            async def rebind(name, rid, revision, target):
+                return await store.rebind_assistant(
+                    env_binding=env[name], name=name, actor_stream_id=C, actor_generation=gen[C],
+                    target_stream_id=target, target_generation=gen[target], request_id=rid,
+                    expected_revision=revision, authorized_spec_ids=frozenset({RECOVERY_SPEC}))
+            # Both bindings reach the same (stream, generation, revision); the secondary row is newer.
+            await rebind(primary_assistant_name(), "primary-to-c", 0, C)
+            await rebind("secondary", "secondary-to-c", 0, C)
+            with pytest.raises(ValueError, match="assistant_rebind_unauthorized"):
+                await rebind(primary_assistant_name(), "primary-to-secondary-predecessor", 1, B)
+            undone = await rebind(primary_assistant_name(), "primary-undo", 1, A)
+            assert (undone["new_binding"]["stream_id"], undone["new_binding"]["revision"]) == (A, 2)
+            assert (await store.get_assistant_binding(env_binding=env["secondary"], name="secondary"))["stream_id"] == C
+        finally:
             store.stop()
     asyncio.run(run())

@@ -444,7 +444,7 @@ def test_durable_hot_rebind_moves_notice_root_while_old_root_remains_open():
             ).fetchone()))
             assert old_notice["recipient_stream_id"] == "hosta:old-root"
             from test_assistant_hot_rebind import record_handoff_proof
-            await record_handoff_proof(store, "hosta:new-root", "hosta:old-root")
+            await record_handoff_proof(store, *(f'{r["host"]}:{r["session_name"]}' for r in (new_root, old_root)))
             receipt = await composite.rebind({
                 "type": "assistant.rebind", "request_id": "move-notice-root",
                 "expected_revision": 0, "target_stream_id": "hosta:new-root", "clear": False,

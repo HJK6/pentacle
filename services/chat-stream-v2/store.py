@@ -1925,6 +1925,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # name-keyed form, seeding the existing row under the primary name.
             migrate_binding_to_named(conn)
             conn.execute(ASSISTANT_REBIND_AUDIT_DDL)
+            if "binding_name" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_rebind_audit)")}:
+                conn.execute("ALTER TABLE v2_assistant_rebind_audit ADD COLUMN binding_name TEXT")
             conn.execute(ASSISTANT_REBIND_AUDIT_INDEX_DDL)
             conn.execute(ASSISTANT_HANDOFF_PROOF_DDL)
             conn.execute(ASSISTANT_RESTORE_EPISODE_DDL)

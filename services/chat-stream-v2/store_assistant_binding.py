@@ -128,7 +128,8 @@ CREATE TABLE IF NOT EXISTS v2_assistant_rebind_audit (
     new_binding_json TEXT,
     outcome TEXT NOT NULL,
     receipt_json TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    binding_name TEXT
 )
 """
 ASSISTANT_REBIND_AUDIT_INDEX_DDL = (
@@ -560,13 +561,16 @@ class AssistantBindingStoreMixin:
                     handoff_proved = handoff is not None
                 else:
                     # The bound FD never rebinds or clears itself. It may only undo
-                    # the rebind that bound it (recovery rollback), while unretired.
+                    # the rebind that bound it (recovery rollback), once, while unretired:
+                    # a row whose actor was its own old binding is a rollback and anchors none.
                     from store_host_transfer import authority_state
                     replaced = conn.execute(
-                        "SELECT old_binding_json FROM v2_assistant_rebind_audit WHERE outcome='ok' "
+                        "SELECT old_binding_json FROM v2_assistant_rebind_audit WHERE outcome='ok' AND binding_name=? "
                         "AND json_extract(new_binding_json,'$.stream_id')=? AND json_extract(new_binding_json,'$.generation')=? "
-                        "AND json_extract(new_binding_json,'$.revision')=? ORDER BY audit_id DESC LIMIT 1",
-                        (old["stream_id"], old["generation"], old["revision"]),
+                        "AND json_extract(new_binding_json,'$.revision')=? AND NOT (actor_stream_id=json_extract("
+                        "old_binding_json,'$.stream_id') AND actor_generation=json_extract(old_binding_json,'$.generation')) "
+                        "ORDER BY audit_id DESC LIMIT 1",
+                        (name, old["stream_id"], old["generation"], old["revision"]),
                     ).fetchone()
                     replaced = json.loads(replaced[0]) if replaced else {}
                     live = (_seat_conn(conn, str(target_stream_id or "")) or {}).get("session_generation")
@@ -617,10 +621,10 @@ class AssistantBindingStoreMixin:
                            "old_binding": old, "new_binding": new, "duplicate": False}
                 conn.execute(
                     "INSERT INTO v2_assistant_rebind_audit(request_id,payload_digest,actor_stream_id,"
-                    "actor_generation,old_binding_json,new_binding_json,outcome,receipt_json,created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    "actor_generation,old_binding_json,new_binding_json,outcome,receipt_json,created_at,binding_name) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (request_id, digest, actor_stream_id, actor_generation, json.dumps(old),
-                     json.dumps(new), "ok", json.dumps(receipt), stamp),
+                     json.dumps(new), "ok", json.dumps(receipt), stamp, name),
                 )
                 if name == primary_assistant_name():
                     lifecycle_authority.binding_change(
