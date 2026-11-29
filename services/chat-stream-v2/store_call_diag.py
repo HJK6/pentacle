@@ -42,7 +42,33 @@ GROUPS = (
     ("wire_history_pages", (WIRE_HISTORY_PAGE,)),
     ("proof_reads", ("Store.fetch_session_event_tail_for_proof",)),
     ("routing_positions", ("RoutingIntegrity._advance_locked",)),
+    ("mirror_lookup", ("Store.assistant_mirror_event_for_source",)),
+    ("lane_lifecycle", ("_WorkLanesStoreMixin.reconcile_lane_lifecycle",)),
+    ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm")),
+    ("window_schedule", ("WindowSchedule.run_forever.locals.due", "WindowSchedule.materialise_due_recurring.locals.due")),
+    ("owed_items", ("OwedItems.tick",)),
+    ("external_work", ("_ExternalWorkStoreMixin._external_work_txn",)),
+    ("front_desk_digest", ("FrontDeskDigest.tick",)),
+    ("outbound_finisher", ("VoiceOperationsStoreMixin.outbound_rows",)),
+    ("voice_reconcile", ("VoiceOperationsStoreMixin.voice_list", "VoiceOperationsStoreMixin.voice_projected")),
+    ("capacity_retry", ("CapacityRetry.tick",)),
+    ("work_index_sweep", ("WorkIndexStoreMixin.reconcile_work_observations.locals.lambda",)),
+    ("nudge_states", ("Store.nudge_states",)),
+    ("usage_provenance", ("UsageStoreMixin.usage_provenance_summary",)),
+    ("session_lineage", ("Store.list_session_lineage",)),
+    ("composite_activity", ("_RoutingStoreMixin.assistant_composite_activity_summary",)),
 )
+_GROUPED = tuple(prefix for _, prefixes in GROUPS for prefix in prefixes)
+#: The chat core (see FEATURE-RULES.md). A call from any other module that matches
+#: no group counts in the hourly `feature_ungrouped` bucket.
+CORE_MODULES = frozenset((
+    "server comms tmux_transport boot_ready hosts machines store store_specs session_summary "
+    "submission_events receipt_proof tell_proof native_input_lookup retention message_envelopes "
+    "send_metadata send_timing blobs store_attachments attachment_locks chat_attachment_types "
+    "sessions spawnctl spawn_creation launch reconciler session_names prockill ingest event_push "
+    "chat_recovery ingest_checkpoint store_ingest_checkpoint claude_jsonl_norm codex_rollout_norm "
+    "cursor_stream_norm gemini_jsonl_norm provider_wrappers cursor_admission cursor_receipts "
+    "cursor_repl daemon_identity loop_watchdog shutdown_budget store_call_diag v2_runtime").split())
 NAME_MAX = 96
 UNNAMED = "unnamed"
 UNKNOWN = "unknown"
@@ -113,7 +139,8 @@ class StoreCallDiag:
         self._flush_send = flush_send
         self.worker = worker
         self.expired = 0
-        self._queue_wait = 0.0
+        self._queue_wait = self._queue_max = 0.0
+        self._ungrouped = [0, 0.0]
         self._window_origin: float | None = window_origin
         self._totals: dict[str, list] = {}
         #: Cumulative (calls, queue_s, execution_s) per operation, never reset.
@@ -139,6 +166,11 @@ class StoreCallDiag:
             queue_wait = max(0.0, started - queued)
             if self.worker != "writer":
                 self._queue_wait += queue_wait
+                self._queue_max = max(self._queue_max, queue_wait)
+            if (caller != UNKNOWN and caller.partition(".")[0] not in CORE_MODULES
+                    and not name.startswith(_GROUPED)):
+                self._ungrouped[0] += 1
+                self._ungrouped[1] += execution
             totals = self._totals.setdefault(name, [0, 0.0])
             totals[0] += 1
             totals[1] += execution
@@ -173,13 +205,15 @@ class StoreCallDiag:
              "groups": groups,
              "feature_total": {key: round(sum(value[key] for group, value in groups.items()
                                                if group not in {"history_pages", "wire_history_pages", "proof_reads"}), 3) for key in ("calls", "execution_ms")},
+             "feature_ungrouped": {"calls": self._ungrouped[0], "execution_ms": round(self._ungrouped[1] * 1000, 3)},
              "all_calls": {"calls": sum(t[0] for t in self._totals.values()),
                            "execution_ms": round(sum(t[1] for t in self._totals.values()) * 1000, 3)},
              "instrumentation_failures": self.failures, "worker": self.worker, "expired": self.expired,
-             **({"queue_ms": round(self._queue_wait * 1000, 3)} if self.worker != "writer" else {})},
+             **({"queue_ms": round(self._queue_wait * 1000, 3), "queue_max_ms": round(self._queue_max * 1000, 3)}
+                if self.worker != "writer" else {})},
             separators=(",", ":")))
         self._totals, self._window_start = {}, self._window_boundary(now)
-        self.expired, self._queue_wait = 0, 0.0
+        self.expired, self._queue_wait, self._queue_max, self._ungrouped = 0, 0.0, 0.0, [0, 0.0]
 
     def _hand_off(self, name: str, loop) -> None:
         # Schedule only; the worker never waits on, re-enters or networks for the alert.

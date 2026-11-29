@@ -1735,7 +1735,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._read_ready = threading.Condition(self._lock)
         self._advisory = _StoreReader("advisory", window_origin)
         self._history = _StoreReader("history", window_origin)
+        self._feature = _StoreReader("feature", window_origin)
         self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
+        self.feature_read_diag = self._feature.diag
         self._history_binding = None
         self._start_error: BaseException | None = None
         self._columns: set[str] = set()
@@ -1792,7 +1794,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if self._closing:
                     raise RuntimeError("store is still stopping: its worker still owns the database")
             else:
-                for reader in (self._advisory, self._history):
+                for reader in (self._advisory, self._history, self._feature):
                     if reader.thread is not None and reader.thread.is_alive():
                         raise RuntimeError("store is still stopping: its reader still owns a connection")
                     reader.thread = None
@@ -1833,7 +1835,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return False
         try:
             thread = self._thread
-            workers = [thread, self._advisory.thread, self._history.thread]
+            workers = [thread, self._advisory.thread, self._history.thread, self._feature.thread]
             if thread is None:
                 return True
             if not self._closing:
@@ -1859,7 +1861,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             try:
                 if self._thread is thread:
                     self._thread = None
-                    self._advisory.thread = self._history.thread = None
+                    self._advisory.thread = self._history.thread = self._feature.thread = None
                     self._closing = False
             finally:
                 self._lock.release()
@@ -2379,6 +2381,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def read(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         """Run an advisory main-database read and return materialized results."""
         return await self._read(self._advisory, fn, deadline=None)
+
+    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False) -> Any:
+        """Run a feature's main-database read on the feature reader; the caller waits, never busy.
+
+        Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
+        lines: it runs on the history reader, when one is bound, so it cannot hold up
+        other feature reads. It never runs on the writer: an in-memory Store or a
+        host-transfer actor scope refuses it."""
+        if not self._shareable or host_transfer.actor_context.get() is not None:
+            raise RuntimeError("feature reads need a file-backed Store and no host-transfer actor")
+        slow = slow and self._history_binding is not None
+        return await self._read(self._history if slow else self._feature, fn, deadline=None)
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""

@@ -1,30 +1,62 @@
-# Rules for new daemon features
+# Rules for daemon features
 
-1. **Choose the Store connection by what the read controls.** Independent, advisory
-   reads of main-database tables may use `Store.read` on the advisory reader.
-   Use `Store.submit` for every write and for reads that are actor-scoped, decide an
-   effect, require ordering with a write, or use connection-local state.
-   This keeps effect decisions in the writer's ordering and scope.
+The chat core is the module list `CORE_MODULES` in [`store_call_diag.py`](store_call_diag.py).
+Every other daemon module is a feature. [`tests/test_feature_rules.py`](tests/test_feature_rules.py)
+holds the tree to its pin, [`tests/fixtures/feature_rules.json`](tests/fixtures/feature_rules.json),
+and each failure prints `file:line · name · FEATURE-RULES.md#section`.
 
-2. **Keep new work out of the chat append transaction.**
-   This keeps feature latency and failures from delaying or rolling back chat appends.
+## Reads
 
-3. **React to commits through [`CommitWake`](commit_wake.py).** Each feature owns one wake.
-   Chat core signals it after commit and leaves feature names to the wiring.
-   `wake()` and `schedule_at()` run in memory and never await. The consumer waits, then runs its own pass.
-   The feature owns its deadline, idle fallback and boot pass, and recovers missed work from durable rows.
-   The closed-awaiter sweep and Queued Send now use this pattern.
-   This keeps feature work off the append path and lets it recover after restart.
+Features read on the feature reader, `Store.read_feature`. Callers wait for it; it never
+answers busy and never falls back to the writer, so each read has one path. A read that has
+shown over 250 ms in `store_call_slow` lines passes `slow=True` and runs on the history reader.
+Use `Store.submit` for every write and for reads that are actor-scoped, decide an effect inside
+a write transaction, or use connection-local state. User-facing advisory reads keep `Store.read`.
+The pin labels each function that calls `.submit(` as `core`, `feature_write` or
+`feature_read_pending`. A new one fails; a pending one moves its reads to the feature reader.
 
-4. **Check for work before touching files or the network on a timer.** Return when there
-   is no work. If an input change can wake the feature, use that wake instead of polling.
-   This avoids idle I/O.
+## Periodic writes
 
-5. **Give each feature's Store calls one unique name prefix.** Add it to `GROUPS` in
-   [`store_call_diag.py:31`](store_call_diag.py#L31) so it appears in the hourly groups.
-   This makes each feature's Store cost visible.
+A periodic job writes only after the would-change question says yes. Ask it on the feature
+reader with the same decision functions the writer transaction calls, stopping at the first
+intended write. It answers no, yes or unknown; unknown covers any case it does not model. Yes
+and unknown run the existing writer transaction unchanged, with its own in-transaction checks;
+a reader result is never applied on the writer. Only no skips the writer, and no is never
+cached: each pass asks again. Return when there is no work, before touching files or the
+network. If an input change can wake the job, use that wake instead of polling.
 
-6. **Document how to rebuild derived state.** Name its source of truth and the rebuild procedure.
-   This makes the derived state recoverable.
+## Chat core and features
 
-7. **Load the path list in every new entry point.** Call [`module_paths.install()`](module_paths.py) before its first flat import, so modules in domain folders keep their flat import names.
+Keep new work out of the chat append transaction, so feature latency and failures cannot delay
+or roll back chat appends. Chat core tells features through the commit signal,
+[`CommitWake`](commit_wake.py), or through a hook object assembled at wiring, and never imports
+a feature module, at top level or inside a function. Each feature owns one wake; `wake()` and
+`schedule_at()` run in memory and never await. The feature owns its deadline, idle fallback and
+boot pass, and recovers missed work from durable rows. The pin freezes the core-to-feature
+imports that remain, and the reaction tokens, call shapes by which core still reaches a feature,
+with a residual count per core file.
+
+## Names
+
+Give each feature's Store calls one unique name prefix and add it to `GROUPS` in
+[`store_call_diag.py`](store_call_diag.py), so its cost appears in the hourly groups. A call
+from a feature that matches no group counts in the hourly `feature_ungrouped` bucket.
+
+## Derived state
+
+Document how to rebuild derived state: name its source of truth and the rebuild procedure.
+
+## Entry points
+
+Call [`module_paths.install()`](module_paths.py) in every new entry point before its first flat
+import, so modules in domain folders keep their flat import names.
+
+## Changing the pin
+
+A pin changes only by a reviewed edit that shrinks it: delete a writer caller that no longer
+submits, relabel a `feature_read_pending` caller once its reads have moved, delete an import pair
+that is gone, or lower a residual. Make the change in the tree, then run
+`PYTHONPATH=services/chat-stream-v2 python services/chat-stream-v2/tests/test_feature_rules.py --regenerate`
+from the repository root and review the diff. It keeps each label and the token patterns. A diff
+that adds an entry, raises a residual or changes `CORE_MODULES` is a request to change these
+rules, not a routine edit.

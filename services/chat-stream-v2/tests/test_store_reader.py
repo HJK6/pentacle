@@ -62,12 +62,12 @@ def rendezvous():
     return entered, release, pause
 
 
-async def queue_read(store, fn):
+async def queue_read(store, fn, read=None):
     started = asyncio.Event()
 
     async def run():
         started.set()
-        return await store.read(fn)
+        return await (read or store.read)(fn)
 
     task = asyncio.create_task(run())
     # The task runs through read's admission before yielding to this waiter.
@@ -154,6 +154,50 @@ async def test_r024_mixed_digest_with_reader_delivers_one_replacement(subject, p
     await subject.store.submit(lambda conn: None)
     assert SNAPSHOT not in seen[subject.store.call_diag]
     assert SNAPSHOT in seen[subject.store.read_diag]
+
+
+async def test_feature_reads_wait_on_their_own_reader_and_make_no_writer_submit(db, monkeypatch):
+    await put(db, fact="committed")
+    seen = record_calls(monkeypatch)
+    entered, release, pause = rendezvous()
+
+    def held(conn):
+        pause()
+        return threading.current_thread().name, conn.execute("PRAGMA query_only").fetchone()[0], value(conn, "fact")
+
+    reader = asyncio.create_task(db.read_feature(held))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        # Twice the advisory reader's busy depth: each caller waits its turn.
+        waiting = [await queue_read(db, lambda conn, i=index: i, db.read_feature) for index in range(8)]
+    finally:
+        release.set()
+    assert await reader == ("store-feature", 1, "committed")
+    assert await asyncio.gather(*waiting) == list(range(8))
+
+    def flush(conn):
+        return None
+
+    await db.submit(flush)
+    assert len(seen[db.feature_read_diag]) == 9
+    assert set(seen[db.call_diag]) <= {store_call_diag.call_name(flush)}
+
+
+async def test_feature_read_refuses_rather_than_run_on_the_writer(db, monkeypatch):
+    seen = record_calls(monkeypatch)
+    memory = Store(":memory:")
+    memory.start()
+    token = store_module.host_transfer.actor_context.set(("fixture-stream", "fixture-generation"))
+    try:
+        for store in (db, memory):
+            with pytest.raises(RuntimeError, match="feature reads need"):
+                await store.read_feature(lambda conn: pytest.fail("feature read ran"))
+    finally:
+        store_module.host_transfer.actor_context.reset(token)
+    with pytest.raises(RuntimeError, match="feature reads need"):
+        await memory.read_feature(lambda conn: pytest.fail("feature read ran"))
+    assert memory.stop()
+    assert not seen[db.call_diag] and not seen[memory.call_diag]
 
 
 async def test_reader_error_is_local_and_stop_joins_in_flight_read(db):
