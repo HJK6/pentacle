@@ -11,6 +11,7 @@ from _shared.notifications_store import NotificationStore
 from _shared import operator_auth
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 import error_alerts
+from helpers.error_alert_clock import advance_error_alert_clock
 from error_alerts import ErrorAlerts, evaluate
 from server import Server
 from main import assemble_server
@@ -483,9 +484,9 @@ async def test_mixed_digest_rebuild_submits_only_still_active_member(
     await s.queue.front_desk_digest.tick()
     s.intent = first
     await report(s, outcome="cancelled", code="operation_cancelled")
-    await s.queue.drain_once()
-    await s.queue.drain_once()
-    await s.queue.drain_once()
+    for _ in range(3):
+        advance_error_alert_clock(s.queue)
+        await s.queue.drain_once()
     assert len(s.provider.pastes) == 1
     assert active_id in s.provider.pastes[0]
     assert first["operation_id"] not in s.provider.pastes[0]
@@ -515,6 +516,7 @@ async def test_recovery_summary_survives_batch_with_active_alert(subject, monkey
     )
     monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_ENABLED", "0")
     for _ in range(3):
+        advance_error_alert_clock(s.queue)
         await s.queue.drain_once()
     updates = "\n".join(s.provider.pastes[1:])
     assert "condition=recovered" in updates

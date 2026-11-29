@@ -69,6 +69,9 @@ NOTICE_BACKOFF_BASE_S = 2.0
 NOTICE_BACKOFF_MAX_S = 60.0
 NOTICE_MAX_ATTEMPTS = 10
 NOTICE_FIRST_DELAY_S = 0.0
+# Each reconcile pass reads every error row, so it runs on a slower cadence
+# than notice delivery; alerts and their suppression may lag by this much.
+ERROR_ALERT_RECONCILE_INTERVAL_S = 30.0
 
 
 def _iso_from_epoch(value: float) -> str:
@@ -163,6 +166,8 @@ class OutboundNoticeQueue:
         self.external_work = None
         self.owed = []
         self.error_alerts = None
+        self.monotonic = time.monotonic
+        self._error_alerts_reconciled_at: float | None = None
         self._guards: dict[str, Guard] = {}
         self._terminal_callbacks: dict[str, TerminalCallback] = {}
         self._delivered_callbacks: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -255,7 +260,8 @@ class OutboundNoticeQueue:
         force: bool = False,
     ) -> int:
         """Claim due notices atomically and process one bounded batch."""
-        if self.error_alerts is not None:
+        if self.error_alerts is not None and self._error_alerts_due(force):
+            self._error_alerts_reconciled_at = self.monotonic()
             try:
                 await self.error_alerts.reconcile()
             except Exception:
@@ -293,6 +299,12 @@ class OutboundNoticeQueue:
             if (await self._deliver_claimed(row)) == "delivered":
                 completed += 1
         return completed
+
+    def _error_alerts_due(self, force: bool) -> bool:
+        # Only explicit drains pass force (the periodic loop never does), and
+        # they mean "ignore timers now", so they also skip the reconcile gate.
+        last = self._error_alerts_reconciled_at
+        return force or last is None or self.monotonic() - last >= ERROR_ALERT_RECONCILE_INTERVAL_S
 
     async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
         kind = str(row.get("kind") or "")
