@@ -776,7 +776,8 @@ class EventPush:
                     projected_index += 1
         except Exception as exc:  # noqa: BLE001 - never acknowledge a failed push
             log.warning("event.push broadcast failed host=%s: %s", host, exc)
-            await report_broadcast_failure(self.broadcast, inserted_events[projected_index:] + mirror_failed, "event_push")
+            await report_broadcast_failure(self.broadcast, inserted_events[projected_index:] + mirror_failed, "event_push",
+                                           self.store)
             return err("ingest_failed")
         if self.sessions is not None:
             from store_capacity_retry import refresh_after_broadcast

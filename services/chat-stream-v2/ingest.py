@@ -291,8 +291,15 @@ async def broadcast_assistant_mirror(
 BROADCAST_FAILED = "chat.broadcast_failed"
 
 
-async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str) -> None:
-    """Committed rows a replay never re-sends: one ERROR per stream, then one frame drops all their subscribers to refetch."""
+async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str, store: Any = None) -> None:
+    """Committed rows a replay never re-sends, plus (given `store`) their unsent mirrors: one ERROR per stream, one frame to refetch."""
+    mirrors = []
+    try:
+        for event in events if store is not None else []:
+            mirrors.append(await store.assistant_mirror_event_for_source(int(event["daemon_seq"])))
+    except Exception as exc:  # noqa: BLE001 - still close the source streams
+        log.warning("mirror lookup failed after broadcast failure site=%s: %s", site, exc)
+    events = events + [m for m in mirrors if m is not None]
     streams = {str(e.get("stream_id") or ""): e for e in reversed(events)}
     for stream_id, event in streams.items():
         log.error("broadcast failed after commit stream=%s daemon_seq=%s kind=%s site=%s",
@@ -366,7 +373,7 @@ async def append_ingested_event(
             await broadcast({"type": "chat.event", "event": projected[0]})
             await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
         except Exception:
-            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest")
+            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store)
             raise
     return seq
 
@@ -1291,7 +1298,8 @@ class Ingest:
             except Exception as exc:  # noqa: BLE001 - never claim the failed batch
                 self._hold_position(sid, st, "projection_publication")
                 log.warning("local Codex broadcast failed sid=%s: %s", sid, exc)
-                await report_broadcast_failure(self.broadcast, inserted[projected_index:] + mirror_failed, "codex_batch")
+                await report_broadcast_failure(self.broadcast, inserted[projected_index:] + mirror_failed, "codex_batch",
+                                               self.store)
                 return 0
             st.offset = consumed_to
             return sum(seq is not None for seq in sequences)
