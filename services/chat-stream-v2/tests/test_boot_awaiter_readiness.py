@@ -10,6 +10,8 @@ import time
 import pytest
 from websockets.sync.client import connect
 
+from _shared.tmux_belt import carry_belt
+
 
 @pytest.mark.parametrize("sweep", ["held", "real"])
 def test_recovery_job_owns_first_pass_and_does_not_block_inventory(tmp_path, isolated_tmux_env, sweep):
@@ -65,12 +67,12 @@ args = ['--bind','127.0.0.1','--port','0','--local-host','fixture',
         '--blob-root',str(root/'blobs')]
 raise SystemExit(main.main(args + ['--disable-'+flag for flag in flags]))
 '''
-    env = {'PATH': os.environ['PATH'],
+    env = carry_belt({'PATH': os.environ['PATH'],
            'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
            'PENTACLE_MACHINES_JSON': json.dumps([{'name': 'fixture', 'cwd': str(tmp_path)}]),
            'PENTACLE_MEMORY_ROOT': str(tmp_path/'memory'),
            'PENTACLE_ASSISTANT_COMPOSITE_ENABLED': '0',
-           'PENTACLE_ASSISTANT_DAFF_COMPOSITE_ENABLED': '0'}
+           'PENTACLE_ASSISTANT_DAFF_COMPOSITE_ENABLED': '0'})
     with (tmp_path/'stderr').open('w') as errors:
         proc = subprocess.Popen([sys.executable, '-u', '-c', script, str(tmp_path), isolated_tmux_env, sweep],
                                 env=env, stdout=subprocess.PIPE, stderr=errors, text=True,
