@@ -482,3 +482,12 @@ def test_load_machines_normalizes_repeated_tilde_separator(tmp_path):
     (tmp_path / 'machines.json').write_text('{"machines": [{"name": "selected"}]}')
     machines = load_machines({'HOME': str(tmp_path), 'PENTACLE_MACHINES_FILE': '~//machines.json'})
     assert machines[0].name == 'selected'
+
+
+def test_machines_file_dot_is_a_directory_not_an_index_error(tmp_path, monkeypatch):
+    from machines import load_machines, machines_source
+    env = {'HOME': str(tmp_path), 'PENTACLE_MACHINES_FILE': '.'}
+    assert machines_source(env, cwd=tmp_path) == ('file', tmp_path)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(IsADirectoryError):
+        load_machines(env)
