@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 import prockill
 from assistant_policy import AssistantPolicy
+from store_lifecycle_authority import AuthorityError
 from store_qa import SpecInputsUnavailable, spec_binding_source
 from mirror import _extract_live_state, _provider_from_session_name
 from v2_runtime import iso_now
@@ -1163,7 +1164,7 @@ class Sessions:
             or ""
         ).strip()
 
-        await self.assistant.authorize_role(target, role, auth)
+        by_front_desk = await self.assistant.authorize_role(target, role, auth)
 
         if role == "nexus":
             # `operator` is the daemon-minted operator_authenticated context: a
@@ -1196,15 +1197,18 @@ class Sessions:
             updated = await self.store.update_session(
                 host, session_name, role=role, attendance_gate="role_set", attendance_available=observation_available,
                 expected_spec_source=spec_binding_source(target),
+                role_provenance=("role_set", caller or None, iso_now()),
+                authority_holder=(caller, auth.get("session_generation")) if by_front_desk else None,
             )
         except SpecInputsUnavailable:
             raise VerbError("spec_unavailable", "session binding changed during role update") from None
+        except AuthorityError:
+            raise VerbError("role_authority_denied", "front-desk authority changed before the role was written") from None
         if updated is None or str(updated.get("status") or "open") != "open":
             raise VerbError("unknown_session", f"{stream_id} is no longer open")
-        await self.store.set_session_role_source(
-            host, session_name, role_source="role_set",
-            actor=caller or None, changed_at=iso_now(),
-        )
+        if by_front_desk:
+            log.info("role set by front desk actor=%s generation=%s target=%s old=%s new=%s",
+                     caller, auth.get("session_generation"), stream_id, target.get("role"), role)
         cached = self._cache(updated)
         if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit_if_changed(immediate=True)
