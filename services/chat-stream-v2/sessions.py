@@ -1163,7 +1163,7 @@ class Sessions:
             or ""
         ).strip()
 
-        await self.assistant.authorize_role(target, role, auth)
+        by_front_desk = await self.assistant.authorize_role(target, role, auth)
 
         if role == "nexus":
             # `operator` is the daemon-minted operator_authenticated context: a
@@ -1205,6 +1205,9 @@ class Sessions:
             host, session_name, role_source="role_set",
             actor=caller or None, changed_at=iso_now(),
         )
+        if by_front_desk:
+            log.info("role set by front desk actor=%s generation=%s target=%s old=%s new=%s",
+                     caller, auth.get("session_generation"), stream_id, target.get("role"), role)
         cached = self._cache(updated)
         if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit_if_changed(immediate=True)
