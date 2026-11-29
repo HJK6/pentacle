@@ -13,6 +13,7 @@ import pytest
 
 import error_adapters
 import error_alerts
+from helpers.error_alert_clock import advance_error_alert_clock
 from error_adapters import ErrorFact
 from error_alerts import ErrorAlerts, metadata
 from test_error_alerts import subject  # noqa: F401  (shared fixture)
@@ -313,6 +314,7 @@ async def test_a_mid_pass_change_gives_the_fresh_read_outcome(
     assert fired == [True]  # the hook fires once; later passes run unhooked
     after_pass = await outcome(s, nids)  # the decision in that pass itself
     for _ in range(2):
+        advance_error_alert_clock(s.queue)
         await s.queue.drain_once()
     notices, facts = await outcome(s, nids)
     got = (after_pass, (notices, facts, len(s.provider.pastes)))

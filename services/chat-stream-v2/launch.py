@@ -47,17 +47,12 @@ from dataclasses import dataclass, replace
 #: through `agent-orch prompt ask`, not AskUserQuestion).
 CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion"
 
-#: Keep orchestrated Codex seats non-blocking while preserving Codex's
-#: workspace sandbox and external approval review. Full approval/sandbox bypass
-#: is not acceptable on managed developer machines.
-CODEX_REQUIRED_FLAGS = ("--approve-for-me", "--no-alt-screen")
-CODEX_STARTUP_CONFIG = (
-    "check_for_update_on_startup=false",
-    # agent-orch is a loopback RPC client. Keep the workspace-write filesystem
-    # sandbox, but let spawned seats reach their local daemon without requiring
-    # every model turn to rediscover the escalation fallback.
-    "sandbox_workspace_write.network_access=true",
-)
+#: Orchestrated Codex seats run with approvals and the sandbox fully bypassed
+#: (operator order 2026-11-29). The CLI flag outranks a retained config.toml
+#: `sandbox_mode`/`approval_policy`; managed Codex requirements can still refuse
+#: it at boot.
+CODEX_REQUIRED_FLAGS = ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen")
+CODEX_STARTUP_CONFIG = ("check_for_update_on_startup=false",)
 CODEX_DISABLED_FEATURES = ("plugins",)
 
 #: Managed Claude seats only: refuse searches rooted at / or home, which have
@@ -82,9 +77,7 @@ CODEX_OPERATOR_QUESTION_INSTRUCTION = (
     "prose question and ending your turn, and never via a native approval or "
     "request_user_input surface. When you need operator input, run agent-orch "
     "prompt ask (asynchronous and durable) then continue or report; if that is "
-    "impossible, report blocked to your lead. If an agent-orch command is blocked "
-    "because the workspace sandbox denies its loopback connection, retry only that "
-    "agent-orch command with require_escalated. Do not stop your turn waiting for an "
+    "impossible, report blocked to your lead. Do not stop your turn waiting for an "
     "operator reply in the pane."
 )
 

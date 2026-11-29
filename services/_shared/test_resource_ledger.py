@@ -20,6 +20,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Iterator, Mapping, Sequence
 
+from _shared.tmux_belt import belt_socket
+
 
 LOCAL_HOST_ALIASES = {"local", "localhost", "example.local"}
 DEFAULT_PROTECTED_PATTERNS: tuple[str, ...] = ("*:public-protected-*",)
@@ -298,12 +300,12 @@ def leftover_in_ledger(diff: ResourceDiff, ledger: ResourceLedger) -> list[str]:
 
 def teardown_ledger(ledger: ResourceLedger) -> list[str]:
     errors: list[str] = []
-    tmux_bin = shutil.which("tmux")
+    tmux = _local_tmux()
     for session in sorted(ledger.local_tmux_sessions):
         try:
             _validate_test_owned_session("local", session, ledger)
-            if tmux_bin:
-                _run([tmux_bin, "kill-session", "-t", session], timeout_s=KILL_TIMEOUT_S)
+            if tmux:
+                _run([*tmux, "kill-session", "-t", session], timeout_s=KILL_TIMEOUT_S)
         except Exception as exc:
             errors.append(f"local tmux cleanup refused/failed for {session!r}: {exc}")
     for path in sorted(ledger.agent_orch_workspaces):
@@ -377,11 +379,20 @@ def _validate_test_owned_session(host: str, session_name: str, ledger: ResourceL
         )
 
 
+def _local_tmux() -> list[str] | None:
+    """tmux pinned to the belt's server, where an inheriting child's bare tmux lands.
+
+    Never the live default server or ``$TMUX``: with the belt unarmed there is no local server to audit.
+    """
+    tmux_bin, socket = shutil.which("tmux"), belt_socket()
+    return [tmux_bin, "-S", socket] if tmux_bin and socket else None
+
+
 def _list_local_tmux_sessions() -> set[str]:
-    tmux_bin = shutil.which("tmux")
-    if tmux_bin is None:
+    tmux = _local_tmux()
+    if tmux is None:
         return set()
-    result = _run([tmux_bin, "list-sessions", "-F", "#{session_name}"], timeout_s=TMUX_TIMEOUT_S)
+    result = _run([*tmux, "list-sessions", "-F", "#{session_name}"], timeout_s=TMUX_TIMEOUT_S)
     return {line.strip() for line in (result.stdout or "").splitlines() if line.strip()}
 
 

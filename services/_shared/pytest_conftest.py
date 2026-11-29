@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from _shared.tmux_belt import AMBIENT_TMUX_ENV
+
 
 LIVE_DAEMON_MARKERS = ("live_daemon", "live_codex")
 LIVE_DAEMON_START_CALLS = ("spawned_daemon", "spawn_and_capture_events")
@@ -238,7 +240,8 @@ def self_tmux_default_socket() -> str | None:
     first host kill overrode the guard from its own default-socket chat and
     was killed mid-gate by the second).
     """
-    raw = os.environ.get("TMUX") or ""
+    # The tmux socket belt drops TMUX before collection and records it here first.
+    raw = os.environ.get(AMBIENT_TMUX_ENV) or os.environ.get("TMUX") or ""
     socket_path = raw.split(",", 1)[0].strip()
     if not socket_path:
         return None

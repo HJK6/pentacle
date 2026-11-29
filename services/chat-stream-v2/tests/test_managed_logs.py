@@ -15,6 +15,7 @@ import pytest
 from managed_logs import Config, ManagedStream, retained_paths
 from deploy.packet.log_scan import freeze, lines_many
 from test_deploy_script import deploy_mod, V2_SERVICE
+from _shared.tmux_belt import carry_belt
 
 SERVICE = Path(__file__).resolve().parents[1]
 
@@ -430,13 +431,13 @@ args=['--bind','127.0.0.1','--port','0','--local-host','fixture', '--db',str(roo
  '--blob-root',str(root/'blobs'),'--tmux-bin',sys.argv[2]]
 raise SystemExit(main.main(args+['--disable-'+flag for flag in flags]))
 '''
-    env = {'PATH': os.environ['PATH'], 'PYTHONPATH': str(SERVICE), **env_for(cfg),
+    env = carry_belt({'PATH': os.environ['PATH'], 'PYTHONPATH': str(SERVICE), **env_for(cfg),
            'PENTACLE_HOST_ID': 'fixture',
            'PENTACLE_MACHINES_JSON': json.dumps([{'name': 'fixture', 'ssh_target': None, 'cwd': str(root)}]),
            'PENTACLE_MEMORY_ROOT': str(root / 'memory'),
            'PENTACLE_ASSISTANT_COMPOSITE_ENABLED': '0', 'PENTACLE_ASSISTANT_DAFF_COMPOSITE_ENABLED': '0',
            'PENTACLE_DAEMON_PROGRESS_PATH': str(root / 'progress.json'),
-           'PENTACLE_DAEMON_INSTANCE_ID': 'fixture-log-retention'}
+           'PENTACLE_DAEMON_INSTANCE_ID': 'fixture-log-retention'})
     with (root / 'emergency.out').open('w') as out, (root / 'emergency.err').open('w') as err:
         proc = subprocess.Popen([sys.executable, '-c', script, str(root), isolated_tmux_env],
                                 env=env, stdout=out, stderr=err, start_new_session=True)

@@ -15,7 +15,8 @@ TESTS_DIR = Path(__file__).resolve().parent
 SERVICES_ROOT = SERVICE_DIR.parent
 AGENT_ORCH_DIR = SERVICES_ROOT / "agent-orch"
 TOOLS_DIR = SERVICE_DIR / "tools"
-pytest_plugins = ["capabilities"]
+# The tmux socket belt: TMUX_TMPDIR is session-private and TMUX is dropped before anything runs.
+pytest_plugins = ["capabilities", "_shared.tmux_belt"]
 
 PUBLIC_SHARED_DIR = Path(__file__).resolve().parents[2] / "_shared"
 

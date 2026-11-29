@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterator
 
 from websockets.sync.client import connect
 
+from _shared.tmux_belt import carry_belt
 from tools.run_gate import _process_group_exists, _process_group_popen_kwargs
 from tests.soak.harness import TmuxNamespace, LOCAL_HOST
 
@@ -93,7 +94,7 @@ class RestartDaemon:
             "PYTHONUNBUFFERED": "1",
         })
         env.update(self.extra_env)
-        return env
+        return carry_belt(env)
 
     def start(self) -> None:
         argv = [
