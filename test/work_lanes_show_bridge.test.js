@@ -110,9 +110,11 @@ test('lane-show summary counts activity and emits no identities once per minute'
   const other=show(second,lane,{}); finish(detail()); await other;
   fail=true; await assert.rejects(show(second,'private_missing_fixture',{}));
   t.mock.timers.tick(60000);
-  const summary=logs.find(item=>item.event==='lane_show_summary');
+  const {window_start,window_end,delta_replies,full_replies,error_reasons,daemon_error_codes,...summary}=logs.find(item=>item.event==='lane_show_summary');
   assert.deepEqual(summary,{subsystem:'work_lanes',event:'lane_show_summary',calls:7,joins:1,reuse:2,shared_hits:1,
     misses:{cold:1,revision_changed:1,version_changed:0,expired:1,unknown_revision:1,error:1},senders:2,lanes:2});
+  assert.equal(error_reasons.other,1,'the added fields leave the existing ones as they were');
+  assert.equal(full_replies,3);
   assert.doesNotMatch(JSON.stringify(summary),/private_/);
   t.mock.timers.tick(60000);
   assert.equal(logs.filter(item=>item.event==='lane_show_summary').length,1,'idle windows are silent');
