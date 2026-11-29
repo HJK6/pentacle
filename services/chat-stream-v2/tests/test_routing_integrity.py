@@ -317,8 +317,8 @@ def test_conflicting_position_writer_rolls_back_and_rereads(tmp_path) -> None:
             later = await _local(store, routing, event)
 
             assert len(calls) == 3  # derive, re-derive after the conflict, then effects
-            assert await store.submit(lambda conn: conn.execute(
-                "SELECT model FROM routing_writes").fetchall()) == [("claude-sonnet-4-8",)]
+            assert await store.submit(lambda conn: [row[0] for row in conn.execute(
+                "SELECT model FROM routing_writes")]) == ["claude-sonnet-4-8"]
             assert await _effective(store) == SONNET
             assert (await store.fetch_session(HOST, "claude-routing"))["context_tokens"] == 1010
             birth = (await store.fetch_session(HOST, "claude-routing"))["created_at"]
