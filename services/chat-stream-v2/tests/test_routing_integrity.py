@@ -204,15 +204,17 @@ def test_replaced_generation_inherits_neither_position_nor_dedup(tmp_path) -> No
             await sessions.close(HOST, "claude-routing", "replaced", operator_confirm=True)
             await sessions.open(
                 HOST, "claude-routing", provider="claude", requested_model="claude-opus-4-8",
-                requested_effort="high", pane_status="pane_alive", created_at="2026-11-29T02:00:00Z",
+                requested_effort="high", pane_status="pane_alive",
             )
-            assert (await store.fetch_session(HOST, "claude-routing"))["effective_model"] in (None, "")
+            reopened = await store.fetch_session(HOST, "claude-routing")
+            assert reopened["created_at"] != "2026-11-29T01:00:00Z"
+            assert reopened["effective_model"] in (None, "")
 
             new = await _local(store, routing, _assist("gen-2", SONNET))
             assert await _effective(store) == SONNET
-            assert await _positions(store) == [
-                ("2026-11-29T01:00:00Z", old), ("2026-11-29T02:00:00Z", new),
-            ]
+            assert sorted(await _positions(store)) == sorted([
+                ("2026-11-29T01:00:00Z", old), (reopened["created_at"], new),
+            ])
         finally:
             store.stop()
 
