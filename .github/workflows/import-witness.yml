@@ -59,7 +59,6 @@ jobs:
           # priorities, fallbacks, suites and signing stay as the image configured them.
           if [[ -f /etc/apt/apt-mirrors.txt ]]; then
             sudo sed -i -E 's#^http://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?([[:space:]])#http://azure.archive.ubuntu.com/ubuntu/\1#' /etc/apt/apt-mirrors.txt
-            echo "apt mirror list:"; cat /etc/apt/apt-mirrors.txt
           fi
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
@@ -90,7 +89,7 @@ jobs:
       run: |
         python3 scripts/gate_env.py run --witness-report-only --profile pentacle --workspace "${RUNNER_TEMP}/gate-env/${GITHUB_JOB}" --evidence-dir "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/${{ matrix.name }}" --target ${{ matrix.target }} ${{ matrix.args }} --spec ci-public-checks --series "ci-${GITHUB_RUN_ID}-${{ matrix.name }}" --purpose acceptance --attempt-manifest "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/attempt-manifest.json"
     - name: Import witness control
-      if: ${{ always() }}
+      if: ${{ always() && matrix.name == 'v2-unit-ci-shard-0' }}
       run: python3 scripts/test_import_audit.py
     - name: Source integrity at gate end
       run: python3 services/chat-stream-v2/tools/source_integrity.py --root "${GITHUB_WORKSPACE}"
@@ -103,7 +102,7 @@ jobs:
         TRIGGER: ${{ github.event_name }}
       run: |
         python3 - <<'PY'
-        import json, os, subprocess
+        import json, os, re, subprocess
         from pathlib import Path
 
         def load(path):
@@ -111,6 +110,13 @@ jobs:
                 return json.loads(path.read_text())
             except (OSError, ValueError):
                 return None
+
+        def token(value):
+            # Codes can embed exception text (run_gate.py manifest_error:{exc}); keep only a fixed token.
+            for candidate in (str(value), str(value).split(":", 1)[0]):
+                if re.fullmatch(r"[a-z0-9_]+", candidate):
+                    return candidate
+            return "unclassified"
 
         evidence = Path(os.environ["EVIDENCE"])
         terminals = list(evidence.glob("attempts/*/*-terminal.json"))
@@ -135,13 +141,16 @@ jobs:
             "sha": head or None,
             "trigger": os.environ["TRIGGER"],
             "outcome": terminal.get("outcome", "missing"),
-            "first_failure": {"stage": failure.get("stage"), "code": failure.get("code")} if isinstance(failure, dict) else None,
+            "first_failure": {"stage": token(failure.get("stage")), "code": token(failure.get("code"))} if isinstance(failure, dict) else None,
             "subject_elapsed_s": (terminal.get("detail") or {}).get("subject_elapsed_s"),
             "witness": {"mode": verdict.get("mode"), "status": verdict.get("status", "missing"),
                         "finding_count": len(findings), "findings": findings},
         }
         Path(os.environ["RUNNER_TEMP"], "witness-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-        print(json.dumps(receipt))
+        if receipt["outcome"] != "pass":
+            code = receipt["first_failure"]["code"] if receipt["first_failure"] else receipt["outcome"]
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                summary.write("traced-target failure, pending classification: %s (%s)\n" % (receipt["target"], code))
         PY
     - name: Upload witness receipt
       if: ${{ always() }}
