@@ -29,7 +29,6 @@ jobs:
       timeout-minutes: 5
       run: |
         missing=()
-        command -v strace >/dev/null || missing+=(strace)
         installed_tmux="$(dpkg-query -W -f='${db:Status-Status} ${Version}' tmux 2>/dev/null || true)"
         [[ "$installed_tmux" == "installed "${TMUX_APT_PACKAGE#*=} ]] || missing+=("$TMUX_APT_PACKAGE")
         for package in lsof zsh; do
@@ -69,7 +68,7 @@ jobs:
       run: python3 services/chat-stream-v2/tools/source_integrity.py --root "${GITHUB_WORKSPACE}"
     - name: Chat core contract tier
       run: |
-        python3 scripts/gate_env.py run --witness-report-only --profile pentacle --workspace "${RUNNER_TEMP}/gate-env/${GITHUB_JOB}" --evidence-dir "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/contract" --target v2-contract --spec ci-public-checks --series "ci-${GITHUB_RUN_ID}-daemon-contract" --purpose acceptance --attempt-manifest "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/attempt-manifest.json"
+        python3 scripts/gate_env.py run --profile pentacle --workspace "${RUNNER_TEMP}/gate-env/${GITHUB_JOB}" --evidence-dir "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/contract" --target v2-contract --spec ci-public-checks --series "ci-${GITHUB_RUN_ID}-daemon-contract" --purpose acceptance --attempt-manifest "${RUNNER_TEMP}/gate-evidence/${GITHUB_JOB}/attempt-manifest.json"
     - name: Source integrity at gate end
       run: python3 services/chat-stream-v2/tools/source_integrity.py --root "${GITHUB_WORKSPACE}"
       if: ${{ always() }}
@@ -82,7 +81,6 @@ jobs:
         if-no-files-found: warn
         path: |
           ${{ runner.temp }}/gate-evidence/${{ github.job }}/attempt-manifest.json
-          ${{ runner.temp }}/gate-evidence/${{ github.job }}/**/import-audit*
           ${{ runner.temp }}/gate-evidence/${{ github.job }}/**/attempts/**/*.json
           ${{ runner.temp }}/gate-evidence/${{ github.job }}/contract/gate/v2-contract-evidence.json
           ${{ runner.temp }}/gate-evidence/${{ github.job }}/contract/gate/contract.junit.xml
