@@ -9,6 +9,7 @@ import tarfile
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import venv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -87,7 +88,7 @@ class ImportAuditTests(unittest.TestCase):
             self.assertEqual(no_site.returncode, 0)
             trace = root / 'trace'
             trace.with_name('trace.123').write_text(f'execve("{python}", ["{python}", "-S", "-c", "pass"], 0x0) = 0\n')
-            self.assertIn('unwitnessed Python interpreter: python no_site', audit.trace_verdict(trace, evidence, envdir))
+            self.assertIn('unwitnessed Python interpreter: python no_site gate_venv', audit.trace_verdict(trace, evidence, envdir))
 
     @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('strace'), 'Linux exec census')
     def test_real_trace_keeps_maximal_argument(self):
@@ -123,7 +124,7 @@ class ImportAuditTests(unittest.TestCase):
             trace.with_name('trace.14').unlink()
             trace.with_name('trace.11').unlink()
             trace.with_name('trace.12').write_text(line(12, '/usr/bin/python3', ['/usr/bin/python3', '-c', 'pass']))
-            self.assertIn('unwitnessed Python interpreter: python3 outside_venv', audit.trace_verdict(trace, evidence, envdir))
+            self.assertIn('unwitnessed Python interpreter: python3 outside_venv system', audit.trace_verdict(trace, evidence, envdir))
             code = 'signal.signal(signal.SIGINT, signal.SIG_DFL);os.execvp(sys.argv[1], sys.argv[1:])'
             trace.with_name('trace.12').unlink()
             trace.with_name('trace.13').write_text(line(13, python, [str(python), '-I', '-S', '-c', code]))
@@ -131,6 +132,32 @@ class ImportAuditTests(unittest.TestCase):
             with trace.with_name('trace.13').open('a') as stream:
                 stream.write(line(13, '/usr/bin/true', ['/usr/bin/true']))
             self.assertEqual(audit.trace_verdict(trace, evidence, envdir), [])
+
+    def test_unwitnessed_interpreter_names_its_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'evidence').mkdir()
+            envdir = root / 'venv'
+            trace = root / 'trace'
+            def finding(exe, flag='-c'):
+                trace.with_name('trace.7').write_text(f'execve("{exe}", ["{exe}", "{flag}", "pass"], 0x0) = 0\n')
+                return audit.trace_verdict(trace, root / 'evidence', envdir)
+            env = {'RUNNER_TEMP': str(root / 'temp'), 'RUNNER_TOOL_CACHE': str(root / 'cache')}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(finding(envdir / 'bin/python', '-S'),
+                                 ['unwitnessed Python interpreter: python no_site gate_venv'])
+                self.assertEqual(finding(root / 'temp/test-venv/bin/python'),
+                                 ['unwitnessed Python interpreter: python outside_venv runner_temp'])
+                self.assertEqual(finding(root / 'cache/Python/3.13.1/x64/bin/python3.13'),
+                                 ['unwitnessed Python interpreter: python3.13 outside_venv toolcache'])
+                self.assertEqual(finding('/usr/bin/python3'),
+                                 ['unwitnessed Python interpreter: python3 outside_venv system'])
+                # sharing a string prefix with RUNNER_TEMP is not being under it
+                self.assertEqual(finding(root / 'temp-old/bin/python'),
+                                 ['unwitnessed Python interpreter: python outside_venv other'])
+                del os.environ['RUNNER_TEMP']
+                self.assertEqual(finding(root / 'temp/test-venv/bin/python'),
+                                 ['unwitnessed Python interpreter: python outside_venv other'])
 
     def test_frozen_lookup_remains_frozen(self):
         with tempfile.TemporaryDirectory() as tmp:
