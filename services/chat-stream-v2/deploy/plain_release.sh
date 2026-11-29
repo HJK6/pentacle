@@ -54,12 +54,24 @@ git -C "$RT" merge-base --is-ancestor "$PRIOR" "$TARGET" || refuse "prior is not
 git -C "$RT" diff --quiet "$PRIOR" "$TARGET" -- services/chat-stream-v2/requirements.txt ||
   refuse "requirements changed"
 if [[ -z "$PUTBACK_WORK" ]]; then
+  helper_rc=0
   PYTHONPATH="${SCRIPT_DIR:h}:${SCRIPT_DIR:h:h}" "$PY" -c '
 import subprocess, sys
 from deploy.coordinated_runtime import code_identity_at
 run = lambda args, cwd: subprocess.run(args, cwd=cwd, capture_output=True, text=True)
-sys.exit(code_identity_at(sys.argv[1], sys.argv[2], run) != code_identity_at(sys.argv[1], sys.argv[3], run))
-' "$RT" "$PRIOR" "$TARGET" || refuse "needs the helper release"
+sys.exit(3 * (code_identity_at(sys.argv[1], sys.argv[2], run) != code_identity_at(sys.argv[1], sys.argv[3], run)))
+' "$RT" "$PRIOR" "$TARGET" || helper_rc=$?
+  # Accounts are off only when neither the on-disk plist nor the loaded job names a policy.
+  if (( helper_rc == 3 )) && job=$(launchctl print "$LABEL" 2>/dev/null) && print -r -- "$job" | "$PY" -c '
+import pathlib, plistlib, re, sys
+env, job = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())["EnvironmentVariables"], sys.stdin.read()
+sys.exit(not isinstance(env, dict) or bool(env.get("PENTACLE_PROVIDER_ACCOUNT_POLICY"))
+         or not re.search(r"^\s*environment = \{$", job, re.M) or bool(re.search(r"^\s*PENTACLE_PROVIDER_ACCOUNT_POLICY => *\S", job, re.M)))
+' "$HOME/Library/LaunchAgents/$UNIT.plist" 2>/dev/null; then
+    helper_rc=0
+    say "helper identity changed; install has no account policy, so a plain release"
+  fi
+  (( helper_rc == 0 )) || refuse "needs the helper release"
 fi
 OLD_PID=$(pid_of)
 [[ -n "$OLD_PID" ]] || refuse "no running daemon pid"

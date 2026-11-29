@@ -3,6 +3,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 
@@ -83,6 +84,8 @@ if sys.argv[1] == 'print':
     if data['pid']:
         print('  pid =', data['pid'])
     print('  stdout path =', os.environ['FIXTURE_LOG'])
+    if 'FIXTURE_JOB_ENV' in os.environ:
+        print('  environment = {', *['    ' + line for line in os.environ['FIXTURE_JOB_ENV'].splitlines()], '  }', sep='\\n')
 else:
     assert sys.argv[1:-1] == ['kickstart', '-k']
     sha = subprocess.check_output(
@@ -355,6 +358,39 @@ def test_helper_change_refused_for_plain_but_helper_path_proceeds(rig, tmp_path,
     env[PREFIX + 'PUTBACK_WORK'] = str(work)
     assert invoke(env, shas['helper_change'], '--dry-run').returncode == 0
     assert invoke(env, shas['helper_change']).returncode == 0
+
+
+POLICY_KEY = "PENTACLE_PROVIDER_ACCOUNT_POLICY"
+UNCONFIGURED = {"EnvironmentVariables": {"PATH": "/usr/bin"}}
+
+
+@pytest.mark.parametrize(("disk", "job", "released"), [
+    (UNCONFIGURED, "PATH => /usr/bin", True),
+    ({"EnvironmentVariables": {"PATH": "/usr/bin", POLICY_KEY: "/private/policy.json"}},
+     f"PATH => /usr/bin\n{POLICY_KEY} => /private/policy.json", False),
+    (None, "PATH => /usr/bin", False),
+    (b"not a plist", "PATH => /usr/bin", False),
+    ({"ProgramArguments": ["daemon"]}, "PATH => /usr/bin", False),
+    (UNCONFIGURED, None, False),
+    (UNCONFIGURED, f"PATH => /usr/bin\n{POLICY_KEY} => /private/policy.json", False),
+], ids=["unconfigured", "configured", "no_plist", "malformed_plist", "no_plist_environment",
+        "no_job_environment", "loaded_job_has_policy"])
+def test_helper_change_plain_only_without_account_policy(rig, disk, job, released):
+    env, rt, state, shas = rig
+    if disk is not None:
+        plist = Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist"
+        plist.parent.mkdir(parents=True)
+        plist.write_bytes(disk if isinstance(disk, bytes) else plistlib.dumps(disk))
+    if job is not None:
+        env["FIXTURE_JOB_ENV"] = job
+    result = invoke(env, shas["helper_change"])
+    if released:
+        assert result.returncode == 0, result
+        assert "helper identity changed; install has no account policy, so a plain release" in result.stdout
+        assert json.loads(state.read_text())["restarts"] == [shas["helper_change"]]
+    else:
+        assert result.returncode == 2 and "needs the helper release" in result.stdout, result
+        clean_prior(rt, state, shas["prior"])
 
 
 @pytest.mark.parametrize(('mode', 'outcome', 'code'), [('putback', 'put_back', 4), ('failure', 'needs_human', 5)])
