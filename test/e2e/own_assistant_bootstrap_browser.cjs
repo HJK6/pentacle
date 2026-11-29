@@ -30,7 +30,7 @@ async function main() {
     web = await require(path.join(ROOT, 'server')).main(['--profile', config, '--bind', '127.0.0.1', '--port', '0']);
     const debugPort = await getFreePort();
     browser = spawn(chrome(), [...headlessChromeArgs(), '--no-sandbox',
-      '--disable-gpu', `--user-data-dir=${path.join(out, 'browser-profile')}`, `--remote-debugging-port=${debugPort}`, web.url], { stdio: 'ignore' });
+      '--disable-gpu', `--user-data-dir=${path.join(out, 'browser-profile')}`, `--remote-debugging-port=${debugPort}`, new URL('/legacy/', web.url).href], { stdio: 'ignore' });
     page = await cdp.connect(debugPort, { timeoutMs: 15000 });
     await page.waitFor('window.PentacleChatStore?.getState().connected === true', { timeoutMs: 15000 });
     const stream = JSON.stringify(receipt.composite_stream_id);

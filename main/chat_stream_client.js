@@ -21,6 +21,8 @@ const {
   projectRecurringInventory,
 } = require('./schedule_projection');
 
+const DESKTOP_PROTOCOL_RANGE = { min: 2, max: 2 };
+
 const OPERATOR_AUTH_V2_PREFIX = 'pentacle-auth-v2:';
 const OPERATOR_AUTH_V2_SCHEME = 'hmac-sha256-v2';
 const OPERATOR_AUTH_V2_CLIENT_KIND = 'pentacle';
@@ -538,15 +540,16 @@ try {
     }
     if (!msg || typeof msg.request_id !== 'string') return false;
     const type = String(msg.type || '');
+    const pending = this._pending.get(msg.request_id);
     // `close` replies with `close.already_closed` (success) or an honest
     // `close.failed` (row left open); both must settle the pending promise.
     const isSendReceipt = type === 'send.result' || type === 'send.indeterminate';
-    const isOk = type.endsWith('.ok') || type.endsWith('.already_closed') || isSendReceipt;
+    const isOk = type.endsWith('.ok') || type.endsWith('.already_closed') || isSendReceipt
+      || (type === 'work_lanes.show.delta' && pending?.prefix === 'work_lanes.show');
     const isError = type.endsWith('.error') || type.endsWith('.failed');
     if (!isOk && !isError) return false;
     const upload = this._uploadRefusals?.get(msg.request_id);
     if (isError && upload) upload.error = msg;
-    const pending = this._pending.get(msg.request_id);
     if (!pending) return false;
     if (pending.prefix === 'send.receipt.get' && !['send.receipt.get.ok', 'send.receipt.get.error'].includes(type)) {
       if (isSendReceipt) { this._forwardFrame(msg); return true; }
@@ -1056,12 +1059,14 @@ try {
   }
 
   /** Read first-class lane detail without reshaping the daemon's reply. */
-  workLanesShow(laneId, { goalId, membersAfter, membersLimit } = {}) {
+  workLanesShow(laneId, { goalId, membersAfter, membersLimit, changedAfter, eventsAfter } = {}) {
     const payload = { type: 'work_lanes.show', lane_id: laneId };
     if (goalId !== undefined && goalId !== null) payload.goal_id = goalId;
     if (membersAfter !== undefined && membersAfter !== null) payload.members_after = membersAfter;
     if (membersLimit !== undefined && membersLimit !== null) payload.members_limit = membersLimit;
-    return this.sendCommand(payload, 'work_lanes.show', { rawResponse: true });
+    if (changedAfter !== undefined && changedAfter !== null) payload.changed_after = changedAfter;
+    if (eventsAfter !== undefined && eventsAfter !== null) payload.events_after = eventsAfter;
+    return this.sendCommand(payload, 'work_lanes.show', { rawResponse: true, timeoutMs: 120000 });
   }
 
   _mergeStreamEvents(events) {
@@ -1435,6 +1440,7 @@ try {
   _completeHandshake(ws) {
     if (ws !== this._ws || this._handshakeState !== 'hello_sent') return;
     this._handshakeState = 'ready';
+    this._reconnectAttempt = 0;
     this._setConnected(true);
     this._setConnectionError(null);
     const daemonRestarted = this._restartRecoveryPending === true;
@@ -1565,6 +1571,7 @@ try {
       return;
     }
     this._ws = ws;
+    this._handshakeState = 'idle';
     perf.record('chat-stream:ws-connect-attempt', { url, attempt: this._reconnectAttempt });
     ws.on('open', () => {
       perf.record('chat-stream:ws-open');
@@ -1575,7 +1582,6 @@ try {
       this._welcomeTimer = setTimeout(() => {
         this._failHandshake(ws, operatorAuthError('operator_auth_v2_required'));
       }, OPERATOR_AUTH_V2_WELCOME_TIMEOUT_MS);
-      this._reconnectAttempt = 0;
       this._pendingHandshakeLimitsUpdate = null;
       if (this._socketGeneration > 0) {
         this._limits = nullLimits();
@@ -1594,6 +1600,18 @@ try {
       if (this._handshakeState === 'await_welcome') {
         if (msg.type !== 'welcome') {
           this._failHandshake(ws, operatorAuthError('operator_auth_v2_required'));
+          return;
+        }
+        const hasMin = Object.hasOwn(msg, 'min_protocol_version');
+        const hasMax = Object.hasOwn(msg, 'max_protocol_version');
+        const min = hasMin ? msg.min_protocol_version : 2;
+        const max = hasMax ? msg.max_protocol_version : 2;
+        if (hasMin !== hasMax || !Number.isInteger(min) || !Number.isInteger(max) || min > max) {
+          this._failHandshake(ws, operatorAuthError('operator_auth_v2_required'));
+          return;
+        }
+        if (DESKTOP_PROTOCOL_RANGE.max < min || DESKTOP_PROTOCOL_RANGE.min > max) {
+          this._failHandshake(ws, DESKTOP_PROTOCOL_RANGE.max < min ? 'app_too_old' : 'daemon_too_old');
           return;
         }
         this._runtimeSha = typeof msg.runtime_sha === 'string' ? msg.runtime_sha.trim() : '';
@@ -1709,15 +1727,13 @@ try {
       }
     });
     ws.on('close', (code) => {
-      if (ws !== this._ws) return;
+      if (ws !== this._ws || this._handshakeState === 'failed') return;
       const recovering = this._handshakeState !== 'failed'
         && ((code === 1001 && (this.connected || this._restartRecoveryTimer !== null))
           || (code === 1006 && this._restartRecoveryTimer !== null));
       if (recovering) this._beginRestartRecovery();
       else this._clearRestartRecovery();
-      const message = this._handshakeState === 'failed'
-        ? (this._connectionError || 'operator_auth_v2_required')
-        : 'Stream disconnected';
+      const message = this._connectionError || 'Stream disconnected';
       this._setConnected(false);
       this._setConnectionError(message);
       this._isAlive = false;

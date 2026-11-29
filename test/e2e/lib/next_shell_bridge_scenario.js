@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 
 function installShellFixture() {
-  if (location.pathname !== '/next/') return;
+  if (location.pathname !== '/') return;
   const received = { ready: [], attention: [] };
   const listeners = {};
   window.pentacleShell = {
@@ -40,7 +40,7 @@ async function nextShellBridge({ session, report, url, fixture, timeoutMs }) {
   const assistant = 'local:web-gate-assistant';
   try {
     await session.send('Emulation.setDeviceMetricsOverride', { width: 420, height: 680, deviceScaleFactor: 1, mobile: false });
-    await session.send('Page.navigate', { url: url + 'next/' });
+    await session.send('Page.navigate', { url: new URL('/', url).href });
     await wait("window.__shellFixture?.received.ready.length === 1 && !!document.querySelector('.pane .thread-inner')?.dataset.streamId", 'version 1 first inventory');
     const first = await session.eval('window.__shellFixture.received.ready[0]');
     assert.deepEqual([first.version, first.chats, first.assistant], [1, 0, 0]);

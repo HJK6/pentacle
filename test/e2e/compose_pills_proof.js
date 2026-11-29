@@ -137,7 +137,7 @@ async function run(args) {
     const profile = gate.writeProfile(scratch, daemon.port);
     const hostPort = await gate.freePort();
     host = await startHost(['--profile', profile, '--port', String(hostPort)]);
-    const url = `http://127.0.0.1:${host.port}/`;
+    const url = `http://127.0.0.1:${host.port}/legacy/`;
     console.log(`[proof] daemon :${daemon.port}  host ${url}`);
 
     const cdpPort = await gate.freePort();

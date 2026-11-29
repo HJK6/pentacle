@@ -1374,7 +1374,8 @@ def test_report_terminate_defaults_msg_id_to_zero(monkeypatch, capsys, tmp_path)
     assert calls["request"]["close_on_ingest"] is True
 
 
-def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, tmp_path):
+@pytest.mark.parametrize("close_result", ["closed", "saved", "unsaved"])
+def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, tmp_path, capsys, close_result):
     calls = {}
 
     async def fake_report_once(config, request, timeout):
@@ -1388,7 +1389,9 @@ def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, 
 
     async def fake_close_once(config, stream_id, **kwargs):
         calls["close"] = {"stream_id": stream_id, **kwargs}
-        return {"type": "close.ok"}
+        if close_result == "closed":
+            return {"type": "close.ok"}
+        return {"type": "close.deferred", "intent_saved": close_result == "saved"}
 
     snapshot = {
         "sessions": [
@@ -1406,8 +1409,12 @@ def test_report_terminate_uses_fallback_close_after_durable_replay(monkeypatch, 
     monkeypatch.setattr(cli, "close_once", fake_close_once)
     monkeypatch.setattr(cli, "fetch_snapshot", lambda _config, **_kwargs: snapshot)
 
-    assert cli.report(_args(terminate=True)) == 0
+    assert cli.report(_args(terminate=True)) == (5 if close_result == "unsaved" else 0)
     assert calls["close"]["stream_id"] == "hostb:codex-x"
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["type"] == "report.ok"
+    notice = "Close saved. The daemon closes this seat when the current turn ends."
+    assert captured.err.splitlines().count(notice) == (1 if close_result == "saved" else 0)
 
 
 def test_report_terminate_refusal_sends_report_without_close_on_ingest(monkeypatch, capsys, tmp_path):

@@ -37,6 +37,24 @@ function fixture(t) {
   return { client, frames, socket, Socket, open, ready, drop };
 }
 
+test('a lane-show delta from the daemon socket settles the matching command', async t => {
+  const f=fixture(t), frames=require('./fixtures/lane_delta_frames.json');
+  const full=frames.steps.find(step=>step.reply.type==='work_lanes.show.ok').reply;
+  const delta=frames.steps.find(step=>step.reply.type==='work_lanes.show.delta').reply;
+  const initial=f.client.workLanesShow(full.lane.lane_id,{changedAfter:''});
+  let request=f.socket.sent.findLast(item=>item.type==='work_lanes.show');
+  f.socket.emit('message',JSON.stringify({...full,request_id:request.request_id}));
+  assert.equal((await initial).type,'work_lanes.show.ok');
+  const pending=f.client.workLanesShow(delta.lane_id,{changedAfter:delta.base_cursor});
+  request=f.socket.sent.findLast(item=>item.type==='work_lanes.show');
+  let result=null; const outcome=pending.then(value=>{result=value;},()=>{});
+  f.socket.emit('message',JSON.stringify({...delta,request_id:request.request_id}));
+  await new Promise(resolve=>setImmediate(resolve));
+  if (!result) f.client._rejectPending('test cleanup');
+  assert.equal(result?.type,'work_lanes.show.delta','the socket message reaches the command router');
+  await outcome;
+});
+
 test('normal daemon shutdown preserves the current view through a brief authenticated recovery', t => {
   const f = fixture(t);
   f.drop();
