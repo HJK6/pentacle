@@ -893,7 +893,12 @@ class AssistantComposite:
         if not record.get("duplicate"):
             self._advance_summary(record["event"])
         if not record.get("duplicate") and self.broadcast is not None:
-            await self.broadcast({"type": "chat.event", "event": (await self.enrich_events([record["event"]]))[0]})
+            try:
+                await self.broadcast({"type": "chat.event", "event": (await self.enrich_events([record["event"]]))[0]})
+            except Exception:
+                from ingest import report_broadcast_failure
+                await report_broadcast_failure(self.broadcast, [record["event"]], "assistant_input")
+                raise
         if not record.get("duplicate"):
             if explicit_target is not None:
                 question_id = _optional_id(msg.get("reply_to_question_id"))
@@ -2187,7 +2192,12 @@ class AssistantComposite:
             if published is not None:
                 self._advance_summary(published)
             if published is not None and self.broadcast is not None:
-                await self.broadcast({"type": "chat.event", "event": published})
+                try:
+                    await self.broadcast({"type": "chat.event", "event": published})
+                except Exception:
+                    from ingest import report_broadcast_failure
+                    await report_broadcast_failure(self.broadcast, [published], "work_lane")
+                    raise
             if self.work_lanes_changed is not None:
                 await self.work_lanes_changed()
         return {"type": "assistant.operation.ok", "operation": "work_lane." + operation,

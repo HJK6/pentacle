@@ -756,7 +756,7 @@ class EventPush:
             for entry, seq in zip(entries, sequences)
             if seq is not None
         ]
-        projected_index = 0
+        projected_index, mirror_failed = 0, []
         try:
             projected = await self.store.project_session_events(inserted_events)
             for entry, seq in zip(entries, sequences):
@@ -771,11 +771,12 @@ class EventPush:
                         "type": "chat.event",
                         "event": projected[projected_index],
                     })
-                    await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions)
+                    await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
+                                                     failed=mirror_failed)
                     projected_index += 1
         except Exception as exc:  # noqa: BLE001 - never acknowledge a failed push
             log.warning("event.push broadcast failed host=%s: %s", host, exc)
-            await report_broadcast_failure(self.broadcast, inserted_events[projected_index:], "event_push")
+            await report_broadcast_failure(self.broadcast, inserted_events[projected_index:] + mirror_failed, "event_push")
             return err("ingest_failed")
         if self.sessions is not None:
             from store_capacity_retry import refresh_after_broadcast
