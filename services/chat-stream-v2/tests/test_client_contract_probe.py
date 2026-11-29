@@ -19,7 +19,9 @@ from ingest import _identity_key  # noqa: E402
 import client_contract_probe as probe  # noqa: E402
 from inventory import InventoryEmitter  # noqa: E402
 from server import Server, STREAM_EVENTS_FRAME_BUDGET_BYTES, _welcome_frame  # noqa: E402
+from main import assemble_server
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 
 
 def _process_group_popen_kwargs() -> dict[str, bool]:
@@ -293,13 +295,13 @@ def test_session_tuple_is_client_visible_in_snapshot_inventory_and_inspect() -> 
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="testhost")
+            sessions = assemble_sessions(store, local_host="testhost")
             await sessions.open("testhost", "tuple", visibility="visible",
                                 requested_model="requested-model", requested_effort="low",
                                 effective_model="effective-model", effective_effort="high")
             await sessions.open("testhost", "fallback", visibility="visible",
                                 requested_model="fallback-model", requested_effort="medium")
-            server = Server(store=store, sessions=sessions, local_host="testhost")
+            server = assemble_server(store=store, sessions=sessions, local_host="testhost")
             snapshot = (await server._on_hello({"subscribe": {"include_subagents": True}}))[1]
             frames: list[dict] = []
 
@@ -345,9 +347,9 @@ def test_mobile_summary_reports_last_event_at_for_a_session_with_history() -> No
                 await store.append_session_event(
                     stream_id, item, identity=_identity_key(item), limit=500,
                 )
-            sessions = Sessions(store, local_host="testhost")
+            sessions = assemble_sessions(store, local_host="testhost")
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, local_host="testhost")
+            server = assemble_server(store=store, sessions=sessions, local_host="testhost")
 
             snapshot = (await server._on_hello({
                 "client": "example-client",
@@ -725,13 +727,13 @@ async def _contract_daemon(env, tmp_path, *, interleaved=None):
             await append("echo:" + str(len(pastes)), text)
 
     provider = ContractProvider(store, host=host)
-    sessions = Sessions(store, tmux=provider, local_host=host)
+    sessions = assemble_sessions(store, tmux=provider, local_host=host)
     target = await sessions.open(host, name, provider="codex", visibility="visible")
     hidden = await sessions.open(host, "v2-hidden-control", provider="codex", visibility="hidden")
     lane = (await env.adopt(key="stream:protocol", state="paused", owner="operator"))["lane"]
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=provider),
                   attachment_root=tmp_path / "attachments")
-    server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=comms, local_host=host)
+    server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=comms, local_host=host)
     server.work_lanes = WorkLanesInventory(store, sessions, server.broadcast)
     registry = operator_auth.OperatorCredentialRegistry(tmp_path / "auth" / "credentials.json")
     credential_id, envelope = registry.issue("pentacle", label="Example Presentation")

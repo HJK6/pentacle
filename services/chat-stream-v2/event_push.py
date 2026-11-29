@@ -54,7 +54,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from usage_admission import iso_ms
 from store_usage import is_store_contention
 
-from ingest import _identity_key, broadcast_assistant_mirror, codex_source_pane_pid, validate_event_payload
+from ingest import _identity_key, broadcast_assistant_mirror, codex_source_pane_pid, report_broadcast_failure, validate_event_payload
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
 from store import ENTRY_DROPPED
@@ -80,9 +80,6 @@ STALE_ALERT_MIN_INTERVAL_S = 300.0
 
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
-_HOST_PROOF_FIELDS = frozenset({"type", "request_id", "push_secret", "satellite_sha", "satellite_pid", "wire_version", "host", "events", "usage", "usage_provenance", "high_water", "inventory", "frozen_streams", "source_host_proof",
-                                "usage_unfenced", "usage_unfenced_losses", "satellite_now", "clock",
-                                "satellite_incarnation"})
 _USAGE_REQUIRED_FIELDS = frozenset({
     "stream_id", "provider", "session_generation", "source_pane_pid",
     "native_session_id", "source_file_identity_digest", "records",
@@ -754,14 +751,14 @@ class EventPush:
         # Broadcast only after every submitted append has committed.  A replay
         # remains durable but has a None sequence and therefore never replays a
         # live frame.
+        inserted_events = [
+            {**entry["event"], "daemon_seq": seq}
+            for entry, seq in zip(entries, sequences)
+            if seq is not None
+        ]
+        projected_index = 0
         try:
-            inserted_events = [
-                {**entry["event"], "daemon_seq": seq}
-                for entry, seq in zip(entries, sequences)
-                if seq is not None
-            ]
             projected = await self.store.project_session_events(inserted_events)
-            projected_index = 0
             for entry, seq in zip(entries, sequences):
                 if seq is not None:
                     if self.sessions is not None:
@@ -778,6 +775,7 @@ class EventPush:
                     projected_index += 1
         except Exception as exc:  # noqa: BLE001 - never acknowledge a failed push
             log.warning("event.push broadcast failed host=%s: %s", host, exc)
+            await report_broadcast_failure(self.broadcast, inserted_events[projected_index:], "event_push")
             return err("ingest_failed")
         if self.sessions is not None:
             from store_capacity_retry import refresh_after_broadcast

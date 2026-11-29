@@ -22,7 +22,9 @@ from assistant_lane_rulings import RULING_REQUESTS_DDL
 from front_desk_digest import FrontDeskDigest
 from notify import Notify
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 LOCAL = "hostx"
@@ -528,7 +530,7 @@ class _LiveComms:
 
 
 def _server(store, comms, composite):
-    server = Server(store=store, sessions=Sessions(store, tmux=None, local_host=LOCAL), comms=comms, local_host=LOCAL)
+    server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host=LOCAL), comms=comms, local_host=LOCAL)
     server.assistant_composites = {"assistant": composite}
     server.assistant_composite = composite
     return server

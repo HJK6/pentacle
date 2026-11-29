@@ -6,7 +6,9 @@ import json
 import pytest
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import STREAM_TOKEN_HASH_VERSION
 from test_work_lane_completion import complete, seed_route
 from test_work_lane_goals import adopt_with_goal, reconcile, scanner, write_goal, write_item
@@ -19,9 +21,9 @@ from work_lanes_projection import WorkLanesInventory
 async def lane_cli(env, tmp_path, source):
     digest = hashlib.sha256(b"fixture-lane-token").hexdigest()
     assert await env.store.grant_stream_token("fixture-root", "visible", digest, STREAM_TOKEN_HASH_VERSION) == "ok"
-    sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+    sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
     await sessions.refresh()
-    server = Server(host="127.0.0.1", port=0, store=env.store, sessions=sessions, local_host="fixture-root")
+    server = assemble_server(host="127.0.0.1", port=0, store=env.store, sessions=sessions, local_host="fixture-root")
     server.assistant_composite = env.composite
     inventory = WorkLanesInventory(env.store, sessions, server.broadcast, specs=source, settle_s=0, refresh_min_s=0)
     server.work_lanes = inventory

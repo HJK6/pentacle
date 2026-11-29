@@ -8,7 +8,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 
@@ -47,8 +49,8 @@ class ControlledTmux:
 class Journey:
     def __init__(self, store, tmux, config):
         self.store, self.tmux, self.config = store, tmux, config
-        self.sessions = Sessions(store, tmux=tmux, local_host=HOST)
-        self.server = Server(store=store, sessions=self.sessions, local_host=HOST)
+        self.sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+        self.server = assemble_server(store=store, sessions=self.sessions, local_host=HOST)
         self.server.assistant_composite = AssistantComposite(store, config=config)
         self.rulings = self.server.lane_rulings
         self.rid = None

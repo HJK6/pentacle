@@ -12,6 +12,7 @@ import asyncio
 from pathlib import Path
 
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from tmux_transport import new_since
 from store import Store  # noqa: E402
@@ -40,7 +41,7 @@ class ScriptedTmux:
 
 def _spawnctl(tmux: ScriptedTmux) -> SpawnCtl:
     store = Store(":memory:")
-    return SpawnCtl(store, Sessions(store, tmux=tmux, local_host="hosta"), tmux=tmux)
+    return SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host="hosta"), tmux=tmux)
 
 
 def test_new_since_returns_only_appended_text() -> None:

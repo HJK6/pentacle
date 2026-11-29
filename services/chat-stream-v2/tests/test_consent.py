@@ -18,6 +18,7 @@ def test_messages_without_local_admin_token_do_not_yield_to_token_verifier(monke
     import asyncio
     import local_admin
     from server import Server
+    from main import assemble_server
 
     class Peer:
         remote_address = ('127.0.0.1', 12345)
@@ -26,7 +27,7 @@ def test_messages_without_local_admin_token_do_not_yield_to_token_verifier(monke
         raise AssertionError('ordinary messages must not enter the recovery-token verifier')
 
     monkeypatch.setattr(local_admin, 'verify', unexpected_verify)
-    result = asyncio.run(Server()._auth_context(Peer(), {'type': 'upload_blob_chunk'}))
+    result = asyncio.run(assemble_server()._auth_context(Peer(), {'type': 'upload_blob_chunk'}))
     assert result['local_admin_verified'] is False
 
 

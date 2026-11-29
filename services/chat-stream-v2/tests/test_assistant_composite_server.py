@@ -8,7 +8,9 @@ import json
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from notify import Notify
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 
@@ -64,7 +66,7 @@ def test_composite_intercepts_send_and_queues_unbound_tell_without_changing_ordi
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=COMPOSITE_HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=COMPOSITE_HOST)
             comms = _Comms()
             config = AssistantCompositeConfig(
                 enabled=True, stream_id=COMPOSITE_STREAM,
@@ -74,7 +76,7 @@ def test_composite_intercepts_send_and_queues_unbound_tell_without_changing_ordi
             await composite.ensure_projection()
             await store.open_session(COMPOSITE_HOST, "v2-direct", provider="codex")
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, comms=comms, local_host=COMPOSITE_HOST)
+            server = assemble_server(store=store, sessions=sessions, comms=comms, local_host=COMPOSITE_HOST)
             server.assistant_composite = composite
 
             accepted = await server._on_send({
@@ -148,13 +150,13 @@ def test_hello_advertises_capability_but_projects_composite_only_to_capable_clie
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=COMPOSITE_HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=COMPOSITE_HOST)
             composite = AssistantComposite(store, config=AssistantCompositeConfig(
                 enabled=True, stream_id=COMPOSITE_STREAM, router_endpoint=ROUTER_ENDPOINT,
             ))
             await composite.ensure_projection()
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, comms=_Comms(), local_host=COMPOSITE_HOST)
+            server = assemble_server(store=store, sessions=sessions, comms=_Comms(), local_host=COMPOSITE_HOST)
             server.assistant_composite = composite
             plain, capable = Socket(), Socket()
             server._register_client(plain)
@@ -185,7 +187,7 @@ def test_configured_backend_suppresses_routine_ingress_but_forwards_explicit_esc
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=COMPOSITE_HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=COMPOSITE_HOST)
             await store.open_session("fixture-host-authority", "authority", provider="codex")
             await store.open_session(COMPOSITE_HOST, "ordinary", provider="codex")
             await sessions.refresh()
@@ -199,7 +201,7 @@ def test_configured_backend_suppresses_routine_ingress_but_forwards_explicit_esc
             )
             await composite.ensure_projection()
             comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
-            server = Server(store=store, sessions=sessions, comms=comms, local_host=COMPOSITE_HOST)
+            server = assemble_server(store=store, sessions=sessions, comms=comms, local_host=COMPOSITE_HOST)
             server.assistant_composite = composite
 
             routine = await server._on_tell({
@@ -259,14 +261,14 @@ def test_hidden_lead_question_reuses_existing_store_and_reply_follows_current_la
         store.start()
         notify = None
         try:
-            sessions = Sessions(store, tmux=None, local_host=COMPOSITE_HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=COMPOSITE_HOST)
             original = await store.open_session(
                 "fixture-host-lead", "lead", provider="codex", visibility="hidden",
             )
             authority = await store.open_session("fixture-host-authority", "authority", provider="codex", visibility="hidden")
             await sessions.refresh()
             comms = _Comms()
-            server = Server(store=store, sessions=sessions, comms=comms, local_host=COMPOSITE_HOST)
+            server = assemble_server(store=store, sessions=sessions, comms=comms, local_host=COMPOSITE_HOST)
             notify = Notify(str(tmp_path / "notifications.db"), sessions=sessions)
             server.notify = notify
             await notify.start()
@@ -438,14 +440,14 @@ def test_broadcast_keeps_composite_capability_groups_separate() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=COMPOSITE_HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=COMPOSITE_HOST)
             composite = AssistantComposite(store, config=AssistantCompositeConfig(
                 enabled=True, stream_id=COMPOSITE_STREAM, router_endpoint=ROUTER_ENDPOINT,
             ))
             await composite.ensure_projection()
             await store.open_session(COMPOSITE_HOST, "ordinary", provider="codex")
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, comms=_Comms(), local_host=COMPOSITE_HOST)
+            server = assemble_server(store=store, sessions=sessions, comms=_Comms(), local_host=COMPOSITE_HOST)
             server.assistant_composite = composite
             capable, plain = Socket(), Socket()
             # Pin the first representative in both orders, instead of relying on set order.

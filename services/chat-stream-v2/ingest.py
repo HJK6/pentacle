@@ -77,6 +77,8 @@ DEFAULT_BACKOFF_BASE_S = 1.0
 DEFAULT_BACKOFF_MAX_S = 30.0
 
 ENV_PREFIX = "PENTACLE_INGEST_"
+#: Writer operations named in one slow-pass line; `writer_total` still covers all.
+WRITER_OPS_LOGGED = 16
 
 
 @dataclass
@@ -278,6 +280,17 @@ async def broadcast_assistant_mirror(
         await broadcast({"type": "chat.event", "event": event})
 
 
+BROADCAST_FAILED = "chat.broadcast_failed"
+
+
+async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str) -> None:
+    """Committed rows a replay never re-sends: one ERROR per stream, then the server drops its subscribers to refetch."""
+    for stream_id, event in {str(e.get("stream_id") or ""): e for e in reversed(events)}.items():
+        log.error("broadcast failed after commit stream=%s daemon_seq=%s kind=%s site=%s",
+                  stream_id, event.get("daemon_seq"), event.get("kind"), site)
+        await broadcast({"type": BROADCAST_FAILED, "stream_id": stream_id, "site": site})
+
+
 async def append_ingested_event(
     store: Any,
     broadcast: Broadcast,
@@ -331,16 +344,20 @@ async def append_ingested_event(
                 on_incomplete("routing_observation")
             log.warning("routing-integrity Claude observation failed sid=%s: %s", stream_id, exc)
     if seq is not None:
-        projected = await store.project_session_events([
-            {**corrected, "daemon_seq": seq},
-        ])
-        if sessions is not None:
-            sessions.apply_genuine_activity_event(
-                stream_id, projected[0],
-                expected_generation=lifecycle["generation"] if lifecycle else None,
-            )
-        await broadcast({"type": "chat.event", "event": projected[0]})
-        await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
+        try:
+            projected = await store.project_session_events([
+                {**corrected, "daemon_seq": seq},
+            ])
+            if sessions is not None:
+                sessions.apply_genuine_activity_event(
+                    stream_id, projected[0],
+                    expected_generation=lifecycle["generation"] if lifecycle else None,
+                )
+            await broadcast({"type": "chat.event", "event": projected[0]})
+            await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
+        except Exception:
+            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest")
+            raise
     return seq
 
 
@@ -417,6 +434,7 @@ class Ingest:
             if self.routing_integrity is not None:
                 getattr(self.routing_integrity, "_claude_tuples", {}).pop(row["stream_id"], None)
         reason = "missing"
+        saved = None
         try:
             if self.force_full_replay:
                 raise ValueError("forced_full_replay")
@@ -425,7 +443,7 @@ class Ingest:
             loader = getattr(self.store, "load_ingest_position", None)
             if loader is None:
                 raise ValueError("store_unavailable")
-            saved = await loader(row["stream_id"])
+            saved = await loader(row["stream_id"], str(row.get("created_at") or "") or None)
             position, provenance, routing = checkpoint.decode(saved)
             expected = {"stream_id": row["stream_id"], "generation": st.generation,
                         "lifecycle": str(row.get("created_at") or ""), "provider": provider,
@@ -454,7 +472,13 @@ class Ingest:
         except Exception:  # A checkpoint is optional; ordinary intake stays available.
             reason = "unreadable"
         st.resume_reason = reason
-        log.info("ingest_position sid=%s reason=%s offset=%d", row["stream_id"], reason, st.offset)
+        origin = ""
+        if reason == "missing":
+            # Events already durable for this lifecycle mean an earlier frontier was lost
+            # (invalidated, or never saved); none means this is the lifecycle's first intake.
+            prior = saved.get("prior_events") if isinstance(saved, dict) else None
+            origin = " origin=" + {True: "lost_frontier", False: "first_bind"}.get(prior, "unknown")
+        log.info("ingest_position sid=%s reason=%s offset=%d%s", row["stream_id"], reason, st.offset, origin)
 
     async def _finish_position(self, row, st):
         span = st.checkpoint_span
@@ -612,6 +636,7 @@ class Ingest:
         """
         pass_started = monotonic()
         proof_calls_before = self._proof_calls
+        writer_before = self._writer_ops()
         seats = backoff_skips = idle_skips = 0
         cfg = self.config
         rows = [
@@ -697,9 +722,23 @@ class Ingest:
                     slowest.append({"stream_id": sid, **{key: round(value, 3) for key, value in metrics.items()}})
             totals["residual_ms"] += pass_ms - totals["wall_ms"]
             totals["wall_ms"] = pass_ms
+            # Every writer callback finished during the pass, by exact operation and from
+            # any caller: the work this pass's Store queue waited behind.
+            writer_ops = []
+            for name, (calls, queue_s, execution_s) in self._writer_ops().items():
+                calls_before, queue_before, execution_before = writer_before.get(name, (0, 0.0, 0.0))
+                if calls > calls_before:
+                    writer_ops.append({"name": name, "calls": calls - calls_before,
+                                       "queue_ms": round((queue_s - queue_before) * 1000, 3),
+                                       "execution_ms": round((execution_s - execution_before) * 1000, 3)})
+            writer_ops.sort(key=lambda op: -op["execution_ms"])
             log.info("ingest_slow_pass %s", json.dumps({
                 "seats": seats, "slowest": slowest,
                 "totals": {key: round(value, 3) for key, value in totals.items()},
+                "replay_bytes_by_seat": {sid: timing.replay_bytes for sid, _, timing in visits if timing.replay_bytes},
+                "writer_ops": writer_ops[:WRITER_OPS_LOGGED],
+                "writer_total": {key: round(sum(op[key] for op in writer_ops), 3)
+                                 for key in ("calls", "queue_ms", "execution_ms")},
             }, separators=(",", ":")))
         self._pass_durations.append(pass_ms)
         self._pass_seats.append(seats)
@@ -726,6 +765,9 @@ class Ingest:
             self._pass_seats.clear()
             self._pass_backoff_skips = self._pass_idle_skips = self._pass_proof_calls = 0
         return appended
+
+    def _writer_ops(self):
+        return dict(getattr(getattr(self.store, "call_diag", None), "ops", None) or {})
 
     # -- per-stream ingest -------------------------------------------------
 
@@ -1212,14 +1254,14 @@ class Ingest:
                     except Exception as exc:  # noqa: BLE001 - existing best-effort observer
                         self._hold_position(sid, st, "routing_observation")
                         log.warning("routing-integrity local observation failed sid=%s: %s", sid, exc)
+            inserted = [
+                {**entry["event"], "daemon_seq": seq}
+                for entry, seq in zip(entries, sequences)
+                if seq is not None
+            ]
+            projected_index = 0
             try:
-                inserted = [
-                    {**entry["event"], "daemon_seq": seq}
-                    for entry, seq in zip(entries, sequences)
-                    if seq is not None
-                ]
                 projected = await self.store.project_session_events(inserted)
-                projected_index = 0
                 for entry, seq in zip(entries, sequences):
                     if seq is not None:
                         self.sessions.apply_genuine_activity_event(
@@ -1238,6 +1280,7 @@ class Ingest:
             except Exception as exc:  # noqa: BLE001 - never claim the failed batch
                 self._hold_position(sid, st, "projection_publication")
                 log.warning("local Codex broadcast failed sid=%s: %s", sid, exc)
+                await report_broadcast_failure(self.broadcast, inserted[projected_index:], "codex_batch")
                 return 0
             st.offset = consumed_to
             return sum(seq is not None for seq in sequences)

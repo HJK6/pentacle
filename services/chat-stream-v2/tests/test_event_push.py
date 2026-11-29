@@ -26,6 +26,7 @@ from inventory import InventoryEmitter  # noqa: E402
 from presence import RemotePresence  # noqa: E402
 from routing_integrity import RoutingIntegrity  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 
@@ -727,7 +728,7 @@ def test_remote_first_event_updates_live_inventory_bootstrap_state() -> None:
         stream_id = "hostc:v2-bootstrap"
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             await sessions.open(
                 "hostc", "v2-bootstrap", provider="codex", pane_pid="8123",
                 created_at="2026-08-01T00:00:00Z",
@@ -757,7 +758,7 @@ def test_remote_claude_first_event_updates_live_inventory_bootstrap_state() -> N
         stream_id = "hostc:v2-claude-bootstrap"
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             await sessions.open(
                 "hostc", "v2-claude-bootstrap", provider="claude",
                 created_at="2026-08-01T00:00:00Z",
@@ -863,7 +864,7 @@ def test_claude_fork_binding_backfills_head_and_suppresses_stale_parent() -> Non
         stream_id = "hostc:v2-claude-fork"
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, local_host="hostc")
+            sessions = assemble_sessions(store, local_host="hostc")
             await sessions.open("hostc", "v2-claude-fork", provider="claude")
             ep, casts, _ = _sink(store, sessions=sessions)
             parent = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -1137,7 +1138,7 @@ def test_event_push_replay_updates_real_routing_store_after_observer_restart() -
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, local_host="hostc")
+            sessions = assemble_sessions(store, local_host="hostc")
             await sessions.open(
                 "hostc",
                 "v2-claude",
@@ -1182,7 +1183,7 @@ def test_event_push_duplicate_keeps_the_same_claude_drift_episode() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, local_host="hostc")
+            sessions = assemble_sessions(store, local_host="hostc")
             await sessions.open(
                 "hostc",
                 "v2-claude-evidence",
@@ -1247,7 +1248,7 @@ def test_empty_inventory_never_closes_open_rows() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await sessions.open("hostc", "v2-gone-a", visibility="visible")
             await sessions.open("hostc", "v2-gone-b", visibility="visible")
             await sessions.open("hostc", "v2-terminal", visibility="visible")
@@ -1278,7 +1279,7 @@ def test_rapid_triple_spawn_inventory_gap_never_closes_rows() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             names = [f"v2-rapid-{index}" for index in range(3)]
             for index, name in enumerate(names):
                 request_id = f"spawn-rapid-{index}"
@@ -1337,7 +1338,7 @@ def test_partial_inventory_never_closes_missing_rows() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await sessions.open("hostc", "v2-present", visibility="visible")
             await sessions.open("hostc", "v2-missing", visibility="visible")
             ep, _casts, _ = _sink(store, sessions=sessions)
@@ -1363,7 +1364,7 @@ def test_inventory_absence_with_expired_reservation_stays_open() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             request_id = "expired-ghost"
             assert await store.reserve_stream_id(
                 "hostc", "v2-ghost", ttl_s=-1, request_id=request_id,
@@ -1399,7 +1400,7 @@ def test_inventory_absence_with_live_reservation_stays_open() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             request_id = "live-ghost"
             assert await store.reserve_stream_id(
                 "hostc", "v2-ghost", ttl_s=60, request_id=request_id,
@@ -1424,7 +1425,7 @@ def test_inventory_absence_skips_closed_row_without_close_attempt_or_log(caplog,
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             row = await sessions.open("hostc", "v2-closed", visibility="visible")
             closed = await store.mark_closed(
                 "hostc", "v2-closed", closed_at="2026-09-01T00:00:00Z",
@@ -1461,7 +1462,7 @@ def test_absent_inventory_closes_nothing() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await sessions.open("hostc", "v2-breaker-open", visibility="visible")
             ep, _casts, _ = _sink(store, sessions=sessions)
 
@@ -1481,7 +1482,7 @@ def test_steady_state_inventory_omission_stays_open() -> None:
     async def _go() -> None:
         store = Store(":memory:"); store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await sessions.open("hostc", "v2-killed", visibility="visible")
             ep, _casts, _ = _sink(store, sessions=sessions)
 
@@ -1518,7 +1519,7 @@ def test_authenticated_usage_push_projects_snapshot_into_live_inventory() -> Non
             source_host_proof = hmac.new(
                 host_secret.encode(), proof_message.encode(), hashlib.sha256,
             ).hexdigest()
-            await_sessions = Sessions(store, local_host="assistant")
+            await_sessions = assemble_sessions(store, local_host="assistant")
             await_sessions_row = await await_sessions.open(
                 "amaterasu", session_name, provider="codex", pane_pid="8123",
                 session_generation=generation,

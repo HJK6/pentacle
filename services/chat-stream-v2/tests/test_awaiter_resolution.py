@@ -6,6 +6,7 @@ import asyncio
 
 from ledger import AwaiterResolutionConfig, AwaiterResolutionJob, Ledger
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -15,7 +16,7 @@ HOST = "hosta"
 async def _state(path: str = ":memory:") -> tuple[Store, Sessions, Ledger]:
     store = Store(path)
     store.start()
-    sessions = Sessions(store, local_host=HOST)
+    sessions = assemble_sessions(store, local_host=HOST)
     ledger = Ledger(store, sessions=sessions)
     return store, sessions, ledger
 

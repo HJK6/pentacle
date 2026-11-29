@@ -9,6 +9,7 @@ import pytest
 
 from ledger import Ledger
 from server import Server
+from main import assemble_server
 from store import Store
 from test_report_disposition_context import setup, payload
 from test_system_notification_producer import Peer
@@ -23,7 +24,7 @@ def test_report_reader_lookup_and_scope(tmp_path, monkeypatch):
     async def run():
         store = Store(":memory:")
         store.start()
-        server = Server(store=store)
+        server = assemble_server(store=store)
         peer = Peer("127.0.0.1")
 
         async def rpc(kind, **extra):
@@ -70,7 +71,7 @@ def test_real_socket_cli_accepted_and_rejected_reports(tmp_path, monkeypatch):
                                                 status="done", reason="synthetic rejected attempt")
             saved = await store.put_report(payload("accepted-after-rejection"), routing_snapshot=snapshot)
             await sessions.close("host-a", "reporter", close_kind="operator_close")
-            server = Server(store=store, sessions=sessions, port=0)
+            server = assemble_server(store=store, sessions=sessions, port=0)
             port = await server.bind()
             env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8",
                    "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "agent-orch"),
@@ -121,7 +122,7 @@ def test_reader_refuses_snapshot_spoof_and_unsafe_token_permissions(tmp_path, mo
     monkeypatch.setenv("PENTACLE_WORK_REPORT_READER_TOKEN_FILE", str(token))
 
     async def run():
-        server = Server()
+        server = assemble_server()
         for claim, subscribe in (("work-report-reader", {"snapshot": True}),
                                  ("arbitrary:seat", {"snapshot": False, "mode": "rpc"}),
                                  ("work-report-reader", {"snapshot": False, "mode": "rpc"})):
@@ -175,7 +176,7 @@ def test_typed_qa_evidence_is_service_only_and_minimized(tmp_path, monkeypatch):
                 "spec_id,surface,cycle,payload_hash,created_at,phase) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (saved['from_stream_id'], saved['session_generation'], 0, 'host-a:parent', 'parent-generation',
                  'spec_demo__item_00', 'rule-release', 1, 'fixture-commission-hash', 1, 'code')))
-            server = Server(store=store, sessions=sessions)
+            server = assemble_server(store=store, sessions=sessions)
             peer = Peer('127.0.0.1')
             async def rpc(kind, **extra):
                 return (await server._dispatch(json.dumps({'type': kind, 'request_id': 'lookup', **extra}),
@@ -231,7 +232,7 @@ def test_missing_or_malformed_qa_evidence_keeps_metadata_contract(change):
             snapshot = await Ledger(store, sessions=sessions)._report_routing_snapshot('host-a:reporter')
             saved = await store.put_report(payload('legacy-qa', qa_verdict='accept', target_sha='a' * 40,
                 extras=change), routing_snapshot=snapshot)
-            server = Server(store=store, sessions=sessions)
+            server = assemble_server(store=store, sessions=sessions)
             response = await server._on_work_report_get({'type': 'work.report.get', 'report_id': saved['report_id'],
                 '_auth_context': {'service_authenticated': True, 'service_actor': 'work-report-reader'}})
             assert set(response) == {'type', 'report_id', 'status', 'from_stream_id',

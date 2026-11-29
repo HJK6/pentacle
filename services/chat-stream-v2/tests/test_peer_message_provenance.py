@@ -27,6 +27,7 @@ from claude_jsonl_norm import normalize_claude_jsonl_records
 from codex_rollout_norm import normalize_codex_rollout_records
 from comms import Comms, payload_digest
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -67,7 +68,7 @@ class RecordingClaude:
 def _comms(tmux) -> tuple[Comms, Store, Sessions]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
     return comms, store, sessions
 

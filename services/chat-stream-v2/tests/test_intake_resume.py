@@ -341,6 +341,9 @@ def prefix_bindings(result):
                                          ("routing", "observe_context"),
                                          ("store", "save_ingest_position")])
 def test_failed_effect_holds_position_across_later_success(tmp_path, provider, owner, method):
+    if provider == "claude" and method == "observe_context":
+        # Claude context commits inside the routing page; its write is the Store's.
+        owner, method = "store", "update_context"
     from test_usage_accounting import codex as codex_usage
     path = tmp_path / "transcript.jsonl"
     items = records(provider, 3)
@@ -789,3 +792,40 @@ def test_real_guideline_delivery_failure_holds_frontier(tmp_path, provider, tupl
             assert json.loads(child.command("position")["position_json"])["offset"] == path.stat().st_size
         finally:
             child.close()
+
+
+def test_missing_position_distinguishes_first_bind_and_lost_frontier(tmp_path):
+    path = tmp_path / "transcript.jsonl"
+    prefix = records("codex", 2)
+    write(path, prefix)
+    root = tmp_path / "db"
+    log = root / "child.stderr"
+
+    def position_lines(since):
+        lines = log.read_text()[since:].splitlines()
+        found = [line for line in lines if "ingest_position " in line and "reason=missing" in line]
+        for line in lines:
+            if "ingest_position" in line:
+                assert str(tmp_path) not in line and "turn_context" not in line and "m" * 100 not in line
+        return found
+
+    child = IntakeProcess(root, path, "codex")
+    try:
+        assert child.command("pass")["resume_reason"] == "missing"
+        # Deliberately invalidate the saved frontier on its own product path.
+        turns = [{"type": "turn_context", "payload": {"turn_id": str(i), "model": "m" * 100}} for i in range(3000)]
+        write(path, prefix + turns)
+        assert child.command("pass")["checkpoint_hold"] == "state_too_large"
+        assert child.command("position") is None
+    finally:
+        child.close()
+    [first] = position_lines(0)
+    assert first.endswith("offset=0 origin=first_bind")
+    since = len(log.read_text())
+    child = IntakeProcess(root, path, "codex")
+    try:
+        assert child.command("pass")["resume_reason"] == "missing"
+    finally:
+        child.close()
+    [lost] = position_lines(since)
+    assert lost.endswith("offset=0 origin=lost_frontier")

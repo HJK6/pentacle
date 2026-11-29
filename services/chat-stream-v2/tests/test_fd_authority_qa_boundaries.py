@@ -31,9 +31,11 @@ def test_secondary_assistant_history_does_not_become_primary_alias(tmp_path):
             row = await h.sessions.open(HOST, name, provider='claude', role='lead',
                 pane_status='pane_alive', effective_model='fixture-model', effective_effort='medium')
             generations[name] = row['session_generation']
+        from test_assistant_hot_rebind import record_handoff_proof
+        await record_handoff_proof(h.store, HOST+':secondary-b', HOST+':secondary-a')
         await h.store.rebind_assistant(name='secondary',
             env_binding={'stream_id': HOST+':secondary-a', 'generation': generations['secondary-a']},
-            actor_stream_id=HOST+':secondary-a', actor_generation=generations['secondary-a'],
+            actor_stream_id=HOST+':secondary-b', actor_generation=generations['secondary-b'],
             target_stream_id=HOST+':secondary-b', target_generation=generations['secondary-b'],
             request_id='secondary-rebind', expected_revision=0)
         aliases = await h.store.front_desk_aliases()

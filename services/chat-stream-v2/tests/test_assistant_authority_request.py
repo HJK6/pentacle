@@ -49,6 +49,7 @@ def test_real_outbox_and_comms_policy_deliver_once_to_bound_authority(change):
     from types import SimpleNamespace
     from comms import Comms
     from sessions import Sessions
+    from main import assemble_sessions
 
     async def go():
         store = Store(":memory:"); store.start()
@@ -66,7 +67,7 @@ def test_real_outbox_and_comms_policy_deliver_once_to_bound_authority(change):
                 await store.submit(alter)
             elif change == "configuration":
                 c.config = replace(c.config, astra_stream_id=LEAD_STREAM)
-            sessions = Sessions(store, tmux=None, local_host=AUTHORITY_STREAM.split(":")[0])
+            sessions = assemble_sessions(store, tmux=None, local_host=AUTHORITY_STREAM.split(":")[0])
             await sessions.refresh()
             comms = Comms(store, sessions, SimpleNamespace(tmux=None))
             comms.assistant_ingress_policy = c.suppress_routine_backend_ingress
@@ -137,6 +138,7 @@ def test_lane_ruling_result_notice_delivers_through_real_outbox_to_non_astra_req
     from types import SimpleNamespace
     from comms import Comms
     from sessions import Sessions
+    from main import assemble_sessions
 
     async def go():
         store = Store(":memory:"); store.start()
@@ -150,7 +152,7 @@ def test_lane_ruling_result_notice_delivers_through_real_outbox_to_non_astra_req
                 tell_id="assistant-lane-ruling-result:r1", source_stream_id=AUTHORITY_STREAM,
                 body="[Assistant lane ruling] {}",
                 metadata={"authority_generation": lead["session_generation"]})
-            sessions = Sessions(store, tmux=None, local_host=LEAD_STREAM.split(":")[0])
+            sessions = assemble_sessions(store, tmux=None, local_host=LEAD_STREAM.split(":")[0])
             await sessions.refresh()
             comms = Comms(store, sessions, SimpleNamespace(tmux=None))
             comms.assistant_ingress_policy = c.suppress_routine_backend_ingress

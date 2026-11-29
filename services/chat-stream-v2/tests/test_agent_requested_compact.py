@@ -7,6 +7,7 @@ import pytest
 
 from ledger import CONTEXT_COMPACT_COMMAND
 from server import Server
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION
 from test_send_semantics import CodexQueueTmux, FakeTmux, HOST, NAME, _new_comms
 
@@ -25,7 +26,7 @@ async def setup(tmp_path, provider="codex", tmux=None):
     await sessions.open(HOST, NAME, provider=provider, context_level="none")
     await store.grant_stream_token(HOST, NAME, hashlib.sha256(TOKEN.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION)
     sessions.apply_live(SID, working=True)
-    server = Server(store=store, sessions=sessions, comms=comms)
+    server = assemble_server(store=store, sessions=sessions, comms=comms)
     return server, tmux, store, sessions
 
 
@@ -97,7 +98,7 @@ def test_replay_after_restart_and_distinct_request(tmp_path):
             await request(server)
             # New dispatch/Comms instances reuse the durable send claim.
             from comms import Comms
-            server = Server(store=store, sessions=sessions,
+            server = assemble_server(store=store, sessions=sessions,
                             comms=Comms(store, sessions, server.comms.spawnctl))
             replay = await request(server)
             assert replay["coalesced"] is True

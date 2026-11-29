@@ -7,7 +7,9 @@ import json
 import pytest
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_window_schedule_contract import spec_tree
@@ -71,7 +73,7 @@ def test_composed_visibility(monkeypatch, tmp_path, source_visibility, requested
         store.start()
         try:
             tmux = RecordingTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             composite = _front_desk_composite(store, sessions)
             await store.open_session("localhost", "fd", visibility="hidden")
             source = await store.open_session(
@@ -112,7 +114,7 @@ def test_composed_visibility(monkeypatch, tmp_path, source_visibility, requested
             result = await ctl.spawn(dict(msg), "localhost")
             await asyncio.gather(*list(ctl._background_spawns))
             row = await store.fetch_session(*result["stream_id"].split(":", 1))
-            server = Server(store=store, sessions=sessions, local_host="localhost")
+            server = assemble_server(store=store, sessions=sessions, local_host="localhost")
             server.assistant_composite = composite
             ordinary = server._filter_sessions_for_client(sessions.list_open(), False, None, True)
             diagnostic = server._filter_sessions_for_client(sessions.list_open(), True, None, True)
@@ -180,7 +182,7 @@ async def scheduled_fixture(monkeypatch, tmp_path, *, recovery_spec=FD_SPEC, spe
     store.start()
     tmux = RecordingTmux()
     tmux.store = store
-    sessions = Sessions(store, tmux=tmux, local_host="localhost")
+    sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
     _front_desk_composite(store, sessions)
     if recovery_spec != FD_SPEC:
         from assistant_composite import AssistantComposite, AssistantCompositeConfig
@@ -496,7 +498,7 @@ def test_native_resume_uses_effective_visibility_at_launch_and_first_open(monkey
             await store.submit(lambda conn: (conn.execute(
                 "UPDATE sessions SET visibility=? WHERE session_name=?", (prior_visibility, old["session_name"])), conn.commit()))
             tmux = RecordingTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             await sessions.refresh()
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
             fields = []
@@ -532,7 +534,7 @@ def test_genuine_daff_hides_without_rewriting_request_identity(monkeypatch, tmp_
         store.start()
         try:
             tmux = RecordingTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=_machine(tmp_path))
             msg = {"provider": "claude", "model": "claude-opus-5-5", "effort": "medium",
                    "role": "partner-assistant", "objective": "Continue the protected assistant",
@@ -571,7 +573,7 @@ def test_cold_recovery_rejects_unproved_identity(monkeypatch, provenance, princi
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="localhost")
+            sessions = assemble_sessions(store, local_host="localhost")
             _front_desk_composite(store, sessions)
             fields = {"visibility": "default", "qualified_spec_ids": qualified,
                       "spec_binding_provenance": [{"spec_id": FD_SPEC, "provenance": provenance,

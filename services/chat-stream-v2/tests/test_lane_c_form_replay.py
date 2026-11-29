@@ -143,13 +143,14 @@ def test_parented_schedule_preserves_derived_provenance():
     import asyncio
     from tests.test_spawn_objective_compat import EchoPane
     from sessions import Sessions
+    from main import assemble_sessions
     from spawnctl import SpawnCtl
     from store import Store
 
     async def run():
         store = Store(); store.start(); pane = EchoPane()
         try:
-            sessions = Sessions(store, tmux=pane)
+            sessions = assemble_sessions(store, tmux=pane)
             await sessions.open("localhost", "parent")
             ctl = SpawnCtl(store, sessions, tmux=pane)
             await ctl.spawn({"command": "run", "session_name": "scheduled", "request_id": "schedule-derived",

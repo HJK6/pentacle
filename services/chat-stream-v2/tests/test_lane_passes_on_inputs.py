@@ -342,7 +342,7 @@ def test_bind_away_and_back_with_a_constant_roster_records_lead_lost():
 def test_routing_lane_bind_and_direct_rebind_request_a_lane_reconcile():
     from test_assistant_composite import (AUTHORITY_STREAM, COMPOSITE_STREAM, LEAD_STREAM, ROUTER_ENDPOINT,
                                           _open_backend, _seed_dispatch)
-    from test_assistant_hot_rebind import A, B, _config, _request, _seat
+    from test_assistant_hot_rebind import A, B, _config, _request, _seat, record_handoff_proof
 
     async def go():
         store = Store(":memory:"); store.start()
@@ -390,9 +390,10 @@ def test_routing_lane_bind_and_direct_rebind_request_a_lane_reconcile():
             composite = AssistantComposite(store, config=_config(a["session_generation"]))
             composite.work_lanes_changed = lanes_changed
             await composite.load_binding()
-            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=A)
+            await record_handoff_proof(store, B, A)
+            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=B)
             assert requests == [1]
-            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=A)
+            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=B)
             assert requests == [1], "a replayed rebind changes nothing"
 
             async def broken(frame):
@@ -430,13 +431,14 @@ def test_durable_pane_state_write_requests_a_lane_reconcile(cols, requested):
 def test_attendance_attach_requests_a_lane_reconcile_after_its_write():
     from types import SimpleNamespace
     from sessions import Sessions
+    from main import assemble_sessions
     from uiverbs import UIVerbs
 
     async def go():
         store = Store(":memory:"); store.start()
         try:
             await store.open_session("fixture", "v2-seat", role="lead", pane_status="pane_alive")
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             await sessions.refresh()
             requests = []
             sessions.request_lane_reconcile = lambda: requests.append(1)

@@ -340,6 +340,7 @@ def _production_dispatcher(comms):
 def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path):
     from notification_answer_fixture import fixture
     from server import Server
+    from main import assemble_server
     async def run():
         async with fixture(tmp_path, host='fixture-host') as (_notify, _queue, comms, provider, sessions, store):
             target = 'fixture-host:v2-test'
@@ -351,7 +352,7 @@ def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path):
                 dispatch=_production_dispatcher(comms))
             comms.front_desk_digest = composite.front_desk_digest
             comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
-            server = Server(store=store, sessions=sessions, comms=comms, local_host='fixture-host')
+            server = assemble_server(store=store, sessions=sessions, comms=comms, local_host='fixture-host')
             server.assistant_composite = composite
             await composite.ensure_projection()
             from codex_rollout_norm import normalize_codex_rollout_record

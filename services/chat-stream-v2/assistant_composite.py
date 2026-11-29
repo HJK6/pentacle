@@ -60,13 +60,6 @@ _NON_DISTINCTIVE_SUMMARY_TOKENS = frozenset({
     "assistant", "composite", "lane", "summary", "bounded", "task", "work",
     "project", "request", "issue", "item", "topic", "active", "current", "new", "plan",
 })
-# Anchoring is deliberate: a word such as “there” or “continue” inside
-# independent prose is not structural continuation.
-_STRUCTURAL_CONTINUATION_RE = re.compile(
-    r"^\s*(?:(?:please\s+)?continue(?:\s+(?:it|there|this|with\s+that))?"
-    r"|(?:(?:what(?:'s|\s+is)\s+)?(?:the\s+)?next\s+step(?:\s+there)?))\s*[?.!]*\s*$",
-    re.IGNORECASE,
-)
 
 
 log = logging.getLogger("chat_streamd_v2.assistant_composite")

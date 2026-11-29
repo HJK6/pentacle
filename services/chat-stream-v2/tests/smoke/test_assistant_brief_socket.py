@@ -38,8 +38,9 @@ def daemon(tmp_path):
             return json.loads((tmp_path/'ready.json').read_text()) if (tmp_path/'ready.json').exists() else None
         state=eventually(ready)
         cli_env=dict(env,AGENT_ORCH_WS_URL=f"ws://127.0.0.1:{state['port']}",AGENT_ORCH_STREAM_ID='fixture-host:v2-test',AGENT_ORCH_STREAM_TOKEN=state['token'],AGENT_ORCH_RUNTIME_DIR=str(tmp_path/'runtime'))
-        def cli(*args):
-            result=subprocess.run([sys.executable,'-m','agent_orch.cli',*args],env=cli_env,text=True,capture_output=True,timeout=15)
+        def cli(*args,seat=None):
+            seat_env=dict(cli_env,AGENT_ORCH_STREAM_ID='fixture-host:'+seat,AGENT_ORCH_STREAM_TOKEN='synthetic-successor-token') if seat else cli_env
+            result=subprocess.run([sys.executable,'-m','agent_orch.cli',*args],env=seat_env,text=True,capture_output=True,timeout=15)
             assert result.returncode==0,result.stdout+result.stderr
             return json.loads(result.stdout.splitlines()[-1])
         yield state,cli
@@ -66,7 +67,7 @@ def test_brief_contains_owed_hold_and_wake(tmp_path):
 def test_brief_reports_future_wake_from_previous_binding(tmp_path):
     with daemon(tmp_path) as (state,cli):
         cli('wake','--in','10m','--note','previous binding reminder')
-        response=cli('assistant','rebind','--target','fixture-host:desk-next','--request-id','brief-rebind','--expected-revision','0')
+        response=cli('assistant','rebind','--target','fixture-host:desk-next','--request-id','brief-rebind','--expected-revision','0',seat='desk-next')
         assert response['type']=='assistant.rebind.ok',response
         # Simulate the provider ending its old seat through the store lifecycle API.
         (tmp_path/'retire-old').touch()

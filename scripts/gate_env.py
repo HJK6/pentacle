@@ -694,7 +694,7 @@ def classify_run_gate(evidence_json: Path, returncode: int, timed_out: bool, can
     if kind == "subject_signal":
         return "harness_failure", ff, secondary  # killed by a signal the runner did not send
     if reason == "test_failures":
-        return ("product_failure" if counts.get("failures") else "unknown"), ff, secondary
+        return ("product_failure" if counts.get("failures") or counts.get("errors") else "unknown"), ff, secondary
     if reason == "coverage_loss":
         return "product_failure", ff, secondary
     if reason == "coverage_inconclusive":
@@ -1211,8 +1211,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         tracer = shutil.which("strace")
                         if not tracer:
                             raise ValueError("strace is unavailable")
-                        command = [tracer, "-ff", "--seccomp-bpf", "-e", "trace=execve,execveat",
-                                   "-s", "4096", "-qq", "-o", str(trace_file), *command]
+                        command = [tracer, *audit.TRACE_OPTIONS, "-o", str(trace_file), *command]
                 except (OSError, ValueError, KeyError) as exc:
                     audit_errors.append("observer setup: " + str(exc))
                     if args.witness:

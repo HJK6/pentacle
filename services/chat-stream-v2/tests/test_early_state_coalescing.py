@@ -115,6 +115,7 @@ import inventory
 import server
 from inventory import InventoryEmitter
 from server import Server
+from main import assemble_server
 from test_slow_consumer_logging import DiagnosticPeer
 
 
@@ -222,7 +223,7 @@ def test_keys_clients_and_late_families_remain_isolated():
 
 
 def test_enqueue_refuses_unregistered_or_absent_queue_without_mutation():
-    daemon, peer = Server(), DiagnosticPeer()
+    daemon, peer = assemble_server(), DiagnosticPeer()
     queue = asyncio.Queue(maxsize=2)
     daemon._client_send_queues[peer] = queue
     frame = _encode_frame(_state_frame("session.inventory", 1))
@@ -315,7 +316,7 @@ def test_append_only_bytes_and_latest_arrival_order_reach_writer(family):
 @pytest.mark.parametrize("family", sorted(EARLY))
 def test_delivered_identical_dedup_and_reconnect_reseed(family):
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         for _ in range(2):
             async with _connection(daemon=daemon) as (_, peer, queue, _handler):
                 _configure(daemon, peer)

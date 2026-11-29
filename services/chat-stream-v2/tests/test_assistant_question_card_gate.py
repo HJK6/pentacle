@@ -10,7 +10,9 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from assistant_lane_rulings import AssistantLaneRulings
 from notify import Notify
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 
 
@@ -37,9 +39,9 @@ def test_direct_primary_prompt_ask_is_held_over_websocket(tmp_path):
             })
             composite = AssistantComposite(store, config=config)
             await composite.ensure_projection()
-            sessions = Sessions(store, local_host='fixture-chat')
+            sessions = assemble_sessions(store, local_host='fixture-chat')
             await sessions.refresh()
-            server = Server(host='127.0.0.1', port=0, store=store, sessions=sessions, local_host='fixture-chat')
+            server = assemble_server(host='127.0.0.1', port=0, store=store, sessions=sessions, local_host='fixture-chat')
             server.assistant_composite = composite
             notify = Notify(str(tmp_path / 'notifications.db'), sessions=sessions, notice_store=store,
                             assistant_binding=composite.binding, assistant_stream_id=config.stream_id,
@@ -392,9 +394,9 @@ def test_restart_recovers_question_publication(tmp_path, recovery_state):
         })
         async def build(current_store):
             composite = AssistantComposite(current_store, config=config)
-            sessions = Sessions(current_store, local_host='restart')
+            sessions = assemble_sessions(current_store, local_host='restart')
             await sessions.refresh()
-            server = Server(store=current_store, sessions=sessions, local_host='restart')
+            server = assemble_server(store=current_store, sessions=sessions, local_host='restart')
             server.assistant_composite = composite
             notify = Notify(notify_path, sessions=sessions, notice_store=current_store,
                             assistant_binding=composite.binding, assistant_stream_id=config.stream_id,

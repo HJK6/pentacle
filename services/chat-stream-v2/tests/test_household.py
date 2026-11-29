@@ -176,7 +176,8 @@ class Peer:
 
 def _server_with(adapter):
     from server import Server
-    server = Server()
+    from main import assemble_server
+    server = assemble_server()
     server.handlers.update(adapter.wire_handlers())
     return server
 
@@ -208,7 +209,8 @@ def test_dispatch_operator_connection_reaches_cosmo(adapter, cosmo):
 
 def test_dispatch_registered_on_real_server():
     from server import Server
-    assert set(VERBS) <= set(Server().handlers)
+    from main import assemble_server
+    assert set(VERBS) <= set(assemble_server().handlers)
 
 
 # ---- request mapping -----------------------------------------------------------------------
@@ -453,7 +455,8 @@ def test_wire_remote_unauthenticated_is_denied_by_dispatcher(adapter, cosmo):
 
 def test_wire_seat_operator_authority_mode_still_denied(adapter, cosmo, monkeypatch):
     from server import Server
-    server = Server(seat_operator_authority=True)
+    from main import assemble_server
+    server = assemble_server(seat_operator_authority=True)
     server.handlers.update(adapter.wire_handlers())
     peer = Peer("192.0.2.11")
 

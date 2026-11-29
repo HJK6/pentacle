@@ -15,6 +15,7 @@ import pytest
 import boot_ready  # noqa: E402
 from comms import Comms, is_codex_usage_command  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -149,7 +150,7 @@ def test_provider_ready_returns_typed_reset_block_without_input() -> None:
     async def run() -> tuple[object, ResetPaneTmux]:
         tmux = ResetPaneTmux()
         store = Store(":memory:")
-        ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
         outcome = await ctl._await_provider_ready(NAME, "codex", tmux)
         return outcome, tmux
 
@@ -165,7 +166,7 @@ def test_provider_ready_ignores_reset_availability_behind_normal_composer() -> N
     async def run() -> tuple[object, ResetPaneTmux]:
         tmux = ResetPaneTmux(f"{RESET_AVAILABILITY}\n{CODEX_CHROME}")
         store = Store(":memory:")
-        ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
         outcome = await ctl._await_provider_ready(NAME, "codex", tmux)
         return outcome, tmux
 
@@ -181,7 +182,7 @@ def test_spawn_reset_block_preserves_live_pane_and_typed_durable_state() -> None
         store = Store(":memory:")
         store.start()
         tmux = ResetPaneTmux(RESET_INTERSTITIAL)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         ctl = SpawnCtl(store, sessions, tmux=tmux)
         try:
             with pytest.raises(VerbError) as raised:
@@ -243,7 +244,7 @@ class SendTmux:
 def _new_send_comms(tmux: SendTmux) -> tuple[Comms, Store, Sessions]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     return Comms(store, sessions, ctl), store, sessions
 
@@ -528,7 +529,7 @@ def test_reset_usage_rejection_does_not_probe_a_peer_host() -> None:
         store.start()
         hosts = Hosts()
         tmux = SendTmux()
-        sessions = Sessions(store, tmux=tmux, local_host="hosta", hosts=hosts)
+        sessions = assemble_sessions(store, tmux=tmux, local_host="hosta", hosts=hosts)
         ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=hosts)
         comms = Comms(store, sessions, ctl, hosts=hosts)
         try:

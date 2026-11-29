@@ -19,6 +19,7 @@ import pytest
 import boot_ready  # noqa: E402
 from comms import Comms  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -186,7 +187,7 @@ class SerialLineSpawn:
 def _comms(tmux) -> tuple[Comms, Store, Sessions]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
     return comms, store, sessions
 
@@ -424,7 +425,7 @@ def test_post_paste_central_user_event_confirms_codex_submission(
         store.start()
         stream_id = f"{HOST}:{NAME}"
         tmux = StoreTailProofCodex(store, stream_id, append_on_paste=True)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
         await sessions.open(HOST, NAME, provider="codex")
         if verb == "tell":
@@ -461,7 +462,7 @@ def test_pre_paste_identical_user_event_is_not_submission_proof(
         store.start()
         stream_id = f"{HOST}:{NAME}"
         tmux = StoreTailProofCodex(store, stream_id, append_on_paste=False)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
         await sessions.open(HOST, NAME, provider="codex")
         await store.append_session_event(
@@ -589,7 +590,7 @@ def test_one_comms_pane_lock_serializes_tell_tell_and_send() -> None:
         tasks: list[asyncio.Task] = []
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             await sessions.open(HOST, NAME, provider="shell")
             comms = Comms(store, sessions, spawn)
             real_lookup = comms._pane_input_lock

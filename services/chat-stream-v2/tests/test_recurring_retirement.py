@@ -12,7 +12,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 from window_schedule import WindowSchedule
 from test_window_schedule_contract import FakeComms, FakeSpawn, SPEC
@@ -57,10 +59,12 @@ class RetirementHarness:
 
     async def bind(self, actor, target):
         current = await self.composite.load_binding()
+        from test_assistant_hot_rebind import record_handoff_proof
+        await record_handoff_proof(self.store, target, actor)
         # The composite owns the supported binding transition and its primary audit.
         return await self.composite.rebind(
             {"request_id": str(uuid.uuid4()), "expected_revision": current["revision"],
-             "target_stream_id": target}, actor_stream_id=actor,
+             "target_stream_id": target}, actor_stream_id=target,
         )
 
     async def row(self, rid):
@@ -89,7 +93,7 @@ async def retirement_harness(tmp_path):
     try:
         for actor in (A, B, C, OTHER):
             await h.open(actor)
-        h.sessions = Sessions(h.store, local_host="fixture-node")
+        h.sessions = assemble_sessions(h.store, local_host="fixture-node")
         config = AssistantCompositeConfig.from_env({
             "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1",
             "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": "fixture-node:assistant",
@@ -102,7 +106,7 @@ async def retirement_harness(tmp_path):
         h.spawn = FakeSpawn()
         h.surface = WindowSchedule(h.store, h.sessions, FakeComms(), h.spawn, local_host="fixture-node")
         h.surface.mark_store_ready()
-        h.server = Server(store=h.store, sessions=h.sessions, local_host="fixture-node")
+        h.server = assemble_server(store=h.store, sessions=h.sessions, local_host="fixture-node")
         h.server.window_schedule = h.surface
         h.server.handlers.update(h.surface.wire_handlers())
         yield h

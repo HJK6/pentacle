@@ -15,6 +15,7 @@ import pytest
 import spawn_creation
 from machines import MachineConfig
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import PANE_NONCE_ENV, SpawnCtl
 from store import Store
 from tests.test_spawn_cancel_fence_holes import ReconTmux
@@ -83,7 +84,7 @@ def test_cancelled_pending_remote_creation_remains_owned_after_restart(tmp_path:
         def start(owner):
             current = Store(database)
             current.start()
-            sessions = Sessions(current, tmux=tmux, local_host=LOCAL, hosts=hosts)
+            sessions = assemble_sessions(current, tmux=tmux, local_host=LOCAL, hosts=hosts)
             ctl = SpawnCtl(current, sessions, tmux=tmux, hosts=hosts, owner_instance_id=owner)
             controllers.append(ctl)
             return current, ctl
@@ -306,7 +307,7 @@ def test_cancelled_release_observes_absence_again_after_terminal_ack(tmp_path):
         store.start()
         tmux = PendingPeer()
         hosts = PeerHosts(tmux)
-        ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
                        tmux=tmux, hosts=hosts, owner_instance_id="owner")
         calls = []
         try:
@@ -393,7 +394,7 @@ def test_cancel_restart_at_creation_boundaries_keeps_truthful_obligation(tmp_pat
         database = str(tmp_path / "boundary.db")
         store = Store(database)
         store.start()
-        ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
                        tmux=tmux, hosts=hosts, owner_instance_id="old")
         entered, release = asyncio.Event(), asyncio.Event()
         method = "issue_remote_creation" if "issue" in boundary else "acknowledge_remote_creation"
@@ -421,7 +422,7 @@ def test_cancel_restart_at_creation_boundaries_keeps_truthful_obligation(tmp_pat
             store.stop()
             store = Store(database)
             store.start()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts),
                            tmux=tmux, hosts=hosts, owner_instance_id="new")
             result = await ctl.reconcile_spawn_intents(recurring=False)
             unknown = boundary in {"after_issue", "before_ack"}
@@ -449,7 +450,7 @@ def test_completed_remote_cancel_releases_only_when_ack_persisted(tmp_path, ack_
         store = Store(database)
         store.start()
         entered, release = asyncio.Event(), asyncio.Event()
-        ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts), tmux=tmux, hosts=hosts, owner_instance_id="owner")
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=LOCAL, hosts=hosts), tmux=tmux, hosts=hosts, owner_instance_id="owner")
         original_bind = ctl._commit_pane_bound
         async def bind(*args, **kwargs):
             entered.set()

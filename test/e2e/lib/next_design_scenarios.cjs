@@ -570,7 +570,7 @@ const linkSelector = path => `[data-next-design-link="${path}"]`;
 const pinnedPhone = design + '/' + project + '/phone-orders/' + phone;
 const pinnedScreen = design + route + '/' + prototype;
 
-async function seedDesignLinks(ctx, { includePicture = false } = {}) {
+async function seedDesignLinks(ctx, { includePicture = false, holdAttachments = false } = {}) {
   if (ctx.fixture) {
     await wait(ctx, `window.PentacleChatStore?.getState().sessions.some(
       row => row.stream_id === ${JSON.stringify(ctx.fixture.streamId)})`, 'workspace snapshot before link seed');
@@ -613,8 +613,10 @@ async function seedDesignLinks(ctx, { includePicture = false } = {}) {
   const image = PNG.toString('base64');
   await ctx.session.eval(`(() => {
     const previous = window.cc.chatFetchBlob;
+    // Attachment fallbacks (missing screen and board) can hydrate after the recorded preview has loaded.
+    const held = ${holdAttachments} ? new Promise(resolve => { window.__releaseDesignAttachments = resolve; }) : null;
     window.cc.chatFetchBlob = key => key === ${JSON.stringify(pngKey)}
-      ? Promise.resolve({ ok: true, content_b64: ${JSON.stringify(image)} }) : previous(key);
+      ? Promise.resolve(held).then(() => ({ ok: true, content_b64: ${JSON.stringify(image)} })) : previous(key);
     window.PentacleChatStore.applyFrame({type:'snapshot', sessions:${JSON.stringify(sessions)}, events:[], drafts:{}});
     for (const event of ${JSON.stringify(events)}) window.PentacleChatStore.applyFrame({type:'chat.event', event});
     return true;
@@ -726,13 +728,21 @@ async function designLinkJourney(ctx) {
 
 async function designLinkPhone(ctx) {
   await open(ctx, '/', 440);
-  await seedDesignLinks(ctx);
+  await seedDesignLinks(ctx, { holdAttachments: true });
   const selector = linkSelector(pinnedScreen);
   await wait(ctx, `document.querySelector('${selector} img')?.naturalWidth > 0`, 'phone Design preview');
+  // The attachment-fallback previews land after the recorded one; the transcript keeps a reader at the latest.
+  await ctx.session.eval('window.__releaseDesignAttachments(), true');
+  // Tap only once every preview has settled and the keep-at-latest scroll has run.
+  await wait(ctx, `[...document.querySelectorAll('.pane .next-design-preview-image')].every(well =>
+    !well.hidden && well.querySelector('img').complete && well.querySelector('img').naturalWidth > 0)`, 'phone Design previews settled');
   await ctx.session.eval(`document.querySelector('${selector}').scrollIntoView({ block: 'center' })`);
+  await ctx.session.eval('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
   await ctx.session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
   try {
     const pt = await point(ctx, selector, 0.5, 0.85);
+    assert.ok(await ctx.session.eval(`document.elementFromPoint(${pt.x}, ${pt.y})?.closest('${selector}') !== null`),
+      'the tap point is on the Design preview');
     await touch(ctx, 'touchStart', [[pt.x, pt.y]]);
     await touch(ctx, 'touchEnd', []);
     await atPath(ctx, pinnedScreen);

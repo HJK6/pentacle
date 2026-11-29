@@ -680,6 +680,7 @@ async def test_fd_resume_of_small_seat_preserves_identity_without_new_claim(env)
     from test_spawn_resume import (_machine, _write_transcript, _closed_prior,
                                    ResumeTmux, _install_successful_spawn, RESUME_ID)
     from sessions import Sessions
+    from main import assemble_sessions
     from spawnctl import SpawnCtl
     original, _, _, caller, _, target, composite = await front_desk(env, small=True)
     machine = _machine(env.root.parent)
@@ -687,7 +688,7 @@ async def test_fd_resume_of_small_seat_preserves_identity_without_new_claim(env)
     await _closed_prior(env.store, path)
     await env.store.update_session("localhost", "v2-original-fable", spec_ids=[target], assigned_spec_id=target)
     tmux = ResumeTmux()
-    sessions = Sessions(env.store, tmux=tmux, local_host="localhost")
+    sessions = assemble_sessions(env.store, tmux=tmux, local_host="localhost")
     sessions.assistant.front_desk = composite
     ctl = SpawnCtl(env.store, sessions, tmux=tmux, machine=machine, specs=original.specs)
     commands = _install_successful_spawn(ctl, sessions, tmux)

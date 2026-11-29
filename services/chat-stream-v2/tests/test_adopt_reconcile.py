@@ -24,6 +24,7 @@ import pytest
 import spawnctl as spawnctl_mod  # noqa: E402
 import tmux_transport  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 from submission_events import DurableUserEventProof, EventProof  # noqa: E402
@@ -98,7 +99,7 @@ async def _adopt(name: str, tmux: AdoptTmux) -> tuple[dict | None, dict]:
     store = Store(":memory:")
     store.start()
     try:
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         spawnctl = SpawnCtl(store, sessions, tmux=tmux)
         # Adoption now binds the live pane to the reservation by its creation
         # The reservation carries a nonce and the live pane
@@ -209,7 +210,7 @@ def test_native_initial_prompt_adoption_converges_without_re_admission() -> None
                     return tmux
 
             peer_hosts = PeerHosts()
-            sessions = Sessions(store, tmux=tmux, local_host="hosta", hosts=peer_hosts)
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta", hosts=peer_hosts)
             async def no_duplicate_admission(*_args: object, **_kwargs: object) -> dict[str, object]:
                 raise AssertionError("durable live row must not be admitted a second time")
 
@@ -364,7 +365,7 @@ def test_event_store_user_arriving_during_slow_transcript_probe_wins_final_looku
             event_store = LateHostStore()
             proof = DurableUserEventProof(event_store, local_host="hosta")
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="model loading")
-            sessions = Sessions(db, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(db, tmux=tmux, local_host="hosta")
             ctl = SpawnCtl(db, sessions, tmux=tmux, submission_proof=proof)
 
             async def slow_transcript(*_args: object, **_kwargs: object) -> str:
@@ -428,7 +429,7 @@ def test_slow_transcript_probe_keeps_absolute_deadline_and_runs_final_store_read
         proof = PendingProof()
         try:
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="model loading")
-            sessions = Sessions(db, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(db, tmux=tmux, local_host="hosta")
             ctl = SpawnCtl(db, sessions, tmux=tmux, submission_proof=proof)
             probe_release = asyncio.Event()
 
@@ -497,7 +498,7 @@ def test_final_store_slice_survives_advisory_probe_scheduler_overrun(
         try:
             proof = PendingProof()
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="model loading")
-            sessions = Sessions(db, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(db, tmux=tmux, local_host="hosta")
             ctl = SpawnCtl(db, sessions, tmux=tmux, submission_proof=proof)
 
             clock = ProductTime(monkeypatch)
@@ -569,7 +570,7 @@ def test_unreachable_native_initial_event_proof_is_indeterminate_without_paste(
 
             hosts = PeerHosts()
             proof = UnavailableProof()
-            sessions = Sessions(db, tmux=tmux, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(db, tmux=tmux, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(db, sessions, tmux=tmux, hosts=hosts, submission_proof=proof)
             assert await db.reserve_stream_id(
                 peer_host, peer_name, ttl_s=60.0,
@@ -632,7 +633,7 @@ def test_post_restart_adoption_does_not_fail_a_live_seat(
                     return tmux
 
             hosts = PeerHosts()
-            sessions = Sessions(store, tmux=tmux, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta", hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=hosts, submission_proof=PendingProof())
             assert await store.reserve_stream_id(
                 host, name, ttl_s=60, request_id="post-restart-request", nonce="TEST",
@@ -683,7 +684,7 @@ def test_transcript_absent_with_unreachable_store_never_repastes(
         try:
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="$ ")
             proof = UnavailableProof()
-            sessions = Sessions(db, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(db, tmux=tmux, local_host="hosta")
             ctl = SpawnCtl(db, sessions, tmux=tmux, submission_proof=proof)
 
             async def transcript_absent(*_args: object, **_kwargs: object) -> str:
@@ -761,7 +762,7 @@ def test_peer_no_event_and_no_transcript_still_fails_closed(
                     raise AssertionError("unexpected owned peer probe")
 
             hosts = PeerHosts()
-            sessions = Sessions(store, tmux=tmux, local_host="hosta", hosts=hosts)
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta", hosts=hosts)
             proof = DurableUserEventProof(store, local_host="hosta")
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=hosts, submission_proof=proof)
             original_tail = store.fetch_session_event_tail_for_proof
@@ -1019,7 +1020,7 @@ def test_registration_failure_does_not_leave_a_live_unregistered_claude_pane(
         store.start()
         try:
             tmux = RegistrationFailureTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             spawnctl = SpawnCtl(store, sessions, tmux=tmux)
 
             async def _pane_nonce(*_args: object) -> tuple[bool, str]:
@@ -1107,7 +1108,7 @@ async def _aperture_reconcile(pane, *, prior=None, admitted=False, provider="cod
     store.start()
     name = "adoption-aperture"
     try:
-        sessions = Sessions(store, tmux=pane, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=pane, local_host=HOST)
         ctl = SpawnCtl(store, sessions, tmux=pane)
         if prior:
             await sessions.open(HOST, name, session_generation="prior", pane_pid="1111")
@@ -1462,7 +1463,7 @@ def _settle_at_expiry(monkeypatch: pytest.MonkeyPatch, proof: CostedProof, trans
         try:
             pane = tmux or (LoggingTmux(events, clock) if events is not None
                             else AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="model loading"))
-            sessions = Sessions(db, tmux=pane, local_host="hosta")
+            sessions = assemble_sessions(db, tmux=pane, local_host="hosta")
             ctl = SpawnCtl(db, sessions, tmux=pane, submission_proof=proof)
             ctl._transcript_status = transcript  # type: ignore[method-assign]
             try:
@@ -1893,7 +1894,7 @@ def test_recovery_paste_enters_the_saved_watermark_guard(monkeypatch: pytest.Mon
         db.start()
         try:
             pane = AdoptTmux(alive=True, pane_pid=DEAD_PID)
-            ctl = SpawnCtl(db, Sessions(db, tmux=pane, local_host="hosta"), tmux=pane, submission_proof=proof)
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host="hosta"), tmux=pane, submission_proof=proof)
 
             async def session(*_args: object) -> dict:
                 return {"provider": "gemini"}
@@ -1935,7 +1936,7 @@ def test_reconcile_journey_keeps_or_proves_the_handle(monkeypatch: pytest.Monkey
             sid, brief = f"{host}:{name}", "QA synthetic user brief"
             pane = AdoptTmux(alive=True, pane_pid=DEAD_PID)
             proof = DurableUserEventProof(db, local_host=host)
-            ctl = SpawnCtl(db, Sessions(db, tmux=pane, local_host=host), tmux=pane, submission_proof=proof)
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host=host), tmux=pane, submission_proof=proof)
 
             async def nonce(*_args: object) -> tuple[bool, str]:
                 return True, "TEST"
@@ -2167,7 +2168,7 @@ def test_a_source_timeout_at_expiry_keeps_the_reservation(monkeypatch: pytest.Mo
             host, name, request = "hosta", "source-timeout", "r-source-timeout"
             pane = AdoptTmux(alive=True, pane_pid=DEAD_PID)
             proof = DurableUserEventProof(db, local_host=host)
-            ctl = SpawnCtl(db, Sessions(db, tmux=pane, local_host=host), tmux=pane, submission_proof=proof)
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host=host), tmux=pane, submission_proof=proof)
             trace: list[tuple] = []
             real_source, real_pid, real_lookup = ctl._transcript_status, pane.pane_pid, proof.lookup
             in_probe = False
@@ -2294,7 +2295,7 @@ def _short_window_with_an_injected_floor(monkeypatch: pytest.MonkeyPatch, clock:
         db.start()
         try:
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="$ ")
-            ctl = SpawnCtl(db, Sessions(db, tmux=tmux, local_host="hosta"), tmux=tmux,
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=tmux, local_host="hosta"), tmux=tmux,
                            submission_proof=UnavailableProof())
 
             async def transcript_absent(*_args: object, **_kwargs: object) -> str:
@@ -2945,7 +2946,7 @@ def test_restart_with_unknown_liveness_and_an_absent_transcript_keeps_the_reserv
 
             pane.run = transport  # type: ignore[method-assign]
             pane.session_state = tmux_transport.Tmux.session_state.__get__(pane)  # type: ignore[method-assign]
-            ctl = SpawnCtl(db, Sessions(db, tmux=pane, local_host=host), tmux=pane)
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host=host), tmux=pane)
 
             async def nonce(*_args: object) -> tuple[bool, str]:
                 return True, "TEST"
@@ -3121,7 +3122,7 @@ def test_the_short_window_without_an_injected_floor_withholds_the_ordinary_read(
         db.start()
         try:
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="$ ")
-            ctl = SpawnCtl(db, Sessions(db, tmux=tmux, local_host="hosta"), tmux=tmux,
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=tmux, local_host="hosta"), tmux=tmux,
                            submission_proof=UnavailableProof())
 
             async def transcript_absent(*_args: object, **_kwargs: object) -> str:
@@ -3207,7 +3208,7 @@ def test_cancellation_at_each_wait_propagates_and_observes_nothing_after(
         db.start()
         try:
             pane = Pane(alive=True, pane_pid=DEAD_PID)
-            ctl = SpawnCtl(db, Sessions(db, tmux=pane, local_host="hosta"), tmux=pane, submission_proof=Proof())
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host="hosta"), tmux=pane, submission_proof=Proof())
             ctl._transcript_status = transcript  # type: ignore[method-assign]
             task = asyncio.create_task(ctl._settle_adoption(
                 "hostb", "cancel", "[example-service-notice:cancel]\nheld", pane,
@@ -3433,7 +3434,7 @@ def _enumeration_journey(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: 
         try:
             hosts = PeerHosts()
             proof = DurableUserEventProof(db, local_host="hosta")
-            ctl = SpawnCtl(db, Sessions(db, tmux=pane, local_host="hosta", hosts=hosts), tmux=pane,
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host="hosta", hosts=hosts), tmux=pane,
                            hosts=hosts, submission_proof=proof)
             name, request = "enumeration", "r-enumeration"
             real_source, real_pid, real_lookup = ctl._transcript_status, pane.pane_pid, proof.lookup
@@ -3527,7 +3528,7 @@ def _failed_enumeration_probe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, h
         db.start()
         try:
             pane = AdoptTmux(alive=True, pane_pid=str(os.getpid()))
-            ctl = SpawnCtl(db, Sessions(db, tmux=pane, local_host="hosta"), tmux=pane, hosts=FailingHosts())
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host="hosta"), tmux=pane, hosts=FailingHosts())
             source = host if host != "hosta" else None
             plain = await ctl._transcript_status("n", "needle", host=source, tmux=pane)
             bound = ({"deadline": time.monotonic() + 3.0} if role == "window"

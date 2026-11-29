@@ -18,6 +18,7 @@ from ingest import Ingest
 from mirror import Mirror
 from prockill import process_record
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from tmux_transport import Tmux
@@ -73,7 +74,7 @@ for n,line in enumerate(sys.stdin,2):
                 observer_binding={'generation':'fixture-generation','pane_pid':pid,
                                   'pane_started_at':process['start_id'],
                                   'executable':shlex.split(process['command'])[0]})
-            sessions=Sessions(store,tmux=tmux,local_host='fixture'); await sessions.refresh()
+            sessions=assemble_sessions(store,tmux=tmux,local_host='fixture'); await sessions.refresh()
             ingest=Ingest(store,sessions,tmux,broadcast,local_host='fixture',recent_limit=500)
             await ingest.run_pass()
             mirror=Mirror(store,sessions,tmux,broadcast,local_host='fixture')

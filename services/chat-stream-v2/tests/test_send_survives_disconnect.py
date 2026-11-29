@@ -19,6 +19,7 @@ import json
 import pytest
 
 from server import Server
+from main import assemble_server
 
 
 class _FakeWebSocket:
@@ -79,7 +80,7 @@ def test_send_survives_submitter_disconnect_v2(verb) -> None:
     """Several accepted sends complete after the client disconnects."""
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         completed: list[str] = []
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -132,7 +133,7 @@ def test_held_connection_send_still_delivers_result_v2() -> None:
     asserted here.)"""
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
 
         handler_completed = asyncio.Event()
 

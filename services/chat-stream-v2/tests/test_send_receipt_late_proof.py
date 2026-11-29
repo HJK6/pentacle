@@ -8,6 +8,7 @@ import pytest
 
 import receipt_proof
 from server import Server
+from main import assemble_server
 from store import SESSION_EVENT_TAIL_DDL, Store
 from test_send_receipts import TARGET, _VisibleSessions
 
@@ -71,7 +72,7 @@ class _RecordingComms:
 
 
 async def read_receipt(store, key, proof, comms=None):
-    server = Server(store=store, sessions=_VisibleSessions(), comms=comms)
+    server = assemble_server(store=store, sessions=_VisibleSessions(), comms=comms)
     msg = {"type": "send.receipt.get", "to_stream_id": TARGET, "request_id": key}
     if proof is not None:
         msg["original_request"] = proof
@@ -421,7 +422,7 @@ def test_plain_read_and_valid_proof_preserve_access_guard(tmp_path, monkeypatch)
     async def run():
         store, key, proof = await setup_receipt(tmp_path)
         try:
-            server = Server(store=store, sessions=_VisibleSessions())
+            server = assemble_server(store=store, sessions=_VisibleSessions())
             calls = []
             async def forbidden(*args, **kwargs):
                 calls.append(True)

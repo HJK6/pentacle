@@ -46,6 +46,7 @@ async def restart(j,tmp_path):
     import sqlite3
     from store import Store
     from sessions import Sessions
+    from main import assemble_sessions
     from account_runtime import AccountRuntime
     from account_executor import AccountExecutor
     from provider_accounts import Registry
@@ -57,7 +58,7 @@ async def restart(j,tmp_path):
     await runtime.run(persist)
     assert store.stop()
     reopened=Store(str(database));reopened.start()
-    resumed=AccountRuntime(reopened,Sessions(reopened,local_host="host-a"),policy=runtime.policy,clock=runtime.clock)
+    resumed=AccountRuntime(reopened,assemble_sessions(reopened,local_host="host-a"),policy=runtime.policy,clock=runtime.clock)
     resumed.attach(runtime.server,runtime.spawnctl,runtime.comms)
     resumed.executor=AccountExecutor(resumed,runtime.executor.hosts)
     host.registry=Registry(host.registry.path,host.registry.root,host.registry.adopted)

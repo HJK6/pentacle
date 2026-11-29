@@ -13,7 +13,9 @@ import desk_stamp
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from claude_jsonl_norm import _PEER_TELL_RE
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 from test_send_semantics import FakeTmux, _new_comms, HOST as S_HOST, NAME as S_NAME
@@ -55,11 +57,11 @@ def _run(coro):
 def _harness():
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=None, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=None, local_host=HOST)
     comms = _Comms()
     composite = AssistantComposite(store, config=AssistantCompositeConfig(
         enabled=True, stream_id=COMPOSITE, router_endpoint="ssh://fixture-router/assistant-router-v1"))
-    server = Server(store=store, sessions=sessions, comms=comms, local_host=HOST)
+    server = assemble_server(store=store, sessions=sessions, comms=comms, local_host=HOST)
     server.assistant_composite = composite
     return store, sessions, comms, composite, server
 
@@ -180,7 +182,7 @@ def test_plain_seat_desk_send_receipt_landed_and_duplicate_request_id_one_delive
         comms, store, sessions = _new_comms(tmux, tmp_path)
         try:
             await sessions.open(S_HOST, S_NAME, provider="claude")
-            server = Server(store=store, sessions=sessions, comms=comms, local_host=S_HOST)
+            server = assemble_server(store=store, sessions=sessions, comms=comms, local_host=S_HOST)
             msg = {"host": S_HOST, "session_name": S_NAME, "text": "hello there",
                    "request_id": "desk-r1", "optimistic_id": "desk-o1", "_auth_context": _auth(DESK_ID)}
             first = await server._on_send(dict(msg))

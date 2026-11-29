@@ -3,6 +3,7 @@ import pytest
 
 from reconciler import SessionReconciler
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from tmux_transport import Tmux
 
@@ -36,7 +37,7 @@ def test_reap_inventory_rejects_whole_mixed_observation(line):
             return 0, 'v2-valid|123|%1|/dev/tty|/tmp/socket\n' + line + '\n'
     hosts = Hosts()
     hosts.tmux_for = lambda host: BadTmux()
-    sessions = Sessions(Store(':memory:'), tmux=None, local_host='hosta')
+    sessions = assemble_sessions(Store(':memory:'), tmux=None, local_host='hosta')
     assert asyncio.run(SessionReconciler(sessions, hosts)._reap_inventory('hostc')) is None
 
 
@@ -54,7 +55,7 @@ def test_remote_pane_identity_survives_underscore_for_tab_transport():
 
 
 def test_remote_reap_inventory_survives_underscore_for_tab_transport():
-    sessions = Sessions(Store(':memory:'), tmux=None, local_host='hosta')
+    sessions = assemble_sessions(Store(':memory:'), tmux=None, local_host='hosta')
     result = asyncio.run(SessionReconciler(sessions, Hosts())._reap_inventory('hostc'))
     assert result is not None
     panes, processes, boot = result

@@ -11,6 +11,7 @@ import pytest
 import server as server_module  # noqa: E402
 from read_daemon_stats import read_daemon_stats  # noqa: E402
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import VerbError  # noqa: E402
 
 
@@ -20,7 +21,7 @@ def _run(coro):
 
 def test_unsupported_reply_records_per_verb_caller_and_timestamp() -> None:
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         websocket = object()
         await server._dispatch(json.dumps({"type": "hello", "client": "public-client"}), websocket=websocket)
 
@@ -54,7 +55,7 @@ def test_unsupported_logs_once_per_verb_during_rate_limit_window(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.server"):
             for request_id in ("r1", "r2"):
                 await server._dispatch(
@@ -76,7 +77,7 @@ def test_unsupported_log_rate_limit_can_expire(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(server_module, "_monotonic", lambda: next(clock))
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.server"):
             for request_id in ("r1", "r2", "r3"):
                 await server._dispatch(
@@ -92,7 +93,7 @@ def test_unsupported_log_rate_limit_can_expire(monkeypatch: pytest.MonkeyPatch, 
 
 def test_handler_unsupported_errors_are_recorded_once() -> None:
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         class LocalPeer:
             remote_address = ("127.0.0.1", 54321)
 
@@ -129,7 +130,7 @@ def test_telemetry_bounds_and_escapes_untrusted_labels(monkeypatch: pytest.Monke
     monkeypatch.setattr(server_module, "MAX_UNSUPPORTED_CALLERS_PER_VERB", 2)
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         long_verb = "first" + chr(10) + "x" * 500
         unsafe_client = 'client name="alpha"' + chr(13) + "y" * 500
         websocket = object()
@@ -162,7 +163,7 @@ def test_telemetry_caps_are_exact_when_overflow_keys_are_first_seen(monkeypatch:
     monkeypatch.setattr(server_module, "MAX_UNSUPPORTED_CALLERS_PER_VERB", 1)
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         clients = [object(), object(), object()]
         for index, websocket in enumerate(clients):
             await server._dispatch(
@@ -187,7 +188,7 @@ def test_reserved_labels_do_not_collide_with_aggregate_buckets(monkeypatch: pyte
     monkeypatch.setattr(server_module, "MAX_UNSUPPORTED_VERBS", 2)
 
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         websocket = object()
         await server._dispatch(
             json.dumps({"type": "hello", "client": "<other>"}),
@@ -208,7 +209,7 @@ def test_reserved_labels_do_not_collide_with_aggregate_buckets(monkeypatch: pyte
 
 def test_fallback_labels_do_not_collide_with_known_values() -> None:
     async def go() -> None:
-        server = Server()
+        server = assemble_server()
         websocket = object()
         await server._dispatch(
             json.dumps({"type": "hello", "client": "<unknown>"}),
@@ -227,7 +228,7 @@ def test_fallback_labels_do_not_collide_with_known_values() -> None:
 
 def test_stats_reader_accepts_maximal_bounded_snapshot() -> None:
     async def go() -> None:
-        server = Server(port=0)
+        server = assemble_server(port=0)
         for verb_index in range(server_module.MAX_UNSUPPORTED_VERBS - 1):
             for caller_index in range(server_module.MAX_UNSUPPORTED_CALLERS_PER_VERB):
                 server._record_unsupported(
