@@ -430,16 +430,16 @@ async function run(args) {
   // When selected alone they need no POSIX daemon/process group or tmux setup,
   // so the same fixture command can run on native Windows.
   if (!args.profile && !args.servedUrl && !process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT &&
-      args.scenarios?.length && args.scenarios.every(name => ['model-library-publish', 'model-library-picture'].includes(name))) {
+      args.scenarios?.length && args.scenarios.every(name => name.startsWith('next-forge-') || ['model-library-publish', 'model-library-picture'].includes(name))) {
     const report = new Report(allocateReportDir());
     const chromeBin = resolveChrome({ required: false, absolute: true });
-    let failedScenarios = 0;
+    const failed = []; let passed = 0;
     for (const [name, scenario] of scenarios.SCENARIOS.filter(([name]) => args.scenarios.includes(name))) {
       console.log(`\n▸ ${name}`);
-      try { await scenario({ report, chromeBin }); }
-      catch (error) { failedScenarios++; report.note(`scenario ${name} FAILED: ${error.message}`); }
+      try { await scenario({ report, chromeBin }); passed++; }
+      catch (error) { failed.push(name); report.note(`scenario ${name} FAILED: ${error.message}`); }
     }
-    const verdict = report.write({ failedScenarios });
+    const verdict = report.write({ failedScenarios: failed.length, scenarios_passed: passed, scenarios_failed: failed.length, failed_scenarios: failed });
     console.log(`\n◀ web_gate: ${verdict.status}\n  artifacts: ${report.dir}`);
     return verdict.status === 'PASS' ? 0 : 1;
   }
@@ -576,7 +576,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       host = await startHostKeepingSignals(['--profile', profile, '--port', '0']);
       hostPort = host.port;
     }
-    const url = args.servedUrl || `http://127.0.0.1:${host.port}/`;
+    const url = args.servedUrl || `http://127.0.0.1:${host.port}/legacy/`;
     report.note(`web host ${url}`);
 
     // Simulate `pentacle-web-start stop && pentacle-web-start`: tear the host
@@ -633,7 +633,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       writeProfile(scratch, daemon.port, runtime.modelerFixture.url, configured === null ? null : catalogFixture);
       hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
       await restartHost();
-      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/' : url });
+      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/legacy/' : url });
     } : null;
     const catalog = catalogFixture ? {
       fixture: catalogFixture,
@@ -743,20 +743,20 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
 
     const ctx = { session, report, cdp, cdpPort, chromeBin: resolveChrome({ absolute: true }), url, python: args.python, wrapProof: args.wrapProof, timeoutMs: args.timeoutMs, tmux, fixture, runtime, restartHost, stopHost, startHostSamePort, killDaemon, startDaemonSamePort,
       configureModeler, configureMic, modelerFixtureUrl: runtime.modelerFixture?.url, catalog };
-    let failed = 0;
+    const failed = []; let passed = 0;
     for (const [name, fn] of scenarios.SCENARIOS.filter(([name]) => !args.scenarios?.length || args.scenarios.includes(name))) {
       if (runtime.stopping) break;
       console.log(`\n▸ ${name}`);
-      if (await dispatchScenario(name, fn, ctx)) failed += 1;
+      if (await dispatchScenario(name, fn, ctx)) failed.push(name); else passed++;
     }
 
     assertNotStopping(runtime);
     fs.writeFileSync(path.join(report.dir, 'chrome.log'), chromeLog.join(''));
     await session.drainConsole();
     fs.writeFileSync(path.join(report.dir, 'console.log'), (session.consoleLines || []).map((entry) => JSON.stringify(entry)).join('\n'));
-    const verdict = report.write({ url, fixture, daemonPort: daemon && daemon.port, failedScenarios: failed });
+    const verdict = report.write({ url, fixture, daemonPort: daemon && daemon.port, failedScenarios: failed.length, scenarios_passed: passed, scenarios_failed: failed.length, failed_scenarios: failed });
     console.log(`\n◀ web_gate: ${verdict.status}\n  artifacts: ${report.dir}`);
-    return verdict.status === 'PASS' && failed === 0 ? 0 : 1;
+    return verdict.status === 'PASS' && failed.length === 0 ? 0 : 1;
   } catch (e) {
     fs.writeFileSync(path.join(report.dir, 'chrome.log'), chromeLog.join(''));
     console.error(`\n◀ web_gate: FAIL — ${e && e.message}`);

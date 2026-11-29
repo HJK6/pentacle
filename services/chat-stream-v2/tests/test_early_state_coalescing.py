@@ -9,7 +9,7 @@ import logging
 from server import COALESCIBLE_BROADCAST_FRAME_TYPES, _conn_bucket, _encode_frame
 from test_slow_consumer_logging import _connection, _events, _until
 
-EARLY = {"session.inventory", "working.state", "hosts.stats"}
+EARLY = {"session.inventory", "working.state", "hosts.stats", "work_lanes.inventory"}
 
 
 def _episode():
@@ -68,7 +68,9 @@ async def _run(caplog):
         assert len(items) == 27
         state = daemon._connection_diagnostics[peer]
         coalesced = {t: state.traffic[t]["coalesced"] for t in sorted(EARLY)}
-        assert coalesced == {"session.inventory": 78, "working.state": 86, "hosts.stats": 13}
+        assert coalesced == {
+            "session.inventory": 78, "working.state": 86, "hosts.stats": 13, "work_lanes.inventory": 0,
+        }
         assert sum(state.queued.values()) == queue.qsize()
         assert all(state.queued[t] == n for t, n in Counter(_conn_bucket(t) for t, _ in items).items())
         assert daemon._client_last_sent_digest.get(peer, {}) == {}
@@ -124,6 +126,8 @@ def _state_frame(family, version, stream="fixture:s0"):
         frame["sessions"] = []
     elif family == "hosts.stats":
         frame["hosts"] = []
+    elif family == "work_lanes.inventory":
+        frame["lanes"] = []
     return frame
 
 
@@ -290,7 +294,7 @@ def test_append_only_bytes_and_latest_arrival_order_reach_writer(family):
             new = (family, _encode_frame(_state_frame(family, 2)))
             prefix = [old, first_chat, new, second_chat]
             append_only = []
-            for kind in ("chat.event", "notification", "completion.report", "work_lanes.inventory", "fixture.unknown"):
+            for kind in ("chat.event", "notification", "completion.report", "fixture.unknown"):
                 # Identical repeated bytes must survive independently, even if
                 # their families share the diagnostics 'other' bucket.
                 item = (kind, '{ "type": ' + json.dumps(kind) + ', "text": "雪" }')
@@ -463,7 +467,8 @@ def test_recorded_shape_diagnostics_agree_at_every_enqueue():
                         assert metrics["coalesced"] == enqueued[bucket] - state.queued[bucket]
             assert peak == 27 and state.high_since is None
             assert {family: state.traffic[family]["coalesced"] for family in EARLY} == {
-                "session.inventory": 78, "working.state": 86, "hosts.stats": 13}
+                "session.inventory": 78, "working.state": 86, "hosts.stats": 13, "work_lanes.inventory": 0,
+            }
             expected = list(queue._queue)
             peer.send_gate.set()
             await _until(lambda: len(peer.sent) == 29)
@@ -489,7 +494,7 @@ def test_compactor_task_accounting_balances_replacements_and_default_mode():
                 item = ("host.status", _encode_frame({"type": "host.status", "host": "fixture-host", "version": n}))
                 assert daemon._enqueue(peer, *item)
             assert daemon._evict_superseded_queue_frames(queue)
-            assert queue._unfinished_tasks == queue.qsize() == 4
+            assert queue._unfinished_tasks == queue.qsize() == len(EARLY) + 1
             while not queue.empty():
                 kind, _ = queue.get_nowait()
                 daemon._diag_removed(queue, kind)

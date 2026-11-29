@@ -59,6 +59,7 @@ export type TranscriptRenderOptions = {
   showDashboardLinks?: boolean;
   pictureCards?: boolean;
   allowQueuedSendNow?: boolean;
+  allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
 };
 
@@ -390,20 +391,22 @@ function renderChatBody(text: string, options: TranscriptRenderOptions = {}): st
 // operator's ask). Confirmed rows pass sendState undefined and render nothing.
 const ACTIONABLE_ASSISTANT_STATES = new Set(['waiting_for_operator', 'waiting_for_dependency', 'uncertain', 'failed', 'cancelled']);
 
-function renderUserSendStatus(sendState: PentacleSendState | 'sent', optimisticId?: string, streamId?: string, allowSendNow = false): string {
-  const label = sendState === 'indeterminate' ? 'Delivery uncertain' : sendState === 'sent' ? 'Sent' : sendState === 'queued'
+function renderUserSendStatus(sendState: PentacleSendState | 'sent' | 'approval-waiting', optimisticId?: string, streamId?: string, allowSendNow = false, allowDiscard = false): string {
+  const label = sendState === 'approval-waiting' ? 'Not delivered: approval prompt waiting' : sendState === 'indeterminate' ? 'sending…' : sendState === 'sent' ? 'Sent' : sendState === 'queued'
     ? 'Queued'
     : sendState === 'sending'
       ? 'sending…'
       : sendState === 'cancelled'
         ? 'Cancelled'
         : 'Failed to send';
-  const retry = (sendState === 'failed' || sendState === 'indeterminate') && optimisticId
-    ? `<button type="button" class="slot-chat-send-retry" data-optimistic-id="${escapeHtml(optimisticId)}">Retry</button>`
+  const retry = sendState === 'failed' && optimisticId
+    ? allowDiscard ? `<button type="button" class="slot-chat-send-retry" data-optimistic-id="${escapeHtml(optimisticId)}" aria-label="Retry sending"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button type="button" class="slot-chat-send-discard" data-optimistic-id="${escapeHtml(optimisticId)}" aria-label="Cancel and delete"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button>` : `<button type="button" class="slot-chat-send-retry" data-optimistic-id="${escapeHtml(optimisticId)}">Retry</button>`
     : '';
+  const discardWaiting = sendState === 'approval-waiting' && allowDiscard && optimisticId
+    ? `<button type="button" class="slot-chat-send-discard" data-optimistic-id="${escapeHtml(optimisticId)}" aria-label="Cancel and delete">×</button>` : '';
   const sendNow = sendState === 'queued' && allowSendNow && optimisticId && streamId
     ? `<button type="button" class="slot-chat-send-now" data-stream-id="${escapeHtml(streamId)}" data-optimistic-id="${escapeHtml(optimisticId)}">Send now</button>` : '';
-  return `<div class="slot-chat-send-status is-${sendState}">${label}${retry}${sendNow}</div>`;
+  return `<div class="slot-chat-send-status is-${sendState}">${label}${retry}${discardWaiting}${sendNow}</div>`;
 }
 
 type RenderAttachment = ChatAttachment & {
@@ -571,11 +574,12 @@ function renderTranscriptItemBodyHtml(
     // an ordinary bubble, exactly as before.
     const sendState = item.sendState;
     const rowClass = sendState ? ` is-${sendState}` : '';
-    const receipt = sendState === 'cancelled' || sendState === 'failed' || sendState === 'indeterminate'
+    const waiting = (item as PentacleTranscriptItem & { approvalPromptWaiting?: boolean }).approvalPromptWaiting === true;
+    const receipt = waiting ? 'approval-waiting' : sendState === 'cancelled' || sendState === 'failed' || sendState === 'indeterminate'
       ? sendState : item.providerQueued ? 'queued' : item.receiptCaption || (sendState === 'queued' ? 'sending' : sendState);
     const invalidVoiceAnswers = item.voiceAnswersInvalid === true && sendState === 'failed';
     const droppedVoiceAnswers = item.voiceAnswersStatus?.state === 'dropped';
-    const status = receipt && !invalidVoiceAnswers ? renderUserSendStatus(receipt, item.optimisticId, options.streamId, item.providerQueued === true && options.allowQueuedSendNow === true) : '';
+    const status = receipt && !invalidVoiceAnswers ? renderUserSendStatus(receipt, item.optimisticId, options.streamId, item.providerQueued === true && options.allowQueuedSendNow === true, options.allowFailedDiscard === true) : '';
     const plainVoice = invalidVoiceAnswers && item.optimisticId
       ? `<button type="button" data-question-voice-plain data-optimistic-id="${escapeHtml(item.optimisticId)}">Send as plain voice note</button>` : '';
     const voiceAnswersStatus = invalidVoiceAnswers || droppedVoiceAnswers
@@ -892,7 +896,7 @@ function gateKeyForStream(store: SubscribableStore | null, streamId: string | nu
     // status 'queued' (no content-version bump), so without it a queued→sending
     // transition would not repaint until the later dispatched status change.
     // provider_queued can land via the send bridge with no status change.
-    .map((id) => `${id}:${sends[id]?.status ?? ''}:${sends[id]?.turn_queued ? 'q' : ''}${sends[id]?.provider_queued ? 'p' : ''}`)
+    .map((id) => `${id}:${sends[id]?.status ?? ''}:${sends[id]?.turn_queued ? 'q' : ''}${sends[id]?.provider_queued ? 'p' : ''}${(sends[id] as { approval_prompt_waiting?: boolean })?.approval_prompt_waiting ? 'a' : ''}`)
     .join(',');
   return `${version}|${sig}`;
 }

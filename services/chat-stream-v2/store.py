@@ -1,7 +1,7 @@
 """store.py — the ONLY module that touches SQLite.
 
 Contract (v2_design.md module table):
-  owns: SQLite in one worker thread, WAL, write queue.
+  owns: SQLite writer and advisory reader workers, WAL, bounded queues.
   notes: **only** module touching the DB; the daemon's bounded retention job
          archives eligible history on a cadence so the hot set stays
          O(open).
@@ -24,9 +24,11 @@ stored). v2-only auxiliary tables are prefixed `v2_` and are invisible to v1.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from collections import deque
+from contextlib import asynccontextmanager, closing, suppress
 import copy
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 import hashlib
 import json
 import logging
@@ -42,7 +44,8 @@ import uuid
 from retention import (HistoryConnection, prepare_history_schema, history_query,
                        next_receipt_rowid, bind_history_archive, default_archive_path,
                        migrate_route_batch_archive, DELIVERY_PROOF_VALID,
-                       DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE)
+                       DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE, RetentionError,
+                       committed_history_binding, _history_identity_conflict)
 from send_metadata import normalize_send_meta
 from loop_watchdog import StoreProgress, request_timing
 import store_call_diag
@@ -118,6 +121,8 @@ from v2_runtime import iso_now, primary_assistant_name
 
 
 log = logging.getLogger("chat_streamd_v2.store")
+
+_WRITER_CACHE_KIB = 64 * 1024
 
 EVENT_PUSH_TARGET_SHA_KEY = "event_push.target_sha"
 EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY = "event_push.target_sha.previous"
@@ -1281,6 +1286,7 @@ SCHEDULE_DDL = (
 
 #: v1 `STREAM_TOKEN_HASH_VERSION`. grant_token persists only the hash.
 STREAM_TOKEN_HASH_VERSION = "sha256:v1"
+SELF_CLOSE_INTENT_PREFIX = "self_close_intent:"
 
 # v2-only. Durable spawn outcome so `await_spawn` answers from the store and is
 # never indeterminate once the row exists (design § spawn / B9).
@@ -1574,8 +1580,32 @@ def _iso_epoch(value: object) -> float | None:
 from store_voice_operations import VoiceOperationsStoreMixin, DDL as VOICE_OPERATIONS_DDL
 
 
+class StoreReadBusy(RuntimeError):
+    """The reader already has four waiting calls."""
+
+
+class _StoreReadExpired(TimeoutError):
+    """An unscoped history callback expired before its writer turn."""
+
+
+def _materialize_history_result(result):
+    if isinstance(result, sqlite3.Cursor):
+        with closing(result):
+            return result.fetchall()
+    return result
+
+
+class _StoreReader:
+    def __init__(self, worker, window_origin):
+        self.diag = store_call_diag.StoreCallDiag(
+            summary_label="store_read_top", flush_send=False, worker=worker, window_origin=window_origin)
+        self.queue = deque()
+        self.thread = None
+        self.active = False
+
+
 class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStoreMixin, WorkLaneEpisodesStoreMixin, VoiceOperationsStoreMixin, WorkIndexStoreMixin, store_attachments.AttachmentStoreMixin, _WorkLanesStoreMixin, _ExternalWorkStoreMixin, QaStoreMixin, store_usage.UsageStoreMixin, ExchangeStoreMixin, AssistantBindingStoreMixin, _RoutingStoreMixin, _SpecPersistenceMixin, _WatchWakeStoreMixin, VoiceAnswersStoreMixin):
-    """SQLite owned by exactly one worker thread; async callers use await."""
+    """Worker-owned SQLite connections; async callers use await."""
 
     def __init__(self, path: str = ":memory:", *, max_pending: int = 10_000,
                  archive_path: str | None = None, daemon_start: bool = False) -> None:
@@ -1612,7 +1642,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # without limit. Past the cap `submit` fails fast rather than growing.
         self._queue: queue.Queue[tuple | None] = queue.Queue(maxsize=max_pending)
         self.progress = StoreProgress()
-        self.call_diag = store_call_diag.StoreCallDiag()
+        window_origin = time.monotonic()
+        self.call_diag = store_call_diag.StoreCallDiag(window_origin=window_origin)
         self._caller_store_classes = frozenset(cls.__name__ for cls in type(self).__mro__)
         self._thread: threading.Thread | None = None
         # Serializes the start/stop transition against `submit` so no callable is
@@ -1621,6 +1652,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._lock = threading.Lock()
         self._closing = False
         self._ready = threading.Event()
+        self._shareable = path not in (":memory:", "")
+        self._read_ready = threading.Condition(self._lock)
+        self._advisory = _StoreReader("advisory", window_origin)
+        self._history = _StoreReader("history", window_origin)
+        self.read_diag, self.history_read_diag = self._advisory.diag, self._history.diag
+        self._history_binding = None
         self._start_error: BaseException | None = None
         self._columns: set[str] = set()
         # Written and read on the store thread after the composite projection
@@ -1676,7 +1713,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if self._closing:
                     raise RuntimeError("store is still stopping: its worker still owns the database")
             else:
+                for reader in (self._advisory, self._history):
+                    if reader.thread is not None and reader.thread.is_alive():
+                        raise RuntimeError("store is still stopping: its reader still owns a connection")
+                    reader.thread = None
                 self._closing = False
+                self._history_binding = None
                 self._ready.clear()
                 self._start_error = None
                 thread = self._thread = threading.Thread(target=self._run, name="store", daemon=True)
@@ -1695,7 +1737,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     def stop(self, timeout: float = 5.0) -> bool:
         """Stop the worker, waiting at most `timeout` s in total (one deadline
         for the transition lock, the stop signal and the join; 0 = signal
-        only). Queued callables still run before the worker exits.
+        only). Queued writes drain. The in-flight read finishes and waiting reads fail.
 
         Returns True once the worker has exited: connection closed and queued
         callers resolved. False means the deadline expired while it still runs
@@ -1712,6 +1754,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return False
         try:
             thread = self._thread
+            workers = [thread, self._advisory.thread, self._history.thread]
             if thread is None:
                 return True
             if not self._closing:
@@ -1724,17 +1767,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         self._queue.put_nowait(None)
                 except queue.Full:
                     pass
+            self._read_ready.notify_all()
         finally:
             self._lock.release()
-        if thread is not threading.current_thread():
-            thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        if thread.is_alive():
+        for worker in workers:
+            if worker is not None and worker is not threading.current_thread():
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(worker is not None and worker.is_alive() for worker in workers):
             log.warning("store stop deadline (%.2fs) expired; worker still owns the database, still stopping", timeout)
             return False
         if self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             try:
                 if self._thread is thread:
                     self._thread = None
+                    self._advisory.thread = self._history.thread = None
                     self._closing = False
             finally:
                 self._lock.release()
@@ -1775,6 +1821,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # ATTACH for configured retention archives. Memory stores stay local.
             from pathlib import Path
             database = self._path if self._path in (':memory:', '') else Path(self._path).absolute().as_uri()
+            self._database = database
             conn = sqlite3.connect(database, uri=True, factory=HistoryConnection)
             conn.row_factory = sqlite3.Row
             # A fresh connection gets a fresh delivery parse memo, bound to the
@@ -1791,6 +1838,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone() is None
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(f"PRAGMA cache_size=-{_WRITER_CACHE_KIB}")
             conn.execute("BEGIN")
             conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
             conn.execute(SESSIONS_DDL)
@@ -2099,6 +2147,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
             from tell_proof import DeliveryLookup
             conn.delivery_lookup = DeliveryLookup(conn)
+            if self._shareable:
+                with suppress(RetentionError, sqlite3.Error):
+                    self._history_binding = committed_history_binding(conn, validate=conn.history_binding is None)
         except BaseException as exc:
             # Callers may have queued work while initialization ran; it will
             # never run, so close admission and fail it before reporting.
@@ -2129,12 +2180,24 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 else:
                     outcome, failed = result, False
                 finally:
+                    if conn.history_binding is not self._history_binding and not conn.in_transaction:
+                        with suppress(sqlite3.Error):
+                            binding = committed_history_binding(conn)
+                            self._history_binding = conn.history_binding = binding or self._history_binding
                     finished = time.monotonic()
                     self.progress.finish()
-                if timing is not None:
-                    loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                expired = failed and isinstance(outcome, _StoreReadExpired)
+                if expired:
+                    self.call_diag.expired += 1
+                elif timing is not None:
+                    if timing.owner is None:
+                        loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                    else:
+                        # Carry the stamps with this result until its caller resumes.
+                        fut.store_timestamps = (queued, started, finished)
                 loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
-                self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
+                if not expired:
+                    self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
                 # A stop that found the queue full queued no sentinel; once
                 # closing, exit when the queue drains. Checked under the lock so
                 # a concurrent stop's sentinel is either queued or not needed.
@@ -2147,6 +2210,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # queued after the drain below, so a restart never inherits one.
             with self._lock:
                 self._closing = True
+                self._read_ready.notify_all()
             try:
                 conn.close()
             finally:
@@ -2156,7 +2220,115 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # must never be left pending.
                 self._fail_pending("store stopped before this callable ran")
 
+    def _run_reads(self, reader: _StoreReader) -> None:
+        # The writer publishes its database URI and initializes WAL and schema first.
+        self._ready.wait()
+        conn = None
+        history = reader is self._history
+        try:
+            while True:
+                with self._read_ready:
+                    reader.active = False
+                    self._read_ready.wait_for(lambda: reader.queue or self._closing)
+                    if not reader.queue:
+                        return
+                    fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
+                    reader.active = True
+                    is_closing = self._closing
+                started = time.monotonic()
+                if fut.cancelled() or (deadline is not None and started >= deadline):
+                    reader.diag.expired += 1
+                    complete, outcome = _set_exception, TimeoutError("store read expired before execution")
+                elif is_closing:
+                    complete, outcome = _set_exception, RuntimeError("store stopped before this read ran")
+                else:
+                    try:
+                        if conn is None:
+                            conn = sqlite3.connect(self._database + "?mode=ro", uri=True, factory=HistoryConnection)
+                            try:
+                                conn.row_factory = sqlite3.Row
+                                conn.execute("PRAGMA query_only=1")
+                                if history:
+                                    from tell_proof import TellDeliveryParseCache
+                                    conn.history_reader = True
+                                    conn.delivery_parse_cache = TellDeliveryParseCache()
+                                    conn.create_function("history_identity_conflict", 0, _history_identity_conflict)
+                            except BaseException:
+                                conn.close()
+                                conn = None
+                                raise
+                        with conn:
+                            conn.lifecycle_front_desk = self.lifecycle_front_desk
+                            if history:
+                                conn.begin_history_read(self._history_binding)
+                            else:
+                                conn.execute("BEGIN")
+                            outcome = fn(conn)
+                            if history:
+                                outcome = _materialize_history_result(outcome)
+                    except BaseException as exc:
+                        complete, outcome = _set_exception, exc
+                    else:
+                        complete = _set_result
+                    finished = time.monotonic()
+                    reader.diag.record(name, quiet, loop, queued, started, finished, caller)
+                    if timing is not None:
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(timing.add, queued, started, finished)
+                # A caller can cancel its future and close its loop mid-read.
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(complete, fut, outcome)
+        finally:
+            if conn is not None:
+                conn.close()
+
     # -- async API ---------------------------------------------------------
+
+    async def read(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Run an advisory main-database read and return materialized results."""
+        return await self._read(self._advisory, fn, deadline=None)
+
+    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
+        """Run a materialized history callback with an optional monotonic deadline at dequeue."""
+        if host_transfer.actor_context.get() is not None:
+            return await self.submit(fn)
+        if self._history_binding is None:
+            task = asyncio.current_task()
+            cancellations = task.cancelling() if task is not None else 0
+
+            @wraps(fn)
+            def checked(conn):
+                # Count cancellation requests since admission, even before the await resumes.
+                if ((task is not None and task.cancelling() > cancellations)
+                        or (deadline is not None and time.monotonic() >= deadline)):
+                    raise _StoreReadExpired("store read expired before execution")
+                return _materialize_history_result(fn(conn))
+
+            return await self.submit(checked)
+        return await self._read(self._history, fn, deadline=deadline)
+
+    async def _read(self, reader, fn, *, deadline):
+        if not self._shareable or host_transfer.actor_context.get() is not None:
+            return await self.submit(fn)
+        name, quiet = store_call_diag.admit(fn)
+        caller = store_call_diag.capture_caller(self._caller_store_classes)
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        with self._read_ready:
+            if self._thread is None or self._closing:
+                raise RuntimeError("store is not running")
+            # Reserve the head for execution even before an idle worker pops it.
+            if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
+                raise StoreReadBusy("store reader queue is full")
+            if reader.thread is None:
+                thread = threading.Thread(target=self._run_reads, args=(reader,),
+                                          name=f"store-{reader.diag.worker}", daemon=True)
+                thread.start()
+                reader.thread = thread
+            timing = request_timing.get() if reader is self._history else None
+            reader.queue.append((fn, fut, loop, time.monotonic(), name, quiet, caller, deadline, timing))
+            self._read_ready.notify_all()
+        return await fut
 
     async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False) -> Any:
         """Run `fn(conn)` on the store thread; await its result.
@@ -2178,6 +2350,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return operation(conn)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
+        timing = request_timing.get()
+        if timing is not None and timing.owner is not None and timing.owner is not asyncio.current_task():
+            timing = None
         with self._lock:
             if self._thread is None or self._closing:
                 # Nothing will ever drain this future, so it would hang for the
@@ -2189,12 +2364,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # Never block the event loop: past the cap fail fast rather than
                 # wait for the worker to drain (QA #8).
                 self.progress.enqueue(self._queue.put_nowait,
-                                      (fn, fut, loop, time.monotonic(), request_timing.get(), name, quiet, caller))
+                                      (fn, fut, loop, time.monotonic(), timing, name, quiet, caller))
             except queue.Full as exc:
                 raise RuntimeError("store overloaded: pending write queue is full") from exc
-        if settle_on_cancel:
-            return await attachment_locks.settle_future(fut)
-        return await fut
+        try:
+            if settle_on_cancel:
+                return await attachment_locks.settle_future(fut)
+            return await fut
+        finally:
+            if timing is not None and timing.owner is not None and fut.done() and not fut.cancelled():
+                stamps = getattr(fut, "store_timestamps", None)
+                if stamps is not None:
+                    timing.add(*stamps)
+                    timing.resume_s += time.monotonic() - stamps[2]
 
     async def transfer_authority_state(self, stream_id, generation):
         return await self.submit(lambda conn: host_transfer.authority_state(conn, stream_id, generation))
@@ -2242,6 +2424,33 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return None if row is None else row[0]
 
         return await self.submit(_op)
+
+    async def self_close_intents(self) -> list[tuple[str, str]]:
+        return await self.submit(lambda conn: [tuple(row) for row in conn.execute(
+            "SELECT k, v FROM kv WHERE k GLOB ?", (SELF_CLOSE_INTENT_PREFIX + "*",),
+        )])
+
+    async def settle_self_close_intent(
+        self, key: str, value: str, *, refusal: str | None = None,
+    ) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with conn:
+                deleted = conn.execute("DELETE FROM kv WHERE k=? AND v=?", (key, value))
+                if not deleted.rowcount or refusal is None:
+                    return
+                stream_id, generation = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))
+                row = host_transfer._seat_conn(conn, stream_id)
+                if row and row["status"] == "open" and row["session_generation"] == generation:
+                    host, name = stream_id.split(":", 1)
+                    _insert_close_audit(conn, _close_audit_payload(
+                        host=host, session_name=name, close_kind="session_close",
+                        disposition="refused", reason=refusal, attribution={
+                            "actor_kind": "self", "closed_by": stream_id, "auth_kind": "token_verified",
+                            "request_id": json.loads(value)["request_id"], "defer_if_working": True,
+                        },
+                    ))
+
+        await self.submit(op)
 
     async def configure_assistant_mirror(
         self, *, composite_stream_id: str, source_stream_id: str,
@@ -2978,6 +3187,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         "pane_pid": str(reservation.get("pane_pid") or ""),
                         "pane_started_at": str(reservation.get("pane_started_at") or ""),
                         "generation": generation,
+                        **({"birth": intent["pane_birth"]} if "pane_birth" in intent else {}),
                         **({"cursor": dict(observer["cursor"])} if cols.get("provider") == "cursor"
                            and isinstance(observer.get("cursor"), dict) else {}),
                     }
@@ -3010,6 +3220,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         key: observer.get(key, "")
                         for key in ("executable", "pane_pid", "pane_started_at")
                     } | {"generation": generation} | (
+                        {"birth": observer["birth"]} if "birth" in observer else {}) | (
                         {"cursor": dict(observer["cursor"])} if cols.get("provider") == "cursor"
                         and isinstance(observer.get("cursor"), dict) else {})
                     cols["observer_binding"]["pane_pid"] = str(
@@ -4840,21 +5051,36 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def commit_tmux_created_fenced(
         self, host: str, session_name: str, *,
         request_id: str, nonce: str | None = None,
-        pane_pid: str = "", pane_started_at: str = "",
+        pane_pid: str = "", pane_started_at: str = "", pane_birth: list | None = None,
     ) -> bool:
         """Bind only the owning request and creation nonce, unless cancellation won.
 
         Absence or a replaced reservation always fails closed. The same CAS is
         used by normal creation and restart adoption before admitting a seat."""
         def _op(conn: sqlite3.Connection) -> bool:
-            if not _spawn_reservation(conn, host, session_name, request_id, nonce):
+            nonlocal pane_birth
+            reservation = _spawn_reservation(conn, host, session_name, request_id, nonce)
+            if not reservation:
                 return False
+            try:
+                intent = json.loads(reservation.get("payload") or "{}")
+            except ValueError:
+                intent = None
+            if not isinstance(intent, dict):  # bind as main does; adoption refuses the intent
+                log.warning("spawn pane binding keeps payload: reason=unreadable_intent")
+                intent, pane_birth = {}, None
+            if pane_birth is not None:
+                intent["pane_birth"] = pane_birth
+            elif "pane_birth" in intent and pane_pid and pane_pid != reservation.get("pane_pid"):
+                log.warning("spawn pane binding refused: reason=missing_birth_for_replacement")
+                return False  # do not downgrade a proven reservation to text-only
             conn.execute(
                 "UPDATE v2_stream_reservations "
-                "SET tmux_created=1, "
+                "SET tmux_created=1, " + ("payload=?, " if pane_birth is not None else "") +
                 "    pane_pid=COALESCE(?, pane_pid), "
                 "    pane_started_at=COALESCE(?, pane_started_at) "
                 "WHERE host=? AND session_name=?",
+                ((json.dumps(intent),) if pane_birth is not None else ()) +
                 (pane_pid or None, pane_started_at or None, host, session_name),
             )
             conn.commit()
@@ -6313,6 +6539,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 raise
 
         inserted, committed_at = await self.submit(_op)
+        # Count committed sequences before post-commit proof reconciliation.
+        timing = request_timing.get()
+        if timing is not None and timing.owner is not None and timing.owner is asyncio.current_task():
+            timing.events_appended += sum(isinstance(result, int) for result in inserted or ())
         if inserted is not None:
             for entry, result in zip(entries, inserted):
                 if result is not ENTRY_DROPPED:
@@ -7017,6 +7247,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.rollback()
                 raise
         event_id = await self.submit(transaction)
+        timing = request_timing.get()
+        if (event_id is not None and timing is not None
+                and timing.owner is not None and timing.owner is asyncio.current_task()):
+            timing.events_appended += 1
         await self._reconcile_ingested_tell(event)
         return event_id
 
@@ -7031,8 +7265,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
         def bind_send_occurrence(conn):
-            if not isinstance(wire, str):
-                return
             for payload, row in send_proofs(conn, target, wire):
                 if payload["delivery"].get("proof_event_id") is not None:
                     continue
@@ -7049,7 +7281,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     attempts=row["attempts"], created_at=iso_now(), from_stream_id=row["from_stream_id"],
                     actor_stream_id=row["actor_stream_id"], actor_trusted=bool(row["actor_trusted"]),
                     meta_json=json.dumps(meta, separators=(",", ":")))
-        await self.submit(bind_send_occurrence)
+        if isinstance(wire, str):
+            await self.submit(bind_send_occurrence)
         raw = event.get("raw")
         tell_id = raw.get("tell_id") if event.get("kind") == "TELL" and isinstance(raw, dict) else None
         if (not isinstance(tell_id, str) or not tell_id) and event.get("kind") == "USER":
@@ -7151,6 +7384,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         limit: int,
         generation: str | None = None,
         after_daemon_seq: int | None = None,
+        history: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch one newest-first cursor page, returned oldest-first.
 
@@ -7163,14 +7397,62 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         The connection keeps its delivery lookup across unrelated local writes.
         A caller's outer transaction always gets a private lookup instead.
         """
-        if not stream_id or limit <= 0:
+        read = self._session_event_page_reader(
+            stream_id, before_daemon_seq=before_daemon_seq, limit=limit,
+            generation=generation, after_daemon_seq=after_daemon_seq,
+        )
+        if read is None:
             return []
+
+        def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            shared = not conn.in_transaction
+            conn.execute("SAVEPOINT session_history_snapshot")
+            try:
+                newest_first = read(conn)
+                if newest_first is None:
+                    return []
+                if conn.history_reader:
+                    from tell_proof import ProjectionDeliveries, ProjectionReuse
+                    version = conn.execute("PRAGMA main.data_version").fetchone()[0]
+                    if getattr(conn, "projection_version", None) != version:
+                        conn.projection_deliveries = ProjectionDeliveries()
+                        conn.projection_version = version
+                    deliveries = conn.projection_deliveries
+                    deliveries.reuse = deliveries.reuse or ProjectionReuse()
+                    deliveries.reuse.enable_dispatch()
+                    deliveries.reuse.enable_exact_anchors()
+                else:
+                    deliveries = self._history_deliveries(conn, shared)
+                try:
+                    return list(reversed(_project_session_events_conn(
+                        conn, newest_first, deliveries=deliveries)))
+                finally:
+                    deliveries.reuse = None
+            finally:
+                conn.execute("RELEASE session_history_snapshot")
+
+        if history:
+            snapshot.__qualname__ = store_call_diag.WIRE_HISTORY_PAGE
+            return await self.read_history(snapshot)
+        return await self.submit(snapshot)
+
+    def _session_event_page_reader(
+        self,
+        stream_id: str,
+        *,
+        before_daemon_seq: int | None,
+        limit: int,
+        generation: str | None,
+        after_daemon_seq: int | None,
+    ) -> Callable[[sqlite3.Connection], list[dict[str, Any]] | None] | None:
+        if not stream_id or limit <= 0:
+            return None
 
         host, separator, session_name = str(stream_id or "").partition(":")
         if not separator or not host or not session_name:
-            return []
+            return None
 
-        def _op(conn: sqlite3.Connection, shared: bool) -> list[dict[str, Any]]:
+        def read(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
             where = "t.stream_id = ? AND t.session_created_at = s.created_at"
             params: list[Any] = [host, session_name, stream_id]
             if generation is not None:
@@ -7181,7 +7463,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     (host, session_name, generation),
                 ).fetchone()
                 if proof is None:
-                    return []
+                    return None
                 where = "t.stream_id = ? AND t.session_created_at = ?"
                 params = [stream_id, proof[0]]
             if before_daemon_seq is not None:
@@ -7215,19 +7497,45 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     # value here as on its live broadcast (append_session_event).
                     event["daemon_seq"] = int(row["event_id"])
                     newest_first.append(event)
-            deliveries = self._history_deliveries(conn, shared)
-            try:
-                return list(reversed(_project_session_events_conn(
-                    conn, newest_first, deliveries=deliveries)))
-            finally:
-                deliveries.reuse = None
+            return newest_first
+
+        return read
+
+    async def fetch_session_event_tail_for_proof(
+        self, stream_id: str, *, after_daemon_seq: int, limit: int, generation: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read bounded proof rows in the current or requested lifecycle."""
+        from tell_proof import delivery_wire, input_origin
+
+        read = self._session_event_page_reader(
+            stream_id, before_daemon_seq=None, limit=limit, generation=generation,
+            after_daemon_seq=after_daemon_seq,
+        )
+        if read is None:
+            return []
 
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
+            deliveries = None
             conn.execute("SAVEPOINT session_history_snapshot")
             try:
-                return _op(conn, shared)
+                events = []
+                for row in read(conn) or []:
+                    event = _strip_reserved_daemon_notice(row)
+                    if event.get("kind") == "TELL":
+                        # History uses the full wire for non-peer native TELLs.
+                        wire = delivery_wire(event)
+                        if wire != event.get("text"):
+                            if deliveries is None:
+                                deliveries = self._history_deliveries(conn, shared)
+                            origin = input_origin(conn, event, event["daemon_seq"], deliveries=deliveries)
+                            if origin["kind"] != "peer":
+                                event["text"] = wire
+                    events.append(event)
+                return list(reversed(events))
             finally:
+                if deliveries is not None:
+                    deliveries.reuse = None
                 conn.execute("RELEASE session_history_snapshot")
 
         return await self.submit(snapshot)
@@ -7372,7 +7680,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def rebind_observer_pane(
         self, stream_id: str, *, generation: str, pane_pid: str,
-        pane_started_at: str, expected: dict[str, Any],
+        pane_started_at: str, expected: dict[str, Any], pane_birth: list | None = None,
     ) -> dict[str, Any] | None:
         """Retarget a PROVEN binding's stale pane PID/start to the in-place
         replacement process within the SAME generation, keeping every other
@@ -7402,9 +7710,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return None
             if not isinstance(binding.get("transcript"), dict):
                 return None
-            if binding.get("pane_pid") == pane_pid and canonical_start(binding.get("pane_started_at")) == pane_started_at:
+            if binding.get("pane_pid") == pane_pid and (binding.get("birth") == pane_birth
+                    if pane_birth is not None else canonical_start(binding.get("pane_started_at")) == pane_started_at):
                 return None
             updated = {**binding, "pane_pid": pane_pid, "pane_started_at": pane_started_at}
+            if pane_birth is not None:
+                updated["birth"] = pane_birth
             conn.execute("UPDATE sessions SET observer_binding=? WHERE host=? AND session_name=?",
                          (json.dumps(updated, separators=(",", ":")), host, name))
             conn.commit()

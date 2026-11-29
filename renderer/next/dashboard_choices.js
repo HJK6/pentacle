@@ -1,0 +1,13 @@
+'use strict';
+
+const { PHONE_WIDTH } = require('./layout');
+
+function dashboardChoices(width, visibleSlot) {
+  return [
+    { name: 'Design', active: visibleSlot?.startsWith('design:') ?? false },
+    { name: 'Forge', active: visibleSlot?.startsWith('forge:') ?? false },
+    ...(width >= PHONE_WIDTH ? [{ name: 'Melody', active: visibleSlot === 'melody' }] : []),
+  ];
+}
+
+module.exports = { dashboardChoices };

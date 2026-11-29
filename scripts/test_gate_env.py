@@ -28,6 +28,9 @@ sys.path.insert(0, str(HERE / "lib"))
 _spec = importlib.util.spec_from_file_location("gate_env", HERE / "gate_env.py")
 ge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ge)
+_web_spec = importlib.util.spec_from_file_location('gate_web', HERE / 'gate_web.py')
+gw = importlib.util.module_from_spec(_web_spec)
+_web_spec.loader.exec_module(gw)
 ga = ge.ga
 REAL_CONFIG = json.loads((HERE / "gate-env.json").read_text())
 
@@ -529,6 +532,36 @@ class PreparedCache(Tmp):
 
 
 class Classification(Tmp):
+    def test_web_scenario_verdict_read(self):
+        self.assertEqual(gw.read_scenario_results(None), {})
+        verdict = self.tmp / 'run/web_gate/verdict.json'
+        verdict.parent.mkdir(parents=True)
+        verdict.write_text('{')
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        verdict.write_text('[]')
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        verdict.unlink()
+        self.assertEqual(gw.read_scenario_results(self.tmp), {})
+        results = {'scenarios_passed': 3, 'scenarios_failed': 1, 'failed_scenarios': ['first']}
+        verdict.write_text(json.dumps(dict(results, status='FAIL')))
+        self.assertEqual(gw.read_scenario_results(self.tmp), results)
+
+    def test_web_scenario_outcomes(self):
+        summary = self.tmp / 'web.json'
+        results = {'scenarios_passed': 3, 'scenarios_failed': 2, 'failed_scenarios': ['first', 'second']}
+        summary.write_text(json.dumps({'phases': [dict(name='browser', returncode=1, **results)]}))
+        outcome, failure, secondary = ge.classify_web(summary, 1, False)
+        self.assertEqual((outcome, failure), ('product_failure', {'stage': 'subject', 'code': 'test_failures'}))
+        for key, value in results.items():
+            self.assertEqual(secondary[key], value)
+        for extra in ({}, {'scenarios_passed': 1, 'scenarios_failed': 0, 'failed_scenarios': []}):
+            summary.write_text(json.dumps({'phases': [dict(name='browser', returncode=1, **extra)]}))
+            self.assertEqual(ge.classify_web(summary, 1, False)[:2],
+                             ('harness_failure', {'stage': 'subject', 'code': 'web_gate_failed'}))
+        summary.write_text(json.dumps({'phases': [{'name': 'browser', 'returncode': 0},
+                                                   {'name': 'interrupt', 'returncode': 0}]}))
+        self.assertEqual(ge.classify_web(summary, 0, False), ('pass', None, {'phases': 2}))
+
     def evidence(self, tier):
         path = self.tmp / "e.json"
         path.write_text(json.dumps({"tiers": [tier]}))
@@ -1454,7 +1487,7 @@ raise SystemExit(int(red))
 
 class ScratchRetention(Tmp):
     """Drive the real main/finally with isolated process/preflight counterparts."""
-    def run_case(self, mode, outcome="product_failure", target="v2-pytest", instruction=None):
+    def run_case(self, mode, outcome="product_failure", target="v2-pytest", instruction=None, witness=None):
         co = self.tmp / "co"
         service = co / "services/chat-stream-v2"
         (service / "tests").mkdir(parents=True)
@@ -1516,6 +1549,7 @@ class ScratchRetention(Tmp):
         if target == "v2-pytest": argv += ["--select", "tests/test_x.py"]
         if target == "cli-pytest": argv += ["--select", "tests"]
         if instruction is not None: argv += ["--pass-env", ge.ENV_NAME]
+        if witness is not None: argv.append(witness)
         with mock.patch.multiple(ge, **patches), mock.patch.object(ge.subprocess, "Popen", return_value=Process()):
             code = ge.main(argv)
         attempts = ga.build_index(evidence)["attempts"]
@@ -1525,6 +1559,18 @@ class ScratchRetention(Tmp):
         self.assertEqual([e["state"] for e in events], ["started", "prepared", "subject_started", "terminal"], msg=json.dumps(events[-1], sort_keys=True))
         self.assertEqual(len([e for e in events if e["state"] == "terminal"]), 1)
         return code, attempt, events[-1], home.parent, tmp, basetemp
+
+    def test_witness_report_only_preserves_subject_result(self):
+        summary = self.tmp / "summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+                mock.patch.object(ge.audit, "mapping", side_effect=ValueError("synthetic witness failure")):
+            code, attempt, terminal, *_ = self.run_case("clean", outcome="pass", witness="--witness-report-only")
+        self.assertEqual(code, 0)
+        self.assertEqual(attempt["primary_outcome"], "pass")
+        mode = "census" if sys.platform.startswith("linux") else "pth-only"
+        self.assertEqual(terminal["secondary"]["import_audit"]["status"], "fail")
+        self.assertEqual(terminal["secondary"]["import_audit"]["mode"], mode)
+        self.assertIn("Import witness (" + mode + "): **fail**", summary.read_text())
 
     def test_ordinary_cli_without_declared_input_retains_existing_entry(self):
         with mock.patch.object(ge, "instruction_snapshot", side_effect=AssertionError("undeclared input was inspected")):

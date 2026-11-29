@@ -293,6 +293,18 @@ class SessionReconciler:
                 self._offline_episodes.pop(host, None)
 
         await self._sweep_self_close_backlog(all_open_rows, counters)
+        retry_self_close = getattr(self.sessions, "retry_self_close_intent", None)
+        if retry_self_close is not None:
+            try:
+                intents = await self.store.self_close_intents()
+            except Exception:
+                log.exception("deferred self-close intent scan failed")
+                intents = ()
+            for key, value in intents:
+                try:
+                    await retry_self_close(key, value)
+                except Exception:
+                    log.exception("deferred self-close intent retry failed")
         await self._reconcile_closed_survivors(counters)
         counters["row_closed_tree_alive"] = await self._closed_tree_alive_count()
         return counters

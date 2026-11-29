@@ -1,0 +1,192 @@
+"""Exercise bundle admission and the peer's real lock through a fake SSH transport."""
+import importlib.util
+import io
+import shlex
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SERVICE = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("gate_peer", SERVICE / "tools/gate_peer.py")
+peer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(peer)
+
+
+@pytest.fixture
+def candidate(tmp_path, monkeypatch):
+    repo = tmp_path / "source"
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x",
+                    "commit", "--allow-empty", "-m", "initial"], check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    bundle = tmp_path / "candidate.bundle"
+    subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD"],
+                   check=True, capture_output=True)
+    machine = SimpleNamespace(name="x", ssh_target="x")
+    monkeypatch.setattr(peer.machines, "load_machines", lambda: (machine,))
+    monkeypatch.setattr(peer.subprocess, "check_output", lambda *args, **kwargs: str(repo))
+    return ["--peer", "x", "--tier", "contract", "--bundle", str(bundle), "--commit", sha,
+            "--venv", "/missing", "--evidence-dir", str(tmp_path / "evidence")]
+
+
+def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False):
+    def command(_target, remote, **_kwargs):
+        parts = shlex.split(remote)
+        code = parts[2].replace('Path("/tmp")', f'Path({str(tmp_path)!r})')
+        code = code.replace('dir="/tmp"', f'dir={str(tmp_path)!r}')
+        if takeover:
+            code = code.replace('(lock / "owner").write_text(run_id)',
+                                '(lock / "owner").write_text(run_id)\n    (lock / "owner").write_text("other")')
+        if mismatch:
+            code = code.replace('path = (repo / selected).resolve()',
+                                'commit = "0" * 40\n            path = (repo / selected).resolve()')
+        return [sys.executable, "-c", code, *parts[3:]]
+
+    monkeypatch.setattr(peer.machines, "ssh_command", command)
+
+
+def test_bundle_missing_commit_refuses_before_ssh(candidate, monkeypatch, capsys):
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: pytest.fail("unexpected SSH"))
+    candidate[candidate.index("--commit") + 1] = "a" * 40
+    assert peer.main(candidate) != 0
+    assert "commit" in capsys.readouterr().err.lower()
+
+
+def test_busy_preserves_other_owners_lock(candidate, monkeypatch, tmp_path, capsys):
+    lock = tmp_path / "pentacle-peer-gate.lock"
+    lock.mkdir()
+    (lock / "owner").write_text("other")
+    fake_ssh(monkeypatch, tmp_path)
+    assert peer.main(candidate) == 73
+    assert "busy" in capsys.readouterr().err.lower()
+    assert (lock / "owner").read_text() == "other"
+
+
+def test_remote_failure_removes_owned_lock(candidate, monkeypatch, tmp_path, capsys):
+    fake_ssh(monkeypatch, tmp_path)
+    assert peer.main(candidate) != 0
+    output = capsys.readouterr()
+    assert "pass" not in output.out.lower()
+    assert "failure" in output.err.lower()
+    assert not (tmp_path / "pentacle-peer-gate.lock").exists()
+
+
+def test_remote_failure_preserves_changed_owner(candidate, monkeypatch, tmp_path):
+    fake_ssh(monkeypatch, tmp_path, takeover=True)
+    assert peer.main(candidate) != 0
+    assert (tmp_path / "pentacle-peer-gate.lock" / "owner").read_text() == "other"
+
+
+def test_closed_environment_discards_ambient(monkeypatch, tmp_path):
+    monkeypatch.setenv("PENTACLE_UNRELATED", "secret")
+    monkeypatch.setenv("TMUX", "ambient")
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / "scripts").symlink_to(peer.ROOT / "scripts", target_is_directory=True)
+    env = peer.closed_env(tmp_path, tmp_path / "venv")
+    assert "TMUX" not in env
+    assert "PENTACLE_UNRELATED" not in env
+    assert env["HOME"] == str(tmp_path / "home")
+    assert env["TMPDIR"] == str(tmp_path / "tmp")
+
+
+def test_worker_limit_refuses_before_ssh(candidate, monkeypatch, capsys):
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: pytest.fail("unexpected SSH"))
+    with pytest.raises(SystemExit) as exc:
+        peer.main([*candidate, "--workers", "5"])
+    assert exc.value.code != 0
+    assert "worker" in capsys.readouterr().err.lower()
+
+
+def test_file_path_outside_service_refused(candidate, monkeypatch, capsys):
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: pytest.fail("unexpected SSH"))
+    candidate[candidate.index("--tier") + 1] = "file"
+    assert peer.main([*candidate, "--path", "tests/x.py"]) != 0
+    assert "path" in capsys.readouterr().err.lower()
+
+
+def test_path_requires_file_tier(candidate, monkeypatch, capsys):
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: pytest.fail("unexpected SSH"))
+    assert peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"]) != 0
+    assert "path" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.parametrize("mode", ["success", "no_junit", "mismatch", "tool_bin", "missing_tool_bin"])
+def test_file_tier_runs_selected_file_and_returns_evidence(candidate, monkeypatch, tmp_path, capsys, mode):
+    repo = tmp_path / "source"
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    (scripts / "gate_env.py").write_text('''
+def load_config():
+    return {"profiles": {"pentacle": {"targets": {"v2-pytest": {}}}},
+            "search_path": {"darwin": [], "linux": []}, "system_path": []}
+def build_env(config, profile, target, **kw):
+    return {"PENTACLE_GATE_EVIDENCE_DIR": str(kw["evidence"]), "TMPDIR": str(kw["tmp"]), "PATH": ":".join(str(__import__("pathlib").Path(v["path"]).parent) for v in kw["toolchain"].values()), **kw.get("extra", {})}
+''')
+    test_file = repo / "services/chat-stream-v2/tests/test_x.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("# selected\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x",
+                    "commit", "-m", "fixture"], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                         text=True).stdout.strip()
+    bundle = tmp_path / "candidate.bundle"
+    bundle.unlink()
+    subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD"], check=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tool_bin = tmp_path / "gate-tools"
+    if mode == "tool_bin":
+        tool_bin.mkdir()
+        (tool_bin / "tmux").write_text("#!/bin/sh\nexit 0\n")
+        (tool_bin / "tmux").chmod(0o755)
+    python = tmp_path / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(f'''#!{sys.executable}
+import json, os, pathlib, sys
+if {mode == "tool_bin"!r}:
+    assert os.environ["PATH"].split(os.pathsep)[0] == {str(tool_bin)!r}
+    assert os.environ.get("TMUX_TMPDIR") == os.environ["TMPDIR"]
+assert sys.argv[1:3] == ["-m", "pytest"]
+assert sys.argv[3].endswith("services/chat-stream-v2/tests/test_x.py")
+assert sys.argv[4:7] == ["-q", "-p", "no:cacheprovider"]
+assert sys.argv[7] == "--junitxml"
+if {mode != "no_junit"!r}:
+    pathlib.Path(sys.argv[8]).write_text("<testsuites />")
+pathlib.Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"], "extra.json").write_text(json.dumps({{"ok": True}}))
+print("file test ran")
+''')
+    python.chmod(0o755)
+    candidate[candidate.index("--tier") + 1] = "file"
+    candidate[candidate.index("--commit") + 1] = sha
+    candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
+    fake_ssh(monkeypatch, tmp_path, mismatch=mode == "mismatch")
+    extra = ["--tool-bin", "gate-tools"] if mode in {"tool_bin", "missing_tool_bin"} else []
+    result = peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py", *extra])
+    if mode not in {"success", "tool_bin"}:
+        assert result != 0
+        assert "PASS" not in capsys.readouterr().out
+        return
+    assert result == 0
+    assert "file PASS" in capsys.readouterr().out
+    evidence = tmp_path / "evidence"
+    assert "file test ran" in (evidence / "runner.log").read_text()
+    assert (evidence / "file-junit.xml").is_file()
+    assert (evidence / "extra.json").is_file()
+
+
+def test_file_evidence_rejects_archive_member_with_path(candidate, monkeypatch, tmp_path):
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for name, data in (("../x.json", b"{}"), ("file-junit.xml", b"<testsuites />")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    code = "import sys; sys.stdout.buffer.write(bytes.fromhex(%r))" % archive.getvalue().hex()
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *args, **kwargs: [sys.executable, "-c", code])
+    candidate[candidate.index("--tier") + 1] = "file"
+    assert peer.main([*candidate, "--path", "services/chat-stream-v2/tests/test_x.py"]) == 0
+    assert not (tmp_path / "x.json").exists()
