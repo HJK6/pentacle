@@ -94,8 +94,25 @@ def test_shape_tokens_ignore_private_content():
 def test_redacted_tail_keeps_only_tokens_and_chrome_glyphs():
     pane = f"{DIVIDER}\n❯ secret 42 draft\n{DIVIDER}\n  a secret footer · token 99"
     tail = composer_redacted_tail(pane)
-    assert tail == ["caret:❯_", "divider:─*", "other:_·_"]
+    assert tail == ["caret:❯_", "divider:─*", "other:_"]
     assert all(re.fullmatch(r"[a-z_]+:[^A-Za-z0-9]*", row) for row in tail)
+
+
+@pytest.mark.parametrize("draft", [
+    pytest.param("✓✗✓✓✗✗✓✗", id="glyph-only"),
+    pytest.param("a·b·c • d ✔✔ ✗✗✗✗ ↓", id="glyph-runs"),
+    pytest.param("✔️ ⚠️ ✳️", id="emoji-vs16"),
+    pytest.param("❯✓✗ ✓", id="caret-led"),
+    pytest.param("✓ done… (", id="working-shaped"),
+])
+def test_redacted_tail_keeps_no_glyph_from_a_draft(draft):
+    # Draft rows alone (unknown layout), and a Claude box missing its footer.
+    for pane in (f"{draft}\n  {draft}\n{draft}", f"{DIVIDER}\n❯ {draft}\n  {draft}\n{DIVIDER}"):
+        assert positive_composer_decision(pane, "claude") == "not_ready"
+        tail = composer_redacted_tail(pane)
+        # Only the caret and the divider, which the frame itself supplies, survive.
+        assert {glyph for row in tail for glyph in row.split(":", 1)[1]} <= {"❯", "─", "*", "_"}
+        assert tail[-1] in ("other:_", "caret:❯_", "working:_", "divider:─*")
 
 
 @pytest.mark.asyncio

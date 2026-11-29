@@ -64,10 +64,11 @@ def approval_prompt_visible(pane_text: str) -> bool:
 
 
 # A14b Step 2 only observes these. Composer contents stay opaque, and nothing
-# but the fixed tokens and chrome glyphs below leaves this module.
+# but the fixed tokens and a recognized row's leading chrome glyphs leaves
+# this module.
 _WORKING_ROW = re.compile(r"^(?:[•◦]\s*Working\b|\S\s*\w+…\s*\()")
 _PICKER_FOOTERS = ("Esc to cancel", "Press enter to confirm")
-_NON_CHROME = re.compile("[^" + re.escape("─╌│└⎿❯›⏵⏸⏺◯◦•✻✶✳✽✢·⚠↓■✗✔✓◐") + "]+")
+_LEADING_CHROME = re.compile(r"\s*(([" + re.escape("─╌│└⎿❯›⏵⏸⏺◯◦•✻✶✳✽✢·⚠↓■✗✔✓◐") + r"])\2*)?")
 
 
 def _claude_bottom_composer(rows: list[str]) -> bool:
@@ -135,11 +136,17 @@ def composer_shape(pane_text: str) -> tuple[str, ...]:
 
 
 def composer_redacted_tail(pane_text: str) -> list[str]:
-    """The last three rows as `token:skeleton`. Each run of other characters,
-    spaces included, becomes one `_`, and a repeated glyph collapses to `glyph*`."""
-    rows = [line for line in (pane_text or "").splitlines() if line.strip()][-3:]
-    skeletons = (re.sub(r"(.)\1{2,}", r"\1*", _NON_CHROME.sub("_", row))[:40] for row in rows)
-    return [f"{_shape_token(row)}:{skeleton}" for row, skeleton in zip(rows, skeletons)]
+    """The last three rows as `token:skeleton`. A recognized row keeps only its
+    leading glyph, repeated (`glyph*` past two), which its token already fixes;
+    an `other` or `working` row may hold draft glyphs, so it keeps none. One `_`
+    stands for anything after."""
+    tail = []
+    for row in [line for line in (pane_text or "").splitlines() if line.strip()][-3:]:
+        token = _shape_token(row)
+        lead = "" if token in ("other", "working") else _LEADING_CHROME.match(row)[1] or ""
+        skeleton = re.sub(r"(.)\1{2,}", r"\1*", lead)
+        tail.append(f"{token}:{skeleton}" + ("_" if row.strip()[len(lead):] else ""))
+    return tail
 
 
 # A Codex reset interstitial is an operator-only decision point: accepting it
