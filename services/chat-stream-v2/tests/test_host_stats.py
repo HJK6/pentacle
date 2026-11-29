@@ -4,6 +4,7 @@ import asyncio
 import json
 
 from server import Server
+from main import assemble_server
 
 
 def _sample(host: str, load: float) -> dict:
@@ -20,7 +21,7 @@ def _sample(host: str, load: float) -> dict:
 
 def test_merge_keeps_latest_per_host_broadcasts_full_fleet_and_replays_on_hello() -> None:
     async def run() -> None:
-        server = Server(local_host="hosta")
+        server = assemble_server(local_host="hosta")
         frames: list[dict] = []
 
         async def broadcast(frame: dict) -> None:
@@ -46,7 +47,7 @@ def test_merge_keeps_latest_per_host_broadcasts_full_fleet_and_replays_on_hello(
 
 
 def test_host_stats_frame_is_empty_before_the_first_sample() -> None:
-    frames = asyncio.run(Server(local_host="hosta")._on_hello({}))
+    frames = asyncio.run(assemble_server(local_host="hosta")._on_hello({}))
     assert frames[-1] == {"type": "hosts.stats", "hosts": {}}
 
 
@@ -66,7 +67,7 @@ def test_hello_hosts_stats_replay_cannot_follow_a_newer_broadcast() -> None:
                 if frame.get("type") == "hosts.stats" and hosta and hosta.get("cpu_load_1m") == 2.0:
                     self.new_sample_sent.set()
 
-        server = Server(local_host="hosta")
+        server = assemble_server(local_host="hosta")
         server._host_stats["hosta"] = {
             **_sample("hosta", 1.0),
             "sampled_at": "2026-09-05T00:00:00Z",

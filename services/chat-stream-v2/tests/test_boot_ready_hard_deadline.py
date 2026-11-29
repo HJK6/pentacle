@@ -9,6 +9,7 @@ import pytest
 
 import spawnctl as spawnctl_mod
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import BootReadyOutcome, SpawnCtl
 from store import Store
 
@@ -51,7 +52,7 @@ class _ChangingTmux:
 
 def _ctl(tmux: object) -> SpawnCtl:
     store = Store(":memory:")
-    return SpawnCtl(store, Sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux)
+    return SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux)
 
 
 async def _no_sleep(*_args, **_kwargs) -> None:
@@ -86,7 +87,7 @@ def test_boot_not_ready_reports_elapsed_and_budget(monkeypatch: pytest.MonkeyPat
         store.start()
         try:
             tmux = Tmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux)
 
             async def not_ready(*_args, **_kwargs) -> BootReadyOutcome:
                 return BootReadyOutcome(False, 147.3, 17)

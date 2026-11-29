@@ -159,9 +159,9 @@ def test_store_usage_mixed_version(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
         # Exactly the older daemon's positional statements still succeed.
         conn.execute("INSERT INTO v2_usage_records VALUES (?,?,?,?,?,?,?)",
-                     ("thoth", "claude", "n", "m", "thoth:v2-x", "g", "{}"))
+                     ("host-a", "claude", "n", "m", "host-a:v2-x", "g", "{}"))
         conn.execute("INSERT INTO v2_usage_state VALUES (?,?,?,?,?,?,?,?)",
-                     ("thoth:v2-x", "g", "thoth", "t", "t", 1, "{}", "[]"))
+                     ("host-a:v2-x", "g", "host-a", "t", "t", 1, "{}", "[]"))
     # Re-open (and a rolled-back daemon's re-open) is idempotent and keeps rows.
     store = Store(str(db))
     store.start()
@@ -422,7 +422,7 @@ def _claude_json(*, fetched: object = 1791348948799, cache_account: str = "acct-
 
 
 def test_cache_reader_same_observation_lines() -> None:
-    lines = claude_cache_lines(_claude_json(), host="thoth", probed_at="2026-10-07T05:00:00Z")
+    lines = claude_cache_lines(_claude_json(), host="host-a", probed_at="2026-10-07T05:00:00Z")
     assert iso_from_ms(1791348948799) == "2026-10-07T04:55:48.799Z"
     assert [(line["window_kind"], line["pct"], line["account_id"], line["observed_at"], line["resets_at"])
             for line in lines] == [
@@ -433,12 +433,12 @@ def test_cache_reader_same_observation_lines() -> None:
                              "window_minutes", "pct", "resets_at", "source"} for line in lines)
     assert all(line["source"] == "cache" and line["window_minutes"] == 10080 for line in lines)
     assert "never-copied" not in json.dumps(lines)
-    mismatch = claude_cache_lines(_claude_json(oauth_account="acct-2"), host="thoth", probed_at="x")
+    mismatch = claude_cache_lines(_claude_json(oauth_account="acct-2"), host="host-a", probed_at="x")
     assert [(line["account_id"], line["observed_at"]) for line in mismatch] == [
         (None, "2026-10-07T04:55:48.799Z"), (None, "2026-10-07T04:55:48.799Z")]
     for fetched in (None, 0, -5, "1791348948799", True):
-        assert claude_cache_lines(_claude_json(fetched=fetched), host="thoth", probed_at="x") == []
-    direct = claude_cache_lines(_claude_json(fable_style="direct"), host="thoth", probed_at="x")
+        assert claude_cache_lines(_claude_json(fetched=fetched), host="host-a", probed_at="x") == []
+    direct = claude_cache_lines(_claude_json(fable_style="direct"), host="host-a", probed_at="x")
     assert direct[1]["window_kind"] == "seven_day_fable" and direct[1]["resets_at"] == "2026-10-11T07:00:00Z"
 
 
@@ -494,7 +494,7 @@ def test_collector_writes_cache_and_probe_lines(tmp_path: Path) -> None:
     collector = UsageStateCollector(
         state_path=tmp_path / "usage_state.json", claude_command=("claude",), codex_command=("codex",),
         run=lambda command, **_kw: Result(outputs[command[0]]), now_fn=lambda: "2026-10-07T05:00:01.000Z",
-        claude_config_path=config, host="thoth",
+        claude_config_path=config, host="host-a",
     )
     collector.run_once()
     collector.run_once()
@@ -667,7 +667,9 @@ def test_satellite_live_tail_exports_provenance_and_clears_on_ack(tmp_path: Path
 def test_local_ingest_records_provenance_and_inspect_reports_coverage(tmp_path: Path) -> None:
     from ingest import Ingest, _close_stream
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
 
     class Tmux:
         async def capture(self, _name):
@@ -680,16 +682,16 @@ def test_local_ingest_records_provenance_and_inspect_reports_coverage(tmp_path: 
         db = tmp_path / "sessions.db"
         store = Store(str(db))
         store.start()
-        sessions = Sessions(store, local_host="thoth")
+        sessions = assemble_sessions(store, local_host="host-a")
         sink = ProvenanceSink(store.record_provenance, HistoryLog(tmp_path / "usage_history.jsonl"))
-        ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host="thoth",
+        ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host="host-a",
                         recent_limit=20, provenance=sink)
         try:
-            await sessions.open("thoth", "v2-local", provider="claude", pane_status="pane_alive", jsonl_path=str(path))
+            await sessions.open("host-a", "v2-local", provider="claude", pane_status="pane_alive", jsonl_path=str(path))
             await ingest.run_pass()
-            server = Server(store=store, sessions=sessions)
+            server = assemble_server(store=store, sessions=sessions)
             server.inventory_ready.set()
-            inspected = await server._on_inspect_stream({"stream_id": "thoth:v2-local", "event_tail": 0})
+            inspected = await server._on_inspect_stream({"stream_id": "host-a:v2-local", "event_tail": 0})
             provenance = inspected["usage_provenance"]
             assert provenance["account_id"] == ORG_A
             assert provenance["account_source"] == "transcript"
@@ -811,11 +813,11 @@ def test_local_ingest_rebind_resets_provenance_state(tmp_path: Path) -> None:
             seen.extend(payload["items"])
             return {}
 
-    ingest = Ingest(None, None, None, lambda _: asyncio.sleep(0), local_host="thoth", recent_limit=20, provenance=Sink())
+    ingest = Ingest(None, None, None, lambda _: asyncio.sleep(0), local_host="host-a", recent_limit=20, provenance=Sink())
     st = _StreamIngest(path="/a.jsonl", session_id="s1")
-    asyncio.run(ingest._record_provenance("thoth:v2-x", "codex", _codex_rollout(account="acct-A", native="s1", responses=1), st))
+    asyncio.run(ingest._record_provenance("host-a:v2-x", "codex", _codex_rollout(account="acct-A", native="s1", responses=1), st))
     st.path, st.session_id = "/b.jsonl", "s2"
-    asyncio.run(ingest._record_provenance("thoth:v2-x", "codex", _codex_rollout(account=None, native="s2", responses=1)[1:], st))
+    asyncio.run(ingest._record_provenance("host-a:v2-x", "codex", _codex_rollout(account=None, native="s2", responses=1)[1:], st))
     assert [item["identity"] for item in seen if item["kind"] == "codex_response"][-1] is None
     assert {item["data"]["account_id"] for item in seen[-2:] if item["kind"] == "rate_limit"} == {None}
 
@@ -865,5 +867,5 @@ def test_collector_history_survives_malformed_limits(tmp_path: Path) -> None:
     """F5: a malformed limits value never fails the collector or the cache line."""
     data = _claude_json()
     data["cachedUsageUtilization"]["utilization"]["limits"] = 7
-    lines = claude_cache_lines(data, host="thoth", probed_at="p")
+    lines = claude_cache_lines(data, host="host-a", probed_at="p")
     assert [line["window_kind"] for line in lines] == ["seven_day"]

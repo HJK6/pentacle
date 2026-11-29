@@ -12,6 +12,7 @@ from blobs import BlobStore
 from event_push import EventPush
 from notify import Notify
 from server import Server
+from main import assemble_server
 from uiverbs import UIVerbs
 from window_schedule import WindowSchedule
 
@@ -63,7 +64,7 @@ def test_system_token_cannot_authenticate_an_arbitrary_claim_or_unrelated_verb(m
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         calls: list[str] = []
 
         async def spawn_handler(msg):
@@ -90,7 +91,7 @@ def test_system_notification_rejects_action_bearing_create_before_store(monkeypa
         notify = Notify(str(tmp_path / "notifications.db"))
         await notify.start()
         try:
-            daemon = Server()
+            daemon = assemble_server()
             daemon.notify = notify
             daemon.handlers.update(notify.wire_handlers())
             peer = Peer()
@@ -116,7 +117,7 @@ def test_bound_system_connection_cannot_switch_claim_or_verb(monkeypatch):
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         calls: list[str] = []
 
         async def tell_handler(msg):
@@ -139,7 +140,7 @@ def test_system_producer_is_denied_every_other_production_registered_verb(monkey
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         registered = set(daemon.handlers)
         for component_type in (Assets, BlobStore, EventPush, Notify, UIVerbs, WindowSchedule):
             component = component_type.__new__(component_type)
@@ -190,7 +191,7 @@ def test_system_producer_missing_or_mismatched_config_never_falls_back(
         assert configured_token == SYSTEM_TOKEN  # secure file supplied by fixture
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         calls: list[str] = []
 
         async def handler(msg):
@@ -230,7 +231,7 @@ def test_system_producer_hello_is_rpc_without_snapshot_only(monkeypatch, subscri
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         peer = Peer()
         calls = []
 
@@ -258,7 +259,7 @@ def test_loopback_system_hello_never_activates_broadcast_subscription(monkeypatc
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         peer = SocketPeer()
         daemon._register_client(peer)
         try:
@@ -300,7 +301,7 @@ def test_system_notification_rejects_every_privilege_looking_wire_field(
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         calls: list[str] = []
 
         async def handler(msg):
@@ -331,7 +332,7 @@ def test_system_notification_rejects_malformed_or_nonempty_actions(monkeypatch, 
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         daemon.handlers["notification.create"] = lambda msg: None
         peer = Peer()
         await _authenticate_system(daemon, peer)
@@ -368,7 +369,7 @@ def test_system_notification_rejects_invalid_dedup_namespace(monkeypatch, dedup_
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         calls: list[str] = []
 
         async def handler(msg):
@@ -410,7 +411,7 @@ def test_valid_system_plain_card_uses_real_dispatch_and_preserves_text(
         notify = Notify(str(tmp_path / "notifications.db"))
         await notify.start()
         try:
-            daemon = Server()
+            daemon = assemble_server()
             daemon.notify = notify
             daemon.handlers.update(notify.wire_handlers())
             peer = Peer()
@@ -457,7 +458,7 @@ def test_system_plain_create_cannot_refresh_preexisting_actionable_collision(
                 dedup_key=dedup_key,
                 actions=[{"kind": "ack"}],
             )
-            daemon = Server()
+            daemon = assemble_server()
             daemon.notify = notify
             daemon.handlers.update(notify.wire_handlers())
             peer = Peer()
@@ -486,7 +487,7 @@ def test_system_connection_reconnect_revalidates_token(monkeypatch):
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_ID", SYSTEM_ID)
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         first = Peer()
         hello = _system_frame("hello", subscribe={"mode": "rpc", "snapshot": False})
         assert (await daemon._dispatch(json.dumps(hello), websocket=first))[0]["type"] == "ready"
@@ -515,7 +516,7 @@ def test_inline_only_token_cannot_authenticate(monkeypatch, system_token_file, f
         system_token_file.write_text("")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         peer = Peer()
         hello = _system_frame("hello", subscribe={"mode": "rpc", "snapshot": False})
         reply = await daemon._dispatch(json.dumps(hello), websocket=peer)
@@ -530,6 +531,6 @@ def test_configured_file_is_authoritative_over_inline_token(monkeypatch):
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_TOKEN", "unrelated-inline-value")
 
     async def run():
-        await _authenticate_system(Server(), Peer())
+        await _authenticate_system(assemble_server(), Peer())
 
     asyncio.run(run())

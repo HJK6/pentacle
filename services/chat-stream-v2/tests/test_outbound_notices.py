@@ -19,6 +19,7 @@ from outbound_notices import (
 )
 from reconciler import SessionReconciler
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from submission_events import EventProof, EventWatermark, PROOF_FAST_WAIT_S
 
@@ -191,7 +192,7 @@ def test_notice_kind_selects_existing_key_sequence(
         store.start()
         try:
             tmux = _KeySequenceTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             await sessions.open("hosta", "parent", provider="stub")
             comms = Comms(store, sessions, _KeySequenceSpawn(tmux))
             queue = OutboundNoticeQueue(store, comms, config=_config())
@@ -412,7 +413,7 @@ def test_d2_busy_provider_queue_requires_proof_and_only_urgent_interrupts(provid
             return await original_run(*args, **kwargs)
         tmux.run = record_keys
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             await sessions.open("hosta", "parent", provider=provider)
             sessions.apply_live("hosta:parent", working=True)
             proof = _DelayedUserProof()
@@ -439,7 +440,7 @@ def test_retry_scans_recipient_marker_before_reinjecting_after_crash() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             await sessions.open("hosta", "parent", provider="shell", pane_status="pane_alive")
             comms = Comms(store, sessions, _CrashAfterPasteSpawn(tmux))
             queue = OutboundNoticeQueue(store, comms, config=_config())
@@ -472,7 +473,7 @@ def test_codex_notice_sweep_does_not_promote_from_pane_chrome_without_user_event
         tmux = _CodexNoticeTmux()
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=tmux, local_host="hosta")
+        sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
         await sessions.open("hosta", "parent", provider="codex")
         proof = _DelayedUserProof()
         comms = Comms(
@@ -521,7 +522,7 @@ def test_row18075_delayed_user_event_promotes_same_key_without_second_paste() ->
         proof = _DelayedUserProof()
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=tmux, local_host="hosta")
+        sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
         await sessions.open("hosta", "parent", provider="codex")
         comms = Comms(
             store,
@@ -602,7 +603,7 @@ def test_proof_pending_terminal_requires_bound_and_closed_recipient(
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             opened = await sessions.open("hosta", "parent", provider="codex")
             if recipient_status == "closed":
                 await store.mark_closed(
@@ -648,7 +649,7 @@ def test_proof_pending_closed_and_aged_stays_pending_when_current_lookup_unreach
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             opened = await sessions.open("hosta", "parent", provider="codex")
             await store.mark_closed(
                 "hosta", "parent", closed_at="2026-08-27T03:43:00Z",
@@ -686,7 +687,7 @@ def test_report_parent_notice_is_enqueue_before_delivery_and_deduped() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             await sessions.open("hosta", "parent", provider="shell")
             await sessions.open(
                 "hosta", "child", provider="shell", parent_stream_id="hosta:parent"
@@ -721,7 +722,7 @@ def test_reconciler_parent_notice_retries_on_transient_transport_failure() -> No
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             comms = _RecordingComms(failures=1)
             queue = OutboundNoticeQueue(store, comms, config=_config())
             reconciler = SessionReconciler(

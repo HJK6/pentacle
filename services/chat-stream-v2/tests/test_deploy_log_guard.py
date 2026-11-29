@@ -498,9 +498,10 @@ async def test_paused_listener_rejects_then_reconnects_after_markers(tmp_path, c
     from unittest.mock import AsyncMock, Mock
     from websockets.asyncio.client import connect
     from server import Server
+    from main import assemble_server
     from notification_answer_fixture import fixture
     async with fixture(tmp_path, host='fixture') as (_, _, comms, _, sessions, store):
-        server = Server(store=store, sessions=sessions, comms=comms, local_host='fixture',
+        server = assemble_server(store=store, sessions=sessions, comms=comms, local_host='fixture',
                         binds=['127.0.0.1'], port=0, dot_tls_port=0,
                         dot_tls_binds=[], dot_tls_cert='', dot_tls_key='')
         try:

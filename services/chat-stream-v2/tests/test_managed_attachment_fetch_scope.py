@@ -121,8 +121,9 @@ def test_external_principal_cannot_fetch_published_file(tmp_path):
     async def run():
         from test_dot_principal_scope import _open_token_store, _dot_frame, DOT_ID
         from server import Server, DOT_SCOPE_DENIED_CODE
+        from main import assemble_server
         auth_store,_=_open_token_store()
-        server=Server(store=auth_store,dot_principal_stream_ids=[DOT_ID])
+        server=assemble_server(store=auth_store,dot_principal_stream_ids=[DOT_ID])
         peer=Peer(); server._tls_connections.add(peer)
         reached=[]
         async def forbidden_handler(msg):

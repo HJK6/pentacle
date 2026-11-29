@@ -13,6 +13,7 @@ from ledger import Ledger  # noqa: E402
 from reconciler import SessionReconciler  # noqa: E402
 import sessions as sessions_mod  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 HOST = "localhost"
@@ -235,7 +236,7 @@ async def _close(tmux: LadderTmux, name: str) -> tuple[dict, Store, RecordingAle
     store = Store(":memory:")
     store.start()
     alerts = RecordingAlerts()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
     await _seed(store, name)
     await sessions.refresh()
     result = await sessions.close(HOST, name)
@@ -547,7 +548,7 @@ def test_reap_reason_separates_inventory_incomplete_from_process_observed_alive(
     store = Store(":memory:")
     store.start()
     try:
-        sessions = Sessions(store, tmux=None, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=None, local_host=HOST)
         reconciler = SessionReconciler(sessions, object())
         safe, deferred = reconciler._identity_safe_records(
             HOST,
@@ -599,7 +600,7 @@ def test_peer_close_retries_transient_tmux_failure_and_confirms_death() -> None:
         store.start()
         tmux = RetryPeerTmux()
         hosts = PeerCloseHosts(tmux)
-        sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+        sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
         try:
             await store.open_session(
                 "hostb", "v2-close-retry", visibility="hidden", pane_status="pane_alive",
@@ -623,7 +624,7 @@ def test_peer_terminating_report_uses_close_retry_once() -> None:
         store.start()
         tmux = RetryPeerTmux()
         hosts = PeerCloseHosts(tmux)
-        sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+        sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
         try:
             await store.open_session(
                 "hostb", "v2-report-close", visibility="hidden", pane_status="pane_alive",
@@ -659,7 +660,7 @@ def test_peer_close_does_not_close_reopened_generation() -> None:
         store.start()
         tmux = BlockingPeerTmux()
         hosts = PeerCloseHosts(tmux)
-        sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+        sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
         name = "v2-close-reopen"
         try:
             first = await store.open_session("hostb", name, visibility="hidden")
@@ -689,7 +690,7 @@ def test_local_close_does_not_close_reopened_generation() -> None:
         store = Store(":memory:")
         store.start()
         tmux = BlockingLocalTmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         name = "s-local-close-reopen"
         try:
             first = await store.open_session(HOST, name, visibility="hidden")
@@ -716,7 +717,7 @@ def test_concurrent_peer_closes_issue_one_kill() -> None:
         store.start()
         tmux = ConcurrentPeerTmux()
         hosts = PeerCloseHosts(tmux)
-        sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+        sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
         name = "v2-close-concurrent"
         try:
             await store.open_session("hostb", name, visibility="hidden")
@@ -740,7 +741,7 @@ def test_peer_close_retry_cannot_close_reopened_generation() -> None:
         store.start()
         tmux = RetryPeerTmux()
         hosts = PeerCloseHosts(tmux)
-        sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+        sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
         name = "v2-close-retry-reopen"
         try:
             await store.open_session("hostb", name, visibility="hidden")
@@ -764,7 +765,7 @@ def test_peer_close_retry_stops_when_pane_identity_changes() -> None:
         store.start()
         tmux = IdentityRetryPeerTmux()
         hosts = PeerCloseHosts(tmux)
-        sessions = Sessions(store, tmux=None, local_host="hosta", hosts=hosts)
+        sessions = assemble_sessions(store, tmux=None, local_host="hosta", hosts=hosts)
         name = "v2-close-identity-reuse"
         try:
             await store.open_session("hostb", name, visibility="hidden")
@@ -790,7 +791,7 @@ def test_close_reports_live_direct_child() -> None:
         store.start()
         try:
             tmux = LadderTmux(dies_on_graceful=True)
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             await store.open_session(HOST, "parent", visibility="hidden")
             await store.open_session(
                 HOST, "child", visibility="hidden", parent_stream_id=f"{HOST}:parent",
@@ -818,7 +819,7 @@ def test_close_omits_closed_child() -> None:
         store.start()
         try:
             tmux = LadderTmux(dies_on_graceful=True)
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             await store.open_session(HOST, "parent", visibility="hidden")
             await store.open_session(
                 HOST, "child", visibility="hidden", parent_stream_id=f"{HOST}:parent",
@@ -841,7 +842,7 @@ def test_close_reports_cross_host_child() -> None:
         store.start()
         try:
             tmux = LadderTmux(dies_on_graceful=True)
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             await store.open_session(HOST, "parent", visibility="hidden")
             await store.open_session(
                 "hostb", "child", visibility="hidden", parent_stream_id=f"{HOST}:parent",
@@ -869,7 +870,7 @@ def test_close_does_not_mutate_live_child() -> None:
         store.start()
         try:
             tmux = LadderTmux(dies_on_graceful=True)
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             await store.open_session(HOST, "parent", visibility="hidden")
             await store.open_session(
                 HOST, "child", visibility="hidden", parent_stream_id=f"{HOST}:parent",
@@ -893,7 +894,7 @@ def test_reap_fenced_on_wedged_unknown() -> None:
         store.start()
         alerts = RecordingAlerts()
         tmux = LadderTmux(dies_on_graceful=True)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
         try:
             await store.open_session(HOST, "wedged", visibility="hidden")
             await sessions.refresh()
@@ -915,7 +916,7 @@ def test_reap_fenced_on_transport_unknown() -> None:
         store.start()
         alerts = RecordingAlerts()
         tmux = LadderTmux(dies_on_graceful=True)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
         try:
             await store.open_session(HOST, "transport", visibility="hidden")
             await sessions.refresh()
@@ -934,7 +935,7 @@ def test_idle_capture_permits_reap() -> None:
         store = Store(":memory:")
         store.start()
         tmux = DecisionCaptureTmux(["ready\n"])
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         try:
             await store.open_session(HOST, "idle", visibility="hidden")
             await sessions.refresh()
@@ -954,7 +955,7 @@ def test_reap_reprobes_stale_idle_before_kill() -> None:
         store.start()
         alerts = RecordingAlerts()
         tmux = DecisionCaptureTmux(["   \n", "\n"])
-        sessions = Sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST, alerts=alerts)
         try:
             await store.open_session(HOST, "stale-idle", visibility="hidden")
             await sessions.refresh()
@@ -1187,7 +1188,7 @@ def test_close_refusal_persists_open_obligation_and_retry_completes(monkeypatch)
         tmux = AnchoredLadderTmux(pid="990001")
         store = Store(":memory:"); store.start()
         alerts = RecordingAlerts()
-        sessions = Sessions(store=store, tmux=tmux, local_host=HOST, alerts=alerts)
+        sessions = assemble_sessions(store=store, tmux=tmux, local_host=HOST, alerts=alerts)
         try:
             await _seed(store, "retry")
             result = await sessions.close(HOST, "retry")
@@ -1329,7 +1330,7 @@ def test_disposable_private_tmux_force_close_preserves_foreign_sentinel(
             if missing_pane_identity:
                 async def no_identity(_name): return None
                 monkeypatch.setattr(tmux, "close_pane_identity", no_identity)
-            sessions = Sessions(store=store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store=store, tmux=tmux, local_host=HOST)
             capture = sessions._capture_tree_identity
             async def record_capture(*args):
                 result = await capture(*args)
@@ -1478,7 +1479,7 @@ def test_unanchored_close_never_signals_or_persists_new_authority(monkeypatch, s
     async def go():
         store = Store(":memory:"); store.start()
         tmux = BindingTmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         try:
             await _seed(store, "anchor-refusal")
             result = await sessions.close(HOST, "anchor-refusal")
@@ -1566,7 +1567,7 @@ def test_unanchored_close_preserves_existing_proof_without_upgrading_or_widening
     async def go():
         store = Store(":memory:"); store.start()
         tmux = LadderTmux(pid=str(root), dies_on_graceful=True)
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         try:
             await _seed(store, "preserve-proof")
             await store.upsert_session_reap(f"{HOST}:preserve-proof", reap_status="survivors",

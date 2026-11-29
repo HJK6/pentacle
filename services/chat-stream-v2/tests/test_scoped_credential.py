@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from _shared import operator_auth
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import SCOPE_DENIED_CODE, Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -31,8 +33,8 @@ async def _registry_with_scoped(tmp_path):
 
 
 def _scoped_server(store, reg, cid):
-    sessions = Sessions(store, tmux=None, local_host=LOCAL)
-    server = Server(store=store, sessions=sessions, local_host=LOCAL)
+    sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
+    server = assemble_server(store=store, sessions=sessions, local_host=LOCAL)
     server.operator_credential_registry = reg
     peer = Peer()
     server._connection_trust[peer] = operator_auth.ConnectionTrust(

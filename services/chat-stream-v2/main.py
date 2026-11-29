@@ -352,6 +352,21 @@ def open_spawn_gate(server: Server) -> None:
         server.spawn_ready.set()
 
 
+def assemble_sessions(store, **kwargs) -> Sessions:
+    """The one construction path for Sessions, shared by `run()` and tests."""
+    return Sessions(store, **kwargs)
+
+
+def assemble_blobs(*args, **kwargs) -> BlobStore:
+    """The one construction path for BlobStore, shared by `run()` and tests."""
+    return BlobStore(*args, **kwargs)
+
+
+def assemble_server(**kwargs) -> Server:
+    """The one construction path for Server, shared by `run()` and tests."""
+    return Server(**kwargs)
+
+
 async def run(args: argparse.Namespace) -> int:
     daemon_started_monotonic = time.monotonic()
     # A malformed value fails startup before anything is opened.
@@ -382,7 +397,7 @@ async def run(args: argparse.Namespace) -> int:
         tmux_bin=args.tmux_bin, ssh_bin=args.ssh_bin, config=HostsConfig.from_env(),
     )
     presence_config = PresenceConfig.from_env()
-    sessions = Sessions(
+    sessions = assemble_sessions(
         store, tmux=tmux, local_host=args.local_host, alerts=alerts, hosts=hosts,
         capture_timeout_s=presence_config.list_timeout_s,
     )
@@ -395,7 +410,7 @@ async def run(args: argparse.Namespace) -> int:
     # Build the prompt blob store before spawnctl so blob-backed
     # `initial_prompt_file` requests can be dereferenced at the same durable
     # handoff boundary as inline prompts.
-    blobs = BlobStore(args.blob_root, attachment_store=store)
+    blobs = assemble_blobs(args.blob_root, attachment_store=store)
     submission_proof = DurableUserEventProof(
         store, local_host=args.local_host,
     )
@@ -418,7 +433,7 @@ async def run(args: argparse.Namespace) -> int:
         config=OutboundNoticeConfig.from_env(),
     )
     binds = list(args.bind) or [args.host]
-    server = Server(
+    server = assemble_server(
         host=binds[0], port=args.port, store=store, sessions=sessions,
         spawnctl=spawnctl, comms=comms, local_host=args.local_host, binds=binds,
         hosts=hosts,

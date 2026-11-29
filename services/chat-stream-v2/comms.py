@@ -66,6 +66,7 @@ from boot_ready import (
     prompt_in_native_queue,
     submission_proven_after,
 )
+from ingest import report_broadcast_failure
 from mirror import _extract_live_state
 from outbound_notices import ensure_notice_marker, notice_needle
 from sessions import VerbError
@@ -2735,10 +2736,14 @@ class Comms:
         # fail after the row is committed, forcing either a false success (ok with
         # no retrievable receipt) or a broadcast without a receipt. Binding the
         # success contract to the one durable event keeps it atomic and honest.
-        projected = await self.store.project_session_events([
-            {**event, "daemon_seq": seq},
-        ])
-        await broadcast({"type": "chat.event", "event": projected[0]})
+        try:
+            projected = await self.store.project_session_events([
+                {**event, "daemon_seq": seq},
+            ])
+            await broadcast({"type": "chat.event", "event": projected[0]})
+        except Exception:
+            await report_broadcast_failure(broadcast, [{**event, "daemon_seq": seq}], "send_image")
+            raise
         return {
             "type": "send_image.ok", "ok": True, "stream_id": stream_id,
             "event_id": seq, "blob_shas": blob_shas,

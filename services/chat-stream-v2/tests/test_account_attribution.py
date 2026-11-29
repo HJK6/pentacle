@@ -6,13 +6,14 @@ import pytest
 from account_runtime import AccountRuntime
 from provider_accounts import AccountError
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_account_rotation import binding, observation, policy, NOW
 
 
 def test_binding_is_immutable_and_old_generation_keeps_its_original_attribution(tmp_path):
     async def run():
-        store = Store(str(tmp_path / "state.db")); store.start(); sessions = Sessions(store, local_host="host-a")
+        store = Store(str(tmp_path / "state.db")); store.start(); sessions = assemble_sessions(store, local_host="host-a")
         runtime = AccountRuntime(store, sessions, policy=policy(), clock=lambda: NOW)
         account = binding()
         try:

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -22,7 +23,7 @@ def scenario(fn):
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=GoneTmux(), local_host=HOST)
+            sessions = assemble_sessions(store, tmux=GoneTmux(), local_host=HOST)
             await fn(store, sessions)
         finally:
             store.stop()
@@ -66,7 +67,7 @@ def test_duplicate_role_grant_refused_and_holder_survives_restart(monkeypatch):
         await store.open_session(HOST, "first", role="assistant")
         await store.open_session(HOST, "second", role="lead")
         await sessions.refresh()
-        restarted = Sessions(store, local_host=HOST)
+        restarted = assemble_sessions(store, local_host=HOST)
         await restarted.refresh()
         with pytest.raises(VerbError) as exc:
             await restarted.set_role(HOST, "second", "assistant", auth_context=OPERATOR)
@@ -128,7 +129,7 @@ def test_pending_spawn_blocks_replacement_after_restart(monkeypatch):
     async def check(store, sessions):
         assert await store.reserve_stream_id(HOST,"pending",ttl_s=180,request_id="pending-1",nonce="n1")
         assert await store.record_spawn_intent(HOST,"pending",{"open_fields":{"role":"assistant"}},request_id="pending-1",nonce="n1")
-        restarted = Sessions(store, tmux=LiveTmux(), local_host=HOST)
+        restarted = assemble_sessions(store, tmux=LiveTmux(), local_host=HOST)
         await restarted.refresh()
         ctl = SpawnCtl(store,restarted,tmux=restarted.tmux)
         with pytest.raises(VerbError) as exc:
@@ -236,9 +237,10 @@ def test_close_rpc_cannot_supply_managed_kind(monkeypatch):
     monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
     async def check(store,sessions):
         from server import Server
+        from main import assemble_server
         await store.open_session(HOST,"helper",role="assistant")
         await sessions.refresh()
-        server=Server(store=store,sessions=sessions,local_host=HOST)
+        server=assemble_server(store=store,sessions=sessions,local_host=HOST)
         with pytest.raises(VerbError) as exc:
             await server._on_close({"stream_id":"hosta:helper","close_kind":"handed_off","operator_confirm":True,"_auth_context":OPERATOR})
         assert exc.value.code=="close_protected"
@@ -328,7 +330,7 @@ def test_front_desk_handoff_persists_hidden_without_role_env(monkeypatch, tmp_pa
                                            visibility="hidden", pane_status="pane_alive",
                                            effective_model="claude-opus-5-5", effective_effort="medium")
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             await sessions.refresh()
             _front_desk_composite(store, sessions, bound=("localhost:old", old["session_generation"]))
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=_machine(tmp_path))
@@ -362,7 +364,7 @@ def test_front_desk_recovery_spec_hides_parentless_seat_before_binding_loads(mon
             await store.open_session("localhost", "parent", provider="claude", role="lead",
                                      visibility="default", pane_status="pane_alive")
             tmux = ResumeTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             await sessions.refresh()
             _front_desk_composite(store, sessions)  # binding not loaded: nothing bound
             ctl = SpawnCtl(store, sessions, tmux=tmux, machine=_machine(tmp_path), specs=_FdCatalog())
@@ -379,3 +381,131 @@ def test_front_desk_recovery_spec_hides_parentless_seat_before_binding_loads(mon
         finally:
             store.stop()
     asyncio.run(run())
+
+
+async def _fd_fleet(store, sessions):
+    """Bound front desk (an ordinary lead) beside a Daff seat, a worker and a non-holder `assistant`."""
+    fd = await store.open_session(HOST, "fd", role="lead")
+    await store.open_session(HOST, "daff", role="partner-assistant")
+    await store.open_session(HOST, "worker", role="worker")
+    await store.open_session(HOST, "imposter", role="assistant")
+    await sessions.refresh()
+    _front_desk_composite(store, sessions, bound=(f"{HOST}:fd", fd["session_generation"]))
+
+
+async def _seat_auth(store, name, generation=None):
+    row = await store.fetch_session(HOST, name)
+    return {"token_verified": True, "stream_id": f"{HOST}:{name}",
+            "session_generation": generation or row["session_generation"]}
+
+
+def _fd_roles(monkeypatch):
+    monkeypatch.setenv("PENTACLE_ASSISTANT_ROLE", "assistant")
+    monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", "partner-assistant")
+
+
+def test_front_desk_sets_daff_seat_role_and_is_recorded_actor(monkeypatch, caplog):
+    _fd_roles(monkeypatch)
+    caplog.set_level("INFO", logger="chat_streamd_v2.sessions")
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        auth = await _seat_auth(store, "fd")
+        await sessions.set_role(HOST, "daff", "worker", auth_context=auth)
+        assert (await store.fetch_session(HOST, "daff"))["role"] == "worker"
+        assert (await store.fetch_role_source(HOST, "daff"))["actor"] == f"{HOST}:fd"
+        line = next(r.getMessage() for r in caplog.records if "role set by front desk" in r.getMessage())
+        assert (f"actor={HOST}:fd generation={auth['session_generation']} target={HOST}:daff "
+                "old=partner-assistant new=worker") in line
+    scenario(check)
+
+
+@pytest.mark.parametrize("caller,stale", [("worker", False), ("imposter", False), ("fd", True)])
+def test_non_holder_seat_cannot_set_daff_role(monkeypatch, caller, stale):
+    _fd_roles(monkeypatch)
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        auth = await _seat_auth(store, caller, "stale-generation" if stale else None)
+        with pytest.raises(VerbError) as exc:
+            await sessions.set_role(HOST, "daff", "worker", auth_context=auth)
+        assert exc.value.code == "role_authority_denied"
+        assert (await store.fetch_session(HOST, "daff"))["role"] == "partner-assistant"
+    scenario(check)
+
+
+def test_unverified_front_desk_claim_cannot_set_daff_role(monkeypatch):
+    _fd_roles(monkeypatch)
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        auth = {**await _seat_auth(store, "fd"), "token_verified": False}
+        with pytest.raises(VerbError) as exc:
+            await sessions.set_role(HOST, "daff", "worker", auth_context=auth)
+        assert exc.value.code == "stream_ownership_unverified"
+        assert (await store.fetch_session(HOST, "daff"))["role"] == "partner-assistant"
+    scenario(check)
+
+
+@pytest.mark.parametrize("target,role", [("fd", "partner-assistant"), ("fd", "worker"), ("daff", "assistant"),
+                                         ("imposter", "worker")])
+def test_front_desk_cannot_change_configured_authority(monkeypatch, target, role):
+    _fd_roles(monkeypatch)
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        before = (await store.fetch_session(HOST, target))["role"]
+        with pytest.raises(VerbError) as exc:
+            await sessions.set_role(HOST, target, role, auth_context=await _seat_auth(store, "fd"))
+        assert exc.value.code == "role_authority_denied"
+        assert (await store.fetch_session(HOST, target))["role"] == before
+    scenario(check)
+
+
+async def _end_authority(store, how):
+    """Revoke the front-desk policy (operator) or retire the holder's generation."""
+    if how == "revoked":
+        await store.lifecycle_authority_mutate(
+            {"action": "revoke", "request_id": "fixture-revoke", "reason": "fixture revoke", "expected_revision": 0},
+            {**OPERATOR, "_consent_id": "fixture-consent"}, "assistant")
+    else:
+        generation = (await store.fetch_session(HOST, "fd"))["session_generation"]
+        await store.submit(lambda c: (c.execute("INSERT INTO v2_host_transfer_retirements VALUES (?,?,?,?)",
+                                                (f"{HOST}:fd", generation, "fixture", 1.0)), c.commit()))
+
+
+@pytest.mark.parametrize("how", ["revoked", "retired"])
+def test_former_holder_cannot_set_daff_role(monkeypatch, how):
+    _fd_roles(monkeypatch)
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        await _end_authority(store, how)
+        with pytest.raises(VerbError) as exc:
+            await sessions.set_role(HOST, "daff", "worker", auth_context=await _seat_auth(store, "fd"))
+        assert exc.value.code == "role_authority_denied"
+        assert (await store.fetch_session(HOST, "daff"))["role"] == "partner-assistant"
+    scenario(check)
+
+
+@pytest.mark.parametrize("how", ["revoked", "retired"])
+def test_authority_lost_between_admission_and_commit_writes_nothing(monkeypatch, how):
+    _fd_roles(monkeypatch)
+
+    async def check(store, sessions):
+        await _fd_fleet(store, sessions)
+        admit = sessions.assistant.authorize_role
+        admitted = asyncio.Event()
+
+        async def admit_then_lose(target, role, auth):
+            result = await admit(target, role, auth)
+            admitted.set()
+            await _end_authority(store, how)
+            return result
+        monkeypatch.setattr(sessions.assistant, "authorize_role", admit_then_lose)
+        with pytest.raises(VerbError) as exc:
+            await sessions.set_role(HOST, "daff", "worker", auth_context=await _seat_auth(store, "fd"))
+        assert admitted.is_set() and exc.value.code == "role_authority_denied"
+        assert (await store.fetch_session(HOST, "daff"))["role"] == "partner-assistant"
+        assert await store.fetch_role_source(HOST, "daff") is None
+    scenario(check)

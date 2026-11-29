@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Label chat history replies with the session generation they were read from, and session rows with the durable sequence of the message their preview shows. [Protocol changes within version 2](docs/chat_protocol.md#protocol-versions)
+
 - Keep remote provider spawns available while a healthy satellite processes its next heartbeat. The last completed heartbeat still expires after 120 seconds.
 
 - Show first-attempt release and CI outcomes, scheduled checks and open decisions with `agent-orch reliability score`. [Scorecard inputs and thresholds](docs/release_scorecard.md)

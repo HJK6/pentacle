@@ -41,6 +41,7 @@ GROUPS = (
     ("history_pages", ("Store.fetch_session_event_page",)),
     ("wire_history_pages", (WIRE_HISTORY_PAGE,)),
     ("proof_reads", ("Store.fetch_session_event_tail_for_proof",)),
+    ("routing_positions", ("RoutingIntegrity._advance_locked",)),
 )
 NAME_MAX = 96
 UNNAMED = "unnamed"

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import server
 from server import CLIENT_SEND_QUEUE_MAX, Server, _EncodedFrame
+from main import assemble_server
 
 
 class Socket:
@@ -33,7 +34,7 @@ def _attached(daemon: Server, ws: Socket, *, queue: asyncio.Queue | None = None)
 
 def test_reply_bypasses_saturated_event_queue() -> None:
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = Socket()
         queue = _attached(daemon, ws)
         for index in range(CLIENT_SEND_QUEUE_MAX):
@@ -55,7 +56,7 @@ def test_reply_bypasses_saturated_event_queue() -> None:
 
 def test_event_overflow_never_counts_replies(caplog) -> None:
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = Socket(peer=("127.0.0.1", 9911))
         queue = _attached(daemon, ws)
         daemon._client_identities[ws] = "example-service"
@@ -84,7 +85,7 @@ def test_event_overflow_never_counts_replies(caplog) -> None:
 
 def test_streamed_reply_chunks_stay_contiguous_under_broadcast() -> None:
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = Socket()
         queue = _attached(daemon, ws)
         first_chunk_sent = asyncio.Event()
@@ -129,7 +130,7 @@ def test_streamed_reply_chunks_stay_contiguous_under_broadcast() -> None:
 
 def test_broadcast_emitted_during_request_precedes_its_reply() -> None:
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = Socket()
         _attached(daemon, ws)
 
@@ -162,7 +163,7 @@ def test_reply_to_gone_client_is_noop() -> None:
             raise Gone()
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = GoneSocket()
         _attached(daemon, ws)
         unregister_calls = 0
@@ -207,7 +208,7 @@ def test_welcome_precedes_first_reply() -> None:
             await self.two_frames.wait()
 
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = OneRequestSocket()
 
         async def stopped_writer(_ws: object) -> None:

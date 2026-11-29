@@ -11,6 +11,7 @@ import asyncio
 import pytest
 
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl, VerbError  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -54,7 +55,7 @@ def _two_spawns(second_msg_overrides: dict | None = None):
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             base = {"objective": "Exercise the existing spawn contract", "command": "stub", "idempotency_key": "k1", "request_id": "r1"}
             first = await ctl.spawn(dict(base), HOST)
@@ -89,7 +90,7 @@ def test_same_request_id_replays_and_creates_no_second_pane() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             message = {"objective": "Exercise the existing spawn contract", "command": "stub", "request_id": "same-request"}
             return await ctl.spawn(dict(message), HOST), await ctl.spawn(dict(message), HOST), tmux
         finally:
@@ -132,7 +133,7 @@ def test_N_concurrent_same_key_fires_collapse_to_one_pane_and_one_row() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             base = {"objective": "Exercise idempotent spawn", "command": "stub", "idempotency_key": "kC"}  # no session_name -> minted
             # Fire 5 concurrently; each mints its own name before the atomic claim.
@@ -178,7 +179,7 @@ def test_distinct_keys_same_payload_are_distinct_and_scoped() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             first = await ctl.spawn(
                 {"objective": "Exercise the existing spawn contract", "command": "stub", "idempotency_key": "key-a", "request_id": "request-a"},
                 HOST,
@@ -206,7 +207,7 @@ def test_same_key_replay_keeps_reserved_id() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             base = {"objective": "Exercise the existing spawn contract",
                 "command": "stub",
                 "session_name": "reserved-name",
@@ -247,7 +248,7 @@ def test_in_flight_same_key_replays_starting_without_a_second_pane() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             # Simulate the winner holding an in-flight reservation for key kF.
             claim = await store.atomic_claim_or_replay(
@@ -366,7 +367,7 @@ def test_terminal_failed_same_key_allows_new_spawn() -> None:
         tmux = PerNameTmux()
         store = Store(":memory:"); store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             await store.set_spawn_outcome(HOST, "deadname", "failed", request_id="rf",
                                           reason="boot_not_ready: nope", idempotency_key="kG")
             reply = await ctl.spawn({"objective": "Retry recorded failure", "command": "stub",
@@ -391,7 +392,7 @@ def test_delivered_outcome_with_purged_row_replays_starting_not_failure() -> Non
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             # A delivered outcome keyed kP, but no sessions row (purged).
             await store.set_spawn_outcome(
@@ -431,7 +432,7 @@ def test_delayed_same_key_fire_after_success_noops_via_persisted_outcome() -> No
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             first = await ctl.spawn(
                 {"objective": "Exercise the existing spawn contract", "command": "stub", "idempotency_key": "kL", "request_id": "r1"}, HOST
@@ -473,7 +474,7 @@ def _spawn_then_retry_after(make_dead, *, retry_overrides: dict | None = None):
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             base = {"objective": "Exercise the existing spawn contract", "command": "stub", "idempotency_key": "kD", "request_id": "r1"}
             first = await ctl.spawn(dict(base), HOST)
@@ -628,7 +629,7 @@ async def test_native_token_stages_once_after_claim_and_replay_preserves_file(tm
     store = Store(':memory:'); store.start(); tmux = _TokenTmux()
     machine = _native_machine(tmp_path)
     try:
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         ctl = SpawnCtl(store, sessions, tmux=tmux, machine=machine)
         message = _native_message(provider)
         first = await ctl.spawn(message, HOST)
@@ -656,7 +657,7 @@ async def test_inflight_claim_loser_and_disconnected_caller_do_not_restage(tmp_p
     store=Store(':memory:'); store.start(); tmux=_TokenTmux(); tmux.creation_release.clear()
     machine=_native_machine(tmp_path)
     try:
-        sessions=Sessions(store,tmux=tmux,local_host=HOST)
+        sessions=assemble_sessions(store,tmux=tmux,local_host=HOST)
         ctl=SpawnCtl(store,sessions,tmux=tmux,machine=machine)
         first=asyncio.create_task(ctl.spawn(_native_message(),HOST))
         await asyncio.wait_for(tmux.creation_entered.wait(),3)
@@ -680,7 +681,7 @@ async def test_stage_failure_is_truthful_and_releases_only_own_reservation(tmp_p
     store=Store(':memory:'); store.start(); tmux=_TokenTmux(); tmux.stage_failure=True
     try:
         assert await store.reserve_stream_id(HOST,'foreign',ttl_s=30,request_id='foreign',nonce='foreign')
-        ctl=SpawnCtl(store,Sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
+        ctl=SpawnCtl(store,assemble_sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
         with pytest.raises(VerbError) as error: await ctl.spawn(_native_message(),HOST)
         assert error.value.code=='token_stage_failed'
         assert 'fixture transport' not in str(error.value)
@@ -702,7 +703,7 @@ async def test_known_qa_refusal_stages_nothing_and_status_keeps_reason(tmp_path)
         token='fixture-only-token'
         store.set_spec_identity_resolver(lambda value:value)
         await store.open_session(HOST,'worker',role='worker',spec_id='spec_fixture__work',token_hash=hashlib.sha256(token.encode()).hexdigest(),token_hash_version='sha256:v1')
-        ctl=SpawnCtl(store,Sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
+        ctl=SpawnCtl(store,assemble_sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
         message=_native_message(role='qa',from_stream_id=f'{HOST}:forged',stream_token=token,qa_spec_id='spec_fixture__work',qa_surface='implementation',qa_cycle=1)
         with pytest.raises(VerbError) as error: await ctl.spawn(message,HOST)
         assert error.value.code=='qa_unauthorized'
@@ -720,7 +721,7 @@ async def test_known_qa_refusal_stages_nothing_and_status_keeps_reason(tmp_path)
 async def test_explicit_command_and_frozen_request_do_not_stage_tokens(tmp_path):
     store=Store(':memory:'); store.start(); tmux=_TokenTmux()
     try:
-        ctl=SpawnCtl(store,Sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
+        ctl=SpawnCtl(store,assemble_sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
         await ctl.spawn(_native_message(command='fixture-command'),HOST)
         assert tmux.stages==[]
         await store.set_spawn_admission_hold(HOST,held_until=__import__('time').time()+30,reason='fixture')
@@ -736,7 +737,7 @@ async def test_keyless_name_refusal_preserves_existing_token_file(tmp_path):
     from pathlib import Path
     store=Store(':memory:'); store.start(); tmux=_TokenTmux(); machine=_native_machine(tmp_path)
     try:
-        ctl=SpawnCtl(store,Sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=machine)
+        ctl=SpawnCtl(store,assemble_sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=machine)
         message=_native_message(request_id='',idempotency_key='')
         await ctl.spawn(message,HOST)
         path=Path(launch.stream_token_file_for(machine,'owned-token'))
@@ -753,7 +754,7 @@ async def test_cancel_internal_preclaim_preparation_leaves_no_token_or_claim(tmp
     store=Store(':memory:'); store.start(); tmux=_TokenTmux()
     release=asyncio.Event(); entered=asyncio.Event()
     try:
-        ctl=SpawnCtl(store,Sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
+        ctl=SpawnCtl(store,assemble_sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=_native_machine(tmp_path))
         original=ctl._resolve_launch
         async def prepare(*args,**kwargs):
             result=await original(*args,**kwargs)
@@ -790,7 +791,7 @@ async def test_late_binding_change_after_owned_stage_leaves_no_commission_intent
             await store.update_session(HOST,'lead',spec_id=spec,spec_ids=[spec],
                 spec_binding_provenance=[{'spec_id':spec,'provenance':'operator_v2','granting_principal':'new-operator','granted_at':'2026-01-02T00:00:00Z'}])
         tmux.stage_text=changed
-        ctl=SpawnCtl(store,Sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=machine,specs=specs)
+        ctl=SpawnCtl(store,assemble_sessions(store,tmux=tmux,local_host=HOST),tmux=tmux,machine=machine,specs=specs)
         msg=_native_message(role='qa',parent_stream_id=f'{HOST}:lead',from_stream_id=f'{HOST}:lead',stream_token=token,
                             qa_spec_id=spec,qa_surface='implementation',qa_cycle=1)
         with pytest.raises(VerbError) as error: await ctl.spawn(msg,HOST)
@@ -826,7 +827,7 @@ async def test_status_retained_nonfailure_without_reason_does_not_invent_failure
     # after restart, independently of fresh-spawn receipt defaults.
     store = Store(path); store.start(); tmux = PerNameTmux()
     try:
-        ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
         status = await ctl.spawn_status({'target': 'retained-request'}, HOST)
         outcome, = status['outcomes']
         assert outcome['state'] == state

@@ -9,11 +9,14 @@ from pathlib import Path
 from _shared import operator_auth
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from blobs import BlobStore
+from main import assemble_blobs
 from comms import Comms
 from notify import Notify
 from outbound_notices import OutboundNoticeQueue
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from transcribe import Transcriber
@@ -91,7 +94,7 @@ class ErrorAlertsHarness:
                 self.provider = OwnedProvider(self.root)
         else:
             self.provider = Provider(self.store, host="fixture")
-        self.sessions = Sessions(self.store, tmux=self.provider, local_host="fixture")
+        self.sessions = assemble_sessions(self.store, tmux=self.provider, local_host="fixture")
         if self.real_transport and not self.provider.started:
             self.origin = await self.provider.start(self.store, self.sessions)
         else:
@@ -102,7 +105,7 @@ class ErrorAlertsHarness:
                 self.origin = await self.sessions.open(
                     "fixture", "v2-test", provider="codex", visibility="visible"
                 )
-        self.blobs = BlobStore(str(self.root / "blobs"), attachment_store=self.store)
+        self.blobs = assemble_blobs(str(self.root / "blobs"), attachment_store=self.store)
         await self.blobs.start()
         self.comms = Comms(
             self.store,
@@ -138,7 +141,7 @@ class ErrorAlertsHarness:
         )
         self.comms.front_desk_digest = self.digest
         self.queue.front_desk_digest = self.digest
-        self.server = Server(
+        self.server = assemble_server(
             host="127.0.0.1",
             port=self.requested_port,
             store=self.store,

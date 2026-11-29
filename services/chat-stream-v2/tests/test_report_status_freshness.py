@@ -13,7 +13,9 @@ import pytest
 from _shared.work_observations import read_work_candidate, timestamp
 from ledger import Ledger
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 from store_work_lanes import enrich_latest_reports_conn
 from work_lane_progress import member_status_behind
@@ -61,7 +63,7 @@ class Fixture:
     def open_store(self):
         self.store = Store(self.path)
         self.store.start()
-        self.sessions = Sessions(self.store, local_host="fixture")
+        self.sessions = assemble_sessions(self.store, local_host="fixture")
         self.ledger = Ledger(self.store, sessions=self.sessions)
 
     async def scan(self):
@@ -160,7 +162,7 @@ async def test_helpers_witness_replay_and_item_closure(fixture):
     saved = await f.store.get_report("errand")
     assert saved["usage_snapshot"]["attribution"] == {"mode":"exclusive_primary","spec_id":SPEC}
     assert await f.store.submit(lambda c:c.execute("SELECT count(*) FROM v2_work_item_latest_report").fetchone()[0]) == 0
-    lookup = await Server(store=f.store)._on_work_report_get({"report_id":"errand","_auth_context":{
+    lookup = await assemble_server(store=f.store)._on_work_report_get({"report_id":"errand","_auth_context":{
         "service_authenticated":True,"service_actor":"work-report-reader"}})
     assert lookup["provenance_qualified_spec_ids"] == []
     await f.store.update_session("fixture","owner",status="closed")

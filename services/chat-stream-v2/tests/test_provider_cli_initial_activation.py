@@ -17,6 +17,7 @@ async def ready_fixture(tmp_path, monkeypatch, *, serving_seat=True,provider="co
     from account_executor import AccountExecutor
     from account_runtime import AccountRuntime
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     from test_account_rotation import NOW, observation
     from types import SimpleNamespace
@@ -29,7 +30,7 @@ async def ready_fixture(tmp_path, monkeypatch, *, serving_seat=True,provider="co
     finally:
         old_store.stop()
     store=Store(str(tmp_path/"ready-state.db"));store.start()
-    runtime=AccountRuntime(store,Sessions(store,local_host="host-a"),policy={"enabled":True},clock=lambda:NOW)
+    runtime=AccountRuntime(store,assemble_sessions(store,local_host="host-a"),policy={"enabled":True},clock=lambda:NOW)
     runtime.attach(SimpleNamespace(assistant_composite=None,handlers={}),SimpleNamespace(_background_spawns=set()),SimpleNamespace())
     runtime.executor=AccountExecutor(runtime,None,execute=execute)
     await runtime.run(lambda a:a.register(selected))

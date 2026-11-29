@@ -7,6 +7,7 @@ import asyncio
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from recovery import DaffRecovery
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -65,7 +66,7 @@ async def _build(monkeypatch, *, fail_times=0):
     daff = AssistantComposite(store, config=_daff_config(dead["session_generation"]))
     await daff.load_binding()
     await daff.ensure_projection()
-    sessions = Sessions(store, tmux=None, local_host=LOCAL)
+    sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
     # Mark the bound Daff pane preserved-dead, exactly as the reconciler does for
     # a protected seat (open row, pane_status pane_dead), so recovery proceeds.
     await sessions.mark_reconciled_dead(

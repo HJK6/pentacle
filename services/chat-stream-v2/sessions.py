@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 import prockill
 from assistant_policy import AssistantPolicy
+from store_lifecycle_authority import AuthorityError
 from store_qa import SpecInputsUnavailable, spec_binding_source
 from mirror import _extract_live_state, _provider_from_session_name
 from v2_runtime import iso_now
@@ -197,8 +198,14 @@ def with_bootstrap_state(
     """Project whether a newly-opened seat produced any normalized event."""
     result = dict(row)
     internal_seen = bool(result.pop("_bootstrap_event_seen", False))
+    source_seq = result.get("_last_message_seq")
     for key in MESSAGE_SUMMARY_FIELDS - {"last_text", "last_kind"}:
         result.pop(key, None)
+    # The preview's own durable event, chosen by the same apply_message_summary
+    # decision; a source without a durable sequence stays absent.
+    if (isinstance(source_seq, int) and not isinstance(source_seq, bool) and source_seq > 0
+            and result.get("last_text")):
+        result["summary_source_event"] = {"daemon_seq": source_seq}
     seen = internal_seen if event_seen is None else event_seen
     if str(result.get("status") or "open") != "open":
         return result
@@ -1163,7 +1170,7 @@ class Sessions:
             or ""
         ).strip()
 
-        await self.assistant.authorize_role(target, role, auth)
+        holder, by_front_desk = await self.assistant.authorize_role(target, role, auth)
 
         if role == "nexus":
             # `operator` is the daemon-minted operator_authenticated context: a
@@ -1196,15 +1203,18 @@ class Sessions:
             updated = await self.store.update_session(
                 host, session_name, role=role, attendance_gate="role_set", attendance_available=observation_available,
                 expected_spec_source=spec_binding_source(target),
+                role_provenance=("role_set", caller or None, iso_now()),
+                authority_holder=(caller, auth.get("session_generation")) if by_front_desk else None,
             )
         except SpecInputsUnavailable:
             raise VerbError("spec_unavailable", "session binding changed during role update") from None
+        except AuthorityError:
+            raise VerbError("role_authority_denied", "front-desk authority changed before the role was written") from None
         if updated is None or str(updated.get("status") or "open") != "open":
             raise VerbError("unknown_session", f"{stream_id} is no longer open")
-        await self.store.set_session_role_source(
-            host, session_name, role_source="role_set",
-            actor=caller or None, changed_at=iso_now(),
-        )
+        if holder:
+            log.info("role set by front desk actor=%s generation=%s target=%s old=%s new=%s",
+                     caller, auth.get("session_generation"), stream_id, target.get("role"), role)
         cached = self._cache(updated)
         if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
             await emit_if_changed(immediate=True)

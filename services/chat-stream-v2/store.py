@@ -92,6 +92,7 @@ from store_routing import (
     ASSISTANT_COMPOSITE_ROUTES_DDL,
     ASSISTANT_COMPOSITE_ROUTES_DUE_INDEX_DDL,
     ASSISTANT_COMPOSITE_TERMINAL_REPORTS_DDL,
+    HOOK_POSITIONS_DDL,
     OUTBOUND_NOTICE_DDL,
     OUTBOUND_NOTICE_INDEX_DDL,
     ROUTING_INTEGRITY_AUDIT_DDL,
@@ -1534,6 +1535,44 @@ class ReportProvenanceUnavailable(RuntimeError):
         super().__init__("report provenance is unavailable")
 
 
+class SessionEventPage(list):
+    """One history page plus the lifecycle read in the same snapshot.
+
+    A list, so existing page callers are unchanged. ``session_generation`` is
+    ``""`` when the snapshot found no generation for the lifecycle it read.
+    """
+
+    def __init__(self, events=(), *, session_created_at: str | None = None,
+                 session_generation: str = "") -> None:
+        super().__init__(events)
+        self.session_created_at = session_created_at
+        self.session_generation = session_generation
+
+
+def _history_lifecycle_conn(
+    conn: sqlite3.Connection, stream_id: str, generation: str | None,
+) -> tuple[str | None, str]:
+    """Return the page reader's lifecycle: current, or the authorized checkpoint."""
+    host, _, session_name = str(stream_id or "").partition(":")
+    if generation is None:
+        row = conn.execute(
+            "SELECT s.created_at, g.generation FROM sessions s "
+            "LEFT JOIN v2_session_generations g ON g.host=s.host AND g.session_name=s.session_name "
+            "WHERE s.host=? AND s.session_name=?",
+            (host, session_name),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT c.session_created_at, c.generation FROM v2_chat_checkpoints c "
+            "JOIN v2_session_generation_history h USING(host,session_name,generation) "
+            "WHERE c.host=? AND c.session_name=? AND c.generation=? LIMIT 1",
+            (host, session_name, generation),
+        ).fetchone()
+    if row is None:
+        return None, ""
+    return row[0], str(row[1] or "")
+
+
 class ReportProvenanceChanged(RuntimeError):
     """The source session changed after its report provenance was observed."""
 
@@ -1890,6 +1929,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_backfill_conn(conn)
             conn.execute(ROUTING_INTEGRITY_DDL)
             conn.execute(ROUTING_INTEGRITY_AUDIT_DDL)
+            conn.execute(HOOK_POSITIONS_DDL)
             conn.execute(OUTBOUND_NOTICE_DDL)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_v2_outbound_delivered_owed "
@@ -1923,6 +1963,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # name-keyed form, seeding the existing row under the primary name.
             migrate_binding_to_named(conn)
             conn.execute(ASSISTANT_REBIND_AUDIT_DDL)
+            if "binding_name" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_rebind_audit)")}:
+                conn.execute("ALTER TABLE v2_assistant_rebind_audit ADD COLUMN binding_name TEXT")
             conn.execute(ASSISTANT_REBIND_AUDIT_INDEX_DDL)
             conn.execute(ASSISTANT_HANDOFF_PROOF_DDL)
             conn.execute(ASSISTANT_RESTORE_EPISODE_DDL)
@@ -1979,6 +2021,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_v2_assistant_composite_routes_batch "
                 "ON v2_assistant_composite_routes (batched_into_dispatch_id)"
+            )
+            # Lane reads look up the resolved routes that name a lane (resolved_route_dispatch_map).
+            # json_valid (JSON5, as json_extract reads) keeps a malformed route_json write from failing.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_v2_assistant_composite_routes_lane ON v2_assistant_composite_routes "
+                "(json_extract(COALESCE(NULLIF(route_json,''),'{}'),'$.lane_id')) "
+                "WHERE routing_state='resolved' AND json_valid(route_json, 2)"
             )
             if "summary" not in {
                 r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_composite_lanes)")
@@ -3401,9 +3450,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         attendance_gate: str | None = None,
         attendance_available: bool = True,
         transfer_child_watch_custody: bool = False,
+        role_provenance: tuple[str, str | None, str | None] | None = None,
+        authority_holder: tuple[str, str | None] | None = None,
         **fields: Any,
     ) -> dict[str, Any] | None:
-        """Patch named columns on one row. Returns the row, or None if absent."""
+        """Patch named columns on one row. Returns the row, or None if absent.
+
+        `role_provenance` writes the role source in the same transaction;
+        `authority_holder` refuses unless that seat still holds lifecycle authority."""
         if {"objective", "objective_source", "account_binding"}.intersection(fields):
             raise ValueError("objective, objective_source and account_binding are immutable within a session generation")
         fields = _normalize_session_fields(fields)
@@ -3423,6 +3477,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         closing = str(cols.get("status") or "") == "closed"
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            if authority_holder is not None and not lifecycle_authority.holder_is(conn, *authority_holder):
+                raise lifecycle_authority.AuthorityError("role_authority_denied")
             if expected_spec_source is not None:
                 current = _session_for_stream_conn(conn, f"{host}:{session_name}")
                 if spec_binding_source(current) != expected_spec_source:
@@ -3450,6 +3506,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if cur.rowcount == 0:
                 conn.commit()
                 return None
+            if role_provenance is not None:
+                self._write_role_source(conn, host, session_name, *role_provenance)
             if {"assigned_spec_id", "spec_ids", "spec_id"}.intersection(cols):
                 from work_report_freshness import assignment_changed_conn
                 assignment_changed_conn(conn, f"{host}:{session_name}", time.time())
@@ -3510,13 +3568,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def update_context(
         self, host: str, session_name: str, *, expected_generation: str,
         context_tokens: int, model_context_window: int,
-        context_level: str, context_updated_at: str,
+        context_level: str, context_updated_at: str, stage: list | None = None,
     ) -> dict[str, Any] | None:
         """Persist telemetry and every threshold transition in one transaction.
 
         The observer holds the source lifecycle lock, also used by NudgeJob.
         Recording transitions here preserves a compaction between nudge sweeps.
         The existing nudge basis holds the episode; no sessions schema changes.
+        With ``stage``, append the op to run in the caller's transaction instead.
         """
         ranks = {"none": 0, "advisory": 1, "compact": 2}
         if context_level not in ranks or context_tokens < 0 or model_context_window <= 0:
@@ -3531,7 +3590,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if observed is None:
             return None
 
-        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        def _op(conn: sqlite3.Connection, joined: bool = False) -> dict[str, Any] | None:
             row = conn.execute("SELECT * FROM sessions WHERE host=? AND session_name=?",
                                (host, session_name)).fetchone()
             if row is None or row["status"] != "open" or row["created_at"] != expected_generation:
@@ -3595,13 +3654,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                  VALUES (?,?,0,?) ON CONFLICT(stream_id,kind)
                                  DO UPDATE SET basis=excluded.basis""",
                                  (sid, kind, json.dumps(basis, sort_keys=True)))
-                conn.commit()
+                if not joined:
+                    conn.commit()
             except BaseException:
-                conn.rollback()
+                if not joined:
+                    conn.rollback()
                 raise
             return _session_row(conn, conn.execute(
                 "SELECT * FROM sessions WHERE host=? AND session_name=?", (host, session_name)
             ).fetchone())
+        if stage is not None:
+            stage.append(lambda conn: _op(conn, joined=True))
+            return None
         return await self.submit(_op)
 
     async def nudge_state(self, stream_id: str, kind: str) -> dict[str, Any] | None:
@@ -3618,17 +3682,21 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> None:
         """Upsert the post-hoc role provenance for one seat (`role set`)."""
         def _op(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                "INSERT INTO v2_session_role "
-                "(host, session_name, role_source, actor, changed_at) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(host, session_name) DO UPDATE SET "
-                "role_source=excluded.role_source, actor=excluded.actor, "
-                "changed_at=excluded.changed_at",
-                (host, session_name, role_source, actor, changed_at),
-            )
+            self._write_role_source(conn, host, session_name, role_source, actor, changed_at)
             conn.commit()
         await self.submit(_op)
+
+    @staticmethod
+    def _write_role_source(conn, host, session_name, role_source, actor, changed_at) -> None:
+        conn.execute(
+            "INSERT INTO v2_session_role "
+            "(host, session_name, role_source, actor, changed_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(host, session_name) DO UPDATE SET "
+            "role_source=excluded.role_source, actor=excluded.actor, "
+            "changed_at=excluded.changed_at",
+            (host, session_name, role_source, actor, changed_at),
+        )
 
     async def fetch_role_source(self, host: str, session_name: str) -> dict[str, Any] | None:
         """The stored role provenance for one seat, or None if never set post hoc."""
@@ -7396,21 +7464,26 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         The connection keeps its delivery lookup across unrelated local writes.
         A caller's outer transaction always gets a private lookup instead.
+
+        The result is a ``SessionEventPage`` carrying the lifecycle this same
+        snapshot read. A zero-limit history read reads only that lifecycle.
         """
         read = self._session_event_page_reader(
             stream_id, before_daemon_seq=before_daemon_seq, limit=limit,
             generation=generation, after_daemon_seq=after_daemon_seq,
         )
-        if read is None:
+        if read is None and not (history and limit <= 0):
             return []
 
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
             conn.execute("SAVEPOINT session_history_snapshot")
             try:
-                newest_first = read(conn)
+                created_at, session_generation = _history_lifecycle_conn(conn, stream_id, generation)
+                newest_first = read(conn) if read is not None else None
                 if newest_first is None:
-                    return []
+                    return SessionEventPage(session_created_at=created_at,
+                                            session_generation=session_generation)
                 if conn.history_reader:
                     from tell_proof import ProjectionDeliveries, ProjectionReuse
                     version = conn.execute("PRAGMA main.data_version").fetchone()[0]
@@ -7424,8 +7497,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 else:
                     deliveries = self._history_deliveries(conn, shared)
                 try:
-                    return list(reversed(_project_session_events_conn(
-                        conn, newest_first, deliveries=deliveries)))
+                    return SessionEventPage(reversed(_project_session_events_conn(
+                        conn, newest_first, deliveries=deliveries)),
+                        session_created_at=created_at, session_generation=session_generation)
                 finally:
                     deliveries.reuse = None
             finally:

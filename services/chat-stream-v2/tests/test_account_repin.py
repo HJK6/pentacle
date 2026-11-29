@@ -34,8 +34,8 @@ async def host_journey(tmp_path,monkeypatch,provider="codex",platform="macos",*,
     from provider_account_host import NativeHost
     import provider_cli_artifact
     private=tmp_path/"private";private.mkdir(mode=0o700)
-    old_bin=tmp_path/"old-native";old_bin.write_text("old fixture")
-    new_bin=tmp_path/"new-native";new_bin.write_text("new fixture")
+    old_bin=tmp_path/"old-native";old_bin.write_text("old fixture");old_bin.chmod(0o755)
+    new_bin=tmp_path/"new-native";new_bin.write_text("new fixture");new_bin.chmod(0o755)
     cell={"enabled":True,"expected_provider_id":"native-repin","profile_ref":"fixture-profile",
           "executable":str(old_bin),"executable_sha256":hashlib.sha256(old_bin.read_bytes()).hexdigest(),
           "version":"0.1.0","platform":platform,"model":"fixture-model","effort":"high","cwd":str(tmp_path),
@@ -298,7 +298,7 @@ async def split_journey(tmp_path,monkeypatch,provider="codex",platform="macos",*
     store,runtime,host,old,request,calls,native,logins,cell,pin=j
     latest=copy.deepcopy(pin);latest["revision"]=3
     if changed:
-        target=tmp_path/"latest-native";target.write_text("latest fixture")
+        target=tmp_path/"latest-native";target.write_text("latest fixture");target.chmod(0o755)
         sha=hashlib.sha256(target.read_bytes()).hexdigest()
         latest["providers"][provider]["version"]="9.9.9"
         for a in latest["providers"][provider]["artifacts"].values(): a.update(native_sha256=sha,resource_sha256=sha)

@@ -632,7 +632,9 @@ def test_socket_restart_keeps_replay_identity_and_never_redelivers(tmp_path):
     from ledger import Ledger
     from routing_integrity import RoutingIntegrity
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from spawnctl import SpawnCtl
     from store import STREAM_TOKEN_HASH_VERSION
     from tests.test_tell_ledger_row_id import EchoTmux
@@ -656,7 +658,7 @@ def test_socket_restart_keeps_replay_identity_and_never_redelivers(tmp_path):
             store.start()
             assert store._ready.is_set() and store._start_error is None
             try:
-                sessions = Sessions(store, tmux=tmux, local_host="test-host")
+                sessions = assemble_sessions(store, tmux=tmux, local_host="test-host")
                 if not boot:
                     await sessions.open("test-host", "parent", provider="codex")
                     await sessions.open("test-host", "child", provider="codex", parent_stream_id="test-host:parent")
@@ -667,7 +669,7 @@ def test_socket_restart_keeps_replay_identity_and_never_redelivers(tmp_path):
                 ctl = SpawnCtl(store, sessions, tmux=tmux)
                 comms = Comms(store, sessions, ctl)
                 ledger = Ledger(store, sessions=sessions, routing_integrity=RoutingIntegrity(store, sessions))
-                daemon = Server(port=0, store=store, sessions=sessions, spawnctl=ctl,
+                daemon = assemble_server(port=0, store=store, sessions=sessions, spawnctl=ctl,
                                 comms=comms, ledger=ledger, local_host="test-host")
                 port = await daemon.bind()
                 async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:

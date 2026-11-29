@@ -21,7 +21,9 @@ from agent_orch.cli import _classify_self_terminate  # noqa: E402
 from comms import Comms  # noqa: E402
 from ledger import Ledger  # noqa: E402
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -72,7 +74,7 @@ def test_marker_wait_extends_for_a_live_slow_boot(monkeypatch: pytest.MonkeyPatc
     clock = _FakeClock()
     monkeypatch.setattr(spawnctl_mod, "time", _ClockShim(clock))
     tmux = _SlowMarkerTmux(clock)
-    ctl = SpawnCtl(Store(":memory:"), Sessions(Store(":memory:"), tmux=tmux, local_host=HOST), tmux=tmux)
+    ctl = SpawnCtl(Store(":memory:"), assemble_sessions(Store(":memory:"), tmux=tmux, local_host=HOST), tmux=tmux)
 
     ready = asyncio.run(ctl._await_marker("slow", "READY", 0.2, tmux=tmux))
 
@@ -110,7 +112,7 @@ def test_provider_submission_confirmation_has_fixed_deadline_for_changing_remote
     clock = _FakeClock()
     monkeypatch.setattr(spawnctl_mod, "time", _ClockShim(clock))
     tmux = _ChangingProviderReceiptTmux(clock)
-    ctl = SpawnCtl(Store(":memory:"), Sessions(Store(":memory:"), tmux=tmux, local_host=HOST), tmux=tmux)
+    ctl = SpawnCtl(Store(":memory:"), assemble_sessions(Store(":memory:"), tmux=tmux, local_host=HOST), tmux=tmux)
 
     async def no_transcript(_name: str, _needle: str) -> str:
         return "no_transcript"
@@ -187,7 +189,7 @@ def test_new_session_timeout_with_unreachable_probe_stays_reconcilable(
         store.start()
         try:
             tmux = _UnreachableAfterCreateTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
 
             # The live pane carries its reservation's creation nonce in its env
@@ -229,7 +231,7 @@ def test_new_session_timeout_adopts_the_pane_that_was_created() -> None:
         store.start()
         try:
             tmux = _TimeoutAfterCreateTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             reply = await ctl.spawn(
                 {"objective": "Exercise the existing spawn contract", "command": "stub", "session_name": "timeout-created", "request_id": "r-timeout"},
@@ -269,7 +271,7 @@ def test_prompt_submit_failure_does_not_spawn_a_second_pane(monkeypatch: pytest.
         store.start()
         try:
             tmux = _RetryTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             calls = 0
 
@@ -361,10 +363,10 @@ def test_disconnect_mid_spawn_rolls_back_in_background(monkeypatch: pytest.Monke
         store.start()
         try:
             tmux = _CancelledSpawnTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             task = asyncio.create_task(
-                Server(spawnctl=ctl, sessions=sessions, local_host=HOST)._serve(
+                assemble_server(spawnctl=ctl, sessions=sessions, local_host=HOST)._serve(
                     None,
                     json.dumps({"objective": "Exercise the existing spawn contract",
                         "type": "spawn",
@@ -435,7 +437,7 @@ def test_bare_spawn_send_report_terminate_closes_the_row() -> None:
         store.start()
         try:
             tmux = _BareReportTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             spawnctl = SpawnCtl(store, sessions, tmux=tmux)
             await sessions.open(HOST, "leader")
             spawned = await spawnctl.spawn(
@@ -495,7 +497,7 @@ def test_negative_spawn_flag_survives_cli_resolution_and_persists_false() -> Non
         store.start()
         try:
             tmux = _BareReportTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             spawnctl = SpawnCtl(store, sessions, tmux=tmux)
             await sessions.open(HOST, "leader")
             args = SimpleNamespace(self_close_on_completion=False)
@@ -542,7 +544,7 @@ def test_await_spawn_resolves_a_null_stream_by_spawn_request_id() -> None:
                 request_id="spawn-request-only",
                 delivery_evidence="confirmed",
             )
-            ctl = SpawnCtl(store, Sessions(store, local_host=HOST), tmux=object())
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host=HOST), tmux=object())
             return await ctl.await_spawn({"spawn_request_id": "spawn-request-only"})
         finally:
             store.stop()
@@ -566,7 +568,7 @@ def test_await_spawn_indeterminate_reports_starting_until_reconciled_ready() -> 
                 request_id="spawn-indeterminate",
                 reason="confirmation pending",
             )
-            ctl = SpawnCtl(store, Sessions(store, local_host=HOST), tmux=object())
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host=HOST), tmux=object())
             pending = await ctl.await_spawn({"spawn_request_id": "spawn-indeterminate"})
             await store.set_spawn_outcome(
                 HOST,

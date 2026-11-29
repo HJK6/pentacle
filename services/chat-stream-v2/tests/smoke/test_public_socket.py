@@ -3,11 +3,12 @@ import asyncio
 import json
 import websockets
 from server import Server
+from main import assemble_server
 
 
 def test_loopback_hello_snapshot_and_unknown_command_error():
     async def run():
-        server = Server(host="127.0.0.1", port=0)
+        server = assemble_server(host="127.0.0.1", port=0)
         port = await server.bind()
         try:
             async with websockets.connect(f'ws://127.0.0.1:{port}') as socket:

@@ -604,6 +604,7 @@ def test_authenticated_send_fanout_and_proof(tmp_path, monkeypatch, record_prope
     import websockets
     from _shared import operator_auth
     from server import Server
+    from main import assemble_server
     from test_voice_context import CHAT, CONTEXT, FIXTURE, read_recipient_context
 
     async def run():
@@ -653,7 +654,7 @@ def test_authenticated_send_fanout_and_proof(tmp_path, monkeypatch, record_prope
                 phase = "route"
                 return proof
 
-            server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=comms, local_host=HOST)
+            server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=comms, local_host=HOST)
             composite = AssistantComposite(store, config=config, dispatch=recipient, broadcast=broadcast)
             composite.reply_push = notify
             server.assistant_composite = composite
@@ -1093,6 +1094,7 @@ async def _transfer_during_receipt(tmp_path):
 def test_inflight_refresh_and_restart(tmp_path, monkeypatch, record_property):
     from comms import Comms
     from sessions import Sessions
+    from main import assemble_sessions
     from spawnctl import SpawnCtl
     from store import Store
 
@@ -1111,7 +1113,7 @@ def test_inflight_refresh_and_restart(tmp_path, monkeypatch, record_property):
             frames.append(frame)
 
         def dispatcher(store):
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
             return comms, sessions, main_dispatch_subject(comms, store)
 

@@ -3,6 +3,7 @@ import asyncio
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from ledger import apply_status_card_update, StatusCardError
 import pytest
@@ -84,7 +85,7 @@ def test_working_interval_and_short_turn_reset_tree_episode():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead",
@@ -122,7 +123,7 @@ def test_report_proxy_and_disable_switch(monkeypatch):
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead",
@@ -202,7 +203,7 @@ def test_digest_emits_once_on_eta_threshold_crossing(monkeypatch):
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead",
@@ -238,7 +239,7 @@ def test_stale_generation_and_offline_root_defer_idle_notice():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead",
@@ -273,7 +274,7 @@ def test_tree_idle_and_changed_digest_journey():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", role="assistant", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead", no_watch=True,
@@ -315,7 +316,7 @@ def test_restart_keeps_fired_episode_and_digest_deadline(tmp_path):
         store = Store(db)
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead",
@@ -354,7 +355,7 @@ def test_rebind_rejects_old_root_notice_and_starts_new_root_episode():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             old_root = await sessions.open("hosta", "old-root", provider="shell", no_watch=True)
             new_root = await sessions.open("hosta", "new-root", provider="shell", no_watch=True)
             await store.update_session("hosta", "old-root", pane_status="pane_alive")
@@ -401,7 +402,7 @@ def test_durable_hot_rebind_moves_notice_root_while_old_root_remains_open():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             old_root = await sessions.open(
                 "hosta", "old-root", provider="codex", role="assistant", no_watch=True,
                 pane_status="pane_alive", effective_model="gpt-6-sol", effective_effort="high",
@@ -442,10 +443,12 @@ def test_durable_hot_rebind_moves_notice_root_while_old_root_remains_open():
                 "SELECT * FROM v2_outbound_notices WHERE kind='tree_idle'"
             ).fetchone()))
             assert old_notice["recipient_stream_id"] == "hosta:old-root"
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, *(f'{r["host"]}:{r["session_name"]}' for r in (new_root, old_root)))
             receipt = await composite.rebind({
                 "type": "assistant.rebind", "request_id": "move-notice-root",
                 "expected_revision": 0, "target_stream_id": "hosta:new-root", "clear": False,
-            }, actor_stream_id="hosta:old-root")
+            }, actor_stream_id="hosta:new-root")
             assert receipt["new_binding"]["generation"] == new_root["session_generation"]
             assert composite.config.direct_primary_stream_id == "hosta:new-root"
             assert (await watch.delivery_guard(old_notice)).action == "terminal"
@@ -475,7 +478,7 @@ def test_watch_tick_requires_current_generation_capture_before_idle():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             sessions.apply_live("hosta:root", online=True, pane_status="pane_alive")
@@ -527,7 +530,7 @@ def test_local_mirror_without_capture_does_not_start_idle_clock():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             sessions.apply_live("hosta:root", online=True, pane_status="pane_alive")
@@ -567,7 +570,7 @@ def test_digest_sequence_survives_last_lane_closing_and_reentry(monkeypatch):
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             first = await sessions.open("hosta", "lead", provider="shell", role="lead",
@@ -603,7 +606,7 @@ def test_unknown_root_pane_defers_evaluation_and_queued_delivery():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead",
                                        no_watch=True, parent_stream_id="hosta:root")
@@ -648,7 +651,7 @@ def test_root_offline_gap_restarts_unfired_idle_interval():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             root = await sessions.open("hosta", "root", provider="shell", no_watch=True)
             await store.update_session("hosta", "root", pane_status="pane_alive")
             lead = await sessions.open("hosta", "lead", provider="shell", role="lead",
@@ -680,7 +683,7 @@ def test_root_offline_gap_restarts_unfired_idle_interval():
 
 
 async def _notice_trim_fleet(store):
-    sessions = Sessions(store, local_host="fixture")
+    sessions = assemble_sessions(store, local_host="fixture")
     root = await sessions.open("fixture", "root", provider="shell", role="assistant", no_watch=True)
     await store.update_session("fixture", "root", pane_status="pane_alive")
     lead = await sessions.open("fixture", "lead", provider="shell", role="lead", no_watch=True,

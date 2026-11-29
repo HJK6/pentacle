@@ -26,6 +26,7 @@ from pathlib import Path
 from ingest import Ingest, IngestConfig
 from inventory import InventoryEmitter
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
@@ -81,7 +82,7 @@ def test_codex_tail_resumes_after_restart_when_history_exceeds_budget(tmp_path: 
             )
 
             # -- first daemon lifetime: drain the history --
-            sessions = Sessions(store, local_host="h")
+            sessions = assemble_sessions(store, local_host="h")
             await sessions.refresh()
             ingest = _ingest(store, sessions, [])
             for _ in range(8):
@@ -89,7 +90,7 @@ def test_codex_tail_resumes_after_restart_when_history_exceeds_budget(tmp_path: 
             before = (sessions.get("h:v2-codex") or {}).get("last_event_at")
 
             # -- daemon RESTART: brand-new Sessions + Ingest, all offset state gone --
-            sessions2 = Sessions(store, local_host="h")
+            sessions2 = assemble_sessions(store, local_host="h")
             await sessions2.refresh()
             ingest2 = _ingest(store, sessions2, [])
             # new Codex turns land while/after the restart
@@ -137,7 +138,7 @@ def test_codex_pass_is_bounded_by_budget_and_does_not_starve_a_second_stream(tmp
                                      provider="codex", pane_pid="8123", jsonl_path=str(roll_a))
             await store.open_session("h", "v2-b", visibility="visible",
                                      provider="codex", pane_pid="8124", jsonl_path=str(roll_b))
-            sessions = Sessions(store, local_host="h")
+            sessions = assemble_sessions(store, local_host="h")
             await sessions.refresh()
             ingest = _ingest(store, sessions, [])
 

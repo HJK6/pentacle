@@ -25,6 +25,7 @@ import store_call_diag
 from capacity_retry import CapacityRetry
 from comms import Comms
 from server import Server
+from main import assemble_server
 from spawnctl import SpawnCtl
 from store import STREAM_TOKEN_HASH_VERSION
 from provider_cli_fixtures import release_pair, seed_pin
@@ -63,7 +64,7 @@ async def world(tmp_path, tmux):
     sessions = runtime.sessions
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     comms = Comms(store, sessions, ctl, blob_store=FakeBlobStore(), attachment_root=tmp_path / "attachments")
-    server = Server(store=store, sessions=sessions, comms=comms)
+    server = assemble_server(store=store, sessions=sessions, comms=comms)
     runtime.attach(server, ctl, comms)
     CapacityRetry(store, sessions, comms, None)
     worker = await sessions.open("host-a", "worker", provider="claude", session_generation="worker-one",

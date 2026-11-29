@@ -36,6 +36,7 @@ import shlex
 import shutil
 import uuid
 import hashlib
+import json
 import logging
 import sys
 from pathlib import Path
@@ -58,6 +59,16 @@ CODEX_STARTUP_CONFIG = (
     "sandbox_workspace_write.network_access=true",
 )
 CODEX_DISABLED_FEATURES = ("plugins",)
+
+#: Managed Claude seats only: refuse searches rooted at / or home, which have
+#: stalled the daemon. A hook error or a timeout lets the command run.
+#: A missing script (moved checkout, rollback) exits 1, which never blocks.
+_SEARCH_ROOT_GUARD = shlex.quote(str(Path(__file__).resolve().with_name("tools") / "search_root_guard.py"))
+CLAUDE_SEAT_SETTINGS = json.dumps({
+    "forceLoginMethod": "claudeai", "apiKeyHelper": "", "autoMemoryEnabled": False,
+    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 5, "command":
+        f"test -f {_SEARCH_ROOT_GUARD} && exec {shlex.quote(sys.executable)} -I {_SEARCH_ROOT_GUARD}"}]}]},
+}, separators=(",", ":"))
 
 #: Operator-question policy injected as a launch-level developer_instructions
 #: override (ranks above AGENTS.md). The portable public default routes operator
@@ -682,7 +693,7 @@ def build_launch(
             # authentication helpers cannot override the selected subscription.
             marker = f"exec {shlex.quote(_resolve_local_executable(account_binding.executable))} "
             plan = replace(plan, command=plan.command.replace(marker, marker +
-                "--setting-sources user --settings " + shlex.quote('{"forceLoginMethod":"claudeai","apiKeyHelper":"","autoMemoryEnabled":false}') + " ", 1))
+                "--setting-sources user --settings " + shlex.quote(CLAUDE_SEAT_SETTINGS) + " ", 1))
         # The target shell expands only allowlisted names, then execs a clean
         # non-login shell. API/WIF/cloud/token/endpoint overrides cannot leak in.
         passthrough = " ".join(f'{key}="${{{key}-}}"' for key in sorted(ENV_ALLOWLIST - {"PENTACLE_AUTH_CLAUDE_BIN"}))

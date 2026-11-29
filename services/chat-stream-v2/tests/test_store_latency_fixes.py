@@ -73,19 +73,96 @@ def _count(statements, needle):
                if s.lstrip().upper().startswith("SELECT") and needle in s)
 
 
+def _whole_table_map(conn):
+    # The pre-B6 map over every resolved route: the oracle for the keyed lookups.
+    once = {}
+    for row in conn.execute(
+        "SELECT r.stream_id, r.dispatch_id, "
+        "json_extract(COALESCE(NULLIF(r.route_json,''),'{}'),'$.lane_id') AS lane_id "
+        "FROM v2_assistant_composite_routes AS r WHERE r.routing_state='resolved'"):
+        if row["lane_id"] is not None:
+            once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
+    for row in conn.execute(
+        "SELECT o.stream_id, o.dispatch_id, o.lane_id FROM v2_assistant_composite_operations AS o "
+        "JOIN v2_assistant_composite_routes AS r ON r.stream_id=o.stream_id "
+        "AND r.dispatch_id=o.dispatch_id AND r.routing_state='resolved' "
+        "WHERE o.operation='lane.admit'"):
+        once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
+    return once
+
+
 def test_resolved_route_dispatch_map_matches_per_lane_statement():
     lanes = [("asm:a", "L1"), ("asm:a", "L2"), ("asm:b", "L3"), ("asm:a", "L-none")]
 
     def body(conn):
         _seed_routes(conn)
-        mp = resolved_route_dispatch_map(conn)
+        _route(conn, "r6", "asm:a", "d6", "resolved", None)                         # NULL route_json
+        _route(conn, "r7", "asm:a", "d7", "resolved", json.dumps({"other": 1}))     # names no lane
+        _route(conn, "r8", "asm:b", "d8", "resolved", json.dumps({"lane_id": "L4"}))  # lane outside this read
+        _admit(conn, "o7", "asm:a", "d7", "L1")                                      # binds d7 -> L1
+        _admit(conn, "o4", "asm:a", "d4", "L3")                                      # admit on an unresolved route
+        mp = resolved_route_dispatch_map(conn, [lane for _, lane in lanes])
         for stream, lane in lanes:
             per_lane = {r["dispatch_id"] for r in conn.execute(PER_LANE_SQL, (stream, lane, lane))}
             assert (mp.get((stream, lane)) or set()) == per_lane, (stream, lane)
-        assert mp.get(("asm:a", "L1")) == {"d1"}
+        assert mp == {key: ids for key, ids in _whole_table_map(conn).items() if key[1] in {l for _, l in lanes}}
+        assert mp.get(("asm:a", "L1")) == {"d1", "d7"}
         assert mp.get(("asm:a", "L2")) == {"d2", "d3"}
         assert mp.get(("asm:b", "L3")) == {"d5"}
-        assert ("asm:a", "L-none") not in mp
+        assert ("asm:a", "L-none") not in mp and ("asm:b", "L4") not in mp
+        assert resolved_route_dispatch_map(conn, []) == {}
+
+    async def run():
+        store = Store()
+        store.start()
+        try:
+            await store.submit(body)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_lane_route_lookup_uses_the_resolved_lane_index():
+    def body(conn):
+        _seed_routes(conn)
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        try:
+            resolved_route_dispatch_map(conn, ["L1", "L2"])
+        finally:
+            conn.set_trace_callback(None)
+        lookup = next(s for s in statements if "json_extract" in s)
+        plan = " ".join(r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + lookup))
+        assert "USING INDEX idx_v2_assistant_composite_routes_lane" in plan, plan
+        admit = next(s for s in statements if "lane.admit" in s)
+        plan = " ".join(r["detail"] for r in conn.execute("EXPLAIN QUERY PLAN " + admit))
+        assert "USING INDEX" in plan, plan
+
+    async def run():
+        store = Store()
+        store.start()
+        try:
+            await store.submit(body)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_malformed_resolved_route_writes_and_lane_lookup_skips_it():
+    # The lane index must never fail a write (legacy malformed-route tests rely on it).
+    # The keyed lookup skips the malformed row as naming no lane, where the whole-table
+    # oracle raises; a JSON5 route (json.dumps NaN) still counts.
+    def body(conn):
+        _seed_routes(conn)
+        before = resolved_route_dispatch_map(conn, ["L1", "L2"])
+        _route(conn, "bad", "asm:a", "dbad", "resolved", "{")
+        conn.execute("UPDATE v2_assistant_composite_routes SET route_json='{' WHERE route_id='r3'")
+        _route(conn, "nan", "asm:a", "dnan", "resolved", json.dumps({"lane_id": "L1", "x": float("nan")}))
+        conn.commit()
+        assert resolved_route_dispatch_map(conn, ["L1", "L2"]) == {
+            ("asm:a", "L1"): before[("asm:a", "L1")] | {"dnan"}, ("asm:a", "L2"): {"d2"}}
+        with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+            _whole_table_map(conn)
 
     async def run():
         store = Store()
