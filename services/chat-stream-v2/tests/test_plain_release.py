@@ -79,8 +79,12 @@ def rig(tmp_path):
         "data = json.loads(state.read_text())\n"
     )
     executable(bins / "launchctl", common + '''
-assert sys.argv[-1] == 'gui/' + str(os.getuid()) + '/demo.daemon'
+domain = 'gui/' + str(os.getuid())
+label = domain + '/demo.daemon'
 if sys.argv[1] == 'print':
+    assert sys.argv[2:] == [label]
+    if not data.get('loaded', True):
+        sys.exit(113)
     if data['pid']:
         print('  pid =', data['pid'])
     print('  stdout path =', os.environ['FIXTURE_LOG'])
@@ -88,8 +92,23 @@ if sys.argv[1] == 'print':
           '  default environment = {', '    PATH => /usr/bin:/bin', '  }', sep='\\n')
     if 'FIXTURE_JOB_ENV' in os.environ:
         print('  environment = {', *['    ' + line for line in os.environ['FIXTURE_JOB_ENV'].splitlines()], '  }', sep='\\n')
+    sys.exit(0)
+data.setdefault('calls', []).append(sys.argv[1:])
+if sys.argv[1] == 'bootout':
+    assert sys.argv[2:] == [label] and data.get('loaded', True)
+    data['loaded'] = False
+    if data['mode'] != 'linger':
+        data['pid'] = None
+    starts = False
+elif sys.argv[1] == 'bootstrap':
+    assert sys.argv[2:] == [domain, os.environ['HOME'] + '/Library/LaunchAgents/demo.daemon.plist']
+    # bootstrap_failure: the first bootstrap fails and loads nothing.
+    starts = not (data['mode'] == 'bootstrap_failure' and [c[0] for c in data['calls']].count('bootstrap') == 1)
+    data['loaded'] = starts
 else:
-    assert sys.argv[1:-1] == ['kickstart', '-k']
+    assert sys.argv[1:] == ['kickstart', '-k', label]
+    starts = data.get('loaded', True)
+if starts:
     sha = subprocess.check_output(
         ['git', '-C', os.environ['PENTACLE_RELEASE_RUNTIME_CHECKOUT'], 'rev-parse', 'HEAD'],
         text=True,
@@ -104,7 +123,12 @@ else:
     else:
         data['serving'] = sha
     pathlib.Path(os.environ['FIXTURE_LOG']).write_text('generation=' + json.dumps({'pid': data['pid'], 'start': 'Fri Nov 27 08:00:00 2026', 'boot_uuid': '12345678-1234-4234-8234-123456789abc'}, separators=(',', ':')) + ' chat_streamd_v2 listening on fixture\\n')
-    state.write_text(json.dumps(data))
+state.write_text(json.dumps(data))
+sys.exit(0 if starts or sys.argv[1] == 'bootout' else 5)
+''')
+    executable(bins / "ps", common + '''
+assert sys.argv[1] == '-p'
+sys.exit(0 if data['pid'] == int(sys.argv[2]) else 1)
 ''')
     probe = bins / "probe wrapper"
     executable(probe, common + '''
@@ -124,6 +148,15 @@ if pathlib.Path(sys.argv[1]).name == 'restart_probe.py':
     if sys.argv[2] == 'verify' and os.environ.get('FIXTURE_PROBE_FAIL') == '1':
         print('1 ok:delivered - delivery_rows=2 target_events=1 <-- CHECK')
         sys.exit(1)
+    sys.exit(0)
+if pathlib.Path(sys.argv[1]).name == 'preimage_clone_pair.py':
+    assert data['pid'] is None and not data.get('loaded', True), 'clone while the daemon runs'
+    data.setdefault('calls', []).append(['clone', sys.argv[2]])
+    state.write_text(json.dumps(data))
+    if 'FIXTURE_CLONE_FAIL' in os.environ:
+        sys.exit('STOP: sessions.db-journal present')
+    pathlib.Path(sys.argv[2]).mkdir()
+    print(json.dumps({'dest': sys.argv[2], 'files': [{'name': 'sessions.db', 'bytes': 4096}]}))
     sys.exit(0)
 if pathlib.Path(sys.argv[1]).name == 'helper_release.py':
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
@@ -145,7 +178,7 @@ print(n if sys.argv[1] == '+%s' else '00:00:00')
            "FIXTURE_STATE": str(state), "FIXTURE_CLOCK": str(clock), "FIXTURE_LOG": str(log),
            PREFIX + "RUNTIME_CHECKOUT": str(rt), PREFIX + "LAUNCHD_LABEL": "demo.daemon",
            PREFIX + "RUNTIME_PYTHON": str(probe), PREFIX + "DAEMON_URL": "ws://127.0.0.1:12345"}
-    for setting in ("PUTBACK_WORK", "RECORD_DIR", "PROBE_TARGET"):
+    for setting in ("PUTBACK_WORK", "RECORD_DIR", "PROBE_TARGET", "PREIMAGE_DIR"):
         env.pop(PREFIX + setting, None)
     return env, rt, state, {"prior": prior, "target": target, "diverged": diverged,
                             "changed_requirements": changed_requirements, "only_local": only_local, "helper_change": helper_change}
@@ -498,3 +531,140 @@ def test_unstage_reports_restore_instruction(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, 'argv', ['helper_release', 'unstage', '--work', str(work)])
     assert helper.main() == 5
     assert 'restore the policy first' in capsys.readouterr().out
+
+
+RECORD_KEYS = ["target", "prior", "outcome", "exit_code", "preflight", "stop", "serving", "old_pid",
+               "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s"]
+
+
+def preimage_rig(rig, tmp_path):
+    env, rt, state, shas = rig
+    plist = Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(plistlib.dumps(UNCONFIGURED))
+    records = tmp_path / "records"
+    records.mkdir()
+    env.update({PREFIX + "PREIMAGE_DIR": str(tmp_path / "preimage"), PREFIX + "RECORD_DIR": str(records)})
+    domain = f"gui/{os.getuid()}"
+    calls = {"bootout": ["bootout", domain + "/demo.daemon"], "clone": ["clone", str(tmp_path / "preimage")],
+             "bootstrap": ["bootstrap", domain, str(plist)], "kickstart": ["kickstart", "-k", domain + "/demo.daemon"]}
+    return env, rt, state, shas, records, calls
+
+
+def only_record(directory):
+    records = list(directory.glob("*.json"))
+    assert len(records) == 1
+    return json.loads(records[0].read_text())
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_unset_preimage_dir_keeps_the_single_kickstart(rig, tmp_path, value):
+    env, rt, state, shas = rig
+    records = tmp_path / "records"
+    records.mkdir()
+    env[PREFIX + "RECORD_DIR"] = str(records)
+    if value is not None:
+        env[PREFIX + "PREIMAGE_DIR"] = value
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [["kickstart", "-k", f"gui/{os.getuid()}/demo.daemon"]]
+    assert observed["restarts"] == [shas["target"]]
+    assert list(only_record(records)) == RECORD_KEYS
+    assert "preimage" not in result.stdout
+
+
+def test_preimage_release_stops_once_clones_then_bootstraps(rig, tmp_path):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"]]
+    assert observed["restarts"] == [shas["target"]] and observed["serving"] == shas["target"]
+    record = only_record(records)
+    assert list(record) == RECORD_KEYS + ["preimage_dir", "preimage_rc", "preimage"]
+    assert record["outcome"] == "released" and record["new_pid"] == 101
+    assert record["preimage_dir"] == str(tmp_path / "preimage") and record["preimage_rc"] == 0
+    assert record["preimage"]["dest"] == str(tmp_path / "preimage")
+
+
+def test_preimage_clone_failure_starts_prior_and_refuses(rig, tmp_path):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    env["FIXTURE_CLONE_FAIL"] = "1"
+    result = invoke(env, shas["target"])
+    assert result.returncode == 2 and "REFUSED: preimage clone failed" in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"]]
+    assert observed["restarts"] == [shas["prior"]] and observed["serving"] == shas["prior"]
+    record = only_record(records)
+    assert record["outcome"] == "refused" and record["new_pid"] == 101 and record["serving"]
+    assert record["preimage_rc"] == 1 and "journal present" in record["preimage"]
+
+
+@pytest.mark.parametrize(("mode", "restart"), [("bootstrap_failure", "bootstrap"), ("putback", "kickstart")])
+def test_preimage_target_failure_after_clone_puts_prior_back(rig, tmp_path, mode, restart):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    change(state, mode=mode)
+    result = invoke(env, shas["target"])
+    assert result.returncode == 4 and "PRIOR RESTORED" in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"], calls[restart]]
+    assert observed["serving"] == shas["prior"]
+    assert observed["restarts"] == ([shas["prior"]] if mode == "bootstrap_failure" else [shas["target"], shas["prior"]])
+    record = only_record(records)
+    assert record["outcome"] == "put_back" and record["preimage_rc"] == 0
+
+
+def test_preimage_old_pid_outliving_bootout_needs_a_human_without_clone(rig, tmp_path):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    change(state, mode="linger")
+    result = invoke(env, shas["target"])
+    assert result.returncode == 5 and "still running after bootout" in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"] == [calls["bootout"]] and not observed["restarts"]
+    assert only_record(records)["preimage_rc"] is None
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("relative", "absolute path that does not exist"), ("exists", "absolute path that does not exist"),
+    ("no_plist", "needs the launchd plist"),
+])
+def test_preimage_preflight_refusals_change_nothing(rig, tmp_path, case, reason):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    if case == "relative":
+        env[PREFIX + "PREIMAGE_DIR"] = "preimage"
+    elif case == "exists":
+        (tmp_path / "preimage").mkdir()
+    else:
+        (Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist").unlink()
+    result = invoke(env, shas["target"], "--dry-run")
+    assert result.returncode == 2 and reason in result.stdout, result
+    clean_prior(rt, state, shas["prior"])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="clonefile(2) is macOS only")
+def test_preimage_clone_pair_clones_both_stores_and_refuses_a_journal(tmp_path):
+    import sqlite3
+
+    live = tmp_path / "home/.local/share/pentacle-stream"
+    live.mkdir(parents=True)
+    for name in ("sessions.db", "sessions_archive.db"):
+        db = sqlite3.connect(live / name)
+        db.execute("create table t (x)")
+        db.commit()
+        db.close()
+    env = {**os.environ, "HOME": str(tmp_path / "home")}
+    tool = [sys.executable, "-I", str(DEPLOY / "preimage_clone_pair.py")]
+    done = subprocess.run([*tool, str(tmp_path / "first")], env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done
+    receipt = json.loads(done.stdout)
+    assert [f["name"] for f in receipt["files"]] == ["sessions.db", "sessions_archive.db"]
+    assert receipt["headers"]["sessions.db"]["page_count"] >= 1
+    assert (tmp_path / "first/sessions.db").read_bytes() == (live / "sessions.db").read_bytes()
+    (live / "sessions.db-journal").write_bytes(b"")
+    refused = subprocess.run([*tool, str(tmp_path / "second")], env=env, capture_output=True, text=True, timeout=60)
+    assert refused.returncode == 1 and "sessions.db-journal present" in refused.stderr
+    assert not (tmp_path / "second").exists()
