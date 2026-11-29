@@ -1245,7 +1245,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if audit_evidence.exists():
                         audit_errors.extend(audit.verdict(audit_evidence))
                         if sys.platform.startswith("linux"):
-                            audit_errors.extend(audit.trace_verdict(trace_file, audit_evidence, venv))
+                            audit_errors.extend(audit.trace_verdict(trace_file, audit_evidence, venv, tmp, checkout))
                     else:
                         audit_errors.append("missing observer evidence")
                 except (OSError, ValueError, KeyError, TypeError) as exc:
