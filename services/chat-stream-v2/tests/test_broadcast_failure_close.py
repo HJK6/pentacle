@@ -23,17 +23,17 @@ from test_send_image import FakeBlobStore, FakeTmux, _att
 
 async def _commit(site, store, sessions, broadcast, tmp_path):
     if site in ("ingest", "event_push"):
-        await store.open_session("hostc", "v2-abc", visibility="visible")
+        await store.open_session("host-n", "v2-abc", visibility="visible")
         await sessions.refresh()
     if site == "ingest":
         with contextlib.suppress(RuntimeError):
-            await append_ingested_event(store, broadcast, _ev(f"u{tmp_path.name}"), recent_limit=500, sessions=sessions)
-        return "hostc:v2-abc"
+            await append_ingested_event(store, broadcast, _ev(f"u{tmp_path.name}", stream_id="host-n:v2-abc"), recent_limit=500, sessions=sessions)
+        return "host-n:v2-abc"
     if site == "event_push":
         ep = EventPush(store, broadcast, _Alerts(), recent_limit=500, sessions=sessions)
         ep._secret = lambda: asyncio.sleep(0, "s3cret")
-        await ep.handle_push(_push(ep, [_ev("u1")]))
-        return "hostc:v2-abc"
+        await ep.handle_push(_push(ep, [_ev("u1", stream_id="host-n:v2-abc")], host="host-n"))
+        return "host-n:v2-abc"
     if site == "send_image":
         await sessions.open("localhost", "img-seat", provider="claude")
         comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=FakeTmux()), hosts=None, blob_store=FakeBlobStore())
