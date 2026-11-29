@@ -44,6 +44,7 @@ from typing import Callable
 
 from websockets.sync.client import connect
 
+from _shared.tmux_belt import carry_belt
 from tools.run_gate import (
     _process_group_popen_kwargs,
     _set_parent_death_signal,
@@ -179,9 +180,9 @@ class TmuxNamespace:
             json.dumps({"machines": [{"name": LOCAL_HOST}]}, indent=2) + "\n",
             encoding="utf-8",
         )
-        self._env = dict(os.environ if env is None else env)
+        # A caller env built from scratch (the contract tier's) still carries the belt.
+        self._env = carry_belt(dict(os.environ if env is None else env))
         self._env.pop("TMUX", None)
-        self._env.pop("TMUX_TMPDIR", None)
         self.wrapper = tmp_path / f"tmux-{name}"
         self.wrapper.write_text(
             "#!/bin/sh\n"
@@ -210,7 +211,6 @@ class TmuxNamespace:
             env.pop(name, None)
         env["PENTACLE_MACHINES_FILE"] = str(self.machines_file)
         env.pop("TMUX", None)
-        env.pop("TMUX_TMPDIR", None)
         return env
 
     def run(self, *args: str) -> subprocess.CompletedProcess[str]:

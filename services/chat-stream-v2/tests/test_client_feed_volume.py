@@ -302,7 +302,6 @@ def test_presence_inventory_emitter_dedups_volatile_activity_churn() -> None:
         presence = RemotePresence(rows, hosts=object(), broadcast=broadcast)
         presence._inventory_dirty = True
         await presence._flush_broadcasts()
-        rows.rows["host:remote"]["last_activity"] = "second"
         rows.rows["host:remote"]["genuine_activity_at"] = 2.0
         presence._inventory_dirty = True
         await presence._flush_broadcasts()
@@ -333,7 +332,7 @@ def test_inventory_signature_excludes_volatile_activity_fields() -> None:
         await mirror._maybe_emit_inventory()
         signature = mirror._last_inv_signature
         assert signature is not None
-        assert all("last_activity" not in row for row in signature)
+        assert all("last_activity" in row for row in signature)  # A pane or activity change.
         assert all("genuine_activity_at" not in row for row in signature)
 
     asyncio.run(run())

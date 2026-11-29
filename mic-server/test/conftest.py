@@ -2,7 +2,14 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import pytest
+
+_SERVICES_ROOT = str(Path(__file__).resolve().parents[2] / 'services')
+if _SERVICES_ROOT not in sys.path:
+    sys.path.insert(0, _SERVICES_ROOT)
+# The tmux socket belt: TMUX_TMPDIR is session-private and TMUX is dropped before anything runs.
+pytest_plugins = ['_shared.tmux_belt']
 
 
 @pytest.fixture(autouse=True)

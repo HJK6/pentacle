@@ -18,6 +18,9 @@ SERVICES_ROOT = ROOT.parent
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
+# The tmux socket belt: TMUX_TMPDIR is session-private and TMUX is dropped before anything runs.
+pytest_plugins = ["_shared.tmux_belt"]
+
 import _ao_basetemp  # noqa: E402
 from _shared import xfail_lint  # noqa: E402
 from _shared.test_resource_ledger import ResourceLedger, resource_cleanup_audit  # noqa: E402
