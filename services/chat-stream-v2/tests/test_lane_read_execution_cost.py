@@ -196,7 +196,8 @@ async def _build_due_inventory(env, tmp_path):
     inv = WorkLanesInventory(env.store, NO_SESSIONS, _noop_broadcast)
     # A due cache with non-None roots so needs_refresh() fires; the injected
     # reader stands in for the ledger pass and never re-triggers the drain.
-    inv.worked = WorkedCache(tmp_path, tmp_path / "work", changed=lambda: None, reader=recorder)
+    inv.worked = WorkedCache(tmp_path, tmp_path / "work", changed=lambda: None, reader=recorder,
+                             initial_delay_s=0)
     return inv, captured
 
 
@@ -258,6 +259,26 @@ def test_due_census_controls_due_empty_and_not_due(tmp_path):
         captured.clear()
         await _drain_once(inv)
         assert "ids" not in captured
+
+    run(body, path=str(tmp_path / "db.sqlite"))
+
+
+def test_census_skips_boot_window(tmp_path):
+    """A fresh cache runs no census on the first drain after boot."""
+    root = tmp_path / "memory"
+
+    async def body(env):
+        await _seed_lanes(env, root)
+        captured = {}
+
+        def recorder(spec_ids, *_):
+            captured["ids"] = set(spec_ids)
+            return {spec: None for spec in spec_ids}
+
+        inv = WorkLanesInventory(env.store, NO_SESSIONS, _noop_broadcast)
+        inv.worked = WorkedCache(tmp_path, tmp_path / "work", changed=lambda: None, reader=recorder)
+        await _drain_once(inv)
+        assert captured == {} and inv.worked._task is None
 
     run(body, path=str(tmp_path / "db.sqlite"))
 
