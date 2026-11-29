@@ -70,7 +70,7 @@ async def _subscriber(daemon, **subscribe):
     return ws
 
 
-async def _run(site, tmp_path, *, fail=True, second=False):
+async def _run(site, tmp_path, *, fail=True, clock=None):
     store = Store(":memory:"); store.start()
     sessions, facts = Sessions(store, local_host="h"), []
     daemon = server_module.Server(port=0, store=store, sessions=sessions, local_host="h")
@@ -83,11 +83,17 @@ async def _run(site, tmp_path, *, fail=True, second=False):
         await daemon.bind()
         subscriber, unrelated = await _subscriber(daemon), await _subscriber(daemon, opened_by_host_ids=["elsewhere"])
         stream_id = await _commit(site, store, sessions, failing if fail else daemon.broadcast, tmp_path)
-        if second:  # A later subscriber, then a second failure on the same stream inside the bound.
+        sentinel = {"type": "chat.event", "event": {"stream_id": "x:unregistered", "text": "sentinel"}}
+        if clock:  # A later subscriber; a different stream fails inside the 60 s bound, then once it passes.
             later = await _subscriber(daemon)
-            await _commit(site, store, sessions, failing, tmp_path / "again")
-        await daemon.broadcast({"type": "chat.event", "event": {"stream_id": "x:unregistered", "text": "sentinel"}})
-        seen = [await _until_sentinel(ws) for ws in (subscriber, unrelated, *([later] if second else []))]
+            await _commit("send_image", store, sessions, failing, tmp_path)
+            await daemon.broadcast(sentinel)
+            kept = await _until_sentinel(later)
+            clock[0] += 60
+            await _commit(site, store, sessions, failing, tmp_path / "rearmed")
+        await daemon.broadcast(sentinel)
+        seen = [await _until_sentinel(ws) for ws in (subscriber, unrelated)]
+        seen += [kept, await _until_sentinel(later)] if clock else []
         async with connect(f"ws://127.0.0.1:{daemon.port}") as ws:
             await ws.send(json.dumps({"type": "request_stream_events", "stream_id": stream_id, "request_id": "r"}))
             async with asyncio.timeout(5):
@@ -108,12 +114,13 @@ def test_failed_broadcast_after_commit_closes_only_that_streams_subscribers(site
         r.levelno == logging.ERROR and stream_id in r.getMessage() for r in caplog.records)
 
 
-def test_second_failure_within_bound_alerts_without_closing(tmp_path, caplog, monkeypatch):
-    monkeypatch.setattr(server_module, "_monotonic", lambda: 1000.0)
-    stream_id, ((_, code), _, (_, later_code)), _, facts = asyncio.run(_run("ingest", tmp_path, second=True))
-    assert code == 1011 and later_code is None
-    assert [f.code for f in facts] == ["broadcast_failed"] * 2
-    assert sum(r.levelno == logging.ERROR and stream_id in r.getMessage() for r in caplog.records) == 2
+def test_other_stream_failure_within_bound_alerts_without_closing_then_rearms(tmp_path, caplog, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(server_module, "_monotonic", lambda: clock[0])
+    _, ((_, code), _, (_, kept_code), (_, rearmed_code)), _, facts = asyncio.run(_run("ingest", tmp_path, clock=clock))
+    assert code == 1011 and kept_code is None and rearmed_code == 1011
+    assert [f.code for f in facts] == ["broadcast_failed"] * 3
+    assert any(r.levelno == logging.ERROR and "localhost:img-seat" in r.getMessage() for r in caplog.records)
 
 
 def test_normal_broadcast_closes_nothing(tmp_path):
