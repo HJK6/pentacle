@@ -45,8 +45,6 @@ from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from voice_uploads import VoiceUploadStore
-
 from chat_attachment_types import (
     AttachmentError, ATTACHMENT_MAX_BYTES, CHAT_ATTACHMENT_PURPOSE, sanitized_filename,
     validated_media_type, verified_uploader,
@@ -109,7 +107,7 @@ class BlobStore:
         #: reaper, no deadline timer: the socket close IS the bound.
         self._by_conn: dict[Any, set[str]] = {}
         self.error_alerts = None
-        self.voice_uploads = VoiceUploadStore(self)
+        self.voice_uploads: Any = None
         #: Set once the store dirs exist; a blob verb in the boot window parks on
         #: it rather than writing under a missing root.
         self._ready = asyncio.Event()
