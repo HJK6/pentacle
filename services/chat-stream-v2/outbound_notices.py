@@ -70,7 +70,10 @@ NOTICE_BACKOFF_MAX_S = 60.0
 NOTICE_MAX_ATTEMPTS = 10
 NOTICE_FIRST_DELAY_S = 0.0
 # Each reconcile pass reads every error row, so it runs on a slower cadence
-# than notice delivery; alerts and their suppression may lag by this much.
+# than notice delivery. Error alerts and their recovered/cancelled suppression
+# can lag by about 30-35 s (one interval plus up to one drain period); a
+# deferred voice alert can be delivered for up to that long after its receipt
+# confirmed. Server-owned send recovery still runs on every drain.
 ERROR_ALERT_RECONCILE_INTERVAL_S = 30.0
 
 
@@ -266,6 +269,13 @@ class OutboundNoticeQueue:
                 await self.error_alerts.reconcile()
             except Exception:
                 log.warning("subsystem=error_alerts bug_ref=error_alerts_v1 action=reconcile_failed")
+        elif self.error_alerts is not None and self.error_alerts.finisher is not None:
+            # Reconcile runs this pass first; a gated drain still runs it so
+            # dead send workers and ambiguous submissions recover every drain.
+            try:
+                await self.error_alerts.finisher.reconcile_pass()
+            except Exception:
+                log.warning("subsystem=error_alerts bug_ref=outbound_commit_v1 action=finisher_pass_failed")
         if self.front_desk_digest is not None:
             await self.front_desk_digest.tick()
         if self.external_work is not None:
