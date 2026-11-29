@@ -33,8 +33,10 @@ def refused(command, home):
         elif tool in TOOLS:  # the search root is the last operand; the pattern comes first unless -e/-f gives it
             cut = next((i for i, a in enumerate(args) if a and set(a) <= set("<>&")), len(args))  # drop redirections
             args = args[:cut - (0 < cut < len(args) and args[cut - 1].isdigit())]
-            plain = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] not in VALUED)]
+            valued = VALUED | ({"-d", "--max-depth"} if tool == "rg" else set())  # grep's -d takes an ACTION, not a depth
+            plain = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] not in valued)]
             explicit = any(a in VALUED or a.startswith(("--regexp=", "--file=")) for a in args)
+            if tool == "rg" and "--files" in args and roots.intersection(plain): return True  # no pattern: all are paths
             if len(plain) >= (1 if explicit else 2) and plain[-1] in roots: return True
         segment = []
     return False
