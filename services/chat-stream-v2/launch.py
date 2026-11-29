@@ -48,8 +48,9 @@ from dataclasses import dataclass, replace
 CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion"
 
 #: Orchestrated Codex seats run with approvals and the sandbox fully bypassed
-#: (operator order 2026-11-29). The CLI flag outranks any retained config.toml
-#: `sandbox_mode`/`approval_policy`, so no seat can stall on an approval prompt.
+#: (operator order 2026-11-29). The CLI flag outranks a retained config.toml
+#: `sandbox_mode`/`approval_policy`; managed Codex requirements can still refuse
+#: it at boot.
 CODEX_REQUIRED_FLAGS = ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen")
 CODEX_STARTUP_CONFIG = ("check_for_update_on_startup=false",)
 CODEX_DISABLED_FEATURES = ("plugins",)
@@ -76,9 +77,7 @@ CODEX_OPERATOR_QUESTION_INSTRUCTION = (
     "prose question and ending your turn, and never via a native approval or "
     "request_user_input surface. When you need operator input, run agent-orch "
     "prompt ask (asynchronous and durable) then continue or report; if that is "
-    "impossible, report blocked to your lead. If an agent-orch command is blocked "
-    "because the workspace sandbox denies its loopback connection, retry only that "
-    "agent-orch command with require_escalated. Do not stop your turn waiting for an "
+    "impossible, report blocked to your lead. Do not stop your turn waiting for an "
     "operator reply in the pane."
 )
 

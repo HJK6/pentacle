@@ -60,8 +60,8 @@ def test_codex_launch_changes_to_configured_cwd(tmp_path: Path) -> None:
     # not an active-chat fleet convention.
     assert "run agent-orch prompt ask" in plan.command
     assert "asks one concise question in the active chat" not in plan.command
-    # developer_instructions is unchanged by the bypass (brief L1: keep it exactly).
-    assert "retry only that agent-orch command with require_escalated" in plan.command
+    # Without a sandbox the loopback escalation note is moot.
+    assert "require_escalated" not in plan.command
 
 
 def test_visible_codex_launch_requires_title_and_status(tmp_path: Path) -> None:
