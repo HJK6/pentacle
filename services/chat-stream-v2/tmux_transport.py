@@ -559,16 +559,19 @@ class Tmux:
         """Keep a compaction command out of copy mode, including a late mode entry."""
         return await self.paste(name, text, reject_mode=True)
 
-    async def paste(self, name: str, text: str, *, reject_mode: bool = False) -> str | None:
+    async def paste(self, name: str, text: str, *, reject_mode: bool = False,
+                    preserve_newlines: bool = False) -> str | None:
         a14b = _a14b_take(("before_paste",))
         a14b["baseline"] = "aborted"
         try:
-            return await self._paste(name, text, reject_mode=reject_mode, a14b=a14b)
+            return await self._paste(name, text, reject_mode=reject_mode,
+                                     preserve_newlines=preserve_newlines, a14b=a14b)
         finally:
             _a14b_emit(a14b, a14b.pop("baseline"), "before_enter")
 
     async def _paste(
-        self, name: str, text: str, *, reject_mode: bool, a14b: dict[str, Any],
+        self, name: str, text: str, *, reject_mode: bool, preserve_newlines: bool,
+        a14b: dict[str, Any],
     ) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
         paste of the whole message, then Enter unless an approval menu is focused.
@@ -601,7 +604,10 @@ class Tmux:
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "load-buffer failed", phase=phase)
             phase = "body_maybe_pasted"
-            rc, out = await self.run("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
+            command = ("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
+            if preserve_newlines:
+                command += ("-r",)
+            rc, out = await self.run(*command)
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "paste-buffer failed", phase=phase)
             # Returning from paste-buffer proves the bytes reached the pty, not
