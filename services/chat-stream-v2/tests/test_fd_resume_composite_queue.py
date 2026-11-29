@@ -18,7 +18,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 LOCAL = "fixture-host"
@@ -87,8 +89,8 @@ def test_flush_dequeues_digest_held_tells_in_order():
             assistant = AssistantComposite(store, config=_config(seat["session_generation"]))
             await assistant.load_binding()
             await assistant.ensure_projection()
-            sessions = Sessions(store, tmux=None, local_host=LOCAL)
-            server = Server(store=store, sessions=sessions, comms=_HeldComms(store), local_host=LOCAL)
+            sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
+            server = assemble_server(store=store, sessions=sessions, comms=_HeldComms(store), local_host=LOCAL)
             server.assistant_composites = {"assistant": assistant}
             server.assistant_composite = assistant
             await _close_dead(store, seat)
@@ -125,8 +127,8 @@ def test_flush_keeps_tell_without_durable_hold():
             assistant = AssistantComposite(store, config=_config(seat["session_generation"]))
             await assistant.load_binding()
             await assistant.ensure_projection()
-            sessions = Sessions(store, tmux=None, local_host=LOCAL)
-            server = Server(store=store, sessions=sessions, comms=_HeldComms(store, drop={"first"}),
+            sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
+            server = assemble_server(store=store, sessions=sessions, comms=_HeldComms(store, drop={"first"}),
                             local_host=LOCAL)
             server.assistant_composites = {"assistant": assistant}
             server.assistant_composite = assistant

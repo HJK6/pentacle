@@ -16,7 +16,9 @@ from websockets.sync.client import connect
 
 from ledger import Ledger  # noqa: E402
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 from tools.run_gate import _process_group_popen_kwargs, terminate_process_group  # noqa: E402
 
@@ -41,7 +43,7 @@ async def _state():
     store = Store(":memory:")
     store.set_spec_identity_resolver(_test_canonical_identity)
     store.start()
-    sessions = Sessions(store, local_host="alpha")
+    sessions = assemble_sessions(store, local_host="alpha")
     await sessions.open("alpha", "parent", visibility="visible")
     for name, parent, spec_ids in (
         ("ready", PARENT, [SPEC_ID]),
@@ -63,7 +65,7 @@ async def _state():
         frames.append(frame)
 
     ledger = Ledger(store, sessions=sessions, broadcast=_broadcast)
-    return store, sessions, Server(store=store, sessions=sessions), ledger, frames
+    return store, sessions, assemble_server(store=store, sessions=sessions), ledger, frames
 
 
 def _report(
@@ -155,7 +157,7 @@ def test_canonical_and_bare_spec_ids_verify_for_independent_qa(
         store = Store(":memory:")
         store.set_spec_identity_resolver(_test_canonical_identity)
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         await sessions.open("alpha", "ready", visibility="hidden", spec_id=reporter_spec)
         await sessions.open("alpha", "qa", visibility="hidden", spec_id=qa_spec)
         ledger = Ledger(store, sessions=sessions)
@@ -201,7 +203,7 @@ def test_persisted_alias_bindings_verify_after_restart_without_historical_rewrit
         store.start()
         try:
             store.set_spec_identity_resolver(_canonical_item6_identity)
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             await sessions.open("alpha", "ready", visibility="hidden", **binding(ITEM6_FOLDER_ALIAS))
             await sessions.open("alpha", "qa", visibility="hidden", **binding(ITEM6_CANONICAL_ID))
             await sessions.open("alpha", "nonalias-ready", visibility="hidden", **binding(NON_ALIAS_HYPHEN))
@@ -216,7 +218,7 @@ def test_persisted_alias_bindings_verify_after_restart_without_historical_rewrit
         reopened.start()
         try:
             reopened.set_spec_identity_resolver(_canonical_item6_identity)
-            sessions = Sessions(reopened, local_host="alpha")
+            sessions = assemble_sessions(reopened, local_host="alpha")
             ledger = Ledger(reopened, sessions=sessions)
             await ledger.ingest(_report("qa-item6", QA, qa_verdict="accept"))
             verified = await ledger.report(_report(
@@ -268,7 +270,7 @@ def test_true_self_attestation_stays_unverified_for_every_spec_spelling(spec_id:
         store = Store(":memory:")
         store.set_spec_identity_resolver(_test_canonical_identity)
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         await sessions.open("alpha", "ready", visibility="hidden", spec_id=spec_id)
         ledger = Ledger(store, sessions=sessions)
         try:
@@ -305,7 +307,7 @@ def test_attestation_never_matches_unresolved_or_ambiguous_bindings(
             store.set_spec_identity_resolver(raise_resolution)
         store.start()
         try:
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             await sessions.open(
                 "alpha", "ready", visibility="hidden", spec_id="spec_unresolved_identity",
             )

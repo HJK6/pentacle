@@ -184,12 +184,13 @@ def test_template_update_reruns_admission_and_name_update_does_not(tmp_path) -> 
 
 def test_snapshot_carries_recurring_key_beside_schedules(tmp_path) -> None:
     from server import Server
+    from main import assemble_server
     from test_schedule_transport import AcceptingRegistry, _authenticated_hello
 
     store, sessions, _c, _spawn, surface = harness(tmp_path)
     try:
         rid = create_rule(surface)["recurring_id"]
-        server = Server()
+        server = assemble_server()
         server.window_schedule = surface
         server.operator_credential_registry = AcceptingRegistry()
         websocket = object()

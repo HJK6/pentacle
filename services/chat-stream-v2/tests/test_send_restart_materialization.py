@@ -15,7 +15,9 @@ import pytest
 
 from comms import Comms
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_send_semantics import (
@@ -62,7 +64,7 @@ def _file_comms(tmp_path: Path, remote: FakeTmux) -> tuple[Comms, Store, Session
     local = FakeTmux()
     store = Store(str(tmp_path / "send.sqlite3"))
     store.start()
-    sessions = Sessions(store, tmux=local, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=local, local_host=HOST)
     comms = Comms(
         store, sessions, SpawnCtl(store, sessions, tmux=local),
         hosts=FakeHosts(local, remote_tmux=remote), blob_store=FakeBlobStore(),
@@ -372,7 +374,7 @@ def test_server_close_materialization_cancellation(tmp_path: Path) -> None:
         task = None
         try:
             await sessions.open(REMOTE, NAME, provider="claude")
-            server = Server(store=store, sessions=sessions, comms=comms)
+            server = assemble_server(store=store, sessions=sessions, comms=comms)
             server.spawn_ready.set()
             assert server._ws_server is None and server._tls_ws_server is None
             assert not server._client_writer_tasks

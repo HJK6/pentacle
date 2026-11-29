@@ -11,7 +11,7 @@
       "path": "tests/front_desk_ingress_replay.py",
       "synthetic": true,
       "contains_real_traffic": false,
-      "sha256": "79ce8f575f13d20b4d5ddd62a33cf00eeb137f675d5237072aabe0f41d621f5d"
+      "sha256": "1e8a3a191d7f706abc7d1fc3d366409ce28775730285c15c06a94d89591ee885"
     },
     {
       "path": "tests/test_front_desk_ingress_replay.py",

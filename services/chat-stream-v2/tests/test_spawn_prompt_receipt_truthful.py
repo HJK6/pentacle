@@ -15,6 +15,7 @@ import pytest
 
 import spawnctl as spawnctl_mod  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -47,7 +48,7 @@ def _run(msg: dict):
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             err = None
             try:

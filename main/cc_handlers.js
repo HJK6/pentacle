@@ -113,6 +113,24 @@ async function command(action) {
   }
 }
 
+const LANE_SHOW_ERROR_REASONS = ['disconnected', 'send_rejected', 'timeout', 'daemon_error', 'invalid_full', 'sync_throw', 'other'];
+const LANE_SHOW_DISCONNECTED = new Set(['Stream disconnected', 'Chat stream is not connected', 'Chat stream client stopped']);
+const LANE_SHOW_SEND_REJECTED = new Set(['Server is busy. Try sending again.',
+  'Request exceeds the client request window', 'Request is already pending']);
+const LANE_SHOW_MAX_ERROR_CODES = 8;
+
+// Name a rejected lane read from the shape the stream client rejects with. A
+// daemon code wins; the rest are the client's own fixed strings. Never throws.
+function classifyLaneShowError(error) {
+  const code = error?.error_code;
+  if (typeof code === 'string' && code) return { reason: 'daemon_error', code };
+  const text = error?.error;
+  if (text === 'timed_out') return { reason: 'timeout' };
+  if (LANE_SHOW_DISCONNECTED.has(text)) return { reason: 'disconnected' };
+  if (LANE_SHOW_SEND_REJECTED.has(text)) return { reason: 'send_rejected' };
+  return { reason: 'other' };
+}
+
 /**
  * Build the portable half of the `window.cc` surface.
  *
@@ -134,6 +152,7 @@ function createCcHandlers({
   hostedDashboardAuthMode = 'unknown',
   authorizeLaneShow = () => false,
   monotonicNow = () => performance.now(),
+  wallNow = () => Date.now(),
 }) {
   const telemetry = [];
   const laneShows = new Map();
@@ -142,12 +161,14 @@ function createCcHandlers({
     if (!laneShowSummary) {
       laneShowSummary = { calls: 0, joins: 0, reuse: 0, shared_hits: 0,
         misses: { cold: 0, revision_changed: 0, version_changed: 0, expired: 0, unknown_revision: 0, error: 0 },
+        window_start: new Date(wallNow()).toISOString(), window_end: null, delta_replies: 0, full_replies: 0,
+        error_reasons: Object.fromEntries(LANE_SHOW_ERROR_REASONS.map(reason => [reason, 0])), daemon_error_codes: {},
         senders: new Set(), lanes: new Set() };
       const timer = setTimeout(() => {
         const { senders, lanes, ...counts } = laneShowSummary;
         laneShowSummary = null;
         console.info({ subsystem: 'work_lanes', event: 'lane_show_summary', ...counts,
-          senders: senders.size, lanes: lanes.size });
+          window_end: new Date(wallNow()).toISOString(), senders: senders.size, lanes: lanes.size });
       }, 60000);
       timer.unref?.();
     }
@@ -158,7 +179,22 @@ function createCcHandlers({
     if (sender) laneShowSummary.senders.add(sender);
     laneShowSummary.lanes.add(laneId);
   }
-  function laneShowError() { ensureLaneShowSummary(); laneShowSummary.misses.error++; }
+  function laneShowError(error, forcedReason) {
+    ensureLaneShowSummary();
+    laneShowSummary.misses.error++;
+    const { reason, code } = forcedReason ? { reason: forcedReason } : classifyLaneShowError(error);
+    laneShowSummary.error_reasons[reason]++;
+    if (reason !== 'daemon_error') return;
+    const codes = laneShowSummary.daemon_error_codes;
+    const key = /^[a-z][a-z0-9_.:-]{0,39}$/i.test(code) && (Object.hasOwn(codes, code) || Object.keys(codes).length < LANE_SHOW_MAX_ERROR_CODES)
+      ? code : 'other_codes';
+    codes[key] = (Object.hasOwn(codes, key) ? codes[key] : 0) + 1;
+  }
+  function laneShowReply(reply) {
+    ensureLaneShowSummary();
+    if (reply?.type === 'work_lanes.show.delta') laneShowSummary.delta_replies++;
+    else if (reply?.type === 'work_lanes.show.ok') laneShowSummary.full_replies++;
+  }
   let unknownRevisionCount = 0;
   let unknownRevisionLastLog = -Infinity;
   let unknownRevisionTimer = null;
@@ -273,8 +309,8 @@ function createCcHandlers({
       if (!sender || (typeof sender !== 'object' && typeof sender !== 'function')) {
         laneShowSummary.misses[revision === null ? 'unknown_revision' : 'cold']++;
         if (revision === null) countUnknownRevision();
-        try { return Promise.resolve(chatStreamClient.workLanesShow(laneId, page)).catch(error => { laneShowError(); throw error; }); }
-        catch (error) { laneShowError(); throw error; }
+        try { return Promise.resolve(chatStreamClient.workLanesShow(laneId, page)).catch(error => { laneShowError(error); throw error; }); }
+        catch (error) { laneShowError(error, 'sync_throw'); throw error; }
       }
       const entries = laneShows;
       const conditional = page.changedAfter !== undefined && page.changedAfter !== null;
@@ -298,7 +334,7 @@ function createCcHandlers({
       entries.delete(key);
       let request;
       try { request = chatStreamClient.workLanesShow(laneId, page); }
-      catch (error) { laneShowError(); throw error; }
+      catch (error) { laneShowError(error, 'sync_throw'); throw error; }
       entry.promise = Promise.resolve(request).then(reply => {
         entry.pending = false;
         entry.completedAt = monotonicNow();
@@ -306,7 +342,8 @@ function createCcHandlers({
           && typeof reply.detail_revision === 'string' && /^[a-f0-9]{64}$/.test(reply.detail_revision)
           && reply.lane?.lane_id === laneId && reply.projection?.lane_id === laneId;
         const validDelta = conditional && reply?.type === 'work_lanes.show.delta';
-        if (!validDetail && !validDelta) laneShowError();
+        laneShowReply(reply);
+        if (!validDetail && !validDelta) laneShowError(reply, 'invalid_full');
         // Reuse is keyed by the inventory pair seen at request start; retain the
         // reply only when its own identity is that same pair.
         const sameIdentity = validDetail && reply.detail_revision === revision && (reply.lane.version ?? null) === version;
@@ -316,7 +353,7 @@ function createCcHandlers({
         }
         return reply;
       }, error => {
-        laneShowError();
+        laneShowError(error);
         if (entries.get(key) === entry) entries.delete(key);
         throw error;
       });

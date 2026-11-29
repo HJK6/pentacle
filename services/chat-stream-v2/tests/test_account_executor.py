@@ -8,6 +8,7 @@ from account_executor import AccountExecutor as RealAccountExecutor
 from account_runtime import AccountRuntime
 from provider_accounts import AccountError, Binding
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_account_rotation import binding, observation, policy, NOW
 
@@ -35,7 +36,7 @@ def AccountExecutor(runtime,hosts,*,execute):
 def test_healthy_probe_never_relogs_and_auth_repairs_only_bound_cell(tmp_path):
     async def run():
         store = Store(str(tmp_path / "state.db")); store.start()
-        runtime = AccountRuntime(store, Sessions(store, local_host="host-a"), policy=policy(), clock=lambda: NOW)
+        runtime = AccountRuntime(store, assemble_sessions(store, local_host="host-a"), policy=policy(), clock=lambda: NOW)
         account = binding(); calls = []; unhealthy = False
         async def execute(selected, action, operation_id, generation=None):
             calls.append((selected.key, action, operation_id, generation))
@@ -68,7 +69,7 @@ def test_healthy_probe_never_relogs_and_auth_repairs_only_bound_cell(tmp_path):
 def test_non_auth_failures_never_relogin(tmp_path, failure):
     async def run():
         store = Store(":memory:"); store.start()
-        runtime = AccountRuntime(store, Sessions(store), policy=policy(), clock=lambda: NOW)
+        runtime = AccountRuntime(store, assemble_sessions(store), policy=policy(), clock=lambda: NOW)
         calls = []
         async def execute(account, action, *args):
             calls.append(action); return {"outcome": failure}
@@ -95,7 +96,7 @@ def test_restart_after_remote_timeout_inspects_same_generation_without_new_login
     async def first():
         store = Store(path); store.start()
         try:
-            runtime = AccountRuntime(store, Sessions(store), policy=policy(), clock=lambda: NOW)
+            runtime = AccountRuntime(store, assemble_sessions(store), policy=policy(), clock=lambda: NOW)
             await runtime.run(lambda ledger: ledger.register(binding()))
             executor = AccountExecutor(runtime, None, execute=execute)
             assert await executor.recover(binding(), relogin=True, operation_id="original") == {"outcome": "execution_unresolved"}
@@ -103,7 +104,7 @@ def test_restart_after_remote_timeout_inspects_same_generation_without_new_login
     async def second():
         store = Store(path); store.start()
         try:
-            runtime = AccountRuntime(store, Sessions(store), policy=policy(), clock=lambda: NOW + 10)
+            runtime = AccountRuntime(store, assemble_sessions(store), policy=policy(), clock=lambda: NOW + 10)
             executor = AccountExecutor(runtime, None, execute=execute)
             assert (await executor.recover(binding(), relogin=True, operation_id="different"))["outcome"] == "recovered"
         finally: store.stop()
@@ -115,7 +116,7 @@ def test_restart_after_remote_timeout_inspects_same_generation_without_new_login
 def test_recovery_cooldown_attempt_cap_and_human_stop(tmp_path):
     async def run():
         store = Store(":memory:"); store.start(); clock = [NOW]; outcome = ["account_enrollment_failed"]; calls = []
-        runtime = AccountRuntime(store, Sessions(store), policy=policy(), clock=lambda: clock[0])
+        runtime = AccountRuntime(store, assemble_sessions(store), policy=policy(), clock=lambda: clock[0])
         async def execute(account, action, *args):
             calls.append(action)
             return {"outcome": "provider_auth_failed"} if action in {"observe", "observe-bound"} else {"state": "done", "outcome": outcome[0]}
@@ -144,7 +145,7 @@ def test_successful_generations_keep_cell_cooldown_and_hourly_cap(tmp_path):
     async def run():
         path=str(tmp_path/"state.db"); clock=[NOW]; calls=[]
         store=Store(path); store.start()
-        runtime=AccountRuntime(store,Sessions(store),policy=policy(),clock=lambda:clock[0])
+        runtime=AccountRuntime(store,assemble_sessions(store),policy=policy(),clock=lambda:clock[0])
         async def execute(account,action,operation_id,generation=None):
             calls.append((account.alias,action))
             if action=="observe-bound":return {"outcome":"provider_auth_failed"}
@@ -286,7 +287,7 @@ def test_direct_native_does_not_gain_a_release_pin_dependency(tmp_path,monkeypat
 def test_relogin_probe_ok_clears_auth_health_with_revision_and_receipt(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding();calls=[]
         async def execute(selected,action,operation_id,generation=None):
             calls.append((action,operation_id))
@@ -312,7 +313,7 @@ def test_relogin_probe_ok_clears_auth_health_with_revision_and_receipt(tmp_path)
 def test_relogin_probe_receipt_id_collision_is_scoped_to_binding_generation(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         old=binding();calls=[]
         async def execute(selected,action,operation_id,generation=None):
             assert action=='observe-bound'
@@ -339,7 +340,7 @@ def test_relogin_probe_receipt_id_collision_is_scoped_to_binding_generation(tmp_
 def test_relogin_nonzero_host_exit_with_success_payload_is_rejected(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding();commands=[]
         class Hosts:
             async def run_command(self,host,*argv,timeout):
@@ -364,7 +365,7 @@ def test_relogin_nonzero_host_exit_with_success_payload_is_rejected(tmp_path):
 def test_relogin_failed_collection_with_matching_identity_is_not_success(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding()
         async def execute(selected,action,operation_id,generation=None):
             assert action=='observe-bound'
@@ -387,7 +388,7 @@ def test_relogin_failed_collection_with_matching_identity_is_not_success(tmp_pat
 def test_relogin_healthy_snapshot_cannot_override_auth_failure_during_probe(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding()
         async def execute(selected,action,operation_id,generation=None):
             assert action=='observe-bound'
@@ -409,7 +410,7 @@ def test_relogin_healthy_snapshot_cannot_override_auth_failure_during_probe(tmp_
 def test_relogin_current_healthy_noop_does_not_write_receipt(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding()
         async def execute(selected,action,operation_id,generation=None):
             assert action=='observe-bound'
@@ -436,7 +437,7 @@ def test_relogin_current_healthy_noop_does_not_write_receipt(tmp_path):
 def test_relogin_auth_failure_accounts_once_and_runs_existing_enrollment(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        clock=[NOW];runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:clock[0])
+        clock=[NOW];runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:clock[0])
         account=binding();calls=[]
         alerts=[]
         class Alerts:
@@ -476,7 +477,7 @@ def test_relogin_auth_failure_accounts_once_and_runs_existing_enrollment(tmp_pat
 def test_relogin_does_not_clear_identity_conflict(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding()
         async def execute(selected,action,operation_id,generation=None):
             assert action=='observe-bound'
@@ -498,7 +499,7 @@ def test_relogin_does_not_clear_identity_conflict(tmp_path):
 def test_relogin_does_not_probe_or_clear_disabled_generation(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding();calls=[]
         async def execute(selected,action,operation_id,generation=None):
             calls.append(action)
@@ -527,7 +528,7 @@ def test_relogin_does_not_probe_or_clear_disabled_generation(tmp_path):
 def test_relogin_refuses_stale_health_revision_after_probe_race(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding();calls=[]
         async def execute(selected,action,operation_id,generation=None):
             calls.append(action)
@@ -551,7 +552,7 @@ def test_relogin_refuses_stale_health_revision_after_probe_race(tmp_path):
 def test_relogin_health_transition_and_receipt_roll_back_together_on_interruption(tmp_path,monkeypatch):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding()
         async def execute(selected,action,operation_id,generation=None):
             assert action=='observe-bound'
@@ -575,7 +576,7 @@ def test_relogin_health_transition_and_receipt_roll_back_together_on_interruptio
 def test_ordinary_usage_observation_never_clears_auth_health(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding()
         async def execute(selected,action,operation_id,generation=None):
             assert action=='observe'
@@ -597,7 +598,7 @@ def test_ordinary_usage_observation_never_clears_auth_health(tmp_path):
 def test_relogin_identity_disagreement_keeps_identity_conflict_record(tmp_path):
     async def run():
         store=Store(str(tmp_path/'state.db'));store.start()
-        runtime=AccountRuntime(store,Sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
         account=binding();alerts=[]
         class Alerts:
             async def error(self,fact,*,principal):

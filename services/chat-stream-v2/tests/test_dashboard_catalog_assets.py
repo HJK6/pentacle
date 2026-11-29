@@ -454,8 +454,9 @@ def test_nonhosted_collisions_and_invalid_order_leave_catalog_intact(tmp_path, m
 
 def test_authenticated_hello_snapshot_carries_host_owned_policy(tmp_path, monkeypatch):
     from server import Server
+    from main import assemble_server
     async def main():
-        server = Server(local_host="node-alpha")
+        server = assemble_server(local_host="node-alpha")
         frames = await server._on_hello({"type":"hello", "hostedDashboardPolicy":{"tailnetSuffix":"evil.ts.net"}})
         for kind in ("hello", "snapshot"):
             assert next(f for f in frames if f["type"] == kind)["hostedDashboardPolicy"] == POLICY
@@ -469,10 +470,11 @@ def test_authenticated_hello_snapshot_carries_host_owned_policy(tmp_path, monkey
 @pytest.mark.parametrize("suffix,origin", [(None,None), ("example.ts.net","http://pentacle.example.ts.net"), ("foreign.test","https://pentacle.foreign.test"), ("example.ts.net","https://pentacle.example.ts.net/?x"), ("example.ts.net","https://foreign.test")])
 def test_missing_invalid_policy_hello_has_explicit_null(monkeypatch,suffix,origin):
     from server import Server
+    from main import assemble_server
     for key,val in [("TAILNET_SUFFIX",suffix),("PENTACLE_ORIGIN",origin)]:
         if val is None: monkeypatch.delenv("PENTACLE_HOSTED_DASHBOARD_"+key,raising=False)
         else: monkeypatch.setenv("PENTACLE_HOSTED_DASHBOARD_"+key,val)
-    frames=asyncio.run(Server(local_host="node-alpha")._on_hello({"type":"hello"}))
+    frames=asyncio.run(assemble_server(local_host="node-alpha")._on_hello({"type":"hello"}))
     assert next(f for f in frames if f["type"]=="snapshot")["hostedDashboardPolicy"] is None
 
 
@@ -505,19 +507,21 @@ def test_cross_host_full_publish_refused_and_owner_publish_delete(tmp_path,monke
 
 def test_wire_forgery_refused_and_verified_token_commands_work(tmp_path,monkeypatch):
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store, STREAM_TOKEN_HASH_VERSION
     import hashlib
     class Peer:
         remote_address=("127.0.0.1",12345)
     async def main():
         store=Store(str(tmp_path/"sessions.db"));store.start()
-        sessions=Sessions(store,local_host="node-alpha")
+        sessions=assemble_sessions(store,local_host="node-alpha")
         await sessions.open("node-alpha","seat",provider="codex",pane_status="pane_alive")
         await store.grant_stream_token("node-alpha","seat",hashlib.sha256(b"synthetic-dashboard-seat").hexdigest(),STREAM_TOKEN_HASH_VERSION)
         assets=Assets(str(tmp_path/"assets.db"),sessions=sessions,fleet_hosts={"node-alpha","node-beta"})
         await assets.start()
-        server=Server(store=store,sessions=sessions,local_host="node-alpha")
+        server=assemble_server(store=store,sessions=sessions,local_host="node-alpha")
         server.handlers.update(assets.wire_handlers())
         try:
             wire=mutation(); wire["_auth_context"]=INTERNAL
@@ -608,7 +612,9 @@ def test_configured_catalog_reserved_target_refuses_first_non_catalog_write(tmp_
 def catalog_wire_run(tmp_path, monkeypatch, scenario):
     """Real dispatch derives authority from a granted synthetic seat token."""
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store, STREAM_TOKEN_HASH_VERSION
     import hashlib
 
@@ -618,14 +624,14 @@ def catalog_wire_run(tmp_path, monkeypatch, scenario):
     async def main():
         store = Store(str(tmp_path / "wire-sessions.db"))
         store.start()
-        sessions = Sessions(store, local_host="node-alpha")
+        sessions = assemble_sessions(store, local_host="node-alpha")
         await sessions.open("node-alpha", "seat", provider="codex", pane_status="pane_alive")
         await store.grant_stream_token("node-alpha", "seat",
             hashlib.sha256(b"synthetic-dashboard-seat").hexdigest(), STREAM_TOKEN_HASH_VERSION)
         assets = Assets(str(tmp_path / "wire-assets.db"), sessions=sessions,
             fleet_hosts={"node-alpha"}, catalog_spec_id="pentacle__dashboard_catalog_v2")
         await assets.start()
-        server = Server(store=store, sessions=sessions, local_host="node-alpha")
+        server = assemble_server(store=store, sessions=sessions, local_host="node-alpha")
         server.handlers.update(assets.wire_handlers())
 
         async def dispatch(msg, *, verified=False):

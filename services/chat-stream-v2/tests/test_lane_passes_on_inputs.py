@@ -430,13 +430,14 @@ def test_durable_pane_state_write_requests_a_lane_reconcile(cols, requested):
 def test_attendance_attach_requests_a_lane_reconcile_after_its_write():
     from types import SimpleNamespace
     from sessions import Sessions
+    from main import assemble_sessions
     from uiverbs import UIVerbs
 
     async def go():
         store = Store(":memory:"); store.start()
         try:
             await store.open_session("fixture", "v2-seat", role="lead", pane_status="pane_alive")
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             await sessions.refresh()
             requests = []
             sessions.request_lane_reconcile = lambda: requests.append(1)

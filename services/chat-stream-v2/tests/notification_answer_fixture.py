@@ -6,6 +6,7 @@ from comms import Comms
 from notify import Notify, ANSWER_TELL_ID_PREFIX
 from outbound_notices import OutboundNoticeQueue, OutboundNoticeConfig
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -41,7 +42,7 @@ class Provider:
 async def fixture(tmp_path, *, host="hosta"):
     store = Store(str(tmp_path/'sessions.db')); store.start()
     provider = Provider(store, host=host)
-    sessions = Sessions(store, tmux=provider, local_host=host)
+    sessions = assemble_sessions(store, tmux=provider, local_host=host)
     await sessions.open(host,'v2-test',provider='codex',visibility='visible')
     comms = Comms(store,sessions,SpawnCtl(store,sessions,tmux=provider),attachment_root=tmp_path/'attachments')
     queue = OutboundNoticeQueue(store,comms,config=OutboundNoticeConfig(lease_s=.1,max_attempts=2))

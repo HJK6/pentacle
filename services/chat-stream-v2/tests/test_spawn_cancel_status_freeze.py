@@ -15,6 +15,7 @@ import asyncio
 import pytest
 
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl, VerbError  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -50,7 +51,7 @@ def _ctl():
     tmux = PerNameTmux()
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     return tmux, store, sessions, ctl
 
@@ -244,7 +245,7 @@ def _ctl_gated():
     tmux = GatedTmux()
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     return tmux, store, sessions, ctl
 

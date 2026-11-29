@@ -7,6 +7,7 @@ import pytest
 
 from ingest import Ingest, IngestConfig, _close_stream
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from submission_events import DurableUserEventProof, EventWatermark
 
@@ -133,7 +134,7 @@ def test_mixed_replay_proves_fresh_users_and_finishes_old_history(tmp_path):
     async def go():
         store = Store(tmp_path / "sessions.db")
         store.start()
-        sessions = Sessions(store, tmux=None, local_host="h")
+        sessions = assemble_sessions(store, tmux=None, local_host="h")
         frames = []
         async def broadcast(frame):
             frames.append(frame)

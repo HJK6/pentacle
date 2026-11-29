@@ -822,10 +822,11 @@ def test_report_changes_detail_revision_and_opens_behind_episode(tmp_path):
 def test_report_only_wakes_inventory_subscriber(tmp_path):
     from ledger import Ledger
     from sessions import Sessions
+    from main import assemble_sessions
     root = tmp_path / 'memory'
     async def body(env):
         lane = await build_lane(env, root, key='stream:subscriber', goal='subscriber', items=[('i1', 'in_progress')])
-        sessions = Sessions(env.store, local_host='host-a')
+        sessions = assemble_sessions(env.store, local_host='host-a')
         await sessions.open('host-a', 'reporter', provider='codex', role='worker',
                             spec_ids=['spec_demo__i1'], assigned_spec_id='spec_demo__i1')
         frames = []

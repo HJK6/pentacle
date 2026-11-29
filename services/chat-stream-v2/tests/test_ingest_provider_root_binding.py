@@ -7,6 +7,7 @@ import pytest
 import ingest as module
 from ingest import Ingest,_StreamIngest,_close_stream
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 BIRTH="Wed Sep 9 11:00:00 2026"
@@ -47,7 +48,7 @@ def write_log(path,identity="native-a",turn="one"):
 
 class Harness:
     def __init__(self,store,monkeypatch,path,provider="codex"):
-        self.store=store; self.sessions=Sessions(store,local_host="h"); self.provider=provider
+        self.store=store; self.sessions=assemble_sessions(store,local_host="h"); self.provider=provider
         self.path=path;self.pid=PID;self.birth=BIRTH;self.command=EXE
         self.descriptors=[(PID,"12","w",path)];self.calls=[]
         async def record(pid):
@@ -132,7 +133,7 @@ def test_binding_survives_reservation_release_writer_gap_and_restart(tmp_path,mo
             assert row["observer_binding"]["transcript"]["session_id"]=="native-a"
             assert await store.reservations(include_expired=True)==[]
             _close_stream(state);store.stop()
-            store=Store(db);store.start();h.store=store;h.sessions=Sessions(store,local_host="h");await h.sessions.refresh()
+            store=Store(db);store.start();h.store=store;h.sessions=assemble_sessions(store,local_host="h");await h.sessions.refresh()
             h.descriptors=[];state=_StreamIngest()
             with path.open("a") as log:
                 log.write(json.dumps({"type":"response_item","timestamp":"2026-09-09T16:21:00Z",

@@ -16,6 +16,7 @@ import asyncio
 import pytest
 
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 HOST = "localhost"
@@ -38,7 +39,7 @@ class _NoPaneTmux:
 async def _fixture(name: str) -> tuple[Store, Sessions, dict]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=_NoPaneTmux(), local_host=HOST)
+    sessions = assemble_sessions(store, tmux=_NoPaneTmux(), local_host=HOST)
     row = await store.open_session(HOST, name, visibility="visible")
     await sessions.refresh()
     return store, sessions, row
@@ -198,7 +199,7 @@ def test_remote_close_of_stale_inventory_generation_evicts_it(archived: bool) ->
         sid = f"peer:{name}"
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=_NoPaneTmux(), local_host=HOST, hosts=_PeerHosts())
+        sessions = assemble_sessions(store, tmux=_NoPaneTmux(), local_host=HOST, hosts=_PeerHosts())
         try:
             row = await store.open_session("peer", name, visibility="visible")
             await sessions.refresh()
@@ -229,7 +230,7 @@ def test_remote_stale_close_keeps_reopened_generation() -> None:
         sid = f"peer:{name}"
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=_NoPaneTmux(), local_host=HOST, hosts=_PeerHosts())
+        sessions = assemble_sessions(store, tmux=_NoPaneTmux(), local_host=HOST, hosts=_PeerHosts())
         try:
             first = await store.open_session("peer", name, visibility="visible")
             await store.mark_closed("peer", name, closed_at="t", pane_status="pane_dead",

@@ -7,6 +7,7 @@ import sqlite3
 
 from inventory import InventoryEmitter
 from sessions import Sessions
+from main import assemble_sessions
 from store import SESSIONS_DDL, Store
 
 
@@ -16,7 +17,7 @@ HOST = "testhost"
 async def _registry() -> tuple[Store, Sessions, list[dict]]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, local_host=HOST)
+    sessions = assemble_sessions(store, local_host=HOST)
     frames: list[dict] = []
 
     async def broadcast(frame: dict) -> None:
@@ -110,7 +111,7 @@ def test_legacy_sessions_gain_a_nullable_title_without_a_backfill(tmp_path) -> N
                 lambda conn: {str(column[1]) for column in conn.execute("PRAGMA table_info(sessions)")}
             )
             row = await store.fetch_session(HOST, "legacy")
-            sessions = Sessions(store, local_host=HOST)
+            sessions = assemble_sessions(store, local_host=HOST)
             await sessions.refresh()
             (listed,) = sessions.list_open()
             assert "title" in columns
@@ -133,12 +134,12 @@ def test_titles_persist_across_refresh_and_clear_on_closed_name_reopen() -> None
             await sessions.rename(HOST, "durable", "renamed title")
             assert (await store.fetch_session(HOST, "durable"))["title"] == "renamed title"
 
-            restored = Sessions(store, local_host=HOST)
+            restored = assemble_sessions(store, local_host=HOST)
             await restored.refresh()
             assert restored.get(f"{HOST}:durable")["title"] == "renamed title"
 
             await store.update_session(HOST, "durable", status="closed")
-            successor = Sessions(store, local_host=HOST)
+            successor = assemble_sessions(store, local_host=HOST)
             reopened = await successor.open(HOST, "durable", visibility="visible")
             assert reopened["title"] is None
             assert (await store.fetch_session(HOST, "durable"))["title"] is None

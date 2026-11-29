@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 
@@ -20,7 +21,7 @@ def test_adopted_row_serves_persisted_model() -> None:
                 provider="claude", requested_model="claude-fable-5",
                 effective_model="claude-fable-5",
             )
-            sessions = Sessions(store, tmux=None, local_host="hostb")
+            sessions = assemble_sessions(store, tmux=None, local_host="hostb")
 
             n = await sessions.refresh()
 

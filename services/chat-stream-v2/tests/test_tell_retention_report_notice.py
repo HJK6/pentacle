@@ -25,6 +25,7 @@ from outbound_notices import (
     notice_needle,
 )
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import TELL_RETENTION, Store
 from submission_events import PROOF_TERMINAL_BOUND_S
 
@@ -51,7 +52,7 @@ def test_tell_retention_does_not_strand_unsettled_report_notice() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="fixture-chat")
             await sessions.open("fixture-chat", "parent", provider="codex")
             comms = Comms(
                 store, sessions, _CodexNoticeSpawn(tmux), submission_proof=_DelayedUserProof(),
@@ -173,7 +174,7 @@ def _comms_without_row(provider: str, *, pane: str = "") -> tuple[Store, Comms, 
     tmux.capture_text = pane
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host="fixture-chat")
+    sessions = assemble_sessions(store, tmux=tmux, local_host="fixture-chat")
     return store, Comms(store, sessions, _CrashAfterPasteSpawn(tmux), submission_proof=_DelayedUserProof()), tmux, sessions
 
 
@@ -247,7 +248,7 @@ def test_row_missing_terminalizes_for_open_recipient_only_after_age_floor(
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="fixture-chat")
+            sessions = assemble_sessions(store, local_host="fixture-chat")
             await sessions.open("fixture-chat", "parent", provider="codex")
             now = 2_000_000_000.0
             monkeypatch.setattr(notices_module.time, "time", lambda: now)
@@ -287,7 +288,7 @@ def test_never_persisted_attempt_goes_terminal_on_row_missing_without_paste(
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="fixture-chat")
             await sessions.open("fixture-chat", "parent", provider="codex")
             comms = Comms(
                 store, sessions, _CodexNoticeSpawn(tmux), submission_proof=_DelayedUserProof(),

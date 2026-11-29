@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import pytest
 from assistant_composite import AssistantComposite
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from test_assistant_direct_primary import _config, ASSISTANT, ROOT
 from test_managed_attachment_upload import fixture, upload, AUTH
 
@@ -18,8 +20,8 @@ async def publication_fixture(tmp_path):
         generation=root['session_generation']
         composite=AssistantComposite(store,config=_config(generation))
         await composite.ensure_projection()
-        sessions=Sessions(store,tmux=None,local_host='fixture-chat')
-        server=Server(store=store,sessions=sessions,comms=SimpleNamespace(blob_store=blobs),local_host='fixture-chat')
+        sessions=assemble_sessions(store,tmux=None,local_host='fixture-chat')
+        server=assemble_server(store=store,sessions=sessions,comms=SimpleNamespace(blob_store=blobs),local_host='fixture-chat')
         server.assistant_composite=composite
         composite.publication_attachments=server._assistant_publication_attachments
         route=await store.admit_assistant_composite_input(stream_id=ASSISTANT,input_identity='input-1',input_request_id='input-1',body='Synthetic file request',attachments=[],reply_to_message_id=None,reply_to_question_id=None,actor_stream_id='operator:fixture')

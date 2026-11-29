@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import server as server_module
 from server import Server
+from main import assemble_server
 from test_inbound_admission_bounds import clients, eventually, refusals
 
 
@@ -15,7 +16,7 @@ def snapshot(daemon):
 
 
 def test_empty_snapshot_exposes_exact_limits_without_holders():
-    daemon = Server()
+    daemon = assemble_server()
     data = snapshot(daemon)
     assert data["schema"] == 1
     assert data["subsystem"] == "admission"
@@ -34,7 +35,7 @@ def test_empty_snapshot_exposes_exact_limits_without_holders():
 def test_holder_correlation_ages_transfer_detach_and_privacy(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(server_module, "_monotonic", lambda: now[0])
-    daemon = Server()
+    daemon = assemble_server()
     first, second = object(), object()
     daemon._clients.update((first, second))
     principal = ("credential", "CANARY_CREDENTIAL_VALUE")
@@ -67,7 +68,7 @@ def test_holder_correlation_ages_transfer_detach_and_privacy(monkeypatch):
         daemon._clients.remove(first)
         detached = snapshot(daemon)["pools"]["parked"]["connections"]
         assert detached[0]["connection_id"] == "conn-a" and detached[0]["active"] is False
-        assert snapshot(Server())["pools"]["ordinary"]["usage"]["tasks"] == 0
+        assert snapshot(assemble_server())["pools"]["ordinary"]["usage"]["tasks"] == 0
     finally:
         for credit in credits:
             credit.release()
@@ -80,7 +81,7 @@ def test_holder_correlation_ages_transfer_detach_and_privacy(monkeypatch):
 def test_stats_survives_global_ordinary_saturation_and_records_safe_holders(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_ORDINARY", "4")
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         async def hold(msg):
             await release.wait()
@@ -115,7 +116,7 @@ def test_stats_survives_global_ordinary_saturation_and_records_safe_holders(monk
 def test_diag_is_single_flight_and_never_contends_with_ping(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_DIAG", "999")
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         entered, release = asyncio.Event(), asyncio.Event()
         # Counterpart dependency only: admission, dispatch and its snapshot are real.
         async def lifecycle_snapshot():
@@ -153,7 +154,7 @@ def test_diag_is_single_flight_and_never_contends_with_ping(monkeypatch):
 
 def test_cancel_before_start_and_diag_disconnect_release_metadata():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         pool = daemon._admission_pools["ordinary"]
         credit = pool.acquire(object(), ("shared", "local"), 12)
         task = asyncio.create_task(asyncio.sleep(60))
@@ -177,7 +178,7 @@ def test_cancel_before_start_and_diag_disconnect_release_metadata():
 
 def test_unknown_wire_labels_and_payload_never_enter_metadata():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         entered, release = asyncio.Event(), asyncio.Event()
         async def hello_counterpart(msg):
             entered.set()
@@ -201,7 +202,7 @@ def test_unknown_wire_labels_and_payload_never_enter_metadata():
 
 
 def test_opaque_principal_is_boot_local_and_failed_transfer_keeps_charge():
-    first, second = Server(), Server()
+    first, second = assemble_server(), assemble_server()
     principal = ("credential", "CANARY_KEY")
     a = first._admission_pools["ordinary"].acquire(object(), principal, 5)
     b = second._admission_pools["ordinary"].acquire(object(), principal, 5)
@@ -226,7 +227,7 @@ def test_opaque_principal_is_boot_local_and_failed_transfer_keeps_charge():
 @pytest.mark.parametrize("restricted", ["remote-unauthenticated", "dot", "scoped"])
 def test_existing_stats_authorization_is_not_widened(restricted):
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         from test_remote_rpc_admission import Peer
         peer = Peer("192.0.2.10" if restricted == "remote-unauthenticated" else "127.0.0.1")
         if restricted == "dot":
@@ -241,7 +242,7 @@ def test_existing_stats_authorization_is_not_widened(restricted):
 
 def test_principal_full_across_sockets_is_visible_without_blocking_diag():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         async def hold(msg):
             await release.wait()
@@ -274,7 +275,7 @@ def test_principal_full_across_sockets_is_visible_without_blocking_diag():
 
 def test_detached_durable_holder_keeps_conn_id_after_real_disconnect():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release, entered = asyncio.Event(), asyncio.Event()
         async def send(msg):
             entered.set()

@@ -8,6 +8,7 @@ import json
 from event_push import EventPush, WIRE_VERSION
 from ingest import append_ingested_event
 from server import Server
+from main import assemble_server
 from store import Store
 
 
@@ -133,7 +134,7 @@ def test_query_verb_never_returns_two_rows_for_one_key() -> None:
             await _append(store, "not_landed")
             await _append(store, "accepted")
             await _append(store, "landed")
-            server = Server(store=store, sessions=_VisibleSessions())
+            server = assemble_server(store=store, sessions=_VisibleSessions())
             (reply,) = await server._dispatch(json.dumps({
                 "type": "send.receipt.get", "request_id": REQUEST, "to_stream_id": TARGET,
             }))

@@ -23,6 +23,7 @@ from notify import (
     Notify,
 )
 from server import Server
+from main import assemble_server
 
 
 class LocalSocket:
@@ -60,7 +61,7 @@ def test_unicode_inventory_and_snapshot_encoding_preserves_dedupe_and_other_fram
     from server import _encode_frame
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         ws = LocalSocket()
         daemon._clients.add(ws)
         daemon._client_include_subagents[ws] = True
@@ -113,7 +114,7 @@ def test_summary_snapshot_notifications_uses_the_small_cap(tmp_path: Path) -> No
 
 
 def test_broadcast_session_inventory_is_summary_reduced_for_summary_clients() -> None:
-    daemon = Server()
+    daemon = assemble_server()
     ws_summary = LocalSocket()
     ws_full = LocalSocket()
     for ws, mode in ((ws_summary, "summary"), (ws_full, "full")):
@@ -147,7 +148,7 @@ def test_broadcast_projects_summary_and_full_clients_in_separate_groups() -> Non
     # too, so each gets the right session.inventory. (Regression: QA r1 reject —
     # a mixed group projected once from clients[0] and gave one client the wrong
     # frame.)
-    daemon = Server()
+    daemon = assemble_server()
     ws_summary = LocalSocket()
     ws_full = LocalSocket()
     for ws, mode in ((ws_summary, "summary"), (ws_full, "full")):

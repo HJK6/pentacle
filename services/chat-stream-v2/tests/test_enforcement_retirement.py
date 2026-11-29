@@ -6,6 +6,7 @@ import pytest
 
 from _shared.specs_service import SpecsSubsystem
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_work_lanes import FD, run, seed_lane_work
 
@@ -48,7 +49,7 @@ def test_completion_never_reads_spec_source(tmp_path, monkeypatch, route, source
                                 lane=lane['lane_id'], version=lane['version'])
             assert done['lane']['work_state'] == 'done'
         else:
-            sessions = Sessions(env.store, tmux=QuietTmux(),
+            sessions = assemble_sessions(env.store, tmux=QuietTmux(),
                                 local_host='host-a' if route == 'local' else 'local-fixture',
                                 hosts=Peers(not route.startswith('offline')) if route != 'local' else None)
             await sessions.refresh()
@@ -88,9 +89,10 @@ def test_spec_bound_spawn_needs_no_lane_and_replay_stays_idempotent(tmp_path, mo
         ctl, sessions, tmux = await setup(tmp_path, store, monkeypatch)
         try:
             from server import Server
+            from main import assemble_server
             class RemotePeer:
                 remote_address = ('192.0.2.10', 54321)
-            server = Server(store=store, sessions=sessions, spawnctl=ctl, local_host='fixture')
+            server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host='fixture')
             denied = await server._dispatch(json.dumps({**message(SPEC), 'type': 'spawn',
                 'stream_token': 'invalid', 'from_stream_id': 'fixture:untrusted',
                 '_auth_context': {'operator_authenticated': True, 'token_verified': True}}),
@@ -153,7 +155,7 @@ def test_close_cancellation_at_store_lock_preserves_enqueue_boundary(monkeypatch
         lead = await env.seat('cancel-lock', role='lead', parent_stream_id=FD)
         await env.adopt(lead=lead, members=[SPEC], state='paused')
         local = route in {'local', 'confirmed_local'}
-        sessions = Sessions(env.store, tmux=QuietTmux(),
+        sessions = assemble_sessions(env.store, tmux=QuietTmux(),
                             local_host='host-a' if local else 'local-fixture',
                             hosts=None if local else Peers(route == 'confirmed_remote'))
         await sessions.refresh()

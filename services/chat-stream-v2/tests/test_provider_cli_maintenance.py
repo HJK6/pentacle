@@ -17,13 +17,14 @@ from test_loopback_privileged_rpc import scratch_daemon, rpc
 async def ready_daemon(tmp_path,monkeypatch,*,serving_seat=False,provider="codex"):
     from test_provider_cli_initial_activation import ready_fixture
     from server import Server
+    from main import assemble_server
     from spawnctl import SpawnCtl
     store,runtime,host,selected,target,row,native=await ready_fixture(tmp_path,monkeypatch,serving_seat=serving_seat,provider=provider)
     token_path=tmp_path/"admin.token"
     local_admin.initialize(token_path)
     monkeypatch.setattr(local_admin.verify,"__defaults__",(token_path,))
     ctl=SpawnCtl(store,runtime.sessions)
-    daemon=Server(port=0,store=store,sessions=runtime.sessions,spawnctl=ctl,
+    daemon=assemble_server(port=0,store=store,sessions=runtime.sessions,spawnctl=ctl,
         local_host=selected.host,seat_operator_authority=False)
     runtime.attach(daemon,ctl,SimpleNamespace())
     await daemon.bind()

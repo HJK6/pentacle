@@ -8,6 +8,7 @@ import pytest
 
 import spawnctl as spawnctl_mod
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -45,7 +46,7 @@ def test_agent_never_started_failure_leaves_live_pane_open() -> None:
         try:
             tmux = Tmux()
             tmux.alive.add("child")
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             await sessions.open(HOST, "child", provider="codex", pane_status="pane_alive")
             await store.set_spawn_outcome(
@@ -77,7 +78,7 @@ def test_claude_trust_dialog_uses_existing_readiness_failure_without_input(
         tmux.alive.add("child")
         store = Store(":memory:")
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             return await ctl._await_provider_ready("child", "claude", tmux), tmux
         finally:
             store.stop()

@@ -14,6 +14,7 @@ import pytest
 from assistant_composite import AssistantComposite
 from ingest import broadcast_assistant_mirror
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config, _normalized_turn_event, _operator_trigger
 from test_assistant_lane_rulings import BlockedSpawn, RecordingSpawn, _chat_lines, _rulings_rig, _spawn_msg
@@ -30,7 +31,7 @@ def _run(body):
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
             generation = root["session_generation"]
-            sessions = Sessions(store, local_host="fixture-chat")
+            sessions = assemble_sessions(store, local_host="fixture-chat")
             composite = AssistantComposite(store, config=_config(generation), sessions=sessions)
             await composite.ensure_projection()
             await sessions.refresh()

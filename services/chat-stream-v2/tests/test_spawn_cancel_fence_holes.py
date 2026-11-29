@@ -30,6 +30,7 @@ import pytest
 import tmux_transport  # noqa: E402
 from _shared.spawn_profiles import boot_limits  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import PANE_NONCE_ENV, SpawnCtl, VerbError  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -126,7 +127,7 @@ class HasSessionGatedTmux(ReconTmux):
 def _ctl(tmux, *, db: str = ":memory:"):
     store = Store(db)
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     return store, sessions, ctl
 

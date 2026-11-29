@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from blobs import BlobStore, Promptless
+from main import assemble_blobs
 
 
 def _chunk(payload: bytes) -> str:
@@ -28,7 +29,7 @@ def _chunk(payload: bytes) -> str:
 
 
 async def _store(tmp: Path) -> BlobStore:
-    store = BlobStore(str(tmp / "blobs"))
+    store = assemble_blobs(str(tmp / "blobs"))
     await store.start()
     return store
 

@@ -14,6 +14,7 @@ import asyncio
 from pathlib import Path
 
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -42,7 +43,7 @@ def test_foreign_host_reservation_is_released_and_the_id_is_reusable() -> None:
             await asyncio.sleep(0.05)  # TTL lapses; the row survives because tmux_created=1
 
             # A daemon that now identifies as a DIFFERENT host reconciles.
-            sessions = Sessions(store, tmux=FakeTmux(), local_host="newhost")
+            sessions = assemble_sessions(store, tmux=FakeTmux(), local_host="newhost")
             spawnctl = SpawnCtl(store, sessions, tmux=FakeTmux())
             result = await spawnctl.reconcile_spawn_intents()
 

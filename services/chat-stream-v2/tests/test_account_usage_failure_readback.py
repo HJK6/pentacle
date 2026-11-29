@@ -8,6 +8,7 @@ from account_executor import AccountExecutor
 from account_runtime import AccountRuntime
 from provider_accounts import AccountError
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_account_rotation import NOW, binding, inventory, observation, policy
 
@@ -21,7 +22,7 @@ def test_failed_probe_keeps_last_good_stale_and_exposes_actual_code(tmp_path, ra
         store = Store(str(tmp_path / "accounts.db"))
         store.start()
         clock = [NOW]
-        runtime = AccountRuntime(store, Sessions(store), policy=policy(), clock=lambda: clock[0])
+        runtime = AccountRuntime(store, assemble_sessions(store), policy=policy(), clock=lambda: clock[0])
         account = binding("ours", "host-a", "claude")
         failure = [False]
         calls = []

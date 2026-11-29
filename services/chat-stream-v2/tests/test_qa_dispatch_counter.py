@@ -11,7 +11,9 @@ import pytest
 from comms import Comms
 from ledger import Ledger
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_send_semantics import FakeTmux
@@ -28,7 +30,7 @@ async def state(path=':memory:'):
     store.set_spec_identity_resolver(lambda value: value if value == SPEC else None)
     store.start()
     tmux = FakeTmux()
-    sessions = Sessions(store, tmux=tmux, local_host='localhost')
+    sessions = assemble_sessions(store, tmux=tmux, local_host='localhost')
     await sessions.open('localhost', 'lead', role='lead', spec_id=SPEC, spec_ids=[SPEC],
                         token_hash=hashlib.sha256(TOKEN.encode()).hexdigest(), token_hash_version='sha256:v1')
     for name in ('qa1', 'qa2', 'qa3', 'worker'):
@@ -37,7 +39,7 @@ async def state(path=':memory:'):
                             spec_id=SPEC, spec_ids=[SPEC], bootstrap_state='ready')
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     comms = Comms(store, sessions, ctl)
-    return store, sessions, tmux, comms, Ledger(store, sessions=sessions), Server(store=store, sessions=sessions)
+    return store, sessions, tmux, comms, Ledger(store, sessions=sessions), assemble_server(store=store, sessions=sessions)
 
 
 def send_msg(name, msg_id=0, **overrides):

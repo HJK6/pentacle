@@ -12,6 +12,7 @@ import pytest
 
 from presence import PresenceConfig, PresenceObservation, RemotePresence  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from tmux_transport import Tmux  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -104,7 +105,7 @@ class _FakeHosts:
 
 
 def _sessions_with(rows: list[dict[str, object]]) -> Sessions:
-    s = Sessions(Store(":memory:"), tmux=None, local_host=LOCAL)
+    s = assemble_sessions(Store(":memory:"), tmux=None, local_host=LOCAL)
     s._inv = {str(r["stream_id"]): dict(r) for r in rows}
     return s
 

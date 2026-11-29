@@ -106,6 +106,7 @@ def test_spawn_pretrusts_effective_cwd_before_creating_pane(tmp_path,monkeypatch
     import asyncio
     import launch
     from sessions import Sessions
+    from main import assemble_sessions
     from spawnctl import SpawnCtl
     from store import Store
     from test_codex_ssh_free_readiness import CodexTui, NativeUserProof
@@ -123,7 +124,7 @@ def test_spawn_pretrusts_effective_cwd_before_creating_pane(tmp_path,monkeypatch
     async def run():
         store=Store(':memory:');store.start()
         try:
-            pane=Pane();sessions=Sessions(store,tmux=pane,local_host='fixture-node')
+            pane=Pane();sessions=assemble_sessions(store,tmux=pane,local_host='fixture-node')
             machine=launch.local_machine('fixture-node',cwd=str(tmp_path),codex_bin='/bin/echo',
                 claude_bin='/bin/echo',projects_root=str(tmp_path/'projects'),agent_orch_bin_dir='/bin')
             ctl=SpawnCtl(store,sessions,tmux=pane,machine=machine,submission_proof=NativeUserProof())
