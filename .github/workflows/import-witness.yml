@@ -134,13 +134,14 @@ jobs:
         for error in map(str, verdict.get("errors") or []):
             category = next((c for c in categories if error.startswith(c)), "other")
             module = error[len(category) + 1:] if category in ("failed import", "wrong origin") else None
-            interpreter = rule = None
+            interpreter = rule = location = None
             parts = error.removeprefix(category + ": ").split() if category == "unwitnessed Python interpreter" else []
-            if len(parts) == 2:
+            if len(parts) in (2, 3):
                 interpreter = parts[0] if re.fullmatch(r"(?:python|pypy)[0-9.]*", parts[0]) else None
                 rule = parts[1] if parts[1] in ("outside_venv", "no_site") else None
+                location = parts[2] if parts[2:] and parts[2] in ("gate_venv", "runner_temp", "toolcache", "system", "other") else None
             findings.append({"category": category, "module": module if module in names else None,
-                             "interpreter": interpreter, "rule": rule})
+                             "interpreter": interpreter, "rule": rule, "location": location})
         head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         receipt = {
             "target": os.environ["TARGET"],

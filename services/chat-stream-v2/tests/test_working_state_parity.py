@@ -7,6 +7,7 @@ import pytest
 
 from mirror import _extract_live_state
 from server import Server
+from main import assemble_server
 from working_state import WorkingStateTracker
 
 
@@ -139,7 +140,7 @@ def test_hello_snapshot_contains_tracker_working_states(monkeypatch: pytest.Monk
         },
         10_000,
     )
-    server = Server(local_host="hosta")
+    server = assemble_server(local_host="hosta")
     server.working_state_trackers.append(tracker)
     monkeypatch.setattr("server.time.time", lambda: 602.0)
 

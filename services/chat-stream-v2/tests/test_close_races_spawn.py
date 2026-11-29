@@ -16,6 +16,7 @@ import pytest
 
 from ledger import Ledger  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 _EXAMPLE_DEPENDENCY_AVAILABLE = False
@@ -45,7 +46,7 @@ def test_close_of_never_persisted_row_never_returns_null_session() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=FakeTmux(), local_host=HOST)
+            sessions = assemble_sessions(store, tmux=FakeTmux(), local_host=HOST)
             # No open_session call: the row does not exist, exactly as when a
             # spawn has created the pane but not yet written its row.
             return await sessions.close(HOST, NAME)
@@ -105,7 +106,7 @@ def test_close_reprobes_store_over_self_report(tmp_path, monkeypatch) -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host=HOST)
+            sessions = assemble_sessions(store, local_host=HOST)
             await store.open_session(HOST, "parent", visibility="hidden")
             await store.open_session(
                 HOST, "child", visibility="hidden", parent_stream_id=f"{HOST}:parent",

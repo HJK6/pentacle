@@ -93,7 +93,7 @@ try:
                    "--junitxml", str(scratch / "evidence/file-junit.xml")]
         result = subprocess.run(cmd, cwd=repo / "services/chat-stream-v2" if tier == "file" else repo,
                                 env=closed_env(scratch, Path(venv), tier, tool_bin), capture_output=True,
-                                timeout=900 if tier == "file" else None)
+                                timeout=900 if tier == "file" else None, umask=0o022)  # same as run_gate.py
         (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
             for path in (scratch / "evidence").iterdir():

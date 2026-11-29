@@ -11,7 +11,9 @@ from websockets.asyncio.server import serve
 from _shared.operator_auth import OperatorCredentialRegistry
 from comms import Comms
 from server import Server, WS_MAX_SIZE
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store, STREAM_TOKEN_HASH_VERSION
 
@@ -35,7 +37,7 @@ def test_token_lookup_retains_request_context_without_dead_socket_binding(tmp_pa
     async def run():
         store = Store(str(tmp_path / "state.db"))
         store.start()
-        daemon = Server(store=store, dot_principal_stream_ids=["fixture:seat"] if dot else [])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=["fixture:seat"] if dot else [])
         socket = Socket()
         released = threading.Event()
         entered = threading.Event()
@@ -96,7 +98,7 @@ def test_standalone_auth_helper_keeps_unmanaged_binding(tmp_path, dot):
     async def run():
         store = Store(str(tmp_path / "standalone.db"))
         store.start()
-        daemon = Server(store=store, dot_principal_stream_ids=["fixture:seat"] if dot else [])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=["fixture:seat"] if dot else [])
         socket = Socket()
         token = "synthetic-standalone-token"
         token_hash = hashlib.sha256(token.encode()).hexdigest()
@@ -150,10 +152,10 @@ def test_repeated_disconnected_sends_land_once_without_stale_bindings(tmp_path, 
         store = Store(str(tmp_path / "reconnect.db"))
         store.start()
         provider = SyntheticProvider()
-        sessions = Sessions(store, tmux=provider, local_host="fixture")
+        sessions = assemble_sessions(store, tmux=provider, local_host="fixture")
         spawnctl = SpawnCtl(store, sessions, tmux=provider)
         comms = Comms(store, sessions, spawnctl, attachment_root=tmp_path / "attachments")
-        daemon = Server(store=store, sessions=sessions, spawnctl=spawnctl, comms=comms,
+        daemon = assemble_server(store=store, sessions=sessions, spawnctl=spawnctl, comms=comms,
                         local_host="fixture", seat_operator_authority=False)
         daemon.operator_credential_registry = OperatorCredentialRegistry(tmp_path / "operator-credentials.json")
         token = "synthetic-reconnect-token"

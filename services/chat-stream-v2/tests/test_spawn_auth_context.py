@@ -27,7 +27,9 @@ import launch  # noqa: E402
 import spawnctl as spawnctl_mod  # noqa: E402
 from hosts import Hosts  # noqa: E402
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import (  # noqa: E402
     AUTH_CONTEXT_FAILURE_MARKER,
     AUTH_CONTEXT_MARKER_BYTES,
@@ -149,10 +151,10 @@ def test_private_tmux_real_shim_reaches_spawnctl_durable_recognition(
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="hostc")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hostc")
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=hosts)
             ctl._resolve_launch = _resolve
-            server = Server(store=store, sessions=sessions, spawnctl=ctl, local_host="hostc")
+            server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host="hostc")
             (reply,) = await server._dispatch(json.dumps({"objective": "Exercise the existing spawn contract",
                 "type": "spawn",
                 "host": "hostc",
@@ -204,10 +206,10 @@ def test_captured_auth_marker_does_not_impersonate_durable_failure(
         store.start()
         try:
             tmux = ClaudeBootTmux(AUTH_MARKER)
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             ctl._resolve_launch = _claude_resolve
-            server = Server(store=store, sessions=sessions, spawnctl=ctl, local_host=HOST)
+            server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host=HOST)
             (reply,) = await server._dispatch(json.dumps({"objective": "Exercise the existing spawn contract",
                 "type": "spawn", "host": HOST, "session_name": "auth-context",
                 "request_id": "auth-context-request", "initial_prompt": "do not paste",
@@ -243,7 +245,7 @@ def test_real_readiness_timeout_remains_boot_not_ready_and_retries(
         store.start()
         try:
             tmux = ClaudeBootTmux("Loading Claude…")
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             ctl._resolve_launch = _claude_resolve
             with pytest.raises(VerbError) as exc:
                 await ctl.spawn({"objective": "Exercise the existing spawn contract",

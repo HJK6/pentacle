@@ -8,7 +8,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 
@@ -58,13 +60,13 @@ def _config(name, env_prefix, stream_id, seat_stream, generation):
 
 
 async def _server_with(store, composites):
-    sessions = Sessions(store, tmux=None, local_host=LOCAL)
+    sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
     comms = _Comms()
     for c in composites.values():
         await c.load_binding()
         await c.ensure_projection()
     await sessions.refresh()
-    server = Server(store=store, sessions=sessions, comms=comms, local_host=LOCAL)
+    server = assemble_server(store=store, sessions=sessions, comms=comms, local_host=LOCAL)
     server.assistant_composites = composites
     server.assistant_composite = composites.get("assistant")
     return server, comms, sessions
@@ -287,9 +289,9 @@ def test_direct_send_during_dead_window_requires_proved_continuation(with_lineag
                 dispatch=dispatch)
             await daff.load_binding()
             await daff.ensure_projection()
-            sessions = Sessions(store, tmux=None, local_host=LOCAL)
+            sessions = assemble_sessions(store, tmux=None, local_host=LOCAL)
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, local_host=LOCAL)
+            server = assemble_server(store=store, sessions=sessions, local_host=LOCAL)
             server.assistant_composites = {"daff": daff}
             server.assistant_composite = daff
 

@@ -483,6 +483,9 @@ STREAM_EVENTS_PAGE_MAX = 8
 # resumable frame is assembled to this fixed wire budget; unlike the retired
 # whole-reply cap, no oversized history is fetched and then trimmed.
 STREAM_EVENTS_FRAME_BUDGET_BYTES = 900 * 1024
+# Compact session fields a mobile summary client does not consume. Keeping them
+# off its inventory keeps that frame at its slim size.
+_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({"assistant_activity", "summary_source_event"})
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -521,6 +524,7 @@ def _event_frame_parts(
     request_id: Any,
     stream_id: str,
     complete: bool,
+    session_generation: str | None = None,
 ) -> tuple[bytes, bytes]:
     """Return the JSON prefix/suffix around the events array.
 
@@ -534,6 +538,8 @@ def _event_frame_parts(
         "events": [],
         "complete": complete,
     }
+    if session_generation:
+        envelope["session_generation"] = session_generation
     if request_id is not None:
         envelope["request_id"] = request_id
     encoded = _json_bytes(envelope)
@@ -627,6 +633,7 @@ def _assemble_event_frames(
     request_id: Any,
     stream_id: str,
     force_chunks: bool,
+    session_generation: str | None = None,
 ) -> list[_EncodedFrame]:
     """Encode one bounded page in one pass and return wire-ready frames.
 
@@ -642,6 +649,7 @@ def _assemble_event_frames(
         request_id=request_id,
         stream_id=stream_id,
         complete=True,
+        session_generation=session_generation,
     )
     direct_size = len(direct_prefix) + len(direct_suffix)
     direct_size += sum(len(item) for item in event_json) + max(0, len(event_json) - 1)
@@ -658,6 +666,7 @@ def _assemble_event_frames(
         request_id=request_id,
         stream_id=stream_id,
         complete=False,
+        session_generation=session_generation,
     )
     base_size = len(chunk_prefix) + len(chunk_suffix)
     frames: list[_EncodedFrame] = []
@@ -3582,13 +3591,14 @@ class Server:
 
     @staticmethod
     def _summary_snapshot_sessions(
-        sessions: list[dict[str, Any]], *, omit_assistant_activity: bool = False,
+        sessions: list[dict[str, Any]], *, mobile: bool = False,
     ) -> list[dict[str, Any]]:
         """Return v1-compatible compact session rows for summary-mode hello.
 
         The full inventory stays authoritative for normal subscribers.  Summary
         subscribers receive the sidebar fields, but never persistence-only
         columns such as token hashes, transcript paths, or reopen bookkeeping.
+        A mobile summary client also skips fields it does not consume.
         """
         fields = (
             "stream_id", "host", "session_name", "provider", "display_name",
@@ -3609,9 +3619,10 @@ class Server:
             "turn_state_since", "turn_state_sources", "host_status",
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
+            "summary_source_event",
         )
-        if omit_assistant_activity:
-            fields = tuple(field for field in fields if field != "assistant_activity")
+        if mobile:
+            fields = tuple(field for field in fields if field not in _MOBILE_SUMMARY_OMITTED_FIELDS)
         legacy = frozenset({
             "stream_id", "host", "session_name", "provider", "display_name", "role",
             "phase", "visibility", "online", "pending", "working", "working_label",
@@ -3714,7 +3725,7 @@ class Server:
             # focused-liveness pong on a slow link (focused_heartbeat churn).
             if self._client_events_mode.get(websocket) == "summary":
                 projected = self._summary_snapshot_sessions(
-                    projected, omit_assistant_activity=self._uses_mobile_summary(websocket),
+                    projected, mobile=self._uses_mobile_summary(websocket),
                 )
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
@@ -4063,7 +4074,7 @@ class Server:
         mobile_summary = self._uses_mobile_summary(websocket)
         if events_mode == "summary":
             snapshot_sessions = self._summary_snapshot_sessions(
-                snapshot_sessions, omit_assistant_activity=mobile_summary,
+                snapshot_sessions, mobile=mobile_summary,
             )
         snapshot: dict[str, Any] = {
             "type": "snapshot",
@@ -4072,8 +4083,11 @@ class Server:
             # A client must not infer this from a version stamp: it needs an
             # explicit wire guarantee before it can safely close a same-name
             # target after a reconnect. Old daemons simply omit this field.
+            # The same holds for the additive history and preview identities.
             "capabilities": {
                 "close_expected_generation": True,
+                "history_session_generation": True,
+                **({} if mobile_summary else {"summary_source_event": True}),
                 **({"error_alerts_v1": True,
                     **({"outbound_commit_v1": True} if self.error_alerts.finisher is not None else {})}
                    if self.error_alerts is not None
@@ -5960,28 +5974,45 @@ class Server:
         timing = RequestTiming()
         pages = events = wire_bytes = 0
         frame_s = 0.0
+        # Every success frame is labelled with the lifecycle the first page's
+        # snapshot read; each later page must read that same lifecycle.
+        lifecycle: tuple[Any, str] | None = None
+
+        async def read_page(query_limit):
+            nonlocal lifecycle
+            token = request_timing.set(timing)
+            try:
+                rows = await self.store.fetch_session_event_page(
+                    stream_id, before_daemon_seq=cursor, limit=query_limit, history=True,
+                    **({"generation": generation} if generation is not None else {}),
+                )
+            finally:
+                request_timing.reset(token)
+            if hasattr(rows, "session_generation"):
+                read = (rows.session_created_at, rows.session_generation)
+                if lifecycle is None:
+                    lifecycle = read
+                elif read != lifecycle:
+                    raise RuntimeError("request_stream_events session lifecycle changed")
+            return rows
 
         async def assemble(page, *, force_chunks):
             nonlocal frame_s
             started = _monotonic()
             try:
                 return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
-                                               stream_id=stream_id, force_chunks=force_chunks)
+                                               stream_id=stream_id, force_chunks=force_chunks,
+                                               session_generation=lifecycle[1] if lifecycle else None)
             finally:
                 frame_s += _monotonic() - started
 
         try:
+            if limit <= 0 or page_size <= 0:
+                await read_page(0)
             while remaining > 0 and page_size > 0:
                 quota = min(page_size, remaining)
                 query_limit = quota + (1 if remaining > quota else 0)
-                token = request_timing.set(timing)
-                try:
-                    rows = await self.store.fetch_session_event_page(
-                        stream_id, before_daemon_seq=cursor, limit=query_limit, history=True,
-                        **({"generation": generation} if generation is not None else {}),
-                    )
-                finally:
-                    request_timing.reset(token)
+                rows = await read_page(query_limit)
                 has_more = remaining > quota and len(rows) > quota
                 page = rows[-quota:] if has_more else rows[:quota]
                 if not page:

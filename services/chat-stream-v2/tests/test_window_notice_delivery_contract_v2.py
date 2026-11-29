@@ -17,6 +17,7 @@ from ledger import (
 )
 from notify import Notify
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import ReportProvenanceChanged, ReportReplayConflict, Store
 
 
@@ -90,7 +91,7 @@ class _PromptComms:
 
 
 async def _lineage(store: Store) -> Sessions:
-    sessions = Sessions(store, local_host="hosta")
+    sessions = assemble_sessions(store, local_host="hosta")
     await sessions.open("hosta", "parent", provider="shell")
     await sessions.open(
         "hosta", "child", provider="shell", visibility="hidden",

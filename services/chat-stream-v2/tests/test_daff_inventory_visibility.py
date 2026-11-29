@@ -8,7 +8,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -22,7 +24,7 @@ async def _fixture(monkeypatch):
     monkeypatch.setenv("PENTACLE_ASSISTANT_DAFF_ROLE", ROLE)
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, local_host=HOST)
+    sessions = assemble_sessions(store, local_host=HOST)
     old = await sessions.open(HOST, "old", provider="claude", role=ROLE, visibility="default", pane_status="pane_alive")
     current = await sessions.open(HOST, "current", provider="claude", role="worker", visibility="default", pane_status="pane_alive")
     await sessions.open(HOST, "primary", provider="claude", role="primary-assistant", visibility="default")
@@ -41,7 +43,7 @@ async def _fixture(monkeypatch):
     await daff.load_binding()
     await daff.ensure_projection()
     await sessions.refresh()
-    server = Server(store=store, sessions=sessions, local_host=HOST)
+    server = assemble_server(store=store, sessions=sessions, local_host=HOST)
     server.assistant_composites = {"daff": daff}
     return store, sessions, server, daff, current
 

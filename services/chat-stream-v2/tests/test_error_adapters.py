@@ -213,11 +213,12 @@ def gated_alerts():
 @pytest.mark.parametrize('outcome,code', [('failed', 'close_failed'), ('carcass', 'close_carcass')])
 async def test_A1_local_close_sites_await_sink(outcome, code):
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     from test_close_ladder import LadderTmux
     store = Store(':memory:'); store.start()
     alerts, recorder = gated_alerts()
-    sessions = Sessions(store, tmux=LadderTmux(), local_host='fixture', alerts=alerts)
+    sessions = assemble_sessions(store, tmux=LadderTmux(), local_host='fixture', alerts=alerts)
     sessions._terminate_pane = AsyncMock(return_value=(outcome, 'synthetic-pid', {'reap_status': 'unknown', 'survivors': []}))
     try:
         row = await store.open_session('fixture', 'v2-test')
@@ -234,13 +235,14 @@ async def test_A1_local_close_sites_await_sink(outcome, code):
 @pytest.mark.parametrize('remote', [False, True])
 async def test_A1_reap_fenced_direct_callers_await_sink(remote):
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     from test_close_ladder import LadderTmux
     store = Store(':memory:'); store.start()
     alerts, recorder = gated_alerts()
     host = 'fixture-peer' if remote else 'fixture'
     tmux = LadderTmux()
-    sessions = Sessions(store, tmux=tmux, hosts=FixturePeerHosts(tmux) if remote else None,
+    sessions = assemble_sessions(store, tmux=tmux, hosts=FixturePeerHosts(tmux) if remote else None,
                         local_host='fixture-primary' if remote else 'fixture', alerts=alerts)
     try:
         row = await store.open_session(host, 'v2-test', visibility='hidden')
@@ -256,6 +258,7 @@ async def test_A1_reap_fenced_direct_callers_await_sink(remote):
 @pytest.mark.asyncio
 async def test_A1_remote_close_failed_awaits_sink(monkeypatch):
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     monkeypatch.setattr('sessions.CLOSE_GRACEFUL_CONFIRM_S', 0)
     class Alive:
@@ -264,7 +267,7 @@ async def test_A1_remote_close_failed_awaits_sink(monkeypatch):
         async def pane_identity(self, name): return {'pane_pid': '123', 'pane_id': '%1', 'session_name': name}
     store = Store(':memory:'); store.start()
     alerts, recorder = gated_alerts()
-    sessions = Sessions(store, hosts=FixturePeerHosts(Alive()), local_host='fixture-primary', alerts=alerts)
+    sessions = assemble_sessions(store, hosts=FixturePeerHosts(Alive()), local_host='fixture-primary', alerts=alerts)
     try:
         row = await store.open_session('fixture-peer', 'v2-test')
         await sessions.refresh()
@@ -340,12 +343,14 @@ async def test_A1_pin_detector_awaits_sink():
 async def test_A1_claim_mismatch_both_direct_callers_await_sink(via_server):
     from ledger import Ledger
     from sessions import Sessions
+    from main import assemble_sessions
     from server import Server
+    from main import assemble_server
     from store import Store
     from test_report_variants import _CloseImmediatelyTmux, _claim_report, _ac_claim
     store = Store(':memory:'); store.start()
     alerts, recorder = gated_alerts()
-    sessions = Sessions(store, tmux=_CloseImmediatelyTmux(), local_host='alpha', alerts=alerts)
+    sessions = assemble_sessions(store, tmux=_CloseImmediatelyTmux(), local_host='alpha', alerts=alerts)
     ledger = Ledger(store, sessions=sessions)
     ledger.verify_ac_claim = AsyncMock(return_value=('mismatch', {'spec_sha': 'a'*40, 'unverified_indices': [1]}))
     try:
@@ -353,7 +358,7 @@ async def test_A1_claim_mismatch_both_direct_callers_await_sink(via_server):
         await sessions.refresh()
         claim = _ac_claim('synthetic-spec', 'a'*40, True)
         if via_server:
-            server = Server(store=store, sessions=sessions, local_host='alpha')
+            server = assemble_server(store=store, sessions=sessions, local_host='alpha')
             server.ledger = ledger
             operation = server._on_close({'stream_id': 'alpha:worker', 'request_id': 'synthetic-close', 'report_id': 'report-synthetic', 'ac_claim': claim,
                 '_auth_context': {'operator_authenticated': True, 'operator_principal': 'operator:synthetic', 'connection_client': 'desktop', 'transport': 'v2'}})

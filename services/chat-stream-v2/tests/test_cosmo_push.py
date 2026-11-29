@@ -12,7 +12,9 @@ import uiverbs
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from cosmo_push import CosmoPush
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -162,9 +164,9 @@ def test_committed_daff_reply_pushes_once_and_assistant_never(monkeypatch):
                 pushes.append({"stream_id": stream_id, "message_id": message_id, "text": text})
             composite.reply_push = _recorder
             await composite.ensure_projection()
-            sessions = Sessions(store, tmux=None, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=None, local_host="fixture-chat")
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, local_host="fixture-chat")
             server.assistant_composite = composite
             server.assistant_composites = {"daff": composite}
 

@@ -9,6 +9,7 @@ import qualification_admission
 from provider_accounts import AccountError
 from provider_cli_fixtures import seed_pin
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_account_rotation import binding
@@ -23,7 +24,7 @@ def test_only_owned_qualification_requests_cross_both_fences(tmp_path):
         store = Store(database)
         store.start()
         try:
-            sessions = Sessions(store, local_host="satellite")
+            sessions = assemble_sessions(store, local_host="satellite")
             spawner = SpawnCtl(store, sessions, tmux=object())
             runtime = AccountRuntime(store, sessions, policy={"enabled": True})
             account = binding(host="satellite", alias="ours")

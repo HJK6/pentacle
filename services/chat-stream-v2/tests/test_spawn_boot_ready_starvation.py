@@ -9,6 +9,7 @@ import pytest
 
 import spawnctl as spawnctl_mod
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -55,7 +56,7 @@ def _outcome(monkeypatch: pytest.MonkeyPatch, ready: bool):
     monkeypatch.setattr(spawnctl_mod, "time", ClockShim(clock))
     tmux = StarvedTmux(clock, ready)
     store = Store(":memory:")
-    ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux)
+    ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host="localhost"), tmux=tmux)
     return tmux, asyncio.run(ctl._await_provider_ready("s", "claude", tmux))
 
 

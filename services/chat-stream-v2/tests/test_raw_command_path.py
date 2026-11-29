@@ -11,6 +11,7 @@ import launch
 import pytest
 from machines import MachineConfig
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -298,7 +299,7 @@ def test_spawnctl_raw_command_executes_with_target_path(
     try:
         ctl = SpawnCtl(
             store,
-            Sessions(store, tmux=tmux, local_host="localhost"),
+            assemble_sessions(store, tmux=tmux, local_host="localhost"),
             tmux=tmux,
             machine=machine,
             default_command=raw if use_default else "",

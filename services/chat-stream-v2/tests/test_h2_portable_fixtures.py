@@ -137,6 +137,7 @@ def test_recorded_descriptor_preserves_real_first_bind_parser(monkeypatch, tmp_p
     import ingest as module
     from ingest import Ingest, _StreamIngest, _close_stream
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     target = tmp_path / ".codex/sessions/synthetic.jsonl"; target.parent.mkdir(parents=True)
     target.write_bytes((FIXTURES / "transcript.jsonl").read_bytes())
@@ -158,7 +159,7 @@ def test_recorded_descriptor_preserves_real_first_bind_parser(monkeypatch, tmp_p
             async def pane_pid(self, name): return "42420"
         state = _StreamIngest()
         try:
-            sessions = Sessions(store, local_host="synthetic")
+            sessions = assemble_sessions(store, local_host="synthetic")
             await sessions.open("synthetic", "case", provider="codex", pane_pid="42420",
                 observer_binding={"executable": "/synthetic/python", "pane_started_at": "Mon Oct 5 12:00:00 2026"})
             ingest = Ingest(store, sessions, Tmux(), lambda frame: asyncio.sleep(0), local_host="synthetic", recent_limit=500)
@@ -173,6 +174,7 @@ def test_recorded_process_birth_reaches_real_spawn_normalization(monkeypatch):
     import prockill
     from spawnctl import SpawnCtl
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     payload = (FIXTURES / "ps_birth.txt").read_text().format(uid=os.getuid()).encode()
     class Process:
@@ -185,7 +187,7 @@ def test_recorded_process_birth_reaches_real_spawn_normalization(monkeypatch):
     async def scenario():
         store = Store(":memory:"); store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, local_host="synthetic"))
+            ctl = SpawnCtl(store, assemble_sessions(store, local_host="synthetic"))
             assert await ctl._pane_started_at("42420", host="synthetic") == "Mon Oct 5 12:00:00 2026"
         finally: store.stop()
     asyncio.run(scenario())

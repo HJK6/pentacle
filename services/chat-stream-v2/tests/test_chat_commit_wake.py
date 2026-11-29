@@ -6,6 +6,7 @@ import json
 from commit_wake import CommitWake
 from ingest import append_ingested_event
 from server import Server
+from main import assemble_server
 from store import Store
 from queued_send_now import PREFIX
 from test_queued_send_now import GEN, SID, finish, setup
@@ -16,7 +17,7 @@ def test_committed_chat_event_wakes_observer_without_clients():
         store = Store(":memory:")
         store.start()
         try:
-            server = Server()
+            server = assemble_server()
             wake = CommitWake()
             server.chat_commit_wake = wake
             await wake.wait(float("inf"))  # Consume boot before appending.
@@ -68,7 +69,7 @@ def test_chat_commit_runs_queued_send_drain_without_a_periodic_tick(monkeypatch)
 
             monkeypatch.setattr("commit_wake.timeout_at", observe_wait)
             monkeypatch.setattr(controller, "tick", observe_tick)
-            server = Server()
+            server = assemble_server()
             server.chat_commit_wake = controller.commit_wake
             controller.start()
             await asyncio.wait_for(waiting.wait(), timeout=5)

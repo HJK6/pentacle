@@ -8,6 +8,7 @@ import comms as comms_module
 from comms import Comms
 from provider_cli_initial import input_obligations
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from submission_events import EventWatermark
@@ -24,7 +25,7 @@ def test_exact_late_native_input_proof_settles_the_same_tell_without_resubmissio
         store.start()
         target = 'localhost:v2-proof-ack-diagnostic'
         tmux = StoreTailProofCodex(store, target, append_on_paste=timing == 'immediate')
-        sessions = Sessions(store, tmux=tmux, local_host='localhost')
+        sessions = assemble_sessions(store, tmux=tmux, local_host='localhost')
         comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
         try:
             await sessions.open('localhost', 'v2-proof-ack-diagnostic', provider='codex')

@@ -12,6 +12,7 @@ from comms import Comms, payload_digest
 from message_envelopes import match_message_envelope
 from outbound_notices import OutboundNoticeConfig, OutboundNoticeQueue
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_work_owed import observe, lead, end
 from test_work_unattended import notices
@@ -42,7 +43,7 @@ async def seeded(tmp_path, monkeypatch):
     await store.submit(bind_archive)
     sid = 'host-a:root'
     tmux = NoInput()
-    sessions = Sessions(store, tmux=tmux, local_host='host-a')
+    sessions = assemble_sessions(store, tmux=tmux, local_host='host-a')
     row = await sessions.open('host-a', 'root', provider='claude', no_watch=True,
                               created_at=stamp(clock[0] - 3600), pane_status='pane_alive')
     binding = (sid, row['session_generation'])

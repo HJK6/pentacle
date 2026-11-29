@@ -14,6 +14,7 @@ from websockets.frames import Close
 
 import server
 from server import Server
+from main import assemble_server
 from test_logging_diagnostics import assert_conn_diag_schema, diagnostic_records
 
 
@@ -28,7 +29,7 @@ class Socket:
 
 
 def test_overflow_evicts_superseded_state_frames_instead_of_disconnecting() -> None:
-    daemon = Server()
+    daemon = assemble_server()
     client = Socket()
     queue = asyncio.Queue(maxsize=3)
     daemon._clients.add(client)
@@ -50,7 +51,7 @@ def test_overflow_evicts_superseded_state_frames_instead_of_disconnecting() -> N
 
 
 def test_overflow_eviction_preserves_non_coalescible_frames_in_order() -> None:
-    daemon = Server()
+    daemon = assemble_server()
     client = Socket()
     queue = asyncio.Queue(maxsize=5)
     daemon._clients.add(client)
@@ -82,7 +83,7 @@ def test_behind_client_coalesces_superseded_state_before_queuefull() -> None:
     daemon-owned half of the mobile 4000 focused_heartbeat_timeout reconnect
     churn (the direct pong reply path itself is healthy).
     """
-    daemon = Server()
+    daemon = assemble_server()
     client = Socket()
     warn_at = max(1, int(server.CLIENT_SEND_QUEUE_MAX * server.CLIENT_SEND_QUEUE_WARN_RATIO))
     queue = asyncio.Queue(maxsize=server.CLIENT_SEND_QUEUE_MAX)
@@ -109,7 +110,7 @@ def test_behind_client_incompressible_flood_is_not_coalesce_scanned() -> None:
     """A pure chat.event flood is not coalescible: proactive shedding must NOT
     fire for it (no O(n) scan per frame) — the existing QueueFull path drops the
     genuinely-too-fast client instead."""
-    daemon = Server()
+    daemon = assemble_server()
     client = Socket()
     warn_at = max(1, int(server.CLIENT_SEND_QUEUE_MAX * server.CLIENT_SEND_QUEUE_WARN_RATIO))
     queue = asyncio.Queue(maxsize=server.CLIENT_SEND_QUEUE_MAX)
@@ -134,7 +135,7 @@ def test_behind_client_incompressible_flood_is_not_coalesce_scanned() -> None:
 
 def test_overflow_burst_schedules_single_slow_consumer_teardown() -> None:
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         client = Socket()
         queue = asyncio.Queue(maxsize=1)
         queue.put_nowait(("chat.event", "{}"))
@@ -211,7 +212,7 @@ async def _until(predicate) -> None:
 
 @asynccontextmanager
 async def _connection(*, maxsize=server.CLIENT_SEND_QUEUE_MAX, daemon=None):
-    daemon = daemon or Server()
+    daemon = daemon or assemble_server()
     peer = DiagnosticPeer()
     queue = asyncio.Queue(maxsize=maxsize)
     daemon._client_send_queues[peer] = queue
@@ -552,7 +553,7 @@ def test_unsuccessful_broadcast_finishes_timing_without_counting_send(caplog, mo
 def test_broadcast_projection_dedup_and_bucket_accounting_remain_per_client(caplog):
     async def run():
         caplog.set_level(logging.INFO)
-        daemon = Server()
+        daemon = assemble_server()
         async with _connection(daemon=daemon) as (_d, capable, _q, _h):
             async with _connection(daemon=daemon) as (_d2, ordinary, _q2, _h2):
                 for peer, mode, work_lanes in ((capable, "summary", True), (ordinary, "full", False)):

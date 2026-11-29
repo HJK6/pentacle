@@ -6,12 +6,13 @@ import asyncio
 import json
 
 from server import Server  # noqa: E402
+from main import assemble_server
 from window_schedule import WindowSchedule  # noqa: E402
 
 
 def test_removed_verbs_fall_to_generic_dispatch() -> None:
     async def run() -> None:
-        server = Server()
+        server = assemble_server()
         for verb, request_id in (
             ("restore", "restore-removed"),
             ("reconcile.inventory", "inventory-removed"),
@@ -32,7 +33,7 @@ def test_window_verbs_fall_to_generic_dispatch() -> None:
         verb = "coordination." + "window.request"
         assert verb not in surface.wire_handlers()
 
-        server = Server()
+        server = assemble_server()
         server.handlers.update(surface.wire_handlers())
         request_id = "window-removed"
         replies = await server._dispatch(json.dumps({

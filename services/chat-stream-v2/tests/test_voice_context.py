@@ -12,7 +12,9 @@ from pathlib import Path
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from send_metadata import normalize_send_meta
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_send_semantics import FakeTmux, _new_comms, _open, HOST, NAME
 
@@ -85,9 +87,9 @@ def test_direct_recipient_reads_context_and_publishes_correlated_answer(tmp_path
                 return {'delivery': 'landed'}
             composite = AssistantComposite(store, config=config, dispatch=recipient)
             await composite.ensure_projection()
-            sessions = Sessions(store, local_host='fixture-chat')
+            sessions = assemble_sessions(store, local_host='fixture-chat')
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, local_host='fixture-chat')
+            server = assemble_server(store=store, sessions=sessions, local_host='fixture-chat')
             server.assistant_composite = composite
             message = {'host': 'fixture-chat', 'session_name': 'assistant',
                 'text': 'Synthetic recording', 'msg_id': 'take-1', 'request_id': 'rpc-1',
@@ -355,7 +357,7 @@ def test_actual_main_dispatch_and_comms_recipient_round_trip(tmp_path):
             composite = AssistantComposite(store, config=config, dispatch=recipient)
             await composite.ensure_projection()
             await sessions.refresh()
-            server = Server(host='127.0.0.1', port=0, store=store, sessions=sessions, comms=comms, local_host=HOST)
+            server = assemble_server(host='127.0.0.1', port=0, store=store, sessions=sessions, comms=comms, local_host=HOST)
             server.assistant_composite = composite
             payload = {'stream_id': CHAT, 'text': 'Synthetic recording', 'msg_id': 'take-1',
                        'request_id': 'rpc-1', 'meta': FIXTURE,

@@ -6,7 +6,9 @@ import json
 from _shared import operator_auth
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -54,9 +56,9 @@ def test_mobile_shape_admission_receipts_and_exact_root_publication():
             composite = AssistantComposite(store, config=_config(generation), dispatch=dispatch)
             assert not composite.is_backend_stream(ROOT)
             await composite.ensure_projection()
-            sessions = Sessions(store, tmux=None, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=None, local_host="fixture-chat")
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, local_host="fixture-chat")
             server.assistant_composite = composite
             mobile = {
                 "host": "fixture-chat", "session_name": "assistant", "text": "Original question",
@@ -202,7 +204,7 @@ def test_installed_mobile_capability_is_bound_to_verified_credential_kind(tmp_pa
         registry = operator_auth.OperatorCredentialRegistry(directory / "credentials.json")
         credential_id, envelope = registry.issue("pentacle-mobile")
         proof_key = operator_auth.decode_envelope(envelope)["proof_key"]
-        server = Server()
+        server = assemble_server()
         server.operator_credential_registry = registry
 
         async def hello(client, *, valid=True):
