@@ -6408,7 +6408,7 @@ class Server:
         if result.get("reap_status") == "deferred_host_offline":
             deferred = await self.store.get_deferred_reap(target_stream_id)
             if deferred:
-                await self.sessions.surface_offline_close(deferred)
+                await self.sessions.surface_offline_close(self.notify, deferred)
         return {
             "type": kind, "ok": True, "host": host, "session_name": name,
             "already_closed": result["already_closed"], "session": result.get("session"),

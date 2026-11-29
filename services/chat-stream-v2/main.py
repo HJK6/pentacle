@@ -359,6 +359,7 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     """The one construction path for Sessions, shared by `run()` and tests.
     A bare `Sessions(...)` has no assistant policy."""
     from assistant_policy import AssistantPolicy
+    from notify import offline_close_notification
     from routing_integrity import overlay_inventory_episode
     sessions = Sessions(store, **kwargs)
     sessions.assistant = AssistantPolicy(store, sessions.local_host)
@@ -374,6 +375,7 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     sessions.hooks = SessionsHooks(
         on_condition=condition, on_durable_condition=durable_condition,
         on_row_rebuilt=lambda sid, row: overlay_inventory_episode(sessions.store, sid, row),
+        on_offline_close=lambda notify, deferred: offline_close_notification(notify, sessions.store, deferred),
     )
     return sessions
 
@@ -411,10 +413,6 @@ def assemble_server(**kwargs) -> Server:
     from seat_token_telemetry import SeatTokenTelemetry
     from watch_wake import WatchWake
     server = Server(**kwargs)
-    if server.sessions is not None:
-        from notify import offline_close_notification
-        server.sessions.hooks.on_offline_close = (
-            lambda deferred: offline_close_notification(server.notify, server.sessions.store, deferred))
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)
