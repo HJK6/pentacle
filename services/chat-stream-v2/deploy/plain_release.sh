@@ -25,6 +25,14 @@ PUTBACK_WORK=${PENTACLE_RELEASE_PUTBACK_WORK:-}
 [[ "$UNIT" =~ '^[A-Za-z0-9_.-]+$' && "$PY" == /* && -f "$PY" && -x "$PY" ]] || refuse "invalid launchd label or interpreter"
 LABEL=gui/$(id -u)/$UNIT
 WAIT_S=90
+# Set: the one stop becomes bootout, DB preimage clone into this new directory, bootstrap.
+PREIMAGE_DIR=${PENTACLE_RELEASE_PREIMAGE_DIR:-}
+PLIST=$HOME/Library/LaunchAgents/$UNIT.plist
+if [[ -n "$PREIMAGE_DIR" ]]; then
+  [[ "$PREIMAGE_DIR" == /* && ! -e "$PREIMAGE_DIR" && ! -L "$PREIMAGE_DIR" ]] ||
+    refuse "preimage dir must be an absolute path that does not exist yet"
+  [[ -f "$PLIST" ]] || refuse "preimage release needs the launchd plist $PLIST"
+fi
 
 pid_of() { launchctl print "$LABEL" 2>/dev/null | awk '$1=="pid" && $3 ~ /^[1-9][0-9]*$/ {print $3; exit}'; }
 serving() { "$PY" "$PROBE" "$DAEMON_URL" 2>/dev/null; }
@@ -82,6 +90,7 @@ fi
 
 PREFLIGHT=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
 STOP_TIME= SERVING_TIME= NEW_PID= BOOT_ID= PROBE_VERDICT=skipped PROBE_PID= PROBE_FILE= PROBE_WAIT_S=
+PREIMAGE_RC= PREIMAGE_OUT=
 finish() {
   local code=$? outcome
   trap - EXIT
@@ -119,16 +128,26 @@ except (OSError, ValueError, AttributeError, KeyError): pass
   fi
   [[ -n "$STOP_TIME" && -z "$NEW_PID" ]] && NEW_PID=$(pid_of)
   if [[ -n "${PENTACLE_RELEASE_RECORD_DIR:-}" ]]; then
+    local -a preimage=()
+    [[ -n "$PREIMAGE_DIR" ]] && preimage=("$PREIMAGE_DIR" "$PREIMAGE_RC" "$PREIMAGE_OUT")
     "$PY" -c '
 import json, os, pathlib, sys, tempfile
 keys = ("target", "prior", "outcome", "exit_code", "preflight", "stop", "serving", "old_pid", "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s")
-values = [v or None for v in sys.argv[2:]]
+values = [v or None for v in sys.argv[2:15]]
 for i in (3, 7, 8, 12): values[i] = int(values[i]) if values[i] is not None else None
 path = pathlib.Path(sys.argv[1]) / (values[4] + "-" + values[0][:12] + ".json")
+record = dict(zip(keys, values))
+if len(sys.argv) > 15:
+    directory, rc, output = sys.argv[15:]
+    try:
+        receipt = json.loads(output)
+    except ValueError:
+        receipt = output or None
+    record.update(preimage_dir=directory, preimage_rc=int(rc) if rc else None, preimage=receipt)
 with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-    json.dump(dict(zip(keys, values)), f, indent=2); f.write("\n")
+    json.dump(record, f, indent=2); f.write("\n")
 os.replace(f.name, path)
-' "$PENTACLE_RELEASE_RECORD_DIR" "$TARGET" "$PRIOR" "$outcome" "$code" "$PREFLIGHT" "$STOP_TIME" "$SERVING_TIME" "$OLD_PID" "$NEW_PID" "$BOOT_ID" "$PROBE_VERDICT" "$PROBE_FILE" "$PROBE_WAIT_S" || say "WARNING: release record could not be written"
+' "$PENTACLE_RELEASE_RECORD_DIR" "$TARGET" "$PRIOR" "$outcome" "$code" "$PREFLIGHT" "$STOP_TIME" "$SERVING_TIME" "$OLD_PID" "$NEW_PID" "$BOOT_ID" "$PROBE_VERDICT" "$PROBE_FILE" "$PROBE_WAIT_S" "${preimage[@]}" || say "WARNING: release record could not be written"
   else
     say "WARNING: PENTACLE_RELEASE_RECORD_DIR unset; no release record"
   fi
@@ -153,7 +172,33 @@ if ! git -C "$RT" checkout -q --detach "$TARGET"; then
   refuse "checkout failed, nothing restarted"
 fi
 STOP_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+if [[ -z "$PREIMAGE_DIR" ]]; then
 launchctl kickstart -k "$LABEL" || say "kickstart returned nonzero; checking what serves"
+else
+  launchctl bootout "$LABEL" || say "bootout returned nonzero; checking the old pid"
+  for i in {1..60}; do ps -p "$OLD_PID" >/dev/null 2>&1 || break; sleep 0.5; done
+  if ps -p "$OLD_PID" >/dev/null 2>&1; then
+    git -C "$RT" checkout -q --detach "$PRIOR" || human "old pid $OLD_PID outlived bootout and could not check out prior"
+    human "old pid $OLD_PID still running after bootout; prior checked out, nothing started"
+  fi
+  PREIMAGE_OUT=$("$PY" "$SCRIPT_DIR/preimage_clone_pair.py" "$PREIMAGE_DIR" 2>&1); PREIMAGE_RC=$?
+  if (( PREIMAGE_RC != 0 )); then
+    say "preimage clone failed (rc=$PREIMAGE_RC): $PREIMAGE_OUT; starting $PRIOR again"
+    if [[ -n "$PUTBACK_WORK" ]]; then
+      "$PY" "$SCRIPT_DIR/helper_release.py" restore-policy --work "$PUTBACK_WORK" ||
+        human "pre-putback step failed"
+    fi
+    git -C "$RT" checkout -q --detach "$PRIOR" || human "clone failed and could not check out prior"
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" || say "bootstrap returned nonzero; checking what serves"
+    wait_for "$PRIOR" "$OLD_PID" ||
+      human "clone failed and prior is not serving (serving='$(serving)', pid='$(pid_of)')"
+    NEW_PID=$(pid_of)
+    SERVING_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+    refuse "preimage clone failed; pid $NEW_PID serves $PRIOR again, release stopped"
+  fi
+  say "preimage cloned into $PREIMAGE_DIR"
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || say "bootstrap returned nonzero; checking what serves"
+fi
 if wait_for "$TARGET" "$OLD_PID"; then
   NEW_PID=$(pid_of)
   SERVING_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -169,7 +214,12 @@ if [[ -n "$PUTBACK_WORK" ]]; then
     human "pre-putback step failed"
 fi
 git -C "$RT" checkout -q --detach "$PRIOR" || human "could not check out prior"
+if [[ -n "$PREIMAGE_DIR" ]] && ! launchctl print "$LABEL" >/dev/null 2>&1; then
+  # The target bootstrap left no loaded job, so kickstart would find nothing to restart.
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || say "bootstrap returned nonzero; checking what serves"
+else
 launchctl kickstart -k "$LABEL" || say "kickstart returned nonzero; checking what serves"
+fi
 if wait_for "$PRIOR" "${MID_PID:-$OLD_PID}"; then
   NEW_PID=$(pid_of)
   SERVING_TIME=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
