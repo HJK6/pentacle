@@ -150,6 +150,29 @@ TerminalCallback = Callable[[dict[str, Any], str, str], Awaitable[None]]
 LockFactory = Callable[[dict[str, Any]], Any]
 
 
+async def native_delivery_failure_notice(store, sessions, host, name, request_id, parent_id, code, classification):
+    """Tell the spawning parent its child's native initial prompt did not land."""
+    import hashlib
+    import json
+    if not parent_id or ":" not in parent_id:
+        return
+    notice_id = "spawn-delivery-failed:" + hashlib.sha256(
+        json.dumps([host, name, request_id]).encode()).hexdigest()
+    try:
+        parent = await store.fetch_session(*sessions.split(parent_id))
+        await store.enqueue_outbound_notice(
+            notice_id=notice_id, tell_id=notice_id, kind="spawn_delivery_failed", dedupe_key=notice_id,
+            recipient_stream_id=parent_id, source_stream_id=f"{host}:{name}",
+            body=build_notice_body(notice_id,
+                f"Native spawn delivery failed for {host}:{name}; key={request_id}; "
+                f"failure_code={code}; pane_classification={classification}. "
+                "Inspect the existing spawn handle before recovery; do not spawn a duplicate."),
+            metadata={"failure_code": code, "pane_classification": classification,
+                      "parent_generation": (parent or {}).get("session_generation")})
+    except Exception:
+        log.exception("native failure parent notice persistence failed stream=%s", f"{host}:{name}")
+
+
 class OutboundNoticeQueue:
     """Single durable producer/consumer queue for daemon-originated tells."""
 
