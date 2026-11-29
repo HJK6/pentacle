@@ -16,7 +16,7 @@ transaction, require ordering with a write, or use connection-local state. User-
 reads keep `Store.read`.
 A feature read callback is synchronous and returns fully materialised results, never a cursor
 or iterator. It manages no transaction and never waits on another read; a read submitted from
-the reader's own thread raises.
+inside the reader's callback, on its thread or bridged to an event loop, raises.
 The pin labels each function that calls `.submit(` as `core`, `feature_write` or
 `feature_read_pending`. A new one fails; a pending one moves its reads to the feature reader.
 

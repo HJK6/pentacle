@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager, closing, suppress
+from contextvars import ContextVar
 import copy
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -124,6 +125,8 @@ from v2_runtime import iso_now, primary_assistant_name
 log = logging.getLogger("chat_streamd_v2.store")
 
 _WRITER_CACHE_KIB = 64 * 1024
+# The reader whose callback is running; a task bridged from that callback inherits it.
+_READER_CALLBACK: ContextVar[Any] = ContextVar("store_reader_callback", default=None)
 
 EVENT_PUSH_TARGET_SHA_KEY = "event_push.target_sha"
 EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY = "event_push.target_sha.previous"
@@ -2342,6 +2345,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 elif is_closing:
                     complete, outcome = _set_exception, RuntimeError("store stopped before this read ran")
                 else:
+                    callback = _READER_CALLBACK.set(reader)
                     try:
                         if conn is None:
                             conn = sqlite3.connect(self._database + "?mode=ro", uri=True, factory=HistoryConnection)
@@ -2370,6 +2374,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         complete, outcome = _set_exception, exc
                     else:
                         complete = _set_result
+                    _READER_CALLBACK.reset(callback)  # so alert tasks from `record` do not inherit it
                     finished = time.monotonic()
                     reader.diag.record(name, quiet, loop, queued, started, finished, caller)
                     if timing is not None:
@@ -2398,11 +2403,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         `fn` runs synchronously on the reader's thread. It returns fully materialised
         results (no cursor or iterator), manages no transaction, and never waits on
-        another read: a read submitted from the reader's own thread raises."""
+        another read: a read submitted from inside the reader's callback, on its thread
+        or bridged to an event loop, raises."""
         if not self._shareable:
             raise RuntimeError("feature reads need a file-backed Store")
         reader = self._history if slow and self._history_binding is not None else self._feature
-        if threading.current_thread() is reader.thread:
+        if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
         if actor is not None:

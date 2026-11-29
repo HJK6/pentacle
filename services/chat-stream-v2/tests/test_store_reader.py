@@ -247,6 +247,17 @@ async def test_feature_read_from_its_own_reader_thread_raises(db):
     assert await asyncio.wait_for(db.read_feature(nested), 10) == "outer"
 
 
+async def test_feature_read_bridged_from_its_reader_callback_raises(db):
+    loop = asyncio.get_running_loop()
+
+    def bridged(conn):
+        with pytest.raises(RuntimeError, match="own reader thread"):
+            asyncio.run_coroutine_threadsafe(db.read_feature(lambda conn: "inner"), loop).result(10)
+        return "outer"
+
+    assert await asyncio.wait_for(db.read_feature(bridged), 20) == "outer"
+
+
 async def test_feature_read_never_runs_on_the_writer(db, monkeypatch):
     seen = record_calls(monkeypatch)
     fenced = []
