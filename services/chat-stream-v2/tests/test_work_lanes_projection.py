@@ -684,6 +684,8 @@ def test_conditional_show_fallbacks_and_validation(monkeypatch):
                                                    "events_after": "unknown"}))["type"] == "work_lanes.show.ok"
         monkeypatch.setattr(server_module, "WS_MAX_SIZE", 1)
         assert (await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
+        assert await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"],
+                                                 "events_after": initial["events"][-1]["event_id"]}) == initial
         for invalid in ({"changed_after": "bad"}, {"changed_after": 5}, {"events_after": ""}, {"events_after": 5}):
             with pytest.raises(VerbError):
                 await server._on_work_lanes_show({**msg, **invalid})

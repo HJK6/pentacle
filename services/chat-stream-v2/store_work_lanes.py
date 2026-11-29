@@ -658,9 +658,20 @@ def unblocks_conn(conn) -> dict[str, list[dict[str, Any]]]:
     return result
 
 
-def lane_events_conn(conn, lane_id: str) -> list[dict[str, Any]]:
-    return [_event_out(r) for r in conn.execute(
-        "SELECT * FROM v2_work_lane_events WHERE lane_id=? ORDER BY created_at, rowid", (lane_id,))]
+def lane_events_conn(conn, lane_id: str, after: str | None = None) -> list[dict[str, Any]]:
+    """The lane's events in order. With ``after`` (a ``.delta`` read) only the newest
+    ones from that event on, never fewer than the show tail; an unknown ``after`` reads all."""
+    anchor = after and conn.execute("SELECT created_at,rowid FROM v2_work_lane_events WHERE lane_id=? AND event_id=?",
+                                    (lane_id, after)).fetchone()
+    if not anchor:
+        return [_event_out(r) for r in conn.execute(
+            "SELECT * FROM v2_work_lane_events WHERE lane_id=? ORDER BY created_at, rowid", (lane_id,))]
+    from work_lanes_projection import SHOW_EVENT_BOUND
+    newer = conn.execute("SELECT COUNT(*) FROM v2_work_lane_events WHERE lane_id=? AND (created_at,rowid)>=(?,?)",
+                         (lane_id, *anchor)).fetchone()[0]
+    return [_event_out(r) for r in reversed(conn.execute(
+        "SELECT * FROM v2_work_lane_events WHERE lane_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        (lane_id, max(newer, SHOW_EVENT_BOUND))).fetchall())]
 
 
 def operator_lane_guard_conn(conn, *, lane_id: str | None, action: str, actor_stream_id: str,
@@ -840,7 +851,8 @@ class _WorkLanesStoreMixin:
         return await self.submit(check)
 
 
-    async def get_work_lane(self, lane_id: str, *, read: bool = False) -> dict[str, Any] | None:
+    async def get_work_lane(self, lane_id: str, *, read: bool = False,
+                            events_after: str | None = None) -> dict[str, Any] | None:
         def _op(conn):
             # Match the base early-out: an absent lane returns before any global
             # read, so a fault reading unrelated index state cannot turn a missing
@@ -854,10 +866,11 @@ class _WorkLanesStoreMixin:
             lane = lane_row_conn(conn, lane_id, snapshot)
             if lane is None or lane.get("work_state") is None:
                 return None
-            events = lane_events_conn(conn, lane_id)
-            updates = [{"update_id": e["update_id"], "kind": e["update_kind"],
-                        "event_id": e["publication_event_id"], "ts": e["created_at"],
-                        "source_id": e["source_id"]} for e in events if e.get("update_kind")]
+            events = lane_events_conn(conn, lane_id, events_after)
+            updates = [{"update_id": r[0], "kind": r[1], "event_id": r[2], "ts": r[3], "source_id": r[4]}
+                       for r in conn.execute(
+                "SELECT update_id,update_kind,publication_event_id,created_at,source_id FROM v2_work_lane_events "
+                "WHERE lane_id=? AND update_kind IS NOT NULL ORDER BY created_at, rowid", (lane_id,))]
             row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id,
                        external_config=getattr(self, "external_work_config", None), ids_snapshot=snapshot)), None)
             internal_members = row["_members"] if row is not None else members_conn(conn, lane, snapshot)
@@ -865,7 +878,8 @@ class _WorkLanesStoreMixin:
             # keeps its private last-good/freshness inputs in _projection_row.
             public_members = [{key: value for key, value in member.items() if not key.startswith("_")}
                               for member in internal_members]
-            return {"lane": lane, "events": events, "updates": updates,
+            total = conn.execute("SELECT COUNT(*) FROM v2_work_lane_events WHERE lane_id=?", (lane_id,)).fetchone()[0]
+            return {"lane": lane, "events": events, "events_total": total, "updates": updates,
                     "members": public_members,
                     "_projection_row": row, "_work_index": index_status_conn(conn),
                     "_trail_events": trail_events_conn(conn, lane_id), "_unblocks": unblocks_conn(conn)}

@@ -66,3 +66,21 @@ def test_a_refused_show_is_logged(caplog):
         finally:
             work_lanes_projection.project_lane = project
     assert "work_lanes.show refused lane=wl-fixture error=work_lane_members_limit_invalid" in caplog.text
+
+
+@pytest.mark.timeout(60)
+def test_delta_read_decodes_only_the_events_from_the_cursor_on():
+    async def reads():
+        store = Store(":memory:"); store.start()
+        try:
+            await store.submit(_long_history)
+            return {after: await store.get_work_lane(FIXTURE_LANE_ID, read=True, events_after=after)
+                    for after in (None, "item:01000", "item:01150", "unknown")}
+        finally:
+            store.stop()
+    shown = asyncio.run(reads())
+    full = shown[None]
+    assert [len(shown[after]["events"]) for after in shown] == [EVENTS, 200, 100, EVENTS]
+    for after, read in shown.items():
+        assert read["events"] == full["events"][-len(read["events"]):]
+        assert (read["events_total"], read["updates"]) == (EVENTS, full["updates"])
