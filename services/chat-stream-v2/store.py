@@ -1535,6 +1535,44 @@ class ReportProvenanceUnavailable(RuntimeError):
         super().__init__("report provenance is unavailable")
 
 
+class SessionEventPage(list):
+    """One history page plus the lifecycle read in the same snapshot.
+
+    A list, so existing page callers are unchanged. ``session_generation`` is
+    ``""`` when the snapshot found no generation for the lifecycle it read.
+    """
+
+    def __init__(self, events=(), *, session_created_at: str | None = None,
+                 session_generation: str = "") -> None:
+        super().__init__(events)
+        self.session_created_at = session_created_at
+        self.session_generation = session_generation
+
+
+def _history_lifecycle_conn(
+    conn: sqlite3.Connection, stream_id: str, generation: str | None,
+) -> tuple[str | None, str]:
+    """Return the page reader's lifecycle: current, or the authorized checkpoint."""
+    host, _, session_name = str(stream_id or "").partition(":")
+    if generation is None:
+        row = conn.execute(
+            "SELECT s.created_at, g.generation FROM sessions s "
+            "LEFT JOIN v2_session_generations g ON g.host=s.host AND g.session_name=s.session_name "
+            "WHERE s.host=? AND s.session_name=?",
+            (host, session_name),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT c.session_created_at, c.generation FROM v2_chat_checkpoints c "
+            "JOIN v2_session_generation_history h USING(host,session_name,generation) "
+            "WHERE c.host=? AND c.session_name=? AND c.generation=? LIMIT 1",
+            (host, session_name, generation),
+        ).fetchone()
+    if row is None:
+        return None, ""
+    return row[0], str(row[1] or "")
+
+
 class ReportProvenanceChanged(RuntimeError):
     """The source session changed after its report provenance was observed."""
 
@@ -7419,21 +7457,26 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         The connection keeps its delivery lookup across unrelated local writes.
         A caller's outer transaction always gets a private lookup instead.
+
+        The result is a ``SessionEventPage`` carrying the lifecycle this same
+        snapshot read. A zero-limit history read reads only that lifecycle.
         """
         read = self._session_event_page_reader(
             stream_id, before_daemon_seq=before_daemon_seq, limit=limit,
             generation=generation, after_daemon_seq=after_daemon_seq,
         )
-        if read is None:
+        if read is None and not (history and limit <= 0):
             return []
 
         def snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             shared = not conn.in_transaction
             conn.execute("SAVEPOINT session_history_snapshot")
             try:
-                newest_first = read(conn)
+                created_at, session_generation = _history_lifecycle_conn(conn, stream_id, generation)
+                newest_first = read(conn) if read is not None else None
                 if newest_first is None:
-                    return []
+                    return SessionEventPage(session_created_at=created_at,
+                                            session_generation=session_generation)
                 if conn.history_reader:
                     from tell_proof import ProjectionDeliveries, ProjectionReuse
                     version = conn.execute("PRAGMA main.data_version").fetchone()[0]
@@ -7447,8 +7490,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 else:
                     deliveries = self._history_deliveries(conn, shared)
                 try:
-                    return list(reversed(_project_session_events_conn(
-                        conn, newest_first, deliveries=deliveries)))
+                    return SessionEventPage(reversed(_project_session_events_conn(
+                        conn, newest_first, deliveries=deliveries)),
+                        session_created_at=created_at, session_generation=session_generation)
                 finally:
                     deliveries.reuse = None
             finally:
