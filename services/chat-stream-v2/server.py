@@ -5500,14 +5500,17 @@ class Server:
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
         lane_id = str(msg.get("lane_id") or "")
-        try: shown = await self.store.get_work_lane(lane_id, read=True) if lane_id else None
+        # A known cursor answers as a .delta, which reads only the events from events_after on.
+        after, event_after = msg.get("changed_after"), msg.get("events_after")
+        known = (isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
+                 and after in self._lane_detail_history.get(lane_id, {}))
+        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None) if lane_id else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
-        if shown is None:
+        if shown is None or shown["_projection_row"] is None:
+            self._lane_detail_history.pop(lane_id, None)
             raise VerbError("work_lane_not_found", "no first-class lane with that id")
         from work_lanes_projection import project_lane, presence_index, _iso_now, page_lane_detail
         row = shown["_projection_row"]
-        if row is None:
-            raise VerbError("work_lane_not_found", "no first-class lane with that id")
         open_sessions = presence_index(self.sessions.list_open())
         questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
         projected = project_lane(row, open_sessions.get(str(row.get("bound_stream_id") or "")), _iso_now(),
@@ -5518,6 +5521,7 @@ class Server:
             options = dict(members_limit=msg.get("members_limit", 32), members_after=msg.get("members_after"),
                            goal_filter=msg.get("goal_id"), sessions_by_stream=open_sessions, questions_by_spec=questions)
             full = page_lane_detail(shown, projected, **options)
+            full["events_total"] = shown["events_total"]
             event_after = msg.get("events_after")
             if event_after is not None and (not isinstance(event_after, str) or not event_after):
                 raise ValueError("work_lane_events_after_invalid")

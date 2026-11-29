@@ -2022,6 +2022,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "CREATE INDEX IF NOT EXISTS idx_v2_assistant_composite_routes_batch "
                 "ON v2_assistant_composite_routes (batched_into_dispatch_id)"
             )
+            # Lane reads look up the resolved routes that name a lane (resolved_route_dispatch_map).
+            # json_valid (JSON5, as json_extract reads) keeps a malformed route_json write from failing.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_v2_assistant_composite_routes_lane ON v2_assistant_composite_routes "
+                "(json_extract(COALESCE(NULLIF(route_json,''),'{}'),'$.lane_id')) "
+                "WHERE routing_state='resolved' AND json_valid(route_json, 2)"
+            )
             if "summary" not in {
                 r[1] for r in conn.execute("PRAGMA table_info(v2_assistant_composite_lanes)")
             }:

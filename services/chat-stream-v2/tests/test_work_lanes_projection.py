@@ -684,6 +684,8 @@ def test_conditional_show_fallbacks_and_validation(monkeypatch):
                                                    "events_after": "unknown"}))["type"] == "work_lanes.show.ok"
         monkeypatch.setattr(server_module, "WS_MAX_SIZE", 1)
         assert (await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
+        assert await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"],
+                                                 "events_after": initial["events"][-1]["event_id"]}) == initial
         for invalid in ({"changed_after": "bad"}, {"changed_after": 5}, {"events_after": ""}, {"events_after": 5}):
             with pytest.raises(VerbError):
                 await server._on_work_lanes_show({**msg, **invalid})
@@ -696,6 +698,29 @@ def test_conditional_show_fallbacks_and_validation(monkeypatch):
         restarted = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         restarted.work_lanes = WorkLanesInventory(env.store, sessions, restarted.broadcast)
         assert (await restarted._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
+    run(body)
+
+
+def test_removed_lane_history_is_purged():
+    async def body(env):
+        lanes = [(await env.adopt(key=f"stream:delta-purge-{i}", members=[f"spec_demo__purge{i}"]))["lane"]["lane_id"]
+                 for i in range(2)]
+        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        await sessions.refresh()
+        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
+        for lane_id in lanes:
+            await server._on_work_lanes_show({"lane_id": lane_id, "changed_after": "", "_auth_context": auth})
+        assert set(server._lane_detail_history) == set(lanes)
+
+        def remove(conn):
+            conn.execute("DELETE FROM v2_assistant_composite_lanes WHERE lane_id=?", (lanes[0],))
+            conn.commit()
+        await env.store.submit(remove)
+        with pytest.raises(VerbError):
+            await server._on_work_lanes_show({"lane_id": lanes[0], "changed_after": "", "_auth_context": auth})
+        assert set(server._lane_detail_history) == {lanes[1]}
     run(body)
 
 
