@@ -156,7 +156,7 @@ async def test_r024_mixed_digest_with_reader_delivers_one_replacement(subject, p
     assert SNAPSHOT in seen[subject.store.read_diag]
 
 
-async def test_feature_reads_wait_on_their_own_reader_and_make_no_writer_submit(db, monkeypatch):
+async def test_feature_reads_wait_on_their_own_reader_and_make_no_writer_submit(db, monkeypatch, caplog):
     await put(db, fact="committed")
     seen = record_calls(monkeypatch)
     entered, release, pause = rendezvous()
@@ -181,6 +181,70 @@ async def test_feature_reads_wait_on_their_own_reader_and_make_no_writer_submit(
     await db.submit(flush)
     assert len(seen[db.feature_read_diag]) == 9
     assert set(seen[db.call_diag]) <= {store_call_diag.call_name(flush)}
+
+    # The next completion closes the burst's window onto the hourly line.
+    monkeypatch.setattr(store_call_diag, "SUMMARY_INTERVAL_S", 0)
+    with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
+        await db.read_feature(lambda conn: None)
+    [line] = [json.loads(record.getMessage().partition(" ")[2]) for record in caplog.records
+              if record.getMessage().startswith("store_read_top ")]
+    assert (line["worker"], line["queue_depth_max"]) == ("feature", 8)
+
+
+async def test_stop_fails_queued_feature_reads_while_a_stuck_read_is_held(db):
+    entered, release, pause = rendezvous()
+    ran = []
+    stuck = asyncio.create_task(db.read_feature(lambda conn: pause() or "held"))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        queued = [await queue_read(db, lambda conn: ran.append(1), db.read_feature) for _ in range(2)]
+        assert not db.stop(timeout=0)
+        for task in queued:
+            with pytest.raises(RuntimeError, match="store stopped before this read ran"):
+                await asyncio.wait_for(task, 10)
+        assert not stuck.done()
+    finally:
+        release.set()
+    assert await stuck == "held"
+    assert not ran
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+async def test_feature_admission_replaces_a_dead_reader_loop(db):
+    assert await db.read_feature(lambda conn: 1) == 1
+    dead = db._feature.thread
+    with db._read_ready:
+        # Unpacking this item kills the loop outside its per-job catch.
+        db._feature.queue.append(None)
+        db._read_ready.notify_all()
+    await asyncio.to_thread(dead.join, 10)
+    assert not dead.is_alive()
+    assert await asyncio.wait_for(db.read_feature(lambda conn: 2), 10) == 2
+
+
+async def test_cancelled_queued_feature_read_never_runs(db):
+    entered, release, pause = rendezvous()
+    ran = []
+    stuck = asyncio.create_task(db.read_feature(lambda conn: pause()))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        cancelled = await queue_read(db, lambda conn: ran.append(1), db.read_feature)
+        after = await queue_read(db, lambda conn: "after", db.read_feature)
+        cancelled.cancel()
+    finally:
+        release.set()
+    await stuck
+    assert await after == "after"
+    assert cancelled.cancelled() and not ran
+
+
+async def test_feature_read_from_its_own_reader_thread_raises(db):
+    def nested(conn):
+        with pytest.raises(RuntimeError, match="own reader thread"):
+            asyncio.run(db.read_feature(lambda conn: "inner"))
+        return "outer"
+
+    assert await asyncio.wait_for(db.read_feature(nested), 10) == "outer"
 
 
 async def test_feature_read_never_runs_on_the_writer(db, monkeypatch):

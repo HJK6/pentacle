@@ -14,6 +14,9 @@ Under a host-transfer actor scope the read first checks the actor's authority on
 connection. Use `Store.submit` for every write and for reads that decide an effect inside a write
 transaction, require ordering with a write, or use connection-local state. User-facing advisory
 reads keep `Store.read`.
+A feature read callback is synchronous and returns fully materialised results, never a cursor
+or iterator. It manages no transaction and never waits on another read; a read submitted from
+the reader's own thread raises.
 The pin labels each function that calls `.submit(` as `core`, `feature_write` or
 `feature_read_pending`. A new one fails; a pending one moves its reads to the feature reader.
 

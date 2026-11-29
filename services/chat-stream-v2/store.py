@@ -1848,6 +1848,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         self._queue.put_nowait(None)
                 except queue.Full:
                     pass
+            # Feature reads not yet started fail now, not behind a stuck in-flight read.
+            while self._feature.queue:
+                fut, loop = self._feature.queue.popleft()[1:3]
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_exception, fut, RuntimeError("store stopped before this read ran"))
             self._read_ready.notify_all()
         finally:
             self._lock.release()
@@ -2326,6 +2331,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     self._read_ready.wait_for(lambda: reader.queue or self._closing)
                     if not reader.queue:
                         return
+                    reader.diag.queue_depth_max = max(reader.diag.queue_depth_max, len(reader.queue))
                     fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
                     reader.active = True
                     is_closing = self._closing
@@ -2388,9 +2394,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
         lines: it runs on the history reader, when one is bound, so it cannot hold up
         other feature reads. It never runs on the writer: an in-memory Store refuses
-        it, and a host-transfer actor scope is checked at the start of the read."""
+        it, and a host-transfer actor scope is checked at the start of the read.
+
+        `fn` runs synchronously on the reader's thread. It returns fully materialised
+        results (no cursor or iterator), manages no transaction, and never waits on
+        another read: a read submitted from the reader's own thread raises."""
         if not self._shareable:
             raise RuntimeError("feature reads need a file-backed Store")
+        reader = self._history if slow and self._history_binding is not None else self._feature
+        if threading.current_thread() is reader.thread:
+            raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
         if actor is not None:
             operation = fn
@@ -2399,8 +2412,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             def fn(conn):
                 host_transfer.require_active(conn, *actor)
                 return operation(conn)
-        slow = slow and self._history_binding is not None
-        return await self._read(self._history if slow else self._feature, fn, deadline=None, fenced=True)
+        return await self._read(reader, fn, deadline=None, fenced=True)
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""
@@ -2434,7 +2446,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # Reserve the head for execution even before an idle worker pops it.
             if reader is self._advisory and len(reader.queue) >= 4 + (not reader.active):
                 raise StoreReadBusy("store reader queue is full")
-            if reader.thread is None:
+            # A feature reader loop that died outside its per-job catch is replaced, never queued into.
+            if reader.thread is None or reader is self._feature and not reader.thread.is_alive():
                 thread = threading.Thread(target=self._run_reads, args=(reader,),
                                           name=f"store-{reader.diag.worker}", daemon=True)
                 thread.start()
