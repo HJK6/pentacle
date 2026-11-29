@@ -159,6 +159,27 @@ class ImportAuditTests(unittest.TestCase):
                 self.assertEqual(finding(root / 'temp/test-venv/bin/python'),
                                  ['unwitnessed Python interpreter: python outside_venv other'])
 
+    def test_test_tmp_and_checkout_locations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'evidence').mkdir()
+            envdir = root / 'venv'
+            trace = root / 'trace'
+            def finding(exe, **roots):
+                trace.with_name('trace.7').write_text(f'execve("{exe}", ["{exe}", "-c", "pass"], 0x0) = 0\n')
+                return audit.trace_verdict(trace, root / 'evidence', envdir, **roots)
+            roots = {'test_tmp': root / 'ge/abc', 'checkout': root / 'work'}
+            with mock.patch.dict(os.environ, {'RUNNER_TEMP': str(root / 'temp')}):
+                self.assertEqual(finding(root / 'ge/abc/b/test0/venv/bin/python', **roots),
+                                 ['unwitnessed Python interpreter: python outside_venv test_tmp'])
+                self.assertEqual(finding(root / 'work/.venv/bin/python3', **roots),
+                                 ['unwitnessed Python interpreter: python3 outside_venv checkout'])
+                # None (the default) never matches
+                self.assertEqual(finding(root / 'ge/abc/b/test0/venv/bin/python'),
+                                 ['unwitnessed Python interpreter: python outside_venv other'])
+                self.assertEqual(finding(root / 'work/.venv/bin/python3'),
+                                 ['unwitnessed Python interpreter: python3 outside_venv other'])
+
     def test_frozen_lookup_remains_frozen(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
