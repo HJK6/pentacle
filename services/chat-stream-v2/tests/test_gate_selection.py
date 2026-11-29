@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from tools.gate_selection import resolve
 from tools.run_gate import MERGE_TIERS
 
@@ -71,6 +73,47 @@ def test_selected_empty_shard_passes_through_gate(tmp_path):
         empty += 'no selected tests for this shard' in result.stdout
         assert json.loads((evidence / 'v2-unit-evidence.json').read_text())['passed'] is True
     assert empty == 1
+
+
+FIXTURE = 'services/chat-stream-v2/tests/test_shard_fixture.py'
+
+
+@pytest.mark.parametrize('changes, full', [
+    ({'notes.md': '# notes\n'}, 'empty selection'),
+    ({'scripts/gate_env.py': '\n', FIXTURE: 'def test_only(): pass\n'}, 'harness change scripts/gate_env.py'),
+    ({FIXTURE: 'def test_only(): pass\n'}, None),
+    ({FIXTURE: 'def test_only(): pass\n', 'notes.md': '# notes\n'}, None),
+])
+def test_empty_or_harness_stack_runs_full_unit_tier(tmp_path, changes, full):
+    import os
+    import subprocess
+    import sys
+
+    source = Path(__file__).resolve().parents[3]
+    repo = tmp_path / 'repo'
+    subprocess.run(['git', 'clone', '--quiet', '--shared', str(source), str(repo)], check=True)
+    subprocess.run(['git', 'update-ref', 'refs/remotes/origin/main', 'HEAD'], cwd=repo, check=True)
+    for path, text in changes.items():
+        with open(repo / path, 'a') as handle:
+            handle.write(text)
+    subprocess.run(['git', 'add', *changes], cwd=repo, check=True)
+    subprocess.run(['git', '-c', 'user.name=Test Agent', '-c', 'user.email=test@example.invalid',
+                    'commit', '-qm', 'Change the stack'], cwd=repo, check=True)
+    env = os.environ.copy()
+    env['V2_PYTHON_BIN'] = sys.executable
+    # Full collection is emptied so the full tier stays fast; an explicit selected path is still collected.
+    env['PYTEST_ADDOPTS'] = '--ignore-glob=tests/test_*.py'
+    result = subprocess.run([sys.executable, str(repo / 'services/chat-stream-v2/tools/run_gate.py'),
+                             'unit', '--changed-tests', '--evidence-dir', str(tmp_path / 'evidence')],
+                            cwd=repo, env=env, text=True, capture_output=True, timeout=45)
+    command = next((line for line in result.stdout.splitlines() if line.startswith('[v2-gate] unit: ')), '').split()
+    if full:
+        assert f'[v2-gate] full unit tier: {full}' in result.stdout, result.stdout + result.stderr
+        assert 'tests' in command and 'tests/test_shard_fixture.py' not in command
+    else:
+        assert 'full unit tier' not in result.stdout
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert 'tests/test_shard_fixture.py' in command and 'tests' not in command
 
 
 def test_unselected_empty_unit_collection_fails(tmp_path):
