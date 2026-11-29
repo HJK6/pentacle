@@ -44,7 +44,7 @@ async def _commit(site, h, broadcast):
                                        "next_action": "Resume after the keys arrive"},
                          lane=lane["lane_id"], version=lane["version"])
         return "Need keys"
-    route = await h.route("in-2", delivery="failed" if site == "assistant_mirror" else "landed")
+    route = await h.route("in-2", delivery="failed" if site in ("assistant_mirror", "ingest") else "landed")
     if site == "unanswered":
         landed = json.loads(route["route_json"])["timings"]["landed_at"].replace("Z", "+00:00")
         rulings = AssistantLaneRulings(SimpleNamespace(store=h.store, assistant_composite=h.composite, broadcast=broadcast))
@@ -52,7 +52,7 @@ async def _commit(site, h, broadcast):
             await rulings._mark_unanswered(datetime.fromisoformat(landed).timestamp() + 301)
         return "No reply from"
     await h.dispatch_user(route, "in-2-user")
-    h.broadcast = broadcast  # The source row broadcasts; only its composite mirror fails.
+    h.broadcast = broadcast  # Only its composite mirror fails, or ("ingest") the source send fails first.
     with contextlib.suppress(RuntimeError):
         await h.ingest("ASSIST_TEXT", "Mirrored final.", "in-2-final", final=True)
     return "Mirrored final."
@@ -69,7 +69,7 @@ async def _run(site, *, fail=True):
     daemon.assistant_composite = composite
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
     async def failing(frame):
-        if frame.get("type") == "chat.event" and frame["event"].get("stream_id") == ASSISTANT:
+        if frame.get("type") == "chat.event" and frame["event"].get("stream_id") == (ROOT if site == "ingest" else ASSISTANT):
             raise RuntimeError("injected broadcast fault")
         await daemon.broadcast(frame)
     try:
@@ -94,7 +94,7 @@ async def _run(site, *, fail=True):
         store.stop()
 
 
-@pytest.mark.parametrize("site", ["assistant_input", "work_lane", "unanswered", "assistant_mirror"])
+@pytest.mark.parametrize("site", ["assistant_input", "work_lane", "unanswered", "assistant_mirror", "ingest"])
 def test_failed_composite_broadcast_after_commit_closes_composite_subscriber(site):
     text, (rows, code), refetch, facts = asyncio.run(_run(site))
     assert code == 1011 and not any(text in str(r.get("text")) for r in rows), f"kept open without the row: {rows=} {code=}"
@@ -121,8 +121,8 @@ def _row(i, *, pushed):
         "content": [{"type": "output_text", "text": TEXTS[i]}]}})
 
 
-async def _batch(site, tmp_path, *, fail=True):
-    """Every row of one batch mirrors to the composite stream; row 0's mirror send fails after its source send."""
+async def _batch(site, tmp_path, *, fail="mirror"):
+    """Every row of one batch mirrors to the composite stream; row 0's mirror send, or row 1's source send, fails."""
     (rollout := tmp_path / "rollout.jsonl").write_text("\n".join([_SESSION_META, *(_row(i, pushed=False) for i in range(3))]) + "\n")
     store = Store(":memory:"); store.start()
     root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242",
@@ -133,8 +133,20 @@ async def _batch(site, tmp_path, *, fail=True):
     daemon = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
     daemon.assistant_composite = composite
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
+    lookups, lookup, parked = [], store.assistant_mirror_event_for_source, asyncio.Event()
+    async def counted(source_event_id):
+        lookups.append(source_event_id)
+        if fail == "lookup" and len(lookups) > 1:
+            raise RuntimeError("injected lookup fault")
+        if fail == "cancel" and len(lookups) > 1:
+            parked.set()
+            await asyncio.Event().wait()  # Held until the test cancels the push.
+        return await lookup(source_event_id)
+    store.assistant_mirror_event_for_source = counted
     async def failing(frame):
-        if frame.get("type") == "chat.event" and frame["event"].get("stream_id") == ASSISTANT:
+        event = frame.get("event") or {}
+        if frame.get("type") == "chat.event" and ((event.get("stream_id") == ASSISTANT) if fail == "mirror"
+                                                  else (event.get("stream_id"), event.get("text")) == (ROOT, TEXTS[1])):
             raise RuntimeError("injected broadcast fault")
         await daemon.broadcast(frame)
     sink = failing if fail else daemon.broadcast
@@ -148,9 +160,14 @@ async def _batch(site, tmp_path, *, fail=True):
         if site == "event_push":
             ep = EventPush(store, sink, _Alerts(), recent_limit=500, sessions=sessions)
             ep._secret = lambda: asyncio.sleep(0, "s3cret")
-            await ep.handle_push(_push(ep, [_row(i, pushed=True) for i in range(3)], host="fixture-root"))
+            push = asyncio.ensure_future(ep.handle_push(_push(ep, [_row(i, pushed=True) for i in range(3)], host="fixture-root")))
         else:
-            await Ingest(store, sessions, None, sink, local_host="fixture-root", recent_limit=500).run_pass()
+            push = asyncio.ensure_future(Ingest(store, sessions, None, sink, local_host="fixture-root", recent_limit=500).run_pass())
+        if fail == "cancel":
+            await parked.wait()
+            push.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await push
         if fail:  # An unrelated failure inside the same 60 s bound.
             clients.append(await _subscriber(daemon, **v1))
             await report_broadcast_failure(daemon.broadcast, [{"stream_id": "fixture-other:seat"}], "unrelated")
@@ -163,7 +180,7 @@ async def _batch(site, tmp_path, *, fail=True):
                 while (frame := json.loads(await ws.recv())).get("request_id") != stream_id: pass
             refetch[stream_id] = [e["text"] for e in frame["events"] if str(e.get("text")).startswith("Batch row")]
         await ws.close()
-        return seen, refetch, facts
+        return seen, refetch, facts, lookups
     finally:
         await composite.stop()
         await daemon.close()
@@ -173,7 +190,7 @@ async def _batch(site, tmp_path, *, fail=True):
 @pytest.mark.parametrize("site", ["event_push", "codex_batch"])
 def test_batch_mirror_failure_closes_source_and_composite_subscribers_in_one_tick(site, tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(server_module, "_monotonic", lambda: 1000.0)
-    ((source_rows, source_code), (_, composite_code), (_, later_code)), refetch, facts = asyncio.run(_batch(site, tmp_path))
+    ((source_rows, source_code), (_, composite_code), (_, later_code)), refetch, facts, _ = asyncio.run(_batch(site, tmp_path))
     assert source_code == composite_code == 1011, f"kept open without rows 1-2: {source_rows=} {source_code=} {composite_code=}"
     assert later_code is None and [f.stage for f in facts] == [site, "unrelated"]
     assert refetch == {ROOT: TEXTS, ASSISTANT: TEXTS}
@@ -182,7 +199,32 @@ def test_batch_mirror_failure_closes_source_and_composite_subscribers_in_one_tic
 
 @pytest.mark.parametrize("site", ["event_push", "codex_batch"])
 def test_normal_batch_closes_nothing(site, tmp_path):
-    ((source_rows, source_code), (composite_rows, composite_code)), _, facts = asyncio.run(_batch(site, tmp_path, fail=False))
-    assert source_code is None and composite_code is None and facts == []
+    ((source_rows, source_code), (composite_rows, composite_code)), _, facts, lookups = asyncio.run(_batch(site, tmp_path, fail=False))
+    assert source_code is None and composite_code is None and facts == [] and len(lookups) == len(TEXTS)
     assert [r["text"] for r in source_rows if r["stream_id"] == ROOT] == TEXTS
     assert [r["text"] for r in composite_rows if r["stream_id"] == ASSISTANT and r["text"] in TEXTS] == TEXTS
+
+
+@pytest.mark.parametrize("site", ["event_push", "codex_batch"])
+def test_batch_source_failure_closes_composite_subscriber_for_unsent_tail_mirrors(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_monotonic", lambda: 1000.0)
+    ((_, source_code), (composite_rows, composite_code), (_, later_code)), refetch, facts, _ = asyncio.run(
+        _batch(site, tmp_path, fail="source"))
+    assert source_code == composite_code == 1011, f"kept open without rows 1-2: {composite_rows=} {composite_code=}"
+    assert later_code is None and [f.stage for f in facts] == [site, "unrelated"]
+    assert refetch == {ROOT: TEXTS, ASSISTANT: TEXTS}
+
+
+@pytest.mark.parametrize("site", ["event_push", "codex_batch"])
+def test_batch_source_failure_with_failing_mirror_lookup_still_closes_source_subscriber(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_monotonic", lambda: 1000.0)
+    ((_, source_code), _, (_, later_code)), _, facts, lookups = asyncio.run(_batch(site, tmp_path, fail="lookup"))
+    assert source_code == 1011 and later_code is None and [f.stage for f in facts] == [site, "unrelated"]
+    assert len(lookups) == 2  # Row 0 on the normal path, then the first tail lookup raised.
+
+
+@pytest.mark.parametrize("site", ["event_push", "codex_batch"])
+def test_batch_source_failure_cancelled_during_mirror_lookup_still_closes_source_subscriber(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_monotonic", lambda: 1000.0)
+    ((_, source_code), _, (_, later_code)), _, facts, _ = asyncio.run(_batch(site, tmp_path, fail="cancel"))
+    assert [f.stage for f in facts] == [site, "unrelated"] and source_code == 1011 and later_code is None
