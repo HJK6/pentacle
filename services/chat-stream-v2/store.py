@@ -4946,10 +4946,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         Absence or a replaced reservation always fails closed. The same CAS is
         used by normal creation and restart adoption before admitting a seat."""
         def _op(conn: sqlite3.Connection) -> bool:
+            nonlocal pane_birth
             reservation = _spawn_reservation(conn, host, session_name, request_id, nonce)
             if not reservation:
                 return False
-            intent = json.loads(reservation.get("payload") or "{}")
+            try:
+                intent = json.loads(reservation.get("payload") or "{}")
+            except ValueError:
+                intent = None
+            if not isinstance(intent, dict):  # bind as main does; adoption refuses the intent
+                log.warning("spawn pane binding keeps payload: reason=unreadable_intent")
+                intent, pane_birth = {}, None
             if pane_birth is not None:
                 intent["pane_birth"] = pane_birth
             elif "pane_birth" in intent and pane_pid and pane_pid != reservation.get("pane_pid"):
