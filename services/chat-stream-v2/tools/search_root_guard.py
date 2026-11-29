@@ -2,26 +2,31 @@
 import json, os, shlex, sys
 from pathlib import Path
 
-TOOLS, GREPS = {"find", "bfs", "grep", "ugrep", "rg"}, {"grep", "ugrep", "rg"}
-PREFIXES, SEPARATORS = {"sudo", "env", "xargs", "command", "nice", "time"}, {"&&", "||", ";", "|", "&", "(", ")"}
+TOOLS, PREFIXES = {"find", "bfs", "grep", "ugrep", "rg"}, {"sudo", "env", "xargs", "command", "nice", "time"}
 VALUED = {"-e", "-f", "--regexp", "--file"}
 
 
 def refused(command, home):
     roots = {"/", "~", "~/", "$HOME", "$HOME/", "${HOME}", "${HOME}/", home, home + "/"}
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
+    lexer.whitespace, lexer.whitespace_split = " \t\r", True  # a newline outside quotes separates commands
     segment = []
     for token in [*lexer, ";"]:
-        if token not in SEPARATORS:
+        if not token or not set(token) <= set("();|&\n"):
             segment.append(token); continue
         while segment and (segment[0] in PREFIXES or segment[0].startswith("-") or "=" in segment[0]):
             segment.pop(0)
         tool, args = (segment[0].rsplit("/", 1)[-1], segment[1:]) if segment else ("", [])
-        if tool in TOOLS:
-            explicit = tool not in GREPS or any(a in VALUED or a.startswith(("--regexp=", "--file=")) for a in args)
+        if tool in {"find", "bfs"}:  # roots are the leading operands, after -H/-L/-P
+            while args and args[0] in ("-H", "-L", "-P"): args.pop(0)
+            if roots.intersection(args[:next((i for i, a in enumerate(args) if a.startswith(("-", "(", "!"))), len(args))]):
+                return True
+        elif tool in TOOLS:  # the search root is the last operand; the pattern comes first unless -e/-f gives it
+            cut = next((i for i, a in enumerate(args) if a and set(a) <= set("<>&")), len(args))  # drop redirections
+            args = args[:cut - (0 < cut < len(args) and args[cut - 1].isdigit())]
             plain = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] not in VALUED)]
-            if roots.intersection(plain[0 if explicit else 1:]): return True
+            explicit = any(a in VALUED or a.startswith(("--regexp=", "--file=")) for a in args)
+            if len(plain) >= (1 if explicit else 2) and plain[-1] in roots: return True
         segment = []
     return False
 

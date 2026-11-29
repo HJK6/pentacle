@@ -62,10 +62,12 @@ CODEX_DISABLED_FEATURES = ("plugins",)
 
 #: Managed Claude seats only: refuse searches rooted at / or home, which have
 #: stalled the daemon. A hook error or a timeout lets the command run.
+#: A missing script (moved checkout, rollback) exits 1, which never blocks.
+_SEARCH_ROOT_GUARD = shlex.quote(str(Path(__file__).resolve().with_name("tools") / "search_root_guard.py"))
 CLAUDE_SEAT_SETTINGS = json.dumps({
     "forceLoginMethod": "claudeai", "apiKeyHelper": "", "autoMemoryEnabled": False,
-    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 5, "command": shlex.join(
-        [sys.executable, str(Path(__file__).resolve().with_name("tools") / "search_root_guard.py")])}]}]},
+    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 5, "command":
+        f"test -f {_SEARCH_ROOT_GUARD} && exec {shlex.quote(sys.executable)} -I {_SEARCH_ROOT_GUARD}"}]}]},
 }, separators=(",", ":"))
 
 #: Operator-question policy injected as a launch-level developer_instructions

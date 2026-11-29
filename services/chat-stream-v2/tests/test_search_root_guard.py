@@ -14,10 +14,14 @@ GUARD = Path(__file__).resolve().parents[1] / "tools" / "search_root_guard.py"
 REFUSE = ["find / -name x", "rg foo ~", "grep -r x {home}/", "sudo find / -name x -type f", "cd /tmp && ugrep -r x /",
           "find {home} -name x", "rg foo $HOME", 'grep -r x "${{HOME}}/"', "bfs / -name x", "env LC_ALL=C grep -r x /",
           "ls | xargs -0 rg foo {home}", "/usr/bin/find / -maxdepth 0 2>/dev/null", "echo $(find ~ -name x)",
-          "rg -g '*.py' foo ~", "grep -rn -e foo /", "bash -c 'true' && rg \"it's\" ~"]
+          "rg -g '*.py' foo ~", "grep -rn -e foo /", "bash -c 'true' && rg \"it's\" ~", "cd x\nfind / -name y",
+          "rg foo / 2>/dev/null", "find -L / -name x"]
 ALLOW = ["rg foo {home}/work/x", "find . -name x", "grep x file", "mdfind -name x", "find {home}/work -name x", "rg foo",
          "cat log | grep /", "grep -r / src", "rg -e / src", "ls /", "git grep foo", 'echo "find / -name x"', "cd / && ls",
-         "find {home}x -name y", "xargs rg foo < list"]
+         "find {home}x -name y", "xargs rg foo < list", "rg foo src\nls ~", "grep -r x src\ncd / && ls",
+         "find . -path /", "find src -newer ~", "find . -name x -exec ls / \\;", "grep -C 2 -rn {home} docs",
+         "grep -rn --exclude-dir .git {home} .", "grep -m 5 -rn '$HOME' src", "grep -A 3 -r / src",
+         "grep -r --exclude-dir node_modules / src", "rg -t py / src", "rg -g '*.py' / src"]
 
 
 def run_guard(stdin, home):
@@ -54,9 +58,11 @@ def test_claude_seat_launch_carries_the_guard_hook(tmp_path):
     (entry,) = settings["hooks"]["PreToolUse"]
     (hook,) = entry["hooks"]
     assert entry["matcher"] == "Bash" and hook["type"] == "command" and 0 < hook["timeout"] <= 10
-    argv = shlex.split(hook["command"])
-    assert all(os.path.isabs(part) for part in argv) and Path(argv[-1]).is_file()
-    home = str(tmp_path)
-    refused = subprocess.run(argv, input=bash_call("find / -maxdepth 0"), env={"HOME": home}, text=True, capture_output=True, timeout=10)
-    allowed = subprocess.run(argv, input=bash_call("find . -name x"), env={"HOME": home}, text=True, capture_output=True, timeout=10)
-    assert (refused.returncode, allowed.returncode) == (2, 0)
+    assert str(GUARD) in hook["command"] and os.path.isabs(shlex.split(hook["command"])[-1])
+
+    def hook_exit(command, stdin):
+        return subprocess.run(["/bin/sh", "-c", command], input=stdin, env={"HOME": str(tmp_path)}, text=True,
+                              capture_output=True, timeout=10).returncode
+    assert (hook_exit(hook["command"], bash_call("find / -maxdepth 0")), hook_exit(hook["command"], bash_call("find . -name x"))) == (2, 0)
+    # A moved or rolled-back checkout must never block every Bash call.
+    assert hook_exit(hook["command"].replace(str(GUARD), str(tmp_path / "gone" / "guard.py")), bash_call("ls")) != 2
