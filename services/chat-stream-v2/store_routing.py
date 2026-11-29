@@ -55,6 +55,21 @@ CREATE TABLE IF NOT EXISTS v2_routing_integrity_audit (
     created_at TEXT NOT NULL
 )
 """
+# One saved position per (consumer, stream, birth): the last session_event_tail
+# id of the prefix the consumer applied, committed with that work. The revision
+# moves on every write. Rebuild: delete a row; its consumer restarts at the newest page.
+HOOK_POSITIONS_DDL = """
+CREATE TABLE IF NOT EXISTS v2_hook_positions (
+    consumer TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    session_created_at TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (consumer, stream_id, session_created_at)
+)
+"""
 OUTBOUND_NOTICE_DDL = """
 CREATE TABLE IF NOT EXISTS v2_outbound_notices (
     notice_id TEXT PRIMARY KEY,
@@ -2477,25 +2492,32 @@ class _RoutingStoreMixin:
         reason: str | None,
         observed_at: str | None = None,
         expected_generation: str | None = None,
+        stage: list | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically stamp an observation and maintain its current episode."""
+        """Atomically stamp an observation and maintain its current episode.
+
+        With ``stage``, append the op to run in the caller's transaction instead.
+        """
         observed = observed_at or _routing_iso_now()
         stream_id = f"{host}:{session_name}"
 
-        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            conn.execute("BEGIN IMMEDIATE")
+        def _op(conn: sqlite3.Connection, joined: bool = False) -> dict[str, Any] | None:
+            # Joined, the caller's transaction begins and commits around this op.
+            commit = (lambda: None) if joined else conn.commit
+            if not joined:
+                conn.execute("BEGIN IMMEDIATE")
             try:
                 session_row = conn.execute(
                     "SELECT * FROM sessions WHERE host=? AND session_name=?",
                     (host, session_name),
                 ).fetchone()
                 if session_row is None:
-                    conn.commit()
+                    commit()
                     return None
                 session = dict(session_row)
                 session_generation = str(session.get("created_at") or "")
                 if expected_generation is not None and session_generation != expected_generation:
-                    conn.commit()
+                    commit()
                     return None
                 episode: dict[str, Any] | None = None
                 if integrity == "mismatch":
@@ -2736,7 +2758,7 @@ class _RoutingStoreMixin:
                         session_name,
                     ),
                 )
-                conn.commit()
+                commit()
                 session = _session_row(conn, conn.execute(
                     "SELECT * FROM sessions WHERE host=? AND session_name=?",
                     (host, session_name),
@@ -2747,9 +2769,13 @@ class _RoutingStoreMixin:
                     "should_notify": bool(episode and not episode.get("notified_at")),
                 }
             except Exception:
-                conn.rollback()
+                if not joined:
+                    conn.rollback()
                 raise
 
+        if stage is not None:
+            stage.append(lambda conn: _op(conn, joined=True))
+            return None
         return await self.submit(_op)
 
     async def routing_integrity_episode(self, stream_id: str) -> dict[str, Any] | None:
@@ -3059,3 +3085,41 @@ def _routing_episode_id(
         candidate = f"{base}-{suffix}"
         suffix += 1
     return candidate
+
+
+def read_hook_position(
+    conn: sqlite3.Connection, consumer: str, stream_id: str, birth: str, *, limit: int,
+) -> tuple[tuple | None, list[tuple[int, dict]]]:
+    """The saved (position, revision, state) and the next ordered page; a new birth reads its newest."""
+    row = conn.execute(
+        "SELECT position, revision, state_json FROM v2_hook_positions"
+        " WHERE consumer=? AND stream_id=? AND session_created_at=?", (consumer, stream_id, birth),
+    ).fetchone()
+    saved = None if row is None else (row[0], row[1], json.loads(row[2]))
+    rows = conn.execute(
+        "SELECT event_id, event_json FROM session_event_tail WHERE stream_id=? AND session_created_at=?"
+        f" AND event_id>? ORDER BY event_id{'' if saved else ' DESC'} LIMIT ?",
+        (stream_id, birth, saved[0] if saved else 0, limit),
+    ).fetchall()
+    return saved, [(int(r[0]), json.loads(r[1])) for r in (rows if saved else rows[::-1])]
+
+
+def advance_hook_position(
+    conn: sqlite3.Connection, consumer: str, stream_id: str, birth: str,
+    saved: tuple | None, position: int, state: dict[str, Any],
+) -> bool:
+    """In the caller's transaction, advance from ``saved``; False when it is stale."""
+    key = (consumer, stream_id, birth)
+    row = conn.execute(
+        "SELECT position, revision FROM v2_hook_positions"
+        " WHERE consumer=? AND stream_id=? AND session_created_at=?", key,
+    ).fetchone()
+    if (row and tuple(row)) != (saved and tuple(saved[:2])):
+        return False
+    conn.execute(
+        "INSERT INTO v2_hook_positions VALUES (?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(consumer, stream_id, session_created_at) DO UPDATE SET position=excluded.position,"
+        " revision=excluded.revision, state_json=excluded.state_json, updated_at=excluded.updated_at",
+        (*key, position, (saved[1] if saved else 0) + 1, json.dumps(state, sort_keys=True), _routing_iso_now()),
+    )
+    return True
