@@ -589,6 +589,9 @@ async function lanesQuestions(ctx) {
     await session.screenshot(path.join(report.dir,'next-spec-fixture.png'));
     await session.send('Emulation.setDeviceMetricsOverride', {width:440,height:956,deviceScaleFactor:1,mobile:false});
     await session.waitFor("window.innerWidth===440 && document.querySelector('.pane').hidden", {timeoutMs:ctx.timeoutMs});
+    // RED forcing condition: the gate daemon's own lane inventory arrives after the fixture push, as the host forwards it.
+    await session.eval(`window.cc.getChatStreamState().then(state => { const lanes = state.work_lanes || { lanes: [], counts: { open: 0 } }; window.__fixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'chat-stream:frame', args: [{ ...lanes, type: 'work_lanes.inventory' }] }) })); return true; })`);
+    await session.waitFor("document.querySelector('.next-lanes-scroll')?.dataset.level==='all'", {timeoutMs:ctx.timeoutMs});
     report.ok('phone spec occupies the stage without horizontal overflow', await session.eval("!document.querySelector('.lanes-card').hidden && document.querySelector('.pane').hidden && document.documentElement.scrollWidth===document.documentElement.clientWidth"));
     await session.screenshot(path.join(report.dir,'next-phone-spec-fixture.png'));
     await session.click('.next-question-card .next-question-option');
