@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 import functools
 import json
 import logging
@@ -60,13 +60,6 @@ def _claude_raw(event: dict[str, Any]) -> dict[str, Any] | None:
 def _returning(value: Any):
     async def write(*_args: Any, **_kwargs: Any) -> Any:
         return value
-    return write
-
-
-def _deferred_context(held: list):
-    async def write(*args: Any, **kwargs: Any) -> None:
-        from store import update_context_conn
-        held.append(lambda conn: update_context_conn(conn, *args, **kwargs))
     return write
 
 
@@ -136,8 +129,6 @@ class RoutingIntegrity:
         reading: ContextReading,
         observed_at: str | None = None,
         expected_generation: str | None = None,
-        row: dict[str, Any] | None = None,
-        write: Any = None,
     ) -> dict[str, Any] | None:
         """Persist one valid provider-native context measurement.
 
@@ -146,9 +137,7 @@ class RoutingIntegrity:
         protocol, queue, or background owner is needed.
         """
         stream_id = f"{host}:{session_name}"
-        # A staged `write` comes from observe_claude_event, which holds the lock.
-        lock = self.store.routing_integrity_lifecycle_lock(stream_id) if write is None else nullcontext()
-        async with lock:
+        async with self.store.routing_integrity_lifecycle_lock(stream_id):
             return await self._observe_context_locked(
                 host,
                 session_name,
@@ -156,8 +145,6 @@ class RoutingIntegrity:
                 reading=reading,
                 observed_at=observed_at,
                 expected_generation=expected_generation,
-                row=row,
-                write=write,
             )
 
     async def _observe_context_locked(
@@ -342,7 +329,7 @@ class RoutingIntegrity:
         if provider != "claude":
             return None
         events = await self.store.fetch_session_event_tail(stream_id, limit=64)
-        observed = False
+        observed, wake = False, None
         for payload in events:
             if not isinstance(payload, dict):
                 continue
@@ -356,7 +343,10 @@ class RoutingIntegrity:
             )
             if has_tuple:
                 observed = True
-            await self.observe_claude_event(payload)
+            if _claude_raw(payload) is not None:
+                wake = payload
+        if wake is not None:
+            await self.observe_claude_event(wake)  # One wake applies every row after the saved position.
         return observed
 
     async def report_write_snapshot(
@@ -457,17 +447,18 @@ class RoutingIntegrity:
                 at = str(event.get("timestamp") or "") or None
                 context = parse_claude_context(raw)
                 if context is not None:
-                    plan.append((self.observe_context, _deferred_context, {"reading": context, "observed_at": at}))
+                    plan.append((self._observe_context_locked, self.store.update_context,
+                                 {"reading": context, "observed_at": at}))
                 effective = [_tuple_value(raw.get("model")), _tuple_value(raw.get("effort"))]
                 if all(effective) and effective != last:
                     last = effective
-                    plan.append((self._observe_tuple_locked, lambda held: functools.partial(
-                        self.store.apply_routing_integrity, stage=held), {"effective": tuple(effective), "observed_at": at}))
+                    plan.append((self._observe_tuple_locked, self.store.apply_routing_integrity,
+                                 {"effective": tuple(effective), "observed_at": at}))
             ops, staged = [], []
-            for method, defer, kwargs in plan:
+            for method, store_write, kwargs in plan:
                 held: list = []
                 await method(host, session_name, provider="claude", expected_generation=generation,
-                             row=row, write=defer(held), **kwargs)
+                             row=row, write=functools.partial(store_write, stage=held), **kwargs)
                 if held:
                     ops.append(held[0])
                     staged.append((method, kwargs))
@@ -490,7 +481,7 @@ class RoutingIntegrity:
             for (method, kwargs), result in zip(staged, results):
                 done = await method(host, session_name, provider="claude", expected_generation=generation,
                                     row=row, write=_returning(result), **kwargs)
-                if method == self.observe_context and isinstance(result, dict):
+                if method == self._observe_context_locked and isinstance(result, dict):
                     row = {**row, "context_tokens": result.get("context_tokens")}
                 if isinstance(done, dict):
                     outcome = {**done, "incomplete_effect": (outcome or {}).get("incomplete_effect")

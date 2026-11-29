@@ -1581,91 +1581,6 @@ def _iso_epoch(value: object) -> float | None:
 from store_voice_operations import VoiceOperationsStoreMixin, DDL as VOICE_OPERATIONS_DDL
 
 
-def update_context_conn(
-    conn: sqlite3.Connection, host: str, session_name: str, *, expected_generation: str,
-    context_tokens: int, model_context_window: int,
-    context_level: str, context_updated_at: str,
-) -> dict[str, Any] | None:
-    """`Store.update_context` inside the caller's transaction; the caller commits."""
-    ranks = {"none": 0, "advisory": 1, "compact": 2}
-    if context_level not in ranks or context_tokens < 0 or model_context_window <= 0:
-        return None
-    def epoch(stamp: str) -> float | None:
-        try:
-            dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            return dt.timestamp() if dt.utcoffset() is not None else None
-        except (ValueError, TypeError, OverflowError):
-            return None
-    observed = epoch(context_updated_at)
-    if observed is None:
-        return None
-    row = conn.execute("SELECT * FROM sessions WHERE host=? AND session_name=?",
-                       (host, session_name)).fetchone()
-    if row is None or row["status"] != "open" or row["created_at"] != expected_generation:
-        return None
-    prior_at = epoch(str(row["context_updated_at"] or ""))
-    created_at = epoch(expected_generation)
-    if (prior_at is not None and observed < prior_at
-            or created_at is not None and observed < created_at):
-        return None
-    sid = f"{host}:{session_name}"
-    conn.execute("""UPDATE sessions SET context_tokens=?, model_context_window=?,
-                 context_level=?, context_updated_at=? WHERE host=? AND session_name=?""",
-                 (context_tokens, model_context_window, context_level,
-                  context_updated_at, host, session_name))
-    for level in ("advisory", "compact"):
-        kind = "context_" + level
-        prior = conn.execute("SELECT basis FROM v2_nudge_state WHERE stream_id=? AND kind=?",
-                             (sid, kind)).fetchone()
-        basis = json.loads(prior[0]) if prior is not None else {}
-        # A compact crossing stays in one episode through the
-        # advisory band. Only an observation below advisory, or a
-        # new generation, rearms a later crossing.
-        active = (
-            ranks[context_level] >= 1 and
-            (context_level == "compact" or basis.get("active"))
-            if level == "compact"
-            else ranks[context_level] >= 1
-        )
-        if level == "compact" and basis.get("generation") != expected_generation:
-            active = context_level == "compact"
-        if prior is None and not active:
-            continue
-        if basis.get("generation") != expected_generation or active and not basis.get("active"):
-            # A below-advisory observation starts a new crossing,
-            # but it cannot erase proof debt from possible pane
-            # input in the previous crossing. Keep that fence
-            # across same-generation rearms until its USER event
-            # is reconciled; a new generation never inherits it.
-            pending_prior = None
-            if level == "compact" and basis.get("generation") == expected_generation:
-                for key in ("attempt", "pending_prior_attempt"):
-                    candidate = basis.get(key)
-                    if (isinstance(candidate, dict)
-                            and candidate.get("outcome") == "pending_input"):
-                        pending_prior = candidate
-                        break
-            basis = {
-                "version": 1, "generation": expected_generation,
-                "epoch": uuid.uuid4().hex, "deliveries": {},
-                "crossing": {"observed_at": context_updated_at,
-                             "tokens": context_tokens, "window": model_context_window,
-                             "level": level},
-            }
-            if pending_prior is not None:
-                basis["pending_prior_attempt"] = pending_prior
-        basis["active"] = active
-        if level == "advisory":
-            basis.pop("superseded", None)
-        conn.execute("""INSERT INTO v2_nudge_state (stream_id,kind,last_nudged_at,basis)
-                     VALUES (?,?,0,?) ON CONFLICT(stream_id,kind)
-                     DO UPDATE SET basis=excluded.basis""",
-                     (sid, kind, json.dumps(basis, sort_keys=True)))
-    return _session_row(conn, conn.execute(
-        "SELECT * FROM sessions WHERE host=? AND session_name=?", (host, session_name)
-    ).fetchone())
-
-
 class StoreReadBusy(RuntimeError):
     """The reader already has four waiting calls."""
 
@@ -3597,26 +3512,104 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def update_context(
         self, host: str, session_name: str, *, expected_generation: str,
         context_tokens: int, model_context_window: int,
-        context_level: str, context_updated_at: str,
+        context_level: str, context_updated_at: str, stage: list | None = None,
     ) -> dict[str, Any] | None:
         """Persist telemetry and every threshold transition in one transaction.
 
         The observer holds the source lifecycle lock, also used by NudgeJob.
         Recording transitions here preserves a compaction between nudge sweeps.
         The existing nudge basis holds the episode; no sessions schema changes.
+        With ``stage``, append the op to run in the caller's transaction instead.
         """
-        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        ranks = {"none": 0, "advisory": 1, "compact": 2}
+        if context_level not in ranks or context_tokens < 0 or model_context_window <= 0:
+            return None
+        def epoch(stamp: str) -> float | None:
             try:
-                result = update_context_conn(
-                    conn, host, session_name, expected_generation=expected_generation,
-                    context_tokens=context_tokens, model_context_window=model_context_window,
-                    context_level=context_level, context_updated_at=context_updated_at,
-                )
-                conn.commit()
+                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                return dt.timestamp() if dt.utcoffset() is not None else None
+            except (ValueError, TypeError, OverflowError):
+                return None
+        observed = epoch(context_updated_at)
+        if observed is None:
+            return None
+
+        def _op(conn: sqlite3.Connection, joined: bool = False) -> dict[str, Any] | None:
+            row = conn.execute("SELECT * FROM sessions WHERE host=? AND session_name=?",
+                               (host, session_name)).fetchone()
+            if row is None or row["status"] != "open" or row["created_at"] != expected_generation:
+                return None
+            prior_at = epoch(str(row["context_updated_at"] or ""))
+            created_at = epoch(expected_generation)
+            if (prior_at is not None and observed < prior_at
+                    or created_at is not None and observed < created_at):
+                return None
+            sid = f"{host}:{session_name}"
+            try:
+                conn.execute("""UPDATE sessions SET context_tokens=?, model_context_window=?,
+                             context_level=?, context_updated_at=? WHERE host=? AND session_name=?""",
+                             (context_tokens, model_context_window, context_level,
+                              context_updated_at, host, session_name))
+                for level in ("advisory", "compact"):
+                    kind = "context_" + level
+                    prior = conn.execute("SELECT basis FROM v2_nudge_state WHERE stream_id=? AND kind=?",
+                                         (sid, kind)).fetchone()
+                    basis = json.loads(prior[0]) if prior is not None else {}
+                    # A compact crossing stays in one episode through the
+                    # advisory band. Only an observation below advisory, or a
+                    # new generation, rearms a later crossing.
+                    active = (
+                        ranks[context_level] >= 1 and
+                        (context_level == "compact" or basis.get("active"))
+                        if level == "compact"
+                        else ranks[context_level] >= 1
+                    )
+                    if level == "compact" and basis.get("generation") != expected_generation:
+                        active = context_level == "compact"
+                    if prior is None and not active:
+                        continue
+                    if basis.get("generation") != expected_generation or active and not basis.get("active"):
+                        # A below-advisory observation starts a new crossing,
+                        # but it cannot erase proof debt from possible pane
+                        # input in the previous crossing. Keep that fence
+                        # across same-generation rearms until its USER event
+                        # is reconciled; a new generation never inherits it.
+                        pending_prior = None
+                        if level == "compact" and basis.get("generation") == expected_generation:
+                            for key in ("attempt", "pending_prior_attempt"):
+                                candidate = basis.get(key)
+                                if (isinstance(candidate, dict)
+                                        and candidate.get("outcome") == "pending_input"):
+                                    pending_prior = candidate
+                                    break
+                        basis = {
+                            "version": 1, "generation": expected_generation,
+                            "epoch": uuid.uuid4().hex, "deliveries": {},
+                            "crossing": {"observed_at": context_updated_at,
+                                         "tokens": context_tokens, "window": model_context_window,
+                                         "level": level},
+                        }
+                        if pending_prior is not None:
+                            basis["pending_prior_attempt"] = pending_prior
+                    basis["active"] = active
+                    if level == "advisory":
+                        basis.pop("superseded", None)
+                    conn.execute("""INSERT INTO v2_nudge_state (stream_id,kind,last_nudged_at,basis)
+                                 VALUES (?,?,0,?) ON CONFLICT(stream_id,kind)
+                                 DO UPDATE SET basis=excluded.basis""",
+                                 (sid, kind, json.dumps(basis, sort_keys=True)))
+                if not joined:
+                    conn.commit()
             except BaseException:
-                conn.rollback()
+                if not joined:
+                    conn.rollback()
                 raise
-            return result
+            return _session_row(conn, conn.execute(
+                "SELECT * FROM sessions WHERE host=? AND session_name=?", (host, session_name)
+            ).fetchone())
+        if stage is not None:
+            stage.append(lambda conn: _op(conn, joined=True))
+            return None
         return await self.submit(_op)
 
     async def nudge_state(self, stream_id: str, kind: str) -> dict[str, Any] | None:

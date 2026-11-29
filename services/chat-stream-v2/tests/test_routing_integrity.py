@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 
 from routing_integrity import RoutingIntegrity
 from server import Server
@@ -286,3 +287,85 @@ def test_page_racing_a_later_append_commits_only_what_it_read(tmp_path) -> None:
 
 def _sql(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def test_conflicting_position_writer_rolls_back_and_rereads(tmp_path) -> None:
+    async def run() -> None:
+        store, sessions = await _claude(tmp_path)
+        try:
+            calls: list[str] = []
+
+            def second_writer(_stream_id: str, _generation: str) -> bool:
+                # Called off the writer, between the page snapshot and its commit.
+                calls.append(_stream_id)
+                if len(calls) == 1:
+                    other = sqlite3.connect(tmp_path / "positions.db")
+                    with other:
+                        other.execute("UPDATE v2_hook_positions SET revision=revision+1")
+                    other.close()
+                return False
+
+            routing = RoutingIntegrity(store, sessions, assistant_backend_binding=second_writer)
+            await _local(store, routing, _assist("conflict-1", ("claude-opus-4-8", "high")))
+            await store.submit(lambda conn: conn.executescript(
+                "CREATE TEMP TABLE routing_writes(model TEXT);"
+                "CREATE TEMP TRIGGER count_routing_writes AFTER UPDATE OF effective_model ON sessions"
+                " BEGIN INSERT INTO routing_writes VALUES (NEW.effective_model); END;"))
+            event = _assist("conflict-2", SONNET)
+            event["raw"]["usage"] = {"input_tokens": 1000, "output_tokens": 10}
+            event["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))
+            later = await _local(store, routing, event)
+
+            assert len(calls) == 3  # derive, re-derive after the conflict, then effects
+            assert await store.submit(lambda conn: conn.execute(
+                "SELECT model FROM routing_writes").fetchall()) == [("claude-sonnet-4-8",)]
+            assert await _effective(store) == SONNET
+            assert (await store.fetch_session(HOST, "claude-routing"))["context_tokens"] == 1010
+            birth = (await store.fetch_session(HOST, "claude-routing"))["created_at"]
+            assert await _positions(store) == [(birth, later)]
+            assert await store.submit(lambda conn: conn.execute(
+                "SELECT revision FROM v2_hook_positions").fetchone()[0]) == 3
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+class _Notify:
+    def __init__(self, *, fail: bool) -> None:
+        self.fail, self.sent = fail, []
+
+    async def create_internal_notification(self, **fields) -> None:
+        if self.fail:
+            raise RuntimeError("injected notice failure")
+        self.sent.append(fields["dedup_key"])
+
+
+def test_restart_after_commit_before_notice_sends_it_on_replay(tmp_path) -> None:
+    async def run() -> None:
+        store, sessions = await _claude(tmp_path)
+        try:
+            sid = f"{HOST}:claude-routing"
+            event = _assist("notice-1", SONNET)
+            incomplete: list[str] = []
+            seq = await append_ingested_event(
+                store, _broadcast, event, recent_limit=500, on_incomplete=incomplete.append,
+                routing_integrity=RoutingIntegrity(store, sessions, notify=_Notify(fail=True)))
+            assert incomplete == ["routing_notification"]
+            episode = await store.routing_integrity_episode(sid)
+            assert episode is not None and episode["notified_at"] is None
+            birth = (await store.fetch_session(HOST, "claude-routing"))["created_at"]
+            assert await _positions(store) == [(birth, seq)]
+
+            # Restart: a new observer; the replayed duplicate append wakes the stream.
+            notify = _Notify(fail=False)
+            restarted = RoutingIntegrity(store, sessions, notify=notify)
+            assert await _local(store, restarted, event) is None
+            assert notify.sent == [f"routing_integrity:{episode['episode_id']}"]
+            assert (await store.routing_integrity_episode(sid))["notified_at"] is not None
+            await _local(store, restarted, event)
+            assert len(notify.sent) == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
