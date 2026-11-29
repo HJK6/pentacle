@@ -198,7 +198,7 @@ def test_background_batch_covers_members_of_done_lanes(tmp_path):
         async def broadcast(_):
             pass
         inventory = WorkLanesInventory(env.store, SimpleNamespace(list_open=lambda: []), broadcast, refresh_min_s=0)
-        inventory.worked = WorkedCache(tmp_path, tmp_path, changed=lambda: None, reader=reader)
+        inventory.worked = WorkedCache(tmp_path, tmp_path, changed=lambda: None, reader=reader, initial_delay_s=0)
         try:
             inventory.refresh()
             await inventory._task
@@ -304,6 +304,33 @@ def test_worked_null_proxies():
     assert worked_from_time(metrics, "now")["active_h"] == 0.75
 
 
+def test_cache_waits_out_boot_delay_then_keeps_ttl(tmp_path):
+    async def body():
+        clock = [1000.0]
+        calls = []
+        def reader(specs, *_):
+            calls.append(clock[0])
+            return {spec: {"test": True} for spec in specs}
+        cache = WorkedCache(tmp_path, tmp_path, changed=lambda: None, reader=reader, clock=lambda: clock[0])
+        for now in (1000.0, 1060.0, 1119.9):
+            clock[0] = now
+            cache.refresh({SPEC})
+            assert cache._task is None and calls == [] and cache.values == {}
+        clock[0] = 1120.0
+        cache.refresh({SPEC})
+        await cache._task
+        assert calls == [1120.0] and cache.values == {SPEC: {"test": True}}
+        clock[0] = 1120.0 + cache.ttl_s - 0.1
+        cache.refresh({SPEC})
+        assert calls == [1120.0]
+        clock[0] = 1120.0 + cache.ttl_s
+        cache.refresh({SPEC})
+        await cache._task
+        assert calls == [1120.0, 1720.0]
+        await cache.stop()
+    asyncio.run(body())
+
+
 def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
     async def body():
         clock = [0.0]
@@ -312,7 +339,8 @@ def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
         def reader(specs, *_):
             calls.append((set(specs), threading.get_ident()))
             return {spec: {"test": True} for spec in specs}
-        cache = WorkedCache(tmp_path, tmp_path, changed=lambda: None, reader=reader, clock=lambda: clock[0])
+        cache = WorkedCache(tmp_path, tmp_path, changed=lambda: None, reader=reader, clock=lambda: clock[0],
+                            initial_delay_s=0)
         cache.refresh({SPEC, "spec_demo__other"})
         await cache._task
         cache.refresh({SPEC})
@@ -328,7 +356,8 @@ def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
             entered.set()
             release.wait(2)
             return {SPEC: {"late": True}}
-        cache = WorkedCache(tmp_path, tmp_path, changed=lambda: None, reader=slow, timeout_s=0.01, clock=lambda: clock[0])
+        cache = WorkedCache(tmp_path, tmp_path, changed=lambda: None, reader=slow, timeout_s=0.01, clock=lambda: clock[0],
+                            initial_delay_s=0)
         cache.refresh({SPEC})
         await cache._task
         assert entered.is_set() and cache.values == {SPEC: None}
@@ -341,7 +370,7 @@ def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
         assert cache.values == {SPEC: None}  # late data never commits
         await cache.stop()
 
-        missing = WorkedCache(tmp_path / "absent", tmp_path, changed=lambda: None)
+        missing = WorkedCache(tmp_path / "absent", tmp_path, changed=lambda: None, initial_delay_s=0)
         missing.refresh({SPEC})
         await missing._task
         assert missing.values == {SPEC: None}
