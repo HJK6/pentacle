@@ -107,7 +107,7 @@ def trace_verdict(trace, evidence, venv):
             executions.setdefault(pid, []).append((values[0], values[1:]))
     for pid, images in executions.items():
         for index, (executable, argv) in enumerate(images):
-            if not re.match(r'^(?:python(?:[0-9.]*)?|pypy(?:[0-9.]*)?)$', Path(executable).name):
+            if not re.fullmatch(r'(?:python(?:[0-9.]*)?|pypy(?:[0-9.]*)?)', Path(executable).name):
                 continue
             python_execs += 1
             flags = []
@@ -125,7 +125,14 @@ def trace_verdict(trace, evidence, venv):
                     errors.append('trampoline did not exec')
                 continue
             if no_site or Path(executable).parent != Path(venv) / 'bin':
-                errors.append('unwitnessed Python interpreter: %s %s' % (Path(executable).name, 'no_site' if no_site else 'outside_venv'))
+                parent = Path(executable).parent.resolve()  # the parent only: a venv python links to its base
+                roots = [('gate_venv', Path(venv) / 'bin'), ('runner_temp', os.environ.get('RUNNER_TEMP')),
+                         ('toolcache', os.environ.get('RUNNER_TOOL_CACHE'))]
+                roots += [('system', root) for root in ('/usr/bin', '/usr/local/bin', '/bin')]
+                location = next((name for name, root in roots
+                                 if root and Path(root).resolve() in (parent, *parent.parents)), 'other')
+                errors.append('unwitnessed Python interpreter: %s %s %s' % (
+                    Path(executable).name, 'no_site' if no_site else 'outside_venv', location))
             elif starts.get(pid, 0):
                 starts[pid] -= 1
             elif not (pid in killed and index + 1 == len(images)):  # a kill before site leaves no start
