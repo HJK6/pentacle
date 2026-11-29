@@ -19,7 +19,7 @@ from concurrent.futures import Future
 from types import MappingProxyType
 from . import specs_parser
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, NamedTuple, Protocol
 
 # The parser ships with the application; no host-local checkout is required.
 from .specs_parser import (
@@ -36,9 +36,16 @@ from .work_observations import WorkFilesUnsettled, read_work_candidate
 
 log = logging.getLogger(__name__)
 
+# A warm admission can miss changed bytes in an unbound spec if its path,
+# device, inode, size, mtime and ctime stay equal. It can also miss a persistent
+# data read error in an unbound spec whose open and stat succeed. Strict would
+# refuse on that error. Reuse expires 600 seconds after the strict capture.
+
 SPEC_ID_RE = re.compile(r"^[A-Za-z0-9_-]+__[A-Za-z0-9_-]+$")
 SPEC_DOCUMENT_PREFIXES = ("spec_", "work_")
 SOURCE_READ_ERRORS = (OSError, ValueError, UnicodeError, yaml.YAMLError)
+# Standalone SpecReaders use the same identity walker with their own roots and policies.
+_IDENTITY_WALK_LOCK = threading.RLock()
 
 
 def _content_digest(content):
@@ -59,6 +66,10 @@ def _parse_identity_bytes(path, content):
 def _input_token(captured):
     fingerprint, content, read_error = captured
     return fingerprint, _content_digest(content), read_error
+
+
+def _spec_entry_names(directory):
+    return frozenset(name for name in os.listdir(directory) if name.lower() == "spec.md")
 
 
 @contextmanager
@@ -182,10 +193,30 @@ class _IdentityIndex(Mapping):
         return len(self._folders)
 
 
+class _AdmissionSeal(NamedTuple):
+    captured_at: float
+    status_token: tuple | None
+    manifest: Mapping
+    current: _IdentityIndex
+    tree: _IdentityIndex
+    precise: bool
+
+
+class _CaptureBatch:
+    def __init__(self):
+        self.ready = Future()
+        self.result = Future()
+        self.started = False
+        self.probing = False
+        self.strict = False
+        self.admission = False
+
+
 class SpecResolutionSnapshot:
-    """Answers only from one captured identity view; never reads live files."""
-    def __init__(self, service: "SpecsSubsystem", catalog, tree) -> None:
+    """Answers from one captured identity view, with tokens for later reads."""
+    def __init__(self, service: "SpecsSubsystem", catalog, tree, inputs, seal=None) -> None:
         self._service, self._catalog, self._tree = service, catalog, tree
+        self._inputs, self.admission_seal = inputs, seal
         self._resolved: dict[str | None, dict[str, Any]] = {}
 
     def resolve_for_spawn(self, spec_id: str | None) -> dict[str, Any]:
@@ -208,13 +239,26 @@ class SpecResolutionSnapshot:
         matches = self._service._matches_from_index(self._tree, spec_id)
         if len(matches) != 1:
             raise ValueError("spec_unresolved")
-        path = matches[0][1] / "spec.md"
-        before, content, _read_error = self._service._read_identity_input(path)
-        scanned = self._service._identity_cache.get(path)
-        if (before is None or scanned is None or scanned[0] != before
-                or scanned[3] != _content_digest(content)):
+        content = self._verified_input(matches[0][1] / "spec.md")
+        if content is None:
             raise ValueError("spec_changed")
         return content.decode("utf-8")
+
+    def _verified_input(self, path):
+        try:
+            captured = self._service._read_identity_input(path)
+        except (OSError, ValueError):
+            raise SpecResolutionUnavailable("spec_changed") from None
+        if _input_token(captured) != self._inputs[path]:
+            raise SpecResolutionUnavailable("spec_changed")
+        return captured[1]
+
+    def verify(self, ids):
+        paths = {folder / "spec.md" for spec_id in ids
+                 for match in (self._service._matches_from_index, self._service._declared_matches_from_index)
+                 for _, folder in match(self._tree, spec_id)}
+        for path in paths:
+            self._verified_input(path)
 
     def resolution_for(self, spec_id: str | None) -> str | None:
         if not spec_id:
@@ -223,33 +267,100 @@ class SpecResolutionSnapshot:
             self._service._matches_from_index(self._catalog, spec_id))
 
 
-async def spec_resolution_view(specs: Any) -> Any:
-    """Coalesce overlapping captures, with at most 16 admitted async callers.
-
-    Cancellation abandons this caller, not a worker shared with other callers.
-    No additional executor work is queued by followers.
-    """
+async def spec_resolution_view(specs: Any, *, ids=(), admission=False, tag_view=None, read_tags=None) -> Any:
+    """Coalesce overlapping tree captures with at most 16 admitted callers."""
     factory = getattr(specs, "spec_resolution_snapshot", None)
     if not callable(factory):
         return specs
-    # The daemon has one event loop. Keep loop ownership explicit for test
-    # fixtures reused across asyncio.run calls rather than reusing old Tasks.
+    # Tests can reuse a subsystem across separate event loops.
     loop = asyncio.get_running_loop()
     state = getattr(specs, "_resolution_async", None)
     if state is None or state[0] is not loop:
-        state = [loop, None, 0]
+        state = [loop, set(), 0]
         specs._resolution_async = state
+    timing = [0., 0., 0.]
+
+    async def run(call):
+        submitted = time.monotonic()
+
+        def measured():
+            started = time.monotonic()
+            timing[0] += started - submitted
+            try:
+                return call()
+            finally:
+                timing[1] += time.monotonic() - started
+
+        return await asyncio.to_thread(measured if admission else call)
+
+    async def capture(*, strict):
+        joined = time.monotonic()
+        batch, owner = specs._request_capture(strict=strict, admission=admission)
+        if owner:
+            async def drive():
+                if not batch.ready.done():
+                    await asyncio.shield(asyncio.wrap_future(batch.ready))
+                    timing[2] += time.monotonic() - joined
+                await run(lambda: specs._run_capture(batch))
+
+            def drive_finished(task):
+                state[1].discard(task)
+                if task.cancelled() or task.exception() is not None:
+                    specs._cancel_unstarted_capture(batch)
+
+            task = asyncio.create_task(drive())
+            state[1].add(task)
+            task.add_done_callback(drive_finished)
+        result = asyncio.wrap_future(batch.result)
+        result.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
+        try:
+            return await asyncio.shield(result)
+        finally:
+            if not owner:
+                timing[2] += time.monotonic() - joined
+
+    def log_capture(outcome):
+        log.info("qa_spec_capture outcome=%s executor_queue_ms=%.3f capture_work_ms=%.3f shared_wait_ms=%.3f",
+                 outcome, *(seconds * 1000 for seconds in timing))
+
     if state[2] >= 16:
+        if admission:
+            log_capture("unavailable")
         raise SpecResolutionUnavailable("spec_resolution_overloaded")
     state[2] += 1
+    outcome = "unavailable"
     try:
-        if state[1] is None or state[1].done():
-            state[1] = asyncio.create_task(asyncio.to_thread(factory))
-            # Retrieve abandoned failures without changing shared cancellation.
-            state[1].add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
-        return await asyncio.shield(state[1])
+        if not hasattr(specs, "_request_capture"):
+            return await run(factory)
+        if not admission:
+            view, _ = await capture(strict=True)
+            return view
+        view, reused = (tag_view, True) if tag_view is not None else await capture(strict=False)
+        try:
+            value = await run(read_tags or (lambda: view.verify(ids)))
+        except SpecResolutionUnavailable:
+            specs._discard_admission_seal(view.admission_seal)
+            if reused:
+                view, _ = await capture(strict=True)
+                if tag_view is None:
+                    try:
+                        await run(lambda: view.verify(ids))
+                    except SpecResolutionUnavailable:
+                        specs._discard_admission_seal(view.admission_seal)
+                        raise
+                    outcome = "strict"
+                    return view
+            raise
+        outcome = "reuse" if reused else "strict"
+        return value if tag_view is not None else view
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
     finally:
         state[2] -= 1
+        if admission:
+            log_capture(outcome)
+
 
 class SpecsSubsystem:
     def __init__(
@@ -297,12 +408,12 @@ class SpecsSubsystem:
         self._presentation_cache_lock = threading.Lock()
         self._folder_index_cache: dict[str, list[tuple[str, Path]]] | None = None
         self._status_card_metadata_cache: dict[tuple[str, str], dict[str, Any]] = {}
-        self._identity_lock = threading.RLock()
         self._identity_cache = {}
         self._work_observation_cache = {}
         self._capture_lock = threading.Lock()
-        self._capture_future = None
+        self._active_capture = self._pending_capture = None
         self._capture_waiters = 0
+        self._admission_seal = None
         if self.disabled:
             log.warning(
                 "specs subsystem disabled: memory root is missing or invalid source=%s path=%s",
@@ -711,12 +822,12 @@ class SpecsSubsystem:
         return (str(path), value.st_dev, value.st_ino, value.st_size,
                 value.st_mtime_ns, value.st_ctime_ns)
 
-    def _read_identity_input(self, path, *, directory_fd=None, allow_read_fallback=False):
+    def _read_identity_input(self, path, *, directory_fd=None, allow_read_fallback=False, metadata_only=False):
         """Capture one bounded regular file, retaining a permitted read failure."""
         if directory_fd is None:
             with _bounded_directory(path.parent) as directory:
                 return self._read_identity_input(path, directory_fd=directory,
-                                                 allow_read_fallback=allow_read_fallback)
+                                                 allow_read_fallback=allow_read_fallback, metadata_only=metadata_only)
         before = self._identity_fingerprint(path, directory_fd=directory_fd)
         if before is None:
             return None, None, None
@@ -729,9 +840,9 @@ class SpecsSubsystem:
                 if not allow_read_fallback:
                     raise
                 read_error = type(exc).__name__
-            if fd is not None:
-                if self._opened_fingerprint(path, os.fstat(fd)) != before:
-                    raise SpecResolutionUnavailable("spec_identity_changed")
+            if fd is not None and self._opened_fingerprint(path, os.fstat(fd)) != before:
+                raise SpecResolutionUnavailable("spec_identity_changed")
+            if fd is not None and not metadata_only:
                 try:
                     with os.fdopen(fd, "rb", closefd=False) as source:
                         content = source.read()
@@ -748,13 +859,14 @@ class SpecsSubsystem:
                 os.close(fd)
         return before, content, read_error
 
-    def _scan_folders_by_id(self, status_dirs=None, *, strict=False, identity_only=False):
+    def _scan_folders_by_id(self, status_dirs=None, *, strict=False, identity_only=False,
+                           manifest=None, probe=False):
         """Capture and seal current bytes; parse only changed content.
 
         Keep only the current tree's inputs. A failed capture never publishes
         partial inputs or falls back to a last-success authorization snapshot.
         """
-        with self._identity_lock:
+        with _IDENTITY_WALK_LOCK:
             folders, identities, cache, inputs, directories = defaultdict(list), {}, {}, {}, {}
             for status_dir in self._work_dirs() if status_dirs is None else status_dirs:
                 try:
@@ -764,6 +876,8 @@ class SpecsSubsystem:
                 if not stat.S_ISDIR(before.st_mode):
                     continue
                 directories[status_dir] = (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+                if manifest is not None:
+                    manifest[status_dir] = ()
                 with _bounded_directory(status_dir) as status_fd:
                     for child in status_dir.iterdir():
                         if _is_spec_sync_conflict(child) or child.is_symlink() or not child.is_dir():
@@ -771,7 +885,17 @@ class SpecsSubsystem:
                         path = child / "spec.md"
                         try:
                             with _bounded_directory(child, parent_fd=status_fd) as directory:
-                                captured = self._read_identity_input(path, directory_fd=directory)
+                                captured = self._read_identity_input(path, directory_fd=directory, metadata_only=probe)
+                                if manifest is not None:
+                                    try:
+                                        manifest[path] = (_spec_entry_names(directory), captured[0])
+                                    except OSError:
+                                        if probe:
+                                            raise
+                                        manifest[path] = None
+                            if probe:
+                                inputs.setdefault(status_dir, {})[path] = _input_token(captured)
+                                continue
                             fingerprint, content, _read_error = captured
                             token = _input_token(captured)
                             digest = token[1]
@@ -787,7 +911,8 @@ class SpecsSubsystem:
                                 raise SpecResolutionUnavailable("spec_identity_unavailable") from None
                             continue
                         inputs.setdefault(status_dir, {})[path] = token
-                        cache[path] = (fingerprint, declared_id, has_id, digest)
+                        if manifest is None:
+                            cache[path] = (fingerprint, declared_id, has_id, digest)
                         identities[child] = (declared_id, has_id)
                         aliases = set(self._spec_id_aliases(declared_id))
                         if self._folder_name_is_declared_alias(child.name, declared_id):
@@ -801,6 +926,11 @@ class SpecsSubsystem:
                 with _bounded_directory(status_dir) as status_fd:
                     for path, captured in paths.items():
                         with _bounded_directory(path.parent, parent_fd=status_fd) as directory:
+                            if probe:
+                                if (self._identity_fingerprint(path, directory_fd=directory) != captured[0]
+                                        or _spec_entry_names(directory) != manifest[path][0]):
+                                    raise SpecResolutionUnavailable("spec_identity_changed")
+                                continue
                             current = self._read_identity_input(path, directory_fd=directory)
                         if _input_token(current) != captured:
                             if not identity_only:
@@ -813,8 +943,14 @@ class SpecsSubsystem:
                 value = path.lstat()
                 if (value.st_dev, value.st_ino, value.st_mtime_ns, value.st_ctime_ns) != fingerprint:
                     raise SpecResolutionUnavailable("spec_identity_changed")
-            self._identity_cache = cache
-            return _IdentityIndex(folders, identities)
+            if probe:
+                return
+            index = _IdentityIndex(folders, identities)
+            if manifest is not None:
+                index.inputs = MappingProxyType({path: token for paths in inputs.values() for path, token in paths.items()})
+            else:
+                self._identity_cache = cache
+            return index
 
     def _folders_by_id(self) -> dict[str, list[tuple[str, Path]]]:
         if not self.push_enabled:
@@ -911,63 +1047,155 @@ class SpecsSubsystem:
         snapshot = self.spec_resolution_snapshot()
         return {spec_id: snapshot.canonical_spec_identity(spec_id) for spec_id in ids}
 
-    def spec_resolution_snapshot(self) -> "SpecResolutionSnapshot":
-        """One owner rebuilds; at most 16 overlapping synchronous followers."""
+    def _view_from_seal(self, seal):
+        current = seal.current
+        cached = self._folder_index_cache
+        catalog = current
+        if self.push_enabled and cached is not None:
+            catalog = _IdentityIndex(
+                {key: [entry for entry in entries if entry[1] in current.identities]
+                 for key, entries in cached.items()}, current.identities)
+        return SpecResolutionSnapshot(self, catalog, seal.tree, current.inputs, seal)
+
+    def _discard_admission_seal(self, seal):
         with self._capture_lock:
-            future = self._capture_future
-            owner = future is None
-            if owner:
-                future = self._capture_future = Future()
-            elif self._capture_waiters >= 16:
+            if self._admission_seal is seal:
+                self._admission_seal = None
+
+    def _request_capture(self, *, strict, admission=False):
+        with self._capture_lock:
+            active = self._active_capture
+            owner = False
+            if active is None:
+                batch = self._active_capture = _CaptureBatch()
+                batch.ready.set_result(None)
+                owner = True
+            elif not active.started or (not strict and active.probing):
+                # Only warm admission callers can join a walk already underway.
+                batch = active
+            else:
+                if self._pending_capture is None:
+                    self._pending_capture = _CaptureBatch()
+                    owner = True
+                batch = self._pending_capture
+            batch.strict |= strict
+            batch.admission |= admission
+            return batch, owner
+
+    def _advance_capture(self):
+        # Called with the queue lock held, after the old batch is finished.
+        self._active_capture, self._pending_capture = self._pending_capture, None
+        if self._active_capture is not None:
+            self._active_capture.ready.set_result(None)
+
+    def _cancel_unstarted_capture(self, batch):
+        with self._capture_lock:
+            if batch.started or batch.result.done():
+                return
+            batch.result.set_exception(SpecResolutionUnavailable("spec_identity_unavailable"))
+            if self._active_capture is batch:
+                self._advance_capture()
+            elif self._pending_capture is batch:
+                self._pending_capture = None
+
+    def _run_capture(self, batch):
+        with _IDENTITY_WALK_LOCK:
+            failure = None
+            try:
+                with self._capture_lock:
+                    if batch.result.done():
+                        return
+                    batch.started = True
+                    seal = self._admission_seal
+                    batch.probing = (not batch.strict and seal is not None and seal.precise
+                                     and self._monotonic() - seal.captured_at < 600)
+                view = self._probe_admission_seal(seal) if batch.probing else None
+                if view is None:
+                    with self._capture_lock:
+                        batch.probing = False
+                    if not batch.strict:
+                        self._discard_admission_seal(seal)
+                    view = self._strict_capture(admission=batch.admission)
+            except BaseException as exc:
+                failure = exc
+            with self._capture_lock:
+                if failure is None:
+                    batch.result.set_result((view, batch.probing))
+                else:
+                    batch.result.set_exception(failure)
+                self._advance_capture()
+
+    def _probe_admission_seal(self, seal):
+        try:
+            with _bounded_directory(self.memory_root / "work"):
+                config = self._capture_statuses_input()
+                if _input_token(config) != seal.status_token:
+                    return None
+                statuses, _ = self._load_statuses(captured=config)
+                manifest = {}
+                self._scan_folders_by_id(status_dirs=self._work_dirs(statuses=statuses),
+                                         strict=True, manifest=manifest, probe=True)
+                match = manifest == seal.manifest and _input_token(self._capture_statuses_input()) == seal.status_token
+            if match and self._admission_seal is seal:
+                return self._view_from_seal(seal)
+        except SOURCE_READ_ERRORS:
+            return None
+
+    def spec_resolution_snapshot(self) -> "SpecResolutionSnapshot":
+        """A synchronous caller joins the same freshness queue as async callers."""
+        with self._capture_lock:
+            if self._capture_waiters >= 16:
                 raise SpecResolutionUnavailable("spec_resolution_overloaded")
             self._capture_waiters += 1
         try:
-            if not owner:
-                return future.result()
-            try:
-                # One bounded retry for a concurrent filesystem mutation.
-                for attempt in range(2):
-                    try:
-                        if self.memory_root is not None and not (self.memory_root / "work").is_dir():
-                            raise SpecResolutionUnavailable("spec_root_unavailable")
-                        root = self.memory_root / "work" if self.memory_root else None
-                        root_before = root.stat() if root else None
-                        config_before = self._capture_statuses_input() if root else None
-                        statuses, _order = self._load_statuses(captured=config_before)
-                        allowed = {root / status["name"] for status in statuses} if root else set()
-                        current = self._scan_folders_by_id(status_dirs=self._work_dirs(statuses=statuses), strict=True)
-                        tree = _IdentityIndex(
-                            {key: [entry for entry in entries if entry[1].parent in allowed]
-                             for key, entries in current.items()},
-                            {path: identity for path, identity in current.identities.items() if path.parent in allowed})
-                        catalog = current
-                        if self.push_enabled and self._folder_index_cache is not None:
-                            # Preserve catalog diagnostics but capture liveness
-                            # now, never from a reader of this immutable view.
-                            catalog = _IdentityIndex(
-                                {key: [entry for entry in entries if entry[1] in current.identities]
-                                 for key, entries in self._folder_index_cache.items()}, current.identities)
-                        if root:
-                            root_after = root.stat()
-                            if ((root_before.st_dev, root_before.st_ino, root_before.st_mtime_ns, root_before.st_ctime_ns)
-                                    != (root_after.st_dev, root_after.st_ino, root_after.st_mtime_ns, root_after.st_ctime_ns)
-                                    or _input_token(config_before) != _input_token(self._capture_statuses_input())):
-                                raise SpecResolutionUnavailable("spec_identity_changed")
-                        snapshot = SpecResolutionSnapshot(self, catalog, tree)
-                        future.set_result(snapshot)
-                        return snapshot
-                    except (OSError, ValueError):
-                        if attempt:
-                            raise SpecResolutionUnavailable("spec_identity_unavailable") from None
-            except BaseException as exc:
-                future.set_exception(exc)
-                raise
+            batch, owner = self._request_capture(strict=True)
+            if owner:
+                batch.ready.result()
+                self._run_capture(batch)
+            view, _ = batch.result.result()
+            return view
         finally:
             with self._capture_lock:
                 self._capture_waiters -= 1
-                if owner:
-                    self._capture_future = None
 
+    def _strict_capture(self, *, admission):
+        # One bounded retry for a concurrent filesystem mutation.
+        for attempt in range(2):
+            try:
+                if self.memory_root is not None and not (self.memory_root / "work").is_dir():
+                    raise SpecResolutionUnavailable("spec_root_unavailable")
+                root = self.memory_root / "work" if self.memory_root else None
+                root_before = root.stat() if root else None
+                config_before = self._capture_statuses_input() if root else None
+                statuses, _order = self._load_statuses(captured=config_before)
+                allowed = {root / status["name"] for status in statuses} if root else set()
+                manifest = {}
+                current = self._scan_folders_by_id(status_dirs=self._work_dirs(statuses=statuses),
+                                                   strict=True, manifest=manifest)
+                tree = _IdentityIndex(
+                    {key: [entry for entry in entries if entry[1].parent in allowed]
+                     for key, entries in current.items()},
+                    {path: identity for path, identity in current.identities.items() if path.parent in allowed})
+                if root:
+                    root_after = root.stat()
+                    if ((root_before.st_dev, root_before.st_ino, root_before.st_mtime_ns, root_before.st_ctime_ns)
+                            != (root_after.st_dev, root_after.st_ino, root_after.st_mtime_ns, root_after.st_ctime_ns)
+                            or _input_token(config_before) != _input_token(self._capture_statuses_input())):
+                        raise SpecResolutionUnavailable("spec_identity_changed")
+                precise = any(token[0] and token[0][-1] % 1_000_000_000
+                              for token in (config_before, *current.inputs.values()) if token)
+                seal = _AdmissionSeal(self._monotonic(), _input_token(config_before) if root else None,
+                                      MappingProxyType(manifest), current, tree, precise)
+                snapshot = self._view_from_seal(seal)
+                self._identity_cache = {path: (token[0], *current.identities[path.parent], token[1])
+                                        for path, token in current.inputs.items()}
+                if admission and root and not config_before[2] and None not in manifest.values():
+                    with self._capture_lock:
+                        self._admission_seal = seal
+                return snapshot
+            except (OSError, ValueError):
+                if attempt:
+                    raise SpecResolutionUnavailable("spec_identity_unavailable") from None
 
     def _matches_for_spec_id(self, spec_id: str | None) -> list[tuple[str, Path]]:
         return self._matches_from_index(self._folders_by_id(), spec_id)

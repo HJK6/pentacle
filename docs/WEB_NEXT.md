@@ -1,10 +1,10 @@
 # Pentacle Web: next view
 
-The next view is a separate browser entry at `/next/` in the same authenticated web release as `/`. `/next` redirects to the trailing slash. Its assets use root-relative paths under `/next/`; the current entry remains available at `/`.
+The new web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard links and assets under `/next/` keep their existing addresses. The classic web is available at `/legacy/` under the same sign-in.
 
 `renderer/next/entry.js` installs the existing web bridge and uses the shared chat store and transcript renderer. `renderer/next/layout.js` owns the pure card layout transitions, including the shared dashboard or picture slot and lanes rules. The lanes card is independent of chat cards and keeps its navigation state when hidden. `renderer/terminal_view.js` provides the xterm setup shared with the current view. The new composer's capture and delivery paths use the existing browser recorder, voice take and chat bridge.
 
-Lane inventory uses the existing pushed frames and chat-core normalizer. The additive `cc.workLanesShow` bridge supplies complete lane, goal and member details; `renderer/next/lane_reads.js` validates pagination and holds replies only at the current inventory revision. Inventory pushes mostly change presence and working counts, which `detail_revision` excludes, so a held or failed read is read again only when the revision changes or once its result is ten minutes old (worked time is outside the revision too). Failed reads remain explicit and Retry reads at once. The lanes view model uses the pinned mobile readability helper, preserves daemon order for lanes without a road, and never infers absent membership from incomplete data.
+Lane inventory uses the existing pushed frames and chat-core normalizer. The additive `cc.workLanesShow` bridge supplies complete lane, goal and member details; `renderer/next/lane_reads.js` validates pagination and holds replies only at the current inventory revision. Inventory pushes mostly change presence and working counts, which `detail_revision` excludes, so a held or failed read is read again only when the revision changes or once its result is ten minutes old (worked time is outside the revision too). The host may reuse an unchanged-revision detail reply for up to thirty minutes. Failed reads remain explicit and Retry reads at once. The lanes view model uses the pinned mobile readability helper, preserves daemon order for lanes without a road, and never infers absent membership from incomplete data.
 
 The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. The shared durable-question model supplies the current and next views; transcript name links are limited to unambiguous known lane and goal titles.
 
@@ -12,13 +12,30 @@ Design and later dashboards use the layout module's `dash` card. The dashboard s
 
 The workspace addresses are `/next/design`, `/next/design/<project>/<design>` and `/next/design/<project>/<design>/<screen>`. The app's Design-only page uses the same forms under `/next/embed/design`. This page requires the web host's Tailscale identity mode, uses cosmic and phone controls at every width, and loads the catalog and media from that host. Both entries use the shared viewer and replace the current address as the reader navigates. The shared path builder comes from `HJK6/pentacle-chat-core` release `b486edfbcb7c03a8e847dd5097d9a5e7100af69b`. Prepared screens keep their opaque frame sandbox.
 
+The **Dashboards** menu lists Design, Forge, and on desktop, Melody. The
+active choice is marked and selecting it closes the dashboard. Forge uses
+the same card as Design. Home groups the model library by project and
+searches model and project names. Open a model to turn it, step between
+views, pick parts, or read the model sheet. The model renderer loads when
+a model is opened. On a phone, the details sit in a bottom sheet.
+
+Forge workspace addresses are `/next/forge`, `/next/forge/<project>/<model>`
+and `/next/forge/<project>/<model>/<view>`. The app page uses the same forms
+under `/next/embed/forge`. The app page requires identity sign-in and uses
+cosmic with phone controls at every width. Navigation replaces the address
+in both entries. Forge uses the existing [model library read authorization](model-library.md#operator-api).
+It checks the catalog every ten seconds while open and offers published
+revisions of an open model through **New version → Show**.
+
 On desktop, choose **Dashboards → Melody** to play a one-note-at-a-time piano. The piano and timelines show note names. Click a history note to append it to your composition, or drag across notes and append the selection to preserve its timing. After a pause of three default gaps, the next note starts one default gap after the previous note. Select a composition note to change its preceding gap, pitch or position, or to delete it.
 
 Save and Save As keep named compositions in this browser profile on this web origin. Close starts an empty board. An authenticated deployment can also offer a starter composition to every browser by setting `PENTACLE_MELODY_FEATURED_FILE` to a private JSON file. Its fields are `id`, `name`, `defaultGapMs` and `notes`. Each note has an integer MIDI pitch from 24 to 83, a positive `durationMs` and a nonnegative `gapMs` before it. The first gap is zero. Saving edits to the starter takes precedence for that browser.
 
 Theme values are declared at the start of `renderer/next/style.css`. Dark is the default; the other themes are stored under `pentacle.next.theme`, separate from the current Web settings. The CSS after the token block uses those tokens.
 
-Run `npm run build:web` to build both entries. The `next-*` scenarios in `test/e2e/lib/next_scenarios.js` run in the hermetic web gate; for a focused run use `node test/e2e/web_gate.js --scenario next-home-rail` with the prepared gate Python environment. The full release gate uses the `web-gate` target in `scripts/gate_env.py`.
+Run `npm run build:web` to build the shell and both app pages (Design and Forge). The `next-*` scenarios in `test/e2e/lib/next_scenarios.js` run in the hermetic web gate; for a focused run use `node test/e2e/web_gate.js --scenario next-home-rail` with the prepared gate Python environment. The full release gate uses the `web-gate` target in `scripts/gate_env.py`. The
+`next-forge-*` scenarios use an isolated authenticated library fixture and
+run on native Windows Chrome when `PENTACLE_CHROME` points to its executable.
 
 After an authorized web activation, `scripts/web-next-live-proof.cjs` checks the installed release over HTTPS at desktop and phone widths without creating a chat. Set `REPAIR_APP` to the immutable app directory, `REPAIR_SHA` and `REPAIR_PID` to the serving release and process, `REPAIR_NEXT_SHA256` to its next bundle hash, `REPAIR_ORIGIN` to the HTTPS origin, and `REPAIR_PROOF_DIR` to an owned evidence directory. The script verifies the PID and listener before and after its browser checks, records screenshots and comparison values, waits up to ten seconds for machine rows, and waits for the current web's catalog to settle before comparing choices. `CHROME_EXECUTABLE_PATH` can select a Chrome executable; otherwise Playwright uses its Chrome channel.
 
@@ -147,6 +164,8 @@ event.
 
 ### Loading the latest version
 
+The bridge checks the desktop's supported protocol range against each daemon welcome. If the ranges do not overlap, the new web shows a global notice naming the side to update; it clears after a compatible handshake. Missing both range fields means protocol 2, while malformed ranges fail the handshake. The bridge retries with capped backoff until a handshake succeeds.
+
 A page knows the build it was served (`buildId` in the injected config) and asks
 the host which build it serves now (`cc.getBuild`) on reconnect, when the page
 becomes visible and every ten minutes. While the host serves a different build,
@@ -196,3 +215,31 @@ Ordinary images use the existing attachment read and stay separate from typed
 Design previews, which take over the same slot. Ordinary Markdown links,
 including `/designs/`, continue opening in a new tab. The current web's
 attachment viewer, file downloads, and the terminal remain unchanged.
+
+A message displays Sending while delivery is being resolved. A landed receipt displays Sent; a committed send still awaiting proof displays Sent after 20 seconds, and remains checked for later receipt changes. When an approval prompt interrupts a committed send, the row instead remains Not delivered: approval prompt waiting without Retry; X removes it locally, and later definitive receipts still update it. A not-landed receipt displays Failed sending with Retry and an X to discard the local message. Failed retries use a new request ID. Receipt checks run after the reply, at 20 seconds, then after 15, 30, 60, 120 and up to 240 seconds between checks, and on reconnect. A successful lookup with no receipt after reconnect marks the send Failed once no dispatch is in flight; lookup errors leave it unresolved. Tracking ends on proof, failure, discard, or after 30 minutes.
+
+## Desktop shell bridge
+
+A desktop host can expose `window.pentacleShell` in the top-level page before
+`/` starts. Version 1 uses these methods.
+
+| Direction | Method | Contract |
+| --- | --- | --- |
+| Page to shell | `ready({version, chats, assistant, questions})` | Called once after the first inventory paint. This is the page's support signal. |
+| Page to shell | `setAttention({chats, assistant, questions})` | Called only when a count changes. `assistant` is 0 or 1. |
+| Shell to page | `onNavigate(callback)` | Register for `assistant`, `lanes`, `dashboards`, `chats`, or `questions`. Repeating a destination leaves it open. |
+| Shell to page | `onShowing(callback)` | Register for the Boolean indicating whether the native panel is on screen. |
+
+Send navigation before showing, with both delivered in order. Send showing
+false before hiding, reloading, or replacing a destination. The page starts
+hidden for read tracking and waits for a showing signal and a visible frame.
+Only the exposed chat can be marked seen, and the Messages and Questions
+lists protect the chat behind them. The shell badge counts chats plus the
+Assistant. Questions have their own count.
+
+The bridge is inactive in an ordinary browser, where seen marks still follow
+page visibility. The shell stores its seen marks in its own browser profile.
+Change the interface version on both sides when changing the contract.
+
+The focused checks are `node scripts/run-tests.js test/next_shell_bridge.test.js`
+and `node test/e2e/web_gate.js --scenario next-shell-bridge`.

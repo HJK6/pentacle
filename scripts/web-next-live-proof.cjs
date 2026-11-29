@@ -28,8 +28,8 @@ function bind() {
     browser = await chromium.launch({ headless: true, ...process.env.CHROME_EXECUTABLE_PATH ? { executablePath: process.env.CHROME_EXECUTABLE_PATH } : { channel: "chrome" }, args: ["--no-sandbox"] });
     for (const width of [1440, 440]) {
       const page = currentPage = await browser.newPage({ viewport: { width, height: 900 } });
-      let r = await page.goto(origin + "/", { waitUntil: "domcontentloaded" });
-      if (r.status() !== 200) throw Error("root HTTP " + r.status());
+      let r = await page.goto(origin + "/legacy/", { waitUntil: "domcontentloaded" });
+      if (r.status() !== 200) throw Error("legacy HTTP " + r.status());
       await page.waitForSelector("#sidebar-toggle", { timeout: 3e4 });
       if (!await page.locator("#btn-new").isVisible()) await page.locator("#sidebar-toggle").click();
       await page.locator("#btn-new").click();
@@ -55,7 +55,7 @@ function bind() {
       }
       await page.screenshot({ path: path.join(out, `current-choices-${width}.png`) });
       step("current choices " + width);
-      r = await page.goto(origin + "/next/", { waitUntil: "domcontentloaded" });
+      r = await page.goto(origin + "/", { waitUntil: "domcontentloaded" });
       if (r.status() !== 200) throw Error("next HTTP " + r.status());
       await page.waitForSelector(".next-composer-input", { timeout: 6e4 });
       const served = await page.evaluate(async () => {
@@ -122,8 +122,8 @@ function bind() {
       }
       await page.screenshot({ path: path.join(out, `next-choices-${width}.png`) });
       step("available choices " + width);
-      r = await page.goto(origin + "/", { waitUntil: "domcontentloaded" });
-      if (r.status() !== 200) throw Error("root HTTP " + r.status());
+      r = await page.goto(origin + "/legacy/", { waitUntil: "domcontentloaded" });
+      if (r.status() !== 200) throw Error("legacy HTTP " + r.status());
       await page.waitForSelector("#sidebar-toggle", { timeout: 3e4 });
       await page.screenshot({ path: path.join(out, `current-root-${width}.png`) });
       step("current web " + width);

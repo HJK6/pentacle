@@ -201,7 +201,7 @@ async function enterNext(ctx, width = 1440) {
     await ctx.session.send('Emulation.setDeviceMetricsOverride', {
       width, height: width < 600 ? 956 : 900, deviceScaleFactor: 1, mobile: false,
     });
-    await ctx.session.send('Page.navigate', { url: `${ctx.url}next/` });
+    await ctx.session.send('Page.navigate', { url: new URL('/', ctx.url).href });
     await ctx.session.waitFor(`window.__nextLanesDocumentMarker === ${json(hook.documentMarker)} && !!window.cc && !!window.PentacleChatStore
       && document.querySelectorAll('.rail-button').length === 7`, { timeoutMs: ctx.timeoutMs });
     await ctx.session.eval("document.documentElement.dataset.theme='dark'; localStorage.setItem('pentacle.next.theme','dark'); true");
