@@ -3401,9 +3401,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         attendance_gate: str | None = None,
         attendance_available: bool = True,
         transfer_child_watch_custody: bool = False,
+        role_provenance: tuple[str, str | None, str | None] | None = None,
+        authority_holder: tuple[str, str | None] | None = None,
         **fields: Any,
     ) -> dict[str, Any] | None:
-        """Patch named columns on one row. Returns the row, or None if absent."""
+        """Patch named columns on one row. Returns the row, or None if absent.
+
+        `role_provenance` writes the role source in the same transaction;
+        `authority_holder` refuses unless that seat still holds lifecycle authority."""
         if {"objective", "objective_source", "account_binding"}.intersection(fields):
             raise ValueError("objective, objective_source and account_binding are immutable within a session generation")
         fields = _normalize_session_fields(fields)
@@ -3423,6 +3428,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         closing = str(cols.get("status") or "") == "closed"
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            if authority_holder is not None and not lifecycle_authority.holder_is(conn, *authority_holder):
+                raise lifecycle_authority.AuthorityError("role_authority_denied")
             if expected_spec_source is not None:
                 current = _session_for_stream_conn(conn, f"{host}:{session_name}")
                 if spec_binding_source(current) != expected_spec_source:
@@ -3450,6 +3457,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if cur.rowcount == 0:
                 conn.commit()
                 return None
+            if role_provenance is not None:
+                self._write_role_source(conn, host, session_name, *role_provenance)
             if {"assigned_spec_id", "spec_ids", "spec_id"}.intersection(cols):
                 from work_report_freshness import assignment_changed_conn
                 assignment_changed_conn(conn, f"{host}:{session_name}", time.time())
@@ -3618,17 +3627,21 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> None:
         """Upsert the post-hoc role provenance for one seat (`role set`)."""
         def _op(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                "INSERT INTO v2_session_role "
-                "(host, session_name, role_source, actor, changed_at) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(host, session_name) DO UPDATE SET "
-                "role_source=excluded.role_source, actor=excluded.actor, "
-                "changed_at=excluded.changed_at",
-                (host, session_name, role_source, actor, changed_at),
-            )
+            self._write_role_source(conn, host, session_name, role_source, actor, changed_at)
             conn.commit()
         await self.submit(_op)
+
+    @staticmethod
+    def _write_role_source(conn, host, session_name, role_source, actor, changed_at) -> None:
+        conn.execute(
+            "INSERT INTO v2_session_role "
+            "(host, session_name, role_source, actor, changed_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(host, session_name) DO UPDATE SET "
+            "role_source=excluded.role_source, actor=excluded.actor, "
+            "changed_at=excluded.changed_at",
+            (host, session_name, role_source, actor, changed_at),
+        )
 
     async def fetch_role_source(self, host: str, session_name: str) -> dict[str, Any] | None:
         """The stored role provenance for one seat, or None if never set post hoc."""
