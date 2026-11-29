@@ -132,15 +132,16 @@ function createCcHandlers({
   micRequest = null,
   buildId = null,
   hostedDashboardAuthMode = 'unknown',
+  authorizeLaneShow = () => false,
   monotonicNow = () => performance.now(),
 }) {
   const telemetry = [];
-  const laneShowsBySender = new WeakMap();
+  const laneShows = new Map();
   let laneShowSummary = null;
   function ensureLaneShowSummary() {
     if (!laneShowSummary) {
-      laneShowSummary = { calls: 0, joins: 0, reuse: 0,
-        misses: { cold: 0, revision_changed: 0, expired: 0, unknown_revision: 0, error: 0 },
+      laneShowSummary = { calls: 0, joins: 0, reuse: 0, shared_hits: 0,
+        misses: { cold: 0, revision_changed: 0, version_changed: 0, expired: 0, unknown_revision: 0, error: 0 },
         senders: new Set(), lanes: new Set() };
       const timer = setTimeout(() => {
         const { senders, lanes, ...counts } = laneShowSummary;
@@ -260,9 +261,14 @@ function createCcHandlers({
     target.handle('chat-stream:work-lanes-show', (event, laneId, options = {}) => {
       const page = options || {};
       const sender = event?.sender;
+      // Web senders enter the bridge only after the authenticated upgrade;
+      // verify that the connection is still registered before any cache access.
+      if (!authorizeLaneShow(sender)) return Promise.reject(new Error('Lane show unauthorized'));
       laneShowCall(sender, laneId);
-      const value = chatStreamClient.snapshot?.({ includeEvents: false }).work_lanes?.lanes
-        ?.find(lane => lane.lane_id === laneId)?.detail_revision;
+      const lane = chatStreamClient.snapshot?.({ includeEvents: false }).work_lanes?.lanes
+        ?.find(item => item.lane_id === laneId);
+      const value = lane?.detail_revision;
+      const version = lane?.version ?? null;
       const revision = typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : null;
       if (!sender || (typeof sender !== 'object' && typeof sender !== 'function')) {
         laneShowSummary.misses[revision === null ? 'unknown_revision' : 'cold']++;
@@ -270,20 +276,25 @@ function createCcHandlers({
         try { return Promise.resolve(chatStreamClient.workLanesShow(laneId, page)).catch(error => { laneShowError(); throw error; }); }
         catch (error) { laneShowError(); throw error; }
       }
-      let entries = laneShowsBySender.get(sender);
-      if (!entries) { entries = new Map(); laneShowsBySender.set(sender, entries); }
-      const key = JSON.stringify([laneId, page.goalId ?? null, page.membersAfter ?? null, page.membersLimit ?? 32]);
+      const entries = laneShows;
+      const conditional = page.changedAfter !== undefined && page.changedAfter !== null;
+      const conditionalRefresh = conditional && !(page.changedAfter === '' && page.eventsAfter == null && page.membersAfter == null);
+      const key = JSON.stringify([laneId, page.goalId ?? null, page.membersAfter ?? null, page.membersLimit ?? 32,
+        page.changedAfter ?? null, page.eventsAfter ?? null]);
       const previous = entries.get(key);
-      if (previous?.revision === revision && (previous.pending
-        || (revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
+      if (previous?.revision === revision && previous.version === version && (previous.pending
+        || (!conditionalRefresh && revision !== null && monotonicNow() - previous.completedAt < 1800000))) {
         laneShowSummary[previous.pending ? 'joins' : 'reuse']++;
+        if (previous.senderRef?.deref() !== sender) laneShowSummary.shared_hits++;
         entries.delete(key); entries.set(key, previous);
         return previous.promise;
       }
       laneShowSummary.misses[revision === null ? 'unknown_revision' : !previous ? 'cold'
-        : previous.revision !== revision ? 'revision_changed' : 'expired']++;
+        : previous.revision !== revision ? 'revision_changed' : previous.version !== version ? 'version_changed' : 'expired']++;
       if (revision === null) countUnknownRevision();
-      const entry = { revision, pending: true, completedAt: null, promise: null };
+      // workLanesShow serializes only lane/page inputs onto the one host daemon
+      // connection; its reply has no browser-sender field or authorization scope.
+      const entry = { revision, version, pending: true, completedAt: null, promise: null, senderRef: new WeakRef(sender) };
       entries.delete(key);
       let request;
       try { request = chatStreamClient.workLanesShow(laneId, page); }
@@ -294,9 +305,13 @@ function createCcHandlers({
         const validDetail = reply?.type === 'work_lanes.show.ok'
           && typeof reply.detail_revision === 'string' && /^[a-f0-9]{64}$/.test(reply.detail_revision)
           && reply.lane?.lane_id === laneId && reply.projection?.lane_id === laneId;
-        if (!validDetail) laneShowError();
+        const validDelta = conditional && reply?.type === 'work_lanes.show.delta';
+        if (!validDetail && !validDelta) laneShowError();
+        // Reuse is keyed by the inventory pair seen at request start; retain the
+        // reply only when its own identity is that same pair.
+        const sameIdentity = validDetail && reply.detail_revision === revision && (reply.lane.version ?? null) === version;
         if (entries.get(key) === entry) {
-          if (revision === null || !validDetail) entries.delete(key);
+          if (conditionalRefresh || revision === null || !sameIdentity) entries.delete(key);
           else { entries.delete(key); entries.set(key, entry); trimLaneShows(entries); }
         }
         return reply;

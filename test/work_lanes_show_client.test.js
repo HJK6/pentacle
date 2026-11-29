@@ -3,6 +3,31 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const clientSingleton = require('../main/chat_stream_client');
 
+test('request-id dispatch resolves a lane-show delta but never another pending command', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const fixture=require('./fixtures/lane_delta_frames.json');
+  const frame=fixture.steps.find(step=>step.reply.type==='work_lanes.show.delta').reply;
+  const client=new clientSingleton.constructor(), sent=[];
+  client._ws={readyState:1,send:raw=>sent.push(JSON.parse(raw))}; client.connected=true;
+  const pending=client.workLanesShow(frame.lane_id,{changedAfter:frame.base_cursor});
+  const delta={...frame,request_id:sent[0].request_id};
+  const consumed=client._handleCommandResponse(delta);
+  const outcome=pending.catch(error=>error.error);
+  if(!consumed) t.mock.timers.tick(120000);
+  assert.equal(consumed,true,'the actual request router recognizes the delta');
+  assert.equal((await outcome).type,'work_lanes.show.delta');
+  const other=client.sendCommand({type:'fixture.other'},'fixture.other',{rawResponse:true}).catch(()=>{});
+  assert.equal(client._handleCommandResponse({...delta,request_id:sent[1].request_id}),false,'delta cannot settle an unrelated request');
+  client._rejectPending('test cleanup'); await other;
+});
+
+test('workLanesShow forwards an opaque cursor and event cursor without dropping an empty start cursor', async () => {
+  const client=new clientSingleton.constructor(), sent=[];
+  client.sendCommand=async payload=>{sent.push(payload);return {type:'work_lanes.show.ok'};};
+  await client.workLanesShow('lane_fixture',{goalId:'goal_fixture',changedAfter:'',eventsAfter:'event_fixture'});
+  assert.deepEqual(sent[0],{type:'work_lanes.show',lane_id:'lane_fixture',goal_id:'goal_fixture',changed_after:'',events_after:'event_fixture'});
+});
+
 test('workLanesShow maps options to one daemon request and preserves success and failure', async () => {
   const client = new clientSingleton.constructor();
   const requests = [];

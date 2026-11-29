@@ -540,15 +540,16 @@ try {
     }
     if (!msg || typeof msg.request_id !== 'string') return false;
     const type = String(msg.type || '');
+    const pending = this._pending.get(msg.request_id);
     // `close` replies with `close.already_closed` (success) or an honest
     // `close.failed` (row left open); both must settle the pending promise.
     const isSendReceipt = type === 'send.result' || type === 'send.indeterminate';
-    const isOk = type.endsWith('.ok') || type.endsWith('.already_closed') || isSendReceipt;
+    const isOk = type.endsWith('.ok') || type.endsWith('.already_closed') || isSendReceipt
+      || (type === 'work_lanes.show.delta' && pending?.prefix === 'work_lanes.show');
     const isError = type.endsWith('.error') || type.endsWith('.failed');
     if (!isOk && !isError) return false;
     const upload = this._uploadRefusals?.get(msg.request_id);
     if (isError && upload) upload.error = msg;
-    const pending = this._pending.get(msg.request_id);
     if (!pending) return false;
     if (pending.prefix === 'send.receipt.get' && !['send.receipt.get.ok', 'send.receipt.get.error'].includes(type)) {
       if (isSendReceipt) { this._forwardFrame(msg); return true; }
@@ -1058,11 +1059,13 @@ try {
   }
 
   /** Read first-class lane detail without reshaping the daemon's reply. */
-  workLanesShow(laneId, { goalId, membersAfter, membersLimit } = {}) {
+  workLanesShow(laneId, { goalId, membersAfter, membersLimit, changedAfter, eventsAfter } = {}) {
     const payload = { type: 'work_lanes.show', lane_id: laneId };
     if (goalId !== undefined && goalId !== null) payload.goal_id = goalId;
     if (membersAfter !== undefined && membersAfter !== null) payload.members_after = membersAfter;
     if (membersLimit !== undefined && membersLimit !== null) payload.members_limit = membersLimit;
+    if (changedAfter !== undefined && changedAfter !== null) payload.changed_after = changedAfter;
+    if (eventsAfter !== undefined && eventsAfter !== null) payload.events_after = eventsAfter;
     return this.sendCommand(payload, 'work_lanes.show', { rawResponse: true, timeoutMs: 120000 });
   }
 
