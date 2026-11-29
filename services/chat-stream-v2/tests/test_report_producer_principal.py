@@ -8,6 +8,7 @@ import pytest
 
 from assets import Assets
 from server import Server
+from main import assemble_server
 from test_system_notification_producer import Peer, SocketPeer
 
 BRIEF = 'examplehost:daily-report'
@@ -83,7 +84,7 @@ async def authenticate(server, peer):
 class Harness:
     def __init__(self, db):
         self.broadcasts = []
-        self.server = Server()
+        self.server = assemble_server()
         self.assets = Assets(db, broadcast=self._broadcast)
 
     async def _broadcast(self, msg):
@@ -208,7 +209,7 @@ def test_schema_invalid_body_refused_with_zero_side_effects(credentials, tmp_pat
 
 def test_forbidden_verbs_never_reach_a_handler(credentials):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer()
         await authenticate(server, peer)
         calls = []
@@ -223,7 +224,7 @@ def test_forbidden_verbs_never_reach_a_handler(credentials):
 
 def test_backup_principal_still_cannot_publish(credentials):
     async def run():
-        server = Server()
+        server = assemble_server()
         calls = []
         async def handler(msg): calls.append(msg); return {'type': 'unexpected'}
         server.handlers['asset.publish'] = handler
@@ -245,7 +246,7 @@ def test_backup_principal_still_cannot_publish(credentials):
 ])
 def test_wrong_identity_token_or_hello_fails_closed(credentials, address, patch):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer(address)
         assert (await dispatch(server, peer, frame('hello', **patch)))['error_code'] == 'system_producer_auth_required'
         assert peer not in server._client_system_producers
@@ -316,7 +317,7 @@ def test_publish_survives_restart_as_noop(credentials, tmp_path):
 
 def test_unregistered_verb_is_forbidden_not_unsupported(credentials):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer()
         await authenticate(server, peer)
         for verb in ('asset.nonexistent', 'definitely.not.a.verb'):
@@ -393,7 +394,7 @@ def test_other_assets_under_the_spec_are_unaffected(credentials, tmp_path):
 
 def test_cd_and_backup_unknown_verbs_keep_unsupported_reply(credentials):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer()
         backup = 'amaterasu:wmi-pg-dailybackup'
         assert (await dispatch(server, peer, frame('hello', from_stream_id=backup,

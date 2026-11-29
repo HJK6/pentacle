@@ -6,6 +6,7 @@ import pytest
 
 from comms import Comms
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_tell_ledger_row_id import EchoTmux
@@ -29,7 +30,7 @@ def test_delivered_milestone_stamps_sender_and_replay_does_not(role, body):
         store.start()
         try:
             tmux = EchoTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="fixture")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="fixture")
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
             await sessions.open("fixture", "lead", role=role, status_card=OLD_CARD)
             await sessions.open("fixture", "parent")
@@ -61,7 +62,7 @@ def test_ineligible_tells_leave_card_untouched(role, body, status):
         store.start()
         try:
             tmux = EchoTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="fixture")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="fixture")
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
             await sessions.open("fixture", "lead", role=role, status_card=OLD_CARD)
             await sessions.open("fixture", "parent")
@@ -99,7 +100,7 @@ def test_status_failure_is_logged_without_failing_tell(monkeypatch, caplog):
         store.start()
         try:
             tmux = EchoTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="fixture")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="fixture")
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
             await sessions.open("fixture", "lead", role="lead")
             await sessions.open("fixture", "parent")

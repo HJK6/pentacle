@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from tests.test_spawn_error_no_phantom_row import BootReadyTmux
@@ -46,7 +47,7 @@ def test_legacy_admission_persists_and_projects_provenance(tmp_path, fields, exp
         path = str(tmp_path / "sessions.db")
         store = Store(path); store.start()
         pane = EchoPane()
-        sessions = Sessions(store, tmux=pane)
+        sessions = assemble_sessions(store, tmux=pane)
         ctl = SpawnCtl(store, sessions, tmux=pane)
         try:
             await sessions.open("localhost", "parent")
@@ -82,7 +83,7 @@ def test_strict_requests_reject_before_effects(fields, code):
     async def run():
         store = Store(); store.start()
         pane = EchoPane()
-        ctl = SpawnCtl(store, Sessions(store, tmux=pane), tmux=pane)
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=pane), tmux=pane)
         try:
             with pytest.raises(VerbError) as error:
                 await ctl.spawn({"command": "run", "prompt": "A useful derivation exists",
@@ -111,7 +112,7 @@ def test_top_level_derives_or_keeps_objective(tmp_path, fields, expected, source
         path = str(tmp_path / "sessions.db")
         store = Store(path); store.start()
         pane = EchoPane()
-        sessions = Sessions(store, tmux=pane)
+        sessions = assemble_sessions(store, tmux=pane)
         ctl = SpawnCtl(store, sessions, tmux=pane)
         try:
             response = await ctl.spawn({"command": "run", "session_name": "child",
@@ -138,7 +139,7 @@ def test_top_level_derives_or_keeps_objective(tmp_path, fields, expected, source
 def test_top_level_honors_trusted_derived_objective_source(tmp_path, fields, expected_source):
     async def run():
         path = str(tmp_path / "sessions.db"); store = Store(path); store.start()
-        pane = EchoPane(); sessions = Sessions(store, tmux=pane); ctl = SpawnCtl(store, sessions, tmux=pane)
+        pane = EchoPane(); sessions = assemble_sessions(store, tmux=pane); ctl = SpawnCtl(store, sessions, tmux=pane)
         try:
             response = await ctl.spawn({"command": "run", "session_name": "child",
                 "request_id": "sched-src", "prompt": "a brief", **fields}, "localhost")
@@ -158,7 +159,7 @@ def test_parented_child_cannot_self_relabel_derived_source(tmp_path):
     # child spawn stays explicit and cannot use it to relabel/bypass.
     async def run():
         path = str(tmp_path / "sessions.db"); store = Store(path); store.start()
-        pane = EchoPane(); sessions = Sessions(store, tmux=pane); ctl = SpawnCtl(store, sessions, tmux=pane)
+        pane = EchoPane(); sessions = assemble_sessions(store, tmux=pane); ctl = SpawnCtl(store, sessions, tmux=pane)
         try:
             await sessions.open("localhost", "parent")
             await ctl.spawn({"command": "run", "session_name": "child", "request_id": "child-src",
@@ -183,7 +184,7 @@ def test_top_level_present_objective_still_shape_validated(fields, code):
     async def run():
         store = Store(); store.start()
         pane = EchoPane()
-        ctl = SpawnCtl(store, Sessions(store, tmux=pane), tmux=pane)
+        ctl = SpawnCtl(store, assemble_sessions(store, tmux=pane), tmux=pane)
         try:
             with pytest.raises(VerbError) as error:
                 await ctl.spawn({"command": "run", "prompt": "A useful derivation exists", **fields}, "localhost")
@@ -220,7 +221,7 @@ def test_fresh_inventory_working_is_boolean_before_capture():
 
     async def run():
         store = Store(); store.start()
-        sessions = Sessions(store, local_host="hosta")
+        sessions = assemble_sessions(store, local_host="hosta")
         try:
             await sessions.open("hosta", "parent", bootstrap_state="ready")
             await sessions.open("hostc", "child", parent_stream_id="hosta:parent", bootstrap_state="ready")
@@ -249,7 +250,7 @@ def test_reconciled_restore_preserves_objective_and_provenance(tmp_path, source)
         path = str(tmp_path / "restore.db")
         store = Store(path); store.start()
         pane = EchoPane(); pane.alive = True
-        sessions = Sessions(store, tmux=pane, local_host="hosta")
+        sessions = assemble_sessions(store, tmux=pane, local_host="hosta")
         try:
             await sessions.open("hosta", "parent")
             original = await sessions.open("hosta", "child", parent_stream_id="hosta:parent",
@@ -263,7 +264,7 @@ def test_reconciled_restore_preserves_objective_and_provenance(tmp_path, source)
             for after_restart in (False, True):
                 if after_restart:
                     store.stop(); store = Store(path); store.start()
-                    sessions = Sessions(store, tmux=pane, local_host="hosta")
+                    sessions = assemble_sessions(store, tmux=pane, local_host="hosta")
                     await sessions.refresh()
                 row = await store.fetch_session("hosta", "child")
                 assert (row["objective"], row["objective_source"]) == ("Restore this objective", source)

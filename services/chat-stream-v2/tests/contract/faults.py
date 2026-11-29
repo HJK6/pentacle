@@ -127,6 +127,20 @@ FAULTS = {
         '                self._drop_slow_consumer(peer)\n',
         "C12 stalled subscriber was evicted before healthy completion",
     ),
+    "C13": Fault(
+        "test_summary_history_identity.py::test_inventory_and_snapshot_report_same_summary_source_identity",
+        "sessions.py",
+        '        result["summary_source_event"] = {"daemon_seq": source_seq}\n',
+        '        result["summary_source_event"] = {"daemon_seq": source_seq - 1}\n',
+        "C13 list_sessions summary source differs from its durable event",
+    ),
+    "C14": Fault(
+        "test_summary_history_identity.py::test_history_reply_carries_selected_generation_after_same_stream_reopens",
+        "server.py",
+        '    if session_generation:\n        envelope["session_generation"] = session_generation\n',
+        '    if session_generation and complete:\n        envelope["session_generation"] = session_generation\n',
+        "C14 history frame lost its lifecycle generation",
+    ),
 }
 
 

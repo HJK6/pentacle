@@ -16,6 +16,7 @@ from agents_roster import project
 from mirror import _extract_live_state
 from presence import PresenceConfig, RemotePresence
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from message_envelopes import match_message_envelope
 from work_lanes_projection import _lead
@@ -121,7 +122,7 @@ def _capture_once(presence: RemotePresence) -> None:
 
 
 def test_capture_sets_background_busy_and_returns_to_idle() -> None:
-    sessions = Sessions(Store(":memory:"), tmux=None, local_host="node-a")
+    sessions = assemble_sessions(Store(":memory:"), tmux=None, local_host="node-a")
     sessions._inv = {"node-b:v2-bg": {
         "host": "node-b", "session_name": "v2-bg", "stream_id": "node-b:v2-bg",
         "provider": "claude", "session_generation": "g1", "status": "open",
@@ -237,7 +238,7 @@ def test_background_busy_lane_is_not_idle_and_digest_renders_working(monkeypatch
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="node-a")
+            sessions = assemble_sessions(store, local_host="node-a")
             root = await sessions.open("node-a", "root", provider="shell", no_watch=True)
             await store.update_session("node-a", "root", pane_status="pane_alive")
             lead = await sessions.open("node-a", "lead", provider="shell", role="lead",

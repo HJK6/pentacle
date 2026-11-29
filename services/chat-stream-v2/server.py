@@ -59,6 +59,8 @@ from _shared import operator_auth
 from _shared.asset_schema import hosted_dashboard_policy
 from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
 from tmux_transport import sanitize_injectable
+from error_adapters import ErrorFact
+from ingest import BROADCAST_FAILED
 import store_lifecycle_authority as lifecycle_authority
 from loop_watchdog import RequestTiming, request_timing
 import store_consent as consent
@@ -481,6 +483,9 @@ STREAM_EVENTS_PAGE_MAX = 8
 # resumable frame is assembled to this fixed wire budget; unlike the retired
 # whole-reply cap, no oversized history is fetched and then trimmed.
 STREAM_EVENTS_FRAME_BUDGET_BYTES = 900 * 1024
+# Compact session fields a mobile summary client does not consume. Keeping them
+# off its inventory keeps that frame at its slim size.
+_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({"assistant_activity", "summary_source_event"})
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a
@@ -519,6 +524,7 @@ def _event_frame_parts(
     request_id: Any,
     stream_id: str,
     complete: bool,
+    session_generation: str | None = None,
 ) -> tuple[bytes, bytes]:
     """Return the JSON prefix/suffix around the events array.
 
@@ -532,6 +538,8 @@ def _event_frame_parts(
         "events": [],
         "complete": complete,
     }
+    if session_generation:
+        envelope["session_generation"] = session_generation
     if request_id is not None:
         envelope["request_id"] = request_id
     encoded = _json_bytes(envelope)
@@ -625,6 +633,7 @@ def _assemble_event_frames(
     request_id: Any,
     stream_id: str,
     force_chunks: bool,
+    session_generation: str | None = None,
 ) -> list[_EncodedFrame]:
     """Encode one bounded page in one pass and return wire-ready frames.
 
@@ -640,6 +649,7 @@ def _assemble_event_frames(
         request_id=request_id,
         stream_id=stream_id,
         complete=True,
+        session_generation=session_generation,
     )
     direct_size = len(direct_prefix) + len(direct_suffix)
     direct_size += sum(len(item) for item in event_json) + max(0, len(event_json) - 1)
@@ -656,6 +666,7 @@ def _assemble_event_frames(
         request_id=request_id,
         stream_id=stream_id,
         complete=False,
+        session_generation=session_generation,
     )
     base_size = len(chunk_prefix) + len(chunk_suffix)
     frames: list[_EncodedFrame] = []
@@ -842,6 +853,8 @@ class Server:
         #: through it (spec: the connection is an upload's one owning path).
         self.blobs: Any = None
         self.error_alerts: Any = None
+        #: Monotonic time of the last broadcast-failure close, daemon-wide.
+        self._broadcast_failure_closed_at: float | None = None
         #: Assigned by `main.py` after construction. Its fixed-order cache is
         #: projected into subscribed hello snapshots as `limits`.
         self.limits: Any = None
@@ -2010,6 +2023,9 @@ class Server:
     async def broadcast(self, frame: dict[str, Any]) -> None:
         """Project a top-level frame for each connected client before enqueue."""
         frame_type = str(frame.get("type") or "")
+        if frame_type == BROADCAST_FAILED:
+            await self._close_failed_broadcast_stream(frame)
+            return
         chat_wake = getattr(self, "chat_commit_wake", None)
         if chat_wake is not None and frame_type == "chat.event":
             chat_wake.wake()
@@ -2299,14 +2315,36 @@ class Server:
                 self._evict_superseded_queue_frames(queue)
         return True
 
-    def _drop_slow_consumer(self, websocket: Any) -> None:
+    def _drop_slow_consumer(self, websocket: Any, reason: str = "slow_consumer") -> None:
         state = self._connection_diagnostics.get(websocket)
         if state is not None:
             state.local_close = True
-        self._diag_force(websocket, initiator="server", cause="slow_consumer",
-                         cause_source="server_policy", code=1011, reason="slow_consumer")
+        self._diag_force(websocket, initiator="server", cause=reason,
+                         cause_source="server_policy", code=1011, reason=reason)
         self._unregister_client(websocket)
-        asyncio.create_task(self._close_ws(websocket, 1011, "slow_consumer"))
+        asyncio.create_task(self._close_ws(websocket, 1011, reason))
+
+    async def _close_failed_broadcast_stream(self, frame: dict[str, Any]) -> None:
+        """Drop the stream's subscribers (1011) to refetch, at most once per 60 s daemon-wide; then alert."""
+        stream_id, site = str(frame.get("stream_id") or ""), str(frame.get("site") or "")
+        now, last = _monotonic(), self._broadcast_failure_closed_at
+        if last is None or now - last >= 60:
+            self._broadcast_failure_closed_at = now
+            probe = {"event": {"stream_id": stream_id}}
+            for websocket in tuple(self._clients):
+                # The recipients `broadcast` would choose; the sync filter after the await rechecks rejection.
+                if websocket in self._client_system_producers or not (
+                        self._is_loopback_client(websocket) or self._operator_authenticated(websocket)
+                        or (await self._auth_context(websocket, {})).get("token_verified")):
+                    continue
+                if self._frame_for_client(websocket, "chat.event", probe) is not None:
+                    self._drop_slow_consumer(websocket, "broadcast_failed")
+        if self.error_alerts is not None:
+            try:
+                await self.error_alerts.emit(ErrorFact("daemon_runtime.v1", "broadcast_failed",
+                                                       f"{site}:{datetime.now(timezone.utc):%Y-%m-%d}", stage=site))
+            except Exception as exc:  # noqa: BLE001 - a stopping Store must not mask the caller's failure
+                log.error("broadcast failure alert failed stream=%s: %s", stream_id, exc)
 
     @staticmethod
     async def _close_ws(websocket: Any, code: int, reason: str) -> None:
@@ -3553,13 +3591,14 @@ class Server:
 
     @staticmethod
     def _summary_snapshot_sessions(
-        sessions: list[dict[str, Any]], *, omit_assistant_activity: bool = False,
+        sessions: list[dict[str, Any]], *, mobile: bool = False,
     ) -> list[dict[str, Any]]:
         """Return v1-compatible compact session rows for summary-mode hello.
 
         The full inventory stays authoritative for normal subscribers.  Summary
         subscribers receive the sidebar fields, but never persistence-only
         columns such as token hashes, transcript paths, or reopen bookkeeping.
+        A mobile summary client also skips fields it does not consume.
         """
         fields = (
             "stream_id", "host", "session_name", "provider", "display_name",
@@ -3580,9 +3619,10 @@ class Server:
             "turn_state_since", "turn_state_sources", "host_status",
             "host_status_reason", "host_status_since",
             "bootstrap_state", "state", "agents", "objective", "objective_source",
+            "summary_source_event",
         )
-        if omit_assistant_activity:
-            fields = tuple(field for field in fields if field != "assistant_activity")
+        if mobile:
+            fields = tuple(field for field in fields if field not in _MOBILE_SUMMARY_OMITTED_FIELDS)
         legacy = frozenset({
             "stream_id", "host", "session_name", "provider", "display_name", "role",
             "phase", "visibility", "online", "pending", "working", "working_label",
@@ -3685,7 +3725,7 @@ class Server:
             # focused-liveness pong on a slow link (focused_heartbeat churn).
             if self._client_events_mode.get(websocket) == "summary":
                 projected = self._summary_snapshot_sessions(
-                    projected, omit_assistant_activity=self._uses_mobile_summary(websocket),
+                    projected, mobile=self._uses_mobile_summary(websocket),
                 )
             return {**payload, "sessions": projected}
         if frame_type == "chat.event":
@@ -4034,7 +4074,7 @@ class Server:
         mobile_summary = self._uses_mobile_summary(websocket)
         if events_mode == "summary":
             snapshot_sessions = self._summary_snapshot_sessions(
-                snapshot_sessions, omit_assistant_activity=mobile_summary,
+                snapshot_sessions, mobile=mobile_summary,
             )
         snapshot: dict[str, Any] = {
             "type": "snapshot",
@@ -4043,8 +4083,11 @@ class Server:
             # A client must not infer this from a version stamp: it needs an
             # explicit wire guarantee before it can safely close a same-name
             # target after a reconnect. Old daemons simply omit this field.
+            # The same holds for the additive history and preview identities.
             "capabilities": {
                 "close_expected_generation": True,
+                "history_session_generation": True,
+                **({} if mobile_summary else {"summary_source_event": True}),
                 **({"error_alerts_v1": True,
                     **({"outbound_commit_v1": True} if self.error_alerts.finisher is not None else {})}
                    if self.error_alerts is not None
@@ -5457,14 +5500,17 @@ class Server:
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
         lane_id = str(msg.get("lane_id") or "")
-        try: shown = await self.store.get_work_lane(lane_id, read=True) if lane_id else None
+        # A known cursor answers as a .delta, which reads only the events from events_after on.
+        after, event_after = msg.get("changed_after"), msg.get("events_after")
+        known = (isinstance(after, str) and isinstance(event_after, str) and msg.get("members_after") is None
+                 and after in self._lane_detail_history.get(lane_id, {}))
+        try: shown = await self.store.get_work_lane(lane_id, read=True, events_after=event_after if known else None) if lane_id else None
         except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
-        if shown is None:
+        if shown is None or shown["_projection_row"] is None:
+            self._lane_detail_history.pop(lane_id, None)
             raise VerbError("work_lane_not_found", "no first-class lane with that id")
         from work_lanes_projection import project_lane, presence_index, _iso_now, page_lane_detail
         row = shown["_projection_row"]
-        if row is None:
-            raise VerbError("work_lane_not_found", "no first-class lane with that id")
         open_sessions = presence_index(self.sessions.list_open())
         questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
         projected = project_lane(row, open_sessions.get(str(row.get("bound_stream_id") or "")), _iso_now(),
@@ -5475,6 +5521,7 @@ class Server:
             options = dict(members_limit=msg.get("members_limit", 32), members_after=msg.get("members_after"),
                            goal_filter=msg.get("goal_id"), sessions_by_stream=open_sessions, questions_by_spec=questions)
             full = page_lane_detail(shown, projected, **options)
+            full["events_total"] = shown["events_total"]
             event_after = msg.get("events_after")
             if event_after is not None and (not isinstance(event_after, str) or not event_after):
                 raise ValueError("work_lane_events_after_invalid")
@@ -5931,28 +5978,45 @@ class Server:
         timing = RequestTiming()
         pages = events = wire_bytes = 0
         frame_s = 0.0
+        # Every success frame is labelled with the lifecycle the first page's
+        # snapshot read; each later page must read that same lifecycle.
+        lifecycle: tuple[Any, str] | None = None
+
+        async def read_page(query_limit):
+            nonlocal lifecycle
+            token = request_timing.set(timing)
+            try:
+                rows = await self.store.fetch_session_event_page(
+                    stream_id, before_daemon_seq=cursor, limit=query_limit, history=True,
+                    **({"generation": generation} if generation is not None else {}),
+                )
+            finally:
+                request_timing.reset(token)
+            if hasattr(rows, "session_generation"):
+                read = (rows.session_created_at, rows.session_generation)
+                if lifecycle is None:
+                    lifecycle = read
+                elif read != lifecycle:
+                    raise RuntimeError("request_stream_events session lifecycle changed")
+            return rows
 
         async def assemble(page, *, force_chunks):
             nonlocal frame_s
             started = _monotonic()
             try:
                 return await asyncio.to_thread(_assemble_event_frames, page, request_id=request_id,
-                                               stream_id=stream_id, force_chunks=force_chunks)
+                                               stream_id=stream_id, force_chunks=force_chunks,
+                                               session_generation=lifecycle[1] if lifecycle else None)
             finally:
                 frame_s += _monotonic() - started
 
         try:
+            if limit <= 0 or page_size <= 0:
+                await read_page(0)
             while remaining > 0 and page_size > 0:
                 quota = min(page_size, remaining)
                 query_limit = quota + (1 if remaining > quota else 0)
-                token = request_timing.set(timing)
-                try:
-                    rows = await self.store.fetch_session_event_page(
-                        stream_id, before_daemon_seq=cursor, limit=query_limit, history=True,
-                        **({"generation": generation} if generation is not None else {}),
-                    )
-                finally:
-                    request_timing.reset(token)
+                rows = await read_page(query_limit)
                 has_more = remaining > quota and len(rows) > quota
                 page = rows[-quota:] if has_more else rows[:quota]
                 if not page:

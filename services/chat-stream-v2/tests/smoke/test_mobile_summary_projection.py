@@ -8,6 +8,7 @@ from websockets.asyncio.client import connect
 
 from _shared import operator_auth
 from server import Server
+from main import assemble_server
 
 
 async def _receive(socket, kind):
@@ -49,6 +50,10 @@ def _without_activity(row):
     return {key: value for key, value in row.items() if key != "assistant_activity"}
 
 
+def _mobile_row(row):
+    return {key: value for key, value in row.items() if key not in {"assistant_activity", "summary_source_event"}}
+
+
 def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
     async def run():
         stream = "fixture:assistant"
@@ -58,6 +63,7 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
             "stream_id": stream, "host": "fixture", "session_name": "assistant", "title": "Résumé",
             "provider": "composite", "working": True, "working_label": "Waiting for assistant",
             "session_generation": "fixture-generation", "assistant_activity": activity,
+            "summary_source_event": {"daemon_seq": 12345678},
         }
         summary_row = {key: value for key, value in full_row.items() if key != "title"}
         working = {
@@ -68,7 +74,7 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         sessions = SimpleNamespace(
             list_open=lambda: [full_row], get=lambda stream_id: full_row if stream_id == stream else None,
         )
-        daemon = Server(port=0, local_host="fixture", sessions=sessions)
+        daemon = assemble_server(port=0, local_host="fixture", sessions=sessions)
         registry = operator_auth.OperatorCredentialRegistry(tmp_path / "credentials.json")
         registry.initialize()
         daemon.operator_credential_registry = registry
@@ -102,15 +108,19 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         # The desktop snapshot supplies ambient header data. Assert the entire
         # session row and both working-state entries against the fixture.
         snapshot = json.loads(frames["desktop"]["snapshot"])
+        assert snapshot["capabilities"]["summary_source_event"] is True
         for label, (_, mode, _) in subscriptions.items():
             row = full_row if mode == "full" else summary_row
             state, states = working, working_states
+            capabilities = snapshot["capabilities"]
             if label == "mobile":
-                row = _without_activity(row)
+                row = _mobile_row(row)
                 state = _without_activity(state)
                 states = {key: _without_activity(value) for key, value in states.items()}
+                capabilities = {key: value for key, value in capabilities.items() if key != "summary_source_event"}
             assert frames[label] == {
-                "snapshot": _compact_json({**snapshot, "events_mode": mode, "sessions": [row], "working_states": states}),
+                "snapshot": _compact_json({**snapshot, "capabilities": capabilities, "events_mode": mode,
+                                           "sessions": [row], "working_states": states}),
                 "session.inventory": _compact_json({**inventory, "sessions": [row]}),
                 "working.state": json.dumps(state),
             }, label

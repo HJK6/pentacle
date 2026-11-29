@@ -17,7 +17,9 @@ from agent_orch.config import Config
 import launch
 from machines import MachineConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from window_schedule import WindowSchedule, receipt_id
@@ -996,7 +998,7 @@ def test_schedule_generation_key_replays_once_and_rejects_changed_payload(tmp_pa
         tmux = IdempotencyTmux()
         spawnctl = ScheduleSpawnCtl(
             store,
-            Sessions(store, tmux=tmux, local_host="hosta"),
+            assemble_sessions(store, tmux=tmux, local_host="hosta"),
             tmux=tmux,
             machine=launch.local_machine(
                 "hosta", cwd="/tmp/public-local/workspace", claude_bin="/tmp/public-local/bin/claude",
@@ -1133,7 +1135,7 @@ def test_reserved_scheduler_actor_cannot_register_or_be_wire_trusted(
 
     store = Store(str(tmp_path / "reserved-actor.db"))
     store.start()
-    server = Server(store=store, sessions=FakeSessions(), local_host="hosta")
+    server = assemble_server(store=store, sessions=FakeSessions(), local_host="hosta")
     token_file = tmp_path / "system-token"
     token_file.write_text("tok")
     token_file.chmod(0o600)
@@ -1516,7 +1518,7 @@ def test_injective_receipts_exact_schema_handler_and_wire_service_auth_refusal(t
         }))
         assert columns["v2_operation_receipts"][:4] == ["receipt_id", "request_id", "phase", "surface"]
 
-        server = Server(store=store, sessions=sessions)
+        server = assemble_server(store=store, sessions=sessions)
         server.window_schedule = surface
         server.handlers.update(surface.wire_handlers())
         assert set(surface.wire_handlers()) <= set(server.handlers)

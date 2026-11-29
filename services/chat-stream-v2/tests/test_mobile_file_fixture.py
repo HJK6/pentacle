@@ -16,9 +16,10 @@ def test_preparer_uses_ready_receipts_and_real_publications(tmp_path):
     async def run():
         from store import Store
         from blobs import BlobStore
+        from main import assemble_blobs
         m=module();root=tmp_path/'new-fixture';result=await m.prepare(root)
         store=Store(str(root/'sessions.db'));store.start()
-        blobs=BlobStore(str(root/'blobs'),attachment_store=store);await blobs.start()
+        blobs=assemble_blobs(str(root/'blobs'),attachment_store=store);await blobs.start()
         try:
             assert await blobs.read_verified(result['present_sha256'])==m.BODY
             with pytest.raises(ValueError,match='blob_unknown'):

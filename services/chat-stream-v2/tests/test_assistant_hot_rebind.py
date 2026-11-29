@@ -51,6 +51,14 @@ async def _persist_recovery_claim(store, stream_id, qualified, provenance):
     await store.submit(write)
 
 
+async def record_handoff_proof(store, successor, predecessor):
+    """The proof a managed handoff records at successor open (store.open_session), for already-open seats."""
+    (sg, pg) = [(await store.fetch_session(*sid.split(":", 1)))["session_generation"] for sid in (successor, predecessor)]
+    await store.submit(lambda conn: (conn.execute(
+        "INSERT OR IGNORE INTO v2_assistant_direct_handoff_proofs VALUES(?,?,?,?,?)",
+        (successor, sg, predecessor, pg, "2026-01-01T00:00:00Z")), conn.commit()))
+
+
 @pytest.mark.parametrize("provenance", ["spawn_explicit", "drive_explicit", "handoff_inherited"])
 def test_hidden_same_stream_recovery_uses_qualified_provenance_and_replays(provenance):
     async def run():
@@ -233,18 +241,19 @@ def test_rebind_changes_next_route_but_old_final_keeps_dispatch_authority(tmp_pa
             )
             old = await _resolved(store, "old-input")
             assert old["route_target"] == A
+            await record_handoff_proof(store, B, A)
             first = await composite.rebind(
-                _request("move-a-b", 0, B), actor_stream_id=A,
+                _request("move-a-b", 0, B), actor_stream_id=B,
             )
             assert first["new_binding"]["stream_id"] == B
             assert first["new_binding"]["generation"] == b["session_generation"]
             assert (await composite.rebind(
-                _request("move-a-b", 0, B), actor_stream_id=A,
+                _request("move-a-b", 0, B), actor_stream_id=B,
             ))["duplicate"] is True
             with pytest.raises(ValueError, match="assistant_rebind_request_conflict"):
-                await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=B)
+                await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=A)
             assert (await composite.rebind(
-                _request("move-a-b", 1, B), actor_stream_id=A,
+                _request("move-a-b", 1, B), actor_stream_id=B,
             ))["duplicate"] is True
             await composite.accept_input(
                 {"text": "new", "request_id": "new-rpc", "optimistic_id": "new-input"},
@@ -288,7 +297,9 @@ def test_rebind_cas_conflict_audit_and_clear_after_predecessor_close():
             a, b, c = await _seat(store, A), await _seat(store, B), await _seat(store, C)
             composite = AssistantComposite(store, config=_config(a["session_generation"]))
             await composite.load_binding()
-            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=A)
+            await record_handoff_proof(store, B, A)
+            await record_handoff_proof(store, C, B)
+            await composite.rebind(_request("move-a-b", 0, B), actor_stream_id=B)
             with pytest.raises(ValueError, match="assistant_rebind_request_conflict"):
                 await composite.rebind(_request("move-a-b", 1, C), actor_stream_id=A)
             with pytest.raises(ValueError, match="assistant_rebind_stale_revision"):
@@ -297,11 +308,11 @@ def test_rebind_cas_conflict_audit_and_clear_after_predecessor_close():
                 await composite.rebind({
                     **_request("bad-generation", 1, C),
                     "target_generation": "retired-generation",
-                }, actor_stream_id=B)
+                }, actor_stream_id=C)
             await store.update_session("fixture-a", "visible", status="closed",
                                        closed_at="2026-09-27T00:00:00Z", pane_status="pane_dead")
             with pytest.raises(ValueError, match="assistant_rebind_clear_env_unusable"):
-                await composite.rebind(_request("clear-closed-env", 1, clear=True), actor_stream_id=B)
+                await composite.rebind(_request("clear-closed-env", 1, clear=True), actor_stream_id=C)
             with pytest.raises(ValueError, match="assistant_rebind_actor_closed"):
                 await composite.rebind(_request("closed-actor", 1, C), actor_stream_id=A)
             assert (await composite.binding())["stream_id"] == B
@@ -326,7 +337,8 @@ def test_hidden_live_front_desk_is_eligible_but_dead_pane_is_not():
         store = Store(":memory:")
         store.start()
         try:
-            a = await _seat(store, A)
+            a, _c = await _seat(store, A), await _seat(store, C)
+            await record_handoff_proof(store, C, A)
             hidden = await store.open_session(
                 "fixture-b", "visible", provider="codex", role="assistant",
                 visibility="hidden", pane_status="pane_alive",
@@ -336,9 +348,9 @@ def test_hidden_live_front_desk_is_eligible_but_dead_pane_is_not():
             await composite.load_binding()
             await store.update_session("fixture-b", "visible", pane_status="pane_dead")
             with pytest.raises(ValueError, match="assistant_rebind_target_closed"):
-                await composite.rebind(_request("hidden-dead", 0, B), actor_stream_id=A)
+                await composite.rebind(_request("hidden-dead", 0, B), actor_stream_id=C)
             await store.update_session("fixture-b", "visible", pane_status="pane_alive")
-            receipt = await composite.rebind(_request("hidden-live", 0, B), actor_stream_id=A)
+            receipt = await composite.rebind(_request("hidden-live", 0, B), actor_stream_id=C)
             assert receipt["new_binding"]["generation"] == hidden["session_generation"]
         finally:
             store.stop()
@@ -415,7 +427,8 @@ def test_predecessor_close_terminalizes_unanswered_old_dispatch():
                 operator_principal="operator:fixture",
             )
             route = await _resolved(store, "pending-input")
-            await composite.rebind(_request("move-before-close", 0, B), actor_stream_id=A)
+            await record_handoff_proof(store, B, A)
+            await composite.rebind(_request("move-before-close", 0, B), actor_stream_id=B)
             await store.update_session("fixture-a", "visible", status="closed",
                                        closed_at="2026-09-27T00:00:00Z", pane_status="pane_dead")
             await composite.target_closed(A, a["session_generation"])
@@ -459,7 +472,8 @@ def test_late_dispatch_receipt_cannot_revive_closed_target():
                 operator_principal="operator:fixture",
             )
             await asyncio.wait_for(dispatch_started.wait(), 2)
-            await composite.rebind(_request("move-while-dispatching", 0, B), actor_stream_id=A)
+            await record_handoff_proof(store, B, A)
+            await composite.rebind(_request("move-while-dispatching", 0, B), actor_stream_id=B)
             await store.update_session("fixture-a", "visible", status="closed",
                                        closed_at="2026-09-27T00:00:00Z", pane_status="pane_dead")
             await composite.target_closed(A, a["session_generation"])
@@ -502,8 +516,9 @@ def test_rebind_waits_for_in_progress_input_admission():
                 operator_principal="operator:fixture",
             ))
             await asyncio.wait_for(admission_started.wait(), 2)
+            await record_handoff_proof(store, B, A)
             rebind_task = asyncio.create_task(composite.rebind(
-                _request("move-during-admission", 0, B), actor_stream_id=A,
+                _request("move-during-admission", 0, B), actor_stream_id=B,
             ))
             await asyncio.sleep(0)
             assert not rebind_task.done()
@@ -615,9 +630,12 @@ def test_live_clear_returns_to_env_and_partial_durable_pair_fails_closed():
             assert initial["source"] == "env"
             assert (initial["effective_provider"], initial["effective_model"],
                     initial["effective_effort"]) == ("codex", "gpt-6-sol", "high")
-            await composite.rebind(_request("move-before-clear", 0, B), actor_stream_id=A)
+            await _seat(store, C)
+            await record_handoff_proof(store, B, A)
+            await record_handoff_proof(store, C, B)
+            await composite.rebind(_request("move-before-clear", 0, B), actor_stream_id=B)
             assert (await composite.binding())["source"] == "durable"
-            cleared = await composite.rebind(_request("clear-live-env", 1, clear=True), actor_stream_id=B)
+            cleared = await composite.rebind(_request("clear-live-env", 1, clear=True), actor_stream_id=C)
             assert cleared["new_binding"]["source"] == "env"
             assert cleared["new_binding"]["stream_id"] == A
             assert cleared["new_binding"]["revision"] == 2
@@ -626,6 +644,149 @@ def test_live_clear_returns_to_env_and_partial_durable_pair_fails_closed():
             ))
             with pytest.raises(ValueError, match="assistant_binding_corrupt"):
                 await composite.binding()
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def _move(request_id, revision, target, generation, **auth):
+    return {**_request(request_id, revision, target), "target_generation": generation,
+            **({"_auth_context": auth} if auth else {})}
+
+
+def test_bound_front_desk_cannot_rebind_or_clear_itself_but_may_undo_its_own_bind():
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        try:
+            a, c = await _seat(store, A), await _seat(store, C)
+            b = await _seat(store, B, handoff_from_stream_id=A)
+            composite = AssistantComposite(store, config=_config(a["session_generation"]))
+            await composite.load_binding()
+            refused = "assistant_rebind_unauthorized"
+            # The bound FD (env-bound A) can neither move nor clear its binding.
+            for msg in (_move("a-to-c", 0, C, c["session_generation"]),
+                        _move("a-to-a", 0, A, a["session_generation"]), _request("a-clear", 0, clear=True)):
+                with pytest.raises(ValueError, match=refused):
+                    await composite.rebind(msg, actor_stream_id=A)
+            # An ordinary verified seat and a stale FD generation are refused.
+            with pytest.raises(ValueError, match=refused):
+                await composite.rebind(_move("c-self", 0, C, c["session_generation"]), actor_stream_id=C)
+            with pytest.raises(ValueError, match="assistant_rebind_actor_generation_mismatch"):
+                await composite.rebind(_move("a-stale", 0, C, c["session_generation"], session_generation="old-gen"),
+                                       actor_stream_id=A)
+            # Managed handoff: the incoming successor binds itself with its proof.
+            moved = await composite.rebind(_move("b-handoff", 0, B, b["session_generation"]), actor_stream_id=B)
+            assert moved["new_binding"]["stream_id"] == B
+            # Now bound, B may not clear, move on, or undo to the wrong pair.
+            for msg in (_request("b-clear", 1, clear=True), _move("b-to-c", 1, C, c["session_generation"]),
+                        _move("b-to-a-stale", 1, A, "stale-generation")):
+                with pytest.raises(ValueError, match=refused):
+                    await composite.rebind(msg, actor_stream_id=B)
+            # The one exception: back to the exact pair it replaced (rollback).
+            undone = await composite.rebind(_move("b-undo", 1, A, a["session_generation"]), actor_stream_id=B)
+            assert (undone["new_binding"]["stream_id"], undone["new_binding"]["revision"]) == (A, 2)
+            # Rollback is one-shot: the row it wrote anchors no rollback by A.
+            with pytest.raises(ValueError, match=refused):
+                await composite.rebind(_move("a-redo", 2, B, b["session_generation"]), actor_stream_id=A)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_retired_front_desk_cannot_undo_or_clear():
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        try:
+            a = await _seat(store, A)
+            b = await _seat(store, B, handoff_from_stream_id=A)
+            composite = AssistantComposite(store, config=_config(a["session_generation"]))
+            await composite.load_binding()
+            await composite.rebind(_move("b-handoff", 0, B, b["session_generation"]), actor_stream_id=B)
+            # Emergency revoke retires B's generation and leaves the binding pinned to it
+            # (store_host_transfer.emergency_revoke); seed only that retirement row.
+            await store.submit(lambda conn: (conn.execute(
+                "INSERT INTO v2_host_transfer_retirements VALUES(?,?,?,?)",
+                (B, b["session_generation"], "fixture-revoke", 0.0)), conn.commit()))
+            for msg in (_move("retired-undo", 1, A, a["session_generation"]),
+                        _request("retired-clear", 1, clear=True)):
+                with pytest.raises(ValueError, match="assistant_rebind_unauthorized"):
+                    await composite.rebind(msg, actor_stream_id=B)
+            assert (await composite.binding())["stream_id"] == B
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("auth", [
+    {"operator_authenticated": True, "operator_principal": "operator:fixture"},
+    {"peer_loopback": True, "local_admin_verified": True},
+    {"service_authenticated": True, "service_actor": "service:fixture"},
+    {"scoped_principal": True, "scope_stream": CHAT, "credential_id": "fixture-scope"},
+    {"token_verified": True, "stream_id": C, "dot_principal": True},
+    {"token_verified": True, "stream_id": A},
+    {"token_verified": True, "stream_id": A, "operator_authenticated": True,
+     "operator_principal": "agent:" + A, "operator_authority_source": "stream_token"},
+], ids=["operator-connection", "local-admin", "service", "scoped", "dot", "fd-opt-in-unset", "fd-opt-in-set"])
+def test_rebind_verb_admits_no_principal_to_move_the_bound_front_desk(auth):
+    from main import assemble_server, assemble_sessions
+    from sessions import VerbError
+
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        server = None
+        try:
+            a, c = await _seat(store, A), await _seat(store, C)
+            composite = AssistantComposite(store, config=_config(a["session_generation"]))
+            await composite.load_binding()
+            server = assemble_server(host="127.0.0.1", port=0, store=store,
+                                     sessions=assemble_sessions(store, local_host="fixture-chat"),
+                                     local_host="fixture-chat")
+            server.assistant_composite = composite
+            context = {**auth, "session_generation": a["session_generation"]} if auth.get("stream_id") == A else auth
+            with pytest.raises(VerbError) as exc:
+                await server._on_assistant_rebind({**_move("principal", 0, C, c["session_generation"]),
+                                                   "_auth_context": context})
+            assert exc.value.code == "assistant_rebind_unauthorized"
+            assert (await composite.binding())["revision"] == 0
+        finally:
+            if server is not None:
+                await server.close()
+            store.stop()
+    asyncio.run(run())
+
+
+def test_rollback_reads_only_its_own_named_binding_history():
+    from v2_runtime import primary_assistant_name
+
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        try:
+            p, s, x = await _seat(store, A), await _seat(store, B), await _seat(store, C)
+            gen = {A: p["session_generation"], B: s["session_generation"], C: x["session_generation"]}
+            await record_handoff_proof(store, C, A)
+            await _persist_recovery_claim(store, C, [RECOVERY_SPEC], [{
+                "spec_id": RECOVERY_SPEC, "provenance": "spawn_explicit", "granting_principal": "operator",
+                "granted_at": "2026-01-01T00:00:00Z"}])
+            env = {primary_assistant_name(): {"stream_id": A, "generation": gen[A]},
+                   "secondary": {"stream_id": B, "generation": gen[B]}}
+
+            async def rebind(name, rid, revision, target):
+                return await store.rebind_assistant(
+                    env_binding=env[name], name=name, actor_stream_id=C, actor_generation=gen[C],
+                    target_stream_id=target, target_generation=gen[target], request_id=rid,
+                    expected_revision=revision, authorized_spec_ids=frozenset({RECOVERY_SPEC}))
+            # Both bindings reach the same (stream, generation, revision); the secondary row is newer.
+            await rebind(primary_assistant_name(), "primary-to-c", 0, C)
+            await rebind("secondary", "secondary-to-c", 0, C)
+            with pytest.raises(ValueError, match="assistant_rebind_unauthorized"):
+                await rebind(primary_assistant_name(), "primary-to-secondary-predecessor", 1, B)
+            undone = await rebind(primary_assistant_name(), "primary-undo", 1, A)
+            assert (undone["new_binding"]["stream_id"], undone["new_binding"]["revision"]) == (A, 2)
+            assert (await store.get_assistant_binding(env_binding=env["secondary"], name="secondary"))["stream_id"] == C
         finally:
             store.stop()
     asyncio.run(run())

@@ -12,7 +12,9 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from comms import Comms
 from ledger import Ledger
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 import household_due_reminders as tool
 
@@ -78,11 +80,11 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             async def push(**payload):
                 pushed.append(payload)
             composite.reply_push = push
-            sessions = Sessions(store, tmux=None, local_host=host)
+            sessions = assemble_sessions(store, tmux=None, local_host=host)
             sink = DeskSink(store, sessions)
             sessions.assistant.front_desk = composite
             await sessions.refresh()
-            server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=sink, ledger=Ledger(store, sessions, sink), local_host=host)
+            server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=sink, ledger=Ledger(store, sessions, sink), local_host=host)
             server.assistant_composite = composite
             port = await server.bind()
             # The real CLI authenticates only through these fixture seat token files.
@@ -105,8 +107,10 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             assert len(sink.calls) == 1
             # Rebind the real binding store without a model or credential provisioning.
             binding = await composite.binding()
-            await store.rebind_assistant(env_binding=composite._env_binding(), actor_stream_id=first,
-                actor_generation=seats[first]["session_generation"], target_stream_id=second,
+            from test_assistant_hot_rebind import record_handoff_proof
+            await record_handoff_proof(store, second, first)
+            await store.rebind_assistant(env_binding=composite._env_binding(), actor_stream_id=second,
+                actor_generation=seats[second]["session_generation"], target_stream_id=second,
                 target_generation=seats[second]["session_generation"], request_id="fixture-handoff",
                 expected_revision=binding["revision"], authorized_spec_ids=frozenset())
             await store.update_session(host, "desk-a", status="closed", pane_status="pane_dead")

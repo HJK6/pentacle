@@ -5,7 +5,9 @@ import asyncio
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -17,7 +19,7 @@ async def _fixture(monkeypatch):
     monkeypatch.delenv("PENTACLE_ASSISTANT_DAFF_ROLE", raising=False)
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, local_host=HOST)
+    sessions = assemble_sessions(store, local_host=HOST)
     old = await sessions.open(HOST, "old", provider="claude", role="lead", visibility="default", pane_status="pane_alive")
     holder = await sessions.open(HOST, "holder", provider="claude", role="lead", visibility="default", pane_status="pane_alive")
     await sessions.open(HOST, "ordinary", provider="claude", role="lead", visibility="default")
@@ -33,7 +35,7 @@ async def _fixture(monkeypatch):
                                           target_generation=holder["session_generation"])
     await composite.load_binding()
     await sessions.refresh()
-    server = Server(store=store, sessions=sessions, local_host=HOST)
+    server = assemble_server(store=store, sessions=sessions, local_host=HOST)
     server.assistant_composite = composite
     return store, sessions, server, holder
 

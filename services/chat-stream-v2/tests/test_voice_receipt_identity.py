@@ -7,6 +7,7 @@ import pytest
 
 from receipt_proof import verified_original_generation
 from server import Server
+from main import assemble_server
 from sessions import VerbError
 from test_send_receipt_late_proof import (BODY, BIRTH, CLAIM, GENERATION, TARGET,
                                         add_proof, read_receipt)
@@ -108,7 +109,7 @@ def test_voice_proof_does_not_bypass_target_access(tmp_path, monkeypatch):
         try:
             key, proof = voice_intent()
             from test_send_receipts import _VisibleSessions
-            server = Server(store=store, sessions=_VisibleSessions())
+            server = assemble_server(store=store, sessions=_VisibleSessions())
             async def forbidden(*args, **kwargs):
                 raise AssertionError("proof ran before target access")
             monkeypatch.setattr(store, "reconcile_send_receipt", forbidden)

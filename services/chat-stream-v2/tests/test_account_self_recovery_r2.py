@@ -919,12 +919,14 @@ class _AccountDesk:
         from assistant_composite import AssistantComposite, AssistantCompositeConfig
         from comms import Comms
         from server import Server
+        from main import assemble_server
         from sessions import Sessions
+        from main import assemble_sessions
         from spawnctl import SpawnCtl
         from test_tell_immediate_delivery import ScriptedClaude, IDLE_PLACEHOLDER
         self.store.start()
         self.tmux = ScriptedClaude(start=IDLE_PLACEHOLDER)
-        self.sessions = Sessions(self.store, tmux=self.tmux, local_host="localhost")
+        self.sessions = assemble_sessions(self.store, tmux=self.tmux, local_host="localhost")
         self.ctl = SpawnCtl(self.store, self.sessions, tmux=self.tmux)
         self.comms = Comms(self.store, self.sessions, self.ctl)
         self.account = binding(provider="claude", host="localhost")
@@ -937,7 +939,7 @@ class _AccountDesk:
         await self.composite.load_binding()
         await self.composite.ensure_projection()
         await self.sessions.refresh()
-        self.server = Server(store=self.store, sessions=self.sessions, comms=self.comms, local_host="localhost")
+        self.server = assemble_server(store=self.store, sessions=self.sessions, comms=self.comms, local_host="localhost")
         self.server.assistant_composites = {"briefdesk": self.composite}
         self.runtime = AccountRuntime(self.store, self.sessions, policy={"enabled": True})
         self.runtime.attach(self.server, self.ctl, self.comms)

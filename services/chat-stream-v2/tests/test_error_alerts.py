@@ -13,6 +13,7 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 import error_alerts
 from error_alerts import ErrorAlerts, evaluate
 from server import Server
+from main import assemble_server
 from store_voice_operations import iso
 from notification_answer_fixture import fixture
 
@@ -28,7 +29,7 @@ async def subject(tmp_path, monkeypatch):
         sessions,
         store,
     ):
-        server = Server(
+        server = assemble_server(
             store=store, sessions=sessions, comms=comms, local_host="fixture"
         )
         server.notify = notify

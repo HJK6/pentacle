@@ -265,6 +265,7 @@ def test_daemon_spec_walk_does_not_block_loop_behind_cold_capture(tmp_path, monk
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'chat-stream-v2'))
     from server import Server
+    from main import assemble_server
 
     spec_id = 'spec_fixture__one'
     document(tmp_path)
@@ -292,7 +293,7 @@ def test_daemon_spec_walk_does_not_block_loop_behind_cold_capture(tmp_path, monk
         store = SimpleNamespace(submit=AsyncMock(return_value=None), get_work_lane=AsyncMock(return_value={
             'lane': {'version': 1, 'members': []}, 'members': [],
         }))
-        server = Server(store=store)
+        server = assemble_server(store=store)
         server.work_lanes = SimpleNamespace(specs=subject)
         server.assistant_composite = SimpleNamespace(is_stream=lambda _: True, operation=AsyncMock(
             return_value={'type': 'assistant.operation.ok'}))

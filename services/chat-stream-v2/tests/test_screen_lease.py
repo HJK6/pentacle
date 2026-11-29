@@ -237,12 +237,13 @@ def test_close_is_atomic_and_generation_safe(kind):
 def test_public_remote_dispatch_and_notice_delivery():
     import json
     from server import Server
+    from main import assemble_server
 
     class Remote:
         remote_address = ("192.0.2.1", 12345)
 
     async def check(r, lease, call):
-        server = Server(
+        server = assemble_server(
             store=r.store, sessions=r.h.sessions, comms=r.h.comms, local_host=HOST
         )
         server.handlers.update(lease.wire_handlers())
@@ -297,6 +298,7 @@ def test_lease_notices_bypass_configured_desk_digest_but_wire_markers_do_not(kin
     import json
     from assistant_composite import AssistantComposite, AssistantCompositeConfig
     from server import Server
+    from main import assemble_server
 
     async def check(r, lease, call):
         generation = r.h.sessions.get(DESK)["session_generation"]
@@ -349,7 +351,7 @@ def test_lease_notices_bypass_configured_desk_digest_but_wire_markers_do_not(kin
             if row["notice_id"] == rows[0]["notice_id"]
         )
         assert current["terminal_reason"] != "persisted_suppressed"
-        server = Server(
+        server = assemble_server(
             store=r.store, sessions=r.h.sessions, comms=r.h.comms, local_host=HOST
         )
         forged = await server._dispatch(

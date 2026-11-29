@@ -8,6 +8,7 @@ import pytest
 
 from _shared.operator_auth import ConnectionTrust
 from server import Server
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION
 
 
@@ -19,7 +20,7 @@ class Peer:
 @pytest.mark.parametrize("verb", ["spawn", "send", "tell", "spawn_freeze", "spawn_unfreeze", "grant_token", "list_sessions", "request_stream_events"])
 def test_remote_unauthenticated_rpc_never_reaches_handler(verb):
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         calls = []
         async def handler(msg):
             calls.append(msg)
@@ -37,7 +38,7 @@ def test_remote_unauthenticated_rpc_never_reaches_handler(verb):
 @pytest.mark.parametrize("address", ["127.0.0.1", "::1", "::ffff:127.0.0.1"])
 def test_actual_loopback_keeps_local_cli_bootstrap(address):
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         async def handler(msg):
             return {"type": "spawn.ok"}
         daemon.handlers["spawn"] = handler
@@ -49,7 +50,7 @@ def test_actual_loopback_keeps_local_cli_bootstrap(address):
 @pytest.mark.parametrize("verb", ["grant_token", "spawn_freeze", "spawn_unfreeze"])
 def test_loopback_requires_privileged_proof_before_handler(address, verb):
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         calls = []
         async def handler(msg):
             calls.append(msg)
@@ -67,7 +68,7 @@ def test_loopback_requires_privileged_proof_before_handler(address, verb):
 
 def test_unknown_peer_is_not_local_bootstrap():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         reply = await daemon._dispatch('{"type":"spawn_freeze"}', websocket=Peer(None))
         assert reply[0]["error_code"] == "authentication_required"
     asyncio.run(run())
@@ -75,7 +76,7 @@ def test_unknown_peer_is_not_local_bootstrap():
 
 def test_remote_hello_without_proof_has_no_snapshot_or_subscription():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         peer = Peer()
         reply = await daemon._dispatch('{"type":"hello","client":"pentacle"}', websocket=peer)
         assert reply == [{"type": "hello.error", "error_code": "authentication_required"}]
@@ -85,7 +86,7 @@ def test_remote_hello_without_proof_has_no_snapshot_or_subscription():
 
 def test_authenticated_operator_can_invoke_protected_rpc():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         peer = Peer()
         daemon._connection_trust[peer] = ConnectionTrust(
             transport="v2", client_kind="pentacle", operator_trusted=True,
@@ -116,7 +117,7 @@ def test_strict_default_seat_token_authenticates_but_grants_no_operator_authorit
     async def run():
         token = "synthetic-seat-token"
         store, state = _seat_store(token)
-        daemon = Server(store=store)
+        daemon = assemble_server(store=store)
         peer = Peer()
         async def handler(msg):
             assert msg["_auth_context"]["stream_id"] == "local:seat"
@@ -142,7 +143,7 @@ def test_opted_in_seat_token_is_revalidated_and_grants_operator_authority():
     async def run():
         token = "synthetic-seat-token"
         store, state = _seat_store(token)
-        daemon = Server(store=store, seat_operator_authority=True)
+        daemon = assemble_server(store=store, seat_operator_authority=True)
         peer = Peer()
         async def handler(msg):
             assert msg["_auth_context"]["stream_id"] == "local:seat"
@@ -173,7 +174,7 @@ def test_dot_principal_never_gains_operator_authority_even_when_opted_in():
             "stream_id": "local:dot", "status": "open",
             "token_hash_version": STREAM_TOKEN_HASH_VERSION,
         })
-        daemon = Server(
+        daemon = assemble_server(
             store=store, seat_operator_authority=True,
             dot_principal_stream_ids=["local:dot"],
         )
@@ -201,7 +202,7 @@ def test_dot_principal_denied_operator_authority_on_loopback_even_when_opted_in(
             "stream_id": "local:dot", "status": "open",
             "token_hash_version": STREAM_TOKEN_HASH_VERSION,
         })
-        daemon = Server(
+        daemon = assemble_server(
             store=store, seat_operator_authority=True,
             dot_principal_stream_ids=["local:dot"],
         )
@@ -225,7 +226,7 @@ def test_wire_hello_authentication_finishes_before_back_to_back_rpc(monkeypatch)
         token = "synthetic-wire-seat-token"
         await store.open_session("local", "seat")
         await store.grant_stream_token("local", "seat", hashlib.sha256(token.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION)
-        daemon = Server(port=0, store=store)
+        daemon = assemble_server(port=0, store=store)
         # Treat the test transport as remote; address classification itself is
         # covered above. Authentication, real sockets and store remain real.
         monkeypatch.setattr(daemon, "_is_loopback_client", lambda peer: False)
@@ -274,7 +275,7 @@ def test_fixed_system_producer_rpc_does_not_gain_inventory_or_admin_privilege(mo
     token_file.chmod(0o600)
     monkeypatch.setenv("PENTACLE_SYSTEM_PRODUCER_STREAM_TOKEN_FILE", str(token_file))
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         peer = Peer()
         hello = {"type": "hello", "from_stream_id": "altum-bot-cd",
                  "stream_token": "synthetic-system-token", "subscribe": {"mode": "rpc", "snapshot": False}}

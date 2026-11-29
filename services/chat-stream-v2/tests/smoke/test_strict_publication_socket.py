@@ -10,6 +10,7 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from codex_rollout_norm import normalize_codex_rollout_record
 from notification_answer_fixture import fixture
 from server import Server
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION
 from test_front_desk_digest import _production_dispatcher
 from v2_runtime import iso_now
@@ -30,7 +31,7 @@ def test_socket_missing_reply_notice_and_copied_ack(tmp_path):
                 dispatch=_production_dispatcher(comms))
             comms.front_desk_digest = queue.front_desk_digest = composite.front_desk_digest
             comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
-            server = Server(host='127.0.0.1', port=0, store=store, sessions=sessions,
+            server = assemble_server(host='127.0.0.1', port=0, store=store, sessions=sessions,
                             comms=comms, local_host='fixture-host')
             server.assistant_composite = composite
             await composite.ensure_projection()
@@ -127,7 +128,7 @@ def test_socket_new_note_types_publish_like_result(tmp_path):
                 enabled=True, name='assistant', stream_id=chat, direct_primary_stream_id=target,
                 direct_primary_generation=generation, strict_publication_default=True),
                 dispatch=_production_dispatcher(comms))
-            server = Server(host='127.0.0.1', port=0, store=store, sessions=sessions,
+            server = assemble_server(host='127.0.0.1', port=0, store=store, sessions=sessions,
                             comms=comms, local_host='fixture-host')
             server.assistant_composite = composite
             await composite.ensure_projection()

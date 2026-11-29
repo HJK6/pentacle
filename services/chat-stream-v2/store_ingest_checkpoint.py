@@ -19,13 +19,18 @@ class IngestCheckpointStoreMixin:
                              "AND json_extract(position_json,'$.generation')=?", (stream_id, generation))
         await self.submit(invalidate)
 
-    async def load_ingest_position(self, stream_id):
+    async def load_ingest_position(self, stream_id, lifecycle=None):
+        """With `lifecycle`, a missing row says whether events are already durable for it."""
         def load(conn):
             size = conn.execute("SELECT length(CAST(position_json AS BLOB)) + "
                                 "length(CAST(provenance_json AS BLOB)) + length(CAST(routing_json AS BLOB)) "
                                 "FROM v2_ingest_positions WHERE stream_id=?", (stream_id,)).fetchone()
             if size is None:
-                return None
+                if lifecycle is None:
+                    return None
+                prior = conn.execute("SELECT 1 FROM session_event_tail WHERE stream_id=? "
+                                     "AND session_created_at=? LIMIT 1", (stream_id, lifecycle)).fetchone()
+                return {"invalid": "missing", "prior_events": prior is not None}
             if size[0] is None or size[0] > MAX_RECORD_BYTES:
                 return {"invalid": "state_too_large"}
             row = conn.execute("SELECT position_json,provenance_json,routing_json "

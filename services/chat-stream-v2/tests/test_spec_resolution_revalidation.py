@@ -7,6 +7,7 @@ import pytest
 from store import Store, SpecInputsUnavailable, spec_binding_source
 from store_qa import QaError
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from uiverbs import UIVerbs
 from spawnctl import SpawnCtl
 from _shared.specs_service import SpecsSubsystem
@@ -281,7 +282,7 @@ async def test_attach_retries_provenance_mutation_and_keeps_concurrent_binding(t
         return original(admission=admission)
     monkeypatch.setattr(subject, '_strict_capture', capture)
     try:
-        sessions = Sessions(store, local_host='fixture')
+        sessions = assemble_sessions(store, local_host='fixture')
         await sessions.open('fixture', 'lead', spec_id='spec_fixture__one')
         verbs = UIVerbs(store, sessions, SpawnCtl(store, sessions, tmux=object(), specs=subject), specs=subject)
         task = asyncio.create_task(verbs.session_spec_update({'action':'attach', 'host':'fixture', 'session_name':'lead', 'spec_id':'fixture__two'}))

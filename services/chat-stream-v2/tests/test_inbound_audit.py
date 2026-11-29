@@ -9,7 +9,9 @@ from pathlib import Path
 from comms import Comms  # noqa: E402
 from ledger import Ledger  # noqa: E402
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -42,12 +44,12 @@ async def _state() -> tuple[Store, EchoTmux, Comms, Server]:
     store = Store(":memory:")
     store.start()
     tmux = EchoTmux()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     spawnctl = SpawnCtl(store, sessions, tmux=tmux)
     comms = Comms(store, sessions, spawnctl)
     await sessions.open(HOST, "recipient", provider="stub")
     ledger = Ledger(store, sessions=sessions, comms=comms)
-    server = Server(
+    server = assemble_server(
         store=store,
         sessions=sessions,
         spawnctl=spawnctl,

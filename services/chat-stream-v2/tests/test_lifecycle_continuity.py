@@ -8,7 +8,9 @@ import json
 import pytest
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_lifecycle_authority import IdleTmux
@@ -30,9 +32,9 @@ async def environment():
     store = Store(":memory:")
     store.start()
     tmux = Panes()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
-    server = Server(store=store, sessions=sessions, spawnctl=ctl, local_host=HOST)
+    server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host=HOST)
     async def opened(name, host=HOST, **fields):
         tmux.live.add(name)
         return await sessions.open(host, name, **fields)

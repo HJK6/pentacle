@@ -9,6 +9,7 @@ from agent_orch.cli import _initial_prompt_payload
 from claude_jsonl_norm import normalize_claude_jsonl_records
 from codex_rollout_norm import normalize_codex_rollout_records
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from submission_events import DurableUserEventProof, EventWatermark
@@ -60,7 +61,7 @@ def test_cli_composed_prompt_through_actual_spawn_wire(provider, native, large, 
             self.data = data
     stage = Stage()
     store = Store(':memory:')
-    ctl = SpawnCtl(store, Sessions(store, tmux=stage, local_host='hosta'), tmux=stage)
+    ctl = SpawnCtl(store, assemble_sessions(store, tmux=stage, local_host='hosta'), tmux=stage)
     # Exercise the three delivery wires with the actual staging helper.
     old = tmux_transport.INITIAL_PROMPT_STAGE_THRESHOLD_BYTES
     tmux_transport.INITIAL_PROMPT_STAGE_THRESHOLD_BYTES = 100 if large else 10000
@@ -264,7 +265,7 @@ def test_spawn_admission_delivers_composed_cli_bytes(provider, native, large, mo
             async def kill_session(self, name):
                 self.alive.discard(name)
         tmux = Transport()
-        sessions = Sessions(store, tmux=tmux, local_host='hosta')
+        sessions = assemble_sessions(store, tmux=tmux, local_host='hosta')
         ctl = SpawnCtl(store, sessions, tmux=tmux)
         async def resolve(msg, host, name):
             tmux.native_path = msg.get('_native_initial_prompt_path')

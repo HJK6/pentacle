@@ -18,6 +18,7 @@ from pathlib import Path
 
 from comms import Comms  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 HOST = "h"
@@ -32,7 +33,7 @@ async def _seed(store: Store, name: str, *, handoff_from: str | None = None, clo
 async def _comms(seed) -> Comms:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=None, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=None, local_host=HOST)
     await seed(store)
     await sessions.refresh()
     return Comms(store, sessions, spawnctl=None), store

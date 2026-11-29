@@ -127,7 +127,9 @@ def test_structured_wire_fixture_matches_both_surfaces():
 def test_real_index_show_and_material_journal(tmp_path, monkeypatch):
     from _shared.specs_service import SpecsSubsystem
     from sessions import Sessions
+    from main import assemble_sessions
     from server import Server
+    from main import assemble_server
     from work_lanes_projection import WorkLanesInventory
     root = tmp_path / "memory"
     folder = root / "work/in_progress/demo__detail"
@@ -143,9 +145,9 @@ def test_real_index_show_and_material_journal(tmp_path, monkeypatch):
         stored = (await env.adopt(state="paused", owner="operator", members=[SPEC]))["lane"]
         now = max(path.stat().st_mtime, folder.joinpath("summary.md").stat().st_mtime) + 10
         await env.store.reconcile_work_observations(scanner.scan_work_observations(now=now), settle_s=0, sweep=True)
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         operator = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         shown = await server._on_work_lanes_show({"lane_id": stored["lane_id"], "_auth_context": operator})

@@ -7,6 +7,7 @@ import pytest
 import launch
 import spawnctl as spawnctl_mod
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from submission_events import (
@@ -152,7 +153,7 @@ def _spawn(
         try:
             ctl = SpawnCtl(
                 store,
-                Sessions(store, tmux=tmux, local_host=HOST),
+                assemble_sessions(store, tmux=tmux, local_host=HOST),
                 tmux=tmux,
                 hosts=NoHostCommands(tmux),
                 submission_proof=proof,
@@ -241,7 +242,7 @@ def test_wrong_nonce_pane_not_ready() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             ctl._resolve_launch = _resolved_codex
             ctl._pane_started_at = lambda *_args, **_kwargs: asyncio.sleep(0, result="")
             with pytest.raises(VerbError) as exc:

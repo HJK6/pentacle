@@ -13,7 +13,9 @@ from websockets.asyncio.client import connect
 import local_admin
 from _shared import operator_auth
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from uiverbs import UIVerbs
@@ -26,9 +28,9 @@ async def scratch_daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(local_admin.verify, "__defaults__", (token_path,))
     store = Store(str(tmp_path / "daemon.sqlite"))
     store.start()
-    sessions = Sessions(store, local_host="fixture-host")
+    sessions = assemble_sessions(store, local_host="fixture-host")
     ctl = SpawnCtl(store, sessions)
-    daemon = Server(port=0, store=store, sessions=sessions, spawnctl=ctl,
+    daemon = assemble_server(port=0, store=store, sessions=sessions, spawnctl=ctl,
                     local_host="fixture-host", seat_operator_authority=False)
     daemon.handlers.update(UIVerbs(store, sessions, ctl).wire_handlers())
     daemon.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operator-credentials.json")

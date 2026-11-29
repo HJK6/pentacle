@@ -16,6 +16,7 @@ import pytest
 import spawnctl as spawnctl_mod  # noqa: E402
 import tmux_transport  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 from submission_events import DurableUserEventProof, EventProof, EventWatermark  # noqa: E402
@@ -88,7 +89,7 @@ def _settle(event_present: bool, monkeypatch: pytest.MonkeyPatch) -> tuple[str, 
         db.start()
         try:
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="$ ")
-            sessions = Sessions(db, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(db, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(db, sessions, tmux=tmux, submission_proof=FencedProof(event_present=event_present))
             return await ctl._settle_adoption(HOST, NAME, BRIEF, tmux, delivery_receipt=dict(UNREACHABLE))
         finally:
@@ -121,7 +122,7 @@ def test_spawn_with_unreachable_watermark_confirms_from_fenced_event(
         store.start()
         try:
             tmux = ClaudeReadyTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux, submission_proof=FencedProof(event_present=True))
             await store.reserve_stream_id(
                 HOST, NAME, ttl_s=600, request_id="r-wm", nonce="n-wm", owner_instance_id="inst",
@@ -168,7 +169,7 @@ def _settle_real(monkeypatch, events):
                 await db.append_session_event(stream, {"stream_id": stream, "kind": kind, "text": text,
                                                        "timestamp": "2026-10-02T00:00:00Z"}, identity=f"c{i}", limit=500)
             tmux = AdoptTmux(alive=True, pane_pid=DEAD_PID, screen="$ ")
-            sessions = Sessions(db, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(db, tmux=tmux, local_host="localhost")
             ctl = SpawnCtl(db, sessions, tmux=tmux, submission_proof=DurableUserEventProof(db, local_host="localhost"))
             return await ctl._settle_adoption("localhost", NAME, BRIEF, tmux, delivery_receipt=dict(UNREACHABLE))
         finally:

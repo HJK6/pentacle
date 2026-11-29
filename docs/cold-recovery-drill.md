@@ -46,9 +46,10 @@ only their supported metadata; lane state and membership are checked through RPC
 Empty captured report/lane tuples receive separately labelled copy-only controls.
 
 The fixture sequence replaces the current holder's token hash only in the
-working copy, rebinds as that holder, then publishes as the new holder using
-`publish:<dispatch_id>`. Different-seat and stale credentials must fail without a
-binding mutation. One input uses a disposable auth-v2 operator credential through
+working copy. The holder's own rebind, a different seat without a handoff proof
+and a stale credential must fail without a binding mutation. The drill seat, opened
+as the holder's handoff successor, then rebinds with its proof and publishes as the
+new holder using `publish:<dispatch_id>`. One input uses a disposable auth-v2 operator credential through
 public `send`; an identical publish retry must produce exactly one final reply.
 A real Store/server restart and new authenticated connection repeat the reads.
 

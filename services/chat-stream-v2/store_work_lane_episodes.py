@@ -83,27 +83,29 @@ class LaneEpisodeSink(Protocol):
         ...
 
 
-def resolved_route_dispatch_map(conn) -> dict[tuple[str, str], set[str]]:
-    """``(stream_id, lane_id) -> {dispatch_id}`` for every resolved route, in two
-    table scans for the whole pass instead of one correlated scan per lane.
+def resolved_route_dispatch_map(conn, lane_ids) -> dict[tuple[str, str], set[str]]:
+    """``(stream_id, lane_id) -> {dispatch_id}`` for the resolved routes of the
+    named lanes, in two indexed lookups for the whole pass instead of one
+    correlated scan per lane.
 
     Identical association to ``lead_reported_done_conn``'s per-lane predicate:
-    a resolved route whose ``route_json`` names the lane, or whose dispatch is
-    bound to the lane by a ``lane.admit`` receipt. Verified to produce equal
-    dispatch-id sets for every lane against the per-lane statement (prototype
-    db/scripts/plans2.py, ``current == proto`` for all sampled lanes)."""
+    a resolved route whose ``route_json`` names the lane (the partial index
+    ``idx_v2_assistant_composite_routes_lane``), or whose dispatch is bound to
+    the lane by a ``lane.admit`` receipt. A malformed ``route_json`` names no lane."""
+    ids = list(dict.fromkeys(lane_ids))
+    marks = ",".join("?" for _ in ids)
     once: dict[tuple[str, str], set[str]] = {}
     for row in conn.execute(
         "SELECT r.stream_id, r.dispatch_id, "
         "json_extract(COALESCE(NULLIF(r.route_json,''),'{}'),'$.lane_id') AS lane_id "
-        "FROM v2_assistant_composite_routes AS r WHERE r.routing_state='resolved'"):
-        if row["lane_id"] is not None:
-            once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
+        "FROM v2_assistant_composite_routes AS r WHERE r.routing_state='resolved' AND json_valid(r.route_json, 2) "
+        f"AND json_extract(COALESCE(NULLIF(r.route_json,''),'{{}}'),'$.lane_id') IN ({marks})", ids):
+        once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
     for row in conn.execute(
         "SELECT o.stream_id, o.dispatch_id, o.lane_id FROM v2_assistant_composite_operations AS o "
         "JOIN v2_assistant_composite_routes AS r ON r.stream_id=o.stream_id "
         "AND r.dispatch_id=o.dispatch_id AND r.routing_state='resolved' "
-        "WHERE o.operation='lane.admit'"):
+        f"WHERE o.operation='lane.admit' AND o.lane_id IN ({marks})", ids):
         once.setdefault((row["stream_id"], row["lane_id"]), set()).add(row["dispatch_id"])
     return once
 
