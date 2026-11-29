@@ -45,13 +45,20 @@ async def live_receipt(store) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stamped_queued_event_proves_the_send(store):
+async def test_queued_event_through_ingest_stamping_proves_the_send(store):
     await live_receipt(store)
-    stamped = await store.stamp_event_with_send_receipt(queued_event())
-    # Ingest swaps the text for the receipt's display text and keeps the
-    # digest of the full enveloped wire it saw.
-    assert stamped["text"] == BODY and "provider_text_digest" in stamped
-    assert Comms._tail_event_matches_submission(stamped, STREAM, WIRE) is True
+    # The receipt digests the stripped wire (store.py append_send_receipt), so
+    # the enveloped queued text is left unstamped: the shape seen live.
+    event = await store.stamp_event_with_send_receipt(queued_event())
+    assert event["text"] == WIRE and "provider_text_digest" not in event
+    assert Comms._tail_event_matches_submission(event, STREAM, WIRE) is True
+
+
+def test_digest_of_the_enveloped_wire_proves_the_send():
+    from submission_events import provider_text_digest
+    event = {"kind": "USER", "stream_id": STREAM, "text": BODY,
+             "provider_text_digest": provider_text_digest(WIRE), "raw": {}}
+    assert Comms._tail_event_matches_submission(event, STREAM, WIRE) is True
 
 
 @pytest.mark.asyncio

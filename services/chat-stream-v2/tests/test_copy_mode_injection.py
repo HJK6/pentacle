@@ -126,25 +126,6 @@ def test_tmux_enter_cancels_copy_mode_before_submitting() -> None:
     assert commands == ["display-message", "send-keys", "display-message", "send-keys"]
 
 
-class ClaudeDraftTmux:
-    def __init__(self) -> None:
-        self.pastes: list[str] = []
-        self.enters = 0
-        self.screen = f"⏵⏵ bypass permissions on\n❯ {BODY}"
-
-    async def capture(self, _name: str) -> str:
-        return self.screen
-
-    async def paste(self, _name: str, text: str) -> None:
-        self.pastes.append(text)
-
-    async def send_enter(self, _name: str) -> None:
-        self.enters += 1
-
-    async def run(self, *_args: str, **_kwargs: object) -> tuple[int, str]:
-        return 0, ""
-
-
 class CopyModeClaudeTmux(Tmux):
     def __init__(self, *, cancel_succeeds: bool = True) -> None:
         super().__init__()
@@ -207,29 +188,5 @@ def test_send_reports_pane_mode_after_attempting_submission(tmp_path) -> None:
         assert result["reason"] == "pane_in_mode"
         assert result["attempts"] == 1
         assert tmux.paste_buffers == 1
-    finally:
-        store.stop()
-
-
-def test_claude_active_draft_redelivery_is_enter_only_and_reports_reason(
-    tmp_path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
-    tmux = ClaudeDraftTmux()
-    store = Store(":memory:")
-    store.start()
-    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
-    comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux), attachment_root=tmp_path)
-    try:
-        async def go() -> dict[str, object]:
-            await sessions.open(HOST, NAME, provider="claude")
-            return await comms.send({"stream_id": f"{HOST}:{NAME}", "message": BODY})
-
-        result = asyncio.run(go())
-        assert result["delivery"] == "not_landed"
-        assert result["reason"] == "active_draft"
-        assert tmux.pastes == [BODY]
-        assert tmux.enters == 1
     finally:
         store.stop()

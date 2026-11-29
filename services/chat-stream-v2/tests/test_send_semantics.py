@@ -821,37 +821,11 @@ def test_stale_history_does_not_confirm_identical_active_draft(
     try:
         _run(sessions.open(HOST, NAME, provider="codex"))
         result = _run(comms.send({"stream_id": f"{HOST}:{NAME}", "message": "repeat"}))
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "active_draft"
-        assert result["attempts"] == 2
+        assert result["attempts"] == 1
         assert tmux.pastes == ["repeat"]
-        assert tmux.enters == 1
-    finally:
-        store.stop()
-
-
-def test_enter_retry_never_repastes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import comms
-
-    monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
-
-    async def go() -> tuple[dict, FakeTmux, Store]:
-        tmux = FakeTmux(submit_on_paste=False, submit_on_retry=True)
-        tmux.screen = "⏵⏵ bypass permissions on\n❯ retry me"
-        comms_obj, store, sessions = _new_comms(tmux, tmp_path)
-        await _open(comms_obj, sessions)
-        result = await comms_obj.send({"stream_id": f"{HOST}:{NAME}", "message": "retry me"})
-        return result, tmux, store
-
-    result, tmux, store = _run(go())
-    try:
-        assert result["delivery"] == "landed"
-        assert result["submission_confirmed"] is True
-        assert result["attempt"] == 2
-        assert tmux.pastes == ["retry me"]
-        assert tmux.enters == 1
+        assert tmux.enters == 0
     finally:
         store.stop()
 
@@ -877,7 +851,8 @@ def test_unexpected_injection_failure_stays_durably_pending(tmp_path: Path) -> N
         store.stop()
 
 
-def test_unconfirmed_never_landed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unconfirmed_send_stays_pending_without_an_enter_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """S2: no draft check and no Enter-only retry; an unproven paste is pending."""
     import comms
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
@@ -896,12 +871,12 @@ def test_unconfirmed_never_landed(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     result, tmux, store = _run(go())
     try:
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "active_draft"
-        assert result["attempts"] == 2
+        assert result["reason"] == "submit_unconfirmed"
+        assert result["attempts"] == 1
         assert tmux.pastes == ["never landed"]
-        assert tmux.enters == 1
+        assert tmux.enters == 0
     finally:
         store.stop()
 
@@ -955,14 +930,12 @@ def test_claude_native_queue_is_committed_pending_not_failed(
         store.stop()
 
 
-def test_claude_active_draft_still_not_landed(
+def test_claude_active_draft_is_pending_and_not_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Guard against over-broadening the queue fix: a claude brief left UNSUBMITTED in the
-    active draft box (genuinely not committed to the target) still classifies not_landed
-    with reason active_draft, so a truly-undelivered send still fails with retry.
-    spec_pentacle__mobile_send_status_reconcile_2026_09 (bug_ref: send-status-reconcile).
-    """
+    """S2: a claude brief still in the draft box is not inspected or re-entered; the
+    paste's own Enter is the only submission, so the send answers pending (the S3
+    sweep ends a receipt that can no longer be delivered)."""
     import comms
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
@@ -981,28 +954,24 @@ def test_claude_active_draft_still_not_landed(
 
     result, tmux, store = _run(go())
     try:
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "active_draft"
+        assert result["reason"] == "submit_unconfirmed"
+        assert tmux.enters == 0
         projected = asyncio.run(
             store.get_send_receipt(f"{HOST}:{NAME}", "send-claude-active-draft")
         )
-        assert projected is not None and projected["state"] == "not_landed"
+        assert projected is not None and projected["state"] == "accepted"
     finally:
         store.stop()
 
 
-def test_claude_no_live_composer_is_not_landed_not_silently_committed(
+def test_claude_dead_pane_send_is_pending_until_the_seat_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Positive-evidence gate: when the brief has left the composer but the pane is
-    NOT a live claude composer (no ❯ caret — a stale/dead or non-provider pane), the
-    send is a genuine non-delivery and must classify not_landed (reason
-    no_claude_composer), never a silent committed_pending_proof. Absence of an active
-    draft alone is not proof of commit.
-    spec_pentacle__mobile_send_status_reconcile_2026_09 (bug_ref: send-status-reconcile),
-    QA finding: false-positive commit branch.
-    """
+    """S2 removes the no_claude_composer commit-mode gate: a paste into a pane with no
+    live composer answers committed_pending_proof, and the S3 sweep ends it as not
+    delivered once the seat closes (0 no_claude_composer outcomes since Nov 13)."""
     import comms
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
@@ -1023,13 +992,13 @@ def test_claude_no_live_composer_is_not_landed_not_silently_committed(
 
     result, tmux, store = _run(go())
     try:
-        assert result["delivery"] == "not_landed"
+        assert result["delivery"] == "committed_pending_proof"
         assert result["submission_confirmed"] is False
-        assert result["reason"] == "no_claude_composer"
+        assert result["reason"] == "submit_unconfirmed"
         projected = asyncio.run(
             store.get_send_receipt(f"{HOST}:{NAME}", "send-claude-no-composer")
         )
-        assert projected is not None and projected["state"] == "not_landed"
+        assert projected is not None and projected["state"] == "accepted"
     finally:
         store.stop()
 
