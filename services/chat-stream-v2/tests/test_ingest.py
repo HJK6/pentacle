@@ -38,8 +38,9 @@ def _open_store() -> Store:
     return store
 
 
+@pytest.mark.parametrize("cap", [1000, 1], ids=["all_ops", "one_op"])
 @pytest.mark.parametrize("slow", [True, False], ids=["slow", "fast"])
-def test_ingest_slow_pass_accounts_for_real_replay(tmp_path, monkeypatch, caplog, slow):
+def test_ingest_slow_pass_accounts_for_real_replay(tmp_path, monkeypatch, caplog, slow, cap):
     """Component evidence for the local ingest, writer and slow-pass log."""
     ticks = itertools.count()
     delay_s = 0
@@ -60,6 +61,7 @@ def test_ingest_slow_pass_accounts_for_real_replay(tmp_path, monkeypatch, caplog
     store_clock.monotonic = clock
     monkeypatch.setattr(store_module, "time", store_clock)
     monkeypatch.setattr(ingest_module, "_read_bound_span", read_with_simulated_delay)
+    monkeypatch.setattr(ingest_module, "WRITER_OPS_LOGGED", cap, raising=False)
     caplog.set_level(logging.INFO, logger="chat_streamd_v2.ingest")
     message = "private fixture message"
     transcript = (json.dumps({"type": "user", "uuid": "one", "sessionId": "native",
@@ -109,6 +111,26 @@ def test_ingest_slow_pass_accounts_for_real_replay(tmp_path, monkeypatch, caplog
         assert stats["store_calls"] > 0
         for field in timed_fields[1:]:
             assert stats[field] > 0, field
+    assert metrics["replay_bytes_by_seat"] == {f"h:seat{i}": len(transcript) for i in range(1, 7)}
+    # Every writer callback in the pass, grouped by exact operation.
+    ops = metrics["writer_ops"]
+    names = [op["name"] for op in ops]
+    if cap == 1:
+        # The line names one operation; the total still covers every operation.
+        assert len(ops) == 1
+        assert metrics["writer_total"]["calls"] > ops[0]["calls"]
+        assert metrics["writer_total"]["execution_ms"] > ops[0]["execution_ms"]
+        assert abs(metrics["writer_total"]["calls"] - metrics["totals"]["store_calls"]) <= 1
+        return
+    assert len(names) == len(set(names))
+    [append] = [op for op in ops if op["name"] == "Store.append_session_events_lifecycle_cas.locals._op"]
+    assert append["calls"] > 0 and append["execution_ms"] > 0, names
+    assert [op["execution_ms"] for op in ops] == sorted((op["execution_ms"] for op in ops), reverse=True)
+    for key in ("calls", "queue_ms", "execution_ms"):
+        assert metrics["writer_total"][key] == pytest.approx(sum(op[key] for op in ops), abs=0.01)
+    # The worker records a call just after handing back its result, so one call
+    # at each pass boundary may be counted in the neighbouring pass.
+    assert abs(metrics["writer_total"]["calls"] - metrics["totals"]["store_calls"]) <= 1
 
 
 def test_ingest_slow_pass_counts_segments_and_commits_before_publication_failure(tmp_path, monkeypatch, caplog):

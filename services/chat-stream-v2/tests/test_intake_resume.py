@@ -792,3 +792,40 @@ def test_real_guideline_delivery_failure_holds_frontier(tmp_path, provider, tupl
             assert json.loads(child.command("position")["position_json"])["offset"] == path.stat().st_size
         finally:
             child.close()
+
+
+def test_missing_position_distinguishes_first_bind_and_lost_frontier(tmp_path):
+    path = tmp_path / "transcript.jsonl"
+    prefix = records("codex", 2)
+    write(path, prefix)
+    root = tmp_path / "db"
+    log = root / "child.stderr"
+
+    def position_lines(since):
+        lines = log.read_text()[since:].splitlines()
+        found = [line for line in lines if "ingest_position " in line and "reason=missing" in line]
+        for line in lines:
+            if "ingest_position" in line:
+                assert str(tmp_path) not in line and "turn_context" not in line and "m" * 100 not in line
+        return found
+
+    child = IntakeProcess(root, path, "codex")
+    try:
+        assert child.command("pass")["resume_reason"] == "missing"
+        # Deliberately invalidate the saved frontier on its own product path.
+        turns = [{"type": "turn_context", "payload": {"turn_id": str(i), "model": "m" * 100}} for i in range(3000)]
+        write(path, prefix + turns)
+        assert child.command("pass")["checkpoint_hold"] == "state_too_large"
+        assert child.command("position") is None
+    finally:
+        child.close()
+    [first] = position_lines(0)
+    assert first.endswith("offset=0 origin=first_bind")
+    since = len(log.read_text())
+    child = IntakeProcess(root, path, "codex")
+    try:
+        assert child.command("pass")["resume_reason"] == "missing"
+    finally:
+        child.close()
+    [lost] = position_lines(since)
+    assert lost.endswith("offset=0 origin=lost_frontier")
