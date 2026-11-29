@@ -50,16 +50,17 @@ def test_codex_launch_changes_to_configured_cwd(tmp_path: Path) -> None:
     )
 
     assert plan.command.startswith(f"cd {shlex.quote(str(cwd))} && ")
-    assert "--approve-for-me" in plan.command
+    assert "--dangerously-bypass-approvals-and-sandbox" in plan.command
+    assert "--approve-for-me" not in plan.command
+    assert "sandbox_workspace_write" not in plan.command
     assert "check_for_update_on_startup=false" in plan.command
-    assert "sandbox_workspace_write.network_access=true" in plan.command
+    assert "--no-alt-screen" in plan.command
     assert "--disable plugins" in plan.command
-    assert "--dangerously-bypass-approvals-and-sandbox" not in plan.command
     # The portable public default routes operator questions through prompt ask,
     # not an active-chat fleet convention.
     assert "run agent-orch prompt ask" in plan.command
     assert "asks one concise question in the active chat" not in plan.command
-    # The sandbox-loopback escalation note travels with the --approve-for-me change.
+    # developer_instructions is unchanged by the bypass (brief L1: keep it exactly).
     assert "retry only that agent-orch command with require_escalated" in plan.command
 
 

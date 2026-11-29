@@ -47,17 +47,11 @@ from dataclasses import dataclass, replace
 #: through `agent-orch prompt ask`, not AskUserQuestion).
 CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion"
 
-#: Keep orchestrated Codex seats non-blocking while preserving Codex's
-#: workspace sandbox and external approval review. Full approval/sandbox bypass
-#: is not acceptable on managed developer machines.
-CODEX_REQUIRED_FLAGS = ("--approve-for-me", "--no-alt-screen")
-CODEX_STARTUP_CONFIG = (
-    "check_for_update_on_startup=false",
-    # agent-orch is a loopback RPC client. Keep the workspace-write filesystem
-    # sandbox, but let spawned seats reach their local daemon without requiring
-    # every model turn to rediscover the escalation fallback.
-    "sandbox_workspace_write.network_access=true",
-)
+#: Orchestrated Codex seats run with approvals and the sandbox fully bypassed
+#: (operator order 2026-11-29). The CLI flag outranks any retained config.toml
+#: `sandbox_mode`/`approval_policy`, so no seat can stall on an approval prompt.
+CODEX_REQUIRED_FLAGS = ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen")
+CODEX_STARTUP_CONFIG = ("check_for_update_on_startup=false",)
 CODEX_DISABLED_FEATURES = ("plugins",)
 
 #: Managed Claude seats only: refuse searches rooted at / or home, which have
