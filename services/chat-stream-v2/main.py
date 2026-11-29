@@ -32,6 +32,9 @@ import socket
 from collections.abc import Callable
 from pathlib import Path
 
+from module_paths import install as install_module_paths
+install_module_paths()
+
 from alerts import Alerts
 from loop_watchdog import LoopWatchdog
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
