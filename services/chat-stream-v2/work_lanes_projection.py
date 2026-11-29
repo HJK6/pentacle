@@ -420,12 +420,17 @@ def presence_index(open_sessions: list[dict[str, Any]]) -> dict[str, dict[str, A
 
 
 def frame_signature(frame: dict[str, Any]) -> str:
+    # Scan, observation and worked-pass clocks stay on the frame; alone they are not a change.
     body = {k: v for k, v in frame.items() if k != "generated_at"}
+    for key in ("snapshot_at", "last_sweep_at"):
+        (body.get("work_index") or {}).pop(key, None)
     for lane in body.get("lanes") or []:
         presence = (lane.get("lead") or {}).get("presence")
         if isinstance(presence, dict):
             presence.pop("last_activity", None)
         for member in lane.get("members") or []:
+            (member.get("observation") or {}).pop("observed_at", None)
+            (member.get("worked") or {}).pop("as_of", None)
             for seat in member.get("seats") or []:
                 seat.pop("last_activity", None)
     return json.dumps(body, sort_keys=True, default=str)
