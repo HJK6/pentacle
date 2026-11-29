@@ -1848,8 +1848,6 @@ class Comms:
             raise VerbError("bad_request", "message is empty after sanitize")
         if not body.strip() and not attachments:
             raise VerbError("bad_request", "message is required")
-        if body:
-            assert_injectable(body)
         display_text = body.strip() if attachments else body
         # Stamp wire_text only; display_text stays the operator-visible payload.
         # Attachments re-derive wire_text in _materialize_send_plan (re-stamped there).
@@ -2029,7 +2027,13 @@ class Comms:
             )
             return confirmed, 2, False, provider, pane_mode_reason or enter_mode_reason
 
-        watermark = await self._submission_watermark(target) if provider in ("codex", "claude") else 0
+        watermark = 0
+        if provider in ("codex", "claude"):
+            # One watermark per send: _submit_send_plan persisted it to _input_proof.
+            persisted = plan.meta.get("_input_proof") or {}
+            watermark = (int(persisted.get("proof_watermark") or 0)
+                         if persisted.get("proof_watermark_state") == "reachable"
+                         else await self._submission_watermark(target))
         async with self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"):
             pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
@@ -2542,9 +2546,6 @@ class Comms:
         if runtime is not None and msg.get(_INGRESS_ROUTE) is True:
             # Only the fresh claim winner of an external send may signal.
             runtime.arm_ingress("send", target)
-        if self.capacity_retry is not None:
-            async with self._pane_input_lock(target):
-                await self.capacity_retry.cancel_input(target)
         try: await self._pool_ingress(target,msg)
         except VerbError as exc:
             from account_pool_control import POOL_ERRORS

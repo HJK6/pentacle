@@ -125,7 +125,8 @@ def run_send(tmp_path, tmux, **extra):
 #: The account input guard around one physical action: one preparation read
 #: and one locked recheck (its row is the one read under the send's locks).
 GUARD = 2
-PLAIN = 21
+#: S2 dedupe: one watermark per send and one locked capacity cancel (was 21).
+PLAIN = 19
 
 
 def test_plain_send_makes_the_counted_writer_round_trips(tmp_path):
@@ -142,7 +143,7 @@ def test_urgent_send_adds_one_guard_for_the_escape(tmp_path):
 
 #: An operator send through Comms (dispatch adds no actor reads for operators):
 #: the guard keeps its direct-order cap write as its own settled submission.
-OPERATOR_COMMS = 18
+OPERATOR_COMMS = 16  # S2 dedupe (was 18)
 
 
 def test_operator_send_keeps_the_settled_cap_write_as_its_own_submission(tmp_path):
