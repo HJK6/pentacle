@@ -69,7 +69,7 @@ def verdict(evidence):
     return errors
 
 
-def trace_verdict(trace, evidence, venv):
+def trace_verdict(trace, evidence, venv, test_tmp=None, checkout=None):
     """Compare successful Python execs with independent observer starts."""
     import re
     starts = {}
@@ -127,7 +127,8 @@ def trace_verdict(trace, evidence, venv):
             if no_site or Path(executable).parent != Path(venv) / 'bin':
                 parent = Path(executable).parent.resolve()  # the parent only: a venv python links to its base
                 roots = [('gate_venv', Path(venv) / 'bin'), ('runner_temp', os.environ.get('RUNNER_TEMP')),
-                         ('toolcache', os.environ.get('RUNNER_TOOL_CACHE'))]
+                         ('toolcache', os.environ.get('RUNNER_TOOL_CACHE')),
+                         ('test_tmp', test_tmp), ('checkout', checkout)]
                 roots += [('system', root) for root in ('/usr/bin', '/usr/local/bin', '/bin')]
                 location = next((name for name, root in roots
                                  if root and Path(root).resolve() in (parent, *parent.parents)), 'other')
