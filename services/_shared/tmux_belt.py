@@ -29,7 +29,7 @@ AMBIENT_TMUX_ENV = "PENTACLE_TMUX_BELT_AMBIENT_TMUX"
 _SPAWN_EVENTS = frozenset({"subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn"})
 _which = shutil.which  # captured: tests monkeypatch shutil.which
 _belt: str | None = None
-_owner = False  # this process made the belt and removes it
+_owner = False  # this process made the belt and stops its servers
 _pid: int | None = None
 _hooked = False
 
@@ -114,7 +114,11 @@ def pytest_configure(config) -> None:
 
 
 def pytest_unconfigure(config) -> None:
-    """Stop any server a child started on the belt, then remove it."""
+    """Stop any server a child started on the belt; keep the dir.
+
+    A process that outlives the session still has TMUX_TMPDIR naming the belt. Removing it
+    would make tmux fall back to /tmp/tmux-<uid>/default, the live server.
+    """
     global _belt
     folder, owned = belt(), _owner and _pid == os.getpid()
     _belt = None
@@ -126,4 +130,3 @@ def pytest_unconfigure(config) -> None:
         if tmux and not os.path.islink(path):
             with contextlib.suppress(subprocess.SubprocessError, OSError):
                 subprocess.run([tmux, "-S", path, "kill-server"], capture_output=True, timeout=5, check=False)
-    shutil.rmtree(folder, ignore_errors=True)

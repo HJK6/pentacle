@@ -81,6 +81,29 @@ def test_real_tmux_without_a_socket_flag_starts_and_kills_a_server_inside_the_be
     assert _default_socket_identity() == before  # absent stays absent; present keeps its device and inode
 
 
+def test_unconfigure_kills_belt_servers_but_keeps_the_belt_dir(monkeypatch):
+    """A process that outlives the session must not fall back to /tmp/tmux-<uid>/default."""
+    folder = tempfile.mkdtemp(prefix="ptg-", dir="/tmp")
+    sockets = Path(folder) / f"tmux-{os.getuid()}"
+    sockets.mkdir(mode=0o700)
+    (sockets / "default").touch()
+    (sockets / "planted").symlink_to(DEFAULT_DIR / "default")
+    calls = []
+    fake = type("FakeSubprocess", (), {"SubprocessError": subprocess.SubprocessError,
+                                       "run": staticmethod(lambda argv, **_: calls.append(argv))})
+    monkeypatch.setattr(tmux_belt, "subprocess", fake)  # records instead of exec
+    monkeypatch.setattr(tmux_belt, "_which", lambda name: "/fake/tmux")
+    monkeypatch.setattr(tmux_belt, "_belt", folder)
+    monkeypatch.setattr(tmux_belt, "_owner", True)
+    monkeypatch.setattr(tmux_belt, "_pid", os.getpid())
+    try:
+        tmux_belt.pytest_unconfigure(None)
+        assert calls == [["/fake/tmux", "-S", str(sockets / "default"), "kill-server"]]  # the symlink is skipped
+        assert os.path.isdir(folder) and os.stat(folder).st_mode & 0o777 == 0o700
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 @pytest.fixture
 def binary_named_tmux(tmp_path):
     """A real executable binary named tmux (a copy of echo): harmless if the check ever let it run."""
