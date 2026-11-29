@@ -45,6 +45,9 @@ async def main():
     # empty fixture schema before the strict guard; never read its contents.
     with sqlite3.connect(root / "sessions.db") as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+        # The rollback rehearsal's predecessor source defines no such index.
+        if hasattr(store_module, "QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL"):
+            conn.execute(store_module.QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL)
     guard = install(root)
     store_capacity_retry.load = lambda conn, sid: None
     store = Store(str(root / "sessions.db"))

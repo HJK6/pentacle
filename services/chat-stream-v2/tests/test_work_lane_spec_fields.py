@@ -320,13 +320,18 @@ def test_cache_waits_out_boot_delay_then_keeps_ttl(tmp_path):
         cache.refresh({SPEC})
         await cache._task
         assert calls == [1120.0] and cache.values == {SPEC: {"test": True}}
-        clock[0] = 1120.0 + cache.ttl_s - 0.1
+        # Pin the 1800 s default: no second pass before it, exactly one at it.
+        first = cache._task
+        clock[0] = 1120.0 + 1800.0 - 0.1
         cache.refresh({SPEC})
-        assert calls == [1120.0]
-        clock[0] = 1120.0 + cache.ttl_s
+        assert cache._task is first and calls == [1120.0]
+        clock[0] = 1120.0 + 1800.0
         cache.refresh({SPEC})
-        await cache._task
-        assert calls == [1120.0, 1720.0]
+        second = cache._task
+        assert second is not first
+        await second
+        cache.refresh({SPEC})
+        assert cache._task is second and calls == [1120.0, 2920.0]
         await cache.stop()
     asyncio.run(body())
 
@@ -345,7 +350,7 @@ def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
         await cache._task
         cache.refresh({SPEC})
         assert len(calls) == 1 and calls[0][0] == {SPEC, "spec_demo__other"} and calls[0][1] != loop_thread
-        clock[0] = 600
+        clock[0] = cache.ttl_s
         cache.refresh({SPEC})
         await cache._task
         assert len(calls) == 2
@@ -362,7 +367,7 @@ def test_cache_ttl_off_loop_timeout_and_missing_ledger(tmp_path):
         await cache._task
         assert entered.is_set() and cache.values == {SPEC: None}
         first = cache._worker
-        clock[0] += 600
+        clock[0] += cache.ttl_s
         cache.refresh({SPEC})
         assert cache._worker is first  # no overlapping uncancellable read
         release.set()
