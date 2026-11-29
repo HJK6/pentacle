@@ -14,12 +14,11 @@ def isolate_tmux(tmp_path: Path, monkeypatch) -> tuple[str, Path]:
     if real is None:
         raise RuntimeError('tmux is required for daemon fixtures')
     monkeypatch.delenv('TMUX', raising=False)
-    monkeypatch.delenv('TMUX_TMPDIR', raising=False)
     bindir = tmp_path / 'isolated-tmux-bin'
     bindir.mkdir(exist_ok=True)
     wrapper = bindir / 'tmux'
     socket = 'pentacle-test-' + uuid.uuid4().hex
-    wrapper.write_text('#!/bin/sh\nunset TMUX TMUX_TMPDIR\n'
+    wrapper.write_text('#!/bin/sh\nunset TMUX\n'
                        f'exec {shlex.quote(real)} -L {socket} -f /dev/null "$@"\n')
     wrapper.chmod(0o700)
     register_wrapper(wrapper)

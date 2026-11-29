@@ -30,6 +30,7 @@ import pytest
 
 from tests.soak import fd_resume_matrix as fm
 from tests.soak import restart_matrix as rm
+from _shared.tmux_spawn_guard import register_wrapper
 
 pytestmark = [pytest.mark.live_daemon, pytest.mark.timeout(2400)]
 
@@ -1012,6 +1013,7 @@ def test_pane_before_generation_admission_is_bounded_and_visible(tmp_path, evide
             "  while :; do sleep 1; done\n"
             'fi\nexec "$base" "$@"\n')
         wrapper.chmod(0o755)
+        register_wrapper(wrapper)
         cell.daemon.tmux_bin = wrapper
         j.restart()  # Apply the fixture transport while the original pane is alive.
         j.kill_pane()

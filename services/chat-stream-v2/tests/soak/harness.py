@@ -44,6 +44,7 @@ from typing import Callable
 
 from websockets.sync.client import connect
 
+from _shared.tmux_spawn_guard import register_wrapper
 from tools.run_gate import (
     _process_group_popen_kwargs,
     _set_parent_death_signal,
@@ -181,7 +182,6 @@ class TmuxNamespace:
         )
         self._env = dict(os.environ if env is None else env)
         self._env.pop("TMUX", None)
-        self._env.pop("TMUX_TMPDIR", None)
         self.wrapper = tmp_path / f"tmux-{name}"
         self.wrapper.write_text(
             "#!/bin/sh\n"
@@ -189,6 +189,7 @@ class TmuxNamespace:
             encoding="utf-8",
         )
         self.wrapper.chmod(0o755)
+        register_wrapper(self.wrapper)
         self.started = False
 
     def _ownership_lock(self):
@@ -210,7 +211,6 @@ class TmuxNamespace:
             env.pop(name, None)
         env["PENTACLE_MACHINES_FILE"] = str(self.machines_file)
         env.pop("TMUX", None)
-        env.pop("TMUX_TMPDIR", None)
         return env
 
     def run(self, *args: str) -> subprocess.CompletedProcess[str]:

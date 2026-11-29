@@ -29,6 +29,7 @@ from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 from prockill import canonical_start  # noqa: E402
+from _shared.tmux_spawn_guard import register_wrapper  # noqa: E402
 from tests.test_codex_boot_ready import _pane as codex_pane  # noqa: E402
 
 HOST = "localhost"
@@ -410,6 +411,7 @@ def test_real_pane_checkpoint_survives_private_daemon_restart(tmp_path, aperture
                 "  while :; do sleep 1; done\n"
                 'fi\nexec "$base" "$@"\n')
             wrapper.chmod(0o755)
+            register_wrapper(wrapper)
             cell.daemon.tmux_bin = wrapper
         else:
             cell.set_mode("hold_ready")

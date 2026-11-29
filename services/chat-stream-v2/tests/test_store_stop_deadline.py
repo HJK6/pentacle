@@ -29,6 +29,7 @@ import pytest
 
 import store as store_mod
 from store import Store
+from _shared.tmux_spawn_guard import register_wrapper
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -698,6 +699,7 @@ def test_real_daemon_sigterm_with_a_full_store_queue(tmp_path, mode):
         (root / name).mkdir(mode=0o700)
     (root / "tmux-private").write_text(f'#!/bin/sh\nexec {tmux} -S {root / "tmux.sock"} "$@"\n')
     (root / "tmux-private").chmod(0o700)
+    register_wrapper(root / "tmux-private")
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("PENTACLE_", "AGENT_ORCH_", "V2_", "COSMO_", "TMUX"))}
     budget_s = 2.0

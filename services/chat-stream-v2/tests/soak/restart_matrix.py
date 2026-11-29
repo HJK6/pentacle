@@ -31,6 +31,7 @@ from typing import Any, Callable, Iterator
 
 from websockets.sync.client import connect
 
+from _shared.tmux_spawn_guard import register_wrapper
 from tools.run_gate import _process_group_exists, _process_group_popen_kwargs
 from tests.soak.harness import TmuxNamespace, LOCAL_HOST
 
@@ -365,6 +366,7 @@ def tmux_blocking_wrapper(root: Path, socket: str, real_tmux: str, control: Path
         f"exec {shlex.quote(real_tmux)} -S {shlex.quote(socket)} \"$@\"\n"
     )
     wrapper.chmod(0o755)
+    register_wrapper(wrapper)
     return wrapper
 
 
