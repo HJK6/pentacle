@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 
 from routing_integrity import RoutingIntegrity
@@ -63,3 +64,223 @@ def test_historical_routing_ack_columns_remain_readable_without_startup_migratio
             reopened.stop()
 
     asyncio.run(run())
+
+
+# Saved-position journeys (design §3c, review amendment 4). Each journey drives
+# the real append verbs: local ingest's `append_ingested_event` and the remote
+# `EventPush.handle_push`. Faults are SQLite triggers on the Store's writer, so
+# the routing write itself fails or races without patching the observer.
+from ingest import append_ingested_event  # noqa: E402
+from sessions import Sessions  # noqa: E402
+from test_event_push import _push, _sink  # noqa: E402
+
+SONNET = ("claude-sonnet-4-8", "low")
+
+
+async def _broadcast(_frame: dict) -> None:
+    return None
+
+
+async def _claude(tmp_path, name: str = "claude-routing", **fields):
+    store = Store(str(tmp_path / "positions.db"))
+    store.start()
+    sessions = Sessions(store, local_host=HOST)
+    await sessions.open(
+        HOST, name, provider="claude", requested_model="claude-opus-4-8",
+        requested_effort="high", pane_status="pane_alive", **fields,
+    )
+    return store, sessions
+
+
+def _assist(uuid: str, tuple_value: tuple[str, str], *, name: str = "claude-routing") -> dict:
+    return {
+        "stream_id": f"{HOST}:{name}", "provider": "claude", "kind": "ASSIST_TEXT",
+        "text": uuid, "timestamp": "2026-11-29T05:00:00Z",
+        "raw": {"jsonl_record_uuid": uuid, "jsonl_event_index": 1,
+                "model": tuple_value[0], "effort": tuple_value[1]},
+    }
+
+
+async def _local(store, routing, event: dict) -> int | None:
+    return await append_ingested_event(store, _broadcast, event, recent_limit=500,
+                                       routing_integrity=routing)
+
+
+async def _effective(store, name: str = "claude-routing") -> tuple[str, str]:
+    row = await store.fetch_session(HOST, name)
+    return row["effective_model"], row["effective_effort"]
+
+
+async def _positions(store, name: str = "claude-routing") -> list[tuple[str, int]]:
+    return await store.submit(lambda conn: [tuple(row) for row in conn.execute(
+        "SELECT session_created_at, position FROM v2_hook_positions"
+        " WHERE consumer='routing_integrity' AND stream_id=? ORDER BY position",
+        (f"{HOST}:{name}",),
+    )])
+
+
+async def _seq(store, uuid: str, name: str = "claude-routing") -> int:
+    return await store.submit(lambda conn: conn.execute(
+        "SELECT event_id FROM session_event_tail WHERE stream_id=?"
+        " AND json_extract(event_json, '$.text')=?",
+        (f"{HOST}:{name}", uuid),
+    ).fetchone()[0])
+
+
+async def _fail_routing_writes(store) -> None:
+    await store.submit(lambda conn: conn.execute(
+        "CREATE TEMP TRIGGER fail_routing BEFORE UPDATE OF effective_model ON sessions"
+        " BEGIN SELECT RAISE(ABORT, 'injected routing write failure'); END"))
+
+
+async def _heal_routing_writes(store) -> None:
+    await store.submit(lambda conn: conn.execute("DROP TRIGGER fail_routing"))
+
+
+async def _drift_audits(store, name: str = "claude-routing") -> int:
+    return await store.submit(lambda conn: conn.execute(
+        "SELECT COUNT(*) FROM v2_routing_integrity_audit WHERE stream_id=?"
+        " AND event_type='routing_drift'", (f"{HOST}:{name}",)).fetchone()[0])
+
+
+def test_crash_after_append_keeps_old_position_until_replay_completes_it(tmp_path) -> None:
+    async def run() -> None:
+        store, sessions = await _claude(tmp_path)
+        try:
+            routing = RoutingIntegrity(store, sessions)
+            first = await _local(store, routing, _assist("crash-1", ("claude-opus-4-8", "high")))
+            birth = (await store.fetch_session(HOST, "claude-routing"))["created_at"]
+            assert await _positions(store) == [(birth, first)]
+
+            # The append commits, then the daemon dies before the observation.
+            crashed = await _local(store, None, _assist("crash-2", SONNET))
+            assert crashed is not None
+            assert await _positions(store) == [(birth, first)]
+            assert await _effective(store) == ("claude-opus-4-8", "high")
+
+            # Replay after restart: a new observer, the duplicate append.
+            restarted = RoutingIntegrity(store, sessions)
+            assert await _local(store, restarted, _assist("crash-2", SONNET)) is None
+            assert await _effective(store) == SONNET
+            assert (await store.routing_integrity_episode(f"{HOST}:claude-routing")) is not None
+            assert await _positions(store) == [(birth, crashed)]
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_failed_routing_write_does_not_suppress_the_same_tuple(tmp_path) -> None:
+    async def run() -> None:
+        store, sessions = await _claude(tmp_path)
+        try:
+            routing = RoutingIntegrity(store, sessions)
+            await _local(store, routing, _assist("ok-1", ("claude-opus-4-8", "high")))
+            await _fail_routing_writes(store)
+            failed: list[str] = []
+            await append_ingested_event(store, _broadcast, _assist("fail-1", SONNET), recent_limit=500,
+                                        routing_integrity=routing, on_incomplete=failed.append)
+            assert failed == ["routing_observation"]
+            assert await _effective(store) == ("claude-opus-4-8", "high")
+            await _heal_routing_writes(store)
+
+            later = await _local(store, routing, _assist("fail-2", SONNET))
+            assert await _effective(store) == SONNET
+            birth = (await store.fetch_session(HOST, "claude-routing"))["created_at"]
+            assert await _positions(store) == [(birth, later)]
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_replaced_generation_inherits_neither_position_nor_dedup(tmp_path) -> None:
+    async def run() -> None:
+        store, sessions = await _claude(tmp_path, created_at="2026-11-29T01:00:00Z")
+        try:
+            routing = RoutingIntegrity(store, sessions)
+            old = await _local(store, routing, _assist("gen-1", SONNET))
+            assert await _effective(store) == SONNET
+            await sessions.close(HOST, "claude-routing", "replaced", operator_confirm=True)
+            await sessions.open(
+                HOST, "claude-routing", provider="claude", requested_model="claude-opus-4-8",
+                requested_effort="high", pane_status="pane_alive", created_at="2026-11-29T02:00:00Z",
+            )
+            assert (await store.fetch_session(HOST, "claude-routing"))["effective_model"] in (None, "")
+
+            new = await _local(store, routing, _assist("gen-2", SONNET))
+            assert await _effective(store) == SONNET
+            assert await _positions(store) == [
+                ("2026-11-29T01:00:00Z", old), ("2026-11-29T02:00:00Z", new),
+            ]
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_local_replay_and_remote_resend_converge_on_one_outcome(tmp_path) -> None:
+    async def run() -> None:
+        store, sessions = await _claude(tmp_path, name="claude-local")
+        await sessions.open(
+            HOST, "claude-remote", provider="claude", requested_model="claude-opus-4-8",
+            requested_effort="high", pane_status="pane_alive",
+        )
+        try:
+            routing = RoutingIntegrity(store, sessions)
+            push, _casts, _ = _sink(store, routing_integrity=routing)
+            local = _assist("replay-local", SONNET, name="claude-local")
+            remote = _assist("replay-remote", SONNET, name="claude-remote")
+            await _fail_routing_writes(store)
+            await _local(store, routing, local)
+            assert (await push.handle_push(_push(push, [remote], host=HOST)))["inserted"] == 1
+            await _heal_routing_writes(store)
+
+            for _ in range(2):
+                # Local ingest resumes from its saved byte offset and re-appends;
+                # the satellite resends after its accepted duplicate.
+                assert await _local(store, routing, local) is None
+                assert (await push.handle_push(_push(push, [remote], host=HOST)))["inserted"] == 0
+            for name, uuid in (("claude-local", "replay-local"), ("claude-remote", "replay-remote")):
+                assert await _effective(store, name) == SONNET
+                assert await _drift_audits(store, name) == 1
+                birth = (await store.fetch_session(HOST, name))["created_at"]
+                assert await _positions(store, name) == [(birth, await _seq(store, uuid, name))]
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_page_racing_a_later_append_commits_only_what_it_read(tmp_path) -> None:
+    async def run() -> None:
+        store, sessions = await _claude(tmp_path)
+        try:
+            routing = RoutingIntegrity(store, sessions)
+            sid = f"{HOST}:claude-routing"
+            birth = (await store.fetch_session(HOST, "claude-routing"))["created_at"]
+            late = json.dumps(_assist("race-late", ("claude-haiku-4-8", "medium")))
+            # The later row lands inside the transaction that commits the page.
+            await store.submit(lambda conn: conn.execute(
+                "CREATE TEMP TRIGGER late_append AFTER UPDATE OF effective_model ON sessions"
+                " WHEN NEW.effective_model='claude-sonnet-4-8' BEGIN"
+                " INSERT OR IGNORE INTO session_event_tail"
+                "(stream_id, session_created_at, event_key, event_json, recorded_at)"
+                f" VALUES ({_sql(sid)}, {_sql(birth)}, 'race-late', {_sql(late)}, 0); END"))
+            page = await _local(store, routing, _assist("race-page", SONNET))
+            assert await _effective(store) == SONNET
+            assert await _seq(store, "race-late") > page
+            assert await _positions(store) == [(birth, page)]
+
+            # Any later observation of the stream processes the later row.
+            await _local(store, routing, _assist("race-page", SONNET))
+            assert await _effective(store) == ("claude-haiku-4-8", "medium")
+            assert await _positions(store) == [(birth, await _seq(store, "race-late"))]
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def _sql(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
