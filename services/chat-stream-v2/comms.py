@@ -1144,6 +1144,8 @@ class Comms:
                             route_hops=list(route.get("hops") or []))
             await self.store.prepare_advisor_rule_tell(tell_id, envelope)
         else:
+            # Only the stored delivery carries the boot; the reply never does.
+            delivery["prepared_boot_id"] = self.store.boot_id
             await self.store.put_tell_delivery(tell_id, envelope)
 
     def _tell_reply(
