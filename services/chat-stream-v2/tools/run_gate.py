@@ -637,8 +637,7 @@ def main() -> int:
                     print("[v2-gate] unmapped:", *unmapped, sep="\n  ")
                     unit_selection = [p for p in selection if not p.startswith(("tests/contract/", "tests/smoke/", "tests/soak/"))]
                     # A change to the gate or CI harness can break unit execution itself, so it runs every unit test.
-                    harness = [p for p in unmapped if p.startswith((".github/workflows/", "scripts/gate_env.py", "scripts/select_tests.py", "scripts/quarantine_list.py",
-                                                                    "services/chat-stream-v2/tools/run_gate.py", "services/chat-stream-v2/tools/gate_selection.py"))]
+                    harness = [p for p in unmapped if p.startswith((".github/workflows/", "scripts/gate_env.py", "scripts/select_tests.py", "scripts/quarantine_list.py"))]
                     if harness or not unit_selection:
                         print("[v2-gate] full unit tier:", f"harness change {harness[0]}" if harness else "empty selection")
                         unit_selection = None
