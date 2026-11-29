@@ -968,7 +968,8 @@ class RemotePresence:
         if self.sessions.apply_live(sid, **overlay) is None:
             return 0
         after = self.sessions.get(sid) or {}
-        if any(before.get(field) != after.get(field) for field in overlay):
+        # The capture clock stays current on the row; alone it is no change.
+        if any(before.get(field) != after.get(field) for field in overlay if field != "capture_observed_at"):
             self._inventory_dirty = True
             applied = 1
         else:
