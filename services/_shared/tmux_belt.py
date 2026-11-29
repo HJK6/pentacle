@@ -24,6 +24,8 @@ import tempfile
 import pytest
 
 _BELT_ENV = "PENTACLE_TMUX_BELT"
+# The TMUX the session started with, kept for guards that must know the runner's own socket.
+AMBIENT_TMUX_ENV = "PENTACLE_TMUX_BELT_AMBIENT_TMUX"
 _SPAWN_EVENTS = frozenset({"subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn"})
 _which = shutil.which  # captured: tests monkeypatch shutil.which
 _belt: str | None = None
@@ -103,7 +105,8 @@ def pytest_configure(config) -> None:
         # Short (sun_path holds 104 bytes) and private: mkdtemp creates it 0700.
         _belt, _owner = tempfile.mkdtemp(prefix="ptg-", dir="/tmp"), True
     os.environ[_BELT_ENV] = os.environ["TMUX_TMPDIR"] = _belt
-    os.environ.pop("TMUX", None)
+    # Recorded in the env, so xdist workers and inner sessions (which see no TMUX) keep it.
+    os.environ[AMBIENT_TMUX_ENV] = os.environ.pop("TMUX", "") or os.environ.get(AMBIENT_TMUX_ENV, "")
     _pid = os.getpid()
     if not _hooked:
         sys.addaudithook(_audit)

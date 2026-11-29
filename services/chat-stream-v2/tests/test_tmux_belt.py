@@ -8,6 +8,7 @@ import uuid
 
 import pytest
 
+from _shared import pytest_conftest
 from _shared import test_resource_ledger as ledger
 from _shared import tmux_belt
 from _shared.tmux_belt import TmuxBeltError, belt, belt_socket
@@ -17,8 +18,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_DIR = Path(f"/tmp/tmux-{os.getuid()}")
 
 
-def _default_dir_entries():
-    return sorted(os.listdir(DEFAULT_DIR)) if DEFAULT_DIR.is_dir() else None
+def _default_socket_identity():
+    """The live default socket's (st_dev, st_ino), or None when absent; other sockets there are not ours to judge."""
+    try:
+        info = os.lstat(DEFAULT_DIR / "default")
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def test_every_pytest_root_arms_a_private_belt():
@@ -28,6 +34,27 @@ def test_every_pytest_root_arms_a_private_belt():
     assert folder and os.path.basename(folder).startswith("ptg-")
     assert os.stat(folder).st_mode & 0o777 == 0o700
     assert os.environ["TMUX_TMPDIR"] == folder and "TMUX" not in os.environ
+    assert tmux_belt.AMBIENT_TMUX_ENV in os.environ  # recorded before TMUX was dropped
+
+
+def test_belt_keeps_the_self_preservation_guard_on_an_ambient_default_socket(monkeypatch):
+    """A runner inside a default-socket seat still cannot self-authorize the live_daemon override."""
+    assert belt() and "TMUX" not in os.environ
+    monkeypatch.setenv(tmux_belt.AMBIENT_TMUX_ENV, f"{pytest_conftest.default_tmux_socket_path()},123,0")
+    monkeypatch.setenv("PENTACLE_LIVE_DAEMON_ALLOW_OPERATOR_CHATS", "1")
+    monkeypatch.delenv("PENTACLE_LIVE_DAEMON_STRICT_OPERATOR_GUARD", raising=False)
+    monkeypatch.setattr(pytest_conftest, "non_fixture_chats_on_default_socket", lambda: ["claude-operator"])
+
+    class Item:
+        def iter_markers(self, name=None):
+            return iter([name] if name == "live_daemon" else [])
+
+    class Config:
+        def getoption(self, name):
+            return ""
+
+    with pytest.raises(pytest.exit.Exception, match="itself running inside a tmux session"):
+        pytest_conftest.refuse_live_daemon_if_non_fixture_chat_on_default_socket(Config(), [Item()])
 
 
 def test_real_tmux_without_a_socket_flag_starts_and_kills_a_server_inside_the_belt(monkeypatch):
@@ -40,7 +67,7 @@ def test_real_tmux_without_a_socket_flag_starts_and_kills_a_server_inside_the_be
     monkeypatch.setenv("TMUX_TMPDIR", folder)
     env = dict(os.environ)
     assert env["TMUX_TMPDIR"] == belt() == folder and "TMUX" not in env  # never exec without the belt
-    socket, name, before = Path(belt_socket()), f"belt-{uuid.uuid4().hex[:8]}", _default_dir_entries()
+    socket, name, before = Path(belt_socket()), f"belt-{uuid.uuid4().hex[:8]}", _default_socket_identity()
     try:
         subprocess.run([tmux, "-f", "/dev/null", "new-session", "-d", "-s", name, "sleep 60"],
                        env=env, check=True, capture_output=True, timeout=10)
@@ -51,7 +78,7 @@ def test_real_tmux_without_a_socket_flag_starts_and_kills_a_server_inside_the_be
     finally:
         subprocess.run([tmux, "-S", str(socket), "kill-server"], env=env, capture_output=True, timeout=10)
         shutil.rmtree(folder, ignore_errors=True)
-    assert _default_dir_entries() == before
+    assert _default_socket_identity() == before  # absent stays absent; present keeps its device and inode
 
 
 @pytest.fixture
