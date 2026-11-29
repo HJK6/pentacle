@@ -7,13 +7,14 @@ chats and the adoption preview keep the visible-only rule.
 import pytest
 
 from sessions import Sessions
+from main import assemble_sessions
 from work_lanes_projection import WorkLanesInventory
 from test_work_lanes import FD, code, lead_lost_episodes, run, seed_lane_work
 from test_assistant_prose_mirror import ASSISTANT
 
 
 async def inventory(env):
-    sessions = Sessions(env.store, tmux=None, local_host="host-a")
+    sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
     await sessions.refresh()
 
     async def broadcast(_frame):

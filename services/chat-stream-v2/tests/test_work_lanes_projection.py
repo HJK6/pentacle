@@ -8,7 +8,9 @@ import pytest
 
 from assistant_composite import AssistantComposite
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from work_lanes_projection import WorkLanesInventory, build_frame, project_lanes
 
 from test_work_lanes import FD, Env, run
@@ -118,7 +120,7 @@ def test_lane_count_is_not_session_count_v11():
         await env.seat("unrelated-1")
         await env.seat("unrelated-2")
         await env.adopt(key="stream:count", lead=lead)
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
         frames = []
 
@@ -146,9 +148,9 @@ def test_presented_paused_before_reconcile_and_server_reads_v4_v8():
              "lifecycle": await env.store.fetch_open_session_lifecycle(lead[0], pane_pid="5151")}], limit=100)
         await env.store.mark_closed("host-a", "hist-lead", closed_at="2026-10-07T20:00:00Z",
                                     pane_status="pane_dead", close_kind="operator_close")
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.assistant_composite = env.composite
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         frame = await server.work_lanes.current()
@@ -245,10 +247,10 @@ def test_members_working_red_caps_and_surfaces(beyond):
                                provider="composite", assigned_spec_id=specs[0])
         await env.seat("z-eligible", role="lead", visibility="hidden", parent_stream_id=FD,
                        assigned_spec_id=specs[-1])
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
         sessions.apply_live("host-a:z-eligible", online=True, working=True)
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.assistant_composite = env.composite
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
@@ -391,9 +393,9 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
     seen = record_calls(monkeypatch)
     async def body(env):
         lid = (await env.adopt(key="stream:reader", state="paused", owner="operator"))["lane"]["lane_id"]
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, env._broadcast, refresh_min_s=0)
         auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         initial = await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth, "changed_after": ""})
@@ -510,9 +512,9 @@ def test_conditional_show_after_pure_member_reorder():
         members = ["spec_demo__first", "spec_demo__second"]
         lane = (await env.adopt(key="stream:delta-reorder", members=members))["lane"]
         lid = lane["lane_id"]
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         msg = {"lane_id": lid, "_auth_context": auth}
@@ -553,9 +555,9 @@ def test_conditional_show_equivalence_and_shared_fixture(tmp_path):
         write_item(root, "b")
         source = scanner(root)
         await reconcile(env.store, source)
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         auth = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         base = {"lane_id": lid, "_auth_context": auth}
@@ -662,9 +664,9 @@ def test_conditional_show_fallbacks_and_validation(monkeypatch):
     import server as server_module
     async def body(env):
         lane = (await env.adopt(key="stream:delta-fallback", members=["spec_demo__a", "spec_demo__b"]))["lane"]
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         msg = {"lane_id": lane["lane_id"], "_auth_context": {"operator_authenticated": True,
                                                                "operator_principal": "operator:fixture"}}
@@ -691,7 +693,7 @@ def test_conditional_show_fallbacks_and_validation(monkeypatch):
             await env.op("set_text", {"title": f"Changed {i}"}, lane=lane["lane_id"], version=version)
             await server._on_work_lanes_show({**msg, "changed_after": ""})
         assert (await server._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
-        restarted = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        restarted = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         restarted.work_lanes = WorkLanesInventory(env.store, sessions, restarted.broadcast)
         assert (await restarted._on_work_lanes_show({**msg, "changed_after": initial["cursor"]}))["type"] == "work_lanes.show.ok"
     run(body)
@@ -702,9 +704,9 @@ def test_conditional_show_350_member_size_sample():
     async def body(env):
         members = [f"spec_demo__item{i:03}" for i in range(350)]
         lane = (await env.adopt(key="stream:delta-size", members=members))["lane"]
-        sessions = Sessions(env.store, tmux=None, local_host="host-a")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         msg = {"lane_id": lane["lane_id"], "_auth_context": {"operator_authenticated": True,
                                                                "operator_principal": "operator:fixture"}}

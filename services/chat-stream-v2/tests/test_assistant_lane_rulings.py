@@ -8,7 +8,9 @@ import pytest
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from assistant_lane_rulings import AssistantLaneRulings
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from sessions import VerbError
 from spawnctl import SpawnCtl
@@ -160,12 +162,13 @@ def test_preflight_auth_failure_does_not_disclose_packet_fields(tmp_path):
 def test_preflight_blob_packet_and_legacy_objective_retry_use_frozen_evidence(tmp_path):
     import hashlib
     from blobs import BlobStore
+    from main import assemble_blobs
     from front_desk_ingress_replay import harness, HOST
     from _shared.specs_service import SpecsSubsystem
 
     async def go():
         async with harness(tmp_path) as h:
-            blobs = BlobStore(str(tmp_path / "blobs"))
+            blobs = assemble_blobs(str(tmp_path / "blobs"))
             await blobs.start()
             baseline = "# Baseline\n" + "Keep the complete contract. " * 100 + "\n"
             text = baseline + "# Task\nAcceptance: Exactly one advisory review\nSyntheticCredentialAbc123456789XYZ"
@@ -273,9 +276,9 @@ def test_assistant_lead_spawn_waits_for_independent_ruling_before_spawning():
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": root["session_generation"],
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
-            sessions = Sessions(store, tmux=None, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=None, local_host="fixture-chat")
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=sessions, spawnctl=spawned, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, spawnctl=spawned, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             reply = await server._on_spawn({
                 "type": "spawn", "spec_id": "spec_demo__linked", "host": "fixture-chat", "session_name": "new-lead",
@@ -309,9 +312,9 @@ def test_two_requests_are_independent_and_wrong_generation_cannot_rule():
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": root["session_generation"],
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
-            sessions = Sessions(store, tmux=None, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=None, local_host="fixture-chat")
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=sessions, spawnctl=spawned, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, spawnctl=spawned, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
 
             def request(name):
@@ -372,7 +375,7 @@ def test_explicit_disable_beats_env_and_releases_pending_once():
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=spawned, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             auth = {"token_verified": True, "stream_id": ROOT,
@@ -413,7 +416,7 @@ def test_dead_advisor_proceeds_unruled_and_mirrors_once():
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=spawned, local_host="fixture-chat")
             composite = AssistantComposite(store, config=config)
             server.assistant_composite = composite
@@ -453,7 +456,7 @@ def test_lead_owned_worker_is_never_held():
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=spawned, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             reply = await server._on_spawn({
@@ -486,8 +489,8 @@ def test_reported_owned_lane_close_waits_and_deny_keeps_it_open():
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": root["session_generation"],
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
-            sessions = Sessions(store, tmux=None, local_host="fixture-chat")
-            server = Server(store=store, sessions=sessions, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=None, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             await server.lane_rulings._record_ownership({
                 "requester_stream_id": ROOT, "requester_generation": root["session_generation"],
@@ -547,7 +550,7 @@ def test_retry_with_new_rpc_id_reuses_one_pending_intent_and_notice():
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=spawned, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             base = {"type": "spawn", "spec_id": "spec_demo__linked", "role": "lead", "idempotency_key": "stable-key",
@@ -583,7 +586,7 @@ def test_deadline_wins_over_late_ruling_and_audits_refusal():
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=spawned, local_host="fixture-chat")
             composite = AssistantComposite(store, config=config)
             server.assistant_composite = composite
@@ -631,13 +634,13 @@ def test_approved_spawn_waits_for_independent_host_freeze_then_creates_one_pane(
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             tmux = PaneTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="fixture-chat")
             ctl = SpawnCtl(store, sessions, tmux=tmux, specs=catalog)
 
             async def linked(_msg, _binding):  # item (1) is covered by its own ruling and spawn tests
                 return None
             ctl._work_link_refusal = linked
-            server = Server(store=store, sessions=sessions, spawnctl=ctl, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             pending = await server._on_spawn({"type": "spawn", "spec_id": "spec_demo__linked", "role": "lead", "host": "fixture-chat",
                 "session_name": "freeze-lane", "request_id": "freeze-lane", "idempotency_key": "freeze-lane",
@@ -676,7 +679,7 @@ def test_revise_is_terminal_and_new_attempt_links_without_auto_spawning():
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=spawned, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             auth = {"token_verified": True, "stream_id": ROOT,
@@ -716,7 +719,7 @@ def test_direct_primary_composite_admission_keeps_original_dispatch_and_version(
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": root["session_generation"],
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             local_host="fixture-chat")
             composite = AssistantComposite(store, config=config)
             server.assistant_composite = composite
@@ -774,8 +777,8 @@ def test_owned_lane_close_preserves_ordinary_path_when_rulings_bypassed(authorit
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": ROOT,
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": root["session_generation"],
             })
-            sessions = Sessions(store, tmux=None, local_host="fixture-chat")
-            server = Server(store=store, sessions=sessions, local_host="fixture-chat")
+            sessions = assemble_sessions(store, tmux=None, local_host="fixture-chat")
+            server = assemble_server(store=store, sessions=sessions, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             await server.lane_rulings._record_ownership({
                 "requester_stream_id": ROOT, "requester_generation": root["session_generation"],
@@ -815,7 +818,7 @@ def test_disable_racing_an_admission_cannot_leave_pending_ruling():
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
             spawned = RecordingSpawn()
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=spawned, local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             entered = asyncio.Event()
@@ -860,7 +863,7 @@ def test_moved_composite_close_version_remains_open_with_explicit_receipt():
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": root["session_generation"],
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             local_host="fixture-chat")
             composite = AssistantComposite(store, config=config)
             server.assistant_composite = composite
@@ -901,7 +904,7 @@ def test_spawn_notice_carries_resolved_objective_and_acceptance_beyond_excerpt()
                 "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": root["session_generation"],
                 "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": ADVISOR,
             })
-            server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+            server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                             spawnctl=RecordingSpawn(), local_host="fixture-chat")
             server.assistant_composite = AssistantComposite(store, config=config)
             prompt = "Build a new lane.\n" + ("Context.\n" * 300) + "## Acceptance\n- Verified release proof\n"
@@ -944,7 +947,7 @@ async def _rulings_rig(store, *, advisor_pane="pane_alive", spawnctl=None, autho
     if authority:
         env["PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID"] = authority
     spawned = spawnctl or RecordingSpawn()
-    server = Server(store=store, sessions=Sessions(store, tmux=None, local_host="fixture-chat"),
+    server = assemble_server(store=store, sessions=assemble_sessions(store, tmux=None, local_host="fixture-chat"),
                     spawnctl=spawned, local_host="fixture-chat")
     composite = AssistantComposite(store, config=AssistantCompositeConfig.from_env(env))
     server.assistant_composite = composite
@@ -1502,7 +1505,7 @@ async def _covered_send_rig(tmp_path):
     store = Store(":memory:"); store.start()
     root, advisor, server, _ = await _rulings_rig(store)
     tmux = FakeTmux()
-    sessions = Sessions(store, tmux=tmux, local_host="localhost")
+    sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
     target = await sessions.open("localhost", "covered-target", provider="claude",
                                  assigned_spec_id="spec_demo__linked")
     server.sessions = sessions
@@ -2344,7 +2347,7 @@ async def admission_rig(env, **kwargs):
     ctl, sessions, tmux, caller, home, target, composite = await front_desk(env, **kwargs)
     advisor = await seat(env.store, "advisor")
     await env.store.update_session(HOST, "advisor", pane_status="pane_alive")
-    server = Server(store=env.store, sessions=sessions, spawnctl=ctl, local_host=HOST)
+    server = assemble_server(store=env.store, sessions=sessions, spawnctl=ctl, local_host=HOST)
     server.assistant_composite = composite
     return server, ctl, tmux, caller, advisor, home, target
 

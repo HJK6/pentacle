@@ -22,7 +22,9 @@ import asyncio
 import pytest
 
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from server import Server  # noqa: E402
+from main import assemble_server
 from store import Store  # noqa: E402
 from sessions import VerbError
 
@@ -72,8 +74,8 @@ def _operator() -> dict:
 async def _build(tmux: _BaseTmux, name: str) -> tuple[Store, Sessions, Server]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
-    server = Server(store=store, sessions=sessions, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+    server = assemble_server(store=store, sessions=sessions, local_host=HOST)
     await store.open_session(HOST, name, visibility="hidden")
     await sessions.refresh()
     return store, sessions, server
@@ -207,7 +209,7 @@ def test_reap_idle_working_pane_still_reap_fenced_not_deferred() -> None:
         tmux = WorkingTmux()
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         try:
             await store.open_session(HOST, "reap", visibility="hidden")
             await sessions.refresh()
@@ -314,7 +316,7 @@ def test_peer_defer_if_working_defers_working_seat() -> None:
         tmux = WorkingTmux()
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=None, local_host=HOST, hosts=_PeerHosts(tmux))
+        sessions = assemble_sessions(store, tmux=None, local_host=HOST, hosts=_PeerHosts(tmux))
         try:
             await store.open_session("hostb", "peerbusy", visibility="hidden")
             await sessions.refresh()
@@ -366,7 +368,7 @@ def test_self_close_still_closes_and_audits_as_self() -> None:
         tmux = IdleTmux()
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         try:
             await store.open_session(HOST, "selfclose", visibility="hidden")
             await sessions.refresh()

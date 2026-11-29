@@ -8,6 +8,7 @@ import json
 import pytest
 
 from server import Server, WS_MAX_SIZE
+from main import assemble_server
 
 
 class Socket:
@@ -81,7 +82,7 @@ def test_global_allocation_limit_and_control_reserve(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_PARKED", "2")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -114,7 +115,7 @@ def test_global_allocation_limit_and_control_reserve(monkeypatch):
 
 def test_abandoned_transcriptions_share_parked_bounds_without_blocking_ordinary_reads():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -151,7 +152,7 @@ def test_abandoned_transcriptions_share_parked_bounds_without_blocking_ordinary_
 
 def test_shared_principal_cannot_multiply_ordinary_budget():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -179,7 +180,7 @@ def test_detached_sends_keep_credit_until_terminal(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_DURABLE", "2")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         effects = []
 
@@ -214,7 +215,7 @@ def test_connection_admission_precedes_writer_allocation(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_CONNECTIONS", "2")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         async with clients(daemon, 3) as sockets:
             assert len(daemon._client_writer_tasks) == 2
             assert len(daemon._client_send_queues) == 2
@@ -227,7 +228,7 @@ def test_connection_admission_precedes_writer_allocation(monkeypatch):
 
 def test_byte_budget_counts_utf8_and_bounds_refusal_echo():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -258,7 +259,7 @@ def test_cancel_before_start_and_handler_error_return_credit(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_ORDINARY", "1")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         cancelled = []
         real_create_task = asyncio.create_task
 
@@ -289,7 +290,7 @@ def test_cancel_before_start_and_handler_error_return_credit(monkeypatch):
 
 def test_hello_barrier_rechecks_established_principal_budget():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -325,7 +326,7 @@ def test_protocol_two_refusal_preserves_existing_error_shape(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_ORDINARY", "1")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -352,7 +353,7 @@ def test_protocol_two_refusal_preserves_existing_error_shape(monkeypatch):
 
 def test_preauth_and_malformed_share_budget_without_claimed_identity():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -392,7 +393,7 @@ def test_bootstrap_waiting_connections_are_bounded(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_CONNECTIONS", "2")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         daemon.bootstrap_ready.clear()
         sockets = [Socket() for _ in range(3)]
         tasks = [asyncio.create_task(daemon._handle_client(ws)) for ws in sockets]
@@ -421,6 +422,7 @@ def test_valid_cancel_has_reserved_admission_while_store_is_held(tmp_path, monke
     import threading
     from store import Store
     from sessions import Sessions
+    from main import assemble_sessions
     from spawnctl import SpawnCtl
 
     monkeypatch.setenv("PENTACLE_ADMIT_ORDINARY", "1")
@@ -432,9 +434,9 @@ def test_valid_cancel_has_reserved_admission_while_store_is_held(tmp_path, monke
         entered = threading.Event()
         blocker = None
         try:
-            sessions = Sessions(store, local_host="synthetic")
+            sessions = assemble_sessions(store, local_host="synthetic")
             spawnctl = SpawnCtl(store, sessions)
-            daemon = Server(store=store, sessions=sessions, spawnctl=spawnctl,
+            daemon = assemble_server(store=store, sessions=sessions, spawnctl=spawnctl,
                             local_host="synthetic")
             assert await store.reserve_stream_id("synthetic", "pending", ttl_s=60,
                                                  request_id="pending-request")
@@ -474,7 +476,7 @@ def test_repeated_bursts_return_all_accounting_to_baseline(monkeypatch):
     monkeypatch.setenv("PENTACLE_ADMIT_ORDINARY", "4")
 
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         release = asyncio.Event()
         entered = []
 
@@ -504,7 +506,7 @@ def test_repeated_bursts_return_all_accounting_to_baseline(monkeypatch):
 @pytest.mark.parametrize("shared_full", [False, True])
 def test_detached_known_credit_survives_binding_removal(shared_full):
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         ws = Socket()
         ws.remote_address = ("192.0.2.1", 12345)
         principal = ("seat", "seat:captured")
@@ -543,7 +545,7 @@ def test_detached_known_credit_survives_binding_removal(shared_full):
 
 
 def test_refusal_bounds_utf8_correlation_and_known_verb_bytes():
-    daemon = Server()
+    daemon = assemble_server()
     frames = []
     daemon._enqueue = lambda ws, kind, raw: frames.append(json.loads(raw))
     long_verb = "synthetic_" + "v" * 100_000
@@ -557,7 +559,7 @@ def test_refusal_bounds_utf8_correlation_and_known_verb_bytes():
 
 
 def test_refusal_preserves_small_numeric_request_id():
-    daemon = Server()
+    daemon = assemble_server()
     frames = []
     daemon._enqueue = lambda ws, kind, raw: frames.append(json.loads(raw))
     daemon._refuse_request(Socket(), {"type": "ping", "request_id": 7})
@@ -567,7 +569,7 @@ def test_refusal_preserves_small_numeric_request_id():
 
 def test_hello_transfer_moves_only_principal_task_and_byte_charge():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         ws = Socket()
         pool = daemon._admission_pools["ordinary"]
         credit = pool.acquire(ws, ("shared", "preauth"), 123)
@@ -593,7 +595,7 @@ def test_hello_transfer_moves_only_principal_task_and_byte_charge():
 
 def test_hello_transfer_byte_refusal_precedes_handler():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         ws, other = Socket(), Socket()
         pool = daemon._admission_pools["parked"]
         held = pool.acquire(other, ("seat", "seat:full"), 256 << 10)
@@ -620,7 +622,7 @@ def test_hello_transfer_byte_refusal_precedes_handler():
 
 def test_direct_first_request_keeps_preauth_credit_after_binding():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         ws = Socket()
         pool = daemon._admission_pools["durable"]
         credit = pool.acquire(ws, ("shared", "preauth"), 42)
@@ -640,7 +642,7 @@ def test_direct_first_request_keeps_preauth_credit_after_binding():
 
 def test_detached_send_outlives_cancelled_hello_barrier():
     async def run():
-        daemon = Server()
+        daemon = assemble_server()
         hello_entered = asyncio.Event()
         release = asyncio.Event()
         effects = []
@@ -672,7 +674,7 @@ def test_cancelled_hello_follower_still_requires_real_auth(tmp_path, proof):
     from store import Store, STREAM_TOKEN_HASH_VERSION
     async def run():
         store = Store(str(tmp_path / "barrier-auth.db")); store.start()
-        daemon = Server(store=store)
+        daemon = assemble_server(store=store)
         ws = Socket(); ws.remote_address = ("192.0.2.1", 12345)
         token = "synthetic-barrier-proof"
         effects, replies = [], []
@@ -717,7 +719,7 @@ def test_cancelled_hello_follower_still_requires_real_auth(tmp_path, proof):
 @pytest.mark.parametrize("durable,cancel_request", [(False, False), (True, True)])
 def test_barrier_repair_preserves_ordinary_and_explicit_cancellation(durable, cancel_request):
     async def run():
-        daemon = Server(); ws = Socket()
+        daemon = assemble_server(); ws = Socket()
         barrier = asyncio.create_task(asyncio.sleep(60))
         pool = daemon._admission_pools["durable" if durable else "ordinary"]
         credit = pool.acquire(ws, ("shared", "local"), 1)
@@ -757,7 +759,7 @@ def test_batched_ping_counterpart_records_exact_admission_refusal():
             async def recv(self):
                 return await emitted.get()
 
-        daemon = Server()
+        daemon = assemble_server()
         socket = CounterpartSocket()
         task = asyncio.create_task(daemon._handle_client(socket))
         try:
@@ -821,7 +823,7 @@ def test_post_main_release_drains_pending_ping_before_real_server_probe():
                     observed_prior_pong = True
                 return raw
 
-        daemon = Server()
+        daemon = assemble_server()
         socket = CounterpartSocket()
         task = asyncio.create_task(daemon._handle_client(socket))
         try:

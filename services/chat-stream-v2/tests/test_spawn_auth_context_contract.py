@@ -18,7 +18,9 @@ import pytest
 
 import spawnctl as spawnctl_mod
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import AUTH_CONTEXT_MARKER_BYTES, AUTH_CONTEXT_MARKER_DIR, SpawnCtl
 from store import Store
 
@@ -112,10 +114,10 @@ async def _dispatch_spawn(hosts: _Hosts, name: str) -> tuple[dict, dict | None, 
     store = Store(":memory:")
     store.start()
     try:
-        sessions = Sessions(store, tmux=hosts.tmux, local_host=hosta)
+        sessions = assemble_sessions(store, tmux=hosts.tmux, local_host=hosta)
         ctl = SpawnCtl(store, sessions, tmux=hosts.tmux, hosts=hosts)
         ctl._resolve_launch = _resolve
-        server = Server(store=store, sessions=sessions, spawnctl=ctl, local_host=hosta)
+        server = assemble_server(store=store, sessions=sessions, spawnctl=ctl, local_host=hosta)
         (reply,) = await server._dispatch(json.dumps({"objective": "Exercise the existing spawn contract",
             "type": "spawn",
             "host": HOSTC,

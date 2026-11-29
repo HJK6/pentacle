@@ -26,6 +26,7 @@ import pytest
 import spawnctl
 from spawnctl import SpawnCtl
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 HOST, NAME, REQUEST, KEY, NONCE = "diagnosis-host", "residual-seat", "request-original", "key-original", "nonce-original"
@@ -75,7 +76,7 @@ class FakePane:
 async def child(root, mode):
     store = Store(str(root / "sessions.db")); store.start()
     pane = FakePane(root, crash=True)
-    sessions = Sessions(store, tmux=pane, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=pane, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=pane, owner_instance_id="dead-instance")
     claimed = await store.atomic_claim_or_replay(HOST, NAME, idempotency_key=KEY,
         request_payload_hash=ctl._spawn_payload_hash(MSG), ttl_s=600, request_id=REQUEST,
@@ -96,7 +97,7 @@ async def inspect_case(root, variant):
     store = Store(str(root / "sessions.db")); store.start()
     try:
         pane = FakePane(root)
-        sessions = Sessions(store, tmux=pane, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=pane, local_host=HOST)
         await sessions.refresh()
         ctl = SpawnCtl(store, sessions, tmux=pane, owner_instance_id="new-instance")
         # External process/transcript discovery only: real transcript searching

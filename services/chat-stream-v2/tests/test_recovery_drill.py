@@ -41,6 +41,7 @@ def _seed(state: Path, *, populated=False):
                 from assistant_composite import AssistantComposite, AssistantCompositeConfig
                 from ledger import Ledger
                 from sessions import Sessions
+                from main import assemble_sessions
                 config = AssistantCompositeConfig.from_env({
                     "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1", "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": CHAT,
                     "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": "fixture-a:assistant",
@@ -53,7 +54,7 @@ def _seed(state: Path, *, populated=False):
                         {"stream_id": CHAT, "identity": f"captured-{i}",
                          "event": {"stream_id": CHAT, "kind": "ASSIST_TEXT", "text": f"Private fixture {i}", "raw": {}}}
                         for i in range(13)], limit=100)
-                    sessions = Sessions(store, local_host="fixture-chat")
+                    sessions = assemble_sessions(store, local_host="fixture-chat")
                     await sessions.refresh()
                     await store.put_report({"report_id": "captured-fixture-report", "from_stream_id": "fixture-a:assistant",
                         "to_stream_id": "fixture-a:assistant", "msg_id": 0, "status": "done", "summary": "Private fixture (test report body)",

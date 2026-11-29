@@ -572,13 +572,18 @@ class Classification(Tmp):
             ({"tier": "unit", "passed": True}, 0, "pass"),
             ({"tier": "unit", "passed": False, "reason": "ambient_tmux"}, 1, "setup_failure"),
             ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 2, "errors": 0}}, 1, "product_failure"),
-            ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 0, "errors": 3}}, 1, "unknown"),
+            ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 0, "errors": 3}}, 1, "product_failure"),
+            ({"tier": "unit", "passed": False, "reason": "test_failures", "counts": {"failures": 0, "errors": 0}}, 1, "unknown"),
             ({"tier": "unit", "passed": False, "reason": "timeout"}, 124, "timeout_unclassified"),
             ({"tier": "unit", "passed": False, "reason": "missing_junit"}, 1, "harness_failure"),
         ]
         for tier, rc, expected in cases:
             with self.subTest(expected, reason=tier.get("reason")):
                 self.assertEqual(ge.classify_run_gate(self.evidence(tier), rc, False, False)[0], expected)
+        # a setup ERROR alone is still a failed unit tier, under the runner's own code
+        setup_error = {"tier": "unit", "passed": False, "primary_outcome": "test_failures", "counts": {"failures": 0, "errors": 1}}
+        self.assertEqual(ge.classify_run_gate(self.evidence(setup_error), 1, False, False)[:2],
+                         ("product_failure", {"stage": "unit", "code": "test_failures"}))
         self.assertEqual(ge.classify_run_gate(self.tmp / "none.json", 1, False, False)[0], "harness_failure")
         self.assertEqual(ge.classify_run_gate(self.tmp / "none.json", 1, True, False)[0], "timeout_unclassified")
 

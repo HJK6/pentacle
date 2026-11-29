@@ -246,7 +246,9 @@ def test_all_logs_discard_private_wire_values_and_exception_text(caplog, tmp_pat
     import server
     from _shared import operator_auth
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store, STREAM_TOKEN_HASH_VERSION
     from test_slow_consumer_logging import _connection
 
@@ -278,11 +280,11 @@ def test_all_logs_discard_private_wire_values_and_exception_text(caplog, tmp_pat
         try:
             await store.open_session("fixture", "verified-seat", provider="codex", pane_status="pane_alive")
             await store.grant_stream_token("fixture", "verified-seat", hashlib.sha256(b"fixture-valid-seat-token").hexdigest(), STREAM_TOKEN_HASH_VERSION)
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             registry = operator_auth.OperatorCredentialRegistry(tmp_path / "credentials.json")
             _cid, envelope = registry.issue("pentacle", label="fixture")
             identity = operator_auth.decode_envelope(envelope)
-            daemon = Server(store=store, sessions=sessions)
+            daemon = assemble_server(store=store, sessions=sessions)
             daemon.operator_credential_registry = registry
             async with _connection(daemon=daemon) as (_d, peer, _queue, handler):
                 peer.remote_address = (sentinels["ip"], 54991)
@@ -498,6 +500,7 @@ async def test_request_store_diagnostics_do_not_borrow_concurrent_request(tmp_pa
     import time
     from types import SimpleNamespace
     from server import Server
+    from main import assemble_server
     from store import Store
     import server as server_module
     import store as store_module
@@ -515,7 +518,7 @@ async def test_request_store_diagnostics_do_not_borrow_concurrent_request(tmp_pa
 
     store = Store(str(tmp_path / 'request-timing.db'))
     store.start()
-    server = Server(store=store)
+    server = assemble_server(store=store)
     peers = (object(), object())
     server._connection_diagnostics = {p: SimpleNamespace(conn_id=str(i)) for i, p in enumerate(peers)}
     monkeypatch.setattr(server, '_diag_auth_finish', lambda _: None)
@@ -566,10 +569,11 @@ async def test_request_store_diagnostics_only_log_slow_requests(caplog, monkeypa
     import json
     from types import SimpleNamespace
     import server as server_module
+    import main
 
     clock = [0.0]
     peer = object()
-    server = server_module.Server(store=None)
+    server = main.assemble_server(store=None)
     server._connection_diagnostics = {peer: SimpleNamespace(conn_id='test')}
     monkeypatch.setattr(server_module, '_monotonic', lambda: clock[0])
     monkeypatch.setattr(server_module, 'REQUEST_STORE_DIAG_SLOW_SECONDS', 1.0)
@@ -593,9 +597,10 @@ async def test_request_store_diagnostics_only_log_slow_requests(caplog, monkeypa
 async def test_request_diagnostic_failure_cannot_replace_rpc(monkeypatch):
     from types import SimpleNamespace
     import server as module
+    import main
     from loop_watchdog import request_timing
     monkeypatch.setattr(module, 'REQUEST_STORE_DIAG_SLOW_SECONDS', 0)
-    daemon = module.Server()
+    daemon = main.assemble_server()
     peer = object()
     daemon._connection_diagnostics = {peer: SimpleNamespace(conn_id='fixture')}
     monkeypatch.setattr(daemon, '_diag_auth_finish', lambda _: None)

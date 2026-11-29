@@ -10,7 +10,9 @@ import pytest
 
 from assets import Assets
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 
 
@@ -27,14 +29,14 @@ def run_catalog_wire(tmp_path, scenario, catalog_spec="example__catalog"):
     async def main():
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
-        sessions = Sessions(store, local_host="node-alpha")
+        sessions = assemble_sessions(store, local_host="node-alpha")
         for name in ("owner", "other"):
             await sessions.open("node-alpha", name, provider="codex", pane_status="pane_alive")
             await store.grant_stream_token("node-alpha", name,
                 hashlib.sha256(("synthetic-" + name).encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION)
         assets = Assets(str(tmp_path / "assets.db"), sessions=sessions, fleet_hosts={"node-alpha", "node-beta"}, catalog_spec_id=catalog_spec)
         await assets.start()
-        server = Server(store=store, sessions=sessions, local_host="node-alpha")
+        server = assemble_server(store=store, sessions=sessions, local_host="node-alpha")
         server.handlers.update(assets.wire_handlers())
 
         async def dispatch(message, seat=None):

@@ -8,7 +8,9 @@ import pytest
 from websockets.asyncio.client import connect
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from test_close_defer_and_attribution import HOST, IdleTmux
 from test_work_unattended import cached
@@ -20,8 +22,8 @@ def test_real_socket_sole_active_lead_close_refuses(tmp_path, elevated):
         store = Store(":memory:")
         store.start()
         tmux = IdleTmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
-        server = Server(store=store, sessions=sessions, local_host=HOST, port=0, seat_operator_authority=elevated)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+        server = assemble_server(store=store, sessions=sessions, local_host=HOST, port=0, seat_operator_authority=elevated)
         name = "v2-close-fixture"
         stream = f"{HOST}:{name}"
         try:
@@ -77,8 +79,8 @@ def test_real_socket_sole_active_lead_close_refuses(tmp_path, elevated):
 async def environment(**fields):
     store = Store(); store.start()
     tmux = IdleTmux()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
-    server = Server(store=store, sessions=sessions, local_host=HOST, port=0)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+    server = assemble_server(store=store, sessions=sessions, local_host=HOST, port=0)
     await cached(store)
     row = await store.open_session(HOST, "v2-lead", pane_status="pane_alive",
         **({"role": "lead", "assigned_spec_id": "spec_demo__item_00"} | fields))
@@ -547,8 +549,8 @@ def test_parent_qa_close_does_not_wait_for_unrelated_projection_tail(tmp_path, h
     async def run():
         store = Store(); store.start()
         tmux = IdleTmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
-        server = Server(store=store, sessions=sessions, local_host=HOST, port=0)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+        server = assemble_server(store=store, sessions=sessions, local_host=HOST, port=0)
         parent, target = f"{HOST}:parent", f"{HOST}:qa"
         source = scanner(tmp_path)
         write_item(tmp_path, "item_00", status="in_progress")
@@ -670,8 +672,8 @@ def test_close_index_refresh_waits_for_apply_but_not_projection_tail(tmp_path):
 
     async def run():
         store = Store(); store.start()
-        sessions = Sessions(store, tmux=IdleTmux(), local_host=HOST)
-        server = Server(store=store, sessions=sessions, local_host=HOST, port=0)
+        sessions = assemble_sessions(store, tmux=IdleTmux(), local_host=HOST)
+        server = assemble_server(store=store, sessions=sessions, local_host=HOST, port=0)
         source = scanner(tmp_path)
         write_item(tmp_path, "item_00", status="in_progress")
         inv = WorkLanesInventory(store, sessions, server.broadcast, specs=source, settle_s=0, refresh_min_s=0)
@@ -717,7 +719,7 @@ def test_close_index_observation_rechecks_mark_during_apply(tmp_path, cause):
 
     async def run():
         store = Store(); store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         source = scanner(tmp_path)
         write_item(tmp_path, "item_00", status="in_progress")
         inv = WorkLanesInventory(store, sessions, lambda *a, **k: None,

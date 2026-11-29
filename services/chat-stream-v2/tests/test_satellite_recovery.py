@@ -128,10 +128,12 @@ def test_closed_source_reconstructs_and_drains_exact_history(tmp_path, monkeypat
                 assert await store.fetch_session_event_tail(f'{HOST}:seat', limit=500) == []
             assert [e['text'] for e in history] == ['initial', 'early-buffered', 'final-buffered']
             from sessions import Sessions, VerbError
+            from main import assemble_sessions
             from server import Server
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            from main import assemble_server
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await sessions.refresh()
-            server = Server(store=store, sessions=sessions, comms=None, local_host=HOST)
+            server = assemble_server(store=store, sessions=sessions, comms=None, local_host=HOST)
             request = {'stream_id': f'{HOST}:seat', 'generation': original['session_generation'],
                        '_auth_context': {'operator_authenticated': True}}
             response = await server._on_request_stream_events(request)

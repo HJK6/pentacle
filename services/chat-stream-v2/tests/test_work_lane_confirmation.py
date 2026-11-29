@@ -11,6 +11,7 @@ import pytest
 from assistant_composite import AssistantComposite
 from notification_answer_fixture import fixture
 from server import Server
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION
 from test_work_lanes import seed_lane_work
 from test_assistant_prose_mirror import ASSISTANT, _config_for
@@ -38,7 +39,7 @@ async def _journey(tmp_path, *, delivered, comment, refusal=None, transport="pro
         token = "confirmation-fixture-token"
         assert await store.grant_stream_token("fixture", "v2-test", hashlib.sha256(token.encode()).hexdigest(),
                                                STREAM_TOKEN_HASH_VERSION) == "ok"
-        server = Server(port=0, store=store, sessions=sessions, comms=comms, local_host="fixture")
+        server = assemble_server(port=0, store=store, sessions=sessions, comms=comms, local_host="fixture")
         server.assistant_composite = composite
         server.handlers.update(notify.wire_handlers())
 

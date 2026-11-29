@@ -13,6 +13,7 @@ from alerts import Alerts
 from notify import Notify
 from server import (Server, FIXED_SYSTEM_PRODUCER_STREAM_ID,
                     WMI_BACKUP_PRODUCER_STREAM_ID, BOT_MESSAGING_PRODUCER_STREAM_ID)
+from main import assemble_server
 from test_error_adapters import Recorder, expected_episode
 
 CD, BACKUP, BOT = FIXED_SYSTEM_PRODUCER_STREAM_ID, WMI_BACKUP_PRODUCER_STREAM_ID, BOT_MESSAGING_PRODUCER_STREAM_ID
@@ -77,7 +78,7 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
         self.notify = Notify(str(self.root / 'notifications.db'), alerts=self.alerts)
         await self.notify.start()
         self.addAsyncCleanup(self.notify.stop)
-        self.server = Server()
+        self.server = assemble_server()
         self.server.handlers.update(self.notify.wire_handlers())
 
     async def test_A1_A2_A3_authenticated_frames_commit_before_fact_and_reply(self):
@@ -206,7 +207,7 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
                     path.write_text(token)
                 hello = dict(type='hello', request_id='hello', from_stream_id=BOT, stream_token=token,
                              subscribe={'snapshot': False, 'mode': 'rpc'})
-                self.assertEqual((await dispatch(Server(), Peer(), hello))['error_code'], 'system_producer_auth_required')
+                self.assertEqual((await dispatch(assemble_server(), Peer(), hello))['error_code'], 'system_producer_auth_required')
 
     async def test_A7_bot_rotation_revokes_bound_peer_and_accepts_new_token(self):
         peer = await authenticate(self.server, BOT)
@@ -238,7 +239,7 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
             for enabled in (False, True):
                 notify = Notify(str(self.root / f'reply-{actor.replace(":", "_")}-{enabled}.db'), alerts=self.alerts)
                 await notify.start()
-                server = Server(); server.handlers.update(notify.wire_handlers())
+                server = assemble_server(); server.handlers.update(notify.wire_handlers())
                 try:
                     peer = await authenticate(server, actor)
                     with patch('_shared.notifications_store._iso_now', return_value='2026-01-15T00:00:00Z'), patch('_shared.notifications_store.uuid.uuid4', return_value='00000000-0000-4000-8000-000000000099'):

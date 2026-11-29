@@ -196,6 +196,7 @@ def test_hourly_line_group_totals(caplog):
         "history_pages": {"calls": 1, "execution_ms": 125.0},
         "wire_history_pages": {"calls": 0, "execution_ms": 0.0},
         "proof_reads": {"calls": 0, "execution_ms": 0.0},
+        "routing_positions": {"calls": 0, "execution_ms": 0.0},
     }
     assert line["feature_total"] == {"calls": 10, "execution_ms": 1750.0}
     assert line["all_calls"] == {"calls": 12, "execution_ms": 2000.0}

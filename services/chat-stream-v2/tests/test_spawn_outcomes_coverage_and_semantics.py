@@ -24,6 +24,7 @@ import pytest
 
 import spawnctl as spawnctl_mod  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from sessions import VerbError  # noqa: E402
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
@@ -88,7 +89,7 @@ def test_admitted_cancelled_spawn_gets_an_outcome_row(monkeypatch: pytest.Monkey
         store.start()
         try:
             tmux = BootingTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             with pytest.raises(asyncio.CancelledError):
                 await ctl.spawn(
@@ -136,7 +137,7 @@ def test_admitted_sessions_gain_outcome_after_interrupted_spawn(
         store.start()
         try:
             tmux = BootingTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             with pytest.raises(asyncio.CancelledError):
                 await ctl.spawn(
@@ -179,7 +180,7 @@ def test_readiness_timeout_is_typed_not_a_kill_signal(
         store.start()
         try:
             tmux = BootingTmux()  # never renders the marker -> timeout
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             with pytest.raises(VerbError) as excinfo:
                 await ctl.spawn(

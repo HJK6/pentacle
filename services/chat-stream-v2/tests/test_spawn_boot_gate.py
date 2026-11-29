@@ -16,6 +16,7 @@ import asyncio
 from pathlib import Path
 
 from server import Server  # noqa: E402
+from main import assemble_server
 
 
 class StubSpawn:
@@ -35,7 +36,7 @@ class StubSpawn:
 def test_spawn_waits_for_the_gate_but_other_verbs_do_not() -> None:
     async def _go() -> None:
         spawn = StubSpawn()
-        server = Server(spawnctl=spawn, local_host="localhost")
+        server = assemble_server(spawnctl=spawn, local_host="localhost")
         server.spawn_ready.clear()  # boot window: gate closed
 
         task = asyncio.create_task(
@@ -67,7 +68,7 @@ def test_spawn_waits_for_the_gate_but_other_verbs_do_not() -> None:
 def test_await_spawn_waits_for_the_gate() -> None:
     async def _go() -> None:
         spawn = StubSpawn()
-        server = Server(spawnctl=spawn, local_host="localhost")
+        server = assemble_server(spawnctl=spawn, local_host="localhost")
         server.spawn_ready.clear()  # restarted daemon: startup reconcile running
 
         task = asyncio.create_task(

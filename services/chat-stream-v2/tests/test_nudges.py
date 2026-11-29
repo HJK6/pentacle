@@ -23,6 +23,7 @@ from ledger import (  # noqa: E402
 from main import parse_args  # noqa: E402
 from mirror import Mirror, MirrorConfig  # noqa: E402
 from sessions import Sessions, genuine_activity_epoch  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -95,7 +96,7 @@ class Harness:
     def __init__(self, store: Store, config: NudgeConfig | None = None) -> None:
         self.store = store
         self.tmux = RecordingTmux()
-        self.sessions = Sessions(store, tmux=self.tmux, local_host=HOST)
+        self.sessions = assemble_sessions(store, tmux=self.tmux, local_host=HOST)
         self.spawnctl = SpawnCtl(store, self.sessions, tmux=self.tmux)
         self.comms = Comms(store, self.sessions, self.spawnctl)
         self.mirror = Mirror(

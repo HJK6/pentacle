@@ -28,6 +28,7 @@ from claude_jsonl_norm import normalize_claude_jsonl_records  # noqa: E402
 from ingest import Ingest, _StreamIngest, _identity_key, _jsonl_event_identity  # noqa: E402
 from inventory import InventoryEmitter  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 
@@ -66,7 +67,7 @@ def test_ingest_slow_pass_accounts_for_real_replay(tmp_path, monkeypatch, caplog
 
     async def go():
         store = _open_store()
-        sessions = Sessions(store, tmux=None, local_host="h")
+        sessions = assemble_sessions(store, tmux=None, local_host="h")
 
         async def broadcast(_frame):
             pass
@@ -135,7 +136,7 @@ def test_ingest_slow_pass_counts_segments_and_commits_before_publication_failure
 
     async def go():
         store = _open_store()
-        sessions = Sessions(store, tmux=None, local_host="h")
+        sessions = assemble_sessions(store, tmux=None, local_host="h")
 
         async def broadcast(frame):
             nonlocal delay_s
@@ -467,7 +468,7 @@ def test_ingest_advances_summary_only_from_persisted_turn_event() -> None:
 
         try:
             await store.open_session("h", "v2-codex", visibility="visible", pane_pid="8123", created_at="2024-12-31T00:00:00Z")
-            sessions = Sessions(store, local_host="h")
+            sessions = assemble_sessions(store, local_host="h")
             await sessions.refresh()
             ingest = Ingest(
                 store,

@@ -7,7 +7,9 @@ from pathlib import Path
 import sys
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import STREAM_TOKEN_HASH_VERSION
 from test_work_lanes import FD, run, synthetic_epic
 from test_work_lane_goals import write_goal
@@ -61,9 +63,9 @@ def test_leadless_progress_changes_within_one_automatic_sweep(tmp_path, monkeypa
         token_hash = hashlib.sha256(b"fixture-lane-token").hexdigest()
         assert await env.store.grant_stream_token("fixture-root", "visible", token_hash, STREAM_TOKEN_HASH_VERSION) == "ok"
         lane = (await env.adopt(state="paused", lead=False, owner="operator"))["lane"]
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
         server.assistant_composite = env.composite
         specs = SpecsSubsystem(session_summaries=sessions.list_open, changed_callback=lambda ids: None, debounce_s=0)
         inv = WorkLanesInventory(env.store, sessions, server.broadcast, specs=specs, sweep_interval_s=0.2, settle_s=0)
@@ -121,9 +123,9 @@ def test_real_cli_conflict_has_exact_code_and_lane_id(tmp_path):
         assert await env.store.grant_stream_token("fixture-root", "visible", token_hash, STREAM_TOKEN_HASH_VERSION) == "ok"
         holder = await a1_holder(env)
         target = (await env.adopt("stream:socket-target", state="paused", owner="operator"))["lane"]
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
         server.assistant_composite = env.composite
         try:
             port = await server.bind()
@@ -164,9 +166,9 @@ def test_real_cli_preview_then_apply_both_shapes(tmp_path):
         write_goal(memory, new_lane, "newlane")
         write_goal(memory, promote_lane, "promote")
         await reconcile(env.store, scanner(memory))
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
         server.assistant_composite = env.composite
         specs = SpecsSubsystem(session_summaries=sessions.list_open, changed_callback=lambda ids: None, debounce_s=0)
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast, specs=specs,

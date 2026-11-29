@@ -22,6 +22,7 @@ import pytest
 
 import spawnctl as spawnctl_mod  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -90,7 +91,7 @@ def _run_boot_not_ready(tmux, msg):
         store = Store(":memory:")
         store.start()
         try:
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             ctl._resolve_launch = _codex_resolve  # bypass LocalMachine resolution
             with pytest.raises(VerbError) as exc:
                 await ctl.spawn(msg, HOST)
@@ -155,7 +156,7 @@ def test_rollback_confirm_timeout_retains_one_handle_then_reconciles(
                 kill_stalls=spawnctl_mod.ROLLBACK_KILL_ATTEMPTS,
                 state_override="alive",
             )
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
             ctl._resolve_launch = _codex_resolve
             reply = await ctl.spawn(
                 {"objective": "Exercise the existing spawn contract",
@@ -211,7 +212,7 @@ def test_creation_timeout_mark_failure_keeps_preexisting_intent(
         store.start()
         try:
             tmux = UncertainCreateTmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
 
             async def _unknown(_name, _tmux):
                 return "unknown"

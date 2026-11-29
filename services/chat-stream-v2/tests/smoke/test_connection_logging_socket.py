@@ -22,7 +22,9 @@ from websockets.exceptions import ConnectionClosed
 
 from _shared import operator_auth
 from server import CLIENT_SEND_QUEUE_MAX, Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import STREAM_TOKEN_HASH_VERSION, Store
 
 LOGGER = "chat_streamd_v2.server"
@@ -218,13 +220,13 @@ async def _daemon(tmp_path, caplog, *, tls=False, dot=False):
         await store.grant_stream_token(
             "fixture", "socket-seat", hashlib.sha256(TOKEN.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION,
         )
-        sessions = Sessions(store, local_host="fixture")
+        sessions = assemble_sessions(store, local_host="fixture")
         await sessions.refresh()
         options = {}
         if tls:
             cert, key = _self_signed(tmp_path)
             options.update(dot_tls_port=0, dot_tls_cert=cert, dot_tls_key=key, dot_tls_binds=["127.0.0.1"])
-        server = Server(
+        server = assemble_server(
             host="127.0.0.1", port=0, store=store, sessions=sessions,
             local_host="fixture", dot_principal_stream_ids=[SEAT] if dot else [], **options,
         )

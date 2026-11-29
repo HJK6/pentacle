@@ -20,7 +20,9 @@ def test_real_ledger_report_completes_before_close_and_wakes_once(delegated, ter
     import hashlib
     from ledger import Ledger
     from sessions import Sessions
+    from main import assemble_sessions
     from server import Server
+    from main import assemble_server
     from store import STREAM_TOKEN_HASH_VERSION
     async def run():
         async with setup() as (store, composite, rows):
@@ -38,7 +40,7 @@ def test_real_ledger_report_completes_before_close_and_wakes_once(delegated, ter
                 decision_id='d', transition='start', from_phase='discussion',
                 to_phase='execution', operator_basis_message_ids=['work']), lane, 2),
                 actor_stream_id=LEAD)
-            sessions = Sessions(store, local_host=LEAD.split(':', 1)[0])
+            sessions = assemble_sessions(store, local_host=LEAD.split(':', 1)[0])
             await sessions.refresh()
             ledger = Ledger(store, sessions=sessions)
             closed = []
@@ -50,7 +52,7 @@ def test_real_ledger_report_completes_before_close_and_wakes_once(delegated, ter
             # Leave the actual ledger validation, persistence and close ordering
             # intact; only the external session termination effect is captured.
             ledger._terminate_after_report = close_after_completion
-            server = Server(store=store, sessions=sessions, ledger=ledger)
+            server = assemble_server(store=store, sessions=sessions, ledger=ledger)
             server.assistant_composite = composite
             token = 'fixture-terminal-token'
             await store.grant_stream_token(*LEAD.split(':', 1),
@@ -415,10 +417,12 @@ def test_real_blob_publication_retains_verified_download_envelope(tmp_path):
     import hashlib
     from types import SimpleNamespace
     from blobs import BlobStore
+    from main import assemble_blobs
     from server import Server
+    from main import assemble_server
     async def run():
         async with setup() as (store, composite, rows):
-            blobs = BlobStore(str(tmp_path/'blobs'), attachment_store=store)
+            blobs = assemble_blobs(str(tmp_path/'blobs'), attachment_store=store)
             await blobs.start()
             handlers = blobs.wire_handlers()
             body = b'%PDF generated synthetic result artifact'
@@ -433,7 +437,7 @@ def test_real_blob_publication_retains_verified_download_envelope(tmp_path):
                 '_auth_context': upload_auth, '_client_websocket': owner})
             key = hashlib.sha256(body).hexdigest()
             assert uploaded['blob_sha'] == key
-            server = Server(store=store, comms=SimpleNamespace(blob_store=blobs))
+            server = assemble_server(store=store, comms=SimpleNamespace(blob_store=blobs))
             composite.publication_attachments = server._assistant_publication_attachments
             await _seed_dispatch(store, input_identity='input', dispatch_id='d',
                                  target=LUNA, generation=rows[LUNA]['session_generation'])
@@ -464,13 +468,14 @@ def test_real_token_auth_context_carries_generation_to_transaction():
     import hashlib
     from store import STREAM_TOKEN_HASH_VERSION
     from server import Server
+    from main import assemble_server
     class Peer:
         remote_address = ('127.0.0.1', 1234)
     async def run():
         async with setup() as (store, composite, rows):
             token = 'fixture-token-only'
             await store.grant_stream_token(*ASTRA.split(':', 1), hashlib.sha256(token.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION)
-            server = Server(store=store)
+            server = assemble_server(store=store)
             auth = await server._auth_context(Peer(), {'stream_token': token, 'from_stream_id': ASTRA})
             assert auth['token_verified']
             assert auth['session_generation'] == rows[ASTRA]['session_generation']
@@ -567,6 +572,7 @@ def test_real_server_report_preserves_authenticated_successor_generation(replace
     import hashlib
     from types import SimpleNamespace
     from server import Server
+    from main import assemble_server
     from store import STREAM_TOKEN_HASH_VERSION
     class Peer:
         remote_address = ('127.0.0.1', 1234)
@@ -589,7 +595,7 @@ def test_real_server_report_preserves_authenticated_successor_generation(replace
                 if before_close:
                     await before_close(reply)
                 return reply
-            server = Server(store=store, ledger=SimpleNamespace(report=persist))
+            server = assemble_server(store=store, ledger=SimpleNamespace(report=persist))
             server.assistant_composite = composite
             auth = await server._auth_context(Peer(), {'stream_token': token, 'from_stream_id': successor})
             assert auth['token_verified'] and auth['session_generation'] == first['session_generation']

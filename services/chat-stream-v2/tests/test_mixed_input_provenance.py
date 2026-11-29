@@ -472,12 +472,13 @@ def test_send_occurrence_is_durable_and_never_borrowed(tmp_path, case):
         h = _Harness(tmp_path)
         if case == 'restart':
             from sessions import Sessions
+            from main import assemble_sessions
             from spawnctl import SpawnCtl
             from comms import Comms
             h.store.stop()
             h.store = Store(str(tmp_path / 'restart.db'))
             h.store.start()
-            h.sessions = Sessions(h.store, tmux=h.tmux, local_host=HOST)
+            h.sessions = assemble_sessions(h.store, tmux=h.tmux, local_host=HOST)
             h.comms = Comms(h.store, h.sessions, SpawnCtl(h.store, h.sessions, tmux=h.tmux))
         try:
             await h.start()

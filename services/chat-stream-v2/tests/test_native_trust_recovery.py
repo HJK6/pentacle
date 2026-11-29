@@ -8,6 +8,7 @@ import time
 import pytest
 import spawnctl as spawnctl_mod
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from submission_events import EventProof
@@ -47,7 +48,7 @@ def test_native_dialog_script_receives_one_enter_and_proof_continues(tmp_path, c
                     if 'USER\n' in pane: return EventProof('proven',sid,0,event_id=1)
                     await asyncio.sleep(.005)
                 return EventProof('pending',sid,0,reason='timeout')
-        ctl = SpawnCtl(Store(':memory:'), Sessions(Store(':memory:'),local_host=HOST), tmux=tmux, submission_proof=Proof())
+        ctl = SpawnCtl(Store(':memory:'), assemble_sessions(Store(':memory:'),local_host=HOST), tmux=tmux, submission_proof=Proof())
         try:
             result = await ctl._confirm_native_initial_prompt(HOST+':child', TEXT)
             assert result.proven, 'baseline times out at the current trust dialog without Enter'
@@ -64,7 +65,7 @@ def test_late_native_settlement_retains_failed_outcome_receipt(monkeypatch, orig
         store = Store(':memory:'); store.start()
         try:
             tmux = PeerEventTmux(alive=True, pane_pid='12345', screen='composer')
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux, owner_instance_id='same-daemon')
             await sessions.open(HOST,'late',provider='codex',objective='Probe late native delivery')
             await store.reserve_stream_id(HOST,'late',ttl_s=60,request_id='late-request',nonce='TEST',owner_instance_id='same-daemon')
@@ -99,7 +100,7 @@ def test_disconnected_native_failure_notifies_parent_durably(monkeypatch, caplog
             class Tui(CodexTui):
                 async def capture(self,name): return pane
             tmux=Tui()
-            sessions=Sessions(store,tmux=tmux,local_host=HOST)
+            sessions=assemble_sessions(store,tmux=tmux,local_host=HOST)
             class Proof:
                 async def wait_for_initial_user_event(self,sid,**kw): return EventProof('pending',sid,0,reason='timeout')
             ctl=SpawnCtl(store,sessions,tmux=tmux,submission_proof=Proof())
@@ -132,7 +133,7 @@ def test_slow_capture_cannot_extend_native_proof_deadline(monkeypatch):
                 await asyncio.sleep(kw['timeout_s'])
                 return EventProof('pending',sid,0,reason='timeout')
         store=Store(':memory:')
-        ctl=SpawnCtl(store,Sessions(store,local_host=HOST),tmux=Pane(),submission_proof=Proof())
+        ctl=SpawnCtl(store,assemble_sessions(store,local_host=HOST),tmux=Pane(),submission_proof=Proof())
         result=await asyncio.wait_for(ctl._confirm_native_initial_prompt(HOST+':child',TEXT),.2)
         assert result.state=='pending'
     asyncio.run(run())

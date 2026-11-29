@@ -197,6 +197,7 @@ async def test_actual_server_retry_inventory_store_and_complete_window(tmp_path)
     from datetime import datetime, timezone
     from websockets.asyncio.client import connect
     from server import Server
+    from main import assemble_server
     from notification_answer_fixture import fixture
     probe=load('health-probe')
     sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
@@ -208,7 +209,7 @@ async def test_actual_server_retry_inventory_store_and_complete_window(tmp_path)
     start=datetime.now(timezone.utc).isoformat()
     try:
         async with fixture(tmp_path,host='fixture') as (_,_,comms,_,sessions,store):
-            server=Server(store=store,sessions=sessions,comms=comms,local_host='fixture',binds=['127.0.0.1'],port=0,dot_tls_port=0,dot_tls_binds=[],dot_tls_cert='',dot_tls_key='')
+            server=assemble_server(store=store,sessions=sessions,comms=comms,local_host='fixture',binds=['127.0.0.1'],port=0,dot_tls_port=0,dot_tls_binds=[],dot_tls_cert='',dot_tls_key='')
             server.runtime_sha='';server.spawn_ready.clear();server.inventory_ready.clear()
             port=await server.bind();url=f'ws://127.0.0.1:{port}'
             async def ready():

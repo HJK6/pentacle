@@ -126,9 +126,11 @@ async def _ceremony(root: Path):
     import local_admin
     import store_consent as consent
     from server import Server
+    from main import assemble_server
     from store import STREAM_TOKEN_HASH_VERSION
     from test_lifecycle_authority import Env, IdleTmux
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
 
     db = root / 'daemon.sqlite'
@@ -142,8 +144,8 @@ async def _ceremony(root: Path):
     store.start()
     try:
         tmux = IdleTmux()
-        sessions = Sessions(store, tmux=tmux, local_host='node-a')
-        server = Server(store=store, sessions=sessions, local_host='node-a', port=0)
+        sessions = assemble_sessions(store, tmux=tmux, local_host='node-a')
+        server = assemble_server(store=store, sessions=sessions, local_host='node-a', port=0)
         assert server.operator_credential_registry.path.resolve().is_relative_to(root)
         registry = server.operator_credential_registry
         registry.initialize()
@@ -284,7 +286,7 @@ async def _ceremony(root: Path):
         await phone.close()
         phone, snapshot = await socket('pentacle-mobile', cid)
         assert snapshot['capabilities']['consent_enrollment_offer_v1'] is True
-        old_host = Server(store=store, sessions=sessions, local_host='other-host', port=0)
+        old_host = assemble_server(store=store, sessions=sessions, local_host='other-host', port=0)
         await old_host.bind()
         servers.append(old_host)
         switched, snapshot = await socket('pentacle-mobile', cid, target=f'ws://127.0.0.1:{old_host.port}')

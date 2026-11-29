@@ -20,6 +20,7 @@ import json
 
 import server
 from server import Server
+from main import assemble_server
 
 
 class SendSpy:
@@ -81,7 +82,7 @@ def _loads(ws: SendSpy) -> list[int]:
 
 def test_byte_identical_suppressed_only_after_delivery_and_changed_always_sent() -> None:
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = SendSpy()
         daemon._register_client(ws)  # starts the writer loop
         _sub(daemon, ws)
@@ -112,7 +113,7 @@ def test_enqueue_never_suppresses_only_delivery_does() -> None:
     enqueue — suppression is gated on delivery, not enqueue. This is the core
     invariant the enqueue-time digest violated (delivery invariant)."""
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = SendSpy()
         queue = _attach_no_writer(daemon, ws)
 
@@ -131,7 +132,7 @@ def test_evicted_before_delivery_does_not_poison_digest_client_converges() -> No
     an identical frame broadcast afterwards is still enqueued (delivered later),
     so the client converges instead of silently losing the update."""
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = SendSpy()
         queue = _attach_no_writer(daemon, ws)
 
@@ -156,7 +157,7 @@ def test_in_flight_frame_not_yet_delivered_is_not_suppressed() -> None:
     send unblocks the client converges (both the held frame and any later state
     reach the wire)."""
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = SendSpy()
         ws.gate = asyncio.Event()  # hold sends
         daemon._register_client(ws)
@@ -177,7 +178,7 @@ def test_in_flight_frame_not_yet_delivered_is_not_suppressed() -> None:
 
 async def _assert_latest_state_after_pending_change(*, b_queued: bool) -> None:
     """Assert A-delivered/B-pending/A-arriving finishes at newest A."""
-    daemon = Server()
+    daemon = assemble_server()
     ws = SendSpy()
     daemon._register_client(ws)
     _sub(daemon, ws)
@@ -225,7 +226,7 @@ def test_reconnect_reseeds_digest() -> None:
     """`_unregister_client` clears the digest, so a reconnecting client is sent a
     full frame (the hello snapshot also reseeds)."""
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = SendSpy()
         daemon._register_client(ws)
         _sub(daemon, ws)
@@ -250,7 +251,7 @@ def test_chat_event_is_never_deduped() -> None:
     """Append-only `chat.event` is not coalescible: two identical events are both
     delivered (delivery invariant — inventory can never restore a lost event)."""
     async def run() -> None:
-        daemon = Server()
+        daemon = assemble_server()
         ws = SendSpy()
         daemon._register_client(ws)
         _sub(daemon, ws)

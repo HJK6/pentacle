@@ -11,6 +11,7 @@ from boot_ready import approval_prompt_visible
 from comms import Comms
 from outbound_notices import OutboundNoticeQueue
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_codex_reset_consumption_guard import RESET_INTERSTITIAL
@@ -91,7 +92,7 @@ def immediate_transport_ticks(monkeypatch):
 async def delivery(tmux, provider):
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     try:
         if provider is not None:
             await sessions.open(HOST, NAME, provider=provider)
