@@ -10,9 +10,12 @@ from typing import Any, Awaitable, Callable
 DEFAULT_INVENTORY_MIN_INTERVAL_S = 2.0
 # Observation timestamps are useful on the wire, but they are not changes to
 # the inventory.  In particular, context_updated_at advances on every sampled
-# footer even when its token/window/level tuple is unchanged.
+# footer even when its token/window/level tuple is unchanged, and the capture
+# clocks advance on every capture, idle panes included.  last_activity is a
+# change: it moves only when the pane's content or admitted activity does.
 _VOLATILE_SIGNATURE_FIELDS = frozenset({
-    "last_activity", "genuine_activity_at", "context_updated_at",
+    "genuine_activity_at", "context_updated_at",
+    "capture_observed_at", "watch_working_at",
 })
 
 
