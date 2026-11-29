@@ -71,7 +71,7 @@ from mirror import _extract_live_state
 from outbound_notices import ensure_notice_marker, notice_needle
 from sessions import VerbError
 from tmux_transport import (
-    PROVIDER_PROMPT_WAITING, RECEIPT_TIMEOUT_S, approval_prompt_refusal,
+    PROVIDER_PROMPT_WAITING, RECEIPT_TIMEOUT_S, a14b_observed, approval_prompt_refusal,
     assert_injectable, receipt_needle, sanitize_injectable,
 )
 from submission_events import (
@@ -469,7 +469,8 @@ class Comms:
             if not await tmux.input_mode_clear(name):
                 return {"outcome": "deferred", "reason": "pane_mode_active_or_unknown"}
             pane = await tmux.capture(name)
-            if approval_prompt_visible(pane):
+            a14b = {"provider": "claude", "path": "compact"}
+            if a14b_observed(approval_prompt_visible(pane), pane, "before_paste", **a14b):
                 refusal = approval_prompt_refusal(stream_id, "compact", "not_started")
                 return {"outcome": "deferred", "reason": refusal.code}
             if (
@@ -493,7 +494,8 @@ class Comms:
                     if proof.proven:
                         return {"outcome": "submitted", **proof.audit_fields()}
                     current_pane = await tmux.capture(name)
-                    if approval_prompt_visible(current_pane):
+                    if a14b_observed(approval_prompt_visible(current_pane), current_pane,
+                                     "retry_enter", **a14b):
                         refusal = approval_prompt_refusal(stream_id, "compact", "enter_failed")
                         return {"outcome": "pending_input", "reason": refusal.code, **proof.audit_fields()}
                     if (claude_command_exactly_in_active_draft(current_pane, command)
@@ -943,7 +945,7 @@ class Comms:
             await self._prepare_tell_input(msg, tell_id, route, body, digest, original, watermark)
             prepared = True
         confirmed, attempts, provider, active_draft, proof, watermark, refusal_phase = await self._attempt_delivery(
-            msg, route, body, before_paste=before_paste, recovery_verb="tell",
+            msg, route, body, before_paste=before_paste, recovery_verb="tell", attempt_id=tell_id,
         )
         answer = None
         if msg.get("_notification_answer_generation"):
@@ -1509,7 +1511,7 @@ class Comms:
 
     async def _attempt_delivery(
         self, msg: dict[str, Any], route: dict[str, Any], body: str,
-        *, before_paste=None, recovery_verb=None,
+        *, before_paste=None, recovery_verb=None, attempt_id: str | None = None,
     ) -> tuple[bool, int, str, bool, EventProof, EventWatermark, str | None]:
         """Deliver ``body`` and return proof, attempts, provider, and active-draft evidence."""
         target = str(route["final_target"])
@@ -1534,7 +1536,7 @@ class Comms:
             confirmed, attempts, active_draft, proof, watermark, refusal_phase = await self._inject_body(
                 tmux, name, body, provider, bool(msg.get("urgent")), target,
                 durable_proof=msg.get("_durable_notice_proof") is True,
-                before_paste=prepare, recovery_verb=recovery_verb,
+                before_paste=prepare, recovery_verb=recovery_verb, attempt_id=attempt_id,
             )
         finally: _POOL_INPUT_MESSAGE.reset(token)
         return confirmed, attempts, provider, active_draft, proof, watermark, refusal_phase
@@ -1573,6 +1575,7 @@ class Comms:
     async def _inject_body(
         self, tmux: Any, name: str, body: str, provider: str, urgent: bool, stream_id: str,
         *, durable_proof: bool = False, before_paste: Any = None, recovery_verb: str | None = None,
+        attempt_id: str | None = None,
     ) -> tuple[bool, int, bool, EventProof, EventWatermark, str | None]:
         """Paste once, then perform only the bounded provider recovery."""
         # B6: `urgent` is SENDER-chosen — one Escape, then the message. The
@@ -1592,7 +1595,8 @@ class Comms:
                 await self._assert_codex_pane_input_safe(stream_id, before)
         before = before if before is not None else await tmux.capture(name)
         path = "notice" if durable_proof else "tell"
-        if approval_prompt_visible(before):
+        a14b = {"provider": provider, "path": path, "attempt_id": attempt_id}
+        if a14b_observed(approval_prompt_visible(before), before, "before_paste", **a14b):
             raise approval_prompt_refusal(stream_id, path, "not_started")
         proof_provider = provider in SUBMIT_PREDICATES
         watermark = (await self._watermark_before_action(stream_id) if proof_provider
@@ -1638,7 +1642,7 @@ class Comms:
         # only when this exact body (or its exact collapsed placeholder) is
         # still in the editable Codex composer.  It is never a re-paste.
         pane = await tmux.capture(name)
-        if approval_prompt_visible(pane):
+        if a14b_observed(approval_prompt_visible(pane), pane, "retry_enter", **a14b):
             refusal = approval_prompt_refusal(stream_id, "retry", "enter_failed")
             return False, 1, False, replace(proof, reason=refusal.code), watermark, refusal.extra["phase"]
         in_draft = (
@@ -1965,9 +1969,11 @@ class Comms:
         finally: _POOL_INPUT_MESSAGE.reset(token)
 
     @staticmethod
-    def _assert_fallback_retry_composer(target: str, provider: str, body: str, observation: list[str]) -> None:
+    def _assert_fallback_retry_composer(
+        target: str, provider: str, body: str, observation: list[str], a14b: dict[str, Any],
+    ) -> None:
         pane = observation[-1] if observation else ""
-        if approval_prompt_visible(pane):
+        if a14b_observed(approval_prompt_visible(pane), pane, "retry_enter", **a14b):
             raise approval_prompt_refusal(target, "retry", "enter_failed")
         draft = DRAFT_PREDICATES.get(provider)
         if not (pane and draft and draft(pane, body)):
@@ -1999,7 +2005,9 @@ class Comms:
                 await self._assert_codex_pane_input_safe(target, before)
 
         before = before if before is not None else await tmux.capture(name)
-        if approval_prompt_visible(before):
+        a14b = {"provider": provider, "attempt_id": plan.message.get("request_id"),
+                "path": "send_now" if plan.message.get("_queued_send_now_operation") else "chat_send"}
+        if a14b_observed(approval_prompt_visible(before), before, "before_paste", **a14b):
             raise approval_prompt_refusal(target, "send", "not_started")
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
@@ -2010,7 +2018,7 @@ class Comms:
             )
             if confirmed:
                 return True, 1, False, provider, None
-            self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation)
+            self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation, a14b)
             async with self._account_input_guard(target,phase="enter_failed",execution=True):
                 enter_mode_reason = await self._send_enter(tmux, name)
             confirmed = await measure("proof_poll_ms", self.spawnctl._await_marker,
@@ -2030,7 +2038,7 @@ class Comms:
             return True, 1, False, provider, None
         if provider == "claude":
             pane = await tmux.capture(name)
-            if approval_prompt_visible(pane):
+            if a14b_observed(approval_prompt_visible(pane), pane, "retry_enter", **a14b):
                 raise approval_prompt_refusal(target, "retry", "enter_failed")
             if not claude_prompt_in_active_draft(pane, plan.wire_text):
                 return False, 1, False, provider, self._claude_commit_mode(pane, pane_mode_reason)
@@ -2049,7 +2057,7 @@ class Comms:
                 mode = self._claude_commit_mode(pane, mode)
             return False, 2, in_draft, provider, mode
         if provider != "codex":
-            self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation)
+            self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation, a14b)
             async with self._account_input_guard(target,phase="enter_failed",execution=True):
                 enter_mode_reason = await self._send_enter(tmux, name)
             confirmed = await measure("proof_poll_ms", self._submission_evidence,
@@ -2062,7 +2070,7 @@ class Comms:
                 claude_prompt_in_active_draft(pane, plan.wire_text) if provider == "claude" else False
             ), provider, pane_mode_reason or enter_mode_reason
         pane = await tmux.capture(name)
-        if approval_prompt_visible(pane):
+        if a14b_observed(approval_prompt_visible(pane), pane, "retry_enter", **a14b):
             raise approval_prompt_refusal(target, "retry", "enter_failed")
         if not codex_prompt_in_active_draft(pane, plan.wire_text, exact=True):
             return False, 1, False, provider, pane_mode_reason

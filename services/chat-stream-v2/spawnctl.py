@@ -1765,6 +1765,7 @@ class SpawnCtl:
                         # Mark before input: ambiguity never authorizes a second Enter.
                         self._native_trust_entered.add(stream_id)
                         log.warning("native trust_dialog recovery stream=%s action=single_enter", stream_id)
+                        tmux_transport.a14b_observed(False, pane, "trust_enter", provider="codex", path="trust")
                         await tmux.send_enter(name)
                 except Exception:
                     log.debug("native proof pane recovery unavailable stream=%s", stream_id, exc_info=True)
@@ -3728,7 +3729,8 @@ class SpawnCtl:
         if brief:
             before = await tmux.capture(name)  # anchor the receipt (QA #15)
             stream_id = f"{host}:{name}"
-            if approval_prompt_visible(before):
+            if tmux_transport.a14b_observed(approval_prompt_visible(before), before, "before_paste",
+                                            provider=provider, path="spawn", attempt_id=request_id):
                 raise VerbError(tmux_transport.PROVIDER_PROMPT_WAITING, phase="not_started")
             watermark = None
             # Watermark-to-paste is the one window a shutdown drain must not cut:
@@ -5588,6 +5590,9 @@ class SpawnCtl:
         input_runtime=getattr(self,"account_runtime",None)
         async with (input_runtime.input_guard(await self.store.fetch_session(host,name) or {},phase="admitted_spawn")
                     if input_runtime is not None else nullcontext()):
+            # Adoption's frame stays inside the readiness wait; Enter's frame is observed.
+            tmux_transport.a14b_observed(False, None, "before_paste", provider=provider, path="spawn",
+                                         attempt_id=str(resume.get("request_id") or "") or None)
             try:
                 await tmux.paste(name, brief)
             except VerbError as exc:
