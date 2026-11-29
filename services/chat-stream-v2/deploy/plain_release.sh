@@ -82,6 +82,8 @@ OLD_PID=$(pid_of)
 if [[ -z "$OLD_PID" && -z "$PUTBACK_WORK" ]]; then
   # No daemon runs, so nothing serves to compare: put back the named commit and start it.
   git -C "$RT" cat-file -e "$TARGET^{commit}" 2>/dev/null || refuse "target not in the runtime checkout"
+  # Only a commit already behind this checkout goes back unchecked; a forward one needs the full release.
+  git -C "$RT" merge-base --is-ancestor "$TARGET" "$PRIOR" || refuse "start the daemon, then release"
   git -C "$RT" diff --quiet "$PRIOR" "$TARGET" -- services/chat-stream-v2/requirements.txt ||
     refuse "requirements changed"
   say "no running daemon pid: put back $TARGET over $PRIOR"

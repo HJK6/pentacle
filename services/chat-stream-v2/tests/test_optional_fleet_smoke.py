@@ -55,3 +55,14 @@ def test_scheduled_missing_cell_evidence_stays_untested(tmp_path, monkeypatch, c
     payload = json.loads(capsys.readouterr().out)
     assert payload['status'] == 'UNTESTED' and not payload['ok']
     assert any(row['reason'] == 'missing_evidence' for row in payload['untested'])
+
+
+@pytest.mark.parametrize('value', ['true', 1, None])
+def test_optional_flag_requires_boolean(tmp_path, value):
+    from machines import load_machines
+    path = config(tmp_path)
+    rows = json.loads(path.read_text())
+    rows[-1]['smoke_optional'] = value
+    path.write_text(json.dumps(rows))
+    with pytest.raises(ValueError, match='smoke_optional'):
+        load_machines({'PENTACLE_MACHINES_FILE': str(path)})

@@ -139,6 +139,53 @@ def test_failure_after_busy_is_not_retried(monkeypatch, failure):
     assert runtime.helper_wait_events[-1]['last_outcome'] == ('child_timeout' if failure == 'timeout' else 'child_failed')
 
 
+def test_busy_deadline_is_shared_and_exhaustion_records_waits(monkeypatch):
+    import deploy.coordinated_runtime as module
+    runtime = object.__new__(module.Runtime)
+    calls, observed = [], []
+    def remote(*args, **kwargs):
+        calls.append(1)
+        raise subprocess.CalledProcessError(1, ['ssh'], output='{"outcome":"account_busy"}', stderr='')
+    runtime.installer = SimpleNamespace(Target=lambda **kwargs:SimpleNamespace(name='fixture'), _remote=remote)
+    runtime.helper_wait_observer = observed.append
+    monkeypatch.setattr(module, 'HELPER_BUSY_DEADLINE_SECONDS', .08)
+    monkeypatch.setattr(module, 'HELPER_BUSY_BACKOFF_SECONDS', .01)
+    monkeypatch.setattr(runtime, '_helper_proof', lambda *args, **kwargs: runtime.remote_json({'target':{}},
+        ['python','provider_account_host.py','verify-artifact']))
+    with pytest.raises(c.Invalid, match='account_busy') as caught:
+        runtime.helper_proof({}, {}, '', {}, '')
+    waits = runtime.helper_wait_events
+    assert observed == waits
+    assert len(waits) >= 2 and waits[-1]['elapsed_seconds'] >= .08
+    assert waits[-1]['last_outcome'] == 'account_busy'
+    assert waits[-1]['attempt_count'] == len(calls)
+    assert 'attempt_count' in str(caught.value)
+    before = len(calls)
+    # A later proof does not get another deadline or sleep budget.
+    with pytest.raises(c.Invalid, match='account_busy'):
+        runtime.helper_proof({}, {}, '', {}, '')
+    assert len(calls) == before + 1
+
+
+def test_busy_then_ok_returns_the_proof(monkeypatch):
+    import deploy.coordinated_runtime as module
+    runtime = object.__new__(module.Runtime)
+    calls = []
+    def remote(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            raise subprocess.CalledProcessError(1, ['ssh'], output='{"outcome":"account_busy"}', stderr='')
+        return '{"outcome":"ok"}'
+    runtime.installer = SimpleNamespace(Target=lambda **kwargs:SimpleNamespace(name='fixture'), _remote=remote)
+    monkeypatch.setattr(module, 'HELPER_BUSY_BACKOFF_SECONDS', .001)
+    monkeypatch.setattr(runtime, '_helper_proof', lambda *args, **kwargs: runtime.remote_json({'target':{}},
+        ['python','provider_account_host.py','verify-artifact']))
+    assert runtime.helper_proof({}, {}, '', {}, '') == {'outcome': 'ok'}
+    assert len(calls) == 3
+    assert [row['last_outcome'] for row in runtime.helper_wait_events] == ['account_busy', 'account_busy', 'ok']
+    assert runtime.helper_wait_events[-1]['attempt_count'] == 3
+
+
 def test_busy_outside_artifact_command_is_not_retried(monkeypatch):
     from deploy.coordinated_runtime import Runtime
     runtime = object.__new__(Runtime)

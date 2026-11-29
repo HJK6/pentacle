@@ -270,6 +270,28 @@ def test_no_running_pid_puts_back_the_named_commit(rig, loaded, mode, code, outc
     assert observed["restarts"] == [shas["prior"]] and (observed["serving"] == shas["prior"]) == (code == 0)
 
 
+@pytest.mark.parametrize(("case", "reason"), [
+    ("absent", "target not in the runtime checkout"), ("forward", "start the daemon, then release"),
+    ("changed_requirements", "requirements changed"), ("helper", "not serving the checked-out commit"),
+])
+def test_no_running_pid_refusals_do_not_check_out_or_start(rig, tmp_path, case, reason):
+    env, rt, state, shas = rig
+    target = {"absent": SHA_UNAVAILABLE, "forward": shas["target"]}.get(case, shas["prior"])
+    if case == "changed_requirements":
+        git(rt, "checkout", "-q", "--detach", shas["changed_requirements"])
+    elif case == "helper":
+        # The helper wrapper never takes the put-back branch.
+        git(rt, "checkout", "-q", "--detach", shas["target"])
+        env[PREFIX + "PUTBACK_WORK"] = str(tmp_path / "work")
+    head = git(rt, "rev-parse", "HEAD")
+    change(state, pid=None, serving=None)
+    result = invoke(env, target)
+    assert result.returncode == 2 and "REFUSED" in result.stdout and reason in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == head
+    observed = json.loads(state.read_text())
+    assert "calls" not in observed and not observed["restarts"]
+
+
 @pytest.mark.parametrize(("mode", "code", "outcome"), [
     ("putback", 4, "PRIOR RESTORED"), ("failure", 5, "NEEDS A HUMAN"),
 ])
