@@ -756,3 +756,50 @@ def test_conditional_show_350_member_size_sample():
         if os.environ.get("PENTACLE_GATE_EVIDENCE_DIR"):
             (Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"]) / "size-sample.json").write_text(json.dumps(sample, indent=2) + "\n")
     run(body)
+
+
+def test_conditional_show_ignores_scan_clock(tmp_path):
+    import os
+    import time
+    from test_work_lane_goals import write_goal, write_item, scanner
+
+    async def body(env):
+        root = tmp_path / "memory"
+        lane = (await env.adopt(key="stream:delta-clock", members=["spec_demo__x"]))["lane"]
+        write_goal(root, lane["lane_id"])
+        items = [write_item(root, name) for name in ("a", "b", "c")]
+        source = scanner(root)
+        clock = [time.time()]
+
+        async def scan():  # The scan clock is the time seam; each pass is 10 minutes later.
+            clock[0] += 600
+            await env.store.reconcile_work_observations(source.scan_work_observations(now=clock[0]),
+                                                        settle_s=0, sweep=True)
+        await scan()
+        sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
+        await sessions.refresh()
+        server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
+        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        msg = {"lane_id": lane["lane_id"], "_auth_context": {"operator_authenticated": True,
+                                                               "operator_principal": "operator:fixture"}}
+        first = await server._on_work_lanes_show({**msg, "changed_after": ""})
+        old = await server._on_work_lanes_show(msg)
+        assert json.dumps(old) == json.dumps({k: v for k, v in first.items() if k != "cursor"})
+        rows = {member["spec_id"]: member for member in first["members"]}
+        await scan()
+        delta = await server._on_work_lanes_show({**msg, "changed_after": first["cursor"]})
+        assert delta["type"] == "work_lanes.show.delta" and delta["base_cursor"] == first["cursor"]
+        assert delta["detail_revision"] == first["detail_revision"] and delta["cursor"] != first["cursor"]
+        assert delta["member_ids"] == sorted(rows)
+        drift = sorted({key for m in delta["members"] for key, value in m.items() if rows[m["spec_id"]].get(key) != value})
+        assert delta["members"] == [], drift
+        for item in items[:2]:
+            (item / "summary.md").write_text((item / "summary.md").read_text() + "\n**Next:** A changed member.\n")
+        await scan()
+        changed = await server._on_work_lanes_show({**msg, "changed_after": delta["cursor"]})
+        assert [m["spec_id"] for m in changed["members"]] == ["spec_demo__a", "spec_demo__b"]
+        if os.environ.get("PENTACLE_GATE_EVIDENCE_DIR"):
+            sizes = {name: len(json.dumps(reply).encode()) for name, reply in
+                     (("unchanged_delta", delta), ("two_changed_delta", changed))}
+            (Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"]) / "b14-sizes.json").write_text(json.dumps(sizes) + "\n")
+    run(body)
