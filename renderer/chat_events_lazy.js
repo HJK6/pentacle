@@ -54,10 +54,10 @@ function ensureChatEventsLoaded(streamState, streamId, cc, logger = console, opt
   return true;
 }
 
-// The daemon serves history newest-first in bounded windows (request_stream_events
-// clamps to its recent limit); older persisted rows stay reachable only by
-// paging backwards with beforeDaemonSeq. One page is one daemon window.
-const HISTORY_PAGE_EVENTS = 500;
+// The daemon serves history newest-first in bounded windows; older persisted
+// rows stay reachable only by paging backwards with beforeDaemonSeq. A page is
+// 64 events (8 daemon pages), the most the host asks for at once.
+const HISTORY_PAGE_EVENTS = 64;
 
 // Seed the older-history cursor from the newest-window load. A window shorter
 // than the requested initial window means the stream has nothing older. Refetches keep an existing
