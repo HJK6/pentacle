@@ -62,21 +62,36 @@ old_pid_gone() {
   for i in {1..60}; do ps -p "$OLD_PID" >/dev/null 2>&1 || return 0; sleep 0.5; done
   ! ps -p "$OLD_PID" >/dev/null 2>&1
 }
-# Preimage path only: check out the prior and start it, whether or not the job is still loaded.
+# Preimage and no-pid put-back: check out the prior (or $1) and start it, whether or not the job is still loaded.
 start_prior() {
-  git -C "$RT" checkout -q --detach "$PRIOR" || return 1
+  local sha=${1:-$PRIOR}
+  git -C "$RT" checkout -q --detach "$sha" || return 1
   if launchctl print "$LABEL" >/dev/null 2>&1; then
     launchctl kickstart -k "$LABEL" || say "kickstart returned nonzero; checking what serves"
   else
     launchctl bootstrap "gui/$(id -u)" "$PLIST" || say "bootstrap returned nonzero; checking what serves"
   fi
-  wait_for "$PRIOR" "$OLD_PID"
+  wait_for "$sha" "$OLD_PID"
 }
 
 PRIOR=$(git -C "$RT" rev-parse --verify HEAD) || refuse "runtime checkout unreadable"
 [[ "$TARGET" != "$PRIOR" ]] || refuse "target must be a different full sha"
 changes=$(git -C "$RT" status --porcelain) || refuse "runtime checkout unreadable"
 [[ -z "$changes" ]] || refuse "runtime checkout is not clean"
+OLD_PID=$(pid_of)
+if [[ -z "$OLD_PID" && -z "$PUTBACK_WORK" ]]; then
+  # No daemon runs, so nothing serves to compare: put back the named commit and start it.
+  git -C "$RT" cat-file -e "$TARGET^{commit}" 2>/dev/null || refuse "target not in the runtime checkout"
+  git -C "$RT" diff --quiet "$PRIOR" "$TARGET" -- services/chat-stream-v2/requirements.txt ||
+    refuse "requirements changed"
+  say "no running daemon pid: put back $TARGET over $PRIOR"
+  if [[ "$DRY" == --dry-run ]]; then
+    say "DRY RUN: no checkout or start"
+    exit 0
+  fi
+  start_prior "$TARGET" && { say "PUT BACK: pid $(pid_of) serves $TARGET"; exit 0; }
+  human "put back $TARGET is not serving (serving='$(serving)', pid='$(pid_of)')"
+fi
 [[ "$(serving)" == "$PRIOR" ]] || refuse "daemon is not serving the checked-out commit $PRIOR"
 git -C "$RT" fetch -q --prune origin || refuse "fetch failed"
 git -C "$RT" cat-file -e "$TARGET^{commit}" 2>/dev/null || refuse "target not in origin"

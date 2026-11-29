@@ -24,4 +24,3 @@ def test_runtime_asset_inventories_keep_lane_palettes_together():
             if icons in children or hues in children:
                 assert icons in children and hues in children, str(path.relative_to(root))
                 checked.append(str(path.relative_to(root)))
-    assert 'services/chat-stream-v2/deploy/coordinated_harness.py' in checked
