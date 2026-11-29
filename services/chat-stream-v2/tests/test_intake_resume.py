@@ -341,6 +341,9 @@ def prefix_bindings(result):
                                          ("routing", "observe_context"),
                                          ("store", "save_ingest_position")])
 def test_failed_effect_holds_position_across_later_success(tmp_path, provider, owner, method):
+    if provider == "claude" and method == "observe_context":
+        # Claude context commits inside the routing page; its write is the Store's.
+        owner, method = "store", "update_context"
     from test_usage_accounting import codex as codex_usage
     path = tmp_path / "transcript.jsonl"
     items = records(provider, 3)
