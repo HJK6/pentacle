@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from machines import MachineConfig, ssh_command, ssh_control_path
-from prockill import terminate_and_reap
+from prockill import spawn_options, terminate_and_reap
 from sessions import VerbError
 from tmux_transport import Tmux, _exec, _exec_checked
 from v2_runtime import env_number
@@ -24,6 +24,7 @@ async def _bounded_exec(*args: str, timeout: float) -> tuple[int, str, bool]:
         proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            **spawn_options(args),
         )
     except OSError:
         return 127, "", False

@@ -18,11 +18,12 @@ import errno
 import hashlib
 import os
 import select
+import shutil
 import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 
 # Darwin ps has no numeric sid column (sess is not an equivalent). This
@@ -88,6 +89,20 @@ async def terminate_and_reap(proc: object) -> None:
             pass
 
 
+def spawn_options(argv: Sequence[str]) -> dict[str, Any]:
+    """Popen options that let CPython posix_spawn ``argv`` instead of forking the daemon.
+
+    ``shutil.which`` reads the current PATH at every call; nothing is cached, so
+    a PATH wrapper such as the test tmux isolation still wins. A resolved name
+    is passed as ``executable`` with ``close_fds=False``: argv itself is
+    unchanged, the daemon's descriptors are non-inheritable (PEP 446) and every
+    caller sets all three stdio streams. An unresolved name keeps today's call."""
+    executable = shutil.which(argv[0]) if argv else None
+    if executable is None or not os.path.dirname(executable):
+        return {}
+    return {"executable": executable, "close_fds": False}
+
+
 class ProcessTableUnavailable(OSError):
     """`ps` could not enumerate the process table."""
 
@@ -143,10 +158,11 @@ async def process_record(pid: str) -> dict[str, Any] | None:
     birth = await asyncio.to_thread(_linux_birth, int(pid)) if linux else None
     proc = None
     try:
+        argv = ("ps", "-ww", "-p", str(pid), "-o", "pid=,uid=,lstart=,command=")
         proc = await asyncio.create_subprocess_exec(
-            "ps", "-ww", "-p", str(pid), "-o", "pid=,uid=,lstart=,command=",
+            *argv,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, **spawn_options(argv),
         )
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
         if proc.returncode != 0:
