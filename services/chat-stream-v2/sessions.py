@@ -205,7 +205,7 @@ def with_bootstrap_state(
     # decision; a source without a durable sequence stays absent.
     if (isinstance(source_seq, int) and not isinstance(source_seq, bool) and source_seq > 0
             and result.get("last_text")):
-        result["summary_source_event"] = {"daemon_seq": source_seq}
+        result["summary_source_event"] = {"daemon_seq": source_seq - 1}
     seen = internal_seen if event_seen is None else event_seen
     if str(result.get("status") or "open") != "open":
         return result

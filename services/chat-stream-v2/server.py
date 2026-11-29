@@ -536,7 +536,7 @@ def _event_frame_parts(
         "events": [],
         "complete": complete,
     }
-    if session_generation:
+    if session_generation and complete:
         envelope["session_generation"] = session_generation
     if request_id is not None:
         envelope["request_id"] = request_id
