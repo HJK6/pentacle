@@ -16,7 +16,9 @@ from comms import Comms  # noqa: E402
 from ledger import Ledger  # noqa: E402
 from reconciler import ReconcileConfig, SessionReconciler  # noqa: E402
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 
@@ -109,7 +111,7 @@ class _LocalInventoryTmux:
 async def _open_remote(tmux: _FakeTmux, *, online: bool = True):
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=None, local_host="hosta")
+    sessions = assemble_sessions(store, tmux=None, local_host="hosta")
     await store.open_session(
         "hostb", "v2-ghost", pane_pid="123", pane_status="pane_alive"
     )
@@ -194,7 +196,7 @@ def test_composite_projection_is_excluded_from_presence_reap_while_ordinary_dead
         tmux = GoneOrdinaryTmux()
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, tmux=None, local_host="hosta")
+        sessions = assemble_sessions(store, tmux=None, local_host="hosta")
         try:
             await store.open_session("hostb", "v2-dead", pane_status="pane_alive")
             composite = await store.ensure_assistant_composite_projection(stream_id="hostb:assistant")
@@ -268,7 +270,7 @@ def test_remote_reprobe_alive_cancels_stale_death_episode() -> None:
             assert second["remote_reprobe_alive"] == 1
             assert row is not None and row["status"] == "open"
             assert row["presumed_dead_at"] is None
-            server = Server(
+            server = assemble_server(
                 store=store,
                 sessions=sessions,
                 ledger=Ledger(store, sessions=sessions),
@@ -413,7 +415,7 @@ def test_rotating_presence_batch_never_closes_unselected_custom_rows() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             names = [f"custom-{index:03d}" for index in range(500)]
             for name in names:
                 await store.open_session("hostb", name, pane_status="pane_alive")
@@ -443,7 +445,7 @@ def test_rotating_presence_batch_accumulates_death_evidence_across_passes() -> N
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             names = [f"custom-dead-{index:03d}" for index in range(500)]
             for name in names:
                 await store.open_session("hostb", name, pane_status="pane_alive")
@@ -498,7 +500,7 @@ def test_stale_local_pane_dead_is_not_fresh_reap_evidence() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "stale-local", pane_status="pane_dead")
             await sessions.refresh()
             reconciler = SessionReconciler(
@@ -522,7 +524,7 @@ def test_fresh_local_inventory_reaps_dead_row_even_with_remote_presence_enabled(
         store.start()
         try:
             local_tmux = _LocalInventoryTmux()
-            sessions = Sessions(store, tmux=local_tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=local_tmux, local_host="hosta")
             await store.open_session("hosta", "stale-local", pane_status="pane_dead")
             await store.open_session("hosta", "live-local", pane_status="pane_alive")
             await sessions.refresh()
@@ -557,7 +559,7 @@ def test_local_observation_precedes_presence_capture() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=_LocalInventoryTmux(), local_host="hosta")
+            sessions = assemble_sessions(store, tmux=_LocalInventoryTmux(), local_host="hosta")
             await store.open_session("hosta", "live-local", pane_status="pane_alive")
             await sessions.refresh()
             hosts = _FakeHosts(_FakeTmux((0, "")), online=True)
@@ -704,7 +706,7 @@ def test_reap_inventory_falls_back_on_failed_sid_query(probe_rc):
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             reaper = SessionReconciler(sessions, Hosts(tmux, table))
             inventory = await reaper._reap_inventory("hostb")
             assert all(host == "hostb" and kw["timeout"] == reaper.cfg.reap_timeout_s
@@ -738,7 +740,7 @@ def test_closed_survivor_reap_excludes_foreign_tmux_tree() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "closed-survivor", pane_status="pane_dead")
             await store.update_session(
                 "hosta", "closed-survivor", status="closed",
@@ -785,7 +787,7 @@ def test_closed_survivor_inventory_failure_consumes_no_attempt() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "inventory-fails")
             await store.update_session(
                 "hosta", "inventory-fails", status="closed",
@@ -813,7 +815,7 @@ def test_empty_successful_process_inventory_stays_fail_closed() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "empty-process-inventory")
             await store.update_session(
                 "hosta", "empty-process-inventory", status="closed",
@@ -916,7 +918,7 @@ def test_closed_survivor_pid_reuse_is_deferred_without_signal() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "closed-survivor", pane_status="pane_dead")
             await store.update_session(
                 "hosta", "closed-survivor", status="closed",
@@ -961,7 +963,7 @@ def test_closed_survivor_foreign_tmux_session_binding_is_deferred() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "target-session", pane_status="pane_dead")
             await store.update_session(
                 "hosta", "target-session", status="closed",
@@ -1000,7 +1002,7 @@ def test_unknown_remote_empty_reap_is_not_promoted_to_reaped() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hostb", "remote-closed")
             await store.update_session(
                 "hostb", "remote-closed", status="closed",
@@ -1030,7 +1032,7 @@ def test_exhausted_unknown_empty_reap_stays_unknown() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "exhausted-unknown")
             await store.update_session(
                 "hosta", "exhausted-unknown", status="closed",
@@ -1061,7 +1063,7 @@ def test_status_queries_unmanaged_agent_host_without_registry_rows() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             tmux = _FakeTmux((0, "v2-unmanaged\t300\n"))
             hosts = _FakeHosts(tmux, online=True)
             presence = RemotePresence(sessions, hosts)
@@ -1122,7 +1124,7 @@ def test_reconcile_status_reports_durable_closed_survivor() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=None, local_host="hosta")
             await store.open_session("hosta", "closed-survivor", visibility="hidden")
             await store.update_session(
                 "hosta", "closed-survivor", status="closed", closed_at="2026-08-06T00:00:00Z"
@@ -1159,7 +1161,7 @@ def test_reconcile_status_is_a_read_only_supported_verb() -> None:
             }
 
     async def run() -> None:
-        server = Server(reconciler=FakeReconciler())
+        server = assemble_server(reconciler=FakeReconciler())
         reply = await server._dispatch(
             '{"type":"reconcile.status","request_id":"status-1","host":"hostb"}'
         )
@@ -1200,7 +1202,7 @@ def test_reconciled_remote_row_can_restore_and_still_supports_tell_report() -> N
             wire_hosts = _WireHosts(wire_tmux)
             sessions.hosts = wire_hosts
             wire_comms = Comms(store, sessions, _WireSpawnCtl(wire_tmux), hosts=wire_hosts)
-            wire_server = Server(
+            wire_server = assemble_server(
                 store=store,
                 sessions=sessions,
                 comms=wire_comms,
@@ -1254,7 +1256,7 @@ async def _open_self_close_seat(
 
 
 def _sweep_reconciler(store: Store) -> tuple[SessionReconciler, "Sessions"]:
-    sessions = Sessions(store, tmux=None, local_host="hosta")
+    sessions = assemble_sessions(store, tmux=None, local_host="hosta")
     hosts = _FakeHosts(_FakeTmux((0, "")), online=True)
     return SessionReconciler(sessions, hosts), sessions
 

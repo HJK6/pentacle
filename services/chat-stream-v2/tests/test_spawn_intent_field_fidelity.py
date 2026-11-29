@@ -19,6 +19,7 @@ import asyncio
 
 from reconciler import SessionReconciler
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -99,7 +100,7 @@ def test_adoption_with_a_populated_intent_preserves_every_requested_field() -> N
         try:
             tmux = _AlwaysAliveTmux()
             tmux.alive = True
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             tmux.nonce = "nonce-fidelity-populated"
             assert await store.reserve_stream_id(
@@ -144,7 +145,7 @@ def test_adoption_with_an_unreadable_intent_never_admits_a_bare_defaulted_row() 
         try:
             tmux = _AlwaysAliveTmux()
             tmux.alive = True
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             tmux.nonce = "nonce-fidelity-unreadable"
             assert await store.reserve_stream_id(

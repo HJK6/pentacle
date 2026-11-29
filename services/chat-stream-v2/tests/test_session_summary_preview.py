@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from session_summary import SUMMARY_TAIL_LIMIT
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 FIXTURE = Path(__file__).parent / "fixtures" / "session_summary_missing_preview.json"
@@ -17,7 +18,7 @@ def test_live_list_sessions_fixture_projects_latest_visible_message():
     fixture = json.loads(FIXTURE.read_text())
     row = fixture["list_sessions"]["active"][0]
     assert "last_text" not in row and "last_kind" not in row
-    sessions = Sessions(None, local_host="fixture")
+    sessions = assemble_sessions(None, local_host="fixture")
     sessions._inv[row["stream_id"]] = dict(row)
     for event in fixture["events"]:
         sessions.apply_genuine_activity_event(row["stream_id"], event)
@@ -43,7 +44,7 @@ def test_existing_chat_rebuilds_preview_from_durable_history(tmp_path):
         reopened = Store(str(database))
         reopened.start()
         try:
-            sessions = Sessions(reopened, local_host="fixture")
+            sessions = assemble_sessions(reopened, local_host="fixture")
             await sessions.refresh()
             actual = sessions.list_open()[0]
             assert {key: actual.get(key) for key in fixture["expected"]} == fixture["expected"]
@@ -56,7 +57,7 @@ CREATED = "2026-10-26T00:00:00Z"
 
 
 def registry():
-    sessions = Sessions(None, local_host="fixture")
+    sessions = assemble_sessions(None, local_host="fixture")
     sessions._inv["fixture:chat"] = {"stream_id": "fixture:chat", "host": "fixture",
         "session_name": "chat", "session_generation": "generation-a", "created_at": CREATED}
     return sessions
@@ -132,7 +133,7 @@ def test_local_jsonl_notice_live_and_restart_match(tmp_path):
         store.start()
         state = None
         try:
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             row = await sessions.open("fixture", "chat", provider="claude", created_at=CREATED, pane_pid="1234")
             notice = build_message_envelope("child_report_ready", report_id="fixture-report", ledger_row_id=1,
                 child_stream_id="fixture:child", msg_id=1, status="done", summary="Worker done")
@@ -167,7 +168,7 @@ def test_startup_tail_bound_and_same_name_reopen(tmp_path):
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
         try:
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             await sessions.open("fixture", "chat", provider="claude", created_at=CREATED)
             await store.append_session_event("fixture:chat", event(), identity="answer", limit=500)
             # The bound applies to the scan, even when durable history is larger.
@@ -193,6 +194,7 @@ def test_summary_wire_list_inventory_and_restart(tmp_path, events_mode):
     import websockets
     from inventory import InventoryEmitter
     from server import Server
+    from main import assemble_server
     from ingest import append_ingested_event
 
     async def receive(socket, frame_type):
@@ -210,13 +212,13 @@ def test_summary_wire_list_inventory_and_restart(tmp_path, events_mode):
             server = None
             emitter = None
             try:
-                sessions = Sessions(store, local_host="fixture")
+                sessions = assemble_sessions(store, local_host="fixture")
                 if not restart:
                     await sessions.open("fixture", "chat", provider="claude", created_at=CREATED)
                     await sessions.open("fixture", "empty", provider="claude", created_at=CREATED)
                     await store.append_session_event("fixture:chat", event("Initial"), identity="initial", limit=500)
                 await sessions.refresh()
-                server = Server(port=0, store=store, sessions=sessions, local_host="fixture")
+                server = assemble_server(port=0, store=store, sessions=sessions, local_host="fixture")
                 server.inventory_ready.set()
                 port = await server.bind()
                 emitter = InventoryEmitter(sessions, server.broadcast, min_interval_s=0)
@@ -259,7 +261,7 @@ def test_remote_push_projects_live_preview_before_inventory_and_restart():
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="fixture")
+            sessions = assemble_sessions(store, local_host="fixture")
             await sessions.open("fixture", "chat", provider="claude", created_at=CREATED)
             sink, frames, _ = _sink(store, sessions=sessions, emit_inventory=True)
             notice = build_message_envelope("child_report_ready", report_id="remote-report", ledger_row_id=1,

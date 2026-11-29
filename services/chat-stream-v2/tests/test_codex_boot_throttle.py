@@ -11,7 +11,9 @@ import pytest
 import spawnctl as spawnctl_mod
 from inventory import InventoryEmitter
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from _shared import spawn_profiles
@@ -23,13 +25,13 @@ def test_daemon_stats_exposes_zero_and_queued_boot_depth() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="hosta")
+            sessions = assemble_sessions(store, local_host="hosta")
             ctl = SpawnCtl(store, sessions)
             semaphore = ctl._codex_boot_semaphore("hosta", 1)
             await semaphore.acquire()
             waiter = asyncio.create_task(semaphore.acquire())
             await asyncio.sleep(0)
-            server = Server(spawnctl=ctl, sessions=sessions, local_host="hosta")
+            server = assemble_server(spawnctl=ctl, sessions=sessions, local_host="hosta")
             assert (await server._on_daemon_stats({}))["stats"]["boot_queue_depth"] == {"hosta": 1}
             waiter.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -242,7 +244,7 @@ def test_restart_evicts_an_unadmitted_queue_handle() -> None:
                     },
                 },
             )
-            sessions = Sessions(store, tmux=NeverTouchedTmux(), local_host="hostb")
+            sessions = assemble_sessions(store, tmux=NeverTouchedTmux(), local_host="hostb")
             frames: list[dict] = []
 
             async def broadcast(frame: dict) -> None:
@@ -279,7 +281,7 @@ def test_spawn_returns_a_durable_queue_handle(
         store.start()
         try:
             tmux = IdleTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="hostb")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hostb")
             inventory: list[dict] = []
 
             async def broadcast(frame: dict) -> None:
@@ -375,7 +377,7 @@ def test_preserved_boot_binding_indeterminate_exit_releases_the_permit(
         store.start()
         try:
             tmux = IdleTmux()
-            ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host="hosta"), tmux=tmux)
+            ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host="hosta"), tmux=tmux)
 
             async def resolve(*_args: object, **_kwargs: object):
                 return "provider", {"resolved_launch_tuple": {"provider": "codex"}}, {
@@ -436,7 +438,7 @@ def test_queued_spawn_timeout_is_terminal_and_releases_its_reservation(
         leaked: set[asyncio.Task] = set()
         try:
             tmux = IdleTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             inventory: list[dict] = []
 
             async def broadcast(frame: dict) -> None:

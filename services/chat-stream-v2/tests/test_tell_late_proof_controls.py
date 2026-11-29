@@ -7,6 +7,7 @@ import pytest
 import comms as comms_module
 from comms import Comms
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_tell_immediate_delivery import StoreTailProofCodex
@@ -22,7 +23,7 @@ async def setup(path=":memory:"):
     store = Store(str(path)); store.start()
     target = "localhost:v2-late-proof"
     tmux = StoreTailProofCodex(store, target, append_on_paste=False)
-    sessions = Sessions(store, tmux=tmux, local_host="localhost")
+    sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
     await sessions.open("localhost", "v2-late-proof", provider="codex")
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
     return store, sessions, comms, tmux, {"stream_id": target, "tell_id": "late-proof-one", "message": "same input"}
@@ -88,7 +89,7 @@ def test_late_proof_survives_store_and_comms_restart_and_live_tail_churn(tmp_pat
         finally: store.stop()
         store = Store(str(path)); store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             await sessions.refresh()
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
             replay = await comms.tell(request)
@@ -149,7 +150,7 @@ def test_unknown_input_after_restart_never_pastes_again(tmp_path, failure):
         finally: store.stop()
         store = Store(str(path)); store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="localhost")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost")
             await sessions.refresh()
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
             for _ in range(2):

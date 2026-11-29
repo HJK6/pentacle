@@ -555,7 +555,9 @@ async function lanesQuestions(ctx) {
   const member = { ...fixture.show_projection.members[0], title:'Fixture release spec' };
   lane.members[0].title = member.title;
   const notice = { notification_id:'next-fixture-notice', producer:'agent_question.v1', state:'open', title:'Fixture decision', body:'Choose an answer', actions:[{kind:'yes_no'}], question:{question_id:'next-fixture-question',state:'open',producer_stream_id:'local:web-gate-1',spec_id:member.spec_id,response_mode:'single_choice',options:[{label:'Keep',value:'keep'},{label:'Change',value:'change'}]} };
-  const capture = await session.send('Page.addScriptToEvaluateOnNewDocument', { source:`(() => { const Native=window.WebSocket; window.WebSocket=class extends Native { constructor(...args) { super(...args); window.__fixtureSocket=this; } }; })()` });
+  const capture = await session.send('Page.addScriptToEvaluateOnNewDocument', { source:`(() => { const Native=window.WebSocket; window.WebSocket=class extends Native { constructor(...args) { super(...args); window.__fixtureSocket=this;
+    // The fixture owns the lane inventory: a lane push from the gate daemon must not replace it mid-scenario.
+    this.addEventListener('message', event => { let message; try { message=JSON.parse(event.data); } catch (_) { return; } if (message?.event==='chat-stream:frame' && message.args?.[0]?.type==='work_lanes.inventory' && message.fixture!==true) event.stopImmediatePropagation(); }); } }; })()` });
   try {
     await visit(ctx);
     await session.eval(`(() => {
@@ -564,7 +566,7 @@ async function lanesQuestions(ctx) {
       window.__fixtureAnswers=[];
       window.cc.notificationResolve=async (...args)=>{window.__fixtureAnswers.push(args);return {ok:true};};
       window.cc.promptList=async()=>({ok:true,questions:window.__fixtureAnswers.length?[{question_id:'next-fixture-question',state:'answered',answered_at:'2026-11-21T00:00:00Z',answer:{selections:['keep']},envelope:{spec_id:member.spec_id,options:[{label:'Keep',value:'keep'}]}}]:[]});
-      const emit=frame=>window.__fixtureSocket.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({event:'chat-stream:frame',args:[frame]})}));
+      const emit=frame=>window.__fixtureSocket.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({event:'chat-stream:frame',args:[frame],fixture:true})}));
       emit(${JSON.stringify(fixture.inventory_frame)}); emit({type:'notification',notification:${JSON.stringify(notice)}}); return true;
     })()`);
     await session.waitFor("document.querySelector('.next-lanes-row-title')?.textContent==='Mobile release' && document.querySelector('[data-count=\"1\"]')", { timeoutMs:ctx.timeoutMs });
@@ -589,10 +591,13 @@ async function lanesQuestions(ctx) {
     await session.screenshot(path.join(report.dir,'next-spec-fixture.png'));
     await session.send('Emulation.setDeviceMetricsOverride', {width:440,height:956,deviceScaleFactor:1,mobile:false});
     await session.waitFor("window.innerWidth===440 && document.querySelector('.pane').hidden", {timeoutMs:ctx.timeoutMs});
+    await session.eval(`window.cc.getChatStreamState().then(state => { const lanes = state.work_lanes || { lanes: [], counts: { open: 0 } }; window.__fixtureSocket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'chat-stream:frame', args: [{ ...lanes, type: 'work_lanes.inventory' }] }) })); return true; })`);
+    report.ok('a daemon lane push mid-scenario leaves the fixture spec in place', await session.eval("document.querySelector('.next-lanes-scroll')?.dataset.level==='spec' && !!document.querySelector('.next-question-card .next-question-option')"));
     report.ok('phone spec occupies the stage without horizontal overflow', await session.eval("!document.querySelector('.lanes-card').hidden && document.querySelector('.pane').hidden && document.documentElement.scrollWidth===document.documentElement.clientWidth"));
     await session.screenshot(path.join(report.dir,'next-phone-spec-fixture.png'));
-    await session.click('.next-question-card .next-question-option');
-    await session.click('.next-question-card .next-question-send');
+    await session.waitFor("!!document.querySelector('.next-question-card .next-question-option')", {timeoutMs:ctx.timeoutMs, label:'question option before answering'});
+    if (!await session.click('.next-question-card .next-question-option')) throw new Error('question option missing at click');
+    if (!await session.click('.next-question-card .next-question-send')) throw new Error('send control missing at click');
     await session.waitFor("document.querySelector('.next-question-card')?.textContent.includes('Answer sent')", {timeoutMs:ctx.timeoutMs});
     report.ok('one answer is sent and the receipt lowers the rail count', await session.eval("window.__fixtureAnswers.length===1 && window.__fixtureAnswers[0][2].selections[0]==='keep' && document.querySelector('[aria-label=Questions]')?.dataset.count==='0'"));
     await session.screenshot(path.join(report.dir,'next-answered-fixture.png'));

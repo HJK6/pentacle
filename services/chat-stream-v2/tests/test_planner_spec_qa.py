@@ -181,6 +181,7 @@ def test_planner_cannot_upgrade_existing_commission(monkeypatch, original_phase)
 def test_legacy_commission_migration_is_idempotent_and_preserves_authority(tmp_path, monkeypatch):
     import sqlite3
     from server import Server
+    from main import assemble_server
     from store import Store
     path = tmp_path / 'legacy.db'
     async def run():
@@ -197,7 +198,7 @@ def test_legacy_commission_migration_is_idempotent_and_preserves_authority(tmp_p
             store.set_spec_identity_resolver(lambda value: value if value == SPEC else None)
             store.start()
             try:
-                server = Server(store=store)
+                server = assemble_server(store=store)
                 commissions = (await issue(server, 'show'))['commissions']
                 assert len(commissions) == 1 and commissions[0]['phase'] is None
                 with sqlite3.connect(path) as conn:

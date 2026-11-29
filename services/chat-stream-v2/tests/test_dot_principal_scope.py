@@ -27,6 +27,7 @@ from server import (
     DOT_SCOPE_DENIED_CODE,
     Server,
 )
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION
 
 DOT_ID = "amaterasu:dot"
@@ -74,7 +75,7 @@ def _dot_frame(verb, **extra):
 def test_dot_token_denied_over_plain_ws():
     async def run():
         store, _ = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID])
         calls = []
         daemon.handlers["list_sessions"] = lambda m: _record(calls, "list_sessions.ok")
 
@@ -95,7 +96,7 @@ def test_dot_token_denied_over_plain_ws():
 def test_dot_token_allowed_over_tls():
     async def run():
         store, _ = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID])
         calls = []
         # `ping` is a base-allowed verb (handshake/keepalive), reachable
         # independent of the read toggle; it proves the token is honoured over
@@ -118,7 +119,7 @@ def test_dot_read_verb_denied_by_default_enabled_by_toggle():
     async def run():
         # Default: read disabled -> list_sessions denied before the handler.
         store, _ = _open_token_store()
-        off = Server(store=store, dot_principal_stream_ids=[DOT_ID])
+        off = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID])
         assert off.dot_read_enabled is False
         reached = []
         off.handlers["list_sessions"] = _passthrough(reached, "list_sessions")
@@ -130,7 +131,7 @@ def test_dot_read_verb_denied_by_default_enabled_by_toggle():
 
         # Toggle ON: the projected read verb is reachable again.
         store2, _ = _open_token_store()
-        on = Server(store=store2, dot_principal_stream_ids=[DOT_ID], dot_read_enabled=True)
+        on = assemble_server(store=store2, dot_principal_stream_ids=[DOT_ID], dot_read_enabled=True)
         assert on.dot_read_enabled is True
         on_reached = []
         on.handlers["list_sessions"] = _passthrough(on_reached, "list_sessions")
@@ -145,11 +146,11 @@ def test_dot_read_verb_denied_by_default_enabled_by_toggle():
 
 def test_dot_read_toggle_reads_env(monkeypatch):
     monkeypatch.setenv("PENTACLE_DOT_READ_ENABLED", "true")
-    assert Server(dot_principal_stream_ids=[DOT_ID]).dot_read_enabled is True
+    assert assemble_server(dot_principal_stream_ids=[DOT_ID]).dot_read_enabled is True
     monkeypatch.setenv("PENTACLE_DOT_READ_ENABLED", "0")
-    assert Server(dot_principal_stream_ids=[DOT_ID]).dot_read_enabled is False
+    assert assemble_server(dot_principal_stream_ids=[DOT_ID]).dot_read_enabled is False
     monkeypatch.delenv("PENTACLE_DOT_READ_ENABLED", raising=False)
-    assert Server(dot_principal_stream_ids=[DOT_ID]).dot_read_enabled is False
+    assert assemble_server(dot_principal_stream_ids=[DOT_ID]).dot_read_enabled is False
 
 
 # --------------------------------------------------------------------------- #
@@ -165,7 +166,7 @@ def test_dot_default_deny_over_registry(read_enabled):
 
     async def run():
         store, _ = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID],
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID],
                         dot_read_enabled=read_enabled)
         effective = DOT_BASE_ALLOWED_VERBS | (DOT_READ_VERBS if read_enabled else frozenset())
         peer = Peer()
@@ -200,7 +201,7 @@ def test_dot_default_deny_over_registry(read_enabled):
 def test_dot_representative_verbs_hit_dot_scope_denied(verb):
     async def run():
         store, _ = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID])
         peer = Peer()
         daemon._tls_connections.add(peer)
         daemon.handlers[verb] = _passthrough([], verb)
@@ -233,7 +234,7 @@ def test_dot_list_projection_is_metadata_only():
         }
         sessions = SimpleNamespace(list_open=lambda: [dict(row)])
         store = SimpleNamespace(all_role_sources=_async_return({}))
-        daemon = Server(store=store, sessions=sessions, dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(store=store, sessions=sessions, dot_principal_stream_ids=[DOT_ID])
         daemon.inventory_ready.set()
 
         listed = await daemon._on_list_sessions({"_auth_context": {"dot_principal": True}})
@@ -289,7 +290,7 @@ class _FakeSessions:
 def _dot_server_for_send(backend=BACKEND):
     store, _ = _open_token_store()
     comms = _FakeComms()
-    daemon = Server(store=store, sessions=_FakeSessions(), comms=comms,
+    daemon = assemble_server(store=store, sessions=_FakeSessions(), comms=comms,
                     dot_principal_stream_ids=[DOT_ID])
     daemon.assistant_composite = _FakeComposite(backend)
     return daemon, comms
@@ -399,7 +400,7 @@ def test_dot_attribution_envelope_and_operator_cannot_spoof():
 def test_dot_revocation_drops_live_connection():
     async def run():
         store, holder = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID])
         peer = Peer()
         daemon._tls_connections.add(peer)
         # Probe with a base-allowed verb so the pre-revocation call succeeds
@@ -424,7 +425,7 @@ def test_dot_revocation_on_loopback_does_not_fall_through_to_local_access():
     still refuses the request."""
     async def run():
         store, holder = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID])
         reached = []
         for verb in ("ping", "spawn", "close"):
             daemon.handlers[verb] = _passthrough(reached, verb)
@@ -458,7 +459,7 @@ def test_dot_broadcasts_none_when_read_disabled():
     """v1 default (read OFF): a Dot connection receives NO broadcast frame at
     all — not even the projected inventory. This closes the subscription/push
     read path and means the assistant's reply frames never reach Dot over wss."""
-    daemon = Server(dot_principal_stream_ids=[DOT_ID])  # read OFF by default
+    daemon = assemble_server(dot_principal_stream_ids=[DOT_ID])  # read OFF by default
     assert daemon.dot_read_enabled is False
     tls_peer = Peer()
     daemon._tls_connections.add(tls_peer)
@@ -476,7 +477,7 @@ def test_dot_broadcasts_none_when_read_disabled():
 
 
 def test_dot_broadcasts_projected_inventory_when_read_enabled():
-    daemon = Server(dot_principal_stream_ids=[DOT_ID], dot_read_enabled=True)
+    daemon = assemble_server(dot_principal_stream_ids=[DOT_ID], dot_read_enabled=True)
     tls_peer = Peer()
     daemon._tls_connections.add(tls_peer)
     daemon._client_dot_connections.add(tls_peer)
@@ -549,7 +550,7 @@ def test_dot_hello_response_empty_and_no_hosts_stats():
     The assertion scans EVERY returned frame, not only the snapshot event."""
     async def run():
         store, _ = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID],
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID],
                         local_host="thoth-secret-hostid")
         # Seed host telemetry so a leaked hosts.stats frame would be detectable.
         daemon._host_stats["thoth"] = {"cpu": 0.9, "secret_host_metric": "LEAKME"}
@@ -581,7 +582,7 @@ def test_dot_hello_still_denied_over_plain_ws():
     """Hardening the hello response must not weaken the TLS-only gate."""
     async def run():
         store, _ = _open_token_store()
-        daemon = Server(store=store, dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(store=store, dot_principal_stream_ids=[DOT_ID])
         peer = Peer()  # NOT in _tls_connections -> plain ws
         frames = await daemon._dispatch(_dot_frame(
             "hello", subscribe={"all": True}), websocket=peer)
@@ -604,7 +605,7 @@ def test_dot_send_error_frame_is_code_only():
     text or extras, so backend/internal identifiers never egress to Dot."""
     async def run():
         store, _ = _open_token_store()
-        daemon = Server(store=store, sessions=_FakeSessions(), comms=_RaisingComms(),
+        daemon = assemble_server(store=store, sessions=_FakeSessions(), comms=_RaisingComms(),
                         dot_principal_stream_ids=[DOT_ID])
         daemon.assistant_composite = _FakeComposite(BACKEND)
         peer = Peer()
@@ -637,7 +638,7 @@ def test_dot_scrub_outbound_unit():
 def test_dot_error_scrub_does_not_apply_to_non_dot_connection():
     """A non-Dot connection still receives full error detail (no regression)."""
     async def run():
-        daemon = Server(dot_principal_stream_ids=[DOT_ID])
+        daemon = assemble_server(dot_principal_stream_ids=[DOT_ID])
         def _boom(_m):
             raise VerbError("boom", "SECRET thoth:v2-detail leaked")
         daemon.handlers["ping"] = _boom

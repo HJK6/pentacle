@@ -489,6 +489,7 @@ def test_codex_delayed_status_executor_ledger_health_and_attribution(tmp_path, n
     import provider_account_host
     from provider_account_host import NativeHost
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
 
     # Only the native process and version command are counterparts. The host,
@@ -511,7 +512,7 @@ def test_codex_delayed_status_executor_ledger_health_and_attribution(tmp_path, n
 
     async def journey():
         store = Store(str(tmp_path / 'state.db')); store.start()
-        runtime = AccountRuntime(store, Sessions(store, local_host='host-a'),
+        runtime = AccountRuntime(store, assemble_sessions(store, local_host='host-a'),
             policy={'enabled': True}, clock=lambda: 1000)
         calls = []
         async def execute(selected, action, operation_id, generation=None):

@@ -92,6 +92,7 @@ from store_routing import (
     ASSISTANT_COMPOSITE_ROUTES_DDL,
     ASSISTANT_COMPOSITE_ROUTES_DUE_INDEX_DDL,
     ASSISTANT_COMPOSITE_TERMINAL_REPORTS_DDL,
+    HOOK_POSITIONS_DDL,
     OUTBOUND_NOTICE_DDL,
     OUTBOUND_NOTICE_INDEX_DDL,
     ROUTING_INTEGRITY_AUDIT_DDL,
@@ -1890,6 +1891,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_backfill_conn(conn)
             conn.execute(ROUTING_INTEGRITY_DDL)
             conn.execute(ROUTING_INTEGRITY_AUDIT_DDL)
+            conn.execute(HOOK_POSITIONS_DDL)
             conn.execute(OUTBOUND_NOTICE_DDL)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_v2_outbound_delivered_owed "
@@ -3519,13 +3521,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     async def update_context(
         self, host: str, session_name: str, *, expected_generation: str,
         context_tokens: int, model_context_window: int,
-        context_level: str, context_updated_at: str,
+        context_level: str, context_updated_at: str, stage: list | None = None,
     ) -> dict[str, Any] | None:
         """Persist telemetry and every threshold transition in one transaction.
 
         The observer holds the source lifecycle lock, also used by NudgeJob.
         Recording transitions here preserves a compaction between nudge sweeps.
         The existing nudge basis holds the episode; no sessions schema changes.
+        With ``stage``, append the op to run in the caller's transaction instead.
         """
         ranks = {"none": 0, "advisory": 1, "compact": 2}
         if context_level not in ranks or context_tokens < 0 or model_context_window <= 0:
@@ -3540,7 +3543,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if observed is None:
             return None
 
-        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+        def _op(conn: sqlite3.Connection, joined: bool = False) -> dict[str, Any] | None:
             row = conn.execute("SELECT * FROM sessions WHERE host=? AND session_name=?",
                                (host, session_name)).fetchone()
             if row is None or row["status"] != "open" or row["created_at"] != expected_generation:
@@ -3604,13 +3607,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                  VALUES (?,?,0,?) ON CONFLICT(stream_id,kind)
                                  DO UPDATE SET basis=excluded.basis""",
                                  (sid, kind, json.dumps(basis, sort_keys=True)))
-                conn.commit()
+                if not joined:
+                    conn.commit()
             except BaseException:
-                conn.rollback()
+                if not joined:
+                    conn.rollback()
                 raise
             return _session_row(conn, conn.execute(
                 "SELECT * FROM sessions WHERE host=? AND session_name=?", (host, session_name)
             ).fetchone())
+        if stage is not None:
+            stage.append(lambda conn: _op(conn, joined=True))
+            return None
         return await self.submit(_op)
 
     async def nudge_state(self, stream_id: str, kind: str) -> dict[str, Any] | None:

@@ -3,6 +3,7 @@ import asyncio
 import json
 import pytest
 from server import Server
+from main import assemble_server
 from store import Store
 from screen_lease import ScreenLease
 from test_system_notification_producer import Peer
@@ -38,7 +39,7 @@ def test_v1_registered_rpc_only_hello_and_own_lease(credentials):
     async def run():
         store = Store(':memory:'); store.start()
         try:
-            server = Server(); peer = Peer()
+            server = assemble_server(); peer = Peer()
             server.handlers.update(ScreenLease(store, ['test', 'peer']).wire_handlers())
             ready = await call(server, peer, 'hello', subscribe={'snapshot': False, 'mode': 'rpc'})
             assert ready['type'] == 'ready', ready
@@ -56,7 +57,7 @@ def test_v1_registered_rpc_only_hello_and_own_lease(credentials):
 
 def test_v1_direct_rpc_hello_admission(credentials):
     async def run():
-        response = await call(Server(), Peer(), 'hello', subscribe={'snapshot': False, 'mode': 'rpc'})
+        response = await call(assemble_server(), Peer(), 'hello', subscribe={'snapshot': False, 'mode': 'rpc'})
         assert response['type'] == 'ready', response
     asyncio.run(run())
 
@@ -76,7 +77,7 @@ def test_v1_invalid_credentials_fail_closed(credentials, monkeypatch, case):
     async def run():
         actors = [ACTOR, MONITOR] if case in ('same-file', 'same-value') else [actor]
         for identity in actors:
-            response = await call(Server(), Peer(), 'hello', from_stream_id=identity,
+            response = await call(assemble_server(), Peer(), 'hello', from_stream_id=identity,
                                   stream_token=presented, subscribe={'snapshot': False, 'mode': 'rpc'})
             assert response['error_code'] == 'system_producer_auth_required', response
         if case == 'cd-value':
@@ -89,7 +90,7 @@ def test_v1_invalid_credentials_fail_closed(credentials, monkeypatch, case):
 def test_v1_bound_connection_revocation(credentials, mutation, verb, include_token):
     async def run():
         token, _ = credentials
-        server, peer = Server(), Peer('127.0.0.1')
+        server, peer = assemble_server(), Peer('127.0.0.1')
         assert (await call(server, peer, 'hello', subscribe={'snapshot': False, 'mode': 'rpc'}))['type'] == 'ready'
         async def forbidden(message): raise AssertionError('revoked call reached handler')
         server.handlers['screen.lease.' + verb] = forbidden
@@ -117,7 +118,7 @@ def test_v1_bound_connection_revocation(credentials, mutation, verb, include_tok
 ])
 def test_v2_payload_bounds(credentials, verb, fields):
     async def run():
-        server, peer = Server(), Peer()
+        server, peer = assemble_server(), Peer()
         async def forbidden(message): raise AssertionError('invalid payload reached handler')
         server.handlers['screen.lease.' + verb] = forbidden
         assert (await call(server, peer, 'hello', subscribe={'snapshot': False, 'mode': 'rpc'}))['type'] == 'ready'
@@ -130,7 +131,7 @@ def test_v2_payload_bounds(credentials, verb, fields):
     ('list_sessions', None), ('notification.create', None), ('unknown.verb', None)])
 def test_v2_no_message_or_read_authority(credentials, verb, target):
     async def run():
-        server, peer, queued = Server(), Peer(), []
+        server, peer, queued = assemble_server(), Peer(), []
         async def forbidden(message): queued.append(message); return {'type': 'unexpected.ok'}
         if verb != 'unknown.verb':
             server.handlers[verb] = forbidden
@@ -145,7 +146,7 @@ def test_v2_release_terminal_states(credentials):
     async def run():
         store = Store(':memory:'); store.start(); now = [1000]
         try:
-            server, peer = Server(), Peer()
+            server, peer = assemble_server(), Peer()
             server.handlers.update(ScreenLease(store, ['test'], clock=lambda: now[0]).wire_handlers())
             assert (await call(server, peer, 'hello', subscribe={'snapshot': False, 'mode': 'rpc'}))['type'] == 'ready'
             lease = await call(server, peer, 'screen.lease.acquire', host='test', reason='fixture')
@@ -164,7 +165,7 @@ def test_v2_release_terminal_states(credentials):
 def test_v3_isolation_both_directions_and_ownership(credentials, other):
     from test_screen_lease import exercise, DESK
     async def check(rig, lease_handler, seat_call):
-        server, acq, monitor = Server(), Peer(), Peer()
+        server, acq, monitor = assemble_server(), Peer(), Peer()
         server.handlers.update(lease_handler.wire_handlers())
         for peer, actor, token in [(acq, ACTOR, TOKEN), (monitor, MONITOR, MONITOR_TOKEN)]:
             assert (await call(server, peer, 'hello', from_stream_id=actor, stream_token=token,
@@ -195,7 +196,7 @@ def test_v2_other_host_lease_ids_refused(credentials):
     from test_screen_lease import exercise
     async def check(rig, lease_handler, seat_call):
         foreign = await seat_call('acquire', host='peer', reason='fixture')
-        server, peer = Server(), Peer()
+        server, peer = assemble_server(), Peer()
         server.handlers.update(lease_handler.wire_handlers())
         assert (await call(server, peer, 'hello', subscribe={'snapshot': False, 'mode': 'rpc'}))['type'] == 'ready'
         for verb in ['renew', 'release']:

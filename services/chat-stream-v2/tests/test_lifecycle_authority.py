@@ -16,7 +16,9 @@ import pytest
 
 import store_lifecycle_authority as lifecycle_authority
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 
 HOST = "node-a"
@@ -124,8 +126,8 @@ def scenario(fn, *, path: str = ":memory:", working: set[str] | None = None):
         store.start()
         tmux = IdleTmux(working)
         try:
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
-            server = Server(store=store, sessions=sessions, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+            server = assemble_server(store=store, sessions=sessions, local_host=HOST)
             await fn(Env(store, sessions, server, tmux))
         finally:
             store.stop()

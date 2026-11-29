@@ -12,7 +12,9 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from tmux_transport import Tmux
 from _shared.work_goals import derive_lane_id
@@ -29,8 +31,8 @@ def test_fd_closes_visible_seat_without_lifecycle_grant(tmp_path, isolated_tmux_
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
         tmux = Tmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
-        server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+        server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host=HOST)
         composite = None
         try:
             for name in ("front-desk", "target"):
@@ -145,9 +147,9 @@ def test_rebind_then_fd_close_stale_tell_and_held_digest_follow_binding(tmp_path
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
         tmux = Tmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux), attachment_root=tmp_path / "attachments")
-        server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=comms, local_host=HOST)
+        server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=comms, local_host=HOST)
         composite = None
         try:
             for name in ("front-desk", "desk-b", "worker", "target"):

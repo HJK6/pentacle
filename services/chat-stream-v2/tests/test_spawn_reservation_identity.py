@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -78,7 +79,7 @@ def _stub_tmux_nonce(ctl: SpawnCtl, *, readable: bool, value: str) -> None:
 
 
 async def _new_ctl(store: Store, tmux: IdentityTmux, *, instance_id: str = "") -> SpawnCtl:
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
     # Set as an attribute so the same test remains compatible with constructors
     # that do not expose this option.
@@ -280,7 +281,7 @@ def test_disabled_peer_intent_retains_handle_past_deadline() -> None:
         store.start()
         try:
             tmux = IdentityTmux(alive=True, pane_pid="1")
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=_PeerHosts({"peerbox": object()}))
             # A configured peer whose reachability never resolves (--disable-hosts).
             assert await store.reserve_stream_id("peerbox", "remote", ttl_s=0.01, request_id="r", nonce="n")
@@ -302,7 +303,7 @@ def test_configured_peer_intent_defers_before_deadline() -> None:
         store.start()
         try:
             tmux = IdentityTmux(alive=True, pane_pid="1")
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=_PeerHosts({"peerbox": object()}))
             assert await store.reserve_stream_id("peerbox", "remote", ttl_s=60.0, request_id="r", nonce="n")
             await store.record_spawn_intent("peerbox", "remote", {"open_fields": {"objective": "Exercise interrupted spawn adoption", }, "brief": BRIEF})

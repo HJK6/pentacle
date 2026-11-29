@@ -11,7 +11,9 @@ import pytest
 
 import spawnctl as spawnctl_mod
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError, with_bootstrap_state
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from tmux_transport import open_fields
 from store import Store
@@ -120,7 +122,7 @@ def test_first_event_is_submit_proof_without_enter_retry() -> None:
     tmux = NeverSubmittedTmux()
     tmux.alive = True
     tmux.pastes = 1
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux)
 
     confirmed = asyncio.run(
@@ -137,7 +139,7 @@ def test_spawn_uses_shared_exact_user_bound_for_delay() -> None:
     tmux.alive = True
     tmux.pastes = 1
     proof = DelayedInitialUserProof()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(
         store,
         sessions,
@@ -169,7 +171,7 @@ def test_inconclusive_repainting_pane_is_bounded_without_pane_driven_enter_retry
     tmux = RepaintingInconclusiveTmux()
     tmux.alive = True
     store = Store(":memory:")
-    ctl = SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+    ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
 
     async def run() -> bool:
         return await asyncio.wait_for(
@@ -188,7 +190,7 @@ def test_submit_failure_is_bounded_error_with_pane_capture(
         store = Store(":memory:")
         store.start()
         tmux = NeverSubmittedTmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         ctl = SpawnCtl(store, sessions, tmux=tmux)
         # The spawn path always reserves + records intent before _spawn_fenced; the
         # cancel-fence bind commit is fail-closed on a missing reservation (no
@@ -238,13 +240,13 @@ def test_zero_event_seat_surfaces_unsubmitted_in_list_and_inspect() -> None:
     async def run() -> tuple[dict, dict]:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         try:
             row = await sessions.open(HOST, NAME, provider="claude")
             sessions.apply_durable(
                 row["stream_id"], created_at="2026-08-23T00:00:00Z",
             )
-            server = Server(store=store, sessions=sessions, local_host=HOST)
+            server = assemble_server(store=store, sessions=sessions, local_host=HOST)
             server.inventory_ready.set()
             listed = await server._on_list_sessions({})
             inspected = await server._on_inspect_stream({
@@ -277,7 +279,7 @@ def test_refresh_restores_started_state_from_durable_event_history() -> None:
                 identity="bootstrap-first-event",
                 limit=500,
             )
-            restarted = Sessions(store, local_host=HOST)
+            restarted = assemble_sessions(store, local_host=HOST)
             await restarted.refresh()
             return str(restarted.list_open()[0]["bootstrap_state"])
         finally:

@@ -11,6 +11,7 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from ledger import Ledger
 from notification_answer_fixture import fixture
 from server import Server
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION
 from test_front_desk_digest import _production_dispatcher
 from test_assistant_lane_rulings import RecordingSpawn
@@ -73,7 +74,7 @@ async def _harness(tmp_path):
         queue.front_desk_digest = composite.front_desk_digest
         spawned = RecordingSpawn()
         ledger = Ledger(store, sessions, comms, outbound=queue)
-        server = Server(store=store, sessions=sessions, comms=comms, ledger=ledger, spawnctl=spawned, local_host=HOST, seat_operator_authority=False)
+        server = assemble_server(store=store, sessions=sessions, comms=comms, ledger=ledger, spawnctl=spawned, local_host=HOST, seat_operator_authority=False)
         server.assistant_composite = composite
         await composite.ensure_projection()
         directory = tmp_path / "operator-auth"; directory.mkdir(mode=0o700)

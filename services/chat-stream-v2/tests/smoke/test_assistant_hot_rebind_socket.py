@@ -10,7 +10,9 @@ import websockets
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import STREAM_TOKEN_HASH_VERSION, Store
 
 
@@ -51,9 +53,9 @@ def test_socket_rebind_preserves_old_dispatch_and_daemon_pid(tmp_path):
             composite = AssistantComposite(store, config=config, dispatch=dispatch)
             await composite.load_binding()
             await composite.ensure_projection()
-            sessions = Sessions(store, local_host="fixture-chat")
+            sessions = assemble_sessions(store, local_host="fixture-chat")
             await sessions.refresh()
-            server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions,
+            server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions,
                             local_host="fixture-chat")
             server.assistant_composite = composite
             port = await server.bind()

@@ -9,7 +9,9 @@ import pytest
 from presence import PresenceConfig, RemotePresence
 from reconciler import SessionReconciler
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from sessions import VerbError
 from spawnctl import SpawnCtl
@@ -57,10 +59,10 @@ async def build(path=":memory:"):
     store = Store(path)
     store.start()
     peer = Peer()
-    sessions = Sessions(store, tmux=None, hosts=peer, local_host="local-peer")
+    sessions = assemble_sessions(store, tmux=None, hosts=peer, local_host="local-peer")
     row = await store.open_session("remote-peer", "v2-offline", pane_pid="123", pane_status="pane_alive")
     await sessions.refresh()
-    server = Server(store=store, sessions=sessions, local_host="local-peer")
+    server = assemble_server(store=store, sessions=sessions, local_host="local-peer")
     server.notify = AsyncMock()
     return store, peer, sessions, server, row
 

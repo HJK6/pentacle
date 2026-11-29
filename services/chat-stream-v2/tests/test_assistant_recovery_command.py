@@ -16,8 +16,10 @@ import websockets
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 import assistant_lane_rulings
 from server import Server
+from main import assemble_server
 from notify import Notify
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from test_consent import Ceremony
 from test_lifecycle_authority import Env, IdleTmux, OPERATOR
@@ -94,8 +96,8 @@ async def fixture(tmp_path, *, tmux=None, authority=False, questions=False, bind
             return await update(host, name, **fields)
         store.update_session = legacy_update
     tmux = tmux or IdleTmux()
-    sessions = Sessions(store,tmux=tmux,local_host="node-a")
-    server = Server(host=bind_host,port=0,store=store,sessions=sessions,local_host="node-a")
+    sessions = assemble_sessions(store,tmux=tmux,local_host="node-a")
+    server = assemble_server(host=bind_host,port=0,store=store,sessions=sessions,local_host="node-a")
     composite = None
     notify = None
     try:

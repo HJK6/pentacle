@@ -3,6 +3,7 @@ import asyncio
 import json
 import pytest
 from server import Server
+from main import assemble_server
 from store import Store
 from screen_lease import ScreenLease
 from test_system_notification_producer import Peer
@@ -24,7 +25,7 @@ def test_fixed_principal_real_dispatch_and_store_scope(credentials):
     async def run():
         store=Store(':memory:');store.start()
         try:
-            s=Server();s.handlers.update(ScreenLease(store,['test','peer']).wire_handlers());p=Peer()
+            s=assemble_server();s.handlers.update(ScreenLease(store,['test','peer']).wire_handlers());p=Peer()
             async def forbidden(msg):raise AssertionError('forbidden handler reached')
             for verb in ['tell','notification.create','asset.publish','list_sessions','account']:
                 s.handlers[verb]=forbidden
@@ -49,7 +50,7 @@ def test_fixed_principal_real_dispatch_and_store_scope(credentials):
 
 def test_revoked_or_unreadable_token_never_falls_back_to_local_operator(credentials):
     async def run():
-        s=Server();p=Peer('127.0.0.1')
+        s=assemble_server();p=Peer('127.0.0.1')
         async def forbidden(msg):raise AssertionError('revoked principal handler reached')
         s.handlers['screen.lease.acquire']=forbidden
         assert (await s._dispatch(json.dumps(frame('hello',subscribe={'snapshot':False,'mode':'rpc'})),websocket=p))[0]['type']=='ready'

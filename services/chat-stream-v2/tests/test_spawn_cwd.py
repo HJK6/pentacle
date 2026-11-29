@@ -9,6 +9,7 @@ import pytest
 
 import tmux_transport
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 
@@ -81,7 +82,7 @@ def _controller(
 ) -> tuple[Store, SpawnCtl, list[dict[str, object]]]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=LOCAL)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=LOCAL)
     ctl = SpawnCtl(store, sessions, tmux=tmux, hosts=hosts)
 
     async def resolve_launch(_msg, _host, _name):

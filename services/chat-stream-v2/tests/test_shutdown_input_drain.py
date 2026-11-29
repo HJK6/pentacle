@@ -19,7 +19,9 @@ from websockets.asyncio.server import serve
 import main as daemon_main
 from comms import Comms
 from server import Server, WS_MAX_SIZE
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from shutdown_budget import ShutdownBudget
 from spawnctl import SpawnCtl
 from store import Store, STREAM_TOKEN_HASH_VERSION
@@ -37,10 +39,10 @@ class _Stopped:
 async def _daemon(path):
     store = Store(str(path)); store.start()
     provider = SyntheticProvider()
-    sessions = Sessions(store, tmux=provider, local_host="fixture")
+    sessions = assemble_sessions(store, tmux=provider, local_host="fixture")
     spawnctl = SpawnCtl(store, sessions, tmux=provider)
     comms = Comms(store, sessions, spawnctl, attachment_root=path.parent / "attachments")
-    daemon = Server(store=store, sessions=sessions, spawnctl=spawnctl, comms=comms,
+    daemon = assemble_server(store=store, sessions=sessions, spawnctl=spawnctl, comms=comms,
                     local_host="fixture", seat_operator_authority=False)
     listener = await serve(daemon._handle_client, "127.0.0.1", 0, max_size=WS_MAX_SIZE,
                            ping_interval=None, close_timeout=1)
@@ -236,7 +238,7 @@ def test_a_signal_during_boot_closes_input_and_spawn_admission_that_boot_does_no
     async def run():
         loop = asyncio.get_running_loop()
         spawn = _StubSpawn()
-        server = Server(spawnctl=spawn, local_host="fixture")
+        server = assemble_server(spawnctl=spawn, local_host="fixture")
         server.spawn_ready.clear()  # boot window: reconciliation still running
         stop = loop.create_future()
         loop.add_signal_handler(signal.SIGTERM, daemon_main.stop_requester(server, stop))

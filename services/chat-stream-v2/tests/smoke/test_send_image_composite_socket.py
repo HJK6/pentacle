@@ -9,6 +9,7 @@ import pytest
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from notification_answer_fixture import fixture
 from server import Server
+from main import assemble_server
 from store import STREAM_TOKEN_HASH_VERSION
 from test_front_desk_digest import _production_dispatcher
 
@@ -31,10 +32,11 @@ def test_socket_send_image_reaches_composite_for_bound_seat_only(tmp_path, monke
                 enabled=True, name='assistant', stream_id=chat, direct_primary_stream_id=target,
                 direct_primary_generation=generation, strict_publication_default=True),
                 dispatch=_production_dispatcher(comms))
-            server = Server(host='127.0.0.1', port=0, store=store, sessions=sessions,
+            server = assemble_server(host='127.0.0.1', port=0, store=store, sessions=sessions,
                             comms=comms, local_host='fixture-host')
             from blobs import BlobStore
-            blobs = BlobStore(str(tmp_path / 'blobs'), attachment_store=store)
+            from main import assemble_blobs
+            blobs = assemble_blobs(str(tmp_path / 'blobs'), attachment_store=store)
             await blobs.start()
             comms.blob_store = blobs
             server.blobs = blobs

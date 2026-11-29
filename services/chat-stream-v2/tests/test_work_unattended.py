@@ -6,6 +6,7 @@ import pytest
 
 from message_envelopes import match_message_envelope
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from _shared.specs_service import SpecsSubsystem
 
@@ -23,7 +24,7 @@ async def cached(store, *, count=1, status="in_progress", now=100):
 
 
 async def root(store):
-    sessions = Sessions(store, local_host="host-a")
+    sessions = assemble_sessions(store, local_host="host-a")
     row = await sessions.open("host-a", "root", provider="shell", no_watch=True)
     await store.update_session("host-a", "root", pane_status="pane_alive")
     return sessions, ("host-a:root", row["session_generation"]), {"host-a:root": {
@@ -219,6 +220,7 @@ def test_read_only_rpc_whole_board_without_lanes(tmp_path):
     import sys
     from pathlib import Path
     from server import Server
+    from main import assemble_server
     from store import STREAM_TOKEN_HASH_VERSION
     from test_work_lanes import FD, run
     from work_lanes_projection import WorkLanesInventory
@@ -228,9 +230,9 @@ def test_read_only_rpc_whole_board_without_lanes(tmp_path):
                                            STREAM_TOKEN_HASH_VERSION)
         await cached(env.store, count=10)
         await missing_record(env.store, "spec_demo__irrelevant", "analysis")
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(port=0, store=env.store, sessions=sessions, local_host="fixture-root")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         child_env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8",
             "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "agent-orch"),
