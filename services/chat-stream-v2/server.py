@@ -6505,7 +6505,8 @@ class Server:
         """
         actor_kind = actor_kind or self.sessions.assistant.manager_kind
         revision = (await self.store.lifecycle_authority_current())["revision"]
-        await self.store.lifecycle_authority_audit(
+        await lifecycle_authority.append_audit(
+            self.store,
             action=f"manager_{action}", actor_kind=actor_kind,
             actor_identity=str(auth.get("stream_id") or "") or None,
             actor_generation=auth.get("session_generation"), target_stream_id=target,
