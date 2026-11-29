@@ -16,6 +16,7 @@ import pytest
 from alerts import Alerts
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from server import Server
+from main import assemble_server
 from test_work_lane_episodes import member, seed_observations, episodes
 from test_work_lanes import synthetic_epic
 from _shared.work_goals import goal_id
@@ -47,7 +48,7 @@ def inventory(s):
 @asynccontextmanager
 async def subject(root, *, configured=True):
     async with fixture(root, host="fixture") as (notify, queue, comms, provider, sessions, store):
-        server = Server(store=store, sessions=sessions, comms=comms, local_host="fixture")
+        server = assemble_server(store=store, sessions=sessions, comms=comms, local_host="fixture")
         server.notify = notify
         # Blob handlers are unrelated to this journey; no upload is performed.
         server.blobs = SimpleNamespace()

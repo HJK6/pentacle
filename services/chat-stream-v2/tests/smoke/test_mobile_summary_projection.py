@@ -8,6 +8,7 @@ from websockets.asyncio.client import connect
 
 from _shared import operator_auth
 from server import Server
+from main import assemble_server
 
 
 async def _receive(socket, kind):
@@ -68,7 +69,7 @@ def test_only_verified_mobile_summary_omits_assistant_activity(tmp_path):
         sessions = SimpleNamespace(
             list_open=lambda: [full_row], get=lambda stream_id: full_row if stream_id == stream else None,
         )
-        daemon = Server(port=0, local_host="fixture", sessions=sessions)
+        daemon = assemble_server(port=0, local_host="fixture", sessions=sessions)
         registry = operator_auth.OperatorCredentialRegistry(tmp_path / "credentials.json")
         registry.initialize()
         daemon.operator_credential_registry = registry

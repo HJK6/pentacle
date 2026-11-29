@@ -281,8 +281,9 @@ def test_save_diagnostic_precedes_queue_and_omits_answer(tmp_path,caplog):
 def test_answer_response_diagnostic_is_socket_outcome_only(caplog,sent):
     import json
     from server import Server
+    from main import assemble_server
     async def run():
-        server=Server(port=0)
+        server=assemble_server(port=0)
         async def dispatch(*args,**kwargs):
             return [{'type':'notification.resolve.ok','request_id':'request-send-diagnostic',
                      'notification':{'notification_id':'diagnostic-notification','resolution':{'text':'private answer contents'}}}]

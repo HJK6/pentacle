@@ -10,6 +10,7 @@ import pytest
 
 import server as server_module
 from server import Server
+from main import assemble_server
 
 
 # Generous stuck detector for waits on expected state; never a speed budget.
@@ -91,7 +92,7 @@ def test_history_page_wait_does_not_block_inventory_or_pong() -> None:
                 if frame['type'] == 'pong':
                     pong_seen.set()
 
-        daemon = Server()
+        daemon = assemble_server()
         daemon.sessions = _Sessions()
         daemon.store = PausedStore(_events()[:4])
         socket = Socket()
@@ -140,7 +141,7 @@ def _server(store: _Store) -> Server:
     # The normal constructor. A bare ``Server.__new__`` skipped the composite
     # map, so the real handler raised inside its stream and the latency probe
     # timed one ``request_stream_events.error`` frame instead of the history.
-    server = Server()
+    server = assemble_server()
     server.sessions = _Sessions()
     server.store = store
     return server
@@ -182,7 +183,7 @@ class _RecordingSocket:
 def test_blob_stream_stays_contiguous_when_broadcast_waits() -> None:
     async def run():
         paused, resume = asyncio.Event(), asyncio.Event()
-        daemon, socket = Server(), _RecordingSocket()
+        daemon, socket = assemble_server(), _RecordingSocket()
 
         async def blob(_msg):
             async def frames():
@@ -220,7 +221,7 @@ def test_blob_stream_stays_contiguous_when_broadcast_waits() -> None:
 
 def test_history_and_sustained_broadcasts_both_make_progress() -> None:
     async def run():
-        daemon, socket = Server(), _RecordingSocket()
+        daemon, socket = assemble_server(), _RecordingSocket()
 
         async def history(_msg):
             async def frames():
@@ -259,7 +260,7 @@ def test_history_and_sustained_broadcasts_both_make_progress() -> None:
 def test_cancelled_history_releases_writer_and_closes_producer() -> None:
     async def run():
         paused, finalized = asyncio.Event(), asyncio.Event()
-        daemon, socket = Server(), _RecordingSocket()
+        daemon, socket = assemble_server(), _RecordingSocket()
 
         async def history(_msg):
             async def frames():
@@ -300,7 +301,7 @@ def test_disconnected_history_stops_and_closes_producer(monkeypatch, disconnect)
             pass
         monkeypatch.setattr(module, 'ConnectionClosed', Gone)
         finalized = asyncio.Event()
-        daemon = Server()
+        daemon = assemble_server()
 
         class Socket(_RecordingSocket):
             async def send(self, raw):

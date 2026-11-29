@@ -8,7 +8,9 @@ import pytest
 from agent_orch import cli
 from inventory import InventoryEmitter
 from server import Server
+from main import assemble_server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from store_exchange import source
@@ -35,7 +37,7 @@ def test_spawn_admission_before_effects_and_immutable_generation():
     async def run():
         store = Store(); store.start()
         tmux = BootReadyTmux()
-        sessions = Sessions(store, tmux=tmux)
+        sessions = assemble_sessions(store, tmux=tmux)
         ctl = SpawnCtl(store, sessions, tmux=tmux)
         try:
             for objective in ("a\nb",):
@@ -75,7 +77,7 @@ def test_progress_transition_since_survives_cold_start_and_later_working_change(
         path = str(tmp_path / "progress.db")
         store = Store(path); store.start()
         try:
-            sessions = Sessions(store)
+            sessions = assemble_sessions(store)
             await sessions.open("hosta", "parent")
             await sessions.open("hosta", "child", parent_stream_id="hosta:parent", provider="codex",
                                 requested_model="gpt-5.6-luna", effective_model="gpt-5.6-luna",
@@ -94,7 +96,7 @@ def test_progress_transition_since_survives_cold_start_and_later_working_change(
             clock["now"] = "2026-09-08T00:02:30Z"
             assert sessions.get("hosta:parent")["agents"][0]["since"] == "2026-09-08T00:02:00Z"
             store.stop(); store = Store(path); store.start()
-            sessions = Sessions(store); await sessions.refresh()
+            sessions = assemble_sessions(store); await sessions.refresh()
             sessions.apply_live("hosta:child", working=working)
             agent = sessions.get("hosta:parent")["agents"][0]
             assert agent["state"] == ("working" if working else "idle")
@@ -123,7 +125,7 @@ def test_retained_sources_restart_repair_and_report_state(tmp_path, monkeypatch)
         store = Store(path); store.start()
         try:
             tmux = EchoTmux()
-            sessions = Sessions(store, tmux=tmux, local_host="hosta")
+            sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             await sessions.open("hosta", "parent")
             await sessions.open("hosta", "child", parent_stream_id="hosta:parent", provider="codex",
                                 requested_model="gpt-5.6-luna", effective_model="gpt-5.6-luna",
@@ -152,7 +154,7 @@ def test_retained_sources_restart_repair_and_report_state(tmp_path, monkeypatch)
             store.stop(); store = Store(path); store.start()
             repaired = await store.read_child_thread(request, auth)
             assert repaired["rows"] == page["rows"]
-            sessions = Sessions(store); await sessions.refresh()
+            sessions = assemble_sessions(store); await sessions.refresh()
             assert sessions.get("hosta:parent")["agents"][0]["state"] == "blocked"
             await store.update_session("hosta", "child", status="closed")
             store.stop(); store = Store(path); store.start()
@@ -197,7 +199,7 @@ def test_confirmed_brief_source_is_atomic_and_recoverable(transport, tmp_path):
     async def run():
         store = Store(str(tmp_path / "brief.db")); store.start()
         try:
-            sessions = Sessions(store)
+            sessions = assemble_sessions(store)
             await sessions.open("hosta", "parent")
             await store.reserve_stream_id("hosta", "child", request_id="brief-request", ttl_s=30)
             await store.record_spawn_intent("hosta", "child", {
@@ -234,7 +236,7 @@ def test_visibility_and_lifecycle_are_independent(role, handoff, visibility, sel
 
 
 async def seed(store):
-    sessions = Sessions(store)
+    sessions = assemble_sessions(store)
     for name, parent, generation in (("parent", None, "1" * 32), ("child", "hosta:parent", "2" * 32),
                                      ("grandchild", "hosta:child", "3" * 32), ("other", None, "4" * 32)):
         await sessions.open("hosta", name, parent_stream_id=parent, session_generation=generation,
@@ -337,7 +339,7 @@ def test_real_rpc_admission_and_verified_parent_from_committed_fixture():
             await store.update_session("hosta", "parent", token_hash=hashlib.sha256(token.encode()).hexdigest(),
                                        token_hash_version=STREAM_TOKEN_HASH_VERSION)
             ctl = SpawnCtl(store, sessions, tmux=BootReadyTmux())
-            daemon = Server(port=0, store=store, sessions=sessions, spawnctl=ctl, local_host="hosta")
+            daemon = assemble_server(port=0, store=store, sessions=sessions, spawnctl=ctl, local_host="hosta")
             await daemon.bind()
             port = daemon._ws_server.sockets[0].getsockname()[1]
             async with websockets.connect(f"ws://127.0.0.1:{port}") as ws:
@@ -458,7 +460,7 @@ def test_legacy_intents_adopt_without_objective_refusal(already_running, monkeyp
     async def run():
         store = Store(); store.start()
         tmux = _AlwaysAliveTmux(); tmux.nonce = "legacy-nonce"
-        sessions = Sessions(store, tmux=tmux, local_host="hosta")
+        sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
         ctl = SpawnCtl(store, sessions, tmux=tmux)
         try:
             await store.reserve_stream_id("hosta", "legacy", request_id="legacy-request", nonce=tmux.nonce, ttl_s=30)

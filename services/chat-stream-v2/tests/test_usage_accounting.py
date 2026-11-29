@@ -5,7 +5,9 @@ import pytest
 
 from ingest import Ingest, _close_stream
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 HOST = 'amaterasu'
@@ -47,7 +49,7 @@ def test_bound_provider_files_persist_usage_across_restart_and_replay(tmp_path, 
             for iteration in range(2):
                 store = Store(database)
                 store.start()
-                sessions = Sessions(store, local_host=HOST)
+                sessions = assemble_sessions(store, local_host=HOST)
                 ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host=HOST, recent_limit=20)
                 try:
                     if iteration == 0:
@@ -57,7 +59,7 @@ def test_bound_provider_files_persist_usage_across_restart_and_replay(tmp_path, 
                     else:
                         await sessions.refresh()
                     await ingest.run_pass()
-                    server = Server(store=store, sessions=sessions)
+                    server = assemble_server(store=store, sessions=sessions)
                     server.inventory_ready.set()
                     listed = await server._on_list_sessions({})
                     usage = listed['active'][0].get('usage')
@@ -85,7 +87,7 @@ def test_partial_tail_truncation_and_compaction_never_recount(tmp_path):
         path.write_text(header + first + second[:35])
         store = Store(str(tmp_path / 'partial.db'))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host=HOST, recent_limit=20)
         try:
             await sessions.open(HOST, 'partial', provider='codex', jsonl_path=str(path))
@@ -181,7 +183,7 @@ def test_invalid_and_sidechain_records_do_not_invent_counts(tmp_path, provider):
         path.write_text(''.join(json.dumps(record) + '\n' for record in records))
         store = Store(str(tmp_path / 'invalid.db'))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host=HOST, recent_limit=20)
         try:
             await sessions.open(HOST, 'invalid', provider=provider, jsonl_path=str(path))
@@ -202,7 +204,7 @@ def test_handoff_keeps_individual_totals_and_predecessor_link(tmp_path):
     async def run():
         store = Store(str(tmp_path / 'lineage.db'))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host=HOST, recent_limit=20)
         try:
             for name, total, predecessor in [('before', 100, None), ('after', 150, HOST + ':before')]:
@@ -277,7 +279,7 @@ def test_usage_local_host_scope(tmp_path):
     async def run():
         store = Store(str(tmp_path / 'host.db'))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host=HOST, recent_limit=20)
         try:
             path = tmp_path / 'remote.jsonl'
@@ -411,7 +413,7 @@ def test_unclassified_legacy_provider_keeps_existing_chat_ingestion(tmp_path):
         path.write_text(json.dumps(record) + '\n')
         store = Store(str(tmp_path / 'legacy.db'))
         store.start()
-        sessions = Sessions(store, local_host=HOST)
+        sessions = assemble_sessions(store, local_host=HOST)
         ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host=HOST, recent_limit=20)
         try:
             await sessions.open(HOST, 'legacy', jsonl_path=str(path), pane_pid='8123')

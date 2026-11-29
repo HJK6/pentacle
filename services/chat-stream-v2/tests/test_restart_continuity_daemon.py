@@ -17,6 +17,7 @@ import pytest
 
 import spawnctl as spawnctl_mod
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from submission_events import EventProof, EventWatermark
@@ -69,7 +70,7 @@ class Proof:
 
 
 def _ctl(db: Store, tmux: Tmux, instance: str = "") -> SpawnCtl:
-    sessions = Sessions(db, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(db, tmux=tmux, local_host=HOST)
     return SpawnCtl(db, sessions, tmux=tmux, submission_proof=Proof(tmux), owner_instance_id=instance)
 
 

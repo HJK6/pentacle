@@ -12,6 +12,7 @@ from datetime import datetime
 from ledger import apply_status_card_update
 from outbound_notices import OutboundNoticeConfig, OutboundNoticeQueue
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from store_watch_wake import _fleet_overrun
 from watch_wake import WatchWake, run_reconcile_callbacks
@@ -66,7 +67,7 @@ def test_due_wake_fires_despite_cleared_lane_eta():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             root, binding, obs = await _fleet(store, sessions)
             gen = root["session_generation"]
             await store.register_watch_wake("wake", "local:root", gen,
@@ -95,7 +96,7 @@ def test_fleet_failure_rolls_back_only_fleet_work(monkeypatch, caplog):
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             root, binding, obs = await _fleet(store, sessions)
             await store.register_watch_wake("wake", "local:root", root["session_generation"],
                                             {"request_id": "w", "due_at": 110, "note": "", "urgent": False}, now=100)
@@ -123,7 +124,7 @@ def test_missed_wake_alarm_delivered_once_across_restart(monkeypatch):
         store = Store(path)
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             comms = _RecordingComms()
             outbound = OutboundNoticeQueue(store, comms, config=OutboundNoticeConfig(lease_s=0.1, max_attempts=3))
             ww = WatchWake(store, sessions, outbound, clock=lambda: clock[0])
@@ -145,7 +146,7 @@ def test_missed_wake_alarm_delivered_once_across_restart(monkeypatch):
             path = os.path.join(tmp, "sessions.db")
             store = Store(path)
             store.start()
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             owner = await sessions.open("local", "owner", provider="shell", no_watch=True)
             await store.register_watch_wake("wake", "local:owner", owner["session_generation"],
                                             {"request_id": "w", "due_at": 1000, "note": "E1 window", "urgent": False},
@@ -179,7 +180,7 @@ def test_late_recovery_pass_alerts_and_fires_once():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             comms = _RecordingComms()
             outbound = OutboundNoticeQueue(store, comms, config=OutboundNoticeConfig(lease_s=0.1, max_attempts=3))
             clock = [100]
@@ -205,7 +206,7 @@ def test_on_time_wake_never_alerts():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             clock = [100]
             ww = WatchWake(store, sessions, clock=lambda: clock[0])
             owner = await sessions.open("local", "owner", provider="shell", no_watch=True)
@@ -225,7 +226,7 @@ def test_no_alarm_for_fired_cancelled_or_dead_owner_wakes():
         store = Store()
         store.start()
         try:
-            sessions = Sessions(store, local_host="local")
+            sessions = assemble_sessions(store, local_host="local")
             owner = await sessions.open("local", "owner", provider="shell", no_watch=True)
             gone = await sessions.open("local", "gone", provider="shell", no_watch=True)
             gen = owner["session_generation"]

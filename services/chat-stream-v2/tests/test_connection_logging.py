@@ -24,7 +24,9 @@ from _shared import operator_auth
 import local_admin
 import server as server_module
 from server import Server, _EncodedFrame
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import STREAM_TOKEN_HASH_VERSION, Store
 
 
@@ -134,8 +136,8 @@ def daemon(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     store = Store(str(tmp_path / "fixture.sqlite3"))
     store.start()
-    sessions = Sessions(store, local_host="fixture")
-    server = Server(store=store, sessions=sessions, local_host="fixture")
+    sessions = assemble_sessions(store, local_host="fixture")
+    server = assemble_server(store=store, sessions=sessions, local_host="fixture")
     server.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operators.json")
     try:
         yield server
@@ -1240,7 +1242,7 @@ def test_tailnet_networks_have_no_default(monkeypatch, caplog, configured):
         monkeypatch.delenv("PENTACLE_CONN_DIAG_TAILNET_NETWORKS", raising=False)
     else:
         monkeypatch.setenv("PENTACLE_CONN_DIAG_TAILNET_NETWORKS", configured)
-    server = Server(binds=["0.0.0.0", "::"])
+    server = assemble_server(binds=["0.0.0.0", "::"])
     for peer in ("192.0.2.4", "2001:db8::4"):
         ws = ScriptedSocket(peer)
         ws.local_address = ("192.0.2.2", 7791)
@@ -1259,7 +1261,7 @@ def test_tailnet_networks_read_once_skip_invalid_without_logging_text(monkeypatc
     monkeypatch.setenv("PENTACLE_CONN_DIAG_TAILNET_NETWORKS",
                        " 192.0.2.0/24, 198.51.100.0/24, 2001:db8::/32," + ",".join(entries))
     caplog.set_level(logging.INFO)
-    server = Server(binds=["0.0.0.0", "::"])
+    server = assemble_server(binds=["0.0.0.0", "::"])
     monkeypatch.setenv("PENTACLE_CONN_DIAG_TAILNET_NETWORKS", "203.0.113.0/24")
     assert tuple(map(str, server._conn_diag_tailnet_networks)) == (
         "192.0.2.0/24", "198.51.100.0/24", "2001:db8::/32")
@@ -1281,6 +1283,6 @@ def test_tailnet_networks_read_once_skip_invalid_without_logging_text(monkeypatc
 def test_valid_tailnet_network_configuration_logs_nothing(monkeypatch, caplog):
     monkeypatch.setenv("PENTACLE_CONN_DIAG_TAILNET_NETWORKS", "192.0.2.0/24,2001:db8::/32")
     caplog.set_level(logging.INFO)
-    server = Server()
+    server = assemble_server()
     assert len(server._conn_diag_tailnet_networks) == 2
     assert not [r for r in caplog.records if r.name == LOGGER]

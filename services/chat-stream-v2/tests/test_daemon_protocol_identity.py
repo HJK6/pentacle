@@ -7,6 +7,7 @@ from daemon_identity import (
     MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION,
 )
 from server import Server, _welcome_frame
+from main import assemble_server
 
 
 def test_welcome_advertises_candidate_schema_and_protocol_identity() -> None:
@@ -19,7 +20,7 @@ def test_welcome_advertises_candidate_schema_and_protocol_identity() -> None:
 
 
 def test_legacy_hello_without_protocol_version_remains_accepted() -> None:
-    server = Server(port=0)
+    server = assemble_server(port=0)
     frames = asyncio.run(server._dispatch_inner(json.dumps({"type": "hello"})))
     assert frames
     assert frames[0]["type"] == "hello"
@@ -27,7 +28,7 @@ def test_legacy_hello_without_protocol_version_remains_accepted() -> None:
 
 
 def test_unsupported_protocol_is_refused_before_hello_state_changes() -> None:
-    server = Server(port=0)
+    server = assemble_server(port=0)
     peer = object()
     frames = asyncio.run(server._dispatch_inner(json.dumps({
         "type": "hello", "client": "fast-contact-proof-v1", "protocol_version": 1,

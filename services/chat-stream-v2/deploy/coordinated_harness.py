@@ -104,7 +104,9 @@ async def child_daemon(source, config_path):
     from account_runtime import load_policy
     from provider_accounts import Binding, AccountError
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     config = json.loads(config_path.read_bytes())
     policy = load_policy(config["policy"])
@@ -121,8 +123,8 @@ async def child_daemon(source, config_path):
     executor = AccountExecutor(None, None, execute=execute)
     proofs = [await executor.verify_artifact(Binding(**raw), config["pin"]) for raw in config["bindings"]]
     store = Store(config["database"]); store.start()
-    server = Server(host="127.0.0.1", port=config["port"], store=store,
-        sessions=Sessions(store, local_host="fixture"), local_host="fixture", dot_principal_stream_ids=[],
+    server = assemble_server(host="127.0.0.1", port=config["port"], store=store,
+        sessions=assemble_sessions(store, local_host="fixture"), local_host="fixture", dot_principal_stream_ids=[],
         dot_tls_port=0, dot_tls_cert="", dot_tls_key="", dot_tls_binds=["127.0.0.1"],
         dot_read_enabled=False, seat_operator_authority=False)
     server.runtime_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()

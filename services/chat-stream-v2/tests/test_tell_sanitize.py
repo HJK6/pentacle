@@ -16,6 +16,7 @@ import pytest
 
 from comms import Comms  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from tmux_transport import assert_injectable
 from store import Store  # noqa: E402
@@ -66,7 +67,7 @@ async def _tell(name: str, msg_extra: dict) -> tuple[list[str], object]:
     store.start()
     try:
         tmux = FakeTmux()
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         spawnctl = SpawnCtl(store, sessions, tmux=tmux)
         comms = Comms(store, sessions, spawnctl)
         await sessions.open(HOST, name, visibility="default", provider="claude")

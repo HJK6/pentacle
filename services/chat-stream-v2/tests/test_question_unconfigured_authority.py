@@ -4,7 +4,9 @@ import asyncio
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from notify import Notify
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 
 
@@ -23,9 +25,9 @@ def test_question_without_configured_authority_is_published_as_bypassed(tmp_path
             })
             composite = AssistantComposite(store, config=config)
             await composite.ensure_projection()
-            sessions = Sessions(store, local_host='fixture-chat')
+            sessions = assemble_sessions(store, local_host='fixture-chat')
             await sessions.refresh()
-            server = Server(host='127.0.0.1', port=0, store=store, sessions=sessions, local_host='fixture-chat')
+            server = assemble_server(host='127.0.0.1', port=0, store=store, sessions=sessions, local_host='fixture-chat')
             server.assistant_composite = composite
             notify = Notify(str(tmp_path / 'notifications.db'), sessions=sessions, notice_store=store,
                             assistant_binding=composite.binding, assistant_stream_id=config.stream_id,

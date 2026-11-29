@@ -5,13 +5,14 @@ from types import SimpleNamespace
 import pytest
 from account_runtime import AccountRuntime
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 from test_account_rotation import binding, policy, NOW
 
 AUTH={"token_verified":True,"stream_id":"host-a:front-desk","session_generation":"generation-one"}
 
 async def setup(path=":memory:", *, initialize_pin=True):
-    store=Store(path); store.start(); sessions=Sessions(store,local_host="host-a")
+    store=Store(path); store.start(); sessions=assemble_sessions(store,local_host="host-a")
     runtime=AccountRuntime(store,sessions,policy=policy(),clock=lambda:NOW)
     composite=SimpleNamespace(enabled=True,env_config=SimpleNamespace(direct_primary=True,name="front-desk"),
         _env_binding=lambda:{"stream_id":AUTH["stream_id"],"generation":AUTH["session_generation"]})
@@ -140,7 +141,7 @@ def test_policy_off_parks_pre_activation_launch_on_registered_database_copy(tmp_
     from spawnctl import SpawnCtl
     async def run():
         original=str(tmp_path/"before.db"); copied=str(tmp_path/"rollback.db")
-        store=Store(original); store.start(); sessions=Sessions(store,local_host="host-a")
+        store=Store(original); store.start(); sessions=assemble_sessions(store,local_host="host-a")
         runtime=AccountRuntime(store,sessions,policy={"enabled":False})
         machine=launch.local_machine("host-a",cwd=str(tmp_path),codex_bin="/bin/echo")
         def controller():
@@ -160,7 +161,7 @@ def test_policy_off_parks_pre_activation_launch_on_registered_database_copy(tmp_
         with sqlite3.connect(original) as source, sqlite3.connect(copied) as target:
             source.backup(target)
         store=Store(copied); store.start()
-        runtime.store=store; runtime.sessions=Sessions(store,local_host="host-a")
+        runtime.store=store; runtime.sessions=assemble_sessions(store,local_host="host-a")
         runtime.policy={"enabled":False}
         try:
             with pytest.raises(VerbError) as refused:

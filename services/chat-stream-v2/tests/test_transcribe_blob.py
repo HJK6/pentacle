@@ -23,6 +23,7 @@ from urllib.parse import urlparse, parse_qs
 import pytest
 
 from blobs import BlobStore, Promptless
+from main import assemble_blobs
 from sessions import VerbError
 from transcribe import Transcriber
 
@@ -31,7 +32,7 @@ _rid = itertools.count()
 
 
 async def _store(tmp: Path) -> BlobStore:
-    store = BlobStore(str(tmp / "blobs"))
+    store = assemble_blobs(str(tmp / "blobs"))
     await store.start()
     return store
 

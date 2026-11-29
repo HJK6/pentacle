@@ -16,6 +16,7 @@ from capacity_retry import CapacityRetry
 from codex_rollout_norm import normalize_codex_rollout_record
 from ingest import _identity_key
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from comms import Comms
 from store import Store
@@ -81,7 +82,7 @@ class Harness:
         self.store = Store(str(path)); self.store.start()
         self.now = time.time()
         self.tmux = Tmux(self)
-        self.sessions = Sessions(self.store, tmux=self.tmux, local_host='fixture')
+        self.sessions = assemble_sessions(self.store, tmux=self.tmux, local_host='fixture')
         self.hosts = Hosts(self.tmux)
         self.comms = Comms(self.store, self.sessions,
                            SpawnCtl(self.store, self.sessions, tmux=self.tmux), hosts=self.hosts)
@@ -426,11 +427,12 @@ def test_control_replay_cannot_undo_a_later_hold_and_stale_generation_refuses():
 
 def test_wire_claim_cannot_supply_capacity_control_authority():
     from server import Server
+    from main import assemble_server
     async def run():
         h=Harness()
         try:
             await h.open()
-            server=Server(store=h.store,sessions=h.sessions,local_host='fixture')
+            server=assemble_server(store=h.store,sessions=h.sessions,local_host='fixture')
             server.handlers['capacity_retry.control']=h.controller.control
             replies=await server._dispatch(json.dumps({'type':'capacity_retry.control','action':'hold','all':True,
                 'request_id':'forged','operator':True,'_auth_context':{'operator_authenticated':True}}))

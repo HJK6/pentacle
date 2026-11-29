@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 
 from server import Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import STREAM_TOKEN_HASH_VERSION, Store  # noqa: E402
 
 
@@ -22,7 +24,7 @@ def test_reparent_dispatch_moves_cross_host_worker() -> None:
         store.start()
         token = "old-parent-token"
         try:
-            sessions = Sessions(store, tmux=None, local_host="testhost")
+            sessions = assemble_sessions(store, tmux=None, local_host="testhost")
             await store.open_session("testhost", "old", visibility="hidden")
             await store.grant_stream_token(
                 "testhost",
@@ -39,7 +41,7 @@ def test_reparent_dispatch_moves_cross_host_worker() -> None:
             await store.open_session("testhost", "successor", visibility="hidden")
             await sessions.refresh()
 
-            server = Server(store=store, sessions=sessions)
+            server = assemble_server(store=store, sessions=sessions)
             reply = await server._dispatch(json.dumps({
                 "type": "reparent",
                 "request_id": "reparent-cross-host",
@@ -71,7 +73,7 @@ def test_reparent_rejects_pretoken_caller_and_audits_refusal() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host="testhost")
+            sessions = assemble_sessions(store, tmux=None, local_host="testhost")
             await store.open_session("testhost", "old", visibility="hidden")
             await store.open_session(
                 "loopbox",
@@ -82,7 +84,7 @@ def test_reparent_rejects_pretoken_caller_and_audits_refusal() -> None:
             await store.open_session("testhost", "successor", visibility="hidden")
             await sessions.refresh()
 
-            server = Server(store=store, sessions=sessions)
+            server = assemble_server(store=store, sessions=sessions)
             reply = (await server._dispatch(json.dumps({
                 "type": "reparent",
                 "request_id": "reparent-pretoken",

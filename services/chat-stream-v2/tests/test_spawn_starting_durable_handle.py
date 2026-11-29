@@ -25,6 +25,7 @@ from comms import Comms  # noqa: E402
 from reconciler import SessionReconciler  # noqa: E402
 from server import Server  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 from prockill import canonical_start  # noqa: E402
@@ -108,7 +109,7 @@ def test_starting_live_pane_has_an_open_addressable_row(monkeypatch: pytest.Monk
         store.start()
         try:
             tmux = StartingPaneTmux()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             reply = await ctl.spawn(
                 {"objective": "Exercise the existing spawn contract", "command": "provider", "session_name": "starting-live", "request_id": "r-live"},
@@ -140,7 +141,7 @@ def test_inventory_preserves_post_admission_lifecycle_states() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host=HOST)
+            sessions = assemble_sessions(store, local_host=HOST)
             ctl = SpawnCtl(store, sessions)
             await sessions.open(HOST, "state-projection", bootstrap_state="starting")
             starting = sessions.list_open()[0]
@@ -222,7 +223,7 @@ def test_desktop_v2_admission_returns_starting_before_readiness(
         store = Store(str(db_path))
         store.start()
         tmux = AdmissionBarrierTmux("desktop-start")
-        sessions = Sessions(store, tmux=tmux, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
         ctl = SpawnCtl(store, sessions, tmux=tmux)
         row_entered, row_release = asyncio.Event(), asyncio.Event()
         real_open_session = store.open_session
@@ -317,7 +318,7 @@ def test_periodic_reconciler_adopts_a_preexisting_live_intent() -> None:
         try:
             tmux = StartingPaneTmux()
             tmux.alive = True
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             ctl = SpawnCtl(store, sessions, tmux=tmux)
             tmux.nonce = "nonce-late-adopt"
             assert await store.reserve_stream_id(
@@ -352,7 +353,7 @@ def test_periodic_reconciler_adopts_a_reachable_remote_intent() -> None:
             remote_tmux = StartingPaneTmux()
             remote_tmux.alive = True
             hosts = RemoteHosts(remote_tmux)
-            sessions = Sessions(store, tmux=StartingPaneTmux(), local_host=HOST, hosts=hosts)
+            sessions = assemble_sessions(store, tmux=StartingPaneTmux(), local_host=HOST, hosts=hosts)
             ctl = SpawnCtl(store, sessions, tmux=StartingPaneTmux(), hosts=hosts)
             remote_tmux.nonce = "nonce-late-adopt-remote"
             assert await store.reserve_stream_id(

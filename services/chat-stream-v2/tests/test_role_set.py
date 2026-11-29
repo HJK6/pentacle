@@ -16,7 +16,9 @@ import pytest
 
 from comms import Comms  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from server import Server  # noqa: E402
+from main import assemble_server
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 from sessions import VerbError  # noqa: E402
@@ -105,7 +107,7 @@ def test_set_non_nexus_role_updates_row_and_records_source() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "seat")
             row = await sessions.set_role(
                 HOST, "seat", "lead", auth_context=_seat("hosta:someone"),
@@ -132,7 +134,7 @@ def test_set_nexus_allowed_for_operator() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "seat")
             row = await sessions.set_role(
                 HOST, "seat", "nexus", auth_context=_operator(),
@@ -149,7 +151,7 @@ def test_set_nexus_allowed_for_nexus_seat() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "caller", role="nexus")
             await _open(store, sessions, "seat")
             row = await sessions.set_role(
@@ -167,7 +169,7 @@ def test_set_nexus_allowed_for_parent() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "parent")
             await _open(store, sessions, "seat", parent_stream_id=f"{HOST}:parent")
             row = await sessions.set_role(
@@ -187,7 +189,7 @@ def test_set_nexus_refused_for_bare_verified_self_by_default() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "seat", role="lead")
             with pytest.raises(VerbError) as exc:
                 await sessions.set_role(
@@ -209,7 +211,7 @@ def test_set_nexus_refused_for_unrelated_seat_leaves_row_unchanged() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "rando", role="lead")
             await _open(store, sessions, "seat", role="lead")
             with pytest.raises(VerbError) as exc:
@@ -235,7 +237,7 @@ def test_set_nexus_allowed_for_opted_in_verified_seat() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "rando", role="lead")
             await _open(store, sessions, "seat", role="lead")
             row = await sessions.set_role(
@@ -258,7 +260,7 @@ def test_set_role_refused_for_unverified_caller() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "seat")
             with pytest.raises(VerbError) as exc:
                 await sessions.set_role(HOST, "seat", "lead", auth_context={})
@@ -301,9 +303,9 @@ def test_baseline_delivered_into_pane_with_stamp() -> None:
         store.start()
         try:
             tmux = ScriptedClaude()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
-            server = Server(store=store, sessions=sessions, comms=comms)
+            server = assemble_server(store=store, sessions=sessions, comms=comms)
             await sessions.open(HOST, "seat", provider="claude")
             reply = await server._on_role_set({
                 "_auth_context": _operator(),
@@ -331,9 +333,9 @@ def test_missing_baseline_sets_role_and_reports_null() -> None:
         store.start()
         try:
             tmux = ScriptedClaude()
-            sessions = Sessions(store, tmux=tmux, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
-            server = Server(store=store, sessions=sessions, comms=comms)
+            server = assemble_server(store=store, sessions=sessions, comms=comms)
             await sessions.open(HOST, "seat", provider="claude")
             reply = await server._on_role_set({
                 "_auth_context": _operator(),
@@ -358,8 +360,8 @@ def test_role_get_returns_role_and_source() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
-            server = Server(store=store, sessions=sessions)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
+            server = assemble_server(store=store, sessions=sessions)
             await _open(store, sessions, "seat")
             await sessions.set_role(HOST, "seat", "qa", auth_context=_seat(f"{HOST}:x"))
             reply = await server._on_role_get({"stream_id": f"{HOST}:seat"})
@@ -379,8 +381,8 @@ def test_inspect_and_list_expose_role_source() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
-            server = Server(store=store, sessions=sessions)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
+            server = assemble_server(store=store, sessions=sessions)
             server.inventory_ready.set()
             # a spawned lead (derived) and a role_set qa
             await store.open_session(HOST, "spawned", visibility="default", role="lead")
@@ -408,8 +410,8 @@ def test_hello_summary_snapshot_exposes_role_source() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
-            server = Server(store=store, sessions=sessions)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
+            server = assemble_server(store=store, sessions=sessions)
             await store.open_session(HOST, "spawned", visibility="default", role="lead")
             await store.open_session(HOST, "adopted", visibility="default")
             await sessions.refresh()
@@ -437,7 +439,7 @@ def test_reopen_reused_name_clears_stale_role_source() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, tmux=None, local_host=HOST)
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
             await _open(store, sessions, "reused")
             await sessions.set_role(HOST, "reused", "qa", auth_context=_operator())
             assert (await store.fetch_role_source(HOST, "reused"))["role_source"] == "role_set"

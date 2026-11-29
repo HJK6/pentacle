@@ -272,6 +272,7 @@ def test_import_transaction_rolls_back_and_same_intent_recovers(tmp_path, monkey
 def test_pending_restart_readonly_retry_and_terminal_replay(tmp_path):
     from account_runtime import AccountRuntime
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     async def run():
         store, runtime, host, old, new, request, calls = await journey(tmp_path)
@@ -282,14 +283,14 @@ def test_pending_restart_readonly_retry_and_terminal_replay(tmp_path):
             with pytest.raises(RuntimeError, match="before host read"): await runtime.operation(request)
             server, policy = runtime.server, runtime.policy
             store.stop(); store = Store(str(tmp_path / "state.db")); store.start()
-            runtime = AccountRuntime(store, Sessions(store), policy=policy, clock=lambda: NOW)
+            runtime = AccountRuntime(store, assemble_sessions(store), policy=policy, clock=lambda: NOW)
             runtime.server = server
             await runtime.start()
             assert calls == ["observe-bound"]
             runtime.executor = AccountExecutor(runtime, None, execute=execute)
             first = await runtime.operation(request)
             store.stop(); store = Store(str(tmp_path / "state.db")); store.start()
-            runtime = AccountRuntime(store, Sessions(store), policy=policy, clock=lambda: NOW)
+            runtime = AccountRuntime(store, assemble_sessions(store), policy=policy, clock=lambda: NOW)
             runtime.server = server
             runtime.executor = AccountExecutor(runtime, None, execute=execute)
             await store.clear_spawn_admission_hold(old.host)

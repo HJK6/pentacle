@@ -19,6 +19,7 @@ from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from assistant_restore import AssistantRestore
 from server import Server
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from store import Store
 from notify import Notify
 
@@ -133,7 +134,7 @@ class Rig:
             **({"observer_binding": {"executable": "claude", "pane_pid": PID,
                                      "pane_started_at": STARTED, "generation": G0}} if observer else {}),
         )
-        self.sessions = Sessions(self.store, tmux=self.tmux, local_host=LOCAL)
+        self.sessions = assemble_sessions(self.store, tmux=self.tmux, local_host=LOCAL)
         self.composite = AssistantComposite(self.store, config=AssistantCompositeConfig.from_env({
             "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1",
             "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": CHAT,
