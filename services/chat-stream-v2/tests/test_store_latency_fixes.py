@@ -148,6 +148,32 @@ def test_lane_route_lookup_uses_the_resolved_lane_index():
     asyncio.run(run())
 
 
+def test_malformed_resolved_route_writes_and_lane_lookup_skips_it():
+    # The lane index must never fail a write (legacy malformed-route tests rely on it).
+    # The keyed lookup skips the malformed row as naming no lane, where the whole-table
+    # oracle raises; a JSON5 route (json.dumps NaN) still counts.
+    def body(conn):
+        _seed_routes(conn)
+        before = resolved_route_dispatch_map(conn, ["L1", "L2"])
+        _route(conn, "bad", "asm:a", "dbad", "resolved", "{")
+        conn.execute("UPDATE v2_assistant_composite_routes SET route_json='{' WHERE route_id='r3'")
+        _route(conn, "nan", "asm:a", "dnan", "resolved", json.dumps({"lane_id": "L1", "x": float("nan")}))
+        conn.commit()
+        assert resolved_route_dispatch_map(conn, ["L1", "L2"]) == {
+            ("asm:a", "L1"): before[("asm:a", "L1")] | {"dnan"}, ("asm:a", "L2"): {"d2"}}
+        with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+            _whole_table_map(conn)
+
+    async def run():
+        store = Store()
+        store.start()
+        try:
+            await store.submit(body)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
 def test_work_lane_rows_scans_routes_twice_regardless_of_lane_count():
     # The cost claim lives in work_lane_rows_conn, not the standalone helper: it
     # must scan the routes table a fixed two times for a whole multi-lane pass
