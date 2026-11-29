@@ -275,9 +275,13 @@ async def broadcast_assistant_mirror(
     """
     event = await store.assistant_mirror_event_for_source(source_event_id)
     if event is not None:
-        if sessions is not None:
-            sessions.apply_genuine_activity_event(str(event.get("stream_id") or ""), event)
-        await broadcast({"type": "chat.event", "event": event})
+        try:
+            if sessions is not None:
+                sessions.apply_genuine_activity_event(str(event.get("stream_id") or ""), event)
+            await broadcast({"type": "chat.event", "event": event})
+        except Exception:
+            await report_broadcast_failure(broadcast, [event], "assistant_mirror")
+            raise
 
 
 BROADCAST_FAILED = "chat.broadcast_failed"

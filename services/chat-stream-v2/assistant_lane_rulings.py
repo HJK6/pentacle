@@ -1984,7 +1984,12 @@ class AssistantLaneRulings:
         for event in await self.store.submit(write):
             composite._advance_summary(event)
             if self.server.broadcast is not None:
-                await self.server.broadcast({"type": "chat.event", "event": event})
+                try:
+                    await self.server.broadcast({"type": "chat.event", "event": event})
+                except Exception:
+                    from ingest import report_broadcast_failure
+                    await report_broadcast_failure(self.server.broadcast, [event], "unanswered")
+                    raise
 
     async def tick(self) -> bool:
         advisor_pending = False
