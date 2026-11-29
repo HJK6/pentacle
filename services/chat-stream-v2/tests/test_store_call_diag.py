@@ -16,6 +16,7 @@ import pytest
 from alerts import Alerts
 from error_adapters import ErrorFact
 from loop_watchdog import RequestTiming, request_timing
+from main import slow_call_reaction
 from store import Store
 import store_call_diag
 import store_host_transfer as host_transfer
@@ -118,7 +119,7 @@ async def test_long_qualname_is_bounded_in_line_and_alert(tmp_path, caplog, monk
         return 7
     op.__qualname__ = "Very.long<locals>." + "x" * 250
     s = Store(str(tmp_path / "hot.db")); s.start()
-    s.call_diag.alert = sink
+    s.call_diag.on_slow_call = slow_call_reaction(sink)
     try:
         assert await s.submit(op) == 7
         await finish_prior_store_calls(s)
@@ -270,7 +271,7 @@ async def test_ten_slow_calls_of_one_operation_schedule_one_alert_per_day():
 
     async def sink(fact):
         facts.append(fact)
-    diag.alert = sink
+    diag.on_slow_call = slow_call_reaction(sink)
     loop = asyncio.get_running_loop()
     for _ in range(10):
         diag.record("Store.op_one", False, loop, 0.0, 0.0, 3.0)
@@ -297,7 +298,7 @@ async def test_alert_reaches_error_alerts_emit_through_alerts_error():
     alerts = Alerts()
     alerts.sink = Sink()
     diag = store_call_diag.StoreCallDiag(today=lambda: "2026-11-11")
-    diag.alert = alerts.error
+    diag.on_slow_call = slow_call_reaction(alerts.error)
     diag.record("Store.op", False, asyncio.get_running_loop(), 0.0, 0.5, 3.0)
     await settle()
     assert emitted == [(ErrorFact("daemon_runtime.v1", "store_call_slow", "Store.op:2026-11-11"), None)]
@@ -313,7 +314,7 @@ async def test_raising_alert_sink_never_changes_results_or_futures(tmp_path, mon
         calls.append(fact)
         raise RuntimeError("sink down")
     s = Store(str(tmp_path / "hot.db")); s.start()
-    s.call_diag.alert = sink
+    s.call_diag.on_slow_call = slow_call_reaction(sink)
     try:
         assert await asyncio.wait_for(s.submit(slow_client_op), 5) == "client"
         with pytest.raises(LookupError, match="kept"):
@@ -351,7 +352,7 @@ async def test_alert_path_store_calls_are_logged_but_never_alert(tmp_path, caplo
         facts.append(fact)
         await s.submit(slow_job_op)  # the alert path's own slow store call
         done.set()
-    s.call_diag.alert = sink
+    s.call_diag.on_slow_call = slow_call_reaction(sink)
     try:
         assert await s.submit(slow_client_op) == "client"
         await asyncio.wait_for(done.wait(), 5)

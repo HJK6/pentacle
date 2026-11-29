@@ -53,6 +53,9 @@ async def main():
     store = Store(str(root / "sessions.db"))
     store.start()
     sessions = Sessions(store, local_host="fixture")
+    if hasattr(sessions, "hooks"):  # since D5 P2 assembly attaches the routing overlay
+        from routing_integrity import overlay_inventory_episode
+        sessions.hooks.on_row_rebuilt = lambda sid, row: overlay_inventory_episode(store, sid, row)
     await sessions.refresh()
     if await store.fetch_session("fixture", "replay") is None:
         await sessions.open("fixture", "replay", provider=provider, jsonl_path=str(transcript),
