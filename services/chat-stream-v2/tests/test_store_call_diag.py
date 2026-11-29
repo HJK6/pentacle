@@ -197,7 +197,6 @@ def test_hourly_line_group_totals(caplog):
         "wire_history_pages": {"calls": 0, "execution_ms": 0.0},
         "proof_reads": {"calls": 0, "execution_ms": 0.0},
         "routing_positions": {"calls": 0, "execution_ms": 0.0},
-        **{group: {"calls": 0, "execution_ms": 0.0} for group in FEATURE_GROUPS},
     }
     assert line["feature_total"] == {"calls": 10, "execution_ms": 1750.0}
     assert line["all_calls"] == {"calls": 12, "execution_ms": 2000.0}
@@ -219,8 +218,10 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     writer.record("Store.fetch_session.locals._op", False, None, 0, 0, 0.5, "server.ChatServer.hello")
     writer.record("next", False, None, 3601, 3601, 3601)
     [line] = lines(caplog, "store_call_top")
-    assert set(FEATURE_GROUPS) <= set(line["groups"])
-    assert line["groups"]["mirror_lookup"] == line["groups"]["window_schedule"] == {"calls": 1, "execution_ms": 125.0}
+    assert list(line["feature_groups"]) == list(FEATURE_GROUPS)
+    assert line["feature_groups"]["mirror_lookup"] == line["feature_groups"]["window_schedule"] == {
+        "calls": 1, "execution_ms": 125.0}
+    assert line["feature_total"]["calls"] == 0
     assert line["feature_ungrouped"] == {"calls": 1, "execution_ms": 250.0}
 
     feature = store_call_diag.StoreCallDiag(summary_label="store_read_top", flush_send=False, worker="feature")

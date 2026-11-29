@@ -42,6 +42,9 @@ GROUPS = (
     ("wire_history_pages", (WIRE_HISTORY_PAGE,)),
     ("proof_reads", ("Store.fetch_session_event_tail_for_proof",)),
     ("routing_positions", ("RoutingIntegrity._advance_locked",)),
+)
+#: Reported apart from `groups`, so `feature_total` keeps its earlier sum.
+FEATURE_GROUPS = (
     ("mirror_lookup", ("Store.assistant_mirror_event_for_source",)),
     ("lane_lifecycle", ("_WorkLanesStoreMixin.reconcile_lane_lifecycle",)),
     ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm")),
@@ -58,7 +61,7 @@ GROUPS = (
     ("session_lineage", ("Store.list_session_lineage",)),
     ("composite_activity", ("_RoutingStoreMixin.assistant_composite_activity_summary",)),
 )
-_GROUPED = tuple(prefix for _, prefixes in GROUPS for prefix in prefixes)
+_GROUPED = tuple(prefix for _, prefixes in GROUPS + FEATURE_GROUPS for prefix in prefixes)
 #: The chat core (see FEATURE-RULES.md). A call from any other module that matches
 #: no group counts in the hourly `feature_ungrouped` bucket.
 CORE_MODULES = frozenset((
@@ -194,15 +197,17 @@ class StoreCallDiag:
     def _summarize(self, now: float) -> None:
         top = sorted(self._totals.items(), key=lambda item: item[1][1], reverse=True)[:TOP_N]
         groups = {}
-        for group, prefixes in GROUPS:
+        for group, prefixes in GROUPS + FEATURE_GROUPS:
             matching = [totals for name, totals in self._totals.items() if name.startswith(prefixes)]
             groups[group] = {"calls": sum(t[0] for t in matching),
                              "execution_ms": round(sum(t[1] for t in matching) * 1000, 3)}
+        feature_groups = {group: groups.pop(group) for group, _ in FEATURE_GROUPS}
         log.info(self._summary_label + " %s", json.dumps(
             {"window_s": round(now - self._window_start, 3),
              "top": [{"name": name, "calls": calls, "execution_ms": round(total * 1000, 3)}
                      for name, (calls, total) in top],
              "groups": groups,
+             "feature_groups": feature_groups,
              "feature_total": {key: round(sum(value[key] for group, value in groups.items()
                                                if group not in {"history_pages", "wire_history_pages", "proof_reads"}), 3) for key in ("calls", "execution_ms")},
              "feature_ungrouped": {"calls": self._ungrouped[0], "execution_ms": round(self._ungrouped[1] * 1000, 3)},

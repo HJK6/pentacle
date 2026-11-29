@@ -2387,12 +2387,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
         lines: it runs on the history reader, when one is bound, so it cannot hold up
-        other feature reads. It never runs on the writer: an in-memory Store or a
-        host-transfer actor scope refuses it."""
-        if not self._shareable or host_transfer.actor_context.get() is not None:
-            raise RuntimeError("feature reads need a file-backed Store and no host-transfer actor")
+        other feature reads. It never runs on the writer: an in-memory Store refuses
+        it, and a host-transfer actor scope is checked at the start of the read."""
+        if not self._shareable:
+            raise RuntimeError("feature reads need a file-backed Store")
+        actor = host_transfer.actor_context.get()
+        if actor is not None:
+            operation = fn
+
+            @wraps(operation)
+            def fn(conn):
+                host_transfer.require_active(conn, *actor)
+                return operation(conn)
         slow = slow and self._history_binding is not None
-        return await self._read(self._history if slow else self._feature, fn, deadline=None)
+        return await self._read(self._history if slow else self._feature, fn, deadline=None, fenced=True)
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""
@@ -2413,8 +2421,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return await self.submit(checked)
         return await self._read(self._history, fn, deadline=deadline)
 
-    async def _read(self, reader, fn, *, deadline):
-        if not self._shareable or host_transfer.actor_context.get() is not None:
+    async def _read(self, reader, fn, *, deadline, fenced=False):
+        if not self._shareable or not fenced and host_transfer.actor_context.get() is not None:
             return await self.submit(fn)
         name, quiet = store_call_diag.admit(fn)
         caller = store_call_diag.capture_caller(self._caller_store_classes)

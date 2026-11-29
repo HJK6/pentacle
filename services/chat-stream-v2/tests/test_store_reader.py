@@ -183,18 +183,37 @@ async def test_feature_reads_wait_on_their_own_reader_and_make_no_writer_submit(
     assert set(seen[db.call_diag]) <= {store_call_diag.call_name(flush)}
 
 
-async def test_feature_read_refuses_rather_than_run_on_the_writer(db, monkeypatch):
+async def test_feature_read_never_runs_on_the_writer(db, monkeypatch):
     seen = record_calls(monkeypatch)
+    fenced = []
+
+    def require_active(conn, *actor):
+        fenced.append((threading.current_thread().name, actor))
+        if actor[1] == "retired-generation":
+            raise store_module.host_transfer.TransferError("authority_retired")
+
+    monkeypatch.setattr(store_module.host_transfer, "require_active", require_active)
+
+    def feature_read(conn):
+        return threading.current_thread().name
+
+    for generation in ("fixture-generation", "retired-generation"):
+        token = store_module.host_transfer.actor_context.set(("fixture-stream", generation))
+        try:
+            if generation == "retired-generation":
+                with pytest.raises(store_module.host_transfer.TransferError, match="authority_retired"):
+                    await db.read_feature(lambda conn: pytest.fail("feature read ran past the fence"))
+            else:
+                assert await db.read_feature(feature_read) == "store-feature"
+        finally:
+            store_module.host_transfer.actor_context.reset(token)
+    assert fenced == [("store-feature", ("fixture-stream", "fixture-generation")),
+                      ("store-feature", ("fixture-stream", "retired-generation"))]
+    assert seen[db.feature_read_diag][0] == store_call_diag.call_name(feature_read)
+
     memory = Store(":memory:")
     memory.start()
-    token = store_module.host_transfer.actor_context.set(("fixture-stream", "fixture-generation"))
-    try:
-        for store in (db, memory):
-            with pytest.raises(RuntimeError, match="feature reads need"):
-                await store.read_feature(lambda conn: pytest.fail("feature read ran"))
-    finally:
-        store_module.host_transfer.actor_context.reset(token)
-    with pytest.raises(RuntimeError, match="feature reads need"):
+    with pytest.raises(RuntimeError, match="feature reads need a file-backed Store"):
         await memory.read_feature(lambda conn: pytest.fail("feature read ran"))
     assert memory.stop()
     assert not seen[db.call_diag] and not seen[memory.call_diag]
