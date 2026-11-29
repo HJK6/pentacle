@@ -186,7 +186,7 @@ class SessionReconciler:
         # Presence probes hosts even when they have no open rows. Reap first;
         # the store and adoption fences also protect boot/concurrent adoption.
         for deferred in await self.store.list_deferred_reaps():
-            await self.sessions.surface_offline_close(deferred)
+            await self.sessions.surface_offline_close(self.notify, deferred)
             if self.hosts.is_online(deferred["host"]):
                 await self.sessions.reap_deferred(deferred)
         if self.spawnctl is not None:

@@ -275,7 +275,7 @@ class SessionsHooks:
     on_condition: Callable[..., None] = _ignore
     on_durable_condition: Callable[..., Awaitable[None]] = _ignore_async
     on_row_rebuilt: Callable[[str, dict[str, Any]], Awaitable[None]] = _ignore_async
-    on_offline_close: Callable[[dict[str, Any]], Awaitable[None]] = _ignore_async
+    on_offline_close: Callable[[Any, dict[str, Any]], Awaitable[None]] = _ignore_async  # (caller's notify, deferred)
 
 
 class Sessions:
@@ -2113,8 +2113,8 @@ class Sessions:
         return {"already_closed": False, "closed": True, "failed": False,
                 "session": closed, "reap_status": "deferred_host_offline", "survivors": []}
 
-    async def surface_offline_close(self, deferred: dict[str, Any]) -> None:
-        await self.hooks.on_offline_close(deferred)
+    async def surface_offline_close(self, notify: Any, deferred: dict[str, Any]) -> None:
+        await self.hooks.on_offline_close(notify, deferred)
 
     async def reap_deferred(self, deferred: dict[str, Any]) -> None:
         """One bounded attempt on a reachable peer, serialized with open/close."""
