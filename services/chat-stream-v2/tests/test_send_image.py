@@ -14,9 +14,11 @@ import pytest
 
 from comms import Comms
 from sessions import Sessions, VerbError
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from server import Server, RECENT_LIMIT
+from main import assemble_server
 
 
 HOST = "localhost"
@@ -63,7 +65,7 @@ class FakeBlobStore:
 def _new_comms(tmux: FakeTmux, *, blob_store: FakeBlobStore | None = None):
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(
         store,
         sessions,
@@ -235,7 +237,7 @@ def test_post_self_image_is_idempotent_by_request_id():
 
 
 def _server(comms, store, sessions):
-    server = Server(
+    server = assemble_server(
         store=store, sessions=sessions,
         spawnctl=SpawnCtl(store, sessions, tmux=FakeTmux()),
         comms=comms, local_host=HOST,

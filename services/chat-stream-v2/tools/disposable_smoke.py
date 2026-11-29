@@ -56,9 +56,11 @@ async def disposable_composite(*, operator_composite: str, target: str | None = 
             })
             composite = AssistantComposite(store, config=config)
             await composite.ensure_projection()
-            sessions = Sessions(store, local_host="smoke-fixture")
+            # Local: deploy imports this module, and main must not load there.
+            from main import assemble_server, assemble_sessions
+            sessions = assemble_sessions(store, local_host="smoke-fixture")
             await sessions.refresh()
-            server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions,
+            server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions,
                 local_host="smoke-fixture", dot_principal_stream_ids=[], dot_tls_port=0,
                 dot_tls_cert="", dot_tls_key="", dot_tls_binds=["127.0.0.1"],
                 dot_read_enabled=False, seat_operator_authority=False)

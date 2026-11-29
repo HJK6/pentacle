@@ -12,6 +12,7 @@ import pytest
 from ledger import Ledger  # noqa: E402
 from routing_integrity import RoutingIntegrity  # noqa: E402
 from sessions import Sessions, VerbError  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 _EXAMPLE_DEPENDENCY_AVAILABLE = False
@@ -33,7 +34,7 @@ def _spec_binding(spec_id: str) -> list[dict[str, str]]:
 async def _provenance_state(tmp_path):
     store = Store(str(tmp_path / "provenance.db"))
     store.start()
-    sessions = Sessions(store, local_host="alpha")
+    sessions = assemble_sessions(store, local_host="alpha")
     await sessions.open(
         "alpha",
         "worker",
@@ -130,7 +131,7 @@ def test_close_flags_false_ac_claim(tmp_path, monkeypatch: pytest.MonkeyPatch) -
         store.start()
         alerts = []
         try:
-            sessions = Sessions(store, tmux=_CloseImmediatelyTmux(), local_host="alpha")
+            sessions = assemble_sessions(store, tmux=_CloseImmediatelyTmux(), local_host="alpha")
             sessions.alerts = type("Alerts", (), {"emit": lambda _self, kind, **fields: alerts.append((kind, fields))})()
             await sessions.open("alpha", "worker", visibility="hidden")
             await sessions.refresh()
@@ -158,7 +159,7 @@ def test_matching_ac_claim_verifies(tmp_path, monkeypatch: pytest.MonkeyPatch) -
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             await sessions.open("alpha", "worker", visibility="hidden")
             await sessions.refresh()
             reply = await Ledger(store, sessions=sessions).report(
@@ -185,7 +186,7 @@ def test_unresolvable_spec_sha_marks_unverifiable(tmp_path, monkeypatch: pytest.
         store.start()
         alerts = []
         try:
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             sessions.alerts = type("Alerts", (), {"emit": lambda _self, kind, **fields: alerts.append((kind, fields))})()
             await sessions.open("alpha", "worker", visibility="hidden")
             await sessions.refresh()
@@ -277,7 +278,7 @@ def test_report_ack_echoes_every_submitted_governance_field() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             await sessions.open("alpha", "worker", visibility="hidden", role="worker")
             agent_attestation = {
                 "release_id": "example-build",
@@ -334,7 +335,7 @@ def test_top_level_qa_verdict_persists_to_the_durable_report_row() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            sessions = Sessions(store, local_host="alpha")
+            sessions = assemble_sessions(store, local_host="alpha")
             await sessions.open("alpha", "worker", visibility="hidden", role="worker")
             await Ledger(store, sessions=sessions).ingest({
                 "report_id": "top-level-verdict",
@@ -388,7 +389,7 @@ def test_terminal_qa_grade_report_rejects_missing_or_malformed_binding_before_si
     async def go() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         await sessions.open("alpha", "qa-grade", visibility="hidden", **session_fields)
         frames: list[dict] = []
 
@@ -420,7 +421,7 @@ def test_conforming_qa_grade_report_round_trips_full_target_sha(
     async def go() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         await sessions.open("alpha", "qa-grade", visibility="hidden", **session_fields)
         try:
             reply = await Ledger(store, sessions=sessions).report(_qa_grade_report(
@@ -442,7 +443,7 @@ def test_qa_aborted_or_error_report_needs_no_verdict_or_target(status: str) -> N
     async def go() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         await sessions.open("alpha", "qa-stop", visibility="hidden", role="qa")
         try:
             reply = await Ledger(store, sessions=sessions).report(_qa_grade_report(
@@ -462,7 +463,7 @@ def test_qa_progress_and_non_qa_terminal_reports_do_not_require_target_binding()
     async def go() -> None:
         store = Store(":memory:")
         store.start()
-        sessions = Sessions(store, local_host="alpha")
+        sessions = assemble_sessions(store, local_host="alpha")
         await sessions.open("alpha", "qa-progress", visibility="hidden", role="qa")
         await sessions.open("alpha", "worker", visibility="hidden", role="worker")
         ledger = Ledger(store, sessions=sessions)
@@ -485,7 +486,7 @@ def test_report_stamps_daemon_observed_effective_tuple(tmp_path) -> None:
     async def go() -> None:
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
-        sessions = Sessions(store, local_host="hosta")
+        sessions = assemble_sessions(store, local_host="hosta")
         await sessions.open(
             "hosta",
             "qa-seat",
@@ -525,7 +526,7 @@ def test_report_accepts_live_mismatch_even_when_swept_field_is_stale(tmp_path) -
     async def go() -> None:
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
-        sessions = Sessions(store, local_host="hosta")
+        sessions = assemble_sessions(store, local_host="hosta")
         await sessions.open(
             "hosta",
             "drifted-seat",
@@ -569,7 +570,7 @@ def test_report_snapshot_does_not_rewrite_legacy_periodic_trust_cache(tmp_path) 
     async def go() -> None:
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
-        sessions = Sessions(store, local_host="hosta")
+        sessions = assemble_sessions(store, local_host="hosta")
         await sessions.open(
             "hosta",
             "snapshot-seat",
@@ -709,7 +710,7 @@ REAL_BODY = {"summary": "Fixed the report validator and shipped it.", "findings"
 
 
 async def _worker_ledger(store: Store) -> Ledger:
-    sessions = Sessions(store, local_host="alpha")
+    sessions = assemble_sessions(store, local_host="alpha")
     await sessions.open("alpha", "worker", visibility="hidden", role="worker")
     return Ledger(store, sessions=sessions)
 

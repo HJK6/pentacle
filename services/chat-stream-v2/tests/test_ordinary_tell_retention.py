@@ -6,6 +6,7 @@ import pytest
 import store as store_module
 from comms import Comms
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
 from test_tell_late_proof_controls import append, setup
@@ -59,7 +60,7 @@ def test_retention_restart_and_same_id_reconcile_preserve_exact_custody(monkeypa
             store.stop()
         store = Store(str(path)); store.start()
         try:
-            sessions = Sessions(store, tmux=tmux, local_host="localhost"); await sessions.refresh()
+            sessions = assemble_sessions(store, tmux=tmux, local_host="localhost"); await sessions.refresh()
             comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
             assert await store.get_tell_delivery(request["tell_id"]) == original
             assert (await comms.tell(request))["delivery_status"] == "committed_pending_proof"

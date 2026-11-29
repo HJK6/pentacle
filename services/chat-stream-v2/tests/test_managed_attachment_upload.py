@@ -6,6 +6,7 @@ from pathlib import Path
 from store import Store
 
 from blobs import BlobStore, Promptless, CHUNK_MAX_BYTES, TOTAL_MAX_BYTES
+from main import assemble_blobs
 
 AUTH = {"token_verified": True, "stream_id": "test-host:producer", "session_generation": "synthetic-generation-1", "operator_authenticated": False}
 
@@ -35,7 +36,7 @@ import pytest
 @asynccontextmanager
 async def fixture(tmp_path):
     persistent = Store(str(tmp_path / "fixture.db")); persistent.start()
-    blobs = BlobStore(str(tmp_path / "blobs"), attachment_store=persistent)
+    blobs = assemble_blobs(str(tmp_path / "blobs"), attachment_store=persistent)
     await blobs.start()
     try:
         yield blobs, persistent
@@ -257,12 +258,14 @@ def test_existing_legacy_blob_is_marked_protected(tmp_path):
 
 def test_wire_client_cannot_inject_internal_auth_context(tmp_path):
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
     class Peer:
         remote_address = ("127.0.0.1", 5555)
     async def run():
         async with fixture(tmp_path) as (blobs, persistent):
-            server = Server(store=persistent, sessions=Sessions(persistent, tmux=None, local_host="test-host"), local_host="test-host")
+            server = assemble_server(store=persistent, sessions=assemble_sessions(persistent, tmux=None, local_host="test-host"), local_host="test-host")
             server.handlers.update(blobs.wire_handlers())
             forged = {"type": "upload_blob_init", "request_id": "forged", "purpose": "chat_attachment", "filename": "a.pdf", "_auth_context": AUTH, "_client_websocket": "forged-owner"}
             result = await server._dispatch(json.dumps(forged), websocket=Peer())

@@ -8,6 +8,7 @@ import pytest
 
 from notify import Notify
 from server import Server
+from main import assemble_server
 from test_system_notification_producer import Peer, SocketPeer
 
 WMI = 'amaterasu:wmi-pg-dailybackup'
@@ -50,7 +51,7 @@ async def authenticate(server, peer):
 def test_wmi_store_broadcast_restart_and_stable_retry(credentials, tmp_path):
     async def run():
         db = str(tmp_path / 'notifications.db')
-        server = Server()
+        server = assemble_server()
         ui = SocketPeer()
         producer = SocketPeer('192.0.2.10')
         server._register_client(ui)
@@ -74,7 +75,7 @@ def test_wmi_store_broadcast_restart_and_stable_retry(credentials, tmp_path):
             await notify.stop()
             server._unregister_client(ui)
             server._unregister_client(producer)
-        restarted = Server()
+        restarted = assemble_server()
         notify = Notify(db)
         await notify.start()
         restarted.handlers.update(notify.wire_handlers())
@@ -109,7 +110,7 @@ def test_payload_rejected_before_store_or_broadcast(credentials, tmp_path, patch
         async def broadcast(msg): broadcasts.append(msg)
         notify = Notify(str(tmp_path / 'notifications.db'), broadcast=broadcast)
         await notify.start()
-        server = Server()
+        server = assemble_server()
         server.handlers.update(notify.wire_handlers())
         try:
             peer = Peer()
@@ -132,7 +133,7 @@ def test_payload_rejected_before_store_or_broadcast(credentials, tmp_path, patch
 ])
 def test_wrong_identity_token_or_hello_fails_closed(credentials, address, patch):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer(address)
         assert (await dispatch(server, peer, frame('hello', **patch)))['error_code'] == 'system_producer_auth_required'
         assert peer not in server._client_system_producers
@@ -149,7 +150,7 @@ def test_absent_or_unsafe_file_never_borrows_cd_or_loopback(credentials, monkeyp
     else: wmi.write_text(CD_TOKEN)
     async def run():
         for address in ('192.0.2.10', '127.0.0.1'):
-            server = Server()
+            server = assemble_server()
             reply = await dispatch(server, Peer(address), frame('hello', stream_token=CD_TOKEN if state=='shared_cd' else TOKEN))
             assert reply['error_code'] == 'system_producer_auth_required'
     asyncio.run(run())
@@ -158,7 +159,7 @@ def test_absent_or_unsafe_file_never_borrows_cd_or_loopback(credentials, monkeyp
 @pytest.mark.parametrize('mutation', ['remove', 'rotate'])
 def test_revoked_file_invalidates_bound_and_fresh_connections(credentials, mutation):
     async def run():
-        server = Server()
+        server = assemble_server()
         calls = []
         async def create(msg): calls.append(msg); return {'type':'notification.create.ok'}
         server.handlers['notification.create'] = create
@@ -179,7 +180,7 @@ def test_revoked_file_invalidates_bound_and_fresh_connections(credentials, mutat
 
 def test_wmi_forbidden_verbs_and_cd_remains_independent(credentials):
     async def run():
-        server = Server()
+        server = assemble_server()
         peer = Peer()
         await authenticate(server, peer)
         calls = []
@@ -201,7 +202,7 @@ def test_wmi_retry_refuses_privileged_collision(credentials, tmp_path, privilege
     async def run():
         notify = Notify(str(tmp_path / 'notifications.db'))
         await notify.start()
-        server = Server(); server.handlers.update(notify.wire_handlers())
+        server = assemble_server(); server.handlers.update(notify.wire_handlers())
         try:
             existing = await notify._db.call('create_notification', producer=WMI, title='privileged preimage',
                 dedup_key=frame()['dedup_key'], actions=[{'kind':'ack'}] if privilege=='actions' else [],

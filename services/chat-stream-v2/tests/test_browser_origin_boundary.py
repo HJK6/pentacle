@@ -11,6 +11,7 @@ from websockets.datastructures import Headers
 
 from _shared import operator_auth
 from server import Server
+from main import assemble_server
 
 
 @pytest.mark.parametrize("peer", ["127.0.0.1", "::1", "::ffff:127.0.0.1"])
@@ -36,7 +37,7 @@ class FixtureSessions:
 @pytest.mark.parametrize("origin", [None, "https://untrusted.example", "null", "", "http://127.0.0.1:7791"])
 def test_actual_socket_read_hello_and_fanout_boundary(origin):
     async def run():
-        server = Server(host="127.0.0.1", port=0, sessions=FixtureSessions())
+        server = assemble_server(host="127.0.0.1", port=0, sessions=FixtureSessions())
         try:
             port = await server.bind()
             async with websockets.connect(f"ws://127.0.0.1:{port}", origin=origin) as socket:
@@ -78,7 +79,7 @@ def test_authenticated_browser_retains_access_but_invalid_proof_is_rejected(tmp_
         registry = operator_auth.OperatorCredentialRegistry(directory / "operator-credentials.json")
         _id, envelope = registry.issue(client_kind, label="isolated test only")
         credential = operator_auth.decode_envelope(envelope)
-        server = Server(host="127.0.0.1", port=0, sessions=FixtureSessions())
+        server = assemble_server(host="127.0.0.1", port=0, sessions=FixtureSessions())
         server.operator_credential_registry = registry
         try:
             port = await server.bind()

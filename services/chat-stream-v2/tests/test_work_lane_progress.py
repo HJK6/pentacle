@@ -150,14 +150,16 @@ def test_same_metadata_file_edits_commit_each_material_revision(tmp_path, monkey
 
 def test_all_members_show_and_inline_inventory_keep_membership_order():
     from sessions import Sessions
+    from main import assemble_sessions
     from server import Server
+    from main import assemble_server
     from work_lanes_projection import WorkLanesInventory
     async def body(env):
         ids = [f"spec_demo__item_{i}" for i in range(32)]
         lane = (await env.adopt(state="paused", lead=False, owner="operator", members=ids))["lane"]
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(store=env.store, sessions=sessions, local_host="fixture-root")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         frame = await server.work_lanes.current()
         assert frame["lanes"][0]["members_total"] == 32
@@ -410,7 +412,9 @@ def test_additive_estimate_metadata_persists_projection_restart_last_good(tmp_pa
     from _shared.specs_service import SpecsSubsystem
     from store import Store
     from sessions import Sessions
+    from main import assemble_sessions
     from server import Server
+    from main import assemble_server
     from work_lanes_projection import WorkLanesInventory
     from test_work_lane_remaining_estimate import write_spec, NUMERIC, EXEMPT
     root, path = tmp_path / "memory", str(tmp_path / "fixture.db")
@@ -437,9 +441,9 @@ def test_additive_estimate_metadata_persists_projection_restart_last_good(tmp_pa
         assert events[0]["payload"]["next"]["estimate_exempt"] is True
         write_spec(root, B, NUMERIC.replace("2026-10-09", "2026-10-10"))
         await scan()
-        sessions = Sessions(env.store, tmux=None, local_host="fixture-root")
+        sessions = assemble_sessions(env.store, tmux=None, local_host="fixture-root")
         await sessions.refresh()
-        server = Server(store=env.store, sessions=sessions, local_host="fixture-root")
+        server = assemble_server(store=env.store, sessions=sessions, local_host="fixture-root")
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         frame = await server.work_lanes.current()
         listed = await server._on_work_lanes_list({"_auth_context": {"operator_authenticated": True}})

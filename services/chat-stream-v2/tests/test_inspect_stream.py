@@ -8,7 +8,9 @@ from pathlib import Path
 
 from ledger import Ledger  # noqa: E402
 from server import RECENT_LIMIT, Server  # noqa: E402
+from main import assemble_server
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from store import Store  # noqa: E402
 
 
@@ -18,10 +20,10 @@ STREAM_ID = "alpha:inspect"
 async def _state() -> tuple[Store, Sessions, Server, Ledger]:
     store = Store(":memory:")
     store.start()
-    sessions = Sessions(store, local_host="alpha")
+    sessions = assemble_sessions(store, local_host="alpha")
     await sessions.open("alpha", "inspect", visibility="visible", role="worker")
     ledger = Ledger(store, sessions=sessions)
-    return store, sessions, Server(store=store, sessions=sessions), ledger
+    return store, sessions, assemble_server(store=store, sessions=sessions), ledger
 
 
 async def _event(store: Store, index: int, *, limit: int = 600) -> None:

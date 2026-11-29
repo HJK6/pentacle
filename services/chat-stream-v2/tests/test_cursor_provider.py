@@ -495,6 +495,7 @@ def test_real_pane_root_and_durable_ingest_journey(pane):
     """Unmocked ps + real pane + real append file + real event store."""
     from prockill import process_record
     from sessions import Sessions
+    from main import assemble_sessions
     from store import Store
     from ingest import Ingest
     async def run():
@@ -506,7 +507,7 @@ def test_real_pane_root_and_durable_ingest_journey(pane):
                  'python':launch.cursor_python_executable(),'repl':str(Path(launch.__file__).with_name('cursor_repl.py'))}
         assert _provider_command_matches(record['command'],binding['python'],binding)
         store=Store(':memory:');store.start();state=_StreamIngest()
-        sessions=Sessions(store,local_host='local');frames=[]
+        sessions=assemble_sessions(store,local_host='local');frames=[]
         class Transport:
             async def pane_pid(self,_):return pid
         async def broadcast(frame):frames.append(frame)

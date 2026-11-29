@@ -4,12 +4,13 @@ import asyncio
 from ledger import Ledger
 from message_envelopes import match_message_envelope
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store
 from test_work_unattended import cached
 
 
 async def setup(store):
-    sessions = Sessions(store, local_host="host-a")
+    sessions = assemble_sessions(store, local_host="host-a")
     await sessions.open("host-a", "parent", provider="shell", no_watch=True)
     await sessions.open("host-a", "reporter", provider="shell", role="worker", no_watch=True,
                         parent_stream_id="host-a:parent", spec_ids=["spec_demo__item_00"])

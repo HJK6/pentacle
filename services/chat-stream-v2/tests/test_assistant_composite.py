@@ -813,9 +813,10 @@ def test_decision_and_terminal_report_enqueue_one_authority_wake_each() -> None:
 
 def _daff_inventory_fixture():
     from server import Server
+    from main import assemble_server
 
     store = Store(":memory:")
-    server = Server()
+    server = assemble_server()
     server.assistant_composites = {
         name: AssistantComposite(store, config=AssistantCompositeConfig(stream_id=f"{name}:assistant"))
         for name in ("assistant", "daff")

@@ -667,7 +667,9 @@ def test_satellite_live_tail_exports_provenance_and_clears_on_ack(tmp_path: Path
 def test_local_ingest_records_provenance_and_inspect_reports_coverage(tmp_path: Path) -> None:
     from ingest import Ingest, _close_stream
     from server import Server
+    from main import assemble_server
     from sessions import Sessions
+    from main import assemble_sessions
 
     class Tmux:
         async def capture(self, _name):
@@ -680,14 +682,14 @@ def test_local_ingest_records_provenance_and_inspect_reports_coverage(tmp_path: 
         db = tmp_path / "sessions.db"
         store = Store(str(db))
         store.start()
-        sessions = Sessions(store, local_host="thoth")
+        sessions = assemble_sessions(store, local_host="thoth")
         sink = ProvenanceSink(store.record_provenance, HistoryLog(tmp_path / "usage_history.jsonl"))
         ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host="thoth",
                         recent_limit=20, provenance=sink)
         try:
             await sessions.open("thoth", "v2-local", provider="claude", pane_status="pane_alive", jsonl_path=str(path))
             await ingest.run_pass()
-            server = Server(store=store, sessions=sessions)
+            server = assemble_server(store=store, sessions=sessions)
             server.inventory_ready.set()
             inspected = await server._on_inspect_stream({"stream_id": "thoth:v2-local", "event_tail": 0})
             provenance = inspected["usage_provenance"]

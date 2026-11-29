@@ -26,6 +26,7 @@ from test_restart_input_residuals import BRIEF, HOST, KEY, NAME, FakePane  # noq
 
 import spawnctl  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
 
@@ -58,7 +59,7 @@ async def reconcile_across_deadline(root):
     original_deadline = spawnctl.ADOPTION_BOOT_DEADLINE_S
     try:
         pane = DeadlineCrossingPane(root)
-        sessions = Sessions(store, tmux=pane, local_host=HOST)
+        sessions = assemble_sessions(store, tmux=pane, local_host=HOST)
         await sessions.refresh()
         ctl = SpawnCtl(store, sessions, tmux=pane, owner_instance_id="new-instance")
 

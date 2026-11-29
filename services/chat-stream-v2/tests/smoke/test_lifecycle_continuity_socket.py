@@ -19,7 +19,9 @@ from notify import Notify
 from prockill import terminate_and_reap
 from reconciler import SessionReconciler
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from tmux_transport import Tmux
@@ -39,11 +41,11 @@ async def daemon(tmp_path, *, with_reconciler=False, restart=False, keep_panes=F
     store = Store(str(tmp_path / "sessions.db"))
     store.start()
     tmux = Tmux()
-    sessions = Sessions(store, tmux=tmux, local_host=HOST)
+    sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     ctl = SpawnCtl(store, sessions, tmux=tmux, specs=RouteProbeSpecs.rooted(tmp_path, SPEC))
     notify = Notify(str(tmp_path / "notifications.db"), sessions=sessions)
     ctl.consent_notify = notify
-    server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions,
+    server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions,
                     spawnctl=ctl, local_host=HOST)
     server.notify = notify
     server.handlers.update(notify.wire_handlers())

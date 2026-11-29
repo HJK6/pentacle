@@ -7,7 +7,9 @@ from pathlib import Path
 import sys
 
 from server import Server
+from main import assemble_server
 from sessions import Sessions
+from main import assemble_sessions
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from tmux_transport import Tmux
 
@@ -17,8 +19,8 @@ def test_close_progeny_cli_exits_nonzero_and_preserves_pane(tmp_path, isolated_t
         store = Store(str(tmp_path / "sessions.db"))
         store.start()
         tmux = Tmux(isolated_tmux_env)
-        sessions = Sessions(store, tmux=tmux, local_host="fixture")
-        server = Server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host="fixture")
+        sessions = assemble_sessions(store, tmux=tmux, local_host="fixture")
+        server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, local_host="fixture")
         command = None
         try:
             await tmux.new_session("retiring", "exec sleep 600")

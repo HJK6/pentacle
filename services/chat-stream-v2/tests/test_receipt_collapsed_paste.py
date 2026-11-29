@@ -24,6 +24,7 @@ import pytest
 
 import spawnctl as spawnctl_mod  # noqa: E402
 from sessions import Sessions  # noqa: E402
+from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from tmux_transport import has_collapsed_paste, receipt_needle
 from store import Store  # noqa: E402
@@ -64,7 +65,7 @@ class CollapsedTmux:
 
 def _spawnctl(tmux: CollapsedTmux) -> SpawnCtl:
     store = Store(":memory:")
-    return SpawnCtl(store, Sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
+    return SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
 
 
 def _held_transcript(tmp_path: Path, content: str):

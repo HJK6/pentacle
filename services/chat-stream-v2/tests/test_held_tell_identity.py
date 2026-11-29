@@ -13,6 +13,7 @@ import pytest
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from comms import payload_digest
 from server import Server
+from main import assemble_server
 from sessions import VerbError
 from test_context_nudges import _context_harness
 from test_front_desk_digest import _desk
@@ -29,7 +30,7 @@ async def _front_desk(tmp_path, *, name="held.db"):
     composite = _desk(store, target, h.sessions.get(target)["session_generation"])
     h.comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
     h.comms.front_desk_digest = composite.front_desk_digest
-    h.server = Server(store=store, sessions=h.sessions, comms=h.comms, local_host=HOST)
+    h.server = assemble_server(store=store, sessions=h.sessions, comms=h.comms, local_host=HOST)
     h.server.assistant_composite = composite  # main.py wires the primary composite on Server too
     return store, h, composite, target
 
@@ -447,7 +448,7 @@ def test_codex_pending_target_refuses_instead_of_holding(tmp_path, state):
             composite = _desk(store, target, h.sessions.get(target)["session_generation"])
             h.comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
             h.comms.front_desk_digest = composite.front_desk_digest
-            server = Server(store=store, sessions=h.sessions, comms=h.comms, local_host=HOST)
+            server = assemble_server(store=store, sessions=h.sessions, comms=h.comms, local_host=HOST)
             server.assistant_composite = composite
             with pytest.raises(VerbError):
                 await server._on_tell(_tell(target, "cx1", "START: held?"))
