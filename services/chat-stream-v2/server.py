@@ -5566,7 +5566,7 @@ class Server:
                 raise ValueError("work_lane_changed_after_invalid")
             all_options = {**options, "members_after": None, "goal_filter": None, "_all_members": True}
             all_rows = page_lane_detail(shown, projected, **all_options)
-            live_fields = ("worked", "status_behind", "lead_seat", "open_questions")
+            live_fields = ("worked", "status_behind", "lead_seat", "open_questions", "observation")
             def digest(value):
                 return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
                                                  separators=(",", ":"), default=str).encode()).hexdigest()

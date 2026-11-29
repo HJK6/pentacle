@@ -33,12 +33,12 @@ def read_worked(spec_ids: set[str], data_dir: Path, work_root: Path, now: float)
 class WorkedCache:
     def __init__(self, data_dir: Path | None, work_root: Path | None, *,
                  changed: Callable[[], None], reader=read_worked, clock=time.monotonic,
-                 wall_clock=time.time, ttl_s=600.0, timeout_s=60.0):
+                 wall_clock=time.time, ttl_s=600.0, timeout_s=60.0, initial_delay_s=120.0):
         self.data_dir, self.work_root = data_dir, work_root
         self.changed, self.reader, self.clock, self.wall_clock = changed, reader, clock, wall_clock
         self.ttl_s, self.timeout_s = ttl_s, timeout_s
         self.values: dict[str, dict | None] = {}
-        self._due = float("-inf")
+        self._due = self.clock() + initial_delay_s
         self._task: asyncio.Task | None = None
         self._worker: asyncio.Task | None = None
 
