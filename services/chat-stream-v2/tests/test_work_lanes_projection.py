@@ -408,6 +408,7 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
             await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth})
         finally:
             transfer.actor_context.reset(token)
+        await env.store.submit(lambda conn: None)  # the writer records a call name after releasing its caller
         assert checked and any("get_work_lane" in name for name in seen[env.store.call_diag])
         await env.store.submit(lambda conn: (conn.execute("UPDATE v2_assistant_composite_lanes SET title='New title' WHERE lane_id=?", (lid,)), conn.commit()))
         entered, release, pause = rendezvous()
