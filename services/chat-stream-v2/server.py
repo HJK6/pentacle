@@ -483,7 +483,7 @@ STREAM_EVENTS_PAGE_MAX = 8
 STREAM_EVENTS_FRAME_BUDGET_BYTES = 900 * 1024
 # Compact session fields a mobile summary client does not consume. Keeping them
 # off its inventory keeps that frame at its slim size.
-_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({"assistant_activity", "summary_source_event"})
+_MOBILE_SUMMARY_OMITTED_FIELDS = frozenset({"assistant_activity"})
 INSPECT_DEFAULT_EVENT_TAIL = 50
 INSPECT_TERMINAL_STATUSES = tuple(sorted(TERMINAL_REPORT_STATUSES))
 # v2's send path deliberately has no durable send-frame source. Returning a

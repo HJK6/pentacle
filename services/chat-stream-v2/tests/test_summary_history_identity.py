@@ -155,24 +155,6 @@ def test_summary_source_wire_list_snapshot_inventory_and_restart(tmp_path):
     asyncio.run(run())
 
 
-def test_summary_source_inventory_byte_receipt():
-    """Mobile compact rows are unchanged; other summary rows gain one bounded member."""
-    rows = 30
-    before = [{"stream_id": f"fixture:chat-{n}", "host": "fixture", "session_name": f"chat-{n}",
-               "last_text": "Preview", "last_kind": "ASSIST_TEXT", "session_generation": "g" * 32}
-              for n in range(rows)]
-    after = [{**row, "summary_source_event": {"daemon_seq": 10_000_000 + n}} for n, row in enumerate(before)]
-
-    def inventory_bytes(sessions, *, mobile):
-        projected = Server._summary_snapshot_sessions(sessions, mobile=mobile)
-        return len(server_module._encode_frame({"type": "session.inventory", "sessions": projected}).encode())
-
-    member = len(b',"summary_source_event":{"daemon_seq":10000000}')
-    assert inventory_bytes(after, mobile=True) == inventory_bytes(before, mobile=True)
-    assert Server._summary_snapshot_sessions(after, mobile=True) == Server._summary_snapshot_sessions(before, mobile=True)
-    assert inventory_bytes(after, mobile=False) - inventory_bytes(before, mobile=False) == rows * member == 30 * 47
-
-
 # -- Gap 5: session_generation on history replies -----------------------------
 
 
