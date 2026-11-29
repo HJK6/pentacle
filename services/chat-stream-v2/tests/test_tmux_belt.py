@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+import sysconfig
 import tempfile
 import uuid
 
@@ -158,3 +160,38 @@ def test_resource_ledger_never_names_the_default_socket(monkeypatch):
     assert calls[0][1:3] == ["-S", belt_socket()] and not any(str(DEFAULT_DIR) in part for part in calls[0])
     monkeypatch.setattr(tmux_belt, "_belt", None)  # unarmed: nothing is listed, not the live server
     assert ledger._list_local_tmux_sessions() == set() and len(calls) == 1
+
+
+def _session(tmp_path, root, *, installed=True, python=sys.executable):
+    """An inner pytest session with the belt plugin, a temp HOME and, when installed, the host-local runtime config."""
+    config = tmp_path / "home/.config/pentacle-stream/runtime-checkout"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    if installed:
+        config.write_text(f"# host-local\n{tmp_path / 'runtime'}\n")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "test_ok.py").write_text("def test_ok():\n    pass\n")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
+    env.update(HOME=str(tmp_path / "home"), PYTHONPATH=str(REPO_ROOT / "services"))
+    return subprocess.run([str(python), "-m", "pytest", "-p", "_shared.tmux_belt", "-p", "no:cacheprovider", "-q", str(root / "test_ok.py")],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("root", ["runtime", "runtime/services/chat-stream-v2/tests"])
+def test_session_in_the_runtime_checkout_is_refused_before_collection(tmp_path, root):
+    result = _session(tmp_path, tmp_path / root)
+    assert result.returncode == 4 and "test rule" in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr
+
+
+def test_session_with_the_runtime_venv_is_refused_before_collection(tmp_path):
+    venv = tmp_path / "runtime/.venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=60)
+    site = next((venv / "lib").glob("python*/site-packages"))
+    (site / "shared.pth").write_text(sysconfig.get_paths()["purelib"] + "\n")  # pytest from the shared venv
+    result = _session(tmp_path, tmp_path / "clone", python=venv / "bin/python")
+    assert result.returncode == 4 and "test rule" in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("root, installed", [("clone", True), ("runtime", False)])
+def test_clone_with_the_shared_venv_or_no_config_runs(tmp_path, root, installed):
+    result = _session(tmp_path, tmp_path / root, installed=installed)
+    assert result.returncode == 0 and "1 passed" in result.stdout, result.stdout + result.stderr

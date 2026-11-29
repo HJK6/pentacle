@@ -6,6 +6,10 @@ run without ``-L``/``-S`` by this process, or by any child that inherits the
 environment, lands on a private server and never on the live default one.
 Helpers that build a child environment from scratch call ``carry_belt``.
 
+It also holds the test rule's first refusal: on a host whose live daemon runs from a checkout
+named in ``~/.config/pentacle-stream/runtime-checkout``, a session rooted in that checkout or run
+with its venv stops before collection. No file (hosted CI, a laptop clone) means no refusal.
+
 One check stays: a direct in-process exec of a tmux binary with no ``-L``/``-S``
 whose environment has ``TMUX`` set or lacks the belt is refused before exec.
 
@@ -32,6 +36,7 @@ _belt: str | None = None
 _owner = False  # this process made the belt and stops its servers
 _pid: int | None = None
 _hooked = False
+RUNTIME_CHECKOUT_CONFIG = os.path.join(".config", "pentacle-stream", "runtime-checkout")
 
 
 class TmuxBeltError(RuntimeError):
@@ -54,6 +59,16 @@ def carry_belt(env: dict) -> dict:
         env["TMUX_TMPDIR"] = _belt
         env.pop("TMUX", None)
     return env
+
+
+def runtime_checkout() -> str | None:
+    """The live daemon's checkout from host-local config: the first line that is not blank or a comment."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), RUNTIME_CHECKOUT_CONFIG), encoding="utf-8") as handle:
+            line = next((text for text in map(str.strip, handle) if text and not text.startswith("#")), "")
+    except OSError:
+        return None
+    return os.path.realpath(line) if os.path.isabs(line) else None
 
 
 def _is_tmux_binary(path: str) -> bool:
@@ -98,6 +113,9 @@ def _audit(event: str, args: tuple) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config) -> None:
     global _belt, _owner, _pid, _hooked
+    runtime = runtime_checkout()
+    if runtime and any(os.path.commonpath([runtime, os.path.realpath(path)]) == runtime for path in (config.rootpath, sys.prefix)):
+        raise pytest.UsageError(f"pentacle test rule: never test from the runtime checkout {runtime} or with its venv; use your own clone and the shared test venv")
     inherited = os.environ.get(_BELT_ENV)
     if inherited and os.environ.get("TMUX_TMPDIR") == inherited and os.path.isdir(inherited):
         _belt, _owner = inherited, False  # an xdist worker or inner pytest shares its parent's belt
@@ -108,6 +126,8 @@ def pytest_configure(config) -> None:
     # Recorded in the env, so xdist workers and inner sessions (which see no TMUX) keep it.
     os.environ[AMBIENT_TMUX_ENV] = os.environ.pop("TMUX", "") or os.environ.get(AMBIENT_TMUX_ENV, "")
     _pid = os.getpid()
+    # A gate this session starts is a test of the gate, not a heavy-tier run (the test rule's second refusal).
+    os.environ.setdefault("PENTACLE_GATE_WINDOW", "pytest session")
     if not _hooked:
         sys.addaudithook(_audit)
         _hooked = True

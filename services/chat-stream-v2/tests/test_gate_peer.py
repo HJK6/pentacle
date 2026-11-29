@@ -92,6 +92,7 @@ def test_closed_environment_discards_ambient(monkeypatch, tmp_path):
     assert "PENTACLE_UNRELATED" not in env
     assert env["HOME"] == str(tmp_path / "home")
     assert env["TMPDIR"] == str(tmp_path / "tmp")
+    assert env["PENTACLE_GATE_WINDOW"] == "gate-peer"
 
 
 def test_worker_limit_refuses_before_ssh(candidate, monkeypatch, capsys):

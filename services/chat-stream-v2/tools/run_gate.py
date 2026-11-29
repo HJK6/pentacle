@@ -39,6 +39,9 @@ UNIT_SEPARATE_MARKERS = ("repin_exhaustive",)
 DEFAULT_TIMEOUTS = {"contract": 300.0, "unit": 18000.0, "smoke": 600.0, "soak": 7200.0}
 MERGE_TIERS = ("contract", "unit", "smoke")
 MERGE_BASE_TIMEOUT_S = 20.0
+# Host-local; present only on a host that serves the live daemon (the same file the test belt reads).
+LIVE_DAEMON_CONFIG = Path(".config") / "pentacle-stream" / "runtime-checkout"
+WINDOW_ENV = "PENTACLE_GATE_WINDOW"
 # Component bounds for the --deadline-seconds envelope. The reserve covers this
 # runner's own terminate (5s TERM, 20s final reap), reader drain (READER_JOIN_S), reap and evidence writes.
 USAGE_BOUND_S = 30.0
@@ -478,7 +481,7 @@ def _run_usage_manifest(manifest: Path, evidence: Path, deployment_contract: Pat
 
 def _write_evidence(gate: str, evidence: Path, output: Path | None, sha: str | None, before: str | None, after_sha: str | None, after: str | None, tiers: list[dict[str, Any]], *, finished: bool = True, deadline: dict[str, Any] | None = None, blocking_frozen: bool = False) -> Path:
     passed = finished and bool(tiers) and all(bool(item["passed"]) for item in tiers)
-    data = {"schema": "pentacle.v2.gate-evidence.v1", "gate": gate, "sha": sha, "source": {"sha_before": sha, "sha_after": after_sha, "clean_before": None if before is None else not before, "clean_after": None if after is None else not after, "status_before": before, "status_after": after}, "generated_at": datetime.now(timezone.utc).isoformat(), "repo_root": str(REPO_ROOT), "service_dir": str(SERVICE_DIR), "tiers": tiers, "finished": finished, "deadline": deadline, "passed": passed, "blocking_frozen": blocking_frozen}
+    data = {"schema": "pentacle.v2.gate-evidence.v1", "gate": gate, "sha": sha, "source": {"sha_before": sha, "sha_after": after_sha, "clean_before": None if before is None else not before, "clean_after": None if after is None else not after, "status_before": before, "status_after": after}, "generated_at": datetime.now(timezone.utc).isoformat(), "repo_root": str(REPO_ROOT), "service_dir": str(SERVICE_DIR), "tiers": tiers, "finished": finished, "deadline": deadline, "passed": passed, "blocking_frozen": blocking_frozen, "window": os.environ.get(WINDOW_ENV) or None}
     path = output or evidence / f"v2-{gate}-evidence.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     # Atomic replace: a crash mid-write leaves the previous (started, unfinished) record intact.
@@ -562,6 +565,10 @@ def main() -> int:
     old_handlers, ready = {}, False
     blocking_frozen = False
     try:
+        if args.gate in {"unit", "merge"} and not os.environ.get(WINDOW_ENV) and (Path.home() / LIVE_DAEMON_CONFIG).exists():
+            print(f"[v2-gate] pentacle test rule: on a live-daemon host the unit tier and the merge profile run on hosted CI or a peer; set {WINDOW_ENV}=<reason> for a deliberate run", file=sys.stderr)
+            results.append(_result("setup", code=2, passed=False, reason="live_daemon_host_needs_window"))
+            raise PreflightFailure
         # Qualify the child context before any selectors, tiers, or Git children.
         # The wrapper qualified its direct child. A nested invocation needs
         # fresh checks in its own HOME, tool path and socket directory.
