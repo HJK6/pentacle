@@ -37,6 +37,22 @@ ROUTING_PAGE_LIMIT = 64
 CONSUMER = "routing_integrity"
 
 
+async def overlay_inventory_episode(store: Any, sid: str, row: dict[str, Any]) -> None:
+    """Show an open routing mismatch on an inventory row rebuilt from the store."""
+    episode = await store.routing_integrity_episode(sid)
+    if isinstance(episode, dict):
+        row.update({
+            "requested_model": episode.get("requested_model"),
+            "requested_effort": episode.get("requested_effort"),
+            "effective_model": episode.get("effective_model"),
+            "effective_effort": episode.get("effective_effort"),
+            "routing_integrity": "mismatch",
+            "routing_integrity_reason": episode.get("reason"),
+            "routing_integrity_event_id": episode.get("episode_id"),
+            "routing_integrity_updated_at": episode.get("updated_at"),
+        })
+
+
 def _canonical_or_self(provider: str, model: str) -> str:
     try:
         return canonical_model(provider, model)

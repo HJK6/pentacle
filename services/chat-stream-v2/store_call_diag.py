@@ -16,7 +16,6 @@ import logging
 import re
 import sys
 
-from error_adapters import ErrorFact
 from send_timing import send_counter
 
 log = logging.getLogger("chat_streamd_v2.store")
@@ -105,8 +104,8 @@ class StoreCallDiag:
 
     def __init__(self, *, today=_utc_day, summary_label="store_call_top", flush_send=True,
                  worker="writer", window_origin=None) -> None:
-        #: async callable(ErrorFact); the daemon binds `Alerts.error`.
-        self.alert = None
+        #: async callable(name, day), once per name and UTC day; main attaches it.
+        self.on_slow_call = None
         self.failures = 0
         self._today = today
         self._summary_label = summary_label
@@ -183,7 +182,7 @@ class StoreCallDiag:
 
     def _hand_off(self, name: str, loop) -> None:
         # Schedule only; the worker never waits on, re-enters or networks for the alert.
-        if self.alert is None:
+        if self.on_slow_call is None:
             return
         day = self._today()
         if day != self._alert_day:
@@ -204,7 +203,7 @@ class StoreCallDiag:
     async def _alert(self, name: str, day: str) -> None:
         alert_path.set(True)
         try:
-            await self.alert(ErrorFact("daemon_runtime.v1", "store_call_slow", f"{name}:{day}"))
+            await self.on_slow_call(name, day)
         except Exception:
             self.failures += 1
             log.warning("store_call_alert_failed name=%s", name)

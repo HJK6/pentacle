@@ -294,6 +294,24 @@ class _StoreThread:
         return await loop.run_in_executor(self._pool, functools.partial(fn, *args))
 
 
+async def offline_close_notification(notify: Any, store: Any, deferred: dict[str, Any]) -> None:
+    """Tell the operator an offline host's session closed with its pane cleanup deferred."""
+    if notify is None:
+        return
+    sid = deferred["stream_id"]
+    audit = await store.latest_close_audit(sid) or {}
+    try:
+        await notify.create_internal_notification(
+            producer="session_close", title="Offline session closed",
+            body=f"{audit.get('closed_by') or 'Authorized caller'} closed {sid} on "
+                 f"{deferred['host']} at {deferred['requested_at']}. Pane cleanup is deferred "
+                 "until the host returns; process death has not been verified.",
+            dedup_key=f"operator_offline_close:{sid}:{deferred['generation']}",
+        )
+    except Exception:  # notification failure cannot undo committed intent
+        log.exception("offline close notification failed stream=%s", sid)
+
+
 class Notify:
     """Questions + notifications, lifted. Injected with v2's `broadcast` (server
     fan-out) and `comms` (the one injection path for answer-back)."""
