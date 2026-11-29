@@ -203,6 +203,33 @@ def test_send_attempt_logs(tmp_path, monkeypatch, caplog, markers, expected_clas
     assert "user_append_to_confirm_reason" not in finish
 
 
+def test_send_attempt_logs_plan_refusal_code(tmp_path, monkeypatch, caplog):
+    logger = "chat_streamd_v2.store"
+    caplog.set_level(logging.INFO, logger=logger)
+
+    async def no_qa_admission(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(comms_module.qa_dispatch, "admit", no_qa_admission)
+
+    async def go():
+        comms, store, sessions = _new_comms(FakeTmux(), tmp_path)
+        try:
+            await _open(comms, sessions)
+            with pytest.raises(VerbError) as refused:
+                await comms.send({"stream_id": f"{HOST}:{NAME}", "text": "",
+                                  "request_id": "send-plan-refusal-fixture"})
+            return refused.value.code
+        finally:
+            store.stop()
+
+    code = _run(go())
+    [finish] = [json.loads(r.message.split(" ", 1)[1]) for r in caplog.records
+                if r.name == logger and r.message.startswith("send_attempt ")]
+    assert finish["outcome"] == "error"
+    assert finish["code"] == code == "bad_request"
+
+
 @pytest.mark.parametrize("fault", ["classification", "completion_fields"])
 def test_send_timing_fault_preserves_reply_and_counts_failure(tmp_path, monkeypatch, caplog, fault):
     counter = SendTiming()

@@ -1846,14 +1846,22 @@ class Comms:
             return system_submission_matches(event, body)
         if str(event.get("kind") or "") not in {"USER", "TELL"}:
             return False
+        stripped = strip_peer_delivery_envelope(body)
         if "provider_text_digest" in event:
-            return submission_text_matches(event, strip_peer_delivery_envelope(body))
+            # Ingest digests the text it saw: the bare payload, or the whole
+            # enveloped wire when Claude queued the send (S2 (c)).
+            return submission_text_matches(event, stripped) or (
+                stripped != body and submission_text_matches(event, body))
         text = event.get("text")
         if not isinstance(text, str):
             return False
         # The normalizer stores only the header-stripped payload, so compare the
         # stripped body (a bare body is returned unchanged) to keep proof matching.
-        if not _same_submission_prompt(strip_peer_delivery_envelope(body), text):
+        # A queued-command event keeps the envelope, so it compares the wire.
+        raw = event.get("raw")
+        queued = isinstance(raw, dict) and raw.get("subtype") == "queued-command"
+        if not (_same_submission_prompt(stripped, text)
+                or (queued and _same_submission_prompt(body, text))):
             return False
         return all(token in text for token in _NOTICE_TOKEN_RE.findall(body))
 
@@ -2585,9 +2593,13 @@ class Comms:
         timing.parent = request_timing.get()
         token = request_timing.set(timing)
         result = {}
+        refusal = None
         try:
             result = await self._send(msg, request_id)
             send_counter.record(started, result, backend=backend)
+        except VerbError as exc:
+            refusal = exc.code
+            raise
         finally:
             request_timing.reset(token)
             timing.closed = True
@@ -2598,7 +2610,7 @@ class Comms:
                     "outcome": "coalesced" if result.get("coalesced") else result.get("delivery", "error"),
                     "submission_confirmed": result.get("submission_confirmed") is True,
                     "paste_ms": round(timing.paste_ms, 3), "proof_poll_ms": round(timing.proof_poll_ms, 3),
-                    "proof_polls": timing.proof_polls})
+                    "proof_polls": timing.proof_polls, **({"code": refusal} if refusal else {})})
             except Exception:
                 send_counter.failures += 1
         return result
