@@ -428,7 +428,7 @@ class Ingest:
             loader = getattr(self.store, "load_ingest_position", None)
             if loader is None:
                 raise ValueError("store_unavailable")
-            saved = await loader(row["stream_id"], str(row.get("created_at") or ""))
+            saved = await loader(row["stream_id"], str(row.get("created_at") or "") or None)
             position, provenance, routing = checkpoint.decode(saved)
             expected = {"stream_id": row["stream_id"], "generation": st.generation,
                         "lifecycle": str(row.get("created_at") or ""), "provider": provider,
