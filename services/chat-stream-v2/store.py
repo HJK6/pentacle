@@ -127,6 +127,17 @@ _WRITER_CACHE_KIB = 64 * 1024
 
 EVENT_PUSH_TARGET_SHA_KEY = "event_push.target_sha"
 EVENT_PUSH_TARGET_SHA_PREVIOUS_KEY = "event_push.target_sha.previous"
+# Runnable Queued Send now rows. Keep this text identical in the partial index
+# and queued_send_now's drain; CASE keeps unrelated non-JSON kv values writable.
+QUEUED_SEND_NOW_RUNNABLE = (
+    "CASE WHEN k GLOB 'queued-send-now.operation.*' AND json_valid(v) THEN "
+    "json_extract(v,'$.state') NOT IN ('completed','cancelled','indeterminate','queued') "
+    "OR (json_extract(v,'$.state')='indeterminate' "
+    "AND json_extract(v,'$.reason') IN ('key_dispatch_uncertain','key_dispatch_crash')) END"
+)
+QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL = (
+    f"CREATE INDEX IF NOT EXISTS idx_kv_queued_send_now_runnable ON kv(k) WHERE {QUEUED_SEND_NOW_RUNNABLE}"
+)
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 _RECEIPT_ANSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 _SEND_REQUEST_ID_RE = re.compile(r"send-[A-Za-z0-9_-]{1,123}\Z")
@@ -1909,6 +1920,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(f"PRAGMA cache_size=-{_WRITER_CACHE_KIB}")
             conn.execute("BEGIN")
             conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
+            conn.execute(QUEUED_SEND_NOW_RUNNABLE_INDEX_DDL)
             conn.execute(SESSIONS_DDL)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_open ON sessions(status) WHERE status='open'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_open_host ON sessions(host) WHERE status='open'")

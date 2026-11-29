@@ -19,6 +19,7 @@ from datetime import datetime
 from boot_ready import claude_composer_empty, prompt_in_native_queue
 from commit_wake import CommitWake
 from sessions import VerbError
+from store import QUEUED_SEND_NOW_RUNNABLE
 
 log = logging.getLogger("chat_streamd_v2.queued_send_now")
 
@@ -437,7 +438,7 @@ class QueuedSendNow:
     async def cancel_locked(self, sid, generation):
         def operation(conn):
             with conn:
-                for row in conn.execute("SELECT k,v FROM kv WHERE k LIKE ?", (PREFIX + "%",)).fetchall():
+                for row in conn.execute("SELECT k,v FROM kv WHERE k GLOB ?", (PREFIX + "*",)).fetchall():
                     value = json.loads(row[1])
                     if value["stream_id"] == sid and value["generation"] == generation and value["state"] not in {"completed", "cancelled"}:
                         value.update(state="cancelled", reason="explicit_stop")
@@ -519,9 +520,7 @@ class QueuedSendNow:
             return
 
         def pending(conn):
-            values = [json.loads(row[0]) for row in conn.execute("SELECT v FROM kv WHERE k LIKE ?", (PREFIX + "%",))]
-            return [v for v in values if v["state"] not in TERMINAL | {"queued"}
-                    or (v["state"] == "indeterminate" and v.get("reason") in {"key_dispatch_uncertain", "key_dispatch_crash"})]
+            return [json.loads(row[0]) for row in conn.execute(f"SELECT v FROM kv WHERE {QUEUED_SEND_NOW_RUNNABLE}")]
 
         # Consume the wake before yielding so writes and events during the scan survive.
         self.may_have_work = False
