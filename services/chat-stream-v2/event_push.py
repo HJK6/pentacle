@@ -80,9 +80,6 @@ STALE_ALERT_MIN_INTERVAL_S = 300.0
 
 _FULL_GIT_SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
-_HOST_PROOF_FIELDS = frozenset({"type", "request_id", "push_secret", "satellite_sha", "satellite_pid", "wire_version", "host", "events", "usage", "usage_provenance", "high_water", "inventory", "frozen_streams", "source_host_proof",
-                                "usage_unfenced", "usage_unfenced_losses", "satellite_now", "clock",
-                                "satellite_incarnation"})
 _USAGE_REQUIRED_FIELDS = frozenset({
     "stream_id", "provider", "session_generation", "source_pane_pid",
     "native_session_id", "source_file_identity_digest", "records",

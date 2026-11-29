@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from ingest import Ingest
+from ingest import Ingest, append_ingested_event
 from context_adapters import ContextReading
 from routing_integrity import RoutingIntegrity
 from server import Server
@@ -14,6 +14,10 @@ from store import Store
 
 
 HOST = "hostb"
+
+
+async def _no_broadcast(_frame: dict) -> None:
+    return None
 
 
 class _Tmux:
@@ -60,13 +64,16 @@ def test_claude_events_populate_status_list_and_inspect_context_fields(tmp_path)
                 pane_status="pane_alive",
             )
 
-            await observer.observe_claude_event(
+            # The observer reads durable rows, so append through ingest as production does.
+            await append_ingested_event(
+                store, _no_broadcast,
                 {
                     "stream_id": stream_id,
                     "provider": "claude",
                     "kind": "ASSIST_TEXT",
                     "timestamp": "2026-08-14T12:25:10Z",
                     "raw": {
+                        "jsonl_record_uuid": "context-1",
                         "model": "claude-fable-5",
                         "effort": "high",
                         "source_session_identity": "claude-main-1",
@@ -77,16 +84,19 @@ def test_claude_events_populate_status_list_and_inspect_context_fields(tmp_path)
                             "cache_creation_input_tokens": 5_000,
                         },
                     },
-                }
+                },
+                recent_limit=500, routing_integrity=observer,
             )
 
-            await observer.observe_claude_event(
+            await append_ingested_event(
+                store, _no_broadcast,
                 {
                     "stream_id": stream_id,
                     "provider": "claude",
                     "kind": "ASSIST_TEXT",
                     "timestamp": "2026-08-14T12:26:10Z",
                     "raw": {
+                        "jsonl_record_uuid": "context-2",
                         "model": "claude-fable-5",
                         "effort": "high",
                         "source_session_identity": "claude-main-1",
@@ -97,7 +107,8 @@ def test_claude_events_populate_status_list_and_inspect_context_fields(tmp_path)
                             "cache_creation_input_tokens": 5_000,
                         },
                     },
-                }
+                },
+                recent_limit=500, routing_integrity=observer,
             )
 
             listed, inspect, status = await _surfaces(server, stream_id)

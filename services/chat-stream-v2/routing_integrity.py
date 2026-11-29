@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import functools
 import json
 import logging
 import sys
@@ -23,7 +24,8 @@ from context_adapters import (
     parse_codex_context_reading,
 )
 from inventory import InventoryEmitter
-from store_specs import normalize_spec_ids
+from store_routing import advance_hook_position, read_hook_position
+from store_specs import normalize_spec_ids, session_row_conn
 
 register_known_ids("claude", _CLAUDE_MODEL_WINDOWS)
 
@@ -31,6 +33,8 @@ log = logging.getLogger("chat_streamd_v2.routing_integrity")
 
 
 MAX_CLAUDE_TUPLE_CACHE = 1024
+ROUTING_PAGE_LIMIT = 64
+CONSUMER = "routing_integrity"
 
 
 def _canonical_or_self(provider: str, model: str) -> str:
@@ -42,6 +46,21 @@ def _canonical_or_self(provider: str, model: str) -> str:
 
 def _tuple_value(value: object) -> str:
     return str(value or "").strip().lower()
+
+
+def _claude_raw(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The raw block of a main-thread Claude assistant event, else None."""
+    raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+    if (str(event.get("provider") or "").lower() != "claude" or raw.get("is_sidechain")
+            or str(event.get("kind") or "") not in {"ASSIST_TEXT", "ASSIST"}):
+        return None
+    return raw
+
+
+def _returning(value: Any):
+    async def write(*_args: Any, **_kwargs: Any) -> Any:
+        return value
+    return write
 
 
 class RoutingIntegrity:
@@ -137,9 +156,11 @@ class RoutingIntegrity:
         reading: ContextReading,
         observed_at: str | None,
         expected_generation: str | None,
+        row: dict[str, Any] | None = None,
+        write: Any = None,
     ) -> dict[str, Any] | None:
         async with self._observe_guard():
-            row = await self.store.fetch_session(host, session_name)
+            row = row if row is not None else await self.store.fetch_session(host, session_name)
             if not isinstance(row, dict) or str(row.get("status") or "open") != "open":
                 return None
             generation = str(row.get("created_at") or "")
@@ -161,7 +182,7 @@ class RoutingIntegrity:
             updated_at = str(observed_at or "").strip() or time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
             )
-            persisted = await self.store.update_context(
+            persisted = await (write or self.store.update_context)(
                 host,
                 session_name,
                 expected_generation=generation,
@@ -207,11 +228,13 @@ class RoutingIntegrity:
         effective: tuple[str, str] | None,
         observed_at: str | None = None,
         expected_generation: str | None = None,
+        row: dict[str, Any] | None = None,
+        write: Any = None,
     ) -> dict[str, Any] | None:
         """Compare and persist one effective tuple, including an unverified miss."""
         stream_id = f"{host}:{session_name}"
         async with self._observe_guard():
-            row = await self.store.fetch_session(host, session_name)
+            row = row if row is not None else await self.store.fetch_session(host, session_name)
             if not isinstance(row, dict):
                 return None
             generation = str(row.get("created_at") or "")
@@ -243,15 +266,8 @@ class RoutingIntegrity:
                     f"requested={requested_model}/{requested_effort};"
                     f"effective={effective_model}/{effective_effort}"
                 )
-                log.error(
-                    "%s routing integrity mismatch %s:%s %s",
-                    provider,
-                    host,
-                    session_name,
-                    reason,
-                )
 
-            result = await self.store.apply_routing_integrity(
+            result = await (write or self.store.apply_routing_integrity)(
                 host,
                 session_name,
                 provider=provider,
@@ -266,6 +282,8 @@ class RoutingIntegrity:
             )
             if not result:
                 return None
+            if integrity == "mismatch":
+                log.error("%s routing integrity mismatch %s:%s %s", provider, host, session_name, reason)
             persisted = result.get("session")
             episode = result.get("episode")
             if isinstance(persisted, dict):
@@ -311,7 +329,7 @@ class RoutingIntegrity:
         if provider != "claude":
             return None
         events = await self.store.fetch_session_event_tail(stream_id, limit=64)
-        observed = False
+        observed, wake = False, None
         for payload in events:
             if not isinstance(payload, dict):
                 continue
@@ -325,7 +343,10 @@ class RoutingIntegrity:
             )
             if has_tuple:
                 observed = True
-            await self.observe_claude_event(payload)
+            if _claude_raw(payload) is not None:
+                wake = payload
+        if wake is not None:
+            await self.observe_claude_event(wake)  # One wake applies every row after the saved position.
         return observed
 
     async def report_write_snapshot(
@@ -385,13 +406,8 @@ class RoutingIntegrity:
         }
 
     async def observe_claude_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
-        """Lift v1's streamed Claude observer onto normalized v2 ingest events."""
-        if str(payload.get("provider") or "").lower() != "claude":
-            return None
-        if str(payload.get("kind") or "") not in {"ASSIST_TEXT", "ASSIST"}:
-            return None
-        raw = payload.get("raw") if isinstance(payload.get("raw"), dict) else {}
-        if raw.get("is_sidechain"):
+        """Wake the stream on an eligible Claude event; durable rows after its saved position are applied."""
+        if _claude_raw(payload) is None:
             return None
         stream_id = str(payload.get("stream_id") or "")
         if not stream_id or ":" not in stream_id:
@@ -405,43 +421,79 @@ class RoutingIntegrity:
             # its duplicate-suppression entry so a name reopen cannot inherit it.
             self._claude_tuples.pop(stream_id, None)
             return None
-        generation = str(row.get("created_at") or "")
-        context = parse_claude_context(raw)
-        context_result = None
-        if context is not None:
-            context_result = await self.observe_context(
-                host,
-                session_name,
-                provider="claude",
-                reading=context,
-                observed_at=str(payload.get("timestamp") or "") or None,
-                expected_generation=generation,
-            )
-        model = _tuple_value(raw.get("model"))
-        effort = _tuple_value(raw.get("effort"))
-        if not model or not effort:
-            return context_result
-        tuple_value = (model, effort)
-        repeated = self._claude_tuples.get(stream_id) == (generation, tuple_value)
-        if repeated:
-            return context_result if context_result and context_result.get("incomplete_effect") else None
-        self._claude_tuples.pop(stream_id, None)
-        self._claude_tuples[stream_id] = (generation, tuple_value)
-        while len(self._claude_tuples) > MAX_CLAUDE_TUPLE_CACHE:
-            self._claude_tuples.pop(next(iter(self._claude_tuples)))
-        result = await self.observe_tuple(
-            host,
-            session_name,
-            provider="claude",
-            effective=(model, effort),
-            observed_at=str(payload.get("timestamp") or "") or None,
-            expected_generation=generation,
-        )
-        if context_result and context_result.get("incomplete_effect"):
-            result = {**(result or {})}
-            result.setdefault("incomplete_effect", context_result["incomplete_effect"])
-        return result
+        async with self.store.routing_integrity_lifecycle_lock(stream_id):
+            return await self._advance_locked(host, session_name, str(row.get("created_at") or ""))
 
+    async def _advance_locked(self, host: str, session_name: str, generation: str) -> dict[str, Any] | None:
+        """Apply pages after the saved position; each commits its writes, dedup tuple and position."""
+        stream_id, outcome = f"{host}:{session_name}", None
+        key = (CONSUMER, stream_id, generation)
+
+        def _snapshot(conn):
+            episode = conn.execute("SELECT * FROM v2_routing_integrity WHERE stream_id=?", (stream_id,))
+            return (*read_hook_position(conn, *key, limit=ROUTING_PAGE_LIMIT),
+                    session_row_conn(conn, host, session_name), episode.fetchone())
+
+        while True:
+            saved, page, row, episode = await self.store.submit(_snapshot)
+            if row is None or str(row.get("created_at") or "") != generation:
+                return outcome
+            last = (saved[2] if saved else {}).get("tuple")
+            plan = []
+            for _seq, event in page:
+                raw = _claude_raw(event)
+                if raw is None:
+                    continue
+                at = str(event.get("timestamp") or "") or None
+                context = parse_claude_context(raw)
+                if context is not None:
+                    plan.append((self._observe_context_locked, self.store.update_context,
+                                 {"reading": context, "observed_at": at}))
+                effective = [_tuple_value(raw.get("model")), _tuple_value(raw.get("effort"))]
+                if all(effective) and effective != last:
+                    last = effective
+                    plan.append((self._observe_tuple_locked, self.store.apply_routing_integrity,
+                                 {"effective": tuple(effective), "observed_at": at}))
+            ops, staged = [], []
+            for method, store_write, kwargs in plan:
+                held: list = []
+                await method(host, session_name, provider="claude", expected_generation=generation,
+                             row=row, write=functools.partial(store_write, stage=held), **kwargs)
+                if held:
+                    ops.append(held[0])
+                    staged.append((method, kwargs))
+
+            def _commit(conn):
+                conn.execute("BEGIN IMMEDIATE")
+                with conn:
+                    if advance_hook_position(conn, *key, saved, page[-1][0], {"tuple": last}):
+                        return [op(conn) for op in ops]
+                return None
+
+            results = await self.store.submit(_commit) if page else []
+            if results is None:
+                continue  # The position moved after the snapshot: discard this page and re-read it.
+            self._claude_tuples.pop(stream_id, None)
+            if last:
+                self._claude_tuples[stream_id] = (generation, tuple(last))
+            while len(self._claude_tuples) > MAX_CLAUDE_TUPLE_CACHE:
+                self._claude_tuples.pop(next(iter(self._claude_tuples)))
+            for (method, kwargs), result in zip(staged, results):
+                done = await method(host, session_name, provider="claude", expected_generation=generation,
+                                    row=row, write=_returning(result), **kwargs)
+                if method == self._observe_context_locked and isinstance(result, dict):
+                    row = {**row, "context_tokens": result.get("context_tokens")}
+                if isinstance(done, dict):
+                    outcome = {**done, "incomplete_effect": (outcome or {}).get("incomplete_effect")
+                               or done.get("incomplete_effect")}
+            if episode is not None and not episode["notified_at"] and all(
+                    method != self._observe_tuple_locked for method, _ in staged):
+                # A committed drift whose notice failed retries on the next observation.
+                if await self._notify_episode_locked({**dict(episode), "session_generation": generation},
+                                                     reason=episode["reason"] or "routing_drift_detected") is False:
+                    outcome = {**(outcome or {}), "incomplete_effect": "routing_notification"}
+            if len(page) < ROUTING_PAGE_LIMIT:
+                return outcome
 
     async def _notify_episode_locked(self, episode: dict[str, Any], *, reason: str) -> bool | None:
         stream_id = str(episode.get("stream_id") or "")
