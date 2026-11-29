@@ -293,12 +293,14 @@ BROADCAST_FAILED = "chat.broadcast_failed"
 
 async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str, store: Any = None) -> None:
     """Committed rows a replay never re-sends, plus (given `store`) their unsent mirrors: one ERROR per stream, one frame to refetch."""
-    mirrors = []
+    mirrors, cancelled = [], None
     try:
         for event in events if store is not None else []:
             mirrors.append(await store.assistant_mirror_event_for_source(int(event["daemon_seq"])))
     except Exception as exc:  # noqa: BLE001 - still close the source streams
         log.warning("mirror lookup failed after broadcast failure site=%s: %s", site, exc)
+    except asyncio.CancelledError as exc:  # Send the close with the streams known so far, then re-raise.
+        cancelled = exc
     events = events + [m for m in mirrors if m is not None]
     streams = {str(e.get("stream_id") or ""): e for e in reversed(events)}
     for stream_id, event in streams.items():
@@ -306,6 +308,8 @@ async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, 
                   stream_id, event.get("daemon_seq"), event.get("kind"), site)
     if streams:
         await broadcast({"type": BROADCAST_FAILED, "stream_ids": list(streams), "site": site})
+    if cancelled is not None:
+        raise cancelled
 
 
 async def append_ingested_event(

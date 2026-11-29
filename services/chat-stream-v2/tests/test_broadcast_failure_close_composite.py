@@ -132,11 +132,14 @@ async def _batch(site, tmp_path, *, fail="mirror"):
     daemon = server_module.Server(port=0, store=store, sessions=sessions, local_host="fixture-chat")
     daemon.assistant_composite = composite
     daemon.error_alerts = type("Sink", (), {"emit": lambda self, fact: asyncio.sleep(0, facts.append(fact))})()
-    lookups, lookup = [], store.assistant_mirror_event_for_source
+    lookups, lookup, parked = [], store.assistant_mirror_event_for_source, asyncio.Event()
     async def counted(source_event_id):
         lookups.append(source_event_id)
         if fail == "lookup" and len(lookups) > 1:
             raise RuntimeError("injected lookup fault")
+        if fail == "cancel" and len(lookups) > 1:
+            parked.set()
+            await asyncio.Event().wait()  # Held until the test cancels the push.
         return await lookup(source_event_id)
     store.assistant_mirror_event_for_source = counted
     async def failing(frame):
@@ -156,9 +159,14 @@ async def _batch(site, tmp_path, *, fail="mirror"):
         if site == "event_push":
             ep = EventPush(store, sink, _Alerts(), recent_limit=500, sessions=sessions)
             ep._secret = lambda: asyncio.sleep(0, "s3cret")
-            await ep.handle_push(_push(ep, [_row(i, pushed=True) for i in range(3)], host="fixture-root"))
+            push = asyncio.ensure_future(ep.handle_push(_push(ep, [_row(i, pushed=True) for i in range(3)], host="fixture-root")))
         else:
-            await Ingest(store, sessions, None, sink, local_host="fixture-root", recent_limit=500).run_pass()
+            push = asyncio.ensure_future(Ingest(store, sessions, None, sink, local_host="fixture-root", recent_limit=500).run_pass())
+        if fail == "cancel":
+            await parked.wait()
+            push.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await push
         if fail:  # An unrelated failure inside the same 60 s bound.
             clients.append(await _subscriber(daemon, **v1))
             await report_broadcast_failure(daemon.broadcast, [{"stream_id": "fixture-other:seat"}], "unrelated")
@@ -212,3 +220,10 @@ def test_batch_source_failure_with_failing_mirror_lookup_still_closes_source_sub
     ((_, source_code), _, (_, later_code)), _, facts, lookups = asyncio.run(_batch(site, tmp_path, fail="lookup"))
     assert source_code == 1011 and later_code is None and [f.stage for f in facts] == [site, "unrelated"]
     assert len(lookups) == 2  # Row 0 on the normal path, then the first tail lookup raised.
+
+
+@pytest.mark.parametrize("site", ["event_push", "codex_batch"])
+def test_batch_source_failure_cancelled_during_mirror_lookup_still_closes_source_subscriber(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_monotonic", lambda: 1000.0)
+    ((_, source_code), _, (_, later_code)), _, facts, _ = asyncio.run(_batch(site, tmp_path, fail="cancel"))
+    assert [f.stage for f in facts] == [site, "unrelated"] and source_code == 1011 and later_code is None
