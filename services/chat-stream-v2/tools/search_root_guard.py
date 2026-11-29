@@ -6,8 +6,17 @@ TOOLS, PREFIXES = {"find", "bfs", "grep", "ugrep", "rg"}, {"sudo", "env", "xargs
 VALUED = {"-e", "-f", "--regexp", "--file"}
 
 
+def extra_roots(home):  # optional host-local exact roots, one absolute path per line; any bad line drops the file
+    try:
+        with open(os.path.join(home, ".config", "pentacle-stream", "search-guard-roots"), encoding="utf-8") as f:
+            paths = [s for s in map(str.strip, f) if s and not s.startswith("#")]
+    except (OSError, ValueError):
+        return set()
+    return {p.rstrip("/") + t for p in paths for t in ("", "/")} - {""} if all(p.startswith("/") for p in paths) else set()
+
+
 def refused(command, home):
-    roots = {"/", "~", "~/", "$HOME", "$HOME/", "${HOME}", "${HOME}/", home, home + "/"}
+    roots = {"/", "~", "~/", "$HOME", "$HOME/", "${HOME}", "${HOME}/", home, home + "/"} | extra_roots(home)
     lexer = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
     lexer.whitespace, lexer.whitespace_split = " \t\r", True  # a newline outside quotes separates commands
     segment = []

@@ -22,6 +22,9 @@ ALLOW = ["rg foo {home}/work/x", "find . -name x", "grep x file", "mdfind -name 
          "find . -path /", "find src -newer ~", "find . -name x -exec ls / \\;", "grep -C 2 -rn {home} docs",
          "grep -rn --exclude-dir .git {home} .", "grep -m 5 -rn '$HOME' src", "grep -A 3 -r / src",
          "grep -r --exclude-dir node_modules / src", "rg -t py / src", "rg -g '*.py' / src"]
+# The optional host-local roots file: absent, two kinds of garbage (each must be ignored whole), and a good one.
+ROOTS_FILES = {"missing": None, "binary": b"\xff\xfe\x00garbage", "relative": b"# extra\nfixture-root\n{extra}\n",
+               "good": b"\n# extra\n{extra}/\n"}
 
 
 def run_guard(stdin, home):
@@ -29,17 +32,34 @@ def run_guard(stdin, home):
     return subprocess.run([sys.executable, str(GUARD)], input=stdin, env=env, text=True, capture_output=True, timeout=10)
 
 
+def make_home(tmp_path, roots_file):
+    home, extra = tmp_path / "fixture-home", tmp_path / "extra-root"
+    if roots_file is not None:
+        (home / ".config" / "pentacle-stream").mkdir(parents=True)
+        (home / ".config" / "pentacle-stream" / "search-guard-roots").write_bytes(roots_file.replace(b"{extra}", str(extra).encode()))
+    return str(home), str(extra)
+
+
 def bash_call(command):
     return json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}})
 
 
+@pytest.mark.parametrize("state", ROOTS_FILES)
 @pytest.mark.parametrize("expected,command", [(2, c) for c in REFUSE] + [(0, c) for c in ALLOW])
-def test_guard_refuses_only_whole_disk_or_home_roots(tmp_path, expected, command):
-    home = str(tmp_path / "fixture-home")
+def test_guard_refuses_only_whole_disk_or_home_roots(tmp_path, expected, command, state):
+    home, _ = make_home(tmp_path, ROOTS_FILES[state])
     result = run_guard(bash_call(command.format(home=home)), home)
     assert result.returncode == expected, (command, result.stderr)
     if expected == 2:
         assert "mdfind -name" in result.stderr and "named folder" in result.stderr
+
+
+@pytest.mark.parametrize("state", ROOTS_FILES)
+@pytest.mark.parametrize("command", ["find {extra} -name x", "rg foo {extra}/", "find {extra}/sub -name x"])
+def test_host_roots_file_adds_exact_roots_only(tmp_path, state, command):
+    home, extra = make_home(tmp_path, ROOTS_FILES[state])
+    expected = 2 if state == "good" and "/sub" not in command else 0
+    assert run_guard(bash_call(command.format(extra=extra)), home).returncode == expected, (state, command)
 
 
 @pytest.mark.parametrize("stdin", ["not json", "[]", bash_call("rg 'unterminated ~"), json.dumps({"tool_input": None})])
