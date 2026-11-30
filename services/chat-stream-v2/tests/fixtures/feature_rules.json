@@ -192,6 +192,7 @@
   "store:Store.prepare_advisor_rule_tell": "core",
   "store:Store.prepare_native_input_events": "core",
   "store:Store.project_session_events": "core",
+  "store:Store.promote_send_receipt_queued": "core",
   "store:Store.promote_tell_delivery": "core",
   "store:Store.put": "core",
   "store:Store.put_report": "core",
@@ -401,9 +402,7 @@
   "event_push -> store_usage",
   "event_push -> usage_admission",
   "ingest -> context_adapters",
-  "ingest -> error_adapters",
   "ingest -> provider_accounts",
-  "ingest -> store_capacity_retry",
   "ingest -> usage_accounting",
   "ingest -> usage_provenance",
   "launch -> provider_accounts",
@@ -618,8 +617,7 @@
    }
   ],
   "residuals": {
-   "comms.py": 3,
-   "ingest.py": 6
+   "comms.py": 3
   }
  }
 }

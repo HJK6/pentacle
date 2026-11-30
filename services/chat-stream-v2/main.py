@@ -379,7 +379,6 @@ def attach_event_push_reactions(event_push):
     """Presence activity, the routing observer, the capacity refresh and the
     pin-drift episodes follow the sink's facts; `run()` and the tests that
     assert them call this."""
-    import store_capacity_retry
     from event_push import EventPushHooks
     from pin_drift import PinDrift
 
@@ -390,15 +389,41 @@ def attach_event_push_reactions(event_push):
         if event_push.routing_integrity is not None:
             await event_push.routing_integrity.observe_claude_event(event)
 
-    async def batch_broadcast(stream_ids: list[str]) -> None:
-        if event_push.sessions is not None:
-            for sid in stream_ids:
-                await store_capacity_retry.refresh_after_broadcast(event_push.store, event_push.sessions, sid)
-
     event_push.hooks = EventPushHooks(
         on_activity_admitted=activity_admitted, on_event_appended=event_appended,
-        on_batch_broadcast=batch_broadcast, on_pin_verdict=PinDrift(event_push).record)
+        on_batch_broadcast=_refresh_capacity(event_push), on_pin_verdict=PinDrift(event_push).record)
     return event_push
+
+
+def _refresh_capacity(owner):
+    """The registry copy of capacity after a batch's frames, for event.push and ingest."""
+    import store_capacity_retry
+
+    async def batch_broadcast(stream_ids: list[str]) -> None:
+        if owner.sessions is not None:
+            for sid in stream_ids:
+                await store_capacity_retry.refresh_after_broadcast(owner.store, owner.sessions, sid)
+    return batch_broadcast
+
+
+def attach_ingest_reactions(ingest):
+    """The provenance realign, the capacity refresh and the identity incident
+    follow the pump's facts; `run()` and the tests that assert them call this."""
+    import usage_accounting
+    from error_adapters import ErrorFact
+    from ingest import IngestHooks
+
+    def span_partly_consumed(provider: str, consumed: list[dict], *, native_session_id, state: dict) -> None:
+        usage_accounting.native_provenance(provider, consumed, native_session_id=native_session_id,
+                                           state=state, proof=True)
+
+    async def identity_blocked(episode: str, reason: str):
+        fact = ErrorFact("integrity", "ingest_identity_blocked", episode, stage=reason)
+        return await ingest.alerts.error(fact) if ingest.alerts is not None else None
+
+    ingest.hooks = IngestHooks(on_span_partly_consumed=span_partly_consumed,
+                               on_batch_broadcast=_refresh_capacity(ingest), on_identity_blocked=identity_blocked)
+    return ingest
 
 
 def _spec_catalog(sessions: Sessions) -> object | None:
@@ -1369,6 +1394,12 @@ async def run(args: argparse.Namespace) -> int:
                         inventory_emitter=inventory_emitter,
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
+        attach_ingest_reactions(ingest)
+        # S2 PR 2: send and tell proof waiters read the queue map, hint the
+        # ingest task and wake on its commit signal.
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        comms.submission_proof.proof_wake = ingest.proof_wake
+        ingest.queue_map.on_unclaimed = comms.promote_queued_send
         tasks.append(asyncio.create_task(ingest.run_forever(), name="ingest"))
         log.info("ingest: every %.1fs, cap %d events/pass", icfg.interval_s, icfg.max_events_per_pass)
 

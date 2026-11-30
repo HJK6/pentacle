@@ -109,6 +109,12 @@ def main() -> int:
             # Queue chrome from tests/test_submission_predicates.py.
             sys.stdout.write(f"❯ {text}\n  ctrl+x ctrl+s to send now\n")
             _chrome()
+            # Like Claude: the enqueue record when queued, then the
+            # queued_command attachment (here at once, as before).
+            transcript.write(json.dumps({
+                "type": "queue-operation", "operation": "enqueue", "sessionId": session_id,
+                "timestamp": record["timestamp"], "content": text,
+            }) + "\n")
             queued = {**record, "type": "attachment", "attachment": {
                 "type": "queued_command", "prompt": text, "origin": {"kind": "human"},
             }}

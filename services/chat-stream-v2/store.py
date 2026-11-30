@@ -1667,6 +1667,14 @@ class _StoreReadExpired(TimeoutError):
     """An unscoped history callback expired before its writer turn."""
 
 
+#: A feature read's deadline from submit, in seconds; a caller may pass a smaller one.
+FEATURE_READ_DEADLINE_S = 5.0
+
+
+class FeatureReadTimeout(TimeoutError):
+    """A feature read passed its deadline; its caller handles it as a reader error."""
+
+
 def _materialize_history_result(result):
     if isinstance(result, sqlite3.Cursor):
         with closing(result):
@@ -1680,7 +1688,7 @@ class _StoreReader:
             summary_label="store_read_top", flush_send=False, worker=worker, window_origin=window_origin)
         self.queue = deque()
         self.thread = None
-        self.active = False
+        self.active = False  # else the running callable's name
 
 
 class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStoreMixin, WorkLaneEpisodesStoreMixin, VoiceOperationsStoreMixin, WorkIndexStoreMixin, store_attachments.AttachmentStoreMixin, _WorkLanesStoreMixin, _ExternalWorkStoreMixin, QaStoreMixin, store_usage.UsageStoreMixin, ExchangeStoreMixin, AssistantBindingStoreMixin, _RoutingStoreMixin, _SpecPersistenceMixin, _WatchWakeStoreMixin, VoiceAnswersStoreMixin):
@@ -2336,7 +2344,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return
                     reader.diag.queue_depth_max = max(reader.diag.queue_depth_max, len(reader.queue))
                     fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
-                    reader.active = True
+                    reader.active = name
                     is_closing = self._closing
                 started = time.monotonic()
                 if fut.cancelled() or (deadline is not None and started >= deadline):
@@ -2393,8 +2401,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Run an advisory main-database read and return materialized results."""
         return await self._read(self._advisory, fn, deadline=None)
 
-    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False) -> Any:
-        """Run a feature's main-database read on the feature reader; the caller waits, never busy.
+    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False,
+                           deadline_s: float | None = None) -> Any:
+        """Run a feature's main-database read on the feature reader; the caller waits up to
+        its deadline, never busy.
+
+        A feature read has a 5 s deadline from submit (`FEATURE_READ_DEADLINE_S`); `deadline_s`
+        may only shorten it. Past it the caller gets `FeatureReadTimeout` and does exactly what
+        it does on a reader error. A read still queued is dropped at dequeue; one already
+        running finishes on the reader and its result is discarded.
 
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
         lines: it runs on the history reader, when one is bound, so it cannot hold up
@@ -2405,20 +2420,44 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         results (no cursor or iterator), manages no transaction, and never waits on
         another read: a read submitted from inside the reader's callback, on its thread
         or bridged to an event loop, raises."""
+        if deadline_s is None:
+            deadline_s = FEATURE_READ_DEADLINE_S
+        elif not deadline_s <= FEATURE_READ_DEADLINE_S:
+            raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
+                             f"got {deadline_s!r}")
+        submitted = time.monotonic()
         if not self._shareable:
             raise RuntimeError("feature reads need a file-backed Store")
         reader = self._history if slow and self._history_binding is not None else self._feature
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
-        if actor is not None:
-            operation = fn
+        operation, started = fn, []
 
-            @wraps(operation)
-            def fn(conn):
+        # Always wrapped, so a timed-out caller knows whether its callback started.
+        @wraps(operation)
+        def fn(conn):
+            started.append(True)
+            if actor is not None:
                 host_transfer.require_active(conn, *actor)
-                return operation(conn)
-        return await self._read(reader, fn, deadline=None, fenced=True)
+            return operation(conn)
+        try:
+            async with asyncio.timeout(deadline_s):
+                return await self._read(reader, fn, deadline=submitted + deadline_s, fenced=True)
+        except TimeoutError:
+            if time.monotonic() < submitted + deadline_s:
+                raise
+            ran = bool(started)
+            with self._read_ready:
+                # Every timeout is counted; only the first since the reader's last hourly line logs.
+                first = sum(reader.diag.timeouts) == sum(reader.diag.timeouts_reported)
+                reader.diag.timeouts[1 if ran else 0] += 1
+                running = reader.active or "nothing"
+            if first:
+                log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
+                            store_call_diag.call_name(fn), "running" if ran else "queued",
+                            time.monotonic() - submitted, running)
+            raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""
@@ -7081,6 +7120,45 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(finish)
 
+    async def promote_send_receipt_queued(self, to_stream_id: str, request_id: str) -> dict[str, Any] | None:
+        """A late Claude `enqueue` for a still-pending send: append one
+        evidence-only landed + provider_queued row (S2 PR 2). Never delivers.
+        Only a `[send:]` header names the receipt; a no-header enqueue promotes
+        nothing."""
+        import receipt_proof as proof
+
+        target = str(to_stream_id or "").strip()
+        request = str(request_id or "").strip()
+        if not target or not request:
+            return None
+
+        def _op(conn):
+            rows = history_query(conn,
+                "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
+                "WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
+                (target, request)).fetchall()
+            if not rows:
+                return None
+            latest = rows[-1]
+            prior, conflict = proof.proved_pending_precedence(rows)
+            if (latest["state"] != "accepted" or latest["delivery"] not in proof.PENDING_DELIVERIES
+                    or latest["reason"] == "front_desk_held" or prior is not None or conflict
+                    or len({r["receipt_id"] for r in rows}) != 1):
+                return None
+            inserted = _insert_send_receipt_row(
+                conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
+                state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
+                display_text=latest["display_text"], content_kind=latest["content_kind"],
+                attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
+                reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
+                from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
+                actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+            row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
+                               (inserted["receipt_rowid"],)).fetchone()
+            return _project_send_receipt_row(conn, row)
+
+        return await self.submit(_op)
+
     async def claim_or_coalesce_send(
         self,
         *,
@@ -7577,8 +7655,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 proof = retained_proof(conn, payload)
                 if proof is None:
                     continue
+                # The echo can arrive after the send already landed (S2 PR 2
+                # proves a queued send from its enqueue first): bind the
+                # occurrence onto that landed row, never back to the anchor's
+                # pending state.
+                latest = history_query(conn,
+                    "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                    "ORDER BY rowid DESC LIMIT 1", (row["to_stream_id"], row["request_id"]),
+                    receipt_stream=row["to_stream_id"]).fetchone()
+                if (latest is not None and latest["receipt_id"] == row["receipt_id"]
+                        and latest["state"] == "landed" and latest["submission_confirmed"]):
+                    row = latest
                 meta = json.loads(row["meta_json"])
-                meta["_input_proof"].update(proof)
+                meta.setdefault("_input_proof", {}).update(proof)
                 _insert_send_receipt_row(conn, to_stream_id=row["to_stream_id"], request_id=row["request_id"],
                     receipt_id=row["receipt_id"], state=row["state"], optimistic_id=row["optimistic_id"],
                     wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],

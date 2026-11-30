@@ -117,6 +117,16 @@ def test_retry_loop_keeps_running_at_max_delay(job, pass_name, max_delay, monkey
 
     monkeypatch.setattr(job, pass_name, fail_pass)
     monkeypatch.setattr(asyncio, "sleep", record_delay)
+    if isinstance(job, Ingest):
+        real_timeout = asyncio.timeout
+
+        def record_wait(delay):
+            # Ingest waits its turn as one bounded wait on the hint event (S2 PR 2).
+            delays.append(delay)
+            if len(delays) > failures + 1:
+                pytest.fail("retry loop stopped making passes")
+            return real_timeout(0)
+        monkeypatch.setattr(asyncio, "timeout", record_wait)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(job.run_forever())
 
