@@ -147,7 +147,7 @@ class StoreCallDiag:
         self.queue_depth_max = 0
         #: Feature-read timeouts since start, [queued, running]; callers add under the Store's reader lock.
         self.timeouts = [0, 0]
-        self._timeouts_reported = (0, 0)
+        self.timeouts_reported = (0, 0)
         self._ungrouped = [0, 0.0]
         #: Per-callable totals behind `_ungrouped`, reset with it each window.
         self._ungrouped_names: dict[str, list] = {}
@@ -214,7 +214,7 @@ class StoreCallDiag:
                              "execution_ms": round(sum(t[1] for t in matching) * 1000, 3)}
         feature_groups = {group: groups.pop(group) for group, _ in FEATURE_GROUPS}
         timeouts = tuple(self.timeouts)
-        queued, running = (total - reported for total, reported in zip(timeouts, self._timeouts_reported))
+        queued, running = (total - reported for total, reported in zip(timeouts, self.timeouts_reported))
         log.info(self._summary_label + " %s", json.dumps(
             {"window_s": round(now - self._window_start, 3),
              "top": [{"name": name, "calls": calls, "execution_ms": round(total * 1000, 3)}
@@ -239,7 +239,7 @@ class StoreCallDiag:
         self.expired, self._queue_wait, self._queue_max, self._ungrouped = 0, 0.0, 0.0, [0, 0.0]
         self._ungrouped_names = {}
         self.queue_depth_max = 0
-        self._timeouts_reported = timeouts
+        self.timeouts_reported = timeouts
 
     def _hand_off(self, name: str, loop) -> None:
         # Schedule only; the worker never waits on, re-enters or networks for the alert.

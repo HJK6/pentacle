@@ -469,10 +469,8 @@ async def test_queued_feature_read_past_its_deadline_is_dropped_at_dequeue(db, m
     with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
         assert await db.read_feature(lambda conn: "next") == "next"
     assert not ran
-    warnings = timeout_warnings(caplog)
-    assert len(warnings) == 2
-    assert all(" queued " in line and "reader running " in line
-               and "stuck_fixture" in line for line in warnings)
+    [warning] = timeout_warnings(caplog)
+    assert " queued " in warning and "reader running " in warning and "stuck_fixture" in warning
     line = hourly_feature_line(caplog)
     assert (line["timeouts"], line["expired"], line["queue_depth_max"]) == ({"queued": 2, "running": 0}, 2, 2)
 
@@ -505,14 +503,31 @@ async def test_running_feature_read_past_its_deadline_is_discarded(db, monkeypat
     [warning] = timeout_warnings(caplog)
     assert " running " in warning and warning.count("slow_fixture") == 2
     assert hourly_feature_line(caplog)["timeouts"] == {"queued": 0, "running": 1}
+    # That hourly line opened a new window, so its first timeout logs again.
+    entered, release, pause = rendezvous()
+    with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.store"):
+        try:
+            with pytest.raises(store_module.FeatureReadTimeout):
+                await db.read_feature(lambda conn: pause(), deadline_s=0.05)
+        finally:
+            release.set()
+    assert len(timeout_warnings(caplog)) == 2
 
 
 async def test_feature_read_deadline_defaults_to_five_seconds_and_cannot_be_loosened(db, monkeypatch):
     assert store_module.FEATURE_READ_DEADLINE_S == 5
     assert issubclass(store_module.FeatureReadTimeout, Exception)
     assert not issubclass(store_module.FeatureReadTimeout, asyncio.CancelledError)
-    with pytest.raises(ValueError, match="feature read deadline"):
-        await db.read_feature(lambda conn: pytest.fail("loosened read ran"), deadline_s=5.01)
+    for loosened in (5.01, float("nan")):
+        with pytest.raises(ValueError, match="feature read deadline"):
+            await db.read_feature(lambda conn: pytest.fail("loosened read ran"), deadline_s=loosened)
+
+    def own_timeout(conn):
+        raise TimeoutError("fixture timeout")
+
+    with pytest.raises(TimeoutError, match="fixture timeout") as raised:
+        await db.read_feature(own_timeout)
+    assert type(raised.value) is TimeoutError
     entered, release, pause = rendezvous()
     monkeypatch.setattr(store_module, "FEATURE_READ_DEADLINE_S", 0.05)
     try:

@@ -2447,12 +2447,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         except TimeoutError:
             if time.monotonic() < submitted + deadline_s:
                 raise
+            ran = bool(started)
             with self._read_ready:
-                reader.diag.timeouts[1 if started else 0] += 1
+                # Every timeout is counted; only the first since the reader's last hourly line logs.
+                first = sum(reader.diag.timeouts) == sum(reader.diag.timeouts_reported)
+                reader.diag.timeouts[1 if ran else 0] += 1
                 running = reader.active or "nothing"
-            log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
-                        store_call_diag.call_name(fn), "running" if started else "queued",
-                        time.monotonic() - submitted, running)
+            if first:
+                log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
+                            store_call_diag.call_name(fn), "running" if ran else "queued",
+                            time.monotonic() - submitted, running)
             raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
