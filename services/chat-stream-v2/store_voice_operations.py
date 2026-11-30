@@ -412,10 +412,12 @@ class VoiceOperationsStoreMixin:
 
         return await self.submit(op)
 
-    async def outbound_rows(self):
-        """Mandate operations the finisher still owns; terminal rows are never scanned."""
-        return await self.submit(
-            lambda conn: [
+    async def outbound_rows(self, *, feature=False):
+        """Mandate operations the finisher still owns; terminal rows are never scanned.
+
+        `feature` reads them on the feature reader instead of the writer."""
+        def rows(conn):
+            return [
                 decode(r)
                 for r in conn.execute(
                     "SELECT * FROM voice_operations WHERE json_extract(data,'$.server_mandate') IS NOT NULL "
@@ -423,7 +425,7 @@ class VoiceOperationsStoreMixin:
                     "ORDER BY created_at,operation_id"
                 )
             ]
-        )
+        return await (self.read_feature(rows) if feature else self.submit(rows))
 
     async def voice_prune(self, retained, now_epoch):
         """Preserve every retained alert's source evidence, including overdue rows."""
