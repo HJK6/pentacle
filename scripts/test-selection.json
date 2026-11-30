@@ -3,6 +3,9 @@
   "module_aliases": {
     "services/chat-stream-v2/features/workflow/recurrence.py": "services/chat-stream-v2/recurrence.py"
   },
+  "service_py_always_selects": [
+    "tests/test_feature_rules.py"
+  ],
   "docs_only": [
     "README.md",
     "CHANGELOG.md",
