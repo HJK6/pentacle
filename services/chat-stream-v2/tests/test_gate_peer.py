@@ -85,13 +85,15 @@ def test_remote_failure_preserves_changed_owner(candidate, monkeypatch, tmp_path
 def test_closed_environment_discards_ambient(monkeypatch, tmp_path):
     monkeypatch.setenv("PENTACLE_UNRELATED", "secret")
     monkeypatch.setenv("TMUX", "ambient")
+    monkeypatch.setenv("PENTACLE_TEST_ACCOUNT_HOME", str(tmp_path / "account"))
     (tmp_path / "repo").mkdir()
     (tmp_path / "repo" / "scripts").symlink_to(peer.ROOT / "scripts", target_is_directory=True)
     env = peer.closed_env(tmp_path, tmp_path / "venv")
     assert "TMUX" not in env
-    assert "PENTACLE_UNRELATED" not in env
+    assert "PENTACLE_UNRELATED" not in env and "PENTACLE_TEST_ACCOUNT_HOME" not in env
     assert env["HOME"] == str(tmp_path / "home")
     assert env["TMPDIR"] == str(tmp_path / "tmp")
+    assert env["PENTACLE_GATE_WINDOW"] == "gate-peer"
 
 
 def test_worker_limit_refuses_before_ssh(candidate, monkeypatch, capsys):

@@ -5,7 +5,7 @@
 
   Do not edit or copy this template by hand: render and install it with
   ../install_daemon_service.py (see README.md in this directory). The label is the
-  one ../deploy.py restarts, so a later deploy keeps working with this unit.
+  one ../plain_release.sh restarts, so a later release keeps working with this unit.
 -->
 <plist version="1.0">
 <dict>
@@ -26,6 +26,10 @@ __PENTACLE_PROGRAM_ARGUMENTS__
          the provider CLIs, so the installer pins their directories here. -->
     <key>PATH</key>
     <string>__PENTACLE_PATH__</string>
+    <key>PENTACLE_SPAWN_RESERVATION_TTL_S</key>
+    <string>600</string>
+    <key>WORK_LANES_REFRESH_MIN_S</key>
+    <string>10</string>
   </dict>
 
   <key>RunAtLoad</key>

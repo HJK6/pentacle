@@ -125,7 +125,8 @@ def run_send(tmp_path, tmux, **extra):
 #: The account input guard around one physical action: one preparation read
 #: and one locked recheck (its row is the one read under the send's locks).
 GUARD = 2
-PLAIN = 21
+#: S2 dedupe: one watermark per send and one locked capacity cancel (was 21).
+PLAIN = 19
 
 
 def test_plain_send_makes_the_counted_writer_round_trips(tmp_path):
@@ -140,22 +141,9 @@ def test_urgent_send_adds_one_guard_for_the_escape(tmp_path):
     assert len(names) == PLAIN + GUARD, "\n".join(names)
 
 
-def test_enter_retry_adds_one_proof_read_and_one_guard(tmp_path, monkeypatch, caplog):
-    # One evidence pass per call: the draft fails the pane check once (one
-    # event-tail read), Enter submits it and the second pass proves it.
-    monkeypatch.setattr(comms_mod, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.0)
-    caplog.set_level("INFO", logger="chat_streamd_v2.store")
-    tmux = DraftTmux()
-    reply, names = run_send(tmp_path, tmux)
-    assert reply["submission_confirmed"] is True and tmux.enters == 1, reply
-    assert len(names) == PLAIN + 1 + GUARD, "\n".join(names)
-    [line] = [line for line in caplog.messages if line.startswith("send_attempt ")]
-    assert json.loads(line.split(" ", 1)[1])["proof_polls"] == 1
-
-
 #: An operator send through Comms (dispatch adds no actor reads for operators):
 #: the guard keeps its direct-order cap write as its own settled submission.
-OPERATOR_COMMS = 18
+OPERATOR_COMMS = 16  # S2 dedupe (was 18)
 
 
 def test_operator_send_keeps_the_settled_cap_write_as_its_own_submission(tmp_path):

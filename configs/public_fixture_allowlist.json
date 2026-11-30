@@ -69,7 +69,6 @@
     "services/chat-stream-v2/tests/test_context_telemetry.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_daemon_seq.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_deferred_remote_spawn.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
-    "services/chat-stream-v2/tests/test_deploy_script.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_event_push.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_event_push_pin.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",
     "services/chat-stream-v2/tests/test_failed_spawn_alert_routing.py": "Synthetic identities in routing, rendering, protocol or isolation test fixtures.",

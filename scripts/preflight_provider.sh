@@ -47,7 +47,7 @@ provider_cmd=$(resolve_provider_cmd "$provider") || {
 # which need Python >= 3.10. Bare `python3` on some macOS developer toolchains (including Xcode 3.9.6)
 # is too old and crashes the drift import. Resolve a >=3.10 interpreter instead.
 # Probe with a sanitized env: a PYTHONHOME/PYTHONPATH inherited from the caller
-# (deploy.py's gate carries the invoker's PYTHONHOME) can make an otherwise-good
+# (a gate wrapper can carry the invoker's PYTHONHOME) can make an otherwise-good
 # venv python fatal on startup ("Failed to import encodings") when its base prefix
 # differs from that PYTHONHOME, which would wrongly reject it. `env -u` strips that
 # pollution so the version probe reflects the interpreter, not the caller's env.
