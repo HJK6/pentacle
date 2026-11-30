@@ -164,7 +164,6 @@
   "store:Store.issue_remote_creation": "core",
   "store:Store.latest_close_audit": "core",
   "store:Store.lifecycle_authority_activate": "core",
-  "store:Store.lifecycle_authority_audit": "core",
   "store:Store.lifecycle_authority_audit_rows": "core",
   "store:Store.lifecycle_authority_carry_on_handoff": "core",
   "store:Store.lifecycle_authority_current": "core",
@@ -278,6 +277,7 @@
   "store_ingest_checkpoint:IngestCheckpointStoreMixin.invalidate_ingest_position": "core",
   "store_ingest_checkpoint:IngestCheckpointStoreMixin.load_ingest_position": "core",
   "store_ingest_checkpoint:IngestCheckpointStoreMixin.save_ingest_position": "core",
+  "store_lifecycle_authority:append_audit": "feature_write",
   "store_qa:QaStoreMixin._qa_spec_lookup": "feature_write",
   "store_qa:QaStoreMixin._submit_spec_commit": "feature_write",
   "store_qa:QaStoreMixin.qa_admit": "feature_write",
@@ -621,8 +621,7 @@
   "residuals": {
    "comms.py": 3,
    "event_push.py": 7,
-   "ingest.py": 6,
-   "store.py": 1
+   "ingest.py": 6
   }
  }
 }
