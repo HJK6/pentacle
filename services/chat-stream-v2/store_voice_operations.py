@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 
 DDL = """CREATE TABLE IF NOT EXISTS voice_operations (
@@ -427,15 +428,15 @@ class VoiceOperationsStoreMixin:
             ]
         return await (self.read_feature(rows) if feature else self.submit(rows))
 
-    async def voice_prune(self, retained, now_epoch):
-        """Preserve every retained alert's source evidence, including overdue rows."""
+    async def voice_prune(self, retained, now_epoch, *, probe=False):
+        """Preserve retained evidence. Probe mode only reports whether a row qualifies."""
 
         def op(conn):
-            with conn:
+            with (nullcontext() if probe else conn), closing(conn.execute(
+                "SELECT principal,operation_id,updated_at,projected_revision,data FROM voice_operations"
+            )) as rows:
                 removed = 0
-                for row in conn.execute(
-                    "SELECT principal,operation_id,updated_at,projected_revision,data FROM voice_operations"
-                ).fetchall():
+                for row in rows if probe else rows.fetchall():
                     if (row["principal"], row["operation_id"]) in retained:
                         continue
                     days = 30 if row["projected_revision"] else 7
@@ -451,13 +452,17 @@ class VoiceOperationsStoreMixin:
                     )
                     if not terminal:
                         continue
+                    if probe:
+                        return True
                     conn.execute(
                         "DELETE FROM voice_operations WHERE principal=? AND operation_id=?",
                         (row["principal"], row["operation_id"]),
                     )
                     removed += 1
-                return removed
+                return False if probe else removed
 
+        if probe:
+            return await self.read_feature(op)
         return await self.submit(op)
 
     async def voice_projected(self, principal, operation_id, revision):
