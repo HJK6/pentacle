@@ -108,6 +108,7 @@
   "spawnctl:SpawnCtl._work_link_refusal": "core",
   "store:Store._read": "core",
   "store:Store._reconcile_ingested_tell": "core",
+  "store:Store._settle_bound_sends_after_close": "core",
   "store:Store.acknowledge_remote_creation": "core",
   "store:Store.admitted_session_names_for_key": "core",
   "store:Store.all_role_sources": "core",
