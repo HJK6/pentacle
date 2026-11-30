@@ -3412,8 +3412,19 @@ def title(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"agent-orch title: connection dropped after request may have been sent: {exc}", file=sys.stderr)
         return 65
-    print(json.dumps(response, separators=(",", ":")))
-    return 0 if response.get("type") == "rename.ok" else 1
+    success = response.get("type") == "rename.ok"
+    if success:
+        session = response.get("session")
+        if not isinstance(session, dict):
+            session = {}
+        public_response = {
+            "type": "rename.ok",
+            "session": {"stream_id": session.get("stream_id"), "display_name": session.get("display_name")},
+        }
+    else:
+        public_response = {key: response[key] for key in ("type", "error_code", "error") if key in response}
+    print(json.dumps(public_response, separators=(",", ":")))
+    return 0 if success else 1
 
 
 def role_set(args: argparse.Namespace) -> int:

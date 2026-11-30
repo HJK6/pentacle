@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from argparse import Namespace
 
+import pytest
+
 from agent_orch import cli
 from agent_orch.config import Config
 
@@ -104,4 +106,50 @@ def test_title_requires_resolved_valid_self_stream_id(monkeypatch, capsys, tmp_p
 
     captured = capsys.readouterr()
     assert "stream_id_unknown" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("reply", "exit_code"),
+    [
+        ({"type": "rename.ok"}, 0),
+        ({"type": "rename.error", "error_code": "rename_failed", "error": "Rename failed"}, 1),
+        ({"type": "rename.error"}, 1),
+    ],
+)
+def test_title_prints_only_public_response_fields(monkeypatch, capsys, tmp_path, reply, exit_code):
+    public_session = {"stream_id": "fixture:example", "display_name": "Example Title"}
+    private_fields = {
+        "token_hash": "synthetic-token-hash",
+        "account_binding": {
+            "home": "synthetic-home",
+            "provider_id": "synthetic-provider",
+            "pool_id": "synthetic-pool",
+            "executable_sha256": "synthetic-executable-hash",
+        },
+        "transcript": {"jsonl_path": "synthetic-transcript-path"},
+    }
+
+    async def fake_rename_once(*_args, **_kwargs):
+        return {
+            **reply,
+            "session": {**public_session, **private_fields},
+            "request_id": "synthetic-request",
+        }
+
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", public_session["stream_id"])
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "fixture", tmp_path))
+    monkeypatch.setattr(cli, "rename_once", fake_rename_once)
+
+    assert cli.main(["title", public_session["display_name"]]) == exit_code
+
+    stdout = capsys.readouterr().out
+    private_keys = (
+        private_fields.keys()
+        | private_fields["account_binding"].keys()
+        | private_fields["transcript"].keys()
+    )
+    assert not sorted(field for field in private_keys if f'"{field}"' in stdout)
+    output = json.loads(stdout)
+    expected = {**reply, "session": public_session} if exit_code == 0 else reply
+    assert output == expected
 
