@@ -398,7 +398,6 @@
   "comms -> store_host_transfer",
   "comms -> store_lifecycle_authority",
   "event_push -> machine_stats",
-  "event_push -> store_capacity_retry",
   "event_push -> store_usage",
   "event_push -> usage_admission",
   "ingest -> context_adapters",
@@ -620,7 +619,6 @@
   ],
   "residuals": {
    "comms.py": 3,
-   "event_push.py": 7,
    "ingest.py": 6
   }
  }
