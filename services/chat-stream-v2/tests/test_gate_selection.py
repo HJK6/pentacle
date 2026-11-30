@@ -75,7 +75,39 @@ def test_selected_empty_shard_passes_through_gate(tmp_path):
     assert empty == 1
 
 
+PIN, HELPED = 'tests/fixtures/pin.json', 'tests/fixtures/helped.txt'
+
+
+@pytest.mark.parametrize('changed, expected', [
+    ([PIN], ['tests/test_pin.py']),
+    ([HELPED], ['tests/test_helped.py']),
+    ([PIN, 'leaf.py'], ['tests/test_leaf.py', 'tests/test_pin.py']),
+])
+def test_test_data_file_adds_tests_that_name_it(tmp_path, changed, expected):
+    prefix = 'services/chat-stream-v2/'
+    service = tmp_path / prefix
+    (service / 'tests/fixtures').mkdir(parents=True)
+    (service / 'leaf.py').write_text('VALUE = 1\n')
+    (service / 'tests/helper.py').write_text('NAME = "helped.txt"\n')
+    (service / 'tests/test_pin.py').write_text('PIN = "fixtures/pin.json"\n')
+    (service / 'tests/test_helped.py').write_text('import helper\n')
+    (service / 'tests/test_leaf.py').write_text('import leaf\n')
+    assert resolve(tmp_path, [prefix + path for path in changed]) == (expected, [])
+
+
+@pytest.mark.parametrize('fixture, test', [
+    ('feature_rules.json', 'tests/test_feature_rules.py'),
+    ('h2_capabilities/process_rows.txt', 'tests/test_capabilities.py'),
+])
+def test_real_pinned_fixture_selects_its_test(fixture, test):
+    repo = Path(__file__).resolve().parents[3]
+    selected, _ = resolve(repo, ['services/chat-stream-v2/tests/fixtures/' + fixture])
+    assert test in selected
+
+
 FIXTURE = 'services/chat-stream-v2/tests/test_shard_fixture.py'
+# Built in pieces so no module here names it by basename.
+UNNAMED = 'services/chat-stream-v2/tests/fixtures/' + '.'.join(['unnamed', 'json'])
 
 
 @pytest.mark.parametrize('changes, full', [
@@ -83,6 +115,7 @@ FIXTURE = 'services/chat-stream-v2/tests/test_shard_fixture.py'
     ({'scripts/gate_env.py': '\n', FIXTURE: 'def test_only(): pass\n'}, 'harness change scripts/gate_env.py'),
     ({FIXTURE: 'def test_only(): pass\n'}, None),
     ({FIXTURE: 'def test_only(): pass\n', 'notes.md': '# notes\n'}, None),
+    ({FIXTURE: 'def test_only(): pass\n', UNNAMED: '{}\n'}, f'harness change {UNNAMED}'),
 ])
 def test_empty_or_harness_stack_runs_full_unit_tier(tmp_path, changes, full):
     import os
