@@ -375,6 +375,32 @@ def _local_machine_for_spawn(args: argparse.Namespace, configured_machines: tupl
     )
 
 
+def attach_event_push_reactions(event_push):
+    """Presence activity, the routing observer, the capacity refresh and the
+    pin-drift episodes follow the sink's facts; `run()` and the tests that
+    assert them call this."""
+    import store_capacity_retry
+    from event_push import EventPushHooks
+    from pin_drift import PinDrift
+
+    def activity_admitted(stream_id: str, *, generation: str, now_ms: int) -> None:
+        event_push.presence.record_admitted_activity(stream_id, generation=generation, now_ms=now_ms)
+
+    async def event_appended(event: dict) -> None:
+        if event_push.routing_integrity is not None:
+            await event_push.routing_integrity.observe_claude_event(event)
+
+    async def batch_broadcast(stream_ids: list[str]) -> None:
+        if event_push.sessions is not None:
+            for sid in stream_ids:
+                await store_capacity_retry.refresh_after_broadcast(event_push.store, event_push.sessions, sid)
+
+    event_push.hooks = EventPushHooks(
+        on_activity_admitted=activity_admitted, on_event_appended=event_appended,
+        on_batch_broadcast=batch_broadcast, on_pin_verdict=PinDrift(event_push).record)
+    return event_push
+
+
 def _spec_catalog(sessions: Sessions) -> object | None:
     """Build the shared memory catalog without importing the v1 service tree."""
     services_root = Path(__file__).resolve().parents[1]
@@ -1035,6 +1061,7 @@ async def run(args: argparse.Namespace) -> int:
         host_stats_handler=server.merge_host_stats,
         provenance=provenance_sink,
     )
+    attach_event_push_reactions(event_push)
     server.handlers.update(event_push.wire_handlers())
     from watch_wake import WatchWake, run_reconcile_callbacks
     watch_wake = WatchWake(

@@ -321,12 +321,13 @@ async def test_A1_reconciler_dead_awaits_sink():
 @pytest.mark.asyncio
 async def test_A1_pin_detector_awaits_sink():
     from event_push import EventPush
+    from main import attach_event_push_reactions
     from store import Store
     store = Store(':memory:'); store.start()
     alerts, recorder = gated_alerts()
     try:
         await store.put('event_push.target_sha', 'a'*40)
-        event_push = EventPush(store, AsyncMock(), alerts, recent_limit=20, daemon_sha='b'*40)
+        event_push = attach_event_push_reactions(EventPush(store, AsyncMock(), alerts, recent_limit=20, daemon_sha='b'*40))
         result, fact = await asserted_await(event_push._version_verdict('fixture-peer', 'c'*40), recorder, 'pin_drift')
         assert result['status'] == 'update_required'
         assert fact.episode_id.startswith('pin_drift:' + hashlib.sha256(b'fixture-peer').hexdigest()[:16] + ':')
