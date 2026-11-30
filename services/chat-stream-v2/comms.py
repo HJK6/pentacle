@@ -1690,13 +1690,13 @@ class Comms:
         if local_transcript and not durable_proof:
             # Tells that wait in _submission_evidence take the send path and
             # bound; durable_proof tells keep submission_proof.wait.
-            async def paste() -> None:
+            async def paste(on_enter: Callable[[float], None]) -> None:
                 if preserve_newlines:
                     if urgent:
                         await tmux.run("send-keys", "-t", f"={name}:", "Escape")
-                    await tmux.paste(name, body, preserve_newlines=True)
+                    await tmux.paste(name, body, preserve_newlines=True, on_enter=on_enter)
                 else:
-                    await tmux.paste(name, body)
+                    await tmux.paste(name, body, on_enter=on_enter)
 
             confirmed, _pasted, _queued = await self._transcript_submit(
                 stream_id, body, started, paste,
@@ -1790,7 +1790,7 @@ class Comms:
 
     async def _transcript_submit(
         self, stream_id: str, body: str, started: float | None,
-        paste: Callable[[], Awaitable[Any]], guard: Any,
+        paste: Callable[[Callable[[float], None]], Awaitable[Any]], guard: Any,
         evidence: Callable[["_TranscriptProof"], Awaitable[bool]], *, before_paste: Any = None,
     ) -> tuple[bool, Any, bool]:
         """One Claude or Codex submission proven from the transcript (S2 PR 2).
@@ -1803,6 +1803,10 @@ class Comms:
         bound and the post-Enter floor. Returns (confirmed, paste result, queued)."""
         proof = _TranscriptProof(
             deadline=(time.monotonic() if started is None else started) + TRANSCRIPT_PROOF_BOUND_S)
+
+        def record_enter(entered_at: float) -> None:
+            proof.deadline = max(proof.deadline, entered_at + TRANSCRIPT_PROOF_POST_ENTER_FLOOR_S)
+
         queue_map, ingest = (self.queue_map if stream_id else None), self.ingest
         if queue_map is not None:
             queue_map.watch(stream_id, body)
@@ -1812,10 +1816,7 @@ class Comms:
                     await before_paste()
                 if queue_map is not None:
                     proof.snapshot = queue_map.snapshot(stream_id)
-                pasted = await paste()
-                proof.deadline = max(
-                    proof.deadline, time.monotonic() + TRANSCRIPT_PROOF_POST_ENTER_FLOOR_S,
-                )
+                pasted = await paste(record_enter)
             row = self.sessions.get(stream_id)
             if ingest is not None and isinstance(row, dict) and self._ingest_reads(stream_id):
                 key = (stream_id, ingest.generation_of(row))
@@ -2186,7 +2187,7 @@ class Comms:
         if local_transcript:
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
-                lambda: measure("paste_ms", tmux.paste, name, plan.wire_text),
+                lambda on_enter: measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter),
                 self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"),
                 lambda proof: measure("proof_poll_ms", self._submission_evidence, tmux, name, plan.wire_text,
                                       provider, stream_id=target, watermark=watermark, transcript=proof))
