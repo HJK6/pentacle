@@ -195,7 +195,7 @@ def test_pin_move_orders_with_physical_input_and_refuses_the_next_old_input():
     asyncio.run(run())
 
 
-def test_real_send_evidence_wait_allows_other_send_and_pin_move_but_refuses_enter_retry(tmp_path):
+def test_real_send_evidence_wait_allows_other_send_and_pin_move_without_enter_retry(tmp_path):
     from comms import Comms
     from spawnctl import SpawnCtl
     from test_send_semantics import FakeTmux
@@ -225,7 +225,7 @@ def test_real_send_evidence_wait_allows_other_send_and_pin_move_but_refuses_ente
                 "operation_id":"move-during-send-evidence","reason":"fixture","_auth_context":AUTH}),1)
             release.set();result=await task
             assert result["action_committed"] and result["confirmation_pending"]
-            assert result["reason"]=="enter_failed"
+            assert result["reason"]=="submit_unconfirmed"  # S2: no Enter-only retry
             assert tmux.enters==0 and tmux.pastes==["primary marker","spare marker"]
         finally:
             release.set()
