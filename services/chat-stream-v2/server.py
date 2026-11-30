@@ -784,6 +784,10 @@ def _is_send_frame(raw: Any) -> bool:
     return isinstance(msg, dict) and str(msg.get("type") or "") in _INPUT_VERBS
 
 
+def _send_request_hash(request_id: Any) -> str | None:
+    return hashlib.sha256(str(request_id).encode(errors="surrogatepass")).hexdigest()[:16] if request_id else None
+
+
 class Server:
     """The accept loop and the single generic dispatch table."""
 
@@ -1879,6 +1883,16 @@ class Server:
                 request = request if isinstance(request, dict) else {}
                 verb = request.get("type")
                 is_hello = verb == "hello"
+                send_ingress = None
+                if verb == "send":
+                    operator_at_ingress = self._operator_authenticated(websocket)
+                    # A pipelined send can lose credit before hello establishes its authority.
+                    if operator_at_ingress or (hello_barrier is not None and not hello_barrier.done()):
+                        send_ingress = (started, operator_at_ingress)
+                        send_counter.emit("send_outer_ingress", {
+                            "request_hash": _send_request_hash(request.get("request_id")),
+                            "attribution": "operator" if operator_at_ingress else "unknown",
+                        })
                 principal = self._admission_principal(websocket)
                 durable = _is_send_frame(raw)
                 pool = "durable" if durable else "ordinary"
@@ -1903,7 +1917,7 @@ class Server:
                 received_token = _HELLO_RECEIVED_AT.set((websocket, received_at) if is_hello else None)
                 try:
                     task = asyncio.create_task(self._serve_after_hello(
-                        websocket, raw, hello_barrier, credit, started if verb == "send" else None))
+                        websocket, raw, hello_barrier, credit, send_ingress))
                 finally:
                     _HELLO_RECEIVED_AT.reset(received_token)
                 task.add_done_callback(credit.release)
@@ -1942,7 +1956,7 @@ class Server:
                 await self.blobs.abort_connection(websocket)
 
     async def _serve_after_hello(self, websocket: Any, raw: Any, barrier: asyncio.Task | None,
-                                 credit: _RequestCredit, send_started: float | None = None) -> None:
+                                 credit: _RequestCredit, send_ingress: tuple[float, bool] | None = None) -> None:
         # CLI callers may send the RPC immediately after hello. Authenticate
         # that hello first, without serializing long-running ordinary RPCs.
         if barrier is not None:
@@ -1965,13 +1979,13 @@ class Server:
                     request = None
                 self._refuse_request(websocket, request if isinstance(request, dict) else {})
                 return
-        if send_started is None:
+        if send_ingress is None:
             await self._serve(websocket, raw)
         else:
-            await self._serve(websocket, raw, send_started=send_started)
+            await self._serve(websocket, raw, send_ingress=send_ingress)
 
-    async def _serve(self, websocket: Any, raw: Any, *, send_started: float | None = None) -> None:
-        """Write replies. Outer timing ends at the daemon write. Client receipt is unmeasured."""
+    async def _serve(self, websocket: Any, raw: Any, *, send_ingress: tuple[float, bool] | None = None) -> None:
+        """Only a completed daemon write under 1 s counts as timely. Client receipt is unmeasured."""
         # Reply frames write straight to their originating socket. A handler may
         # return an async iterator to STREAM frames (blob fetch: 1 MiB slices
         # read + encoded off-loop, one at a time, so the loop never holds the
@@ -2007,21 +2021,26 @@ class Server:
                 await self._send_direct(websocket, result, request_type="hello", request_id=request.get("request_id"))
             return
         request_id = request.get("request_id") if isinstance(request, dict) else None
-        if send_started is not None and not self._operator_authenticated(websocket):
+        send_started, operator_at_ingress = send_ingress or (None, False)
+        if send_started is not None and not (operator_at_ingress or self._operator_authenticated(websocket)):
             send_started = None
         result = await self._dispatch(raw, websocket=websocket)
         await asyncio.sleep(0)
-        sent = await self._send_direct(
-            websocket, result,
-            interleave_history=isinstance(request, dict) and request.get("type") == "request_stream_events",
-            request_type=request.get("type") if isinstance(request, dict) else None,
-            request_id=request_id,
-        )
-        if sent and send_started is not None and request_id:
-            send_counter.emit("send_outer_reply", {
-                "elapsed_ms": round((_monotonic() - send_started) * 1000, 3),
-                "request_hash": hashlib.sha256(str(request_id).encode(errors="surrogatepass")).hexdigest()[:16],
-            })
+        sent = False
+        try:
+            sent = await self._send_direct(
+                websocket, result,
+                interleave_history=isinstance(request, dict) and request.get("type") == "request_stream_events",
+                request_type=request.get("type") if isinstance(request, dict) else None,
+                request_id=request_id,
+            )
+        finally:
+            if send_started is not None and request_id:
+                send_counter.emit("send_outer_reply", {
+                    "elapsed_ms": round((_monotonic() - send_started) * 1000, 3),
+                    "request_hash": _send_request_hash(request_id),
+                    "written": sent,
+                })
         if isinstance(request, dict) and request.get("type") in {
             "notification.resolve", "notification.resolve_by_dedup", "prompt.answer",
             "voice_answer.answer",
