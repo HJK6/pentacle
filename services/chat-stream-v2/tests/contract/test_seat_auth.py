@@ -1,6 +1,7 @@
 """Seat tokens and authenticated peer delivery on the public socket."""
 
 from tests.contract.harness import unique
+from tests.soak.restart_matrix import LOCAL_HOST
 
 
 def test_c10_retired_seat_is_fenced(chat):
@@ -46,11 +47,25 @@ def test_c10_retired_seat_is_fenced(chat):
 
 def test_c11_authenticated_tell_is_deduplicated(chat):
     """C11: services/agent-orch/README.md tell contract; comms.py:556-619; claude_jsonl_norm.py:369-384."""
+    recipient_name = unique("recipient")
+    baseline = "Review the scope before replying."
+    memory = chat.daemon.root / "memory"
+    (memory / "agents").mkdir(parents=True)
+    (memory / "agents/assistant_authority_baseline.md").write_text(baseline, encoding="utf-8")
+    chat.daemon.extra_env.update({
+        "AGENT_ORCH_MEMORY_REPO": str(memory),
+        "PENTACLE_ASSISTANT_GUIDELINES_ENABLED": "1",
+        "PENTACLE_ASSISTANT_COMPOSITE_ENABLED": "1",
+        "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": f"{LOCAL_HOST}:assistant",
+        "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": f"{LOCAL_HOST}:desk",
+        "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": "fixture-generation",
+        "PENTACLE_ASSISTANT_AUTHORITY_STREAM_ID": f"{LOCAL_HOST}:{recipient_name}",
+    })
     chat.start()
     client = chat.client()
     client.subscribe()
     sender = chat.spawn(client, unique("sender"))
-    recipient = chat.spawn(client, unique("recipient"))
+    recipient = chat.spawn(client, recipient_name, parent_stream_id=sender.stream_id)
     tell_id, text = unique("tell"), unique("peer-turn")
     fields = {"tell_id": tell_id, "text": text, "from_stream_id": sender.stream_id,
               "stream_token": chat.token(sender), "to_stream_id": recipient.stream_id}
@@ -59,12 +74,23 @@ def test_c11_authenticated_tell_is_deduplicated(chat):
     assert (sent["type"], sent["tell_id"], sent["to_stream_id"]) == (
         "tell.ok", tell_id, recipient.stream_id,
     ), sent
+    thread = client.call("thread.read", parent_stream_id=sender.stream_id,
+                         child_stream_id=recipient.stream_id, stream_token=fields["stream_token"])
+    assert thread["type"] == "thread.read.ok", thread
+    assert [(row["row_id"], row["text"]) for row in thread["rows"]] == [(f"tell:{tell_id}", text)], (
+        "startup must retain the exchange for the delivered tell", thread,
+    )
+    guidelines = chat.inspect(client, recipient.stream_id, event_tail=0)["assistant_guidelines"]
+    assert guidelines["seat"] == "advisor" and guidelines["matches_current"], guidelines
     event = client.event(recipient.stream_id, start=start, match=lambda event: event["kind"] == "TELL",
                          description="authenticated TELL")
     assert (event["raw"]["sender"], event["raw"]["tell_id"], event["raw"]["peer_payload"],
             event["text"]) == (sender.stream_id, tell_id, text, text), event
     inputs = chat.inputs(recipient)
-    assert len(inputs) == 1 and tell_id in inputs[0]["text"] and inputs[0]["text"].endswith("\n" + text)
+    assert len(inputs) == 2, "startup must deliver one advisor baseline before the tell"
+    baseline_input, tell_input = (entry["text"] for entry in inputs)
+    assert baseline_input.startswith("[role baseline: assistant_authority]\n") and baseline_input.endswith(baseline)
+    assert tell_id in tell_input and tell_input.endswith("\n" + text)
     duplicate = client.call("tell", **fields)
     assert duplicate["type"] == "tell.ok" and duplicate.get("duplicate") is True, (
         "C11 identical tell was not recognized as a duplicate", duplicate,

@@ -1,6 +1,7 @@
 """The pane input and delivery row keep their original ordering when wired."""
 
 import asyncio
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -67,7 +68,8 @@ def test_comms_records_the_baseline_under_the_pane_lock_before_the_request(statu
     asyncio.run(run())
 
 
-def test_comms_writes_exchange_in_the_same_tell_delivery_row(monkeypatch):
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+def test_comms_writes_exchange_in_the_same_tell_delivery_row(monkeypatch, prepared):
     async def run():
         attach = main.attach_comms_reactions
         comms, store, sessions = _comms(RecordingClaude())
@@ -78,26 +80,53 @@ def test_comms_writes_exchange_in_the_same_tell_delivery_row(monkeypatch):
             await sessions.open(HOST, NAME, parent_stream_id=parent, provider="claude")
             binding = await store.exchange_binding(parent, STREAM_ID)
             assert binding
+            calls = []
             writes = []
+            exchange_fields = comms.hooks.tell_delivery_fields
             put = store.put_tell_delivery
+            promote = store.promote_tell_delivery
+
+            def exchange(binding, tell_id, body, enqueued_at):
+                calls.append(("exchange", tell_id))
+                return exchange_fields(binding, tell_id, body, enqueued_at)
 
             async def put_delivery(tell_id, envelope):
-                writes.append((tell_id, dict(envelope["delivery"])))
+                calls.append(("put", tell_id))
+                writes.append((tell_id, deepcopy(envelope["delivery"])))
                 return await put(tell_id, envelope)
 
-            async def deliver(msg, route, body, **kwargs):
-                assert body.endswith("\nrequest")
-                return (True, 1, "claude", False, EventProof("proven", STREAM_ID, 0),
-                        EventWatermark(STREAM_ID, 0, "reachable"), None)
+            async def promote_delivery(tell_id, digest, **kwargs):
+                envelope = kwargs.get("prepared_result")
+                if envelope is not None:
+                    calls.append(("finalize", tell_id))
+                    writes.append((tell_id, deepcopy(envelope["delivery"])))
+                return await promote(tell_id, digest, **kwargs)
 
+            async def deliver(msg, route, body, *, before_paste, **kwargs):
+                assert body.endswith("\nrequest")
+                watermark = EventWatermark(STREAM_ID, 0, "reachable")
+                if prepared:
+                    await before_paste(watermark)
+                return True, 1, "claude", False, EventProof("proven", STREAM_ID, 0), watermark, None
+
+            monkeypatch.setattr(comms.hooks, "tell_delivery_fields", exchange)
             monkeypatch.setattr(store, "put_tell_delivery", put_delivery)
+            monkeypatch.setattr(store, "promote_tell_delivery", promote_delivery)
             monkeypatch.setattr(comms, "_attempt_delivery", deliver)
             request = {"stream_id": STREAM_ID, "from_stream_id": parent,
                        "_auth_context": {**PEER_AUTH, "stream_id": parent},
                        "message": "request", "tell_id": "exchange-tell"}
             first = await comms.tell(request)
+            tell_id = request["tell_id"]
+            expected = ([("put", tell_id), ("exchange", tell_id), ("finalize", tell_id)] if prepared
+                        else [("exchange", tell_id), ("put", tell_id)])
+            assert calls == expected, "exchange must run once before the final row write"
             replay = await comms.tell(request)
             assert replay["duplicate"] and replay["ledger_row_id"] == first["ledger_row_id"]
+            assert calls == expected, "replay must leave the exchange and write sequence unchanged"
+            if prepared:
+                _, preparation = writes.pop(0)
+                assert "exchange" not in preparation
             [(tell_id, delivery)] = writes
             assert tell_id == request["tell_id"]
             assert delivery["exchange"] == {**binding, "kind": "tell", "ref_id": tell_id,
