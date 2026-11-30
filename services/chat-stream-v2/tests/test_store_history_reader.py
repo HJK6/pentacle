@@ -14,6 +14,7 @@ import pytest
 import retention
 import store_call_diag
 import store_host_transfer
+from main import slow_call_reaction
 from store import Store, StoreReadBusy
 from test_receipt_route_retention import TARGET, append, archive_path, combined, hot_count, move
 from test_store_reader import db, put, rendezvous, value
@@ -149,7 +150,7 @@ async def test_reader_wait_and_execution_charged_once(db, monkeypatch, caplog):
         facts.append(fact)
         alerted.set()
 
-    db.history_read_diag.alert = alert
+    db.history_read_diag.on_slow_call = slow_call_reaction(alert)
 
     def held(conn):
         pause()
