@@ -1,7 +1,6 @@
 """Finite continuation of proven Codex capacity stops on the existing reconcile pass."""
 from __future__ import annotations
 
-import asyncio
 from contextlib import asynccontextmanager
 import hashlib
 import json
@@ -23,7 +22,7 @@ class CapacityRetry:
         self.store, self.sessions, self.comms, self.hosts = store, sessions, comms, hosts
         self.outbound, self.clock, self.probe = outbound, clock, probe or self._native_probe
         self.token = object()
-        self._tick_lock = asyncio.Lock()
+        self._tick_running = False
         comms.capacity_retry = self
         if outbound is not None:
             outbound.register_kind("codex_capacity_exhausted", guard=self.notice_guard,
@@ -248,12 +247,20 @@ class CapacityRetry:
         await self._transaction(reserve)
 
     async def tick(self):
-        async with self._tick_lock:
+        # The reconciler is the only production caller. Coalesce any overlapping sweep.
+        if self._tick_running:
+            return
+        self._tick_running = True
+        try:
             for row in self.sessions.list_open():
                 if row.get("provider") != "codex":
                     continue
                 sid = row["stream_id"]
-                state = await self.store.submit(lambda conn: policy.load(conn, sid))
+
+                def discover(conn, sid=sid):
+                    return policy.load(conn, sid)
+
+                state = await self.store.read_feature(discover)
                 if not state or state["generation"] != row.get("session_generation"):
                     continue
                 if state["state"] == "waiting" and self.clock() >= state["next_retry_at"]:
@@ -284,6 +291,8 @@ class CapacityRetry:
                             recipient_stream_id=parent, source_stream_id=sid, tell_id=notice,
                             episode_id=state["episode_id"], body=f"{sid}: capacity continuation exhausted (3/3); manual action needed.")
                 await self.refresh(sid)
+        finally:
+            self._tick_running = False
 
     async def _uncertain(self, sid, attempt):
         def change(conn):

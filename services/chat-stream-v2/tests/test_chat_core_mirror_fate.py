@@ -16,7 +16,7 @@ from ingest import _StreamIngest, append_ingested_event, broadcast_assistant_mir
 from store_host_transfer import TransferError
 from main import assemble_server, assemble_sessions
 from mirror_fixtures import _file_db_dir, file_db, mirror_fate_agreement  # noqa: F401
-from store import ENTRY_DROPPED, STREAM_TOKEN_HASH_VERSION, Store
+from store import ENTRY_DROPPED, STREAM_TOKEN_HASH_VERSION, FeatureReadTimeout, Store
 from assistant_composite import AssistantComposite
 from test_assistant_prose_mirror import (ASSISTANT, ROOT, _config, _operator_trigger, _set_durable_binding,
                                          _source_event)
@@ -213,6 +213,38 @@ def test_a_failed_fetch_closes_the_source_and_the_composite():
                 await _append_root(store, broadcast, "A proactive milestone", "fetch-fails")
             [closed] = [frame for frame in frames if frame["type"] == "chat.broadcast_failed"]
             assert set(closed["stream_ids"]) == {ROOT, ASSISTANT}
+            await composite.stop()
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["known_timeout", "unknown_timeout"])
+def test_a_mirror_read_timeout_reports_the_streams_it_knows(known):
+    async def go():
+        store, composite = await _bound()
+        try:
+            frames, broadcast = _frames()
+
+            if not known:
+                _fated(store, lambda sequences: sequences, lambda _: [])
+            reads = []
+
+            async def failing(fn, **kwargs):
+                reads.append(fn.__qualname__)
+                raise FeatureReadTimeout("feature reader failed")
+
+            store.read_feature = failing
+            with pytest.raises(FeatureReadTimeout):
+                await _append_root(store, broadcast, "A proactive milestone", "fetch-fails")
+            [closed] = [frame for frame in frames if frame["type"] == "chat.broadcast_failed"]
+            if known:
+                assert reads == ["Store.assistant_mirror_event.<locals>._op"]
+                assert set(closed["stream_ids"]) == {ROOT, ASSISTANT}
+            else:
+                assert reads == ["Store.assistant_mirror_event_for_source.<locals>._op"] * 2
+                assert closed["stream_ids"] == [ROOT]
+            assert [stream for stream, _ in _chat(frames)] == [ROOT]
             await composite.stop()
         finally:
             store.stop()

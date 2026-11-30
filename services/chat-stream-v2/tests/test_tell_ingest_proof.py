@@ -6,6 +6,7 @@ import pytest
 
 import comms as comms_module
 from codex_rollout_norm import normalize_codex_rollout_record
+from main import attach_comms_reactions
 from provider_cli_initial import input_obligations
 from test_tell_late_proof_controls import setup
 
@@ -108,6 +109,7 @@ def test_early_native_proof_preserves_final_delivery_metadata(monkeypatch, ingre
                 return await promote(*args, **kwargs)
             store.promote_tell_delivery = before_finalize
         try:
+            attach_comms_reactions(comms)
             reply = await comms.tell(request)
             saved = await store.get_tell_delivery(request["tell_id"])
             delivery = saved["delivery"]

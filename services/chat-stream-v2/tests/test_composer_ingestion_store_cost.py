@@ -250,7 +250,7 @@ def test_scope_uses_one_lineage_select_without_hydration(tmp_path, monkeypatch, 
             # The oracle uses the unchanged real full-read API. The cost call below
             # restores the real narrow method; no Store result is substituted there.
             with monkeypatch.context() as oracle:
-                async def full_read():
+                async def full_read(*, reader: bool = False):
                     return await store.list_sessions(status=None)
                 oracle.setattr(store, "list_session_lineage", full_read, raising=False)
                 expected = await call()

@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from store import StoreReadBusy
+from store import FeatureReadTimeout, StoreReadBusy
 from test_work_lanes import _actual_work_fixture, _lane_activity, _pause_actual, run, seed_legacy_done
 from test_work_lane_completion import RecordingSink, build_lane, completed_alerts, reconcile, refresh, scanner, write_item
 
@@ -24,10 +24,10 @@ def recorded(store):
     return lambda: sum("reconcile_lane_lifecycle" in name for name in names)
 
 
-async def writer_only(store):
+async def writer_only(store, error=sqlite3.OperationalError):
     """The same pass with the reader unavailable, so the writer transaction decides."""
     async def unavailable(fn, **kwargs):
-        raise sqlite3.OperationalError("reader unavailable")
+        raise error("reader unavailable")
     store.read_feature = unavailable
     try:
         return await store.reconcile_lane_lifecycle()
@@ -100,7 +100,8 @@ def test_gate_no_matches_a_writer_pass_and_transitions_match_the_writer(tmp_path
     assert gated_rows == writer_rows
 
 
-def test_idle_passes_take_no_writer_turn_and_a_reader_error_runs_the_writer(tmp_path):
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, FeatureReadTimeout])
+def test_idle_passes_take_no_writer_turn_and_a_reader_error_runs_the_writer(tmp_path, error):
     async def body(env):
         await build_lane(env, tmp_path / "memory", key="stream:idle", goal="i", items=[("i1", "in_progress")])
         env.store.lane_presence_reader = lambda: []
@@ -109,7 +110,7 @@ def test_idle_passes_take_no_writer_turn_and_a_reader_error_runs_the_writer(tmp_
             assert await env.store.reconcile_lane_lifecycle() == EMPTY
         await env.store.reconcile_work_lane_episodes(None)  # episodes still run on the writer
         assert writes() == 0
-        assert await writer_only(env.store) == EMPTY
+        assert await writer_only(env.store, error) == EMPTY
         assert writes() == 1
     run(body, str(tmp_path / "idle.db"))
 

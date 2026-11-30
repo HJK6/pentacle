@@ -1878,11 +1878,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # (stream_id, session_created_at) -> the stream's other event lifecycles;
         # read and written only on the store thread.
         self._other_event_lifecycles: dict[tuple[str, str], tuple[str, ...]] = {}
-        # (version, rows) cache for list_session_lineage; read and written only on
-        # the store thread. `version` is the trigger-maintained _lineage_cache_version
-        # row, so the cache is reused only while no lineage-relevant session or
-        # generation mutation has happened.
-        self._lineage_cache: tuple[int, list[dict[str, Any]]] | None = None
         # The version table + triggers are created on the first lineage read,
         # not at init (only question/asset scope read lineage), so most Stores
         # never pay the DDL. Store-thread only.
@@ -2067,13 +2062,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     def _run(self) -> None:
         conn = None
-        # A fresh connection (first start, or a stop()/start() restart on a
-        # :memory: or re-created DB) has no lineage version table yet, and any
-        # cache from a previous connection is stale. Re-arm lazy creation and
-        # drop the cache so the first lineage read on this connection rebuilds
-        # the table+triggers and re-scans, exactly as init did before.
+        # A restarted Store checks the lazy schema on its new connection.
         self._lineage_ddl_ready = False
-        self._lineage_cache = None
         try:
             # Escape the literal store filename while enabling no-create URI
             # ATTACH for configured retention archives. Memory stores stay local.
@@ -4358,7 +4348,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
-    async def list_session_lineage(self) -> list[dict[str, Any]]:
+    async def list_session_lineage(self, *, reader: bool = False) -> list[dict[str, Any]]:
         """Ownership fields for every retained session, including closed rows.
 
         Scope walks do not need session JSON, usage or report hydration. Keep
@@ -4370,7 +4360,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         an unchanged version serves the cached rows instead of re-scanning every
         session. Rows and order are identical to the direct query.
         """
-        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        def initialize(conn: sqlite3.Connection) -> None:
             if not self._lineage_ddl_ready:
                 # Create the version table and its triggers on the first lineage
                 # read rather than at every Store init. Idempotent (IF NOT
@@ -4380,9 +4370,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.execute(ddl)
                 conn.commit()
                 self._lineage_ddl_ready = True
+
+        def _op(conn: HistoryConnection) -> list[dict[str, Any]]:
             version = conn.execute(
                 "SELECT version FROM _lineage_cache_version WHERE id=0").fetchone()[0]
-            cache = self._lineage_cache
+            cache = getattr(conn, "lineage_cache", None)
             if cache is not None and cache[0] == version:
                 return cache[1]
             rows = conn.execute(
@@ -4400,10 +4392,22 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "visibility": row["visibility"],
                 "session_generation": str(row["generation"]) if row["generation"] is not None else "",
             } for row in rows]
-            self._lineage_cache = (version, result)
+            conn.lineage_cache = (version, result)
             return result
 
-        return await self.submit(_op)
+        def writer_read(conn: HistoryConnection) -> list[dict[str, Any]]:
+            initialize(conn)
+            conn.execute("SAVEPOINT lineage_snapshot")
+            try:
+                return _op(conn)
+            finally:
+                conn.execute("RELEASE lineage_snapshot")
+
+        if not reader or not self._shareable or host_transfer.actor_context.get() is not None:
+            return await self.submit(writer_read)
+        if not self._lineage_ddl_ready:
+            await self.submit(initialize)
+        return await self.read_feature(_op)
 
     # -- durable close/reap state -----------------------------------------
 
@@ -4574,24 +4578,37 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Every recorded nudge episode, keyed `(stream_id, kind)`. When
         `keep_stream_ids` is given, rows for any stream not in that set are first
         deleted — the cooldown table follows the open-session set and never
-        accumulates closed rows (D2 hygiene). One store-thread trip per pass."""
+        accumulates closed rows (D2 hygiene)."""
 
-        def _op(conn: sqlite3.Connection) -> dict[tuple[str, str], dict[str, Any]]:
-            if keep_stream_ids is not None:
-                live = {str(s) for s in keep_stream_ids}
-                stale = [
-                    r[0] for r in conn.execute("SELECT DISTINCT stream_id FROM v2_nudge_state").fetchall()
-                    if r[0] not in live
-                ]
-                if stale:
-                    conn.executemany("DELETE FROM v2_nudge_state WHERE stream_id=?", [(s,) for s in stale])
-                    conn.commit()
-            out: dict[tuple[str, str], dict[str, Any]] = {}
-            for r in conn.execute("SELECT stream_id, kind, last_nudged_at, basis FROM v2_nudge_state").fetchall():
-                out[(r["stream_id"], r["kind"])] = dict(r)
-            return out
+        live = None if keep_stream_ids is None else {str(s) for s in keep_stream_ids}
 
-        return await self.submit(_op)
+        def stale_streams(conn):
+            if live is not None:
+                with closing(conn.execute("SELECT DISTINCT stream_id FROM v2_nudge_state")) as rows:
+                    yield from (row[0] for row in rows if row[0] not in live)
+
+        def states(conn):
+            return {
+                (row["stream_id"], row["kind"]): dict(row)
+                for row in conn.execute("SELECT stream_id, kind, last_nudged_at, basis FROM v2_nudge_state")
+            }
+
+        def probe(conn):
+            with closing(stale_streams(conn)) as stale:
+                return states(conn) if next(stale, None) is None else None
+
+        def _op(conn):
+            stale = list(stale_streams(conn))
+            if stale:
+                conn.executemany("DELETE FROM v2_nudge_state WHERE stream_id=?", [(sid,) for sid in stale])
+                conn.commit()
+            return states(conn)
+
+        try:
+            current = await self.read_feature(probe)
+        except Exception:  # A failed probe leaves cleanup unknown.
+            current = None
+        return await self.submit(_op) if current is None else current
 
     async def record_nudge(self, stream_id: str, kind: str, at: float, basis: str = "") -> None:
         """Stamp `(stream_id, kind)` with the time it was last nudged. Written on
@@ -6551,8 +6568,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """
         cap = max(1, int(limit))
 
-        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
+        def select_pending(conn: sqlite3.Connection, cap: int) -> sqlite3.Cursor:
+            return conn.execute(
                 "SELECT a.* FROM v2_awaiters a "
                 "LEFT JOIN sessions s ON s.host || ':' || s.session_name = a.stream_id "
                 "LEFT JOIN session_reap r ON r.stream_id = a.stream_id "
@@ -6565,7 +6582,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "  OR (s.status IS NULL AND r.reap_status='reaped')"
                 ") ORDER BY a.awaiter_id LIMIT ?",
                 (cap,),
-            ).fetchall()
+            )
+
+        def has_pending(conn: sqlite3.Connection) -> bool:
+            with closing(select_pending(conn, 1)) as rows:
+                return rows.fetchone() is not None
+
+        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = select_pending(conn, cap).fetchall()
             outcomes: list[dict[str, Any]] = []
             now = iso_now()
             for row in rows:
@@ -6591,7 +6615,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.commit()
             return outcomes
 
-        return await self.submit(_op)
+        try:
+            pending = await self.read_feature(has_pending)
+        except Exception:  # Recheck on the writer when the probe cannot answer.
+            pending = True
+        return await self.submit(_op) if pending else []
 
     async def find_report(
         self, from_stream_id: str, msg_id: int | None = None, *, statuses: tuple[str, ...] = (), session_generation: str | None = None
@@ -8126,6 +8154,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         generation: str | None = None,
         after_daemon_seq: int | None = None,
         history: bool = False,
+        history_name: str = store_call_diag.WIRE_HISTORY_PAGE,
     ) -> list[dict[str, Any]]:
         """Fetch one newest-first cursor page, returned oldest-first.
 
@@ -8179,7 +8208,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.execute("RELEASE session_history_snapshot")
 
         if history:
-            snapshot.__qualname__ = store_call_diag.WIRE_HISTORY_PAGE
+            snapshot.__qualname__ = history_name
             return await self.read_history(snapshot)
         return await self.submit(snapshot)
 

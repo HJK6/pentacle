@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from queued_send_now import PREFIX
+from store import FeatureReadTimeout
 from test_queued_send_now import GEN, SID, finish, intake, message, setup, signal
 
 HELD = {}
@@ -195,7 +196,7 @@ def test_a_runnable_job_makes_the_same_writer_transaction_and_rows(tmp_path):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('error', [RuntimeError('feature reader failed'), TimeoutError()])
+@pytest.mark.parametrize('error', [RuntimeError('feature reader failed'), FeatureReadTimeout()])
 def test_a_reader_failure_fails_the_tick_moves_no_job_and_retries(tmp_path, error):
     async def run():
         h = await setup(str(tmp_path / 'sessions.db'))
