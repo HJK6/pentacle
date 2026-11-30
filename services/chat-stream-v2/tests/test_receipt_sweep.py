@@ -641,7 +641,7 @@ def test_the_hourly_line_counts_pending_receipts_by_seat_alive_and_gone(monkeypa
                 await asyncio.gather(*timing._pending_tasks)
             (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("send_pending ")]
             assert json.loads(line.split(" ", 1)[1]) == {
-                "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 1}
+                "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 1, "bound_unpromoted_over_60s": 0}
         finally:
             store.stop()
 
@@ -666,7 +666,30 @@ def test_a_stuck_send_in_a_quiet_hour_is_counted_once(monkeypatch, caplog):
                 await asyncio.gather(*timing._pending_tasks)
             (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("send_pending ")]
             assert json.loads(line.split(" ", 1)[1]) == {
-                "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 0}
+                "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 0, "bound_unpromoted_over_60s": 0}
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_bound_echo_leaves_the_alarm_for_its_own_field(monkeypatch):
+    """Planner diff read: a pending receipt whose echo ingest bound is counted
+    as `bound_unpromoted_over_60s`, not in the seat-alive alarm."""
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            await _seed(store, row, "send-unbound")
+            bound = await _seed(store, row, "send-bound")
+            meta = {"_input_proof": {"proof_generation": row["session_generation"],
+                                     "proof_session_created_at": row["created_at"], "proof_event_id": 7}}
+            await store.submit(lambda c: (c.execute(
+                "UPDATE v2_send_receipts SET meta_json=? WHERE request_id='send-bound' AND rowid=?",
+                (json.dumps(meta), bound["receipt_rowid"])), c.commit()))
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+            await store.submit(lambda c: (c.execute("UPDATE v2_send_receipts SET created_at=?", (stamp,)), c.commit()))
+            assert await store.pending_send_receipt_counts() == {
+                "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 0, "bound_unpromoted_over_60s": 1}
         finally:
             store.stop()
 

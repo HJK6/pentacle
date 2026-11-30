@@ -7295,7 +7295,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                           window_s: float = 3600.0) -> dict[str, int]:
         """Hourly `send_pending` line: requests whose latest row, written in the
         last window, is still pending after 60 s, split by whether the target
-        seat is still open (S2 PR 3)."""
+        seat is still open (S2 PR 3). A row whose echo ingest bound
+        (`_input_proof.proof_event_id`) and that was never promoted is counted
+        on its own, outside the seat-alive alarm."""
         import receipt_proof as proof
 
         def stamp(at: float) -> str:
@@ -7305,7 +7307,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             now = time.time()
             marks = ",".join("?" for _ in proof.PENDING_DELIVERIES)
             targets = conn.execute(
-                "SELECT r.to_stream_id FROM v2_send_receipts r JOIN (SELECT MAX(rowid) AS rid "
+                "SELECT r.to_stream_id, json_valid(r.meta_json) AND "
+                "json_extract(r.meta_json,'$._input_proof.proof_event_id') IS NOT NULL "
+                "FROM v2_send_receipts r JOIN (SELECT MAX(rowid) AS rid "
                 "FROM v2_send_receipts WHERE created_at>=? GROUP BY to_stream_id, request_id) x ON x.rid=r.rowid "
                 f"WHERE r.created_at<=? AND r.state='accepted' AND r.delivery IN ({marks}) AND NOT EXISTS ("
                 "SELECT 1 FROM v2_send_receipts l WHERE l.to_stream_id=r.to_stream_id "
@@ -7314,8 +7318,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                  *sorted(proof.PENDING_DELIVERIES))).fetchall()
             open_ids = {f"{h}:{n}" for h, n in conn.execute(
                 "SELECT host, session_name FROM sessions WHERE status='open'")}
-            alive = sum(1 for (target,) in targets if target in open_ids)
-            return {"pending_over_60s_seat_alive": alive, "pending_over_60s_seat_gone": len(targets) - alive}
+            unbound = [target for target, bound in targets if not bound]
+            alive = sum(1 for target in unbound if target in open_ids)
+            return {"pending_over_60s_seat_alive": alive, "pending_over_60s_seat_gone": len(unbound) - alive,
+                    "bound_unpromoted_over_60s": len(targets) - len(unbound)}
 
         return await self.read(_op)
 
