@@ -522,17 +522,12 @@ class Ingest:
         step = delay
         if self._hint_due:
             step = min(delay, max(0.0, min(self._hint_due.values()) - monotonic()))
-        sleeper = asyncio.ensure_future(asyncio.sleep(step))
-        hinted = asyncio.ensure_future(self._hinted.wait())
+        # One bounded await, so a cancel leaves no task behind; it propagates.
         try:
-            await asyncio.wait({sleeper, hinted}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in (sleeper, hinted):
-                if not task.done():
-                    task.cancel()
-        if sleeper.done() and not sleeper.cancelled():
-            sleeper.result()  # a cancelled or failed sleep propagates as before
-            return step == delay and not hinted.done()
+            async with asyncio.timeout(step):
+                await self._hinted.wait()
+        except TimeoutError:
+            return step == delay
         return False
 
     async def _serve_hints(self) -> None:

@@ -672,16 +672,37 @@ def test_a_hint_during_a_full_pass_is_served_after_it_by_the_same_task():
     asyncio.run(go())
 
 
+def test_a_cancelled_ingest_wait_leaves_no_pending_task():
+    """Repair 6: cancelling `run_forever` mid-wait and awaiting it leaves no
+    task ingest created still pending (the harness awaits only the ingest task)."""
+    async def go():
+        ingest = Ingest(None, Rows(), None, None, local_host=HOST, recent_limit=1,
+                        config=IngestConfig(first_delay_s=30, interval_s=30))
+        before = asyncio.all_tasks()
+        task = asyncio.ensure_future(ingest.run_forever())
+        await asyncio.sleep(0.01)  # parked in _wait_turn
+        # The wait is one bounded await, not tasks a cancel must clean up.
+        assert [t for t in asyncio.all_tasks() - before if t is not task] == []
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        left = [t for t in asyncio.all_tasks() - before if t is not task and not t.done()]
+        assert left == [], left
+
+    asyncio.run(go())
+
+
 def test_no_hint_keeps_the_normal_cadence(monkeypatch):
     async def go():
         ingest = Ingest(None, Rows(), None, None, local_host=HOST, recent_limit=1,
                         config=IngestConfig(first_delay_s=0, interval_s=7))
         delays, passes = [], [0]
-        real_sleep = asyncio.sleep
+        real_sleep, real_timeout = asyncio.sleep, asyncio.timeout
 
-        async def record(delay):
+        def record(delay):
+            # The turn's one bounded wait (repair 6): note its delay, expire now.
             delays.append(delay)
-            await real_sleep(0)
+            return real_timeout(0)
 
         async def run_pass():
             passes[0] += 1
@@ -690,7 +711,7 @@ def test_no_hint_keeps_the_normal_cadence(monkeypatch):
             return 0
         ingest.run_pass = run_pass
         ingest.store = SimpleNamespace(reconcile_prior_boot_tells=lambda: real_sleep(0))
-        monkeypatch.setattr(asyncio, "sleep", record)
+        monkeypatch.setattr(asyncio, "timeout", record)
         with pytest.raises(asyncio.CancelledError):
             await ingest.run_forever()
         assert delays == [0, 7, 7]
