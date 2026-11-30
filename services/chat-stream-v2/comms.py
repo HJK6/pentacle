@@ -131,10 +131,10 @@ def _verified_operator_provenance(msg: dict[str, Any]) -> bool:
 #: the message left the draft.
 SUBMISSION_EVIDENCE_TIMEOUT_S = 4.0
 SUBMISSION_EVIDENCE_POLL_S = 0.25
-#: S2 PR 2: a Claude or Codex send or tell waits this long from its start for
-#: transcript proof (queue map or event), then answers committed_pending_proof.
-#: A target until the S1 rerun measures it.
+#: S2 PR 2: target time from send or tell start to transcript proof.
 TRANSCRIPT_PROOF_BOUND_S = 0.8
+#: A slow claim still gets this much time for proof after the paste's Enter.
+TRANSCRIPT_PROOF_POST_ENTER_FLOOR_S = 0.5
 #: Recency horizon for collapsing a logical send's retries into one delivery.
 #: Sized to the desktop client's own optimistic-reconcile horizon
 #: (OPTIMISTIC_RECONCILE_WINDOW_MS = 60_000 in the packaged renderer): the span
@@ -1799,8 +1799,8 @@ class Comms:
         waiter can still claim it); snapshot it just before the paste, so only
         entries ingested after count; ask the ingest task for a priority visit of
         a local seat; then `evidence(proof)` (`_submission_evidence`) reads the
-        map and the post-watermark event tail, bounded at TRANSCRIPT_PROOF_BOUND_S
-        from `started`. Returns (confirmed, the paste's result, proven by the map)."""
+        map and the post-watermark event tail until the later of the start-based
+        bound and the post-Enter floor. Returns (confirmed, paste result, queued)."""
         proof = _TranscriptProof(
             deadline=(time.monotonic() if started is None else started) + TRANSCRIPT_PROOF_BOUND_S)
         queue_map, ingest = (self.queue_map if stream_id else None), self.ingest
@@ -1813,6 +1813,9 @@ class Comms:
                 if queue_map is not None:
                     proof.snapshot = queue_map.snapshot(stream_id)
                 pasted = await paste()
+                proof.deadline = max(
+                    proof.deadline, time.monotonic() + TRANSCRIPT_PROOF_POST_ENTER_FLOOR_S,
+                )
             row = self.sessions.get(stream_id)
             if ingest is not None and isinstance(row, dict) and self._ingest_reads(stream_id):
                 key = (stream_id, ingest.generation_of(row))
@@ -2127,7 +2130,7 @@ class Comms:
         comes from the pane predicate or the transcript, else the reply stays
         committed_pending_proof. Other providers keep their one retry.
         A local Claude or Codex seat proves from its transcript instead (queue map
-        or event, within TRANSCRIPT_PROOF_BOUND_S of send_start; S2 PR 2)."""
+        or event, within the start-based bound with a post-Enter floor)."""
         if isinstance(timing := request_timing.get(), SendAttempt):
             measure = timing.measure
         else:
