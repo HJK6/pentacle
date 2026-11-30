@@ -93,7 +93,6 @@
   "qa_dispatch:scope_warning": "feature_write",
   "queued_send_now:QueuedSendNow._events": "feature_write",
   "queued_send_now:QueuedSendNow._record": "feature_write",
-  "queued_send_now:QueuedSendNow._tick": "feature_read_pending",
   "queued_send_now:QueuedSendNow.cancel_locked": "feature_write",
   "restart_notice:RestartNotice._rows": "feature_write",
   "restart_notice:RestartNotice.capture": "feature_write",

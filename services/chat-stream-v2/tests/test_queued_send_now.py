@@ -3,6 +3,8 @@ import asyncio
 import copy
 import hashlib
 import json
+import shutil
+import tempfile
 from unittest.mock import patch
 
 import pytest
@@ -51,8 +53,11 @@ def test_real_operator_send_now_retains_cap_exemption_through_native_control_and
     asyncio.run(run())
 
 
-async def setup(path=':memory:', provider='codex',account=None):
-    h = Harness(path)
+async def setup(path=None, provider='codex',account=None):
+    # The runnable scan uses the feature reader, which needs a file-backed Store.
+    tmpdir = tempfile.mkdtemp(prefix='queued-send-now-') if path is None else None
+    h = Harness(path or tmpdir + '/sessions.db')
+    h.tmpdir = tmpdir
     await h.store.open_session('fixture', 'v2-capacity', provider=provider,
         pane_pid='8123', pane_status='pane_alive', bootstrap_state='ready',
         observer_binding={'generation': GEN, 'pane_pid': '8123'}, session_generation=GEN,
@@ -107,6 +112,8 @@ async def settle(h):
 async def finish(h):
     await h.controller.close()
     h.close()
+    if getattr(h, 'tmpdir', None):
+        shutil.rmtree(h.tmpdir, ignore_errors=True)
 
 
 @pytest.mark.parametrize('provider,keys', [('claude', ('C-x', 'C-s')), ('codex', ('Escape',))])

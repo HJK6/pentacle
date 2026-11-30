@@ -8,20 +8,25 @@ from test_queued_send_now import GEN, Harness, SID, finish, intake, message, set
 
 def track_scans(h, monkeypatch):
     submitted = []
-    submit = h.store.submit
+    submit, read_feature = h.store.submit, h.store.read_feature
 
     async def tracked(operation, **kwargs):
         submitted.append(operation.__name__)
         return await submit(operation, **kwargs)
 
+    async def tracked_read(operation, **kwargs):
+        submitted.append(operation.__name__)
+        return await read_feature(operation, **kwargs)
+
     monkeypatch.setattr(h.store, 'submit', tracked)
+    monkeypatch.setattr(h.store, 'read_feature', tracked_read)
     h.controller.clock = lambda: h.now
     return submitted
 
 
-def test_idle_ticks_skip_store_after_first_tick(monkeypatch):
+def test_idle_ticks_skip_store_after_first_tick(monkeypatch, tmp_path):
     async def run():
-        h = Harness()
+        h = Harness(tmp_path / 'sessions.db')
         h.controller = QueuedSendNow(h.store, h.sessions, h.comms, h.tmux)
         submitted = track_scans(h, monkeypatch)
         try:
@@ -36,9 +41,9 @@ def test_idle_ticks_skip_store_after_first_tick(monkeypatch):
     asyncio.run(run())
 
 
-def test_idle_hour_scans_at_most_120_times(monkeypatch):
+def test_idle_hour_scans_at_most_120_times(monkeypatch, tmp_path):
     async def run():
-        h = Harness()
+        h = Harness(tmp_path / 'sessions.db')
         h.controller = QueuedSendNow(h.store, h.sessions, h.comms, h.tmux)
         submitted = track_scans(h, monkeypatch)
         try:

@@ -523,9 +523,10 @@ class QueuedSendNow:
             return [json.loads(row[0]) for row in conn.execute(f"SELECT v FROM kv WHERE {QUEUED_SEND_NOW_RUNNABLE}")]
 
         # Consume the wake before yielding so writes and events during the scan survive.
+        # The reader only finds candidates; each is re-read on the writer under the seat fences.
         self.may_have_work = False
         try:
-            waiting = await self.store.submit(pending)
+            waiting = await self.store.read_feature(pending)
         except BaseException:
             self.may_have_work = True
             raise
