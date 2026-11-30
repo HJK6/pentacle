@@ -401,9 +401,7 @@
   "event_push -> store_usage",
   "event_push -> usage_admission",
   "ingest -> context_adapters",
-  "ingest -> error_adapters",
   "ingest -> provider_accounts",
-  "ingest -> store_capacity_retry",
   "ingest -> usage_accounting",
   "ingest -> usage_provenance",
   "launch -> provider_accounts",
@@ -618,8 +616,7 @@
    }
   ],
   "residuals": {
-   "comms.py": 3,
-   "ingest.py": 6
+   "comms.py": 3
   }
  }
 }
