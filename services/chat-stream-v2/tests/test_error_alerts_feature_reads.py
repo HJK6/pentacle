@@ -2,13 +2,13 @@
 
 A recording store logs every writer submit, with the rows it changed, and
 every feature-reader job with the alert locks held when it was awaited. A
-quiet pass submits only the binding read, the rebind's pending read and the
-voice prune, which change nothing; the binding read and the rebind's reads
-agree with the binding lock they are taken under, so they stay on the
-writer. Every other notice and voice read is on the reader, and no reader
-job is awaited under a lock. Each fresh read is still its own job after the
-writes before it, a reader error fails the pass like any failed read, and
-the voice watermark is written only when it rises.
+quiet pass submits only the binding read and the rebind's pending read,
+which agree with the binding lock they are taken under, so they stay on the
+writer. The voice prune probe and every other notice and voice read are on
+the reader, and no reader job is awaited under a lock. Each fresh read is
+its own job after the writes before it. A failed discovery read fails the
+pass. A failed prune probe runs the writer. The voice watermark is written
+only when it rises.
 """
 
 import asyncio
@@ -26,11 +26,9 @@ from test_error_alerts import report, subject, upload  # noqa: F401  (shared fix
 from test_error_alerts_core import rebind_to
 from test_error_alerts_pass_reads import SCENARIOS, emit, notices_of, outcome, probe_family  # noqa: F401
 
-# Writer submits a quiet pass still makes; none writes. The first two are
-# reads under the binding lock that must agree with it.
+# Writer submits a quiet pass still makes, both reads under the binding lock.
 QUIET_SUBMITS = ["AssistantBindingStoreMixin.get_assistant_binding",
-                 "ErrorAlerts.notice_rows_binding_lock",
-                 "VoiceOperationsStoreMixin.voice_prune"]
+                 "ErrorAlerts.notice_rows_binding_lock"]
 
 
 @dataclass
@@ -118,8 +116,9 @@ async def test_quiet_passes_make_no_writer_submit_for_their_reads(subject, probe
         await s.service.reconcile()
     assert [c.name for c in writer(calls)] == QUIET_SUBMITS * passes, writer(calls)
     assert all(c.changes == 0 for c in calls), writer(calls)
-    # Per pass: the voice scan and the prune read, neither under a lock.
-    assert reader(calls) == ["VoiceOperationsStoreMixin.voice_list", "ErrorAlerts.notice_rows"] * passes
+    # Per pass: the voice scan, prune notice read and voice prune probe.
+    assert reader(calls) == ["VoiceOperationsStoreMixin.voice_list", "ErrorAlerts.notice_rows",
+                             "VoiceOperationsStoreMixin.voice_prune"] * passes
     assert under_locks(calls) == []
 
 
