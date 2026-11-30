@@ -19,6 +19,7 @@ import ingest as ingest_module
 from ingest import Ingest, IngestConfig, _StreamIngest, append_ingested_event
 from queue_map import QueueMap
 from test_send_semantics import HOST, NAME, FakeTmux, _new_comms
+import tmux_transport
 
 STREAM = f"{HOST}:{NAME}"
 SENDER = "fixture:sender"
@@ -45,15 +46,20 @@ class SilentTmux(FakeTmux):
         super().__init__(submit_on_paste=False)
         self.captures = 0
         self.on_paste = None
+        self.cleanup = None
 
     async def capture(self, name: str) -> str:
         self.captures += 1
         return await super().capture(name)
 
-    async def paste(self, name: str, text: str) -> None:
+    async def paste(self, name: str, text: str, *, on_enter=None) -> None:
         await super().paste(name, text)
         if self.on_paste is not None:
             self.on_paste(text)
+        if on_enter is not None:
+            on_enter(comms_module.time.monotonic())
+        if self.cleanup is not None:
+            self.cleanup()
 
 
 def _send(comms: Comms, request_id: str, body: str, **extra) -> dict:
@@ -148,16 +154,29 @@ def test_rotation_forgets_entries():
 
 # -- (b) bound and late promotion -------------------------------------------
 
+def record_hint_deadlines(ingest, monkeypatch):
+    deadlines = []
+    hint = ingest.hint
+
+    def record_hint(stream_id, generation, deadline):
+        deadlines.append(deadline)
+        return hint(stream_id, generation, deadline)
+
+    monkeypatch.setattr(ingest, "hint", record_hint)
+    return deadlines
+
+
 @pytest.mark.parametrize("claim_delay", [0.688, 1.0], ids=["688ms-claim", "over-bound-claim"])
 def test_slow_claim_leaves_time_for_queue_proof_after_enter(tmp_path, monkeypatch, claim_delay):
     async def go():
         now = 10.0
-        record_at = None
+        enter_at = record_at = None
         monkeypatch.setattr(comms_module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
         tmux = SilentTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
         ingest = bare_ingest(sessions)
         comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        deadlines = record_hint_deadlines(ingest, monkeypatch)
         claim = store.claim_or_coalesce_send
 
         async def delayed_claim(**kwargs):
@@ -167,9 +186,14 @@ def test_slow_claim_leaves_time_for_queue_proof_after_enter(tmp_path, monkeypatc
             return result
 
         def after_enter(_text):
-            nonlocal now, record_at
+            nonlocal now, enter_at, record_at
             now += 0.125  # Paste and Enter also take time after the claim.
+            enter_at = now
             record_at = now + 0.4375
+
+        def delayed_cleanup():
+            nonlocal now
+            now += 0.125
 
         async def wait_for_record(stream_id, seen, timeout):
             nonlocal now
@@ -183,12 +207,14 @@ def test_slow_claim_leaves_time_for_queue_proof_after_enter(tmp_path, monkeypatc
         monkeypatch.setattr(store, "claim_or_coalesce_send", delayed_claim)
         monkeypatch.setattr(ingest.proof_wake, "wait", wait_for_record)
         tmux.on_paste = after_enter
+        tmux.cleanup = delayed_cleanup
         try:
             await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
             result = await comms.send(_send(comms, "send-slow-claim", "queued work"))
             assert result["delivery"] == "landed"
             assert result["submission_confirmed"] is True
             assert len(tmux.pastes) == 1 and tmux.enters == 0
+            assert deadlines == [enter_at + 0.5]
         finally:
             store.stop()
     asyncio.run(go())
@@ -202,25 +228,78 @@ def test_fast_claim_keeps_the_send_start_proof_deadline(tmp_path, monkeypatch):
         comms, store, sessions = _new_comms(tmux, tmp_path)
         ingest = bare_ingest(sessions)
         comms.ingest, comms.queue_map = ingest, ingest.queue_map
-        deadlines = []
-        hint = ingest.hint
+        deadlines = record_hint_deadlines(ingest, monkeypatch)
 
         def after_enter(text):
             nonlocal now
             now = 10.125
             ingest.queue_map.add(STREAM, text)
 
-        def record_hint(stream_id, generation, deadline):
-            deadlines.append(deadline)
-            return hint(stream_id, generation, deadline)
-
-        monkeypatch.setattr(ingest, "hint", record_hint)
         tmux.on_paste = after_enter
         try:
             await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
             result = await comms.send(_send(comms, "send-fast-claim", "queued work"))
             assert result["delivery"] == "landed"
             assert deadlines == [10.8]
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("case", ["send-cleanup-error", "tell-cleanup-error", "enter-error"])
+def test_paste_error_releases_watch_without_a_second_paste(tmp_path, monkeypatch, case):
+    async def go():
+        now = 10.0
+        clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+        monkeypatch.setattr(comms_module, "time", clock)
+        monkeypatch.setattr(tmux_transport, "time", clock, raising=False)
+        monkeypatch.setattr(tmux_transport, "POLL_INTERVAL_S", 0)
+        tmux = tmux_transport.Tmux()
+        commands, proofs = [], []
+        build_proof = comms_module._TranscriptProof
+        enter_failed = case == "enter-error"
+
+        async def run(command, *args):
+            nonlocal now
+            commands.append(command)
+            if command == "send-keys":
+                assert args[-1] == "Enter"
+                now = 11.0
+                return int(enter_failed), ""
+            return 0, "0"
+
+        def unlink(*, missing_ok):
+            nonlocal now
+            now = 11.125
+            if not enter_failed:
+                raise OSError("paste file cleanup failed")
+
+        def record_proof(**kwargs):
+            proof = build_proof(**kwargs)
+            proofs.append(proof)
+            return proof
+
+        monkeypatch.setattr(tmux, "run", run)
+        monkeypatch.setattr(tmux_transport, "_write_local_paste_file", lambda _data: "paste-fixture")
+        monkeypatch.setattr(tmux_transport, "Path", lambda _path: SimpleNamespace(unlink=unlink))
+        monkeypatch.setattr(comms_module, "_TranscriptProof", record_proof)
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        ingest = bare_ingest(sessions)
+        comms.ingest, comms.queue_map = ingest, ingest.queue_map
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            if case == "tell-cleanup-error":
+                with pytest.raises(OSError, match="paste file cleanup failed"):
+                    await comms.tell({"stream_id": STREAM, "message": "tell work"})
+            else:
+                result = await comms.send(_send(comms, "send-paste-error", "queued work"))
+                assert result["delivery"] == "committed_pending_proof"
+                assert result["submission_confirmed"] is False
+                assert result["reason"] == ("enter_failed" if enter_failed else "body_maybe_pasted")
+            assert commands.count("paste-buffer") == commands.count("send-keys") == 1
+            assert not ingest.queue_map._watched
+            [proof] = proofs
+            assert proof.deadline == (10.8 if enter_failed else 11.5)
         finally:
             store.stop()
     asyncio.run(go())
@@ -542,8 +621,8 @@ def _counted_world(tmp_path):
         comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
         paste = tmux.paste
 
-        async def paste_and_record(name, text):
-            await paste(name, text)
+        async def paste_and_record(name, text, *, on_enter=None):
+            await paste(name, text, on_enter=on_enter)
             stream_id = worker["stream_id"]
             event = {"kind": "USER", "stream_id": stream_id, "provider": "claude", "uuid": "echo-" + name,
                      "text": strip_peer_delivery_envelope(text), "timestamp": "2026-11-30T02:00:00Z"}
