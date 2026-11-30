@@ -200,12 +200,27 @@ def test_unknown_fate_keeps_the_lookup_by_source_on_the_reader():
     asyncio.run(go())
 
 
-@pytest.mark.parametrize(("error", "known"), [
-    (RuntimeError, True),
-    (FeatureReadTimeout, True),
-    (FeatureReadTimeout, False),
-], ids=["reader_error", "known_timeout", "unknown_timeout"])
-def test_a_failed_fetch_reports_the_streams_it_knows(error, known):
+def test_a_failed_fetch_closes_the_source_and_the_composite():
+    async def go():
+        store, composite = await _bound()
+        try:
+            frames, broadcast = _frames()
+
+            async def failing(event_id):
+                raise RuntimeError("feature reader failed")
+            store.assistant_mirror_event = failing
+            with pytest.raises(RuntimeError):
+                await _append_root(store, broadcast, "A proactive milestone", "fetch-fails")
+            [closed] = [frame for frame in frames if frame["type"] == "chat.broadcast_failed"]
+            assert set(closed["stream_ids"]) == {ROOT, ASSISTANT}
+            await composite.stop()
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["known_timeout", "unknown_timeout"])
+def test_a_mirror_read_timeout_reports_the_streams_it_knows(known):
     async def go():
         store, composite = await _bound()
         try:
@@ -217,10 +232,10 @@ def test_a_failed_fetch_reports_the_streams_it_knows(error, known):
 
             async def failing(fn, **kwargs):
                 reads.append(fn.__qualname__)
-                raise error("feature reader failed")
+                raise FeatureReadTimeout("feature reader failed")
 
             store.read_feature = failing
-            with pytest.raises(error):
+            with pytest.raises(FeatureReadTimeout):
                 await _append_root(store, broadcast, "A proactive milestone", "fetch-fails")
             [closed] = [frame for frame in frames if frame["type"] == "chat.broadcast_failed"]
             if known:
