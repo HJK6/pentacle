@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import pytest
 from attachment_retention import sweep_managed
+from main import assemble_retention
 from test_managed_attachment_upload import fixture, upload
 from test_managed_attachment_publish import publication_fixture, ASSISTANT
 
@@ -270,14 +271,14 @@ def test_retention_decodes_json_and_conservatively_pins_noncanonical_text(tmp_pa
 def test_schedule_purge_preserves_prompt_exclusion_before_owner_release(tmp_path):
     async def run():
         from test_retention import seed_schedule_row
-        from retention import RetentionJob,RetentionConfig
+        from retention import RetentionConfig
         async with fixture(tmp_path) as (blobs,store):
             r=await upload(blobs);await age(store,r)
             def add(c):
                 seed_schedule_row(c,'retired-prompt',state='fired',terminal_days=-40,prompt_blob_id=r['blob_sha'])
                 c.commit()
             await store.submit(add)
-            await RetentionJob(store,RetentionConfig(blob_root=tmp_path/'blobs')).run_pass()
+            await assemble_retention(store,RetentionConfig(blob_root=tmp_path/'blobs')).run_pass()
             assert (await store.attachment_upload(r['upload_id']))['legacy_protected']==1
             assert path(tmp_path,r).exists()
     asyncio.run(run())
@@ -323,7 +324,7 @@ def test_symlinked_shard_preserves_external_bytes_and_provenance(tmp_path, state
 @pytest.mark.parametrize('entrypoint', ['direct', 'run_pass'])
 def test_configured_missing_archive_fails_before_any_mutation(tmp_path, entrypoint):
     async def run():
-        from retention import RetentionJob, RetentionConfig, RetentionError
+        from retention import RetentionConfig, RetentionError
         from test_retention import seed_schedule_row
         async with fixture(tmp_path) as (blobs, store):
             r = await upload(blobs); await age(store, r)
@@ -337,7 +338,7 @@ def test_configured_missing_archive_fails_before_any_mutation(tmp_path, entrypoi
                 if entrypoint == 'direct':
                     await sweep(store, tmp_path, archive_path=archive)
                 else:
-                    await RetentionJob(store, RetentionConfig(blob_root=tmp_path/'blobs', archive_path=archive)).run_pass()
+                    await assemble_retention(store, RetentionConfig(blob_root=tmp_path/'blobs', archive_path=archive)).run_pass()
             assert not archive.exists()
             assert path(tmp_path, r).is_file()
             assert await store.submit(lambda c: list(c.iterdump())) == before
@@ -393,7 +394,7 @@ def test_configured_archive_reopen_never_creates_replacement(tmp_path, monkeypat
             c=sqlite3.connect(archive)
             c.execute('CREATE TABLE session_event_tail(event_json TEXT)')
             c.execute('INSERT INTO session_event_tail VALUES(?)',(r['blob_sha'],)); c.commit(); c.close()
-            job=retention.RetentionJob(store,retention.RetentionConfig(blob_root=tmp_path/'blobs',archive_path=archive))
+            job=assemble_retention(store,retention.RetentionConfig(blob_root=tmp_path/'blobs',archive_path=archive))
             if moment=='after-preflight':
                 original=job._purge_schedule_classes
                 def disappear(c,cfg):
@@ -433,14 +434,14 @@ def test_store_uri_support_preserves_literal_and_temporary_paths(tmp_path, filen
 
 
 def test_default_archive_in_literal_file_prefix_directory(tmp_path, monkeypatch):
-    from retention import RetentionJob
+
     from store import Store
     async def run():
         monkeypatch.chdir(tmp_path)
         Path('file:parent').mkdir()
         store=Store('file:parent/fixture.db');store.start()
         try:
-            await RetentionJob(store).run_pass()
+            await assemble_retention(store).run_pass()
             assert Path('file:parent/sessions_archive.db').is_file()
             assert not Path('parent').exists()
         finally:store.stop()
