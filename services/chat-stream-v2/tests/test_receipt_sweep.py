@@ -416,6 +416,8 @@ def test_a_close_in_the_proof_window_drops_the_foreground_final_append(tmp_path,
                                        "request_id": "send-window", "from_stream_id": SENDER})
             assert closed.is_set()
             assert result["delivery"] == "not_landed" and result["reason"] == SWEPT_REASON
+            # Terminal, so no "confirmation pending, reconcile" advice (review F6).
+            assert result.get("confirmation_pending") is not True and "reconcile" not in result
             states = await store.submit(lambda c: [tuple(r) for r in c.execute(
                 "SELECT state, delivery, reason FROM v2_send_receipts WHERE request_id=? ORDER BY rowid",
                 ("send-window",))])
@@ -460,6 +462,70 @@ def test_a_same_id_resubmit_after_a_same_name_reopen_pastes_once_into_the_new_se
     asyncio.run(go())
 
 
+def test_a_bound_echo_is_promoted_not_swept(tmp_path, monkeypatch):
+    """Review F1: ingest bound the send's echo (`_input_proof.proof_event_id`),
+    so the seat read it. A plain receipt read never reconciles (only a verified
+    original request does), so the sweep applies the existing `late_user_proof`
+    transition instead of `seat_closed_unproven`, and tells no one."""
+    import comms as comms_module
+    from test_send_semantics import FakeTmux, NAME as SEND_NAME, HOST as SEND_HOST, _new_comms
+
+    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
+
+    async def go():
+        tmux = FakeTmux(submit_on_paste=False)
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        target = f"{SEND_HOST}:{SEND_NAME}"
+        try:
+            await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready")
+            row = await store.fetch_session(SEND_HOST, SEND_NAME)
+            result = await comms.send({"stream_id": target, "message": "read work", "request_id": "send-bound",
+                                       "from_stream_id": SENDER})
+            assert result["delivery"] == "committed_pending_proof"
+            echo = {"kind": "USER", "stream_id": target, "provider": "claude", "uuid": "echo-bound",
+                    "text": tmux.pastes[0], "timestamp": "2026-11-30T03:00:00Z"}
+            await store.append_session_event(target, echo, identity="echo-bound", limit=500)
+            bound = await store.submit(lambda c: c.execute(
+                "SELECT meta_json FROM v2_send_receipts WHERE request_id='send-bound' "
+                "ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+            assert json.loads(bound)["_input_proof"]["proof_event_id"]  # bound, still pending
+            await store.mark_closed(SEND_HOST, SEND_NAME, closed_at="2026-11-30T03:01:00Z",
+                                    pane_status="pane_dead", close_kind="session_close",
+                                    expected_generation=row["session_generation"], death_evidence="terminated")
+            server = assemble_server(store=store, sessions=sessions)
+            (reply,) = await server._dispatch(json.dumps(
+                {"type": "send.receipt.get", "to_stream_id": target, "request_id": "send-bound"}))
+            (receipt,) = reply["receipts"]
+            assert receipt["delivery"] == "landed" and receipt["reason"] == "late_user_proof", receipt
+            assert receipt["submission_confirmed"] is True
+            assert await _notices(store) == []
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_host_transfer_source_close_sweeps_a_composite_receipt_and_tells_no_one(monkeypatch):
+    """Review F2: the composite owns the route and redelivers it to the
+    successor, so its backend receipt is swept with no notice."""
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        composite = "localhost:s-sweep-composite"
+        await store.open_session(HOST, "s-sweep-composite", visibility="visible", provider="composite")
+        try:
+            await _seed(store, row, "send-backend", sender=composite)
+            result = await sessions.close(HOST, NAME, reason="committed host transfer",
+                                          expected_generation=row["session_generation"], operator_confirm=True)
+            assert result["failed"] is False
+            assert _swept(await _latest(store, "send-backend"))
+            assert await _notices(store) == []
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
 # -- the hourly line -----------------------------------------------------------
 
 def test_the_hourly_line_counts_pending_receipts_by_seat_alive_and_gone(monkeypatch, caplog):
@@ -483,6 +549,31 @@ def test_the_hourly_line_counts_pending_receipts_by_seat_alive_and_gone(monkeypa
             (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("send_pending ")]
             assert json.loads(line.split(" ", 1)[1]) == {
                 "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 1}
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_stuck_send_in_a_quiet_hour_is_counted_once(monkeypatch, caplog):
+    """Review F3: the line covers the time since the previous window started,
+    so a send that was fresh at the last roll is counted at the next one."""
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            await _seed(store, row, "send-stuck")
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 7200))
+            await store.submit(lambda c: (c.execute(
+                "UPDATE v2_send_receipts SET created_at=? WHERE request_id='send-stuck'", (stamp,)), c.commit()))
+            timing = SendTiming()
+            timing.pending_probe = store.pending_send_receipt_counts
+            with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
+                # The previous roll was the stuck send itself, two quiet hours ago.
+                timing.flush(timing._window_start + 7200)
+                await asyncio.gather(*timing._pending_tasks)
+            (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("send_pending ")]
+            assert json.loads(line.split(" ", 1)[1]) == {
+                "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 0}
         finally:
             store.stop()
 

@@ -763,10 +763,15 @@ _SWEEP_CANDIDATES = (
     "AND json_extract(r.meta_json,'$._input_proof.proof_generation')=?")
 
 
-def _sweep_agent_sender(row: sqlite3.Row) -> str | None:
+def _sweep_agent_sender(conn: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+    """An agent seat to tell, never a daemon notice's sender or an assistant
+    composite: the composite owns the route and redelivers it (host transfer)."""
     sender = str(row["from_stream_id"] or "")
     actor = str(row["actor_stream_id"] or "")
     if ":" not in sender or sender == row["to_stream_id"] or "daemon:" in (sender[:7], actor[:7]):
+        return None
+    if conn.execute("SELECT 1 FROM sessions WHERE host=? AND session_name=? AND provider='composite'",
+                    tuple(sender.split(":", 1))).fetchone():
         return None
     return sender
 
@@ -779,16 +784,15 @@ def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name
     and tell an agent sender once, in a SAVEPOINT: a sweep error never fails the
     close. Nothing reads the dead seat's transcript afterwards, so the reason
     means unproven; a `landed` row anywhere in a request's history is never
-    touched, and receipt precedence is unchanged."""
+    touched, and receipt precedence is unchanged. A send whose echo ingest
+    already bound (`_input_proof.proof_event_id`) was read: it gets the
+    existing `late_user_proof` landing instead, since a plain receipt read never
+    reconciles, and no notice."""
     from receipt_proof import PENDING_DELIVERIES
     from store_routing import _insert_outbound_notice_conn
     from outbound_notices import ensure_notice_marker
 
     target = f"{host}:{session_name}"
-    if generation is None:
-        found = conn.execute("SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
-                             (host, session_name)).fetchone()
-        generation = found[0] if found else None
     conn.execute("UPDATE v2_session_generation_history SET death_evidence=? "
                  "WHERE host=? AND session_name=? AND generation=?", (evidence, host, session_name, generation))
     # The history row can be missing (INSERT OR IGNORE): the evidence in hand decides.
@@ -797,7 +801,7 @@ def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name
     if not generation or born is None:
         return 0
     limit = SWEEP_LIMIT if limit is None else limit
-    swept = 0
+    swept = promoted = 0
     conn.execute("SAVEPOINT receipt_sweep")
     try:
         requests = [r[0] for r in conn.execute(
@@ -818,16 +822,21 @@ def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name
             proof = json.loads(row["meta_json"]).get("_input_proof") or {}
             if proof.get("proof_generation") != generation or proof.get("proof_session_created_at") != born[0]:
                 continue
+            read = proof.get("proof_event_id") is not None
             _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=row["receipt_id"],
-                state="not_landed", optimistic_id=row["optimistic_id"], wire_digest=row["wire_digest"],
-                display_text=row["display_text"], content_kind=row["content_kind"],
-                attachments_json=row["attachments_json"], delivery="not_landed", submission_confirmed=False,
-                reason=SWEPT_REASON, attempts=row["attempts"], created_at=iso_now(),
+                state="landed" if read else "not_landed", optimistic_id=row["optimistic_id"],
+                wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],
+                attachments_json=row["attachments_json"], delivery="landed" if read else "not_landed",
+                submission_confirmed=read, reason="late_user_proof" if read else SWEPT_REASON,
+                attempts=row["attempts"], created_at=iso_now(),
                 from_stream_id=row["from_stream_id"], actor_stream_id=row["actor_stream_id"],
                 actor_trusted=bool(row["actor_trusted"]), meta_json=row["meta_json"], commit=False)
+            if read:
+                promoted += 1
+                continue
             swept += 1
-            if sender := _sweep_agent_sender(row):
+            if sender := _sweep_agent_sender(conn, row):
                 notice_id = f"{SWEEP_NOTICE_KIND}:{target}:{request}:{row['receipt_id']}"
                 _insert_outbound_notice_conn(
                     conn, notice_id=notice_id, kind=SWEEP_NOTICE_KIND, dedupe_key=notice_id,
@@ -839,8 +848,9 @@ def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name
         log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
         return 0
     conn.execute("RELEASE receipt_sweep")
-    if swept:
-        log.info("receipt_sweep stream=%s generation=%s evidence=%s swept=%d", target, generation, evidence, swept)
+    if swept or promoted:
+        log.info("receipt_sweep stream=%s generation=%s evidence=%s swept=%d promoted=%d",
+                 target, generation, evidence, swept, promoted)
     return swept
 
 

@@ -91,17 +91,19 @@ class SendTiming:
     def flush(self, now: float, *, force: bool = False) -> None:
         try:
             if force or now - self._window_start >= SUMMARY_INTERVAL_S:
+                covered = now - self._window_start
                 self._summarize(now)
                 if not force and self.pending_probe is not None:
-                    task = asyncio.get_running_loop().create_task(self._log_pending())
+                    task = asyncio.get_running_loop().create_task(self._log_pending(covered))
                     self._pending_tasks.add(task)
                     task.add_done_callback(self._pending_tasks.discard)
         except Exception:
             self.failures += 1
 
-    async def _log_pending(self) -> None:
+    async def _log_pending(self, window_s: float) -> None:
         try:
-            counts = await self.pending_probe()
+            # The whole interval since the previous roll, however quiet it was.
+            counts = await self.pending_probe(window_s=window_s)
             log.info("send_pending %s", json.dumps(counts, separators=(",", ":")))
         except Exception:
             self.failures += 1

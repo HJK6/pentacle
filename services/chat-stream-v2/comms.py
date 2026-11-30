@@ -2275,6 +2275,7 @@ class Comms:
             # The seat closed in the proof window and the sweep already told the sender.
             state = delivery = "not_landed"
             submission_confirmed, reason, provider_queued = False, SWEPT_REASON, False
+            confirmation_pending = False
         target = str(plan.route["final_target"])
         host, name = self.sessions.split(target)
         result: dict[str, Any] = {
