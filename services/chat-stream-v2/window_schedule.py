@@ -2077,7 +2077,11 @@ class WindowSchedule:
             ).fetchall()]
 
         # Each selected rule is only a hint: _materialise_tx re-reads and re-checks it in its transaction.
-        rules = await self.store.read_feature(due)
+        try:
+            rules = await self.store.read_feature(due)
+        except Exception:
+            log.exception("recurring due read failed")
+            return 0
         parent = await self._assistant_parent() if any(mode == "assistant" for _, mode in rules) else None
         failed = 0
         for recurring_id, _mode in rules:
@@ -2108,7 +2112,12 @@ class WindowSchedule:
                     "AND fires_at_utc<=? ORDER BY fires_at_utc,schedule_id LIMIT 8", (now,)
                 ).fetchall()]
             # Each selected id is only a hint: _fire_schedule re-checks its state in its transaction.
-            for schedule_id in await self.store.read_feature(due):
+            try:
+                due_ids = await self.store.read_feature(due)
+            except Exception:
+                log.exception("scheduled due read failed")
+                due_ids = []
+            for schedule_id in due_ids:
                 try:
                     await self._fire_schedule(schedule_id)
                 except VerbError:

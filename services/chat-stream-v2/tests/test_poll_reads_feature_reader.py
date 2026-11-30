@@ -2,15 +2,20 @@
 
 Each pass keeps its cadence. Idle passes take no writer turn; due work runs the same
 writer transactions, with the same rows, as when the due reads ran on the writer;
-and every reader answer matches the same read run on the writer.
+and every reader answer matches the same read run on the writer. A consent probe is
+bounded, runs before the authority lock and never piles up behind a stalled reader;
+a reader error never stops either loop.
 """
 import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import logging
 import time
 
 import pytest
 
+import consent_push
+import server as server_module
 import store_call_diag
 import window_schedule
 from test_consent_host_offers import setup
@@ -21,7 +26,8 @@ from test_store_reader import record_calls
 from test_window_schedule_contract import harness, run, schedule_insert
 
 SCHEDULE_DUE = {"WindowSchedule.run_forever.locals.due", "WindowSchedule.materialise_due_recurring.locals.due"}
-CONSENT_DUE = {"Store.consent_expire.locals.due", "Store.consent_push_due.locals.due"}
+CONSENT_DUE = {"Store.consent_expire_probe", "Store.consent_push_due_probe"}
+EXPIRE_STEP, PUSH_STEP = "Store.consent_expire.locals._op", "Store.consent_push_due.locals._op"
 RECOVER_SCAN = "WindowSchedule.recover.locals.scan"
 PASSES = 5
 
@@ -204,11 +210,60 @@ async def consent_world(env, tmp_path, kind):
     return a
 
 
-async def consent_tick(env, registry):
-    """The store work of one consent loop tick."""
-    expired = await env.store.consent_expire(registry, env.sessions.assistant.role)
-    jobs = await env.store.consent_push_due(registry, env.sessions.assistant.role)
-    return expired, jobs
+class StopTicks(BaseException):
+    """Ends `consent_expiry_loop` at its tick sleep; the loop catches only Exception."""
+
+
+class Ticks:
+    """`server.asyncio` that lets `ticks` one-second tick sleeps pass, then stops the loop."""
+
+    def __init__(self, ticks):
+        self.left = ticks
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    async def sleep(self, delay, *args):
+        if delay != 1:
+            return await asyncio.sleep(delay, *args)
+        if self.left == 0:
+            raise StopTicks
+        self.left -= 1
+        await asyncio.sleep(0)
+
+
+async def run_ticks(env, monkeypatch, ticks):
+    with monkeypatch.context() as patch:
+        patch.setattr(server_module, "asyncio", Ticks(ticks))
+        loop = asyncio.ensure_future(env.server.consent_expiry_loop())
+        # Waiting, not cancelling: an unbounded probe leaves the loop unfinished here.
+        done, _ = await asyncio.wait({loop}, timeout=10)
+        assert done, "the consent loop did not finish its ticks"
+        with pytest.raises(StopTicks):
+            loop.result()
+
+
+def stalled_reads(monkeypatch, env):
+    """A feature reader that never answers until released; records each read's task and lock state."""
+    release, reads = asyncio.Event(), []
+
+    async def stall(fn, **_):
+        reads.append((store_call_diag.call_name(fn), asyncio.current_task(),
+                      env.sessions.assistant.authority_lock.locked()))
+        await release.wait()
+        return False
+    monkeypatch.setattr(env.store, "read_feature", stall)
+    return release, reads
+
+
+def push_sends(monkeypatch):
+    sent = []
+
+    async def send(job):
+        sent.append(job['kind'])
+        return {'ticket_id': 'ticket'}
+    monkeypatch.setattr(consent_push, 'send', send)
+    return sent
 
 
 async def consent_rows(store):
@@ -218,18 +273,21 @@ async def consent_rows(store):
     return await store.submit(read)
 
 
+def consent_scenario(tmp_path, check):
+    scenario(check, path=str(tmp_path / 'consent.sqlite3'))
+
+
 def test_idle_consent_ticks_take_no_writer_turn(tmp_path, monkeypatch):
     monkeypatch.setenv('EXPO_PROJECT_ID', PROJECT)
 
     async def check(env):
-        a = await consent_world(env, tmp_path, "idle")
-        assert set(await consent_rows(env.store)) and any((await consent_rows(env.store)).values())
+        await consent_world(env, tmp_path, "idle")
+        assert any((await consent_rows(env.store)).values())
         seen = record_calls(monkeypatch)
-        for _ in range(PASSES):
-            assert await consent_tick(env, a.registry) == ([], [])
+        await run_ticks(env, monkeypatch, PASSES)
         assert await writer_calls(env.store, seen) == []
         assert Counter(seen[env.store.feature_read_diag]) == Counter(list(CONSENT_DUE) * PASSES)
-    scenario(check, path=str(tmp_path / 'consent.sqlite3'))
+    consent_scenario(tmp_path, check)
 
 
 @pytest.mark.parametrize("kind", ["challenge", "push"])
@@ -239,29 +297,29 @@ def test_due_consent_work_runs_the_same_writer_transactions_and_rows(tmp_path, m
 
     def world(label):
         async def check(env):
-            a = await consent_world(env, tmp_path / label, kind)
+            await consent_world(env, tmp_path / label, kind)
             with monkeypatch.context() as patch:
                 seen = record_calls(patch)
+                sent = push_sends(patch)
                 if label == "writer":
                     reads_on_writer(patch, env.store)
-                expired, jobs = await consent_tick(env, a.registry)
+                await run_ticks(env, patch, 1)
             worlds[label] = (await writer_calls(env.store, seen), list(seen[env.store.feature_read_diag]),
-                             await consent_rows(env.store), len(expired), [job['kind'] for job in jobs])
+                             await consent_rows(env.store), sent)
         (tmp_path / label).mkdir(mode=0o700)
-        scenario(check, path=str(tmp_path / label / 'consent.sqlite3'))
+        consent_scenario(tmp_path / label, check)
 
     world("reader"); world("writer")
-    writer, reader, rows, expired, jobs = worlds["reader"]
-    earlier_writer, _, earlier_rows, earlier_expired, earlier_jobs = worlds["writer"]
+    writer, reader, rows, sent = worlds["reader"]
+    earlier_writer, _, earlier_rows, earlier_sent = worlds["writer"]
     assert writer == [name for name in earlier_writer if name not in CONSENT_DUE]
-    assert (rows, expired, jobs) == (earlier_rows, earlier_expired, earlier_jobs)
+    assert (rows, sent) == (earlier_rows, earlier_sent)
     assert sorted(reader) == sorted(CONSENT_DUE)
     if kind == "challenge":
         assert ("expired",) in rows["v2_consent_challenges"]
-        assert writer[0] == "Store.consent_expire.locals._op"
+        assert writer[0] == EXPIRE_STEP
     else:
-        assert jobs == ["enrollment"]
-        assert "Store.consent_push_due.locals._op" in writer
+        assert sent == ["enrollment"] and PUSH_STEP in writer
 
 
 @pytest.mark.parametrize("kind", ["idle", "challenge", "push"])
@@ -269,26 +327,88 @@ def test_consent_reader_answers_match_the_writer(tmp_path, monkeypatch, kind):
     monkeypatch.setenv('EXPO_PROJECT_ID', PROJECT)
 
     async def check(env):
-        a = await consent_world(env, tmp_path, kind)
+        await consent_world(env, tmp_path, kind)
+        push_sends(monkeypatch)
         answers = answers_on_both(monkeypatch, env.store)
-        await consent_tick(env, a.registry)
+        await run_ticks(env, monkeypatch, 1)
         assert sorted(name for name, *_ in answers) == sorted(CONSENT_DUE)
         assert [(name, reader) for name, reader, _ in answers] == [(name, writer) for name, _, writer in answers]
         assert any(reader for _, reader, _ in answers) == (kind != "idle")
-    scenario(check, path=str(tmp_path / 'consent.sqlite3'))
+    consent_scenario(tmp_path, check)
 
 
-def test_a_reader_error_runs_the_writer_probe_and_transaction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answer", ["error", "none"])
+def test_a_reader_error_or_unclear_answer_runs_the_writer(tmp_path, monkeypatch, answer):
     async def check(env):
         await consent_world(env, tmp_path, "challenge")
         seen = record_calls(monkeypatch)
 
-        async def broken(fn, **_):
-            raise RuntimeError("reader unavailable")
-        monkeypatch.setattr(env.store, "read_feature", broken)
-        registry = env.server.operator_credential_registry
-        expired, jobs = await consent_tick(env, registry)
-        assert (expired, jobs) == ([], [])
-        assert await writer_calls(env.store, seen) == ["Store.consent_expire.locals._op", "Store.consent_push_due.locals._op"]
+        async def unclear(fn, **_):
+            if answer == "error":
+                raise RuntimeError("reader unavailable")
+            return None
+        monkeypatch.setattr(env.store, "read_feature", unclear)
+        await run_ticks(env, monkeypatch, 1)
+        assert await writer_calls(env.store, seen) == [EXPIRE_STEP, PUSH_STEP]
         assert ("expired",) in (await consent_rows(env.store))["v2_consent_challenges"]
-    scenario(check, path=str(tmp_path / 'consent.sqlite3'))
+    consent_scenario(tmp_path, check)
+
+
+def test_a_stalled_probe_is_bounded_outside_the_lock_and_never_queued_twice(tmp_path, monkeypatch):
+    async def check(env):
+        await consent_world(env, tmp_path, "challenge")
+        seen = record_calls(monkeypatch)
+        release, reads = stalled_reads(monkeypatch, env)
+        try:
+            await run_ticks(env, monkeypatch, PASSES)
+            # One outstanding probe per timer across every tick, none under the lock; each tick is unknown.
+            assert sorted(name for name, _, _ in reads) == sorted(CONSENT_DUE)
+            assert [locked for _, _, locked in reads] == [False, False]
+            assert Counter(await writer_calls(env.store, seen)) == Counter({EXPIRE_STEP: PASSES, PUSH_STEP: PASSES})
+            assert ("expired",) in (await consent_rows(env.store))["v2_consent_challenges"]
+        finally:
+            release.set()
+    consent_scenario(tmp_path, check)
+
+
+def test_cancelling_the_loop_during_a_probe_reraises_and_cancels_the_probe(tmp_path, monkeypatch):
+    async def check(env):
+        await consent_world(env, tmp_path, "challenge")
+        release, reads = stalled_reads(monkeypatch, env)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(server_module, "asyncio", Ticks(PASSES))
+                loop = asyncio.create_task(env.server.consent_expiry_loop())
+                while not reads:
+                    await asyncio.sleep(0.01)
+                loop.cancel()
+                await asyncio.wait({loop}, timeout=10)
+            assert loop.cancelled()
+            [(_, read, _)] = reads
+            await asyncio.wait({read}, timeout=10)
+            assert read.cancelled()
+        finally:
+            release.set()
+    consent_scenario(tmp_path, check)
+
+
+def test_schedule_loop_logs_a_reader_error_and_keeps_its_cadence(tmp_path, monkeypatch, caplog):
+    store, spawn, surface = schedule_world(tmp_path, "schedule")
+    try:
+        read, failed = store.read_feature, []
+
+        async def flaky(fn, **kwargs):
+            # The boot pass and the first full pass fail; the due schedule fires after.
+            if len(failed) < 4:
+                failed.append(store_call_diag.call_name(fn))
+                raise RuntimeError("reader unavailable")
+            return await read(fn, **kwargs)
+        monkeypatch.setattr(store, "read_feature", flaky)
+        with caplog.at_level(logging.ERROR, logger=window_schedule.log.name):
+            run_passes(monkeypatch, surface, PASSES)
+        assert set(failed) == SCHEDULE_DUE
+        messages = {record.getMessage() for record in caplog.records}
+        assert {"recurring due read failed", "scheduled due read failed"} <= messages
+        assert len(spawn.calls) == 1
+    finally:
+        store.stop()
