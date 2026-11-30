@@ -1932,14 +1932,14 @@ class AssistantLaneRulings:
                     "SELECT * FROM v2_assistant_lane_rulings WHERE state='unruled_disabled'")]
         return await self.store.submit(op)
 
-    async def _mark_unanswered(self, now: float | None = None) -> None:
+    async def _mark_unanswered(self, now: float | None = None, *, periodic: bool = False) -> None:
         composite = self._composite()
         if composite is None or not composite.enabled:
             return
         now = time.time() if now is None else now
         stream_id = composite.config.stream_id
-        def write(conn):
-            with conn:
+        def write(conn, *, probe=False):
+            with nullcontext() if probe else conn:
                 if not self.store._strict_publication_state_conn(conn, stream_id)["enabled"]:
                     return []
                 host, _, name = stream_id.partition(":")
@@ -1967,6 +1967,8 @@ class AssistantLaneRulings:
                         continue
                     if now - landed < UNANSWERED_AFTER_SECONDS:
                         continue
+                    if probe:
+                        return True
                     timestamp = datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z")
                     event = {"stream_id": stream_id, "provider": "composite", "kind": "ASSIST_TEXT",
                              "text": f"No reply from {composite.config.title} yet to this message.", "publish_kind": "unanswered",
@@ -1981,6 +1983,11 @@ class AssistantLaneRulings:
                     if event_id is not None:
                         inserted.append({**event, "daemon_seq": event_id})
                 return inserted
+        try:
+            if periodic and not await self.store.read_feature(lambda conn: bool(write(conn, probe=True))):
+                return
+        except Exception:
+            log.exception("assistant unanswered-marker probe failed; running the sweep")
         for event in await self.store.submit(write):
             composite._advance_summary(event)
             if self.server.broadcast is not None:
@@ -1991,14 +1998,14 @@ class AssistantLaneRulings:
                     await report_broadcast_failure(self.server.broadcast, [event], "unanswered")
                     raise
 
-    async def tick(self) -> bool:
+    async def tick(self, *, periodic: bool = False) -> bool:
         advisor_pending = False
         try:
-            advisor_pending = await self.advisor_sessions.tick()
+            advisor_pending = await self.advisor_sessions.tick(periodic=periodic)
         except Exception:
             log.exception("assistant advisor-session check failed; will retry")
         try:
-            await self._mark_unanswered()
+            await (self._mark_unanswered(periodic=True) if periodic else self._mark_unanswered())
         except Exception:
             log.exception("assistant unanswered-marker check failed; will retry")
         try:
@@ -2072,7 +2079,7 @@ class AssistantLaneRulings:
                 pass
             self._wake.clear()
             try:
-                pending = await self.tick()
+                pending = await self.tick(periodic=True)
             except Exception:
                 pending = True
                 log.exception("assistant lane ruling reconciliation failed; will retry")
