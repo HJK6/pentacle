@@ -26,7 +26,7 @@ from inventory import InventoryEmitter  # noqa: E402
 from presence import RemotePresence  # noqa: E402
 from routing_integrity import RoutingIntegrity  # noqa: E402
 from sessions import Sessions  # noqa: E402
-from main import assemble_sessions
+from main import assemble_sessions, attach_event_push_reactions
 from store import Store  # noqa: E402
 
 
@@ -97,6 +97,7 @@ def _sink(
     )
     # Deterministic secret without touching the process env.
     ep._secret = lambda: _wrap(secret)  # type: ignore[assignment]
+    attach_event_push_reactions(ep)
     return ep, broadcasts, alerts
 
 
