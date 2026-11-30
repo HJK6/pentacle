@@ -2759,7 +2759,9 @@ class Server:
                 actor = (auth.get('stream_id'), auth.get('session_generation'))
                 await self.store.require_current_actor(*actor)
                 actor_reset = host_transfer.actor_context.set(actor)
-            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events'}:
+            # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
+            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
+                                                        'event.push'}:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -4178,8 +4180,10 @@ class Server:
         if self._any_composite_enabled():
             hello["capabilities"] = {"assistant_composite_v1": True}
         if self._work_lanes_capable_for_message(msg):
-            # The hello bootstrap carries the same projection as the push frame.
-            snapshot["work_lanes"] = await self.work_lanes.current()
+            # The hello bootstrap carries the same projection as the push frame;
+            # on a busy advisory reader the next frame is sent even if unchanged.
+            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True)
+            except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
         frames: list[dict[str, Any]] = [hello, snapshot]
@@ -4242,7 +4246,8 @@ class Server:
             active = [self._dot_project_session(row) for row in active]
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
-            reply["work_lanes"] = await self.work_lanes.current()
+            try: reply["work_lanes"] = await self.work_lanes.current(read=True)
+            except StoreReadBusy: self.work_lanes.force_emit()
         return reply
 
     @staticmethod
@@ -5419,7 +5424,8 @@ class Server:
             composite.ruling_hook = self.lane_rulings.request_composite
         try:
             if msg.get("operation") == "work_lane.set_members":
-                shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""))
+                try: shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""), read=True)
+                except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
                 # Let the store handle stale CAS and replay before catalog checks.
                 if (shown and shown["lane"]["version"] == msg.get("expected_lane_version")
                         and isinstance(msg.get("payload"), dict)):
@@ -5535,8 +5541,9 @@ class Server:
         before_lane_id = msg.get("before_lane_id")
         if before_lane_id is not None and not isinstance(before_lane_id, str):
             raise VerbError("work_lanes_list_invalid", "before_lane_id must be a string")
-        return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
-                                          before_updated_at=before, before_lane_id=before_lane_id)
+        try: return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
+                                               before_updated_at=before, before_lane_id=before_lane_id)
+        except StoreReadBusy: raise VerbError("work_lanes_busy", "Lanes are busy; retry", retryable=True, action_committed=False) from None
 
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
@@ -6505,7 +6512,8 @@ class Server:
         """
         actor_kind = actor_kind or self.sessions.assistant.manager_kind
         revision = (await self.store.lifecycle_authority_current())["revision"]
-        await self.store.lifecycle_authority_audit(
+        await lifecycle_authority.append_audit(
+            self.store,
             action=f"manager_{action}", actor_kind=actor_kind,
             actor_identity=str(auth.get("stream_id") or "") or None,
             actor_generation=auth.get("session_generation"), target_stream_id=target,
@@ -6688,22 +6696,47 @@ class Server:
         return self._consent_expiry_task
 
     async def consent_expiry_loop(self) -> None:
-        while True:
-            await asyncio.sleep(1)
+        # Each timer's probe runs on the feature reader before authority_lock is taken, never under it.
+        # Only a clear no within the bound skips the writer step, which asks the same probe again.
+        # The loop keeps at most one probe outstanding: while a stalled one is pending, every timer is
+        # unknown and runs its writer step without a read. Leaving the loop cancels that probe.
+        probe_bound_s = 2.0
+        outstanding: asyncio.Future | None = None
+
+        async def has_work(probe) -> bool:
+            nonlocal outstanding
+            if outstanding is not None and not outstanding.done():
+                return True
+            read = outstanding = asyncio.ensure_future(self.store.read_feature(probe))
+            read.add_done_callback(lambda done: done.cancelled() or done.exception())
             try:
-                async with self.sessions.assistant.authority_lock:
-                    expired = await _finish_despite_cancel(self.store.consent_expire(self.operator_credential_registry, self.sessions.assistant.role))
-                if expired:
-                    await self._publish_consent()
-                # Transport occurs outside authority_lock; no remote I/O holds admission.
-                async with self.sessions.assistant.authority_lock:
-                    jobs = await _finish_despite_cancel(self.store.consent_push_due(self.operator_credential_registry, self.sessions.assistant.role))
-                import consent_push
-                for job in jobs:
-                    outcome = await consent_push.send(job)
-                    await self.store.consent_push_finish(job, outcome)
+                return await asyncio.wait_for(asyncio.shield(read), probe_bound_s) is not False
             except Exception:
-                log.exception("consent expiry failed", extra={"subsystem": "consent", "bug_ref": "mobile_faceid_privileged_consent_2026_09"})
+                return True
+
+        try:
+            while True:
+                await asyncio.sleep(1)
+                try:
+                    expired, jobs = [], []
+                    if await has_work(self.store.consent_expire_probe):
+                        async with self.sessions.assistant.authority_lock:
+                            expired = await _finish_despite_cancel(self.store.consent_expire(self.operator_credential_registry, self.sessions.assistant.role))
+                    if expired:
+                        await self._publish_consent()
+                    # Transport occurs outside authority_lock; no remote I/O holds admission.
+                    if await has_work(self.store.consent_push_due_probe):
+                        async with self.sessions.assistant.authority_lock:
+                            jobs = await _finish_despite_cancel(self.store.consent_push_due(self.operator_credential_registry, self.sessions.assistant.role))
+                    import consent_push
+                    for job in jobs:
+                        outcome = await consent_push.send(job)
+                        await self.store.consent_push_finish(job, outcome)
+                except Exception:
+                    log.exception("consent expiry failed", extra={"subsystem": "consent", "bug_ref": "mobile_faceid_privileged_consent_2026_09"})
+        finally:
+            if outstanding is not None:
+                outstanding.cancel()
 
     @staticmethod
     def _log_close_unauthorized(auth: dict[str, Any]) -> None:

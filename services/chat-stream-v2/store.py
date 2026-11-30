@@ -119,6 +119,7 @@ from store_specs import (
 )
 from claude_jsonl_norm import strip_peer_delivery_envelope
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
+from receipt_proof import SWEPT_REASON
 from v2_runtime import iso_now, primary_assistant_name
 
 
@@ -566,14 +567,15 @@ def _upsert_spawn_outcome(
     return True
 
 
-def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: str) -> sqlite3.Row | None:
+def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: str, *,
+                                receipt_stream: str | None = None) -> sqlite3.Row | None:
     """Canonical retained receipt row, shared by readers and transactional drain."""
     from receipt_proof import epoch, proved_pending_precedence
     rows = history_query(conn,
         """SELECT rowid AS receipt_rowid, * FROM v2_send_receipts
            WHERE to_stream_id=? AND request_id=?
            ORDER BY rowid""",
-        (target, request),
+        (target, request), receipt_stream=receipt_stream,
     ).fetchall()
     if not rows:
         return None
@@ -740,21 +742,176 @@ def _project_session_events_conn(
     return projected
 
 
+# -- S3 sweep (S2 PR 3) --------------------------------------------------------
+
+#: `_terminate_pane` ok / carcass, a pane confirmed gone at entry, or a remote
+#: pane confirmed gone. Offline, reconciler and rollback closes carry none.
+DEATH_EVIDENCE = frozenset({"terminated", "carcass", "absent_confirmed", "remote_absent"})
+#: These terminate the pane through the generic close, yet are not a seat death.
+NO_EVIDENCE_CLOSE_KINDS = frozenset({"handed_off", "spawn_rollback"})
+SWEEP_LIMIT = 64
+SWEEP_NOTICE_KIND = "send_swept"
+SWEEP_NOTICE_TEXT = ("Send {request} to {target} was not delivered: the seat closed before delivery "
+               "was proven; the message may or may not have been read.")
+
+# Requests to this stream whose latest row is still pending and was pasted
+# into this generation (`_input_proof`); newest first.
+_SWEEP_CANDIDATES = (
+    "FROM v2_send_receipts r JOIN (SELECT request_id, MAX(rowid) AS rid FROM v2_send_receipts "
+    "WHERE to_stream_id=? GROUP BY request_id) x ON x.rid=r.rowid "
+    "WHERE r.state='accepted' AND json_valid(r.meta_json) "
+    "AND json_extract(r.meta_json,'$._input_proof.proof_generation')=?")
+
+
+def _sweep_agent_sender(conn: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+    """An agent seat to tell, never a daemon notice's sender or an assistant
+    composite: the composite owns the route and redelivers it (host transfer)."""
+    sender = str(row["from_stream_id"] or "")
+    actor = str(row["actor_stream_id"] or "")
+    if ":" not in sender or sender == row["to_stream_id"] or "daemon:" in (sender[:7], actor[:7]):
+        return None
+    if conn.execute("SELECT 1 FROM sessions WHERE host=? AND session_name=? AND provider='composite'",
+                    tuple(sender.split(":", 1))).fetchone():
+        return None
+    return sender
+
+
+def _sweep_candidate_conn(conn: sqlite3.Connection, target: str, request: str, generation: str,
+                          born: str) -> tuple[sqlite3.Row, dict] | None:
+    """The request's effective row and `_input_proof` when it is pending, has
+    no `landed` row anywhere in its history, and was pasted into this
+    generation and lifecycle; otherwise None."""
+    from receipt_proof import PENDING_DELIVERIES
+
+    row = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
+    if (row is None or row["state"] != "accepted" or row["delivery"] not in PENDING_DELIVERIES
+            or row["reason"] == "front_desk_held"):
+        return None
+    if history_query(conn, "SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                     "AND state='landed' LIMIT 1", (target, request), receipt_stream=target).fetchone():
+        return None
+    proof = json.loads(row["meta_json"]).get("_input_proof") or {}
+    if proof.get("proof_generation") != generation or proof.get("proof_session_created_at") != born:
+        return None
+    return row, proof
+
+
+def _sweep_row_conn(conn: sqlite3.Connection, target: str, request: str, row: sqlite3.Row) -> None:
+    """Append `not_landed` / `seat_closed_unproven` and tell an agent sender once."""
+    from store_routing import _insert_outbound_notice_conn
+    from outbound_notices import ensure_notice_marker
+
+    _insert_send_receipt_row(
+        conn, to_stream_id=target, request_id=request, receipt_id=row["receipt_id"],
+        state="not_landed", optimistic_id=row["optimistic_id"], wire_digest=row["wire_digest"],
+        display_text=row["display_text"], content_kind=row["content_kind"],
+        attachments_json=row["attachments_json"], delivery="not_landed", submission_confirmed=False,
+        reason=SWEPT_REASON, attempts=row["attempts"], created_at=iso_now(),
+        from_stream_id=row["from_stream_id"], actor_stream_id=row["actor_stream_id"],
+        actor_trusted=bool(row["actor_trusted"]), meta_json=row["meta_json"], commit=False)
+    if sender := _sweep_agent_sender(conn, row):
+        notice_id = f"{SWEEP_NOTICE_KIND}:{target}:{request}:{row['receipt_id']}"
+        _insert_outbound_notice_conn(
+            conn, notice_id=notice_id, kind=SWEEP_NOTICE_KIND, dedupe_key=notice_id,
+            recipient_stream_id=sender, tell_id=notice_id, source_stream_id=target,
+            body=ensure_notice_marker(notice_id, SWEEP_NOTICE_TEXT.format(request=request, target=target)))
+
+
+def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name: str, generation: str | None,
+                               evidence: str, *, limit: int | None = None) -> list[str]:
+    """S3 sweep (S2 PR 3), inside the close CAS's writer transaction and only for
+    a close with death evidence. Store the evidence, then end the dead
+    generation's pasted, unproven sends with `not_landed` / `seat_closed_unproven`
+    and tell an agent sender once, in a SAVEPOINT: a sweep error never fails the
+    close. Nothing reads the dead seat's transcript afterwards, so the reason
+    means unproven; a `landed` row anywhere in a request's history is never
+    touched, and receipt precedence is unchanged.
+
+    A send whose echo ingest already bound (`_input_proof.proof_event_id`) may
+    have been read, so it is skipped here and returned: after the close commits,
+    `Store.mark_closed` runs the existing `late_user_proof` transition for it,
+    off the writer, then `_sweep_after_proof_conn` sweeps it if still pending."""
+    target = f"{host}:{session_name}"
+    conn.execute("UPDATE v2_session_generation_history SET death_evidence=? "
+                 "WHERE host=? AND session_name=? AND generation=?", (evidence, host, session_name, generation))
+    # The history row can be missing (INSERT OR IGNORE): the evidence in hand decides.
+    born = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
+                        (host, session_name)).fetchone()
+    if not generation or born is None:
+        return []
+    limit = SWEEP_LIMIT if limit is None else limit
+    swept, bound = 0, []
+    conn.execute("SAVEPOINT receipt_sweep")
+    try:
+        requests = [r[0] for r in conn.execute(
+            f"SELECT r.request_id {_SWEEP_CANDIDATES} ORDER BY r.rowid DESC LIMIT ?",
+            (target, generation, limit + 1)).fetchall()]
+        if len(requests) > limit:
+            total = conn.execute(f"SELECT COUNT(*) {_SWEEP_CANDIDATES}", (target, generation)).fetchone()[0]
+            log.warning("receipt_sweep_overflow stream=%s generation=%s count=%d", target, generation, total - limit)
+            requests = requests[:limit]
+        for request in requests:
+            if (candidate := _sweep_candidate_conn(conn, target, request, generation, born[0])) is None:
+                continue
+            row, proof = candidate
+            if proof.get("proof_event_id") is not None:
+                bound.append(request)
+                continue
+            _sweep_row_conn(conn, target, request, row)
+            swept += 1
+    except Exception as exc:  # noqa: BLE001 - the pane is already dead; the close must commit
+        conn.execute("ROLLBACK TO receipt_sweep")
+        conn.execute("RELEASE receipt_sweep")
+        log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
+        return []
+    conn.execute("RELEASE receipt_sweep")
+    if swept or bound:
+        log.info("receipt_sweep stream=%s generation=%s evidence=%s swept=%d bound=%d",
+                 target, generation, evidence, swept, len(bound))
+    return bound
+
+
+def _sweep_after_proof_conn(conn: sqlite3.Connection, target: str, generation: str,
+                            requests: list[str]) -> int:
+    """The sweep's second transaction (S2 PR 3 repair 2): each bound request the
+    existing transition did not promote, and that is still the latest pending
+    row by the same candidate check, is swept with its notice."""
+    host, session_name = target.split(":", 1)
+    born = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
+                        (host, session_name)).fetchone()
+    swept = 0
+    if born is not None:
+        for request in requests:
+            if (candidate := _sweep_candidate_conn(conn, target, request, generation, born[0])) is not None:
+                _sweep_row_conn(conn, target, request, candidate[0])
+                swept += 1
+    conn.commit()
+    if swept:
+        log.info("receipt_sweep_after_proof stream=%s generation=%s swept=%d", target, generation, swept)
+    return swept
+
+
+def _log_late_proof_after_sweep(target: str, request: str) -> None:
+    """Nothing reads a dead seat's transcript, so this is an incident for the planner."""
+    log.warning("late_proof_after_sweep request_id=%s stream=%s", request, target)
+
+
 def _insert_send_receipt_row(
     conn: sqlite3.Connection, *, to_stream_id: str, request_id: str, receipt_id: str,
     state: str, optimistic_id: str | None, wire_digest: str, display_text: str,
     content_kind: str, attachments_json: str, delivery: str, submission_confirmed: bool,
     reason: str | None, attempts: int | None, created_at: str,
     from_stream_id: str | None, actor_stream_id: str | None, actor_trusted: bool,
-    meta_json: str = "{}",
+    meta_json: str = "{}", commit: bool = True,
 ) -> dict[str, Any]:
     """Append one immutable send-receipt row and return its rowid-bearing projection.
 
     The single authoritative INSERT shared by ``append_send_receipt`` and the
     atomic ``claim_or_coalesce_send`` claim, so both write identical column shapes.
+    ``commit=False`` leaves the caller's transaction (the close's sweep) open.
     """
     try:
-        if not conn.in_transaction:
+        if commit and not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         receipt_rowid = next_receipt_rowid(conn)
         cur = conn.execute(
@@ -775,9 +932,11 @@ def _insert_send_receipt_row(
                 str(meta_json or "{}"),
             ),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except BaseException:
-        conn.rollback()
+        if commit:
+            conn.rollback()
         raise
     row = conn.execute(
         "SELECT rowid AS receipt_rowid, * FROM v2_send_receipts WHERE rowid=?",
@@ -1667,6 +1826,14 @@ class _StoreReadExpired(TimeoutError):
     """An unscoped history callback expired before its writer turn."""
 
 
+#: A feature read's deadline from submit, in seconds; a caller may pass a smaller one.
+FEATURE_READ_DEADLINE_S = 5.0
+
+
+class FeatureReadTimeout(TimeoutError):
+    """A feature read passed its deadline; its caller handles it as a reader error."""
+
+
 def _materialize_history_result(result):
     if isinstance(result, sqlite3.Cursor):
         with closing(result):
@@ -1680,7 +1847,7 @@ class _StoreReader:
             summary_label="store_read_top", flush_send=False, worker=worker, window_origin=window_origin)
         self.queue = deque()
         self.thread = None
-        self.active = False
+        self.active = False  # else the running callable's name
 
 
 class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStoreMixin, WorkLaneEpisodesStoreMixin, VoiceOperationsStoreMixin, WorkIndexStoreMixin, store_attachments.AttachmentStoreMixin, _WorkLanesStoreMixin, _ExternalWorkStoreMixin, QaStoreMixin, store_usage.UsageStoreMixin, ExchangeStoreMixin, AssistantBindingStoreMixin, _RoutingStoreMixin, _SpecPersistenceMixin, _WatchWakeStoreMixin, VoiceAnswersStoreMixin):
@@ -1696,6 +1863,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # Shared with Sessions: ownership/binding writes cannot outrun a close
         # between its final authoritative admission and process termination.
         self.session_graph_lock = asyncio.Lock()
+        # A close's bound-send follow-up (S2 PR 3), run with no lock held.
+        self._after_close_tasks: set[asyncio.Task] = set()
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -1941,6 +2110,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(chat_recovery.RANGE_DDL)
             for ddl in store_usage.DDL:
                 conn.execute(ddl)
+            if "death_evidence" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_session_generation_history)")}:
+                conn.execute("ALTER TABLE v2_session_generation_history ADD COLUMN death_evidence TEXT")
             if "no_watch" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
                 conn.execute("ALTER TABLE sessions ADD COLUMN no_watch INTEGER NOT NULL DEFAULT 0")
             for ddl in WATCH_WAKE_DDL:
@@ -2336,7 +2507,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return
                     reader.diag.queue_depth_max = max(reader.diag.queue_depth_max, len(reader.queue))
                     fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
-                    reader.active = True
+                    reader.active = name
                     is_closing = self._closing
                 started = time.monotonic()
                 if fut.cancelled() or (deadline is not None and started >= deadline):
@@ -2393,8 +2564,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Run an advisory main-database read and return materialized results."""
         return await self._read(self._advisory, fn, deadline=None)
 
-    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False) -> Any:
-        """Run a feature's main-database read on the feature reader; the caller waits, never busy.
+    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False,
+                           deadline_s: float | None = None) -> Any:
+        """Run a feature's main-database read on the feature reader; the caller waits up to
+        its deadline, never busy.
+
+        A feature read has a 5 s deadline from submit (`FEATURE_READ_DEADLINE_S`); `deadline_s`
+        may only shorten it. Past it the caller gets `FeatureReadTimeout` and does exactly what
+        it does on a reader error. A read still queued is dropped at dequeue; one already
+        running finishes on the reader and its result is discarded.
 
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
         lines: it runs on the history reader, when one is bound, so it cannot hold up
@@ -2406,18 +2584,42 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         results (no cursor or iterator), manages no transaction, and never waits on
         another read: a read submitted from inside the reader's callback, on its thread
         or bridged to an event loop, raises."""
+        if deadline_s is None:
+            deadline_s = FEATURE_READ_DEADLINE_S
+        elif not deadline_s <= FEATURE_READ_DEADLINE_S:
+            raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
+                             f"got {deadline_s!r}")
+        submitted = time.monotonic()
         reader = self._history if slow and self._history_binding is not None else self._feature
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
-        if actor is not None:
-            operation = fn
+        operation, started = fn, []
 
-            @wraps(operation)
-            def fn(conn):
+        # Always wrapped, so a timed-out caller knows whether its callback started.
+        @wraps(operation)
+        def fn(conn):
+            started.append(True)
+            if actor is not None:
                 host_transfer.require_active(conn, *actor)
-                return operation(conn)
-        return await self._read(reader, fn, deadline=None, fenced=True)
+            return operation(conn)
+        try:
+            async with asyncio.timeout(deadline_s):
+                return await self._read(reader, fn, deadline=submitted + deadline_s, fenced=True)
+        except TimeoutError:
+            if time.monotonic() < submitted + deadline_s:
+                raise
+            ran = bool(started)
+            with self._read_ready:
+                # Every timeout is counted; only the first since the reader's last hourly line logs.
+                first = sum(reader.diag.timeouts) == sum(reader.diag.timeouts_reported)
+                reader.diag.timeouts[1 if ran else 0] += 1
+                running = reader.active or "nothing"
+            if first:
+                log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
+                            store_call_diag.call_name(fn), "running" if ran else "queued",
+                            time.monotonic() - submitted, running)
+            raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""
@@ -2686,18 +2888,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     def _mirror_source_event_conn(
         self, conn: sqlite3.Connection, *, source_stream_id: str,
         source_event: dict[str, Any], source_event_id: int, recorded_at: float,
-    ) -> None:
+    ) -> tuple[int, str] | None:
         """Project an admitted source event for whichever named assistant owns it.
 
         Each named assistant has at most one mirror binding and a
         distinct source seat, so at most one binding matches ``source_stream_id``.
+        Returns the mirror's fate: its (event id, composite stream id), or None.
         """
+        fate = None
         for binding in list(self._assistant_mirror_binding.values()):
-            self._mirror_source_event_for_binding(
+            projected = self._mirror_source_event_for_binding(
                 conn, binding, source_stream_id=source_stream_id,
                 source_event=source_event, source_event_id=source_event_id,
                 recorded_at=recorded_at,
             )
+            if fate is None:
+                fate = projected
+        return fate
 
     def _assistant_turn_inputs_conn(self, conn, source_stream_id, session_created_at,
                                     source_event_id, transcript, window_start=0):
@@ -2752,7 +2959,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         source_stream_id: str, source_generation: str, session_created_at: str, transcript: str,
         window_start: int, source_event: dict[str, Any], source_event_id: int, body: str,
         recorded_at: float,
-    ) -> bool:
+    ) -> tuple[int, str] | None:
         """Project the proven operator dispatch across later excluded peer inputs."""
         from tell_proof import input_origin, operator_dispatch, delivery_wire
         route = None
@@ -2765,7 +2972,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
-                return False
+                return None
             dispatch = operator_dispatch(conn, source_stream_id, delivery_wire(event), source_generation)
             route = conn.execute(
                 "SELECT dispatch_id,input_identity,reply_to_question_id FROM v2_assistant_composite_routes "
@@ -2776,13 +2983,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone() if dispatch else None
             break
         if route is None:
-            return False
+            return None
         dispatch_id = str(route["dispatch_id"])
         if conn.execute(
             "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND dispatch_id=? LIMIT 1",
             (composite_stream_id, dispatch_id),
         ).fetchone() is not None:
-            return False
+            return None
         reply_to_message_id = route["input_identity"]
         reply_to_question_id = route["reply_to_question_id"]
         origin = {"stream_id": source_stream_id, "generation": source_generation,
@@ -2830,7 +3037,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             extra={"subsystem": "assistant_mirror",
                    "bug_ref": "pentacle__dispatch_turn_final_projection_2026_10"},
         )
-        return True
+        return int(cur.lastrowid), composite_stream_id
 
     def _proactive_turn_publication_conn(
         self, conn: sqlite3.Connection, composite_stream_id: str, *, source_stream_id: str,
@@ -2961,8 +3168,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, conn: sqlite3.Connection, binding: tuple[str, str, str, bool, str], *,
         source_stream_id: str, source_event: dict[str, Any], source_event_id: int,
         recorded_at: float,
-    ) -> None:
-        """Project an admitted source event in its ingest transaction only."""
+    ) -> tuple[int, str] | None:
+        """Project an admitted source event in its ingest transaction only; return the mirror's fate."""
         effective = self._effective_mirror_source_conn(conn, binding)
         if effective is None:
             return
@@ -3029,15 +3236,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # the search too, preventing old dispatches crossing a metadata upgrade.
             boundary = self._assistant_turn_boundary_conn(conn, source_stream_id, source["created_at"],
                                                           source_event_id, transcript, record)
-            if self._project_dispatch_turn_final_conn(
+            fate = self._project_dispatch_turn_final_conn(
                 conn, binding[0], composite_created_at=composite["created_at"],
                 source_stream_id=source_stream_id, source_generation=source_generation,
                 session_created_at=source["created_at"], transcript=transcript,
                 window_start=boundary["event_id"] if boundary else 0,
                 source_event=source_event, source_event_id=source_event_id,
                 body=body, recorded_at=recorded_at,
-            ):
-                return
+            )
+            if fate is not None:
+                return fate
         # A direct intent is durable before any provider input. Suppress through
         # all ambiguous delivery states, including a held receipt, until the
         # matching final publication or a proven no-submit failure. A landed,
@@ -3192,29 +3400,41 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             extra={"subsystem": "assistant_mirror",
                    "bug_ref": "assistant_chat_prose_mirror"},
         )
+        return int(cur.lastrowid), binding[0]
 
     async def assistant_mirror_event_for_source(self, source_event_id: int) -> dict[str, Any] | None:
-        """Return the committed canonical row for the live broadcaster."""
+        """Return the committed canonical row for a source whose mirror fate is unknown."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            return self._mirror_event_for_source_conn(conn, source_event_id)
+        return await self.read_feature(_op)
+
+    async def assistant_mirror_event(self, event_id: int) -> dict[str, Any] | None:
+        """Return the committed canonical row an append's mirror fate names."""
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute("SELECT event_json FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()
+            return None if row is None else dict(json.loads(row["event_json"])) | {"daemon_seq": event_id}
+        return await self.read_feature(_op)
+
+    @staticmethod
+    def _mirror_event_for_source_conn(conn: sqlite3.Connection, source_event_id: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
+            "JOIN session_event_tail t ON t.event_id=p.event_id "
+            "WHERE p.publication_key=? AND p.publish_kind='status' AND p.dispatch_id=''",
+            (f"mirror:{source_event_id}",),
+        ).fetchone()
+        if row is None:
+            # A dispatch turn final is keyed by its dispatch, so resolve it by origin.
             row = conn.execute(
                 "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
                 "JOIN session_event_tail t ON t.event_id=p.event_id "
-                "WHERE p.publication_key=? AND p.publish_kind='status' AND p.dispatch_id=''",
-                (f"mirror:{source_event_id}",),
+                "WHERE p.publication_key LIKE 'turnfinal:%' AND p.publish_kind='status' "
+                "AND json_extract(p.canonical_payload_json,'$.mirrored_from.event_id')=?",
+                (source_event_id,),
             ).fetchone()
-            if row is None:
-                # A dispatch turn final is keyed by its dispatch, so resolve it by origin.
-                row = conn.execute(
-                    "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
-                    "JOIN session_event_tail t ON t.event_id=p.event_id "
-                    "WHERE p.publication_key LIKE 'turnfinal:%' AND p.publish_kind='status' "
-                    "AND json_extract(p.canonical_payload_json,'$.mirrored_from.event_id')=?",
-                    (source_event_id,),
-                ).fetchone()
-            if row is None:
-                return None
-            return dict(json.loads(row["event_json"])) | {"daemon_seq": int(row["event_id"])}
-        return await self.submit(_op)
+        if row is None:
+            return None
+        return dict(json.loads(row["event_json"])) | {"daemon_seq": int(row["event_id"])}
 
     # -- event.push target pin ------------------------------------------------
 
@@ -3821,6 +4041,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         reason: str | None = None,
         attribution: dict[str, Any] | None = None,
         request_task: asyncio.Task | None = None,
+        death_evidence: str | None = None,
     ) -> dict[str, Any] | None:
         """Close one open generation with a durable compare-and-set.
 
@@ -3916,6 +4137,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 host=host, session_name=session_name, close_kind=close_kind,
                 disposition="closed", attribution=attribution, reason=reason,
             ))
+            if close_kind not in NO_EVIDENCE_CLOSE_KINDS and death_evidence in DEATH_EVIDENCE:
+                bound.extend(_sweep_unproven_sends_conn(conn, host, session_name, expected_generation,
+                                                        death_evidence) or ())
             with conn:
                 lifecycle_watch_conn(conn, time.time())
             conn.commit()
@@ -3924,6 +4148,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone())
 
         stream_id = f"{host}:{session_name}"
+        bound: list[str] = []
         lifecycle_lock = self.routing_integrity_lifecycle_lock(stream_id)
         try:
             async with lifecycle_lock:
@@ -3935,9 +4160,41 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 def transaction(conn: sqlite3.Connection) -> dict[str, Any] | None:
                     with conn:
                         return _op(conn)
-                return await self.submit(transaction)
+                closed = await self.submit(transaction)
         finally:
             self._retire_routing_integrity_lifecycle_lock(stream_id)
+        if bound and expected_generation:
+            # Sends the close's sweep skipped because ingest bound their echo:
+            # callers hold the graph and lifecycle locks across this close, so
+            # the follow-up is one tracked task (S2 PR 3 repair 3).
+            task = asyncio.get_running_loop().create_task(
+                self._settle_bound_sends_after_close(stream_id, expected_generation, bound))
+            self._after_close_tasks.add(task)
+            task.add_done_callback(self._after_close_tasks.discard)
+        return closed
+
+    async def _settle_bound_sends_after_close(self, target: str, generation: str, requests: list[str]) -> None:
+        """Run the existing `late_user_proof` transition for each bound send (its
+        guards and off-writer archive scan unchanged), then sweep what is still
+        pending in one short transaction (S2 PR 3 repairs 2-3). Runs as a tracked
+        task with no lock held; logs and drops its own errors. A crash or
+        shutdown in between leaves the sends pending on a closed seat."""
+        for request in requests:
+            try:
+                await self.reconcile_send_receipt(target, request, original_generation=generation)
+            except Exception as exc:  # noqa: BLE001 - the recheck below still sweeps it
+                log.warning("receipt_sweep_proof_failed stream=%s error=%s", target, type(exc).__name__)
+
+        def sweep(conn: sqlite3.Connection) -> int:
+            try:
+                return _sweep_after_proof_conn(conn, target, generation, requests)
+            except Exception:
+                conn.rollback()
+                raise
+        try:
+            await self.submit(sweep)
+        except Exception as exc:  # noqa: BLE001 - the close already committed
+            log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
 
     async def mark_reconciled_dead(
         self,
@@ -5696,12 +5953,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return records
         return await self.submit(_op)
 
+    @staticmethod
+    def consent_expire_probe(conn) -> bool:
+        """Whether `consent_expire` has work: its writer step asks this first, and its loop asks it
+        on the feature reader before taking a writer turn."""
+        return conn.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM v2_consent_offers WHERE state='pending') "
+                            "OR EXISTS (SELECT 1 FROM v2_consent_intents WHERE state='pending') "
+                            "OR EXISTS (SELECT 1 FROM v2_consent_challenges WHERE state='pending' AND expires_at<=?)",
+                            (time.time(),)).fetchone() is not None
+
     async def consent_expire(self, registry: Any, protected_role='assistant') -> list[dict[str, Any]]:
         def _op(conn):
-            if not conn.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM v2_consent_offers WHERE state='pending') "
-                                "OR EXISTS (SELECT 1 FROM v2_consent_intents WHERE state='pending') "
-                                "OR EXISTS (SELECT 1 FROM v2_consent_challenges WHERE state='pending' AND expires_at<=?)",
-                                (time.time(),)).fetchone():
+            if not self.consent_expire_probe(conn):
                 return []
             try:
                 from _shared import operator_auth
@@ -5740,10 +6003,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 raise
         return await self.submit(_op)
 
+    @staticmethod
+    def consent_push_due_probe(conn) -> bool:
+        """Whether `consent_push_due` has work, asked as `consent_expire_probe` is."""
+        return conn.execute("SELECT 1 FROM v2_consent_push_jobs WHERE state IN ('pending','retry','receipt') "
+                            "AND next_at<=? LIMIT 1", (time.time(),)).fetchone() is not None
+
     async def consent_push_due(self, registry, protected_role):
         def _op(conn):
-            if not conn.execute("SELECT 1 FROM v2_consent_push_jobs WHERE state IN ('pending','retry','receipt') "
-                                "AND next_at<=? LIMIT 1", (time.time(),)).fetchone():
+            if not self.consent_push_due_probe(conn):
                 return []
             from _shared import operator_auth
             import store_consent_push as push
@@ -5902,13 +6170,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return held
 
         return await self.submit(_op)
-
-    async def lifecycle_authority_audit(self, **fields: Any) -> None:
-        def _op(conn: sqlite3.Connection) -> None:
-            lifecycle_authority.audit(conn, **fields)
-            conn.commit()
-
-        await self.submit(_op)
 
     async def lifecycle_authority_audit_rows(self, target_stream_id: str | None = None,
                                              limit: int = 20) -> list[dict[str, Any]]:
@@ -6705,6 +6966,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         *,
         limit: int,
         commit_gaps_ms: list[float] | None = None,
+        mirror_fates: list[tuple[int, str] | None] | None = None,
     ) -> list[int | None | _EntryDropped] | None:
         """Append one submitted batch, fencing each lifecycle-bound row.
 
@@ -6718,7 +6980,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         Every predicate for an entry is evaluated before any write for it, so
         a drop leaves nothing partial behind.  Storage faults still fail the
         whole batch closed.  Entries without a lifecycle or binding retain the
-        existing non-Codex ingest behaviour.
+        existing non-Codex ingest behaviour.  Given ``mirror_fates``, a committed
+        batch appends one fate per result: the (event id, composite stream id)
+        of the mirror that row's transaction wrote, or None.
         """
         if limit <= 0:
             return None
@@ -6754,10 +7018,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if not prepared:
             return []
 
-        def _op(conn: sqlite3.Connection) -> tuple[list[int | None | _EntryDropped], float | None]:
+        def _op(conn: sqlite3.Connection) -> tuple[list[int | None | _EntryDropped], float | None,
+                                                   dict[int, tuple[int, str]]]:
             conn.execute("BEGIN")
             try:
                 inserted: list[int | None | _EntryDropped] = []
+                fates: dict[int, tuple[int, str]] = {}
                 for stream_id, event_json, event_key, identity, recorded_at, lifecycle, binding in prepared:
                     host, separator, session_name = stream_id.partition(":")
                     rebind: tuple[str, str] | None = None
@@ -6838,19 +7104,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     # the binding fence is safe.
                     # bug_ref: assistant_proactive_chat_status_publish
                     if source_id is not None and (lifecycle is not None or binding is not None):
-                        self._mirror_source_event_conn(
+                        fate = self._mirror_source_event_conn(
                             conn, source_stream_id=stream_id,
                             source_event=json.loads(event_json), source_event_id=source_id,
                             recorded_at=recorded_at,
                         )
+                        if fate is not None:
+                            fates[len(inserted)] = fate
                     inserted.append(source_id)
                 conn.commit()
-                return inserted, time.time() if commit_gaps_ms is not None else None
+                return inserted, time.time() if commit_gaps_ms is not None else None, fates
             except BaseException:
                 conn.rollback()
                 raise
 
-        inserted, committed_at = await self.submit(_op)
+        inserted, committed_at, fates = await self.submit(_op)
+        if mirror_fates is not None:
+            mirror_fates.extend(fates.get(index) for index in range(len(inserted)))
         # Count committed sequences before post-commit proof reconciliation.
         timing = request_timing.get()
         if timing is not None and timing.owner is not None and timing.owner is asyncio.current_task():
@@ -6919,6 +7189,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         wire_digest = _send_wire_digest(strip_peer_delivery_envelope(str(wire_text or "")))
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            # A close in the proof window swept this attempt and told its
+            # sender; the send's own final row must not re-pend it (S3 S1).
+            swept = conn.execute(
+                "SELECT rowid AS receipt_rowid, * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                "AND receipt_id=? AND reason=? ORDER BY rowid DESC LIMIT 1",
+                (target, request, receipt, SWEPT_REASON)).fetchone()
+            if swept is not None:
+                if state == "landed":
+                    _log_late_proof_after_sweep(target, request)
+                return _send_receipt_row(swept, include_rowid=True)
             return _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state=state, optimistic_id=optimistic_id, wire_digest=wire_digest,
@@ -7086,6 +7366,81 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return _project_send_receipt_row(conn, row)
 
         return await self.submit(finish)
+
+    async def pending_send_receipt_counts(self, *, older_than_s: float = 60.0,
+                                          window_s: float = 3600.0) -> dict[str, int]:
+        """Hourly `send_pending` line: requests whose latest row, written in the
+        last window, is still pending after 60 s, split by whether the target
+        seat is still open (S2 PR 3). A row whose echo ingest bound
+        (`_input_proof.proof_event_id`) and that was never promoted is counted
+        on its own, outside the seat-alive alarm."""
+        import receipt_proof as proof
+
+        def stamp(at: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+        def _op(conn):
+            now = time.time()
+            marks = ",".join("?" for _ in proof.PENDING_DELIVERIES)
+            targets = conn.execute(
+                "SELECT r.to_stream_id, json_valid(r.meta_json) AND "
+                "json_extract(r.meta_json,'$._input_proof.proof_event_id') IS NOT NULL "
+                "FROM v2_send_receipts r JOIN (SELECT MAX(rowid) AS rid "
+                "FROM v2_send_receipts WHERE created_at>=? GROUP BY to_stream_id, request_id) x ON x.rid=r.rowid "
+                f"WHERE r.created_at<=? AND r.state='accepted' AND r.delivery IN ({marks}) AND NOT EXISTS ("
+                "SELECT 1 FROM v2_send_receipts l WHERE l.to_stream_id=r.to_stream_id "
+                "AND l.request_id=r.request_id AND l.state='landed')",
+                (stamp(now - window_s - older_than_s), stamp(now - older_than_s),
+                 *sorted(proof.PENDING_DELIVERIES))).fetchall()
+            open_ids = {f"{h}:{n}" for h, n in conn.execute(
+                "SELECT host, session_name FROM sessions WHERE status='open'")}
+            unbound = [target for target, bound in targets if not bound]
+            alive = sum(1 for target in unbound if target in open_ids)
+            return {"pending_over_60s_seat_alive": alive, "pending_over_60s_seat_gone": len(unbound) - alive,
+                    "bound_unpromoted_over_60s": len(targets) - len(unbound)}
+
+        return await self.read(_op)
+
+    async def promote_send_receipt_queued(self, to_stream_id: str, request_id: str) -> dict[str, Any] | None:
+        """A late Claude `enqueue` for a still-pending send: append one
+        evidence-only landed + provider_queued row (S2 PR 2). Never delivers.
+        Only a `[send:]` header names the receipt; a no-header enqueue promotes
+        nothing."""
+        import receipt_proof as proof
+
+        target = str(to_stream_id or "").strip()
+        request = str(request_id or "").strip()
+        if not target or not request:
+            return None
+
+        def _op(conn):
+            rows = history_query(conn,
+                "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
+                "WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
+                (target, request)).fetchall()
+            if not rows:
+                return None
+            latest = rows[-1]
+            if latest["reason"] == SWEPT_REASON:
+                _log_late_proof_after_sweep(target, request)
+            prior, conflict = proof.proved_pending_precedence(rows)
+            if (latest["state"] != "accepted" or latest["delivery"] not in proof.PENDING_DELIVERIES
+                    or latest["reason"] == "front_desk_held" or prior is not None or conflict
+                    or len({r["receipt_id"] for r in rows}) != 1):
+                return None
+            inserted = _insert_send_receipt_row(
+                conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
+                state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
+                display_text=latest["display_text"], content_kind=latest["content_kind"],
+                attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
+                reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
+                from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
+                actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+            row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
+                               (inserted["receipt_rowid"],)).fetchone()
+            return _project_send_receipt_row(conn, row)
+
+        return await self.submit(_op)
 
     async def claim_or_coalesce_send(
         self,
@@ -7515,6 +7870,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def append_session_event(
         self, stream_id: str, event: dict[str, Any], *, identity: str | None, limit: int,
+        mirror_fates: list[tuple[int, str] | None] | None = None,
     ) -> int | None:
         """Durably record one normalized transcript event; return its `event_id`
         (the durable per-daemon `daemon_seq`) iff it was newly inserted, else None
@@ -7528,7 +7884,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         index is the exactly-once floor B13 needs — a replay-from-start after a
         rediscovery re-appends nothing. v1's suppression_frontier / send-correlation
         machinery is NOT lifted (D3 removed in v2). The caller broadcasts
-        `chat.event` iff this returns True, so a duplicate never re-broadcasts."""
+        `chat.event` iff this returns True, so a duplicate never re-broadcasts.
+        It writes no assistant mirror, so a committed call reports a None fate."""
         if not stream_id or limit <= 0:
             return False
         event_json = json.dumps(event, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
@@ -7559,6 +7916,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.rollback()
                 raise
         event_id = await self.submit(transaction)
+        if mirror_fates is not None:
+            mirror_fates.append(None)
         timing = request_timing.get()
         if (event_id is not None and timing is not None
                 and timing.owner is not None and timing.owner is asyncio.current_task()):
@@ -7583,8 +7942,22 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 proof = retained_proof(conn, payload)
                 if proof is None:
                     continue
+                # The echo can arrive after the send already landed (S2 PR 2
+                # proves a queued send from its enqueue first): bind the
+                # occurrence onto that landed row, never back to the anchor's
+                # pending state.
+                latest = history_query(conn,
+                    "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                    "ORDER BY rowid DESC LIMIT 1", (row["to_stream_id"], row["request_id"]),
+                    receipt_stream=row["to_stream_id"]).fetchone()
+                if latest is not None and latest["reason"] == SWEPT_REASON:
+                    _log_late_proof_after_sweep(row["to_stream_id"], row["request_id"])
+                    continue
+                if (latest is not None and latest["receipt_id"] == row["receipt_id"]
+                        and latest["state"] == "landed" and latest["submission_confirmed"]):
+                    row = latest
                 meta = json.loads(row["meta_json"])
-                meta["_input_proof"].update(proof)
+                meta.setdefault("_input_proof", {}).update(proof)
                 _insert_send_receipt_row(conn, to_stream_id=row["to_stream_id"], request_id=row["request_id"],
                     receipt_id=row["receipt_id"], state=row["state"], optimistic_id=row["optimistic_id"],
                     wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],

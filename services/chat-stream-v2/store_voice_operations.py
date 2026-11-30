@@ -154,7 +154,8 @@ class VoiceOperationsStoreMixin:
         )
 
     async def voice_list(self):
-        return await self.submit(
+        """Every operation in any state: a terminal one can still need an alert or late proof."""
+        return await self.read_feature(
             lambda conn: [
                 decode(r)
                 for r in conn.execute(
@@ -463,8 +464,8 @@ class VoiceOperationsStoreMixin:
         def op(conn):
             with conn:
                 conn.execute(
-                    "UPDATE voice_operations SET projected_revision=MAX(projected_revision,?) WHERE principal=? AND operation_id=?",
-                    (revision, principal, operation_id),
+                    "UPDATE voice_operations SET projected_revision=? WHERE principal=? AND operation_id=? AND projected_revision<?",
+                    (revision, principal, operation_id, revision),
                 )
 
         return await self.submit(op)

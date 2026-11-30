@@ -79,13 +79,13 @@ def test_cli_admit_never_executes_on_block(window, monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "BLOCKED:active_gate_or_deploy"
 
 
-@pytest.mark.parametrize("script", ["gate_env.py", "run_gate.py", "deploy.py"])
+@pytest.mark.parametrize("script", ["gate_env.py", "run_gate.py"])
 def test_fire_guard_active_process(monkeypatch, script):
     monkeypatch.setattr(sa.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=f"123 python python /fixture/{script} --run\n"))
     assert sa.fire_guard() == "BLOCKED:active_gate_or_deploy"
 
 
-@pytest.mark.parametrize("args", ["python -m deploy.deploy --run", "python3.13 -u /fixture/gate_env.py --run", "/fixture/Python.app/Contents/MacOS/Python scripts/run_gate.py unit"])
+@pytest.mark.parametrize("args", ["python3.13 -u /fixture/gate_env.py --run", "/fixture/Python.app/Contents/MacOS/Python scripts/run_gate.py unit"])
 def test_fire_guard_python_positions(monkeypatch, args):
     monkeypatch.setattr(sa.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=f"123 python {args}\n"))
     assert sa.fire_guard() == "BLOCKED:active_gate_or_deploy"

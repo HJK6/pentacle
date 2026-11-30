@@ -16,6 +16,7 @@ class SendAttempt(RequestTiming):
     paste_ms = proof_poll_ms = 0.0
     proof_polls = 0
     parent = None
+    started: float | None = None  # send_start, monotonic: the transcript proof bound's origin
 
     def add(self, queued, started, finished):
         super().add(queued, started, finished)
@@ -43,6 +44,9 @@ class SendTiming:
             "backend_attempts": 0, "backend_proof_under_1s": 0, "backend_pending_proof": 0, "backend_worst_ms": 0,
         }
         self.failures = 0
+        #: async () -> counts of receipts pending over 60 s (seat alive / gone), set at daemon start
+        self.pending_probe = None
+        self._pending_tasks: set = set()
 
     def emit(self, name, fields):
         """Schedule the line without waiting. It may precede the socket write."""
@@ -87,7 +91,20 @@ class SendTiming:
     def flush(self, now: float, *, force: bool = False) -> None:
         try:
             if force or now - self._window_start >= SUMMARY_INTERVAL_S:
+                covered = now - self._window_start
                 self._summarize(now)
+                if not force and self.pending_probe is not None:
+                    task = asyncio.get_running_loop().create_task(self._log_pending(covered))
+                    self._pending_tasks.add(task)
+                    task.add_done_callback(self._pending_tasks.discard)
+        except Exception:
+            self.failures += 1
+
+    async def _log_pending(self, window_s: float) -> None:
+        try:
+            # The whole interval since the previous roll, however quiet it was.
+            counts = await self.pending_probe(window_s=window_s)
+            log.info("send_pending %s", json.dumps(counts, separators=(",", ":")))
         except Exception:
             self.failures += 1
 

@@ -27,7 +27,8 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
 
     modules = {module_key(p): p for p in files}
     config = root / 'scripts/test-selection.json'
-    mapped = json.loads(config.read_text()).get('module_aliases', {}) if config.exists() else {}
+    selection = json.loads(config.read_text()) if config.exists() else {}
+    mapped = selection.get('module_aliases', {})
     moved = {module_key(root / physical): module_key(root / logical)
              for physical, logical in mapped.items()
              if (root / physical).is_file() or not (root / logical).is_file()}
@@ -42,9 +43,11 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
     for physical, logical in moved.items():
         aliases.setdefault(logical, set()).add(physical)
     reverse: dict[str, set[str]] = {}
+    sources = {}
     for name, path in modules.items():
         try:
-            tree = ast.parse(path.read_text(encoding='utf-8'))
+            sources[name] = path.read_text(encoding='utf-8')
+            tree = ast.parse(sources[name])
         except (SyntaxError, UnicodeDecodeError):
             continue
         for node in ast.walk(tree):
@@ -66,6 +69,10 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
         module = module_key(service / rel) if rel.endswith('.py') else ''
         physical = next((key for key, alias in moved.items() if alias == module), module)
         seen = {physical} if physical else set()
+        # A test data file is read by path, so it selects every module that names it or its folder.
+        if rel.startswith('tests/') and not rel.endswith('.py'):
+            names = {Path(rel).name, *Path(rel).parent.parts} - {'tests', 'fixtures'}
+            seen = {name for name, source in sources.items() if any(part in source for part in names)}
         pending = list(seen)
         while pending:
             for dependent in reverse.get(pending.pop(), set()) - seen:
@@ -82,6 +89,11 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
             selected.update(tests)
         else:
             unmapped.append(path)
+    # Some tests read service source by path, not by import, so any service .py change selects them.
+    # Only beside a unit test, so an empty or contract-only selection still runs the full unit tier.
+    if (any(path.startswith(SERVICE) and path.endswith('.py') for path in changed)
+            and any(Path(test).parent == Path('tests') for test in selected)):
+        selected.update(selection.get('service_py_always_selects', []))
     return sorted(selected), sorted(unmapped)
 
 

@@ -15,6 +15,7 @@ from assistant_composite import AssistantComposite
 from claude_jsonl_norm import normalize_claude_jsonl_record
 from ingest import append_ingested_event, broadcast_assistant_mirror
 from store import Store
+from mirror_fixtures import _file_db_dir, file_db, mirror_fate_agreement  # noqa: F401
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config
 
 
@@ -91,7 +92,7 @@ class Harness:
 
 def run(body, *, strict=False):
     async def go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         composite = None
         try:

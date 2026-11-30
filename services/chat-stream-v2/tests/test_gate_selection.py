@@ -57,7 +57,10 @@ def test_selected_empty_shard_passes_through_gate(tmp_path):
     subprocess.run(['git', 'update-ref', 'refs/remotes/origin/main', 'HEAD'], cwd=repo, check=True)
     test = repo / 'services/chat-stream-v2/tests/test_shard_fixture.py'
     test.write_text('def test_only(): pass\n')
-    subprocess.run(['git', 'add', str(test.relative_to(repo))], cwd=repo, check=True)
+    # Keep this the only selected test, so one of the two shards is empty.
+    config = repo / 'scripts/test-selection.json'
+    config.write_text(json.dumps({**json.loads(config.read_text()), 'service_py_always_selects': []}))
+    subprocess.run(['git', 'add', str(test.relative_to(repo)), 'scripts/test-selection.json'], cwd=repo, check=True)
     subprocess.run(['git', '-c', 'user.name=Test Agent', '-c', 'user.email=test@example.invalid',
                     'commit', '-qm', 'Add one selected test'], cwd=repo, check=True)
     env = os.environ.copy()
@@ -75,7 +78,39 @@ def test_selected_empty_shard_passes_through_gate(tmp_path):
     assert empty == 1
 
 
+PIN, HELPED = 'tests/fixtures/pin.json', 'tests/fixtures/helped.txt'
+
+
+@pytest.mark.parametrize('changed, expected', [
+    ([PIN], ['tests/test_pin.py']),
+    ([HELPED], ['tests/test_helped.py']),
+    ([PIN, 'leaf.py'], ['tests/test_leaf.py', 'tests/test_pin.py']),
+])
+def test_test_data_file_adds_tests_that_name_it(tmp_path, changed, expected):
+    prefix = 'services/chat-stream-v2/'
+    service = tmp_path / prefix
+    (service / 'tests/fixtures').mkdir(parents=True)
+    (service / 'leaf.py').write_text('VALUE = 1\n')
+    (service / 'tests/helper.py').write_text('NAME = "helped.txt"\n')
+    (service / 'tests/test_pin.py').write_text('PIN = "fixtures/pin.json"\n')
+    (service / 'tests/test_helped.py').write_text('import helper\n')
+    (service / 'tests/test_leaf.py').write_text('import leaf\n')
+    assert resolve(tmp_path, [prefix + path for path in changed]) == (expected, [])
+
+
+@pytest.mark.parametrize('fixture, test', [
+    ('feature_rules.json', 'tests/test_feature_rules.py'),
+    ('h2_capabilities/process_rows.txt', 'tests/test_capabilities.py'),
+])
+def test_real_pinned_fixture_selects_its_test(fixture, test):
+    repo = Path(__file__).resolve().parents[3]
+    selected, _ = resolve(repo, ['services/chat-stream-v2/tests/fixtures/' + fixture])
+    assert test in selected
+
+
 FIXTURE = 'services/chat-stream-v2/tests/test_shard_fixture.py'
+# Built in pieces so no module here names it by basename.
+UNNAMED = 'services/chat-stream-v2/tests/fixtures/' + '.'.join(['unnamed', 'json'])
 
 
 @pytest.mark.parametrize('changes, full', [
@@ -83,6 +118,7 @@ FIXTURE = 'services/chat-stream-v2/tests/test_shard_fixture.py'
     ({'scripts/gate_env.py': '\n', FIXTURE: 'def test_only(): pass\n'}, 'harness change scripts/gate_env.py'),
     ({FIXTURE: 'def test_only(): pass\n'}, None),
     ({FIXTURE: 'def test_only(): pass\n', 'notes.md': '# notes\n'}, None),
+    ({FIXTURE: 'def test_only(): pass\n', UNNAMED: '{}\n'}, f'harness change {UNNAMED}'),
 ])
 def test_empty_or_harness_stack_runs_full_unit_tier(tmp_path, changes, full):
     import os
@@ -153,3 +189,33 @@ def test_moved_flat_module_keeps_transitive_selection(tmp_path):
     (service / 'features/workflow/recurrence.py').unlink()
     assert resolve(tmp_path, [new]) == (['tests/test_schedule.py'], [])
     assert resolve(tmp_path, [prefix + 'features/workflow/unknown.py'])[1] == [prefix + 'features/workflow/unknown.py']
+
+
+@pytest.mark.parametrize('changed, expected', [
+    (['leaf.py'], (['tests/test_leaf.py', 'tests/test_pins.py'], [])),
+    (['tests/test_leaf.py'], (['tests/test_leaf.py', 'tests/test_pins.py'], [])),
+    (['README.md', 'scripts/tool.py'], ([], ['README.md', 'scripts/tool.py'])),
+    (['tests/fixtures/pin.json'], (['tests/test_leaf.py'], [])),
+    (['lone.py'], ([], ['lone.py'])),
+])
+def test_service_py_change_adds_always_selected_tests(tmp_path, changed, expected):
+    import json
+
+    prefix = 'services/chat-stream-v2/'
+    service = tmp_path / prefix
+    (service / 'tests').mkdir(parents=True)
+    (service / 'leaf.py').write_text('VALUE = 1\n')
+    (service / 'lone.py').write_text('VALUE = 1\n')
+    (service / 'tests/test_leaf.py').write_text('import leaf\nPIN = "pin.json"\n')
+    (service / 'tests/test_pins.py').write_text('pass\n')
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts/test-selection.json').write_text(
+        json.dumps({'service_py_always_selects': ['tests/test_pins.py']}))
+    paths = [path if path.startswith(('README', 'scripts/')) else prefix + path for path in changed]
+    selected, unmapped = resolve(tmp_path, paths)
+    assert (selected, [path.removeprefix(prefix) for path in unmapped]) == expected
+
+
+def test_real_service_module_selects_feature_rules():
+    repo = Path(__file__).resolve().parents[3]
+    assert 'tests/test_feature_rules.py' in resolve(repo, ['services/chat-stream-v2/event_push.py'])[0]

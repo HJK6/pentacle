@@ -1334,6 +1334,7 @@ class Sessions:
         close_kind: str = "session_close",
         attribution: dict[str, Any] | None = None,
         request_task: asyncio.Task | None = None,
+        death_evidence: str | None = None,
     ) -> dict[str, Any] | None:
         row = await self.store.mark_closed(
             host, session_name,
@@ -1342,6 +1343,7 @@ class Sessions:
             close_kind=close_kind, reason=reason,
             attribution=attribution,
             request_task=request_task,
+            death_evidence=death_evidence,
         )
         if row is not None and self._awaiter_wake is not None:
             self._awaiter_wake()
@@ -1839,8 +1841,10 @@ class Sessions:
         reap: dict[str, Any] = {"reap_status": "unknown", "survivors": []}
         if attendance_guard:
             await attendance_guard(None if pane_live else "confirmed_death" if pane_gone else "pane_unverified")
+        death_evidence = "absent_confirmed" if pane_gone else None
         if pane_live:
             state, pane_pid, reap = await self._terminate_pane(session_name)
+            death_evidence = "carcass" if state == "carcass" else "terminated"
             if state == "failed":
                 failure_reason = str(reap.get("reason") or "no_deliverable_signal")
                 await self._save_close_reap(
@@ -1876,6 +1880,7 @@ class Sessions:
             expected_generation=expected_generation,
             close_kind=close_kind,
             attribution=attribution,
+            death_evidence=death_evidence,
         )
         if closed is None and expected_generation is not None:
             current = await self.store.fetch_session(host, session_name)
@@ -2347,6 +2352,7 @@ class Sessions:
             expected_generation=expected_generation,
             close_kind=close_kind,
             attribution=attribution,
+            death_evidence="remote_absent",
         )
         if closed is None and expected_generation is not None:
             current = await self.store.fetch_session(host, session_name)

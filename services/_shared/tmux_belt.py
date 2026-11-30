@@ -6,6 +6,11 @@ run without ``-L``/``-S`` by this process, or by any child that inherits the
 environment, lands on a private server and never on the live default one.
 Helpers that build a child environment from scratch call ``carry_belt``.
 
+It also holds the test rule's first refusal: on a host whose live daemon runs from a checkout
+named in ``.config/pentacle-stream/runtime-checkout`` under the account's passwd home (gate wrappers replace ``$HOME``), a session
+rooted in that checkout, run with its venv, or given no test path without a window stops before collection. No file
+(hosted CI, a laptop clone) means no refusal; a file that names no absolute path refuses every session.
+
 One check stays: a direct in-process exec of a tmux binary with no ``-L``/``-S``
 whose environment has ``TMUX`` set or lacks the belt is refused before exec.
 
@@ -16,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -32,6 +38,8 @@ _belt: str | None = None
 _owner = False  # this process made the belt and stops its servers
 _pid: int | None = None
 _hooked = False
+RUNTIME_CHECKOUT_CONFIG = os.path.join(".config", "pentacle-stream", "runtime-checkout")
+ACCOUNT_HOME_ENV = "PENTACLE_TEST_ACCOUNT_HOME"  # test-only stand-in for the passwd home; closed gate envs never carry it
 
 
 class TmuxBeltError(RuntimeError):
@@ -54,6 +62,19 @@ def carry_belt(env: dict) -> dict:
         env["TMUX_TMPDIR"] = _belt
         env.pop("TMUX", None)
     return env
+
+
+def runtime_checkout() -> str | None:
+    """The live daemon's checkout: the config's first line that is not blank or a comment. No file: None; no absolute path: ValueError."""
+    path = os.path.join(os.environ.get(ACCOUNT_HOME_ENV) or pwd.getpwuid(os.getuid()).pw_dir, RUNTIME_CHECKOUT_CONFIG)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            line = next((text for text in map(str.strip, handle) if text and not text.startswith("#")), "")
+    except FileNotFoundError:
+        return None
+    if not os.path.isabs(line):
+        raise ValueError(f"pentacle test rule: {path} must name the runtime checkout as an absolute path")
+    return os.path.realpath(line)
 
 
 def _is_tmux_binary(path: str) -> bool:
@@ -98,6 +119,14 @@ def _audit(event: str, args: tuple) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config) -> None:
     global _belt, _owner, _pid, _hooked
+    try:
+        runtime = runtime_checkout()
+    except (OSError, ValueError) as error:  # an unreadable config refuses, naming the file
+        raise pytest.UsageError(str(error)) from None
+    if runtime and not os.environ.get("PENTACLE_GATE_WINDOW") and config.args_source != pytest.Config.ArgsSource.ARGS:
+        raise pytest.UsageError("pentacle test rule: on a live-daemon host a pytest with no test path is the whole tier; name the tests, or run the tier on hosted CI or a peer")
+    if runtime and any(os.path.commonpath([runtime, os.path.realpath(path)]) == runtime for path in (config.rootpath, sys.prefix)):
+        raise pytest.UsageError(f"pentacle test rule: never test from the runtime checkout {runtime} or with its venv; use your own clone and the shared test venv")
     inherited = os.environ.get(_BELT_ENV)
     if inherited and os.environ.get("TMUX_TMPDIR") == inherited and os.path.isdir(inherited):
         _belt, _owner = inherited, False  # an xdist worker or inner pytest shares its parent's belt
@@ -108,6 +137,8 @@ def pytest_configure(config) -> None:
     # Recorded in the env, so xdist workers and inner sessions (which see no TMUX) keep it.
     os.environ[AMBIENT_TMUX_ENV] = os.environ.pop("TMUX", "") or os.environ.get(AMBIENT_TMUX_ENV, "")
     _pid = os.getpid()
+    # A gate this session starts is a test of the gate, not a heavy-tier run (the test rule's second refusal).
+    os.environ.setdefault("PENTACLE_GATE_WINDOW", "pytest session")
     if not _hooked:
         sys.addaudithook(_audit)
         _hooked = True

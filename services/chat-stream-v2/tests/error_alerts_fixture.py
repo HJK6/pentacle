@@ -290,4 +290,4 @@ class ErrorAlertsHarness:
             "errors": errors,
         }
         if errors:
-            raise RuntimeError("cleanup_failed")
+            raise RuntimeError(f"cleanup_failed: {errors}")

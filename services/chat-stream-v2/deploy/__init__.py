@@ -1,1 +1,1 @@
-"""Keep packet imports unambiguous when deploy/deploy.py runs as a script."""
+"""Release tooling imported as one package by plain_release.sh and helper_release.py."""

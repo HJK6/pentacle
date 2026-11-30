@@ -8,6 +8,7 @@ import pytest
 
 from sessions import VerbError
 from store import Store
+import store_lifecycle_authority
 from test_lifecycle_authority import (
     HOST, OPERATOR, _cancel_after_commit, _close, _manager, _pause_after, scenario,
 )
@@ -53,7 +54,7 @@ def test_manager_close_is_audited_and_durable(report, tmp_path):
 
 @pytest.mark.parametrize("action", ["manager_close"])
 @pytest.mark.parametrize("remote", [False, True])
-def test_pre_effect_audit_failure_preserves_live_and_offline_targets(action, remote):
+def test_pre_effect_audit_failure_preserves_live_and_offline_targets(action, remote, monkeypatch):
     async def check(env):
         manager = await _manager(env)
         if remote:
@@ -64,14 +65,14 @@ def test_pre_effect_audit_failure_preserves_live_and_offline_targets(action, rem
         else:
             target_host = HOST
             await env.open("target")
-        real = env.store.lifecycle_authority_audit
+        real = store_lifecycle_authority.append_audit
 
-        async def fail(**fields):
+        async def fail(store, **fields):
             if fields["action"] == action and fields["result"] == "admitted":
                 raise sqlite3.OperationalError("fixture audit failure")
-            return await real(**fields)
+            return await real(store, **fields)
 
-        env.store.lifecycle_authority_audit = fail
+        monkeypatch.setattr(store_lifecycle_authority, "append_audit", fail)
         msg = _close(manager, "target", stream_id=target_host + ":target")
         with pytest.raises(sqlite3.OperationalError, match="fixture audit failure"):
             await env.server._on_close(msg)

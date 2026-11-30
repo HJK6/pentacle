@@ -118,6 +118,9 @@ class EventProof:
 
 
 class DurableUserEventProof:
+    #: `commit_wake.ProofWake` from local ingest, wired by main; None polls only.
+    proof_wake: Any = None
+
     def __init__(self, store: Any, *, local_host: str) -> None:
         self.store = store
         self.local_host = str(local_host or "")
@@ -295,21 +298,32 @@ class DurableUserEventProof:
                 expected_text=expected_text,
                 watermark=watermark,
             )
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return observed
-            observed = await self.lookup(
-                stream_id,
-                expected_text=expected_text,
-                watermark=watermark,
-                timeout_s=remaining,
-            )
-            if observed.state not in {"pending", "unreachable"}:
-                return observed
-            if time.monotonic() >= deadline:
-                return observed
-            await asyncio.sleep(min(PROOF_POLL_S, max(0.0, deadline - time.monotonic())))
+        # The commit signal is only a faster wake; the poll stays the fallback.
+        wake = self.proof_wake
+        seen = wake.subscribe(stream_id) if wake is not None else None
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return observed
+                observed = await self.lookup(
+                    stream_id,
+                    expected_text=expected_text,
+                    watermark=watermark,
+                    timeout_s=remaining,
+                )
+                if observed.state not in {"pending", "unreachable"}:
+                    return observed
+                if time.monotonic() >= deadline:
+                    return observed
+                step = min(PROOF_POLL_S, max(0.0, deadline - time.monotonic()))
+                if seen is None:
+                    await asyncio.sleep(step)
+                else:
+                    seen = await wake.wait(stream_id, seen, step)
+        finally:
+            if seen is not None:
+                wake.unsubscribe(stream_id)
 
     async def wait_for_initial_user_event(
         self, stream_id: str, *, expected_text: str, timeout_s: float,

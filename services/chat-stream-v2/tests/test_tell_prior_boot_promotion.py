@@ -325,8 +325,15 @@ def test_failing_sweep_is_not_an_ingest_pass_failure(monkeypatch, caplog):
         return 0
     async def record_sleep(delay):
         delays.append(delay)
+    real_timeout = asyncio.timeout
+
+    def record_wait(delay):
+        # Ingest waits its turn as one bounded wait on the hint event (S2 PR 2).
+        delays.append(delay)
+        return real_timeout(0)
     monkeypatch.setattr(job, "run_pass", run_pass)
     monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    monkeypatch.setattr(asyncio, "timeout", record_wait)
     with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.ingest"):
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(job.run_forever())
