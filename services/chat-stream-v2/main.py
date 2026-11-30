@@ -235,6 +235,27 @@ async def _run_machine_stats(server: Server, host: str) -> None:
         await asyncio.sleep(STATS_INTERVAL_S)
 
 
+def attach_reconciler_reactions(reconciler):
+    """The presence overlay and the dead-session and survivor notices follow
+    the reconcile facts; `run()` and the tests that assert them call this."""
+    from outbound_notices import reconciler_dead_session_notice, reconciler_survivor_notice
+    from reconciler import ReconcilerHooks
+
+    async def hosts_observed(rows_by_host: dict, observations: dict) -> None:
+        for host, rows in rows_by_host.items():
+            reconciler.presence.apply_observation(rows, observations[host])
+        await reconciler.presence.capture_previews()
+
+    reconciler.hooks = ReconcilerHooks(
+        on_hosts_observed=hosts_observed,
+        on_session_confirmed_dead=lambda row, episode, reason: reconciler_dead_session_notice(
+            reconciler, row, episode, reason),
+        on_survivors_remain=lambda sid, survivors, exhausted: reconciler_survivor_notice(
+            reconciler, sid, survivors, exhausted),
+    )
+    return reconciler
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="chat_streamd v2 (minimal core)")
     p.add_argument("--host", default="127.0.0.1", help="single-interface bind (alias for one --bind)")
@@ -1012,6 +1033,7 @@ async def run(args: argparse.Namespace) -> int:
         spawnctl=spawnctl,
         on_reconcile_tick=reconcile_callbacks,
     )
+    attach_reconciler_reactions(reconciler)
     server.reconciler = reconciler
 
     # Daff seat recovery: daemon-owned respawn of the Daff assistant only.  The primary
