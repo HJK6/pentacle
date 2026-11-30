@@ -666,6 +666,86 @@ def test_identical_peer_text_settles_each_exact_bound_send(tmp_path, monkeypatch
     asyncio.run(go())
 
 
+@pytest.mark.parametrize("change", ["other_seat_append", "same_seat_append", "retained_same_seat_append",
+                                    "event_key", "retained_conflict", "binding", "generation"])
+def test_close_revalidates_the_bound_tell_after_archive_read(tmp_path, monkeypatch, change):
+    """Put one store write between archive observation and the final writer decision."""
+    import receipt_proof
+    from test_send_receipt_late_proof import _copy_to_archive
+
+    request = "send-bound-race"
+    writes = []
+
+    async def between(store, event_id):
+        host, name = TARGET_SEND.split(":", 1)
+        if change == "other_seat_append":
+            await store.open_session(host, "other-seat")
+
+        async def retained_row(anchor):
+            return await store.submit(lambda c: dict(c.execute(
+                "SELECT * FROM session_event_tail WHERE event_id=?", (anchor,)).fetchone()))
+
+        async def write():
+            if change.endswith("_append"):
+                stream = f"{host}:other-seat" if change == "other_seat_append" else TARGET_SEND
+                inserted = await store.append_session_event(stream, {
+                    "kind": "ASSIST_TEXT", "stream_id": stream, "text": "another occurrence",
+                }, identity="after-snapshot", limit=500)
+                if change == "retained_same_seat_append" and inserted is not None:
+                    await asyncio.to_thread(_copy_to_archive, tmp_path, await retained_row(inserted))
+
+                    def remove_hot(conn):
+                        with conn:
+                            conn.execute("DELETE FROM session_event_tail WHERE event_id=?", (inserted,))
+                    await store.submit(remove_hot)
+                return int(inserted is not None and inserted > event_id)
+            if change == "retained_conflict":
+                row = await retained_row(event_id)
+                row["event_key"] = "conflicting-key"
+                await asyncio.to_thread(_copy_to_archive, tmp_path, row)
+                return 1
+
+            def mutate(conn):
+                with conn:
+                    if change == "event_key":
+                        return conn.execute("UPDATE session_event_tail SET event_key=? WHERE event_id=?",
+                                            ("changed-key", event_id)).rowcount
+                    if change == "binding":
+                        return conn.execute(
+                            "UPDATE v2_send_receipts SET meta_json=json_replace(meta_json, "
+                            "'$._input_proof.proof_event_id', ?) WHERE request_id=? "
+                            "AND json_extract(meta_json, '$._input_proof.proof_event_id')=?",
+                            (event_id + 1, request, event_id)).rowcount
+                    return conn.execute("UPDATE v2_session_generations SET generation=? WHERE host=? AND session_name=?",
+                                        ("changed-generation", host, name)).rowcount
+
+            return await store.submit(mutate)
+
+        loop = asyncio.get_running_loop()
+        scan_archive = receipt_proof.scan_archive
+
+        def read_then_write(*args, **kwargs):
+            observed = scan_archive(*args, **kwargs)
+            writes.append(asyncio.run_coroutine_threadsafe(write(), loop).result(5))
+            return observed
+
+        monkeypatch.setattr(receipt_proof, "scan_archive", read_then_write)
+
+    async def go():
+        receipts, notices = await _bound_close_journey(
+            tmp_path, monkeypatch, [request], between=between, peer=True)
+        assert writes == [1]
+        receipt = receipts[request]
+        if change == "other_seat_append":
+            assert (receipt["state"], receipt["reason"]) == ("landed", "late_user_proof"), receipt
+            assert notices == []
+        else:
+            assert _swept(receipt), receipt
+            assert len(notices) == 1
+
+    asyncio.run(go())
+
+
 def test_one_echo_for_two_identical_sends_promotes_neither_and_sweeps_both(tmp_path, monkeypatch):
     """Review re-read R1: one echo binds every identical pending send; the
     existing transition refuses (peers == 2), so both are swept with notices."""

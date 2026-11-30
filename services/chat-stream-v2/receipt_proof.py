@@ -131,16 +131,16 @@ def bound_input_proof(receipt, birth, generation):
     return None
 
 
-def exact_bound_tell(hot, archive, receipt, binding, anchor):
-    """Verify the named occurrence and its receipt stamp, including retained copies."""
-    if binding is None or binding["proof_event_id"] != anchor:
+def _exact_bound_tell(copies, receipt, binding):
+    """All copies of the occurrence must agree on their identity and payload."""
+    fields = ("event_id", "stream_id", "session_created_at", "event_key", "event_json", "identity")
+    if len({tuple(row[field] for field in fields) for row in copies}) != 1:
         return False
-    copies = [row for row in archive if row["event_id"] == anchor]
-    if hot is not None:
-        copies.append(hot)
-    if not copies or any(row["event_json"] != copies[0]["event_json"] for row in copies):
+    row = copies[0]
+    if (row["stream_id"] != receipt["to_stream_id"]
+            or row["session_created_at"] != binding["proof_session_created_at"]):
         return False
-    event = json.loads(copies[0]["event_json"])
+    event = json.loads(row["event_json"])
     if (not isinstance(event, dict) or event.get("kind") != "TELL"
             or event.get("stream_id") != receipt["to_stream_id"]
             or event.get("request_id") != receipt["request_id"]
@@ -155,11 +155,43 @@ def exact_bound_tell(hot, archive, receipt, binding, anchor):
         hashlib.sha256(wire.encode()).hexdigest() == binding.get("wire_sha256"))
 
 
-def find_bound_event(conn, target, birth, anchor):
+def find_bound_event(conn, anchor, *, retained=False):
+    table = "receipt_archive.session_event_tail" if retained else "session_event_tail"
     return conn.execute(
-        "SELECT *,json_extract(event_json,'$.kind') AS event_kind FROM session_event_tail "
-        "WHERE event_id=? AND stream_id=? AND session_created_at=?",
-        (anchor, target, birth)).fetchone()
+        f"SELECT *,json_extract(event_json,'$.kind') AS event_kind FROM {table} WHERE event_id=?",
+        (anchor,)).fetchone()
+
+
+def revalidate_bound_tell(conn, hot, archive, receipt, binding, observed_seq, current_seq):
+    """Recheck a TELL at the writer decision against the current hot and retained rows."""
+    anchor = binding["proof_event_id"]
+    observed = [row for row in archive if row["event_id"] == anchor and "event_kind" in row]
+    if hot is not None:
+        observed.append(hot)
+    if not any(row["event_kind"] == "TELL" for row in observed):
+        return False
+
+    # Receipt history already attached and validated this read-only archive.
+    archived_events = conn.execute(
+        "SELECT 1 FROM receipt_archive.sqlite_schema WHERE type='table' AND name='session_event_tail'"
+    ).fetchone() is not None
+    current = [row for row in (find_bound_event(conn, anchor),
+                               find_bound_event(conn, anchor, retained=True) if archived_events else None)
+               if row is not None]
+    if not current or not _exact_bound_tell(observed + current, receipt, binding):
+        return False
+
+    if current_seq != observed_seq:
+        # A same-seat append may already have moved to the archive. Restrict the
+        # retained probe to the rowid interval allocated since the observation.
+        scope = (receipt["to_stream_id"], binding["proof_session_created_at"], observed_seq, current_seq)
+        predicate = "WHERE stream_id=? AND session_created_at=? AND event_id>? AND event_id<=? LIMIT 1"
+        if conn.execute(f"SELECT 1 FROM session_event_tail {predicate}", scope).fetchone():
+            return False
+        if archived_events and conn.execute(
+                f"SELECT 1 FROM receipt_archive.session_event_tail NOT INDEXED {predicate}", scope).fetchone():
+            return False
+    return True
 
 
 def scan_archive(path: Path, target: str, birth: str, claim: float | None, *,
@@ -175,7 +207,7 @@ def scan_archive(path: Path, target: str, birth: str, claim: float | None, *,
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             rows = []
             if anchor is not None:
-                row = find_bound_event(conn, target, birth, anchor)
+                row = find_bound_event(conn, anchor)
                 if row is not None:
                     rows.append({**dict(row), "proof_store": "archive"})
                     if row["event_kind"] == "TELL":

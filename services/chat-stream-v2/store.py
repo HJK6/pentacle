@@ -7301,7 +7301,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # Keep the bound, payload selection and event sequence in one snapshot.
             conn.execute("SAVEPOINT receipt_proof_snapshot")
             try:
-                hot_bound = proof.find_bound_event(conn, target, birth, anchor) if anchor is not None else None
+                hot_bound = proof.find_bound_event(conn, anchor) if anchor is not None else None
                 # Only USER inference needs unique text and a claim-time search window.
                 scan_users = (legacy_times and (hot_bound is None or hot_bound["event_kind"] != "TELL")
                               and peers(conn, latest, birth) == 1)
@@ -7323,7 +7323,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # Preserve the original conversion for legacy values stored outside REAL affinity.
             hot = [{**dict(r), "proof_store": "hot"} for r in events if float(r["recorded_at"]) >= claim]
             return {"ready": True, "result": result, "hot": hot, "sequence": event_sequence,
-                    "anchor": anchor, "hot_bound": hot_bound, "scan_users": scan_users,
+                    "anchor": anchor, "binding": binding, "hot_bound": hot_bound, "scan_users": scan_users,
                     "birth": birth, "claim": claim, "signature": proof.immutable_identity(latest),
                     "first": (rows[0]["receipt_rowid"], rows[0]["created_at"], rows[0]["receipt_id"])}
 
@@ -7348,13 +7348,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return result
             if (current is None or current["generation"] != original_generation or
                     current["created_at"] != observed["birth"] or
-                    sequence(conn) != observed["sequence"] or
                     (rows[0]["receipt_rowid"], rows[0]["created_at"], rows[0]["receipt_id"]) != observed["first"] or
                     len({r["receipt_id"] for r in rows}) != 1 or
                     proof.immutable_identity(latest) != observed["signature"] or
                     not proof.pending(latest)):
                 return result
-            scan_users = (observed["scan_users"] and not any(row.get("event_kind") == "TELL" for row in archive)
+            current_sequence = sequence(conn)
+            scan_users = (observed["scan_users"] and current_sequence == observed["sequence"]
+                          and not any(row.get("event_kind") == "TELL" for row in archive)
                           and peers(conn, latest, observed["birth"]) == 1)
             anchor = observed["anchor"]
             if not scan_users and anchor is None:
@@ -7367,7 +7368,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                for r in rows):
                 return result
             binding = proof.bound_input_proof(latest, observed["birth"], original_generation) if anchor is not None else None
-            valid = proof.exact_bound_tell(observed["hot_bound"], archive, latest, binding, anchor)
+            valid = (binding is not None and binding == observed["binding"] and proof.revalidate_bound_tell(
+                conn, observed["hot_bound"], archive, latest, binding, observed["sequence"], current_sequence))
             if not valid and scan_users:
                 valid, _reason = proof.decide(
                     observed["hot"] + archive, latest, observed["birth"], observed["claim"], _send_wire_digest)
