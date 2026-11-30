@@ -259,7 +259,11 @@ def test_chat_core_gap_is_explicit_and_not_a_fictitious_npm_selection(repo):
     repo.commit()
     report = repo.run()
     client = report["boundaries"][0]
-    assert any("standalone" in gap and "npm-test" in gap for gap in client["missing_coverage"])
+    assert any(
+        gap.startswith("Root npm-test does not run pentacle-chat-core/tests")
+        and "npm --prefix pentacle-chat-core test" in gap
+        for gap in client["missing_coverage"]
+    )
     assert all(not selection.startswith("pentacle-chat-core/") for t in report["selected_targets"] for selection in t["select"])
 
 

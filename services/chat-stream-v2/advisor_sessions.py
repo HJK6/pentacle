@@ -272,7 +272,33 @@ class AdvisorSessions:
                 body="[Advisor session failed] " + _canonical({"ruling_request_id": rid, "attempts": attempts}),
                 metadata={"authority_generation": generation})
 
-    async def tick(self) -> bool:
+    async def tick(self, *, periodic: bool = False) -> bool:
+        def ruling_rows(c):
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM v2_assistant_lane_rulings WHERE state IN "
+                "('pending','approved','unruled','unruled_disabled','bypassed') ORDER BY created_at,rowid")]
+
+        def candidates(rows, kinds, busy):
+            seen = set(busy)
+            for row in rows:
+                item = row["work_item"]
+                if item and item in seen:
+                    continue
+                if item:
+                    seen.add(item)
+                if row["state"] == "pending" and row["action"] in kinds and not row["authority_stream_id"]:
+                    yield row
+
+        def probe(c):
+            self.rulings.binding_conn(c)
+            unfinished = c.execute("SELECT 1 FROM v2_advisor_sessions WHERE ended_at IS NULL LIMIT 1").fetchone()
+            return bool(unfinished or next(candidates(ruling_rows(c), json_record(c, KINDS_KEY, []), ()), None))
+
+        try:
+            if periodic and not await self.store.read_feature(probe):
+                return False
+        except Exception:
+            log.exception("advisor tick probe failed; running the tick")
         async with self.lock:
             now = time.time()
             records = await self.store.submit(lambda c: [dict(r) for r in c.execute(
@@ -295,19 +321,8 @@ class AdvisorSessions:
                     "ON s.ruling_request_id=r.ruling_request_id WHERE s.ended_at IS NULL")])
                 slots = 4 - len(active)
                 busy = {r["work_item"] for r in active if r["work_item"]}
-                rows = await self.store.submit(lambda c: [dict(r) for r in c.execute(
-                    "SELECT * FROM v2_assistant_lane_rulings WHERE state IN "
-                    "('pending','approved','unruled','unruled_disabled','bypassed') ORDER BY created_at,rowid")])
-                candidates, seen = [], set(busy)
-                for row in rows:
-                    item = row["work_item"]
-                    if item and item in seen:
-                        continue
-                    if item:
-                        seen.add(item)
-                    if row["state"] == "pending" and row["action"] in kinds and not row["authority_stream_id"]:
-                        candidates.append(row)
-                for row in sorted(candidates, key=lambda r: bool(r["covered"])):
+                rows = await self.store.submit(ruling_rows)
+                for row in sorted(candidates(rows, kinds, busy), key=lambda r: bool(r["covered"])):
                     if slots <= 0:
                         break
                     rid = row["ruling_request_id"]
