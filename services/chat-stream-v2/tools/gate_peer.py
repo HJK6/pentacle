@@ -41,6 +41,20 @@ def closed_env(scratch, venv, tier="contract", tool_bin=None):
     return env
 
 
+def redact_evidence(filename, data, identities):
+    if filename == "peer-env.json":
+        receipt = json.loads(data)
+        redacted = {key: receipt[key] for key in ("remote_python", "runner")}
+        for key, names in redacted.items():
+            for identity in identities:
+                names = [name.replace(identity, "[redacted]") for name in names]
+            redacted[key] = sorted(names)
+        return json.dumps(redacted).encode()
+    for identity in identities:
+        data = data.replace(identity.encode(), b"[redacted]")
+    return data
+
+
 REMOTE = r'''
 import getpass
 import io
@@ -109,9 +123,7 @@ try:
                     tier == "file" and (path.name == "file-junit.xml" or path.suffix == ".json")
                 ) and not (tier == "merge" and path.name.endswith((".junit.xml", ".log"))):
                     continue
-                data = path.read_bytes()
-                for item in (getpass.getuser(), socket.gethostname()):
-                    data = data.replace(item.encode(), b"[redacted]")
+                data = redact_evidence(path.name, path.read_bytes(), (getpass.getuser(), socket.gethostname()))
                 info = tarfile.TarInfo(path.name)
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
@@ -155,7 +167,8 @@ def main(argv=None):
             raise ValueError("bundle does not contain commit")
         peer = next(m for m in machines.load_machines() if m.name == args.peer and m.ssh_target)
         origin = subprocess.check_output(["git", "-C", str(ROOT), "remote", "get-url", "origin"], text=True).strip()
-        code = "import os, shutil, sys\nfrom pathlib import Path\n" + inspect.getsource(closed_env) + "\n" + REMOTE
+        code = "import os, shutil, sys\nfrom pathlib import Path\n"
+        code += inspect.getsource(closed_env) + "\n" + inspect.getsource(redact_evidence) + "\n" + REMOTE
         floor = json.loads((ROOT / "scripts/gate-env.json").read_text())["min_free_mb"]
         command = shlex.join(["env", "-u", "TMUX", "python3", "-c", code, args.venv, origin, args.commit, args.tier,
                               str(args.workers), os.urandom(16).hex(), str(floor), args.path or "", args.tool_bin or "",
@@ -173,9 +186,7 @@ def main(argv=None):
                         (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json"))) or
                         (args.tier == "merge" and item.name.endswith((".junit.xml", ".log")))
                     ):
-                        data = archive.extractfile(item).read()
-                        for name in (args.peer, peer.ssh_target):
-                            data = data.replace(name.encode(), b"[redacted]")
+                        data = redact_evidence(item.name, archive.extractfile(item).read(), (args.peer, peer.ssh_target))
                         evidence[item.name] = data
                         (args.evidence_dir / item.name).write_bytes(data)
         if result.returncode:

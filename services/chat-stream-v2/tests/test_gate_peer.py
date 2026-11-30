@@ -35,8 +35,10 @@ def candidate(tmp_path, monkeypatch):
             "--venv", "/missing", "--evidence-dir", str(tmp_path / "evidence")]
 
 
-def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False):
-    def command(_target, remote, **_kwargs):
+def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False, *,
+             remote_login="fixture-login", remote_hostname="fixture-host", ssh_target="x", remote_env=None):
+    def command(target, remote, **_kwargs):
+        assert target == ssh_target
         parts = shlex.split(remote)
         python = parts.index("-c") - 1
         code = parts[python + 2].replace('Path("/tmp")', f'Path({str(tmp_path)!r})')
@@ -47,7 +49,15 @@ def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False):
         if mismatch:
             code = code.replace('path = (repo / selected).resolve()',
                                 'commit = "0" * 40\n            path = (repo / selected).resolve()')
-        return [*parts[:python], sys.executable, "-c", code, *parts[python + 3:]]
+        identity = (
+            "import getpass, socket\n"
+            f"getpass.getuser = lambda: {remote_login!r}\n"
+            f"socket.gethostname = lambda: {remote_hostname!r}\n"
+        )
+        prefix = parts[:python]
+        if remote_env is not None:
+            prefix = ["env", "-i", *(f"{key}={value}" for key, value in remote_env.items()), *prefix]
+        return [*prefix, sys.executable, "-c", identity + code, *parts[python + 3:]]
 
     monkeypatch.setattr(peer.machines, "ssh_command", command)
 
@@ -204,15 +214,29 @@ def test_file_evidence_rejects_archive_member_with_path(candidate, monkeypatch, 
 
 
 @pytest.mark.parametrize("passed", [True, False])
-def test_merge_tier_returns_tier_junit_and_logs(candidate, monkeypatch, tmp_path, capsys, passed):
+@pytest.mark.parametrize(
+    ("remote_login", "remote_hostname", "peer_alias", "ssh_target"),
+    [
+        ("runner", "peer", "fixture-alias", "fixture-ssh"),
+        ("peer", "localhost", "remote_python", "fixture-ssh"),
+        ("localhost", "runner", "fixture-alias", "remote_python"),
+    ],
+    ids=["runner-peer", "peer-localhost", "localhost-runner"],
+)
+def test_merge_tier_returns_tier_junit_and_logs(
+    candidate, monkeypatch, tmp_path, capsys, passed, remote_login, remote_hostname, peer_alias, ssh_target,
+):
     repo = tmp_path / "source"
+    identities = (remote_login, remote_hostname, peer_alias, ssh_target)
+    identity_name = "FIXTURE_" + "_".join(identities) + "_NAME"
+    identity_text = "|".join(identities)
     (repo / "scripts").mkdir()
-    (repo / "scripts/gate_env.py").write_text('''
+    (repo / "scripts/gate_env.py").write_text(f'''
 def load_config():
-    return {"profiles": {"pentacle": {"targets": {"v2-contract": {}}}},
-            "search_path": {"darwin": [], "linux": []}, "system_path": []}
+    return {{"profiles": {{"pentacle": {{"targets": {{"v2-contract": {{}}}}}}}},
+            "search_path": {{"darwin": [], "linux": []}}, "system_path": []}}
 def build_env(config, profile, target, **kw):
-    return {"PATH": "/usr/bin:/bin"}
+    return {{"PATH": "/usr/bin:/bin", {identity_name!r}: "private fixture value"}}
 ''')
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x",
@@ -225,15 +249,16 @@ def build_env(config, profile, target, **kw):
     python = tmp_path / "venv/bin/python"
     python.parent.mkdir(parents=True)
     python.write_text(f'''#!{sys.executable}
-import getpass, json, pathlib, sys
+import json, pathlib, sys
 assert sys.argv[1].endswith("tools/run_gate.py") and sys.argv[2:5] == ["merge", "--unit-workers", "2"]
 assert "--peer-unit" in sys.argv
 assert sys.argv[sys.argv.index("--deadline-seconds") + 1] == "10800"
 evidence = pathlib.Path(sys.argv[sys.argv.index("--evidence-dir") + 1])
 (evidence / "v2-merge-evidence.json").write_text(json.dumps({{"sha": {sha!r}, "passed": {passed!r}}}))
 for name in ("unit.junit.xml", "unit-advisory.junit.xml", "smoke.log", "daemon_contract.log"):
-    (evidence / name).write_text("user=" + getpass.getuser())
+    (evidence / name).write_text({identity_text!r} + "\\n")
 (evidence / "unit.progress.jsonl").write_text("{{}}")
+print({identity_text!r})
 sys.exit(0 if {passed!r} else 1)
 ''')
     python.chmod(0o755)
@@ -243,19 +268,29 @@ sys.exit(0 if {passed!r} else 1)
     candidate[candidate.index("--tier") + 1] = "merge"
     candidate[candidate.index("--commit") + 1] = sha
     candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
-    fake_ssh(monkeypatch, tmp_path)
-    monkeypatch.setenv("TMUX", "ambient")
-    monkeypatch.setenv("FIXTURE_PEER_ENV", "private fixture value")
+    candidate[candidate.index("--peer") + 1] = peer_alias
+    machine = SimpleNamespace(name=peer_alias, ssh_target=ssh_target)
+    monkeypatch.setattr(peer.machines, "load_machines", lambda: (machine,))
+    fake_ssh(
+        monkeypatch, tmp_path, remote_login=remote_login, remote_hostname=remote_hostname, ssh_target=ssh_target,
+        remote_env={"TMUX": "ambient", "FIXTURE_PEER_ENV": "private fixture value", identity_name: "private fixture value"},
+    )
     assert peer.main([*candidate, "--deadline-seconds", "10800"]) == (0 if passed else 1)
     assert ("merge PASS" in capsys.readouterr().out) == passed
     assert 11400 in timeouts
     evidence = tmp_path / "evidence"
     env_receipt = (evidence / "peer-env.json").read_text()
     env_names = json.loads(env_receipt)
+    assert set(env_names) == {"remote_python", "runner"}
     assert "TMUX" not in env_names["remote_python"]
+    assert "TMUX" not in env_names["runner"]
     assert "FIXTURE_PEER_ENV" in env_names["remote_python"]
     assert "FIXTURE_PEER_ENV" not in env_names["runner"]
+    for names in env_names.values():
+        assert "FIXTURE_[redacted]_[redacted]_[redacted]_[redacted]_NAME" in names
+        assert all(identity not in name for name in names for identity in identities)
     assert "private fixture value" not in env_receipt
     assert sorted(p.name for p in evidence.iterdir()) == ["daemon_contract.log", "peer-env.json", "runner.log", "smoke.log",
         "unit-advisory.junit.xml", "unit.junit.xml", "v2-merge-evidence.json"]
-    assert (evidence / "unit.junit.xml").read_text() == "user=[redacted]"
+    for name in ("unit.junit.xml", "unit-advisory.junit.xml", "runner.log", "smoke.log", "daemon_contract.log"):
+        assert (evidence / name).read_text() == "[redacted]|[redacted]|[redacted]|[redacted]\n"
