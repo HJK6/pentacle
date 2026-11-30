@@ -20,8 +20,6 @@ from ingest import Ingest, IngestConfig, _StreamIngest, append_ingested_event
 from queue_map import QueueMap
 from test_send_semantics import HOST, NAME, FakeTmux, _new_comms
 
-pytestmark = pytest.mark.real_transcript_proof
-
 STREAM = f"{HOST}:{NAME}"
 SENDER = "fixture:sender"
 
@@ -69,7 +67,7 @@ def test_enqueue_through_ingest_proves_the_send_queued_and_stores_nothing(tmp_pa
         tmux = SilentTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
         ingest = bare_ingest(sessions)
-        comms.queue_map, comms.proof_wake = ingest.queue_map, ingest.proof_wake
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
         st = _StreamIngest(replay_complete=True)
         tmux.on_paste = lambda text: ingest._take_queue_records(STREAM, st, [enqueue(text)], [len(text)])
         try:
@@ -154,7 +152,7 @@ def test_no_proof_answers_committed_pending_proof_at_the_bound(tmp_path):
     async def go():
         tmux = SilentTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
-        comms.queue_map, comms.proof_wake = QueueMap(), ProofWake()
+        comms.ingest, comms.queue_map, comms.proof_wake = bare_ingest(sessions), QueueMap(), ProofWake()
         try:
             await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
             started = time.monotonic()
@@ -413,6 +411,42 @@ def test_a_remote_claude_tell_keeps_the_pane_proof(tmp_path):
     asyncio.run(go())
 
 
+def test_a_remote_codex_send_keeps_the_pane_proof(tmp_path):
+    from test_send_semantics import REMOTE, CodexQueueTmux
+
+    async def go():
+        comms, store, sessions, taken = _remote_fixture(tmp_path, CodexQueueTmux())
+        try:
+            await sessions.open(REMOTE, NAME, provider="codex", bootstrap_state="ready")
+            result = await comms.send({"stream_id": f"{REMOTE}:{NAME}", "message": "remote codex work",
+                                       "request_id": "send-remote-codex"})
+            assert result["delivery"] == "landed" and result["submission_confirmed"] is True, result
+            assert result["provider_queued"] is True
+            assert taken == []
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("mid_turn", [False, True])
+def test_with_no_ingest_a_local_claude_send_keeps_the_pane_proof(tmp_path, mid_turn):
+    """Review A1: under --disable-ingest no transcript is read, so the base path runs."""
+    from test_send_semantics import ClaudeQueueTmux
+
+    async def go():
+        tmux = ClaudeQueueTmux() if mid_turn else FakeTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        assert comms.ingest is None
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            result = await comms.send(_send(comms, f"send-no-ingest-{mid_turn}", "local work"))
+            assert result["delivery"] == "landed" and result["submission_confirmed"] is True, result
+            assert result.get("provider_queued", False) is mid_turn
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 # -- Codex unchanged, other providers unchanged --------------------------------
 
 class StaleCursorTmux(FakeTmux):
@@ -441,7 +475,7 @@ def test_codex_send_keeps_its_reset_capture_and_one_capture_after_enter(tmp_path
     async def go():
         tmux = SilentTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
-        comms.queue_map, comms.proof_wake = QueueMap(), ProofWake()
+        comms.ingest, comms.queue_map, comms.proof_wake = bare_ingest(sessions), QueueMap(), ProofWake()
         calls = []
         native = comms._prompt_in_native_queue
 
@@ -607,7 +641,7 @@ def test_the_signal_wakes_the_waiter_before_the_poll(tmp_path):
     async def go():
         tmux = SilentTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
-        comms.queue_map, comms.proof_wake = QueueMap(), ProofWake()
+        comms.ingest, comms.queue_map, comms.proof_wake = bare_ingest(sessions), QueueMap(), ProofWake()
 
         def ingest_later(text):
             async def later():
@@ -642,7 +676,7 @@ def test_a_queued_echo_after_landed_keeps_the_receipt_landed(tmp_path):
     async def go():
         tmux = SilentTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
-        comms.queue_map = QueueMap()
+        comms.ingest, comms.queue_map = bare_ingest(sessions), QueueMap()
         tmux.on_paste = lambda text: comms.queue_map.add(STREAM, text)
         try:
             await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")

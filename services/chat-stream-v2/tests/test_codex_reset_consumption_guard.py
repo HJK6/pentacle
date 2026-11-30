@@ -335,7 +335,6 @@ def test_ordinary_send_reconciles_stale_reset_block_at_normal_composer() -> None
     assert "/usage" not in tmux.pastes
 
 
-@pytest.mark.real_transcript_proof  # the pane is no proof; no transcript here
 def test_ordinary_send_reconciles_stale_reset_block_during_active_turn() -> None:
     async def run() -> tuple[dict, dict, SendTmux]:
         tmux = SendTmux()

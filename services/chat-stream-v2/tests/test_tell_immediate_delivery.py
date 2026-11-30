@@ -22,10 +22,6 @@ from sessions import Sessions  # noqa: E402
 from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
-from transcript_records import write_provider_records  # noqa: E402
-
-# The fake pane does not stand in for the transcript: delivery is this file's subject.
-pytestmark = pytest.mark.real_transcript_proof
 
 HOST = "localhost"
 NAME = "v2-target"
@@ -188,14 +184,11 @@ class SerialLineSpawn:
         return True
 
 
-def _comms(tmux, *, queued: bool = False) -> tuple[Comms, Store, Sessions]:
+def _comms(tmux) -> tuple[Comms, Store, Sessions]:
     store = Store(":memory:")
     store.start()
     sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
-    # A paste that submits writes the provider's record: its echo, or (mid-turn) its enqueue.
-    write_provider_records(comms, tmux, host=HOST, queued=queued,
-                           when=lambda _text: getattr(tmux, "submit_on_paste", False))
     return comms, store, sessions
 
 
@@ -282,7 +275,7 @@ def test_tell_reply_carries_no_hold_vocabulary() -> None:
 
 def test_send_lands_into_a_busy_pane() -> None:
     async def go() -> dict:
-        comms, store, sessions = _comms(tmux, queued=True)
+        comms, store, sessions = _comms(tmux)
         try:
             await sessions.open(HOST, NAME, provider="claude")
             return await comms.send(

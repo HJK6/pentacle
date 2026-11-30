@@ -198,8 +198,7 @@ def test_send_attempt_logs(tmp_path, monkeypatch, caplog, markers, expected_clas
     assert finish["class"] == expected_class
     assert finish["outcome"] == outcome
     assert finish["submission_confirmed"] is (outcome == "landed")
-    # S2 PR 2: a Claude send reads the event tail once; no pane proof first.
-    assert finish["proof_polls"] == (0 if outcome in {"error", "not_landed"} else 1)
+    assert finish["proof_polls"] == 0
     assert "user_append_to_confirm_ms" not in finish
     assert "user_append_to_confirm_reason" not in finish
 
@@ -441,12 +440,12 @@ def test_claude_bootstrap_publication_serializes_with_input(tmp_path: Path, canc
         captured, release_capture = asyncio.Event(), asyncio.Event()
         order: list[str] = []
         class PausedTmux(FakeTmux):
-            # S2 PR 2: a Claude send takes no capture, so the send parks at the
-            # start of its paste, still under the locks.
-            async def paste(self, name: str, text: str) -> None:
+            async def capture(self, name: str) -> str:
                 if not captured.is_set():
                     captured.set()
                     await release_capture.wait()
+                return await super().capture(name)
+            async def paste(self, name: str, text: str) -> None:
                 row = await store.fetch_session(HOST, NAME)
                 assert row["bootstrap_state"] == "ready"
                 order.append("paste")
@@ -809,7 +808,6 @@ def test_whitespace_only_text_rejects_before_paste(tmp_path: Path) -> None:
         store.stop()
 
 
-@pytest.mark.real_transcript_proof
 def test_stale_history_does_not_confirm_identical_active_draft(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1046,24 +1044,13 @@ class ClaudeQueueTmux(FakeTmux):
         self.screen = _claude_queued(text)
 
 
-@pytest.mark.real_transcript_proof
 def test_claude_native_queue_send_result_carries_provider_queued(tmp_path: Path) -> None:
     """A send held in Claude's native queue is delivered but not yet a turn: the
     result stays landed for existing consumers and adds provider_queued, and the
-    durable receipt records reason provider_queued. S2 PR 2: the proof is the
-    transcript's enqueue record (queue map), not the pane."""
-    from queue_map import QueueMap
-
+    durable receipt records reason provider_queued."""
     async def go() -> tuple[dict, Store]:
         tmux = ClaudeQueueTmux()
         comms_obj, store, sessions = _new_comms(tmux, tmp_path)
-        comms_obj.queue_map = QueueMap()
-        paste = tmux.paste
-
-        async def paste_and_enqueue(name: str, text: str) -> None:
-            await paste(name, text)
-            comms_obj.queue_map.add(f"{HOST}:{NAME}", text)  # ingest reading the enqueue
-        tmux.paste = paste_and_enqueue
         await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
         result = await comms_obj.send({
             "stream_id": f"{HOST}:{NAME}", "message": "queued repro message alpha one",

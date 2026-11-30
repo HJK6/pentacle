@@ -16,10 +16,6 @@ from sessions import Sessions
 from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store, STREAM_TOKEN_HASH_VERSION
-from transcript_records import write_provider_records
-
-# The fake pane does not stand in for the transcript: delivery is this file's subject.
-pytestmark = pytest.mark.real_transcript_proof
 
 
 class Socket:
@@ -159,7 +155,6 @@ def test_repeated_disconnected_sends_land_once_without_stale_bindings(tmp_path, 
         sessions = assemble_sessions(store, tmux=provider, local_host="fixture")
         spawnctl = SpawnCtl(store, sessions, tmux=provider)
         comms = Comms(store, sessions, spawnctl, attachment_root=tmp_path / "attachments")
-        write_provider_records(comms, provider, host="fixture")
         daemon = assemble_server(store=store, sessions=sessions, spawnctl=spawnctl, comms=comms,
                         local_host="fixture", seat_operator_authority=False)
         daemon.operator_credential_registry = OperatorCredentialRegistry(tmp_path / "operator-credentials.json")
@@ -242,11 +237,9 @@ def test_repeated_disconnected_sends_land_once_without_stale_bindings(tmp_path, 
                     while daemon._detached_send_tasks:
                         await asyncio.sleep(.001)
                 rows = await receipts(request_id)
-                states = [(row["state"], row["delivery"], row["submission_confirmed"]) for row in rows]
-                # The claim and the anchor, the send's landed row, and the echo's
-                # occurrence binding (S2 PR 2), which lands before or after it.
-                assert states[:2] == [("accepted", "accepted", 0)] * 2, rows
-                assert states[-1] == ("landed", "landed", 1) and len(states) in (3, 4), rows
+                assert [row["state"] for row in rows] == ["accepted", "accepted", "landed"], rows
+                assert [row["delivery"] for row in rows] == ["accepted", "accepted", "landed"], rows
+                assert [row["submission_confirmed"] for row in rows] == [0, 0, 1], rows
                 assert len({row["receipt_id"] for row in rows}) == 1
                 assert len(provider.pastes) == cycle + 1
                 counts.append(binding_counts())
@@ -271,12 +264,12 @@ def test_repeated_disconnected_sends_land_once_without_stale_bindings(tmp_path, 
                 # Existing replay semantics append one mirrored landed row,
                 # without a second logical claim or a second delivery.
                 replay_rows = await receipts(request_id)
-                assert replay_rows[:len(rows)] == rows
-                assert len(replay_rows) == len(rows) + 1
-                assert replay_rows[-1]["state"] == replay_rows[-1]["delivery"] == "landed"
-                assert replay_rows[-1]["submission_confirmed"] == 1
-                assert replay_rows[-1]["reason"] == f"coalesced_replay:{request_id}"
-                assert queried["receipts"][0]["receipt_id"] == replay_rows[-1]["receipt_id"]
+                assert replay_rows[:3] == rows
+                assert len(replay_rows) == 4
+                assert replay_rows[3]["state"] == replay_rows[3]["delivery"] == "landed"
+                assert replay_rows[3]["submission_confirmed"] == 1
+                assert replay_rows[3]["reason"] == f"coalesced_replay:{request_id}"
+                assert queried["receipts"][0]["receipt_id"] == replay_rows[3]["receipt_id"]
                 assert len(provider.pastes) == cycle + 1
                 assert provider.enters == enters_before_replay
                 await reconnected.close()

@@ -1782,10 +1782,10 @@ class Comms:
 
     def _ingest_reads(self, stream_id: str) -> bool:
         """This daemon's ingest reads the seat's transcript: its host is the local
-        ingest host. A remote seat feeds no queue map and gets no hint (S2 PR 2)."""
+        ingest host. A remote seat feeds no queue map and gets no hint, and with
+        no ingest (--disable-ingest) no seat is read (S2 PR 2)."""
         ingest = self.ingest
-        local = ingest.local_host if ingest is not None else getattr(self.sessions, "local_host", None)
-        return bool(stream_id) and self.sessions.split(stream_id)[0] == local
+        return ingest is not None and bool(stream_id) and self.sessions.split(stream_id)[0] == ingest.local_host
 
     async def _transcript_submit(
         self, stream_id: str, body: str, started: float | None,
