@@ -152,7 +152,7 @@ def assemble_retention(store, config=None) -> RetentionJob:
         result.history_pruned = await store.submit(
             lambda conn: store_usage.prune_generation_history_conn(conn, time.time()))
 
-    async def events_archived(result, archive_path) -> None:
+    async def events_stage_done(result, archive_path) -> None:
         cfg = job.config
         if cfg.blob_root is None:
             return
@@ -165,7 +165,7 @@ def assemble_retention(store, config=None) -> RetentionJob:
         result.managed_uploads_reconciled = counts["reconciled"]
         result.managed_uploads_promoted = counts["promoted"]
 
-    job.hooks = RetentionHooks(on_sessions_archived=sessions_archived, on_events_archived=events_archived)
+    job.hooks = RetentionHooks(on_sessions_archived=sessions_archived, on_events_stage_done=events_stage_done)
     return job
 
 

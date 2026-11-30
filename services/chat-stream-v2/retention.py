@@ -1539,7 +1539,7 @@ class RetentionHooks:
     """Archive stages a pass just committed; `main.assemble_retention` attaches
     the maintenance that follows each, awaited in pass order."""
     on_sessions_archived: Callable[[PassResult], Awaitable[None]] = _ignore_async
-    on_events_archived: Callable[[PassResult, Path], Awaitable[None]] = _ignore_async
+    on_events_stage_done: Callable[[PassResult, Path], Awaitable[None]] = _ignore_async
 
 
 class RetentionJob:
@@ -1685,7 +1685,7 @@ class RetentionJob:
             budget -= result.events_moved
 
         # Inspect archive owners only after this pass's migration.
-        await self.hooks.on_events_archived(result, archive_path)
+        await self.hooks.on_events_stage_done(result, archive_path)
 
         result._capped = budget <= 0 or any(
             count >= SCHEDULE_RETENTION_BATCH
