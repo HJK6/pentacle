@@ -119,6 +119,7 @@ from store_specs import (
 )
 from claude_jsonl_norm import strip_peer_delivery_envelope
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
+from receipt_proof import SWEPT_REASON
 from v2_runtime import iso_now, primary_assistant_name
 
 
@@ -566,14 +567,15 @@ def _upsert_spawn_outcome(
     return True
 
 
-def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: str) -> sqlite3.Row | None:
+def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: str, *,
+                                receipt_stream: str | None = None) -> sqlite3.Row | None:
     """Canonical retained receipt row, shared by readers and transactional drain."""
     from receipt_proof import epoch, proved_pending_precedence
     rows = history_query(conn,
         """SELECT rowid AS receipt_rowid, * FROM v2_send_receipts
            WHERE to_stream_id=? AND request_id=?
            ORDER BY rowid""",
-        (target, request),
+        (target, request), receipt_stream=receipt_stream,
     ).fetchall()
     if not rows:
         return None
@@ -740,21 +742,129 @@ def _project_session_events_conn(
     return projected
 
 
+# -- S3 sweep (S2 PR 3) --------------------------------------------------------
+
+#: `_terminate_pane` ok / carcass, a pane confirmed gone at entry, or a remote
+#: pane confirmed gone. Offline, reconciler and rollback closes carry none.
+DEATH_EVIDENCE = frozenset({"terminated", "carcass", "absent_confirmed", "remote_absent"})
+#: These terminate the pane through the generic close, yet are not a seat death.
+NO_EVIDENCE_CLOSE_KINDS = frozenset({"handed_off", "spawn_rollback"})
+SWEEP_LIMIT = 64
+SWEEP_NOTICE_KIND = "send_swept"
+SWEEP_NOTICE_TEXT = ("Send {request} to {target} was not delivered: the seat closed before delivery "
+               "was proven; the message may or may not have been read.")
+
+# Requests to this stream whose latest row is still pending and was pasted
+# into this generation (`_input_proof`); newest first.
+_SWEEP_CANDIDATES = (
+    "FROM v2_send_receipts r JOIN (SELECT request_id, MAX(rowid) AS rid FROM v2_send_receipts "
+    "WHERE to_stream_id=? GROUP BY request_id) x ON x.rid=r.rowid "
+    "WHERE r.state='accepted' AND json_valid(r.meta_json) "
+    "AND json_extract(r.meta_json,'$._input_proof.proof_generation')=?")
+
+
+def _sweep_agent_sender(row: sqlite3.Row) -> str | None:
+    sender = str(row["from_stream_id"] or "")
+    actor = str(row["actor_stream_id"] or "")
+    if ":" not in sender or sender == row["to_stream_id"] or "daemon:" in (sender[:7], actor[:7]):
+        return None
+    return sender
+
+
+def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name: str, generation: str | None,
+                               evidence: str, *, limit: int | None = None) -> int:
+    """S3 sweep (S2 PR 3), inside the close CAS's writer transaction and only for
+    a close with death evidence. Store the evidence, then end the dead
+    generation's pasted, unproven sends with `not_landed` / `seat_closed_unproven`
+    and tell an agent sender once, in a SAVEPOINT: a sweep error never fails the
+    close. Nothing reads the dead seat's transcript afterwards, so the reason
+    means unproven; a `landed` row anywhere in a request's history is never
+    touched, and receipt precedence is unchanged."""
+    from receipt_proof import PENDING_DELIVERIES
+    from store_routing import _insert_outbound_notice_conn
+    from outbound_notices import ensure_notice_marker
+
+    target = f"{host}:{session_name}"
+    if generation is None:
+        found = conn.execute("SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?",
+                             (host, session_name)).fetchone()
+        generation = found[0] if found else None
+    conn.execute("UPDATE v2_session_generation_history SET death_evidence=? "
+                 "WHERE host=? AND session_name=? AND generation=?", (evidence, host, session_name, generation))
+    # The history row can be missing (INSERT OR IGNORE): the evidence in hand decides.
+    born = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
+                        (host, session_name)).fetchone()
+    if not generation or born is None:
+        return 0
+    limit = SWEEP_LIMIT if limit is None else limit
+    swept = 0
+    conn.execute("SAVEPOINT receipt_sweep")
+    try:
+        requests = [r[0] for r in conn.execute(
+            f"SELECT r.request_id {_SWEEP_CANDIDATES} ORDER BY r.rowid DESC LIMIT ?",
+            (target, generation, limit + 1)).fetchall()]
+        if len(requests) > limit:
+            total = conn.execute(f"SELECT COUNT(*) {_SWEEP_CANDIDATES}", (target, generation)).fetchone()[0]
+            log.warning("receipt_sweep_overflow stream=%s generation=%s count=%d", target, generation, total - limit)
+            requests = requests[:limit]
+        for request in requests:
+            row = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
+            if (row is None or row["state"] != "accepted" or row["delivery"] not in PENDING_DELIVERIES
+                    or row["reason"] == "front_desk_held"):
+                continue
+            if history_query(conn, "SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                             "AND state='landed' LIMIT 1", (target, request), receipt_stream=target).fetchone():
+                continue
+            proof = json.loads(row["meta_json"]).get("_input_proof") or {}
+            if proof.get("proof_generation") != generation or proof.get("proof_session_created_at") != born[0]:
+                continue
+            _insert_send_receipt_row(
+                conn, to_stream_id=target, request_id=request, receipt_id=row["receipt_id"],
+                state="not_landed", optimistic_id=row["optimistic_id"], wire_digest=row["wire_digest"],
+                display_text=row["display_text"], content_kind=row["content_kind"],
+                attachments_json=row["attachments_json"], delivery="not_landed", submission_confirmed=False,
+                reason=SWEPT_REASON, attempts=row["attempts"], created_at=iso_now(),
+                from_stream_id=row["from_stream_id"], actor_stream_id=row["actor_stream_id"],
+                actor_trusted=bool(row["actor_trusted"]), meta_json=row["meta_json"], commit=False)
+            swept += 1
+            if sender := _sweep_agent_sender(row):
+                notice_id = f"{SWEEP_NOTICE_KIND}:{target}:{request}:{row['receipt_id']}"
+                _insert_outbound_notice_conn(
+                    conn, notice_id=notice_id, kind=SWEEP_NOTICE_KIND, dedupe_key=notice_id,
+                    recipient_stream_id=sender, tell_id=notice_id, source_stream_id=target,
+                    body=ensure_notice_marker(notice_id, SWEEP_NOTICE_TEXT.format(request=request, target=target)))
+    except Exception as exc:  # noqa: BLE001 - the pane is already dead; the close must commit
+        conn.execute("ROLLBACK TO receipt_sweep")
+        conn.execute("RELEASE receipt_sweep")
+        log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
+        return 0
+    conn.execute("RELEASE receipt_sweep")
+    if swept:
+        log.info("receipt_sweep stream=%s generation=%s evidence=%s swept=%d", target, generation, evidence, swept)
+    return swept
+
+
+def _log_late_proof_after_sweep(target: str, request: str) -> None:
+    """Nothing reads a dead seat's transcript, so this is an incident for the planner."""
+    log.warning("late_proof_after_sweep request_id=%s stream=%s", request, target)
+
+
 def _insert_send_receipt_row(
     conn: sqlite3.Connection, *, to_stream_id: str, request_id: str, receipt_id: str,
     state: str, optimistic_id: str | None, wire_digest: str, display_text: str,
     content_kind: str, attachments_json: str, delivery: str, submission_confirmed: bool,
     reason: str | None, attempts: int | None, created_at: str,
     from_stream_id: str | None, actor_stream_id: str | None, actor_trusted: bool,
-    meta_json: str = "{}",
+    meta_json: str = "{}", commit: bool = True,
 ) -> dict[str, Any]:
     """Append one immutable send-receipt row and return its rowid-bearing projection.
 
     The single authoritative INSERT shared by ``append_send_receipt`` and the
     atomic ``claim_or_coalesce_send`` claim, so both write identical column shapes.
+    ``commit=False`` leaves the caller's transaction (the close's sweep) open.
     """
     try:
-        if not conn.in_transaction:
+        if commit and not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         receipt_rowid = next_receipt_rowid(conn)
         cur = conn.execute(
@@ -775,9 +885,11 @@ def _insert_send_receipt_row(
                 str(meta_json or "{}"),
             ),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except BaseException:
-        conn.rollback()
+        if commit:
+            conn.rollback()
         raise
     row = conn.execute(
         "SELECT rowid AS receipt_rowid, * FROM v2_send_receipts WHERE rowid=?",
@@ -1941,6 +2053,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute(chat_recovery.RANGE_DDL)
             for ddl in store_usage.DDL:
                 conn.execute(ddl)
+            if "death_evidence" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_session_generation_history)")}:
+                conn.execute("ALTER TABLE v2_session_generation_history ADD COLUMN death_evidence TEXT")
             if "no_watch" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
                 conn.execute("ALTER TABLE sessions ADD COLUMN no_watch INTEGER NOT NULL DEFAULT 0")
             for ddl in WATCH_WAKE_DDL:
@@ -3822,6 +3936,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         reason: str | None = None,
         attribution: dict[str, Any] | None = None,
         request_task: asyncio.Task | None = None,
+        death_evidence: str | None = None,
     ) -> dict[str, Any] | None:
         """Close one open generation with a durable compare-and-set.
 
@@ -3917,6 +4032,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 host=host, session_name=session_name, close_kind=close_kind,
                 disposition="closed", attribution=attribution, reason=reason,
             ))
+            if close_kind not in NO_EVIDENCE_CLOSE_KINDS and death_evidence in DEATH_EVIDENCE:
+                _sweep_unproven_sends_conn(conn, host, session_name, expected_generation, death_evidence)
             with conn:
                 lifecycle_watch_conn(conn, time.time())
             conn.commit()
@@ -6913,6 +7030,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         wire_digest = _send_wire_digest(strip_peer_delivery_envelope(str(wire_text or "")))
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            # A close in the proof window swept this attempt and told its
+            # sender; the send's own final row must not re-pend it (S3 S1).
+            swept = conn.execute(
+                "SELECT rowid AS receipt_rowid, * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                "AND receipt_id=? AND reason=? ORDER BY rowid DESC LIMIT 1",
+                (target, request, receipt, SWEPT_REASON)).fetchone()
+            if swept is not None:
+                if state == "landed":
+                    _log_late_proof_after_sweep(target, request)
+                return _send_receipt_row(swept, include_rowid=True)
             return _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state=state, optimistic_id=optimistic_id, wire_digest=wire_digest,
@@ -7081,6 +7208,34 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(finish)
 
+    async def pending_send_receipt_counts(self, *, older_than_s: float = 60.0,
+                                          window_s: float = 3600.0) -> dict[str, int]:
+        """Hourly `send_pending` line: requests whose latest row, written in the
+        last window, is still pending after 60 s, split by whether the target
+        seat is still open (S2 PR 3)."""
+        import receipt_proof as proof
+
+        def stamp(at: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+        def _op(conn):
+            now = time.time()
+            marks = ",".join("?" for _ in proof.PENDING_DELIVERIES)
+            targets = conn.execute(
+                "SELECT r.to_stream_id FROM v2_send_receipts r JOIN (SELECT MAX(rowid) AS rid "
+                "FROM v2_send_receipts WHERE created_at>=? GROUP BY to_stream_id, request_id) x ON x.rid=r.rowid "
+                f"WHERE r.created_at<=? AND r.state='accepted' AND r.delivery IN ({marks}) AND NOT EXISTS ("
+                "SELECT 1 FROM v2_send_receipts l WHERE l.to_stream_id=r.to_stream_id "
+                "AND l.request_id=r.request_id AND l.state='landed')",
+                (stamp(now - window_s - older_than_s), stamp(now - older_than_s),
+                 *sorted(proof.PENDING_DELIVERIES))).fetchall()
+            open_ids = {f"{h}:{n}" for h, n in conn.execute(
+                "SELECT host, session_name FROM sessions WHERE status='open'")}
+            alive = sum(1 for (target,) in targets if target in open_ids)
+            return {"pending_over_60s_seat_alive": alive, "pending_over_60s_seat_gone": len(targets) - alive}
+
+        return await self.read(_op)
+
     async def promote_send_receipt_queued(self, to_stream_id: str, request_id: str) -> dict[str, Any] | None:
         """A late Claude `enqueue` for a still-pending send: append one
         evidence-only landed + provider_queued row (S2 PR 2). Never delivers.
@@ -7101,6 +7256,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if not rows:
                 return None
             latest = rows[-1]
+            if latest["reason"] == SWEPT_REASON:
+                _log_late_proof_after_sweep(target, request)
             prior, conflict = proof.proved_pending_precedence(rows)
             if (latest["state"] != "accepted" or latest["delivery"] not in proof.PENDING_DELIVERIES
                     or latest["reason"] == "front_desk_held" or prior is not None or conflict
@@ -7624,6 +7781,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
                     "ORDER BY rowid DESC LIMIT 1", (row["to_stream_id"], row["request_id"]),
                     receipt_stream=row["to_stream_id"]).fetchone()
+                if latest is not None and latest["reason"] == SWEPT_REASON:
+                    _log_late_proof_after_sweep(row["to_stream_id"], row["request_id"])
+                    continue
                 if (latest is not None and latest["receipt_id"] == row["receipt_id"]
                         and latest["state"] == "landed" and latest["submission_confirmed"]):
                     row = latest

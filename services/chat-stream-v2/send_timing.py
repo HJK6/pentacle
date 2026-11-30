@@ -44,6 +44,9 @@ class SendTiming:
             "backend_attempts": 0, "backend_proof_under_1s": 0, "backend_pending_proof": 0, "backend_worst_ms": 0,
         }
         self.failures = 0
+        #: async () -> counts of receipts pending over 60 s (seat alive / gone), set at daemon start
+        self.pending_probe = None
+        self._pending_tasks: set = set()
 
     def emit(self, name, fields):
         """Schedule the line without waiting. It may precede the socket write."""
@@ -89,6 +92,17 @@ class SendTiming:
         try:
             if force or now - self._window_start >= SUMMARY_INTERVAL_S:
                 self._summarize(now)
+                if not force and self.pending_probe is not None:
+                    task = asyncio.get_running_loop().create_task(self._log_pending())
+                    self._pending_tasks.add(task)
+                    task.add_done_callback(self._pending_tasks.discard)
+        except Exception:
+            self.failures += 1
+
+    async def _log_pending(self) -> None:
+        try:
+            counts = await self.pending_probe()
+            log.info("send_pending %s", json.dumps(counts, separators=(",", ":")))
         except Exception:
             self.failures += 1
 

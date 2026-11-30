@@ -1,0 +1,489 @@
+"""S2 PR 3: the S3 sweep (S2.md §3 item 4, r4).
+
+A close that carries confirmed-death evidence ends the dead generation's
+pasted, unproven sends with `not_landed` / `seat_closed_unproven` in the same
+transaction, and tells an agent sender once. Every other close sweeps nothing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+
+import pytest
+
+import store as store_module
+from receipt_proof import SWEPT_REASON
+from main import assemble_server, assemble_sessions
+from retention import RetentionError
+from send_timing import SendTiming
+from store import Store
+
+HOST = "localhost"
+NAME = "s-sweep-target"
+TARGET = f"{HOST}:{NAME}"
+SENDER = f"{HOST}:s-sweep-sender"
+
+
+class _Tmux:
+    """A local pane that is live until killed, or already confirmed gone."""
+
+    def __init__(self, live: bool = True) -> None:
+        self.live = live
+
+    async def has_session(self, _name: str) -> bool:
+        return self.live
+
+    async def session_state(self, _name: str) -> str:
+        return "alive" if self.live else "gone"
+
+    async def pane_pid(self, _name: str) -> str:
+        return ""
+
+    async def pane_identity(self, _name: str) -> None:
+        return None
+
+    async def kill_session(self, _name: str) -> None:
+        self.live = False
+
+
+class _GonePeerTmux:
+    async def session_state(self, _name: str) -> str:
+        return "gone"
+
+    async def kill_session(self, _name: str) -> None:
+        return None
+
+
+class _PeerHosts:
+    local_host = HOST
+
+    def __init__(self, reachable: bool = True) -> None:
+        self.reachable = reachable
+
+    def known(self, host: str) -> bool:
+        return host == "peer"
+
+    def is_local(self, host: str) -> bool:
+        return host == HOST
+
+    async def probe_once(self, host: str) -> bool:
+        return self.reachable and host == "peer"
+
+    def tmux_for(self, _host: str) -> object:
+        return _GonePeerTmux()
+
+
+async def _fixture(monkeypatch, *, host: str = HOST, live: bool = True, terminate: str = "ok",
+                   hosts: _PeerHosts | None = None):
+    store = Store(":memory:")
+    store.start()
+    sessions = assemble_sessions(store, tmux=_Tmux(live), local_host=HOST, hosts=hosts)
+
+    async def terminate_pane(_name):
+        return terminate, "4242", {"reap_status": "reaped", "survivors": []}
+
+    monkeypatch.setattr(sessions, "_terminate_pane", terminate_pane)
+    row = await store.open_session(host, NAME, visibility="visible", provider="claude")
+    await sessions.refresh()
+    return store, sessions, row
+
+
+async def _seed(store, row, request, *, state="accepted", delivery="committed_pending_proof",
+                reason="submit_unconfirmed", proof=True, sender=SENDER, generation=None,
+                confirmed=False, receipt=None, actor=None):
+    target = f"{row['host']}:{row['session_name']}"
+    meta = {"_input_proof": {"proof_generation": generation or row["session_generation"],
+                             "proof_session_created_at": row["created_at"]}} if proof else {}
+    return await store.append_send_receipt(
+        to_stream_id=target, request_id=request, receipt_id=receipt or f"receipt-{request}",
+        state=state, wire_text=f"[from {sender}] [send:{request}]\nfixture body", display_text="fixture body",
+        attachments=[], delivery=delivery, submission_confirmed=confirmed, reason=reason, attempts=1,
+        from_stream_id=sender, actor_stream_id=actor, meta_json=json.dumps(meta))
+
+
+async def _latest(store, request, target=TARGET):
+    return await store.submit(lambda c: dict(c.execute(
+        "SELECT state, delivery, reason FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+        "ORDER BY rowid DESC LIMIT 1", (target, request)).fetchone()))
+
+
+async def _notices(store):
+    return await store.submit(lambda c: [dict(r) for r in c.execute(
+        "SELECT * FROM v2_outbound_notices WHERE kind=?", (store_module.SWEEP_NOTICE_KIND,))])
+
+
+async def _evidence(store, host=HOST):
+    return await store.submit(lambda c: [r[0] for r in c.execute(
+        "SELECT death_evidence FROM v2_session_generation_history WHERE host=? AND session_name=?",
+        (host, NAME))])
+
+
+def _swept(row) -> bool:
+    return row["state"] == "not_landed" and row["reason"] == SWEPT_REASON
+
+
+# -- the sweep ---------------------------------------------------------------
+
+@pytest.mark.parametrize(("live", "terminate", "evidence"), [
+    (True, "ok", "terminated"), (True, "carcass", "carcass"), (False, "ok", "absent_confirmed"),
+])
+def test_confirmed_death_close_sweeps_the_unproven_send_and_tells_the_sender_once(
+        monkeypatch, live, terminate, evidence):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch, live=live, terminate=terminate)
+        try:
+            await _seed(store, row, "send-unproven")
+            submits = []
+            original = store.mark_closed
+
+            async def counted(*args, **kwargs):
+                submits.append(kwargs.get("death_evidence"))
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(store, "mark_closed", counted)
+            result = await sessions.close(HOST, NAME, "fixture", allow_absent_pane=not live)
+            assert result["failed"] is False
+            assert submits == [evidence]  # one close transaction carries the sweep
+            assert _swept(await _latest(store, "send-unproven"))
+            notices = await _notices(store)
+            assert len(notices) == 1 and notices[0]["recipient_stream_id"] == SENDER
+            assert notices[0]["dedupe_key"] == f"send_swept:{TARGET}:send-unproven:receipt-send-unproven"
+            body = notices[0]["body"]
+            assert "the seat closed before delivery was proven" in body
+            assert "may or may not have been read" in body
+            assert await _evidence(store) == [evidence]
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_remote_confirmed_gone_close_sweeps(monkeypatch):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch, host="peer", hosts=_PeerHosts())
+        try:
+            await _seed(store, row, "send-remote")
+            result = await sessions.close("peer", NAME, "fixture")
+            assert result["failed"] is False
+            assert _swept(await _latest(store, "send-remote", target=f"peer:{NAME}"))
+            assert await _evidence(store, host="peer") == ["remote_absent"]
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("close", ["offline", "reconciler", "spawn_rollback", "handoff"])
+def test_a_close_without_death_evidence_sweeps_nothing_and_looks_nothing_up(monkeypatch, close):
+    async def go():
+        host = "peer" if close == "offline" else HOST
+        store, sessions, row = await _fixture(
+            monkeypatch, host=host, hosts=_PeerHosts(reachable=False) if close == "offline" else None)
+        calls = []
+        monkeypatch.setattr(store_module, "_sweep_unproven_sends_conn", lambda *a, **k: calls.append(a))
+        try:
+            await _seed(store, row, "send-kept")
+            generation = row["session_generation"]
+            if close == "offline":
+                result = await sessions.close(host, NAME, "fixture", operator_confirm=True)
+                assert result["failed"] is False
+            elif close == "reconciler":
+                assert await store.mark_reconciled_dead(
+                    HOST, NAME, expected_generation=generation,
+                    presumed_dead_at="2026-11-30T00:00:00Z", closed_at="2026-11-30T00:00:00Z") is not None
+            elif close == "spawn_rollback":
+                assert await sessions.mark_closed(HOST, NAME, "rollback", close_kind="spawn_rollback",
+                                                  expected_generation=generation) is not None
+            else:  # terminates a live pane through the generic close
+                result = await sessions.close(HOST, NAME, "handed_off", close_kind="handed_off",
+                                              expected_generation=generation)
+                assert result["failed"] is False
+            assert calls == []
+            latest = await _latest(store, "send-kept", target=f"{host}:{NAME}")
+            assert latest["state"] == "accepted" and latest["delivery"] == "committed_pending_proof"
+            assert await _notices(store) == []
+            assert await _evidence(store, host=host) == [None]
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_spawn_rollback_through_the_generic_close_sets_no_evidence(monkeypatch):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            await _seed(store, row, "send-boot")
+            result = await sessions.close(HOST, NAME, "rollback", close_kind="spawn_rollback")
+            assert result["failed"] is False
+            assert (await _latest(store, "send-boot"))["state"] == "accepted"
+            assert await _evidence(store) == [None]
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("case", ["landed_then_pending", "front_desk_held", "claim_without_input_proof",
+                                  "foreign_generation", "landed_provider_queued"])
+def test_ineligible_receipts_are_not_swept(monkeypatch, case):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            request = f"send-{case}"
+            if case == "landed_then_pending":
+                await _seed(store, row, request, delivery="accepted", reason=None)
+                await _seed(store, row, request, state="landed", delivery="landed", reason=None, confirmed=True)
+                await _seed(store, row, request)
+            elif case == "front_desk_held":
+                await _seed(store, row, request, delivery="persisted", reason="front_desk_held")
+            elif case == "claim_without_input_proof":
+                await _seed(store, row, request, delivery="accepted", reason=None, proof=False)
+            elif case == "foreign_generation":
+                await _seed(store, row, request, generation="an-earlier-generation")
+            else:
+                await _seed(store, row, request, state="landed", delivery="landed",
+                            reason="provider_queued", confirmed=True)
+            before = await store.get_send_receipt(TARGET, request)
+            await sessions.close(HOST, NAME, "fixture")
+            assert await store.get_send_receipt(TARGET, request) == before
+            assert not _swept(await _latest(store, request))
+            assert await _notices(store) == []
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_daemon_senders_swept_receipt_notifies_no_one(monkeypatch):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            await _seed(store, row, "send-daemon", sender="daemon:notices")
+            await _seed(store, row, "send-daemon-actor", sender=SENDER, actor="daemon:send-now")
+            await sessions.close(HOST, NAME, "fixture")
+            assert _swept(await _latest(store, "send-daemon"))
+            assert _swept(await _latest(store, "send-daemon-actor"))
+            assert await _notices(store) == []
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_the_lookup_stops_at_its_limit_and_logs_the_overflow(monkeypatch, caplog):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        monkeypatch.setattr(store_module, "SWEEP_LIMIT", 2)
+        try:
+            for n in range(3):
+                await _seed(store, row, f"send-{n}")
+            with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.store"):
+                await sessions.close(HOST, NAME, "fixture")
+            assert [_swept(await _latest(store, f"send-{n}")) for n in range(3)] == [False, True, True]
+            assert len(await _notices(store)) == 2
+            assert any("receipt_sweep_overflow" in r.getMessage() and "count=1" in r.getMessage()
+                       for r in caplog.records)
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_sweep_error_rolls_back_the_sweep_only_and_the_close_commits(monkeypatch, caplog):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+
+        def coverage_gap(*_a, **_k):
+            raise RetentionError("history archive coverage gap or conflicting identity")
+
+        try:
+            await _seed(store, row, "send-first")
+            await _seed(store, row, "send-second")
+            real = store_module._effective_send_receipt_row
+            seen = []
+
+            def second_fails(conn, target, request, **kwargs):
+                seen.append(request)
+                return real(conn, target, request, **kwargs) if len(seen) == 1 else coverage_gap()
+
+            monkeypatch.setattr(store_module, "_effective_send_receipt_row", second_fails)
+            with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.store"):
+                result = await sessions.close(HOST, NAME, "fixture")
+            assert result["failed"] is False
+            assert (await store.fetch_session(HOST, NAME))["status"] == "closed"
+            # The first request was swept before the error; the savepoint undoes it too.
+            assert len(seen) == 2
+            for request in ("send-first", "send-second"):
+                assert (await _latest(store, request))["state"] == "accepted"
+            assert await _notices(store) == []
+            assert any("sweep_failed" in r.getMessage() and "RetentionError" in r.getMessage()
+                       for r in caplog.records)
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_missing_history_row_still_sweeps(monkeypatch):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            await _seed(store, row, "send-no-history")
+            await store.submit(lambda c: (c.execute(
+                "DELETE FROM v2_session_generation_history WHERE host=? AND session_name=?", (HOST, NAME)),
+                c.commit()))
+            await sessions.close(HOST, NAME, "fixture")
+            assert _swept(await _latest(store, "send-no-history"))
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+# -- after the sweep -----------------------------------------------------------
+
+def test_late_proof_after_the_sweep_is_logged_and_never_promotes(monkeypatch, caplog):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            await _seed(store, row, "send-late")
+            await sessions.close(HOST, NAME, "fixture")
+            with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.store"):
+                assert await store.promote_send_receipt_queued(TARGET, "send-late") is None
+                again = await _seed(store, row, "send-late", state="landed", delivery="landed",
+                                    reason=None, confirmed=True)
+            assert again["reason"] == SWEPT_REASON
+            assert _swept(await _latest(store, "send-late"))
+            lines = [r.getMessage() for r in caplog.records if "late_proof_after_sweep" in r.getMessage()]
+            assert len(lines) == 2 and all("request_id=send-late" in line for line in lines)
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_the_desktop_receipt_read_returns_the_swept_row_for_a_closed_target(monkeypatch):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        try:
+            await _seed(store, row, "send-desktop", sender=None)
+            await sessions.close(HOST, NAME, "fixture")
+            assert sessions.get(TARGET) is None
+            server = assemble_server(store=store, sessions=sessions)
+            (reply,) = await server._dispatch(json.dumps(
+                {"type": "send.receipt.get", "to_stream_id": TARGET, "request_id": "send-desktop"}))
+            assert reply["type"] == "send.receipt.get.ok"
+            (receipt,) = reply["receipts"]
+            assert receipt["delivery"] == "not_landed" and receipt["reason"] == SWEPT_REASON
+            assert await _notices(store) == []  # an operator send has no agent sender
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_close_in_the_proof_window_drops_the_foreground_final_append(tmp_path, monkeypatch):
+    from test_send_semantics import FakeTmux, NAME as SEND_NAME, HOST as SEND_HOST, _new_comms
+
+    async def go():
+        tmux = FakeTmux(submit_on_paste=False)
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        try:
+            await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready")
+            row = await store.fetch_session(SEND_HOST, SEND_NAME)
+            closed = asyncio.Event()
+            paste = tmux.paste
+
+            async def paste_then_close(name, text):
+                await paste(name, text)
+
+                async def close():
+                    await asyncio.sleep(0.05)
+                    await store.mark_closed(SEND_HOST, SEND_NAME, closed_at="2026-11-30T00:00:00Z",
+                                            pane_status="pane_dead", close_kind="session_close",
+                                            expected_generation=row["session_generation"],
+                                            death_evidence="terminated")
+                    closed.set()
+
+                asyncio.get_running_loop().create_task(close())
+
+            monkeypatch.setattr(tmux, "paste", paste_then_close)
+            result = await comms.send({"stream_id": f"{SEND_HOST}:{SEND_NAME}", "message": "work",
+                                       "request_id": "send-window", "from_stream_id": SENDER})
+            assert closed.is_set()
+            assert result["delivery"] == "not_landed" and result["reason"] == SWEPT_REASON
+            states = await store.submit(lambda c: [tuple(r) for r in c.execute(
+                "SELECT state, delivery, reason FROM v2_send_receipts WHERE request_id=? ORDER BY rowid",
+                ("send-window",))])
+            # The claim and the pre-paste anchor, then the sweep; the send's own
+            # committed_pending_proof row was never appended.
+            assert states[-1] == ("not_landed", "not_landed", SWEPT_REASON)
+            assert {s[0] for s in states[:-1]} == {"accepted"} and len(states) == 3
+            assert len(await _notices(store)) == 1
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_a_same_id_resubmit_after_a_same_name_reopen_pastes_once_into_the_new_seat(tmp_path):
+    from test_send_semantics import FakeTmux, NAME as SEND_NAME, HOST as SEND_HOST, _new_comms
+
+    async def go():
+        tmux = FakeTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        target = f"{SEND_HOST}:{SEND_NAME}"
+        try:
+            await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready")
+            first = await store.fetch_session(SEND_HOST, SEND_NAME)
+            await _seed(store, first, "send-again")
+            await sessions._mark_closed_locked(SEND_HOST, SEND_NAME, "fixture",
+                                               expected_generation=first["session_generation"],
+                                               death_evidence="terminated")
+            assert _swept(await _latest(store, "send-again", target=target))
+            await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready")
+            second = await store.fetch_session(SEND_HOST, SEND_NAME)
+            assert second["session_generation"] != first["session_generation"]
+            pastes = len(tmux.pastes)
+            result = await comms.send({"stream_id": target, "message": "work", "request_id": "send-again"})
+            assert len(tmux.pastes) == pastes + 1
+            assert result["delivery"] == "landed"
+            latest = await store.get_send_receipt(target, "send-again")
+            assert latest["delivery"] == "landed"
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+# -- the hourly line -----------------------------------------------------------
+
+def test_the_hourly_line_counts_pending_receipts_by_seat_alive_and_gone(monkeypatch, caplog):
+    async def go():
+        store, sessions, row = await _fixture(monkeypatch)
+        other = await store.open_session(HOST, "s-sweep-alive", visibility="visible", provider="claude")
+        try:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+            for target_row, request in ((row, "send-gone"), (other, "send-alive"), (other, "send-fresh")):
+                await _seed(store, target_row, request)
+            await store.submit(lambda c: (c.execute(
+                "UPDATE v2_send_receipts SET created_at=? WHERE request_id IN ('send-gone','send-alive')",
+                (stamp,)), c.commit()))
+            await store.submit(lambda c: (c.execute(
+                "UPDATE sessions SET status='closed' WHERE session_name=?", (NAME,)), c.commit()))
+            timing = SendTiming()
+            timing.pending_probe = store.pending_send_receipt_counts
+            with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
+                timing.flush(timing._window_start + 3600)
+                await asyncio.gather(*timing._pending_tasks)
+            (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("send_pending ")]
+            assert json.loads(line.split(" ", 1)[1]) == {
+                "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 1}
+        finally:
+            store.stop()
+
+    asyncio.run(go())

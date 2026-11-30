@@ -65,6 +65,7 @@ from boot_ready import (
 from ingest import report_broadcast_failure
 from mirror import _extract_live_state
 from outbound_notices import ensure_notice_marker, notice_needle
+from receipt_proof import SWEPT_REASON
 from sessions import VerbError
 from tmux_transport import (
     RECEIPT_TIMEOUT_S, assert_injectable, receipt_needle, sanitize_injectable,
@@ -2270,6 +2271,10 @@ class Comms:
             reason=reason,
             attempts=attempts,
         )
+        if projection.get("reason") == SWEPT_REASON:
+            # The seat closed in the proof window and the sweep already told the sender.
+            state = delivery = "not_landed"
+            submission_confirmed, reason, provider_queued = False, SWEPT_REASON, False
         target = str(plan.route["final_target"])
         host, name = self.sessions.split(target)
         result: dict[str, Any] = {
