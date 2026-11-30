@@ -477,12 +477,9 @@ async def test_queued_feature_read_past_its_deadline_is_dropped_at_dequeue(db, m
 
 async def test_running_feature_read_past_its_deadline_is_discarded(db, monkeypatch, caplog):
     entered, release, pause = rendezvous()
-    finished = asyncio.Event()
-    loop = asyncio.get_running_loop()
 
     def slow_fixture(conn):
         pause()
-        loop.call_soon_threadsafe(finished.set)
         return "late"
 
     assert await db.read_feature(lambda conn: "first") == "first"
@@ -495,7 +492,8 @@ async def test_running_feature_read_past_its_deadline_is_discarded(db, monkeypat
                 await task
         finally:
             release.set()
-    await asyncio.wait_for(finished.wait(), 10)
+    # The worker runs reads in order, so this returns only after it recorded slow_fixture.
+    assert await db.read_feature(lambda conn: "after") == "after"
     monkeypatch.setattr(store_call_diag, "SUMMARY_INTERVAL_S", 0)
     with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
         assert await db.read_feature(lambda conn: "next") == "next"
