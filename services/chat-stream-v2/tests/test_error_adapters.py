@@ -302,12 +302,13 @@ async def test_A1_deferred_reap_exhaustion_awaits_sink(monkeypatch):
 async def test_A1_reconciler_dead_awaits_sink():
     from test_session_reconciler import _FakeTmux, _open_remote
     from reconciler import SessionReconciler, ReconcileConfig
+    from main import attach_reconciler_reactions
     class ZombieTmux(_FakeTmux):
         async def session_state(self, name): return 'gone'
     store, sessions, hosts, original = await _open_remote(ZombieTmux((0, 'v2-other\t99\n')))
     alerts, recorder = gated_alerts()
-    reconciler = SessionReconciler(sessions, hosts, presence=original.presence, alerts=alerts,
-                                   config=ReconcileConfig(threshold_checks=2))
+    reconciler = attach_reconciler_reactions(SessionReconciler(
+        sessions, hosts, presence=original.presence, alerts=alerts, config=ReconcileConfig(threshold_checks=2)))
     try:
         await reconciler.reconcile_once()
         assert recorder.calls == []

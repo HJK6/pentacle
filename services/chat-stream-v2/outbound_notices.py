@@ -645,3 +645,117 @@ class OutboundNoticeQueue:
                     NOTICE_BACKOFF_BASE_S * (2 ** min(failures - 1, 1023)),
                 )
                 log.exception("outbound notice sweep failed; retrying in %.1fs", delay)
+
+
+_reconciler_log = logging.getLogger("chat_streamd_v2.reconciler")
+
+
+async def reconciler_dead_session_notice(reconciler, row: dict[str, Any], episode: dict[str, Any], reason: str) -> None:
+    """Alert, notify, or tell the parent that a reconciled session's pane is confirmed dead."""
+    episode_id = str(
+        episode.get("episode_id")
+        or f"reconciler:c1:{row['host']}:{row['session_name']}:{episode.get('episode_start_ts')}"
+    )
+    payload = {
+        "episode_id": episode_id,
+        "class": "row_open_session_dead",
+        "stream_id": f"{row['host']}:{row['session_name']}",
+        "host": row.get("host"),
+        "visibility": row.get("visibility"),
+        "suspected_cause": reason or "dead_pane",
+        "survivors": None,
+        "next_action": "inspect the peer and resume or respawn the session",
+    }
+    surface_allowed = (
+        str(row.get("visibility") or "default") == "default"
+        and not row.get("parent_stream_id")
+    )
+    if reconciler.alerts is not None and surface_allowed:
+        await reconciler.alerts.record("reconciler_session_dead", **payload)
+    if reconciler.notify is not None and surface_allowed:
+        try:
+            await reconciler.notify.notification({
+                "type": "notification.create",
+                "producer": "session_reconciler",
+                "dedup_key": payload["episode_id"],
+                "severity": "warning",
+                "title": "Session pane is gone",
+                "body": (
+                    f"{payload['stream_id']} on {payload['host']} was confirmed dead after "
+                    f"{reconciler.cfg.threshold_checks} consecutive observations."
+                ),
+                "actions": [],
+            })
+        except Exception:  # noqa: BLE001 - surfacing never blocks cleanup
+            _reconciler_log.exception("reconciler notification failed stream=%s", payload["stream_id"])
+    if not surface_allowed and row.get("parent_stream_id"):
+        if await reconciler._has_authorized_terminal_report(row):
+            _reconciler_log.info("reconciler child terminal report owns close stream=%s", payload["stream_id"])
+            return
+        notice_id = str(payload["episode_id"])
+        try:
+            await reconciler.outbound.enqueue(
+                kind=NOTICE_KIND_RECONCILER,
+                dedupe_key=f"reconciler:{notice_id}",
+                recipient_stream_id=str(row["parent_stream_id"]),
+                tell_id=notice_id,
+                body=(
+                    f"Child session {payload['stream_id']} was confirmed dead by the reconciler; "
+                    "inspect or respawn it."
+                ),
+                source_stream_id=str(payload["stream_id"]),
+                episode_id=notice_id,
+                metadata={"class": payload["class"], "reason": reason},
+            )
+            await reconciler.outbound.deliver_now(notice_id)
+        except Exception:  # noqa: BLE001 - the durable row is the retry boundary
+            _reconciler_log.exception("reconciler parent notice queue failed stream=%s", payload["stream_id"])
+
+
+async def reconciler_survivor_notice(reconciler, sid: str, survivors: list[dict[str, Any]], exhausted: bool) -> None:
+    """Alert, notify, or tell the parent that a closed session still has survivor processes."""
+    row = await reconciler.store.fetch_session(*sid.split(":", 1)) if ":" in sid else None
+    if not row:
+        return
+    if row.get("parent_stream_id"):
+        notice_id = f"reconciler:c2:{sid}"
+        try:
+            await reconciler.outbound.enqueue(
+                kind=NOTICE_KIND_RECONCILER,
+                dedupe_key=f"reconciler:{notice_id}",
+                recipient_stream_id=str(row["parent_stream_id"]),
+                tell_id=notice_id,
+                body=f"Child session {sid} still has survivor processes after close.",
+                source_stream_id=sid,
+                episode_id=notice_id,
+                metadata={"class": "row_closed_tree_alive", "exhausted": exhausted},
+            )
+            await reconciler.outbound.deliver_now(notice_id)
+        except Exception:  # noqa: BLE001 - the durable row is the retry boundary
+            _reconciler_log.exception("reconciler parent survivor notice queue failed stream=%s", sid)
+        return
+    if str(row.get("visibility") or "default") != "default":
+        return
+    payload = {
+        "episode_id": f"reconciler:c2:{sid}",
+        "class": "row_closed_tree_alive",
+        "stream_id": sid,
+        "host": row.get("host"),
+        "visibility": row.get("visibility"),
+        "suspected_cause": "closed_session_survivors",
+        "survivors": survivors,
+        "next_action": "inspect the session-reap ledger and survivor processes",
+    }
+    if reconciler.alerts is not None:
+        reconciler.alerts.emit("reconciler_session_survivors", **payload)
+    if reconciler.notify is not None and exhausted:
+        try:
+            await reconciler.notify.notification({
+                "type": "notification.create", "producer": "session_reconciler",
+                "dedup_key": payload["episode_id"], "severity": "warning",
+                "title": "Closed session still has survivor processes",
+                "body": f"{sid} still has survivor processes after bounded reap attempts.",
+                "actions": [],
+            })
+        except Exception:  # noqa: BLE001
+            _reconciler_log.exception("reconciler survivor notification failed stream=%s", sid)
