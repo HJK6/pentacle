@@ -269,6 +269,17 @@ def test_a_replayed_entry_proves_no_send():
     assert queue.claim(STREAM, "historical words", 0) is False
 
 
+def test_a_restarts_catch_up_is_replay_but_a_lifecycles_first_intake_is_live():
+    """N2: only a restart's catch-up (an earlier intake exists) is historical."""
+    ingest = bare_ingest()
+    first = _StreamIngest(replay_complete=False, first_bind=True)
+    resumed = _StreamIngest(replay_complete=False, first_bind=False)
+    ingest._take_queue_records(STREAM, first, [enqueue(wire("send-new", "x"))], [10])
+    ingest._take_queue_records("other:stream", resumed, [enqueue(wire("send-old", "x"))], [10])
+    assert ingest.queue_map.claim(STREAM, wire("send-new", "x"), 0) is True
+    assert ingest.queue_map.claim("other:stream", wire("send-old", "x"), 0) is False
+
+
 def test_forget_prunes_the_stream_counter_unless_a_waiter_holds_it():
     queue = QueueMap()
     queue.add(STREAM, "a")

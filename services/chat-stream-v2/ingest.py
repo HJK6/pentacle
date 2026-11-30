@@ -204,6 +204,9 @@ class _StreamIngest:
     #: so a capped span's re-read never hands one twice (S2 PR 2).
     queue_offset: int = 0
     queue_key: Any = None
+    #: This lifecycle had no earlier intake: what is read now is new, not a
+    #: restart's catch-up (S2 PR 2 repair 1, N2).
+    first_bind: bool = False
     replay_pending: bool = False
     resume_key: tuple | None = None
     resume_reason: str = "unbound"
@@ -597,7 +600,7 @@ class Ingest:
             st.queue_offset = end
             if (record.get("type") == "queue-operation" and record.get("operation") == "enqueue"
                     and isinstance(record.get("content"), str)):
-                self.queue_map.add(sid, record["content"], live=st.replay_complete)
+                self.queue_map.add(sid, record["content"], live=st.replay_complete or st.first_bind)
                 added = True
         if added:
             self.proof_wake.signal(sid)
@@ -667,6 +670,7 @@ class Ingest:
             # (invalidated, or never saved); none means this is the lifecycle's first intake.
             prior = saved.get("prior_events") if isinstance(saved, dict) else None
             origin = " origin=" + {True: "lost_frontier", False: "first_bind"}.get(prior, "unknown")
+        st.first_bind = reason == "missing" and prior is False
         log.info("ingest_position sid=%s reason=%s offset=%d%s", row["stream_id"], reason, st.offset, origin)
 
     async def _finish_position(self, row, st):
