@@ -468,6 +468,7 @@ class WorkLanesInventory:
         self._index_dirty = specs is not None
         self._last_signature: str | None = None
         self._lock = asyncio.Lock()
+        self._force_emit = False
         self._dirty = False
         self._emit_dirty = False
         self._input_signature: str | None = None
@@ -521,6 +522,11 @@ class WorkLanesInventory:
         """Coalesced re-emit with current overlays; runs no reconcile."""
         self._emit_dirty = True
         self._start_drain()
+
+    def force_emit(self) -> None:
+        """Send the next frame even if unchanged, for a reply that left out work_lanes."""
+        self._force_emit = True
+        self.request_emit()
 
     def sessions_changed(self) -> None:
         """Session inventory changed: reconcile only if a lane input field changed."""
@@ -729,8 +735,8 @@ class WorkLanesInventory:
         async with self._lock:
             frame = await self.current(read=True)
             signature = frame_signature(json.loads(json.dumps(frame, default=str)))
-            if signature == self._last_signature:
+            if signature == self._last_signature and not self._force_emit:
                 return False
-            self._last_signature = signature
+            self._last_signature, self._force_emit = signature, False
             await self.broadcast(frame)
             return True

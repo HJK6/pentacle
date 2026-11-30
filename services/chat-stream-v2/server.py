@@ -4178,10 +4178,10 @@ class Server:
         if self._any_composite_enabled():
             hello["capabilities"] = {"assistant_composite_v1": True}
         if self._work_lanes_capable_for_message(msg):
-            # The hello bootstrap carries the same projection as the push frame,
-            # which fills it when the advisory reader is busy.
+            # The hello bootstrap carries the same projection as the push frame;
+            # on a busy advisory reader the next frame is sent even if unchanged.
             try: snapshot["work_lanes"] = await self.work_lanes.current(read=True)
-            except StoreReadBusy: pass
+            except StoreReadBusy: self.work_lanes.force_emit()
         hello["hostedDashboardPolicy"] = hosted_dashboard_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
         frames: list[dict[str, Any]] = [hello, snapshot]
@@ -4245,7 +4245,7 @@ class Server:
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
             try: reply["work_lanes"] = await self.work_lanes.current(read=True)
-            except StoreReadBusy: pass
+            except StoreReadBusy: self.work_lanes.force_emit()
         return reply
 
     @staticmethod

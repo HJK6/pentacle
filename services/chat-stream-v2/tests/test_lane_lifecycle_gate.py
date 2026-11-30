@@ -1,4 +1,5 @@
 """The lane lifecycle pass asks the feature reader first and takes a writer turn only on yes or unknown."""
+import asyncio
 import json
 import shutil
 import sqlite3
@@ -143,25 +144,49 @@ def test_a_lifecycle_yes_is_followed_by_a_fresh_episodes_decision(tmp_path):
     run(body, str(tmp_path / "episodes.db"))
 
 
-def test_hello_and_list_sessions_omit_lanes_on_a_busy_reader():
+def test_busy_reader_lane_replies_omit_lanes_or_retry_and_force_the_next_frame(monkeypatch):
+    import work_lanes_projection
     from main import assemble_server, assemble_sessions
+    from sessions import VerbError
+    from test_assistant_prose_mirror import ASSISTANT
+    from test_work_lanes import FD
     from work_lanes_projection import WorkLanesInventory
+    monkeypatch.setattr(work_lanes_projection, "BUSY_RETRY_BACKOFF_S", 0.01)
 
     async def body(env):
-        await env.adopt(key="stream:busy", state="paused", lead=False, owner="operator")
+        lane = (await env.adopt(key="stream:busy", state="paused", lead=False, owner="operator"))["lane"]
         sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")
         await sessions.refresh()
         server = assemble_server(store=env.store, sessions=sessions, comms=None, local_host="host-a")
         server.assistant_composite = env.composite
-        server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
+        frames, sent = [], asyncio.Event()
+
+        async def broadcast(frame):
+            frames.append(frame)
+            sent.set()
+        server.work_lanes = WorkLanesInventory(env.store, sessions, broadcast, refresh_min_s=0)
+        assert await server.work_lanes.emit_if_changed()
+        sent.clear()
 
         async def busy(fn):
             raise StoreReadBusy("store reader queue is full")
         env.store.read = busy
         operator = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         msg = {"subscribe": {"snapshot": True}, "capabilities": {"work_lanes_v1": True}, "_auth_context": operator}
-        frames = await server._on_hello(msg)
-        assert frames[0]["type"] == "hello" and "work_lanes" not in frames[1]
+        frames_out = await server._on_hello(msg)
+        assert frames_out[0]["type"] == "hello" and "work_lanes" not in frames_out[1]
         reply = await server._on_list_sessions(msg)
         assert reply["type"] == "list_sessions.ok" and "work_lanes" not in reply
+        set_members = {"operation": "work_lane.set_members", "lane_id": lane["lane_id"], "composite_stream_id": ASSISTANT,
+                       "_auth_context": {"token_verified": True, "stream_id": FD, "session_generation": env.gen}}
+        for verb, request in ((server._on_work_lanes_list, {"_auth_context": operator}),
+                              (server._on_assistant_operation, set_members)):
+            with pytest.raises(VerbError) as exc:
+                await verb(request)
+            assert exc.value.code == "work_lanes_busy"
+            assert exc.value.extra == {"retryable": True, "action_committed": False}
+        del env.store.read
+        await asyncio.wait_for(sent.wait(), 10)
+        # The lanes did not change, yet the next frame is sent to fill the replies that left them out.
+        assert len(frames) == 2 and frames[1]["lanes"] == frames[0]["lanes"]
     run(body)
