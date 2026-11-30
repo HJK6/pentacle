@@ -392,7 +392,6 @@
   "comms -> outbound_notices",
   "comms -> provider_accounts",
   "comms -> qa_dispatch",
-  "comms -> store_exchange",
   "comms -> store_host_transfer",
   "comms -> store_lifecycle_authority",
   "event_push -> machine_stats",
@@ -613,8 +612,6 @@
     ]
    }
   ],
-  "residuals": {
-   "comms.py": 3
-  }
+  "residuals": {}
  }
 }
