@@ -53,6 +53,7 @@ from codex_rollout_norm import codex_is_guardian_review, codex_session_identity,
 from context_adapters import parse_codex_context_reading
 from message_envelopes import annotate_message_envelope
 from queue_map import QueueMap
+from receipt_proof import epoch
 from prockill import canonical_start, process_tree, process_record, pid_alive
 from loop_watchdog import RequestTiming, request_timing
 from store import ENTRY_DROPPED
@@ -204,9 +205,10 @@ class _StreamIngest:
     #: so a capped span's re-read never hands one twice (S2 PR 2).
     queue_offset: int = 0
     queue_key: Any = None
-    #: This lifecycle had no earlier intake: what is read now is new, not a
-    #: restart's catch-up (S2 PR 2 repair 1, N2).
-    first_bind: bool = False
+    #: Set when this lifecycle had no earlier intake (no checkpoint, no events):
+    #: its birth (epoch). The file can still be older, as a Claude resume's is,
+    #: so only a record stamped at or after it is new (S2 PR 2, N2 and R1).
+    first_bind_since: float | None = None
     replay_pending: bool = False
     resume_key: tuple | None = None
     resume_reason: str = "unbound"
@@ -600,7 +602,10 @@ class Ingest:
             st.queue_offset = end
             if (record.get("type") == "queue-operation" and record.get("operation") == "enqueue"
                     and isinstance(record.get("content"), str)):
-                self.queue_map.add(sid, record["content"], live=st.replay_complete or st.first_bind)
+                stamp = epoch(record.get("timestamp"))  # none or unparseable: not live
+                live = st.replay_complete or (st.first_bind_since is not None and stamp is not None
+                                              and stamp >= st.first_bind_since)
+                self.queue_map.add(sid, record["content"], live=live)
                 added = True
         if added:
             self.proof_wake.signal(sid)
@@ -670,7 +675,8 @@ class Ingest:
             # (invalidated, or never saved); none means this is the lifecycle's first intake.
             prior = saved.get("prior_events") if isinstance(saved, dict) else None
             origin = " origin=" + {True: "lost_frontier", False: "first_bind"}.get(prior, "unknown")
-        st.first_bind = reason == "missing" and prior is False
+        st.first_bind_since = (epoch(str(row.get("created_at") or ""))
+                               if reason == "missing" and prior is False else None)
         log.info("ingest_position sid=%s reason=%s offset=%d%s", row["stream_id"], reason, st.offset, origin)
 
     async def _finish_position(self, row, st):

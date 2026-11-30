@@ -269,15 +269,60 @@ def test_a_replayed_entry_proves_no_send():
     assert queue.claim(STREAM, "historical words", 0) is False
 
 
-def test_a_restarts_catch_up_is_replay_but_a_lifecycles_first_intake_is_live():
-    """N2: only a restart's catch-up (an earlier intake exists) is historical."""
-    ingest = bare_ingest()
-    first = _StreamIngest(replay_complete=False, first_bind=True)
-    resumed = _StreamIngest(replay_complete=False, first_bind=False)
-    ingest._take_queue_records(STREAM, first, [enqueue(wire("send-new", "x"))], [10])
-    ingest._take_queue_records("other:stream", resumed, [enqueue(wire("send-old", "x"))], [10])
-    assert ingest.queue_map.claim(STREAM, wire("send-new", "x"), 0) is True
-    assert ingest.queue_map.claim("other:stream", wire("send-old", "x"), 0) is False
+def test_a_first_bind_counts_only_records_stamped_in_this_lifecycle(tmp_path):
+    """N2 and review R1: a first bind (no checkpoint, no events for the
+    lifecycle) can open an existing transcript, as a Claude resume does; only
+    an enqueue stamped at or after the lifecycle's birth is live, and one with
+    no timestamp is not."""
+    from store import Store
+
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        try:
+            ingest = Ingest(store, None, None, None, local_host=HOST, recent_limit=1,
+                            config=IngestConfig(first_delay_s=0, interval_s=0.05))
+            row = {"stream_id": STREAM, "created_at": "2026-11-29T08:00:00Z", "provider": "claude"}
+            st = _StreamIngest(path=str(tmp_path / "resumed.jsonl"), file_id=(1, 2),
+                               session_id="resumed-session", generation="g1")
+            await ingest._prepare_position(row, st, "claude", 400)
+            assert st.resume_reason == "missing" and not st.replay_complete
+            old = {**enqueue("yes"), "timestamp": "2026-11-28T23:59:59.500Z"}
+            unstamped = {k: v for k, v in enqueue("go on").items() if k != "timestamp"}
+            new = {**enqueue("continue"), "timestamp": "2026-11-29T08:00:00.250Z"}
+            ingest._take_queue_records(STREAM, st, [old, unstamped, new], [100, 200, 300])
+            assert ingest.queue_map.claim(STREAM, "yes", 0) is False  # the resume's history
+            assert ingest.queue_map.claim(STREAM, "go on", 0) is False  # fail closed
+            assert ingest.queue_map.claim(STREAM, "continue", 0) is True
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_a_restarts_catch_up_proves_no_send(tmp_path):
+    """N2: with events already durable for the lifecycle (a lost checkpoint),
+    the intake is a catch-up, whatever the record times."""
+    from store import Store
+
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        try:
+            await store.append_session_event(
+                STREAM, {"kind": "USER", "stream_id": STREAM, "text": "earlier"}, identity="prior-1", limit=50)
+            ingest = Ingest(store, None, None, None, local_host=HOST, recent_limit=1,
+                            config=IngestConfig(first_delay_s=0, interval_s=0.05))
+            lifecycle = await store.submit(lambda c: c.execute(
+                "SELECT session_created_at FROM session_event_tail WHERE stream_id=?", (STREAM,)).fetchone()[0])
+            row = {"stream_id": STREAM, "created_at": lifecycle, "provider": "claude"}
+            st = _StreamIngest(path=str(tmp_path / "lost.jsonl"), file_id=(1, 2),
+                               session_id="lost-session", generation="g1")
+            await ingest._prepare_position(row, st, "claude", 400)
+            ingest._take_queue_records(STREAM, st, [{**enqueue("yes"), "timestamp": "2099-01-01T00:00:00Z"}], [100])
+            assert ingest.queue_map.claim(STREAM, "yes", 0) is False
+        finally:
+            store.stop()
+    asyncio.run(go())
 
 
 def test_forget_prunes_the_stream_counter_unless_a_waiter_holds_it():
