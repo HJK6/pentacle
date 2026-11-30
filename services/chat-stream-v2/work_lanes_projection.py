@@ -710,7 +710,7 @@ class WorkLanesInventory:
                 cursor = (before_updated_at, before_lane_id or "\uffff")
                 ordered = [row for row in ordered if key(row) < cursor]
             return ordered[:limit]
-        rows, work_index = await self._source_snapshot(include_done=include_done)
+        rows, work_index = await self._source_snapshot(include_done=include_done, read=True)
         lanes = project_lanes(rows, presence_index(self.sessions.list_open()),
                               worked_by_spec=self.worked.values,
                               questions_by_spec=await self.questions_by_spec())

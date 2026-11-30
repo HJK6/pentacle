@@ -4178,8 +4178,10 @@ class Server:
         if self._any_composite_enabled():
             hello["capabilities"] = {"assistant_composite_v1": True}
         if self._work_lanes_capable_for_message(msg):
-            # The hello bootstrap carries the same projection as the push frame.
-            snapshot["work_lanes"] = await self.work_lanes.current()
+            # The hello bootstrap carries the same projection as the push frame,
+            # which fills it when the advisory reader is busy.
+            try: snapshot["work_lanes"] = await self.work_lanes.current(read=True)
+            except StoreReadBusy: pass
         hello["hostedDashboardPolicy"] = hosted_dashboard_policy()
         snapshot["hostedDashboardPolicy"] = hello["hostedDashboardPolicy"]
         frames: list[dict[str, Any]] = [hello, snapshot]
@@ -4242,7 +4244,8 @@ class Server:
             active = [self._dot_project_session(row) for row in active]
         reply: dict[str, Any] = {"type": "list_sessions.ok", "active": active}
         if self._work_lanes_capable_for_message(msg):
-            reply["work_lanes"] = await self.work_lanes.current()
+            try: reply["work_lanes"] = await self.work_lanes.current(read=True)
+            except StoreReadBusy: pass
         return reply
 
     @staticmethod
@@ -5419,7 +5422,8 @@ class Server:
             composite.ruling_hook = self.lane_rulings.request_composite
         try:
             if msg.get("operation") == "work_lane.set_members":
-                shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""))
+                try: shown = await self.store.get_work_lane(str(msg.get("lane_id") or ""), read=True)
+                except StoreReadBusy: raise VerbError("work_lanes_busy", "Lane details are busy; retry", retryable=True, action_committed=False) from None
                 # Let the store handle stale CAS and replay before catalog checks.
                 if (shown and shown["lane"]["version"] == msg.get("expected_lane_version")
                         and isinstance(msg.get("payload"), dict)):
@@ -5535,8 +5539,9 @@ class Server:
         before_lane_id = msg.get("before_lane_id")
         if before_lane_id is not None and not isinstance(before_lane_id, str):
             raise VerbError("work_lanes_list_invalid", "before_lane_id must be a string")
-        return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
-                                          before_updated_at=before, before_lane_id=before_lane_id)
+        try: return await self.work_lanes.list(include_done=bool(msg.get("include_done")), limit=limit,
+                                               before_updated_at=before, before_lane_id=before_lane_id)
+        except StoreReadBusy: raise VerbError("work_lanes_busy", "Lanes are busy; retry", retryable=True, action_committed=False) from None
 
     async def _on_work_lanes_show(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
