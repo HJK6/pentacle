@@ -1399,9 +1399,8 @@ def test_reviewed_lane_failed_presence_is_read_once_per_transaction(tmp_path):
             calls.append(True)
             raise OSError("fixture unavailable")
         env.store.lane_presence_reader = failed
-        # Once for the pass's frozen snapshot and once in the writer transaction, never per lane.
+        assert (await env.store.reconcile_lane_lifecycle())["resumed"] == []
+        assert len(calls) == 1
         assert (await env.store.reconcile_lane_lifecycle())["resumed"] == []
         assert len(calls) == 2
-        assert (await env.store.reconcile_lane_lifecycle())["resumed"] == []
-        assert len(calls) == 4
     run(scenario)

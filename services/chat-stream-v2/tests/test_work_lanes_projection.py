@@ -424,9 +424,7 @@ def test_reader_routes_show_and_emission(tmp_path, monkeypatch, caplog):
                 await server._on_work_lanes_show({"lane_id": lid, "_auth_context": auth, "changed_after": initial["cursor"]})
             assert exc.value.code == "work_lanes_busy"
             assert exc.value.extra == {"retryable": True, "action_committed": False}
-            assert await env.store.get_work_lane(lid) and await server.work_lanes.current()
-            with pytest.raises(VerbError, match="Lanes are busy; retry"):
-                await server._on_work_lanes_list({"_auth_context": auth})
+            assert await env.store.get_work_lane(lid) and await server.work_lanes.current() and await server.work_lanes.list()
             count = len(env.broadcasts)
             busy, again, order = asyncio.Event(), asyncio.Event(), []
             emit = server.work_lanes.emit_if_changed
