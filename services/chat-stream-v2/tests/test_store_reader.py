@@ -357,7 +357,7 @@ async def test_reader_releases_wal_snapshot_between_calls(db):
     assert boundaries == [("COMMIT", True), ("BEGIN", False), ("COMMIT", True)]
 
 
-async def test_file_backed_alert_pass_records_only_advisory_snapshot_on_reader(
+async def test_file_backed_alert_pass_reads_notices_on_the_feature_reader(
     subject, probe_family, monkeypatch, caplog,
 ):
     store = subject.store
@@ -365,7 +365,10 @@ async def test_file_backed_alert_pass_records_only_advisory_snapshot_on_reader(
     await emit(subject, "first")
     await subject.service.reconcile()
     await store.submit(lambda conn: None)
-    assert seen[store.call_diag].count(NOTICE_ROWS) == 3  # link repair, pending rebind, prune
+    # The rebind's pending read agrees with the binding lock, so it alone stays on the writer.
+    assert NOTICE_ROWS not in seen[store.call_diag]
+    assert seen[store.call_diag].count("ErrorAlerts.notice_rows_binding_lock") == 1
+    assert seen[store.feature_read_diag].count(NOTICE_ROWS) == 2  # link repair, prune
     assert SNAPSHOT not in seen[store.call_diag]
     assert seen[store.read_diag] == [SNAPSHOT]
 
@@ -373,17 +376,20 @@ async def test_file_backed_alert_pass_records_only_advisory_snapshot_on_reader(
     with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
         await subject.service.reconcile()
         await store.submit(lambda conn: None)
+        await store.read_feature(lambda conn: None)  # closes the feature reader's window
     summaries = defaultdict(list)
     for record in caplog.records:
         label, _, body = record.getMessage().partition(" ")
         if label in {"store_call_top", "store_read_top"}:
-            summaries[label].append(json.loads(body)["groups"])
-    [reader_groups] = summaries["store_read_top"]
-    assert reader_groups["alert_snapshot"]["calls"] == 1
-    assert reader_groups["alert_notice_reads"]["calls"] == 0
+            line = json.loads(body)
+            summaries[line.get("worker") if label == "store_read_top" else label].append(line["groups"])
+    [advisory] = summaries["advisory"]
+    assert advisory["alert_snapshot"]["calls"] == 1
+    assert advisory["alert_notice_reads"]["calls"] == 0
+    assert sum(groups["alert_notice_reads"]["calls"] for groups in summaries["feature"]) == 4
     assert summaries["store_call_top"]
     assert all(groups["alert_snapshot"]["calls"] == 0 for groups in summaries["store_call_top"])
-    assert sum(groups["alert_notice_reads"]["calls"] for groups in summaries["store_call_top"]) == 6
+    assert sum(groups["alert_notice_reads"]["calls"] for groups in summaries["store_call_top"]) == 2
 
 
 async def test_fifth_waiting_read_is_refused_and_next_alert_pass_runs(
