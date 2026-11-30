@@ -22,10 +22,10 @@ from retention import (  # noqa: E402
     DEFAULT_INTERVAL_S,
     PassResult,
     RetentionConfig,
-    RetentionJob,
     SCHEDULE_RETENTION_BATCH,
     SCHEDULE_RETENTION_DAYS,
 )
+from main import assemble_retention  # noqa: E402
 from store import Store  # noqa: E402
 
 # The event-tail DDL is kept local so the fixture can run against a fresh store.
@@ -112,7 +112,7 @@ def run_pass(db: Path, cfg: RetentionConfig, *, pending: int | None = None) -> P
             if pending is not None:
                 # Stand in for RPCs queued behind the job on the store thread.
                 store.pending = lambda: pending  # type: ignore[method-assign]
-            return await RetentionJob(store, cfg).run_pass()
+            return await assemble_retention(store, cfg).run_pass()
         finally:
             store.stop()
 
@@ -426,7 +426,7 @@ def test_in_memory_store_is_a_noop() -> None:
         store = Store(":memory:")
         store.start()
         try:
-            return await RetentionJob(store, cfg()).run_pass()
+            return await assemble_retention(store, cfg()).run_pass()
         finally:
             store.stop()
 
@@ -493,7 +493,7 @@ def test_schedule_retention_locked_numerics_order_counters_and_no_blob_delete(
             def install_trace(conn: sqlite3.Connection) -> None:
                 conn.set_trace_callback(traces.append)
             await running.submit(install_trace)
-            return await RetentionJob(
+            return await assemble_retention(
                 running,
                 cfg(blob_root=blob_root),
             ).run_pass()

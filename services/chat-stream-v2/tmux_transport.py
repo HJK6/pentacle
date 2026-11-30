@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from machines import ssh_command, ssh_tmux_command
-from prockill import terminate_and_reap
+from prockill import spawn_options, terminate_and_reap
 from sessions import VerbError
 
 
@@ -237,12 +237,14 @@ class Tmux:
     async def run(self, *args: str, stdin: bytes | None = None, timeout: float = 10.0) -> tuple[int, str]:
         proc = None
         try:
+            argv = self._argv(args)
             proc = await asyncio.create_subprocess_exec(
-                *self._argv(args),
+                *argv,
                 stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 # Remote calls run ssh, whose environment never reaches the peer's tmux.
                 env=_local_tmux_env() if self.ssh_target is None else None,
+                **spawn_options(argv),
             )
             out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout)
         except asyncio.TimeoutError as exc:
@@ -702,6 +704,7 @@ async def _exec(*args: str, timeout: float = 10.0) -> tuple[int, str]:
         proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            **spawn_options(args),
         )
     except FileNotFoundError:
         log.error("subprocess executable not found: %s", args[0] if args else "<empty>")

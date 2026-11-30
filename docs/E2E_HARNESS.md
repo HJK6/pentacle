@@ -29,14 +29,9 @@ receipts outside shared memory and retain only location/hash metadata there.
 
 ## Scheduled deployed-release checks
 
-The existing nightly slot runs `tools/nightly_journey.py check-release` against
-the deployed checkout, using the ordinary/coordinated post-release smoke,
-slow-consumer log and Front Desk checks. The separate installed-journey and
-12-hourly smoke jobs are retired; no replacement schedule or window is created.
-The nightly log report selects the running process generation from its retained
-boot markers across contiguous retained log files. Legacy boot lines before the
-current paired PID/start/UUID markers are history, not attribution proof. Missing
-or conflicting markers, expired evidence and rotation gaps remain failed checks.
+The existing nightly slot runs the soak against the deployed checkout, and the
+soak result is the nightly verdict. The separate installed-journey and 12-hourly
+smoke jobs are retired; no replacement schedule or window is created.
 
 The wrapper uses `admit --job nightly-soak --wait-within-window`, the existing
 2400-second bound and 600-second reserve. A held window or active gate retries
@@ -120,7 +115,7 @@ python3 scripts/gate_env.py run --profile pentacle --workspace OWNED_ROOT --evid
 python3 scripts/gate_env.py run --profile pentacle --workspace OWNED_ROOT --evidence-dir EVIDENCE \
   --target web-gate --spec SPEC --series SERIES --purpose acceptance --attempt-manifest MANIFEST
 
-# Final daemon merge gate.
+# Final daemon merge gate. On a host that serves the live daemon it refuses without a window; run it on hosted CI or a peer.
 python3 scripts/gate_env.py run --profile pentacle --workspace OWNED_ROOT --evidence-dir EVIDENCE \
   --target v2-merge --spec SPEC --series SERIES --purpose acceptance --attempt-manifest MANIFEST
 
