@@ -95,10 +95,14 @@ def test_test_data_file_adds_tests_that_name_it(tmp_path, changed, expected):
     assert resolve(tmp_path, [prefix + path for path in changed]) == (expected, [])
 
 
-def test_real_feature_rules_pin_selects_its_test():
+@pytest.mark.parametrize('fixture, test', [
+    ('feature_rules.json', 'tests/test_feature_rules.py'),
+    ('h2_capabilities/process_rows.txt', 'tests/test_capabilities.py'),
+])
+def test_real_pinned_fixture_selects_its_test(fixture, test):
     repo = Path(__file__).resolve().parents[3]
-    selected, _ = resolve(repo, ['services/chat-stream-v2/tests/fixtures/feature_rules.json'])
-    assert 'tests/test_feature_rules.py' in selected
+    selected, _ = resolve(repo, ['services/chat-stream-v2/tests/fixtures/' + fixture])
+    assert test in selected
 
 
 FIXTURE = 'services/chat-stream-v2/tests/test_shard_fixture.py'
