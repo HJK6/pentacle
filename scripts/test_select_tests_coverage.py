@@ -71,7 +71,8 @@ def repo(tmp_path, monkeypatch):
         pytest.skip("requires the Node and npm gate tools")
     monkeypatch.setenv("npm_config_offline", "true")
     repo = Repo(tmp_path / "repo")
-    for path in (".gitignore", "scripts/quarantine_plugin.py", "scripts/quarantine_list.py"):
+    for path in (".gitignore", "scripts/quarantine_plugin.py", "scripts/quarantine_list.py",
+                 "scripts/test-selection.json"):
         repo.write(path, (ROOT / path).read_text())
     for path in (ROOT / "scripts/lib").glob("*.js"):
         repo.write(str(path.relative_to(ROOT)), path.read_text())
