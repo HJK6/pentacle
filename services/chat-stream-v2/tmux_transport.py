@@ -13,9 +13,10 @@ import re
 import shlex
 import shutil
 import tempfile
+import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from machines import ssh_command, ssh_tmux_command
 from prockill import spawn_options, terminate_and_reap
@@ -482,12 +483,14 @@ class Tmux:
         return await self.paste(name, text, reject_mode=True)
 
     async def paste(self, name: str, text: str, *, reject_mode: bool = False,
-                    preserve_newlines: bool = False) -> str | None:
+                    preserve_newlines: bool = False,
+                    on_enter: Callable[[float], None] | None = None) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
         paste of the whole message, then Enter.
         No chunking or stray control sequences. tmux 3.4 does not treat `-` as a
         portable stdin path for `load-buffer`, so stage one private local or
-        remote file and load that path instead."""
+        remote file and load that path instead. If supplied, `on_enter` receives
+        the monotonic timestamp of successful Enter before paste-file cleanup."""
         assert_injectable(text)  # the one chokepoint every injection passes
         if reject_mode:
             if not await self.input_mode_clear(name):
@@ -535,6 +538,8 @@ class Tmux:
             rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "send-keys Enter failed", phase=phase)
+            if on_enter is not None:
+                on_enter(time.monotonic())
         finally:
             if local_path is not None:
                 await asyncio.to_thread(Path(local_path).unlink, missing_ok=True)
