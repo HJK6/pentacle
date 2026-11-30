@@ -4,6 +4,7 @@ import json
 from argparse import Namespace
 
 import pytest
+from test_wsclient import StubServer
 
 from agent_orch import cli
 from agent_orch.config import Config
@@ -152,4 +153,72 @@ def test_title_prints_only_public_response_fields(monkeypatch, capsys, tmp_path,
     output = json.loads(stdout)
     expected = {**reply, "session": public_session} if exit_code == 0 else reply
     assert output == expected
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected", "exit_code"),
+    [
+        pytest.param(
+            {"type": "rename.ok", "session": {"stream_id": {"token_hash": None}, "display_name": "Example Title"}},
+            {"type": "rename.ok", "session": {"stream_id": None, "display_name": "Example Title"}},
+            0,
+            id="stream-id",
+        ),
+        pytest.param(
+            {"type": "rename.ok", "session": {"stream_id": "fixture:example", "display_name": {"token_hash": None}}},
+            {"type": "rename.ok", "session": {"stream_id": "fixture:example", "display_name": None}},
+            0,
+            id="display-name",
+        ),
+        pytest.param(
+            {"type": "rename.ok", "session": {"stream_id": [], "display_name": False}},
+            {"type": "rename.ok", "session": {"stream_id": None, "display_name": None}},
+            0,
+            id="list-and-bool",
+        ),
+        pytest.param(
+            {"type": "rename.error", "error_code": "rename_failed", "error": {"token_hash": None}},
+            {"type": "rename.error", "error_code": "rename_failed", "error": "Rename failed"},
+            1,
+            id="error-object",
+        ),
+        pytest.param(
+            {"type": "rename.error", "error_code": 12},
+            {"type": "rename.error", "error_code": "invalid_error_code"},
+            1,
+            id="error-code-number",
+        ),
+        pytest.param(
+            {"type": "rename.error", "error_code": "internal_error", "error": "Unexpected token_hash field"},
+            {"type": "rename.error", "error_code": "internal_error", "error": "Rename failed"},
+            1,
+            id="internal-error",
+        ),
+        pytest.param({"type": "hello.error", "error": {"token_hash": None}}, None, 66, id="auth-error"),
+    ],
+)
+def test_title_sanitizes_daemon_reply(monkeypatch, capsys, tmp_path, reply, expected, exit_code):
+    async def handler(ws):
+        assert json.loads(await ws.recv())["type"] == "hello"
+        request = json.loads(await ws.recv())
+        assert request["type"] == "rename"
+        await ws.send(json.dumps({**reply, "request_id": request["request_id"]}))
+        await ws.wait_closed()
+
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "fixture:example")
+    monkeypatch.delenv("AGENT_ORCH_STREAM_TOKEN", raising=False)
+    monkeypatch.delenv("AGENT_ORCH_STREAM_TOKEN_FILE", raising=False)
+    with StubServer(handler) as daemon:
+        monkeypatch.setattr(cli, "load_config", lambda: Config(daemon.url, "", "fixture", tmp_path))
+        assert cli.main(["title", "--timeout", "2", "Example Title"]) == exit_code
+
+    captured = capsys.readouterr()
+    if "token_hash" in captured.out or "token_hash" in captured.err:
+        pytest.fail("title printed a private field name", pytrace=False)
+    if exit_code == 66:
+        assert not captured.out
+        assert captured.err == "agent-orch title: auth failed\n"
+    else:
+        assert not captured.err
+        assert json.loads(captured.out) == expected
 

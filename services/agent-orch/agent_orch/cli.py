@@ -3401,8 +3401,8 @@ def title(args: argparse.Namespace) -> int:
     except TimeoutError:
         print("agent-orch title: timeout waiting for rename response", file=sys.stderr)
         return 67
-    except PermissionError as exc:
-        print(f"agent-orch title: auth failed: {exc}", file=sys.stderr)
+    except PermissionError:
+        print("agent-orch title: auth failed", file=sys.stderr)
         return 66
     except OSError as exc:
         print(f"agent-orch title: chat_streamd unreachable: {exc}", file=sys.stderr)
@@ -3412,17 +3412,28 @@ def title(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"agent-orch title: connection dropped after request may have been sent: {exc}", file=sys.stderr)
         return 65
-    success = response.get("type") == "rename.ok"
+    reply_type = response.get("type")
+    success = reply_type == "rename.ok"
+    public_response: dict[str, Any]
     if success:
         session = response.get("session")
         if not isinstance(session, dict):
             session = {}
-        public_response = {
-            "type": "rename.ok",
-            "session": {"stream_id": session.get("stream_id"), "display_name": session.get("display_name")},
-        }
+        public_session = {}
+        for key in ("stream_id", "display_name"):
+            value = session.get(key)
+            public_session[key] = value if isinstance(value, str) else None
+        public_response = {"type": "rename.ok", "session": public_session}
     else:
-        public_response = {key: response[key] for key in ("type", "error_code", "error") if key in response}
+        public_response = {"type": reply_type if isinstance(reply_type, str) else "rename.error"}
+        if "error_code" in response:
+            code = response["error_code"]
+            public_response["error_code"] = code if isinstance(code, str) else "invalid_error_code"
+        if "error" in response:
+            error = response["error"]
+            if public_response.get("error_code") == "internal_error" or not isinstance(error, str):
+                error = "Rename failed"
+            public_response["error"] = error
     print(json.dumps(public_response, separators=(",", ":")))
     return 0 if success else 1
 
