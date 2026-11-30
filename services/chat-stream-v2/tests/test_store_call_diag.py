@@ -206,7 +206,7 @@ def test_hourly_line_group_totals(caplog):
 FEATURE_GROUPS = (
     "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items", "external_work",
     "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
-    "nudge_states", "usage_provenance", "session_lineage", "composite_activity",
+    "nudge_history_tail", "nudge_states", "usage_provenance", "session_lineage", "composite_activity",
 )
 
 
@@ -215,6 +215,8 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     writer = store_call_diag.StoreCallDiag()
     writer.record("Store.assistant_mirror_event_for_source.locals._op", False, None, 0, 0, 0.125, "ingest.Ingest.append")
     writer.record("WindowSchedule.run_forever.locals.due", False, None, 0, 0, 0.125, "window_schedule.WindowSchedule.run_forever")
+    writer.record("WorkIndexStoreMixin.reconcile_work_observations.locals.writer_barrier",
+                  False, None, 0, 0, 0.125, "work_lanes_projection.WorkLanesProjection.tick")
     writer.record("Store.fetch_session.locals._op", False, None, 0, 0, 0.25, "queued_send_now.QueuedSendNow._tick")
     writer.record("Store.fetch_session.locals._op", False, None, 0, 0, 0.5, "server.ChatServer.hello")
     writer.record("next", False, None, 3601, 3601, 3601)
@@ -222,6 +224,7 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     assert list(line["feature_groups"]) == list(FEATURE_GROUPS)
     assert line["feature_groups"]["mirror_lookup"] == line["feature_groups"]["window_schedule"] == {
         "calls": 1, "execution_ms": 125.0}
+    assert line["feature_groups"]["work_index_sweep"] == {"calls": 1, "execution_ms": 125.0}
     assert line["feature_total"]["calls"] == 0
     assert line["feature_ungrouped"] == {"calls": 1, "execution_ms": 250.0}
 
@@ -231,6 +234,11 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     feature.record("next", False, None, 3601, 3601, 3601)
     [read_line] = lines(caplog, "store_read_top")
     assert (read_line["worker"], read_line["queue_ms"], read_line["queue_max_ms"]) == ("feature", 750.0, 500.0)
+    history = store_call_diag.StoreCallDiag(summary_label="store_read_top", flush_send=False, worker="history")
+    history.record("NudgeJob.event_tail", False, None, 0, 0, 0.125)
+    history.record("next", False, None, 3601, 3601, 3601)
+    assert lines(caplog, "store_read_top")[-1]["feature_groups"]["nudge_history_tail"] == {
+        "calls": 1, "execution_ms": 125.0}
 
 
 def test_hourly_line_names_top_ten_ungrouped_callables(caplog):
