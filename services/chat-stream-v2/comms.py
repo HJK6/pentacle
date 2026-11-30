@@ -130,6 +130,10 @@ def _verified_operator_provenance(msg: dict[str, Any]) -> bool:
 #: the message left the draft.
 SUBMISSION_EVIDENCE_TIMEOUT_S = 4.0
 SUBMISSION_EVIDENCE_POLL_S = 0.25
+#: S2 PR 2: a Claude or Codex send or tell waits this long from its start for
+#: transcript proof (queue map or event), then answers committed_pending_proof.
+#: A target until the S1 rerun measures it.
+TRANSCRIPT_PROOF_BOUND_S = 0.8
 #: Recency horizon for collapsing a logical send's retries into one delivery.
 #: Sized to the desktop client's own optimistic-reconcile horizon
 #: (OPTIMISTIC_RECONCILE_WINDOW_MS = 60_000 in the packaged renderer): the span
@@ -362,6 +366,18 @@ class SendPlan:
     wire_text: str
     optimistic_id: str | None
     meta: dict[str, Any] = field(default_factory=dict)
+    #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
+    queued_proof: bool = False
+
+
+@dataclass
+class _TranscriptProof:
+    """One Claude or Codex submission's transcript wait (S2 PR 2)."""
+    deadline: float
+    snapshot: int | None = None
+    watched: bool = False
+    hint: tuple[str, str] | None = None
+    queued: bool = False
 
 
 class Comms:
@@ -375,6 +391,11 @@ class Comms:
     outside this addressable-pane path.
     """
 
+    # Wired by main from the local ingest task (S2 PR 2); None without ingest.
+    ingest: Any = None
+    queue_map: Any = None
+    proof_wake: Any = None
+
     def __init__(
         self, store: Any, sessions: Any, spawnctl: Any, hosts: Any = None,
         *, blob_store: Any = None, attachment_root: str | os.PathLike[str] | None = None,
@@ -387,6 +408,7 @@ class Comms:
         #: target is a peer is fenced behind `ensure_reachable` and injected over
         #: that peer's `tmux_for`. None keeps tell localhost-only (unit suite).
         self.hosts = hosts
+        self._background_promotions: set[asyncio.Task] = set()
         self.submission_proof = submission_proof or DurableUserEventProof(
             store, local_host=str(getattr(sessions, "local_host", "")),
         )
@@ -1643,8 +1665,9 @@ class Comms:
         """Paste once; the paste's own Enter is the only submission."""
         # B6: `urgent` is SENDER-chosen — one Escape, then the message. The
         # caller holds the resolved-pane input lock while this entire sequence
-        # runs. The baseline is captured after that optional Escape and before
-        # the paste, so all proof is anchored to this input region.
+        # runs. A provider without transcript proof captures its baseline after
+        # that optional Escape and before the paste.
+        started = time.monotonic()
         before: str | None = None
         if provider == "codex":
             before = await tmux.capture(name)
@@ -1656,19 +1679,38 @@ class Comms:
             if provider == "codex":
                 before = await tmux.capture(name)
                 await self._assert_codex_pane_input_safe(stream_id, before)
-        before = before if before is not None else await tmux.capture(name)
         proof_provider = provider in SUBMIT_PREDICATES
+        if not proof_provider:
+            before = before if before is not None else await tmux.capture(name)
         watermark = (await self._watermark_before_action(stream_id) if proof_provider
                      else EventWatermark(stream_id, 0, "not_required"))
-        async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
-            if proof_provider and before_paste is not None:
-                await before_paste(watermark)
-            if preserve_newlines:
-                if urgent:
-                    await tmux.run("send-keys", "-t", f"={name}:", "Escape")
-                await tmux.paste(name, body, preserve_newlines=True)
-            else:
-                await tmux.paste(name, body)
+        # Tells that wait in _submission_evidence take the send path and bound;
+        # durable_proof tells keep submission_proof.wait (S2 PR 2).
+        transcript = (self._transcript_proof(stream_id, body, started)
+                      if proof_provider and not durable_proof and provider in ("codex", "claude") else None)
+        try:
+            async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
+                if proof_provider and before_paste is not None:
+                    await before_paste(watermark)
+                if transcript is not None:
+                    self._take_queue_snapshot(stream_id, transcript)
+                if preserve_newlines:
+                    if urgent:
+                        await tmux.run("send-keys", "-t", f"={name}:", "Escape")
+                    await tmux.paste(name, body, preserve_newlines=True)
+                else:
+                    await tmux.paste(name, body)
+            if transcript is not None:
+                self._hint_ingest(stream_id, transcript)
+                confirmed = await self._submission_evidence(
+                    tmux, name, body, provider, stream_id=stream_id,
+                    watermark=watermark.daemon_seq, transcript=transcript,
+                )
+                proof = EventProof("proven" if confirmed else "pending", stream_id, watermark.daemon_seq)
+                return confirmed, 1, False, proof, watermark, None
+        finally:
+            if transcript is not None:
+                self._release_transcript_proof(stream_id, body, transcript)
         if not proof_provider:
             confirmed = await self.spawnctl._await_marker(
                 name, receipt_needle(body), RECEIPT_TIMEOUT_S, since=before, tmux=tmux,
@@ -1701,8 +1743,15 @@ class Comms:
         stream_id: str = "",
         watermark: int = 0,
         observation: list[str] | None = None,
+        transcript: "_TranscriptProof | None" = None,
     ) -> bool:
-        """Existing general send/tell pane receipt seam (not item4 authority)."""
+        """General send/tell receipt seam (not item4 authority).
+
+        With `transcript` (a Claude or Codex send or tell, S2 PR 2) it reads no
+        pane: this send's queue-map entry, then the post-watermark event tail,
+        woken by the proof signal and bounded at `transcript.deadline`."""
+        if transcript is not None:
+            return await self._transcript_evidence(stream_id, body, watermark, transcript)
         submitted = SUBMIT_PREDICATES[provider]
         deadline = time.monotonic() + SUBMISSION_EVIDENCE_TIMEOUT_S
         while True:
@@ -1715,11 +1764,6 @@ class Comms:
                 else submitted(pane, body)
             ):
                 return True
-            # Positive durable-event proof of native-queue/submission acceptance.
-            # For claude this matches the native queued-command USER event
-            # (claude_jsonl_norm subtype queued-command), the direct analogue of
-            # codex's native-queue proof — a genuinely-queued message becomes a
-            # confirmed landing rather than an inferred committed_pending_proof.
             if provider in ("codex", "claude") and await self._submission_event_proven(
                 stream_id, body, watermark,
             ):
@@ -1727,6 +1771,83 @@ class Comms:
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(SUBMISSION_EVIDENCE_POLL_S)
+
+    def _transcript_proof(self, stream_id: str, body: str, started: float | None) -> "_TranscriptProof":
+        """Watch the queue map for this wire before its paste (so a late enqueue
+        is not promoted while a waiter can still claim it)."""
+        proof = _TranscriptProof(
+            deadline=(time.monotonic() if started is None else started) + TRANSCRIPT_PROOF_BOUND_S)
+        if self.queue_map is not None and stream_id:
+            self.queue_map.watch(stream_id, body)
+            proof.watched = True
+        return proof
+
+    def _take_queue_snapshot(self, stream_id: str, proof: "_TranscriptProof") -> None:
+        """Just before the paste: only entries ingested after this count."""
+        if self.queue_map is not None:
+            proof.snapshot = self.queue_map.snapshot(stream_id)
+
+    def _hint_ingest(self, stream_id: str, proof: "_TranscriptProof") -> None:
+        """After the paste: a local seat asks the ingest task for a priority visit."""
+        ingest = self.ingest
+        host, _name = self.sessions.split(stream_id)
+        row = self.sessions.get(stream_id)
+        if ingest is None or host != ingest.local_host or not isinstance(row, dict):
+            return
+        proof.hint = (stream_id, ingest.generation_of(row))
+        ingest.hint(*proof.hint, proof.deadline)
+
+    def _release_transcript_proof(self, stream_id: str, body: str, proof: "_TranscriptProof") -> None:
+        # No await between the waiter's last claim and this release.
+        if proof.watched and self.queue_map is not None:
+            self.queue_map.unwatch(stream_id, body)
+            proof.watched = False
+        if proof.hint is not None and self.ingest is not None:
+            self.ingest.unhint(*proof.hint)
+            proof.hint = None
+
+    async def _transcript_evidence(
+        self, stream_id: str, body: str, watermark: int, proof: "_TranscriptProof",
+    ) -> bool:
+        wake, queue_map = self.proof_wake, self.queue_map
+        seen = wake.subscribe(stream_id) if wake is not None and stream_id else None
+        try:
+            while True:
+                if (queue_map is not None and proof.snapshot is not None
+                        and queue_map.claim(stream_id, body, proof.snapshot)):
+                    proof.queued = True
+                    return True
+                if await self._submission_event_proven(stream_id, body, watermark):
+                    return True
+                remaining = proof.deadline - time.monotonic()
+                if remaining <= 0:
+                    # A last map check, released with no await in between.
+                    if (queue_map is not None and proof.snapshot is not None
+                            and queue_map.claim(stream_id, body, proof.snapshot)):
+                        proof.queued = True
+                        return True
+                    return False
+                step = min(SUBMISSION_EVIDENCE_POLL_S, remaining)
+                if seen is None:
+                    await asyncio.sleep(step)
+                else:
+                    seen = await wake.wait(stream_id, seen, step)
+        finally:
+            if seen is not None:
+                wake.unsubscribe(stream_id)
+            self._release_transcript_proof(stream_id, body, proof)
+
+    def promote_queued_send(self, stream_id: str, request_id: str | None, content: str) -> None:
+        """A send's enqueue arrived after its waiter returned: promote its pending
+        receipt to landed + provider_queued in the background (S2 PR 2)."""
+        async def promote() -> None:
+            try:
+                await self.store.promote_send_receipt_queued(stream_id, request_id, wire_text=content)
+            except Exception as exc:  # noqa: BLE001 - background evidence only
+                log.warning("late enqueue promotion failed stream=%s: %s", stream_id, type(exc).__name__)
+        task = asyncio.get_running_loop().create_task(promote())
+        self._background_promotions.add(task)
+        task.add_done_callback(self._background_promotions.discard)
 
     async def _durable_submission_evidence(
         self, stream_id: str, body: str, *, watermark: EventWatermark,
@@ -1983,8 +2104,9 @@ class Comms:
     async def _attempt_send_delivery_bound(self, plan: SendPlan) -> tuple[bool, int, bool, str, str | None]:
         """Submit one prepared plan: one paste and its Enter.
 
-        Claude and Codex get no Enter-only retry and no draft check (S2): proof
-        comes from the pane predicate or the transcript, else the reply stays
+        Claude and Codex get no Enter-only retry, no draft check and no pane
+        proof (S2): proof comes from the transcript (queue map or event) within
+        TRANSCRIPT_PROOF_BOUND_S of send_start, else the reply stays
         committed_pending_proof. Other providers keep their one retry."""
         if isinstance(timing := request_timing.get(), SendAttempt):
             measure = timing.measure
@@ -2009,9 +2131,9 @@ class Comms:
                 before = await tmux.capture(name)
                 await self._assert_codex_pane_input_safe(target, before)
 
-        before = before if before is not None else await tmux.capture(name)
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
+            before = before if before is not None else await tmux.capture(name)
             async with self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"):
                 pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
             confirmed = await measure("proof_poll_ms", self.spawnctl._await_marker,
@@ -2034,13 +2156,24 @@ class Comms:
             watermark = (int(persisted.get("proof_watermark") or 0)
                          if persisted.get("proof_watermark_state") == "reachable"
                          else await self._submission_watermark(target))
-        async with self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"):
-            pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
-        confirmed = await measure("proof_poll_ms", self._submission_evidence,
-            tmux, name, plan.wire_text, provider, baseline=before,
-            stream_id=target, watermark=watermark,
-            **({"observation": observation} if provider not in ("claude", "codex") else {}),
-        )
+        transcript = (self._transcript_proof(target, plan.wire_text, getattr(timing, "started", None))
+                      if provider in ("codex", "claude") else None)
+        try:
+            async with self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"):
+                if transcript is not None:
+                    self._take_queue_snapshot(target, transcript)
+                pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
+            if transcript is not None:
+                self._hint_ingest(target, transcript)
+            confirmed = await measure("proof_poll_ms", self._submission_evidence,
+                tmux, name, plan.wire_text, provider, baseline=before,
+                stream_id=target, watermark=watermark,
+                **({"transcript": transcript} if transcript is not None else {"observation": observation}),
+            )
+        finally:
+            if transcript is not None:
+                self._release_transcript_proof(target, plan.wire_text, transcript)
+        plan.queued_proof = transcript is not None and transcript.queued
         if confirmed:
             return True, 1, False, provider, None
         if provider in ("claude", "codex"):
@@ -2273,8 +2406,10 @@ class Comms:
                 finally:
                     held.clear()
                     _LOCKED_ROW.reset(row_token)
-                provider_queued = (
-                    not active_draft and pane_mode_reason is None
+                # Claude's queue proof is its enqueue record; Codex writes none,
+                # so it keeps one capture after Enter (Queued Send now needs it).
+                provider_queued = plan.queued_proof or (
+                    provider != "claude" and not active_draft and pane_mode_reason is None
                     and await self._prompt_in_native_queue(target, provider, plan.wire_text)
                 )
                 queued_policy = getattr(self, "queued_send_now", None)
@@ -2458,6 +2593,7 @@ class Comms:
         except Exception:
             send_counter.failures += 1
         timing = SendAttempt()
+        timing.started = started
         timing.parent = request_timing.get()
         token = request_timing.set(timing)
         result = {}

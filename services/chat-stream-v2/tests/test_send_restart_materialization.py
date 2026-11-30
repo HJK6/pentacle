@@ -231,15 +231,17 @@ def test_cancellation_after_paste_keeps_receipt_uncertain(tmp_path: Path) -> Non
             self.proof = asyncio.Event()
             self.release_proof = asyncio.Event()
 
-        async def capture(self, name: str) -> str:
-            if self.pastes:
-                self.proof.set()
-                await self.release_proof.wait()
-            return await super().capture(name)
-
     async def go() -> None:
         remote = ProofBarrier()
         comms, store, sessions = _file_comms(tmp_path, remote)
+        # S2 PR 2: no pane capture after the paste; park in the transcript proof read.
+        read_proof = comms._submission_event_proven
+
+        async def parked(*args, **kwargs):
+            remote.proof.set()
+            await remote.release_proof.wait()
+            return await read_proof(*args, **kwargs)
+        comms._submission_event_proven = parked
         task = None
         try:
             await sessions.open(REMOTE, NAME, provider="claude")

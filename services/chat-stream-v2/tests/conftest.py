@@ -201,3 +201,41 @@ def short_pane_evidence_wait(monkeypatch):
 
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
     monkeypatch.setattr(comms, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
+
+
+@pytest.fixture(autouse=True)
+def _fixture_transcript_echo(request, monkeypatch):
+    """Stand in for the transcript echo in fixtures with no ingest (S2 PR 2).
+
+    Claude and Codex sends and tells no longer read the pane; their proof is
+    the transcript. Fixtures that model "submitted" as a fake pane screen and
+    run no ingest get that screen read as the echo of what was pasted, with no
+    extra capture. Tests of the real transcript path opt out with
+    `@pytest.mark.real_transcript_proof`.
+    """
+    if request.node.get_closest_marker("real_transcript_proof") is not None:
+        return
+    import comms
+    from boot_ready import SUBMIT_PREDICATES
+
+    original = comms.Comms._submission_event_proven
+
+    async def echoed(self, stream_id, body, watermark):
+        if await original(self, stream_id, body, watermark):
+            return True
+        if not stream_id or getattr(self, "sessions", None) is None:
+            return False
+        host, name = self.sessions.split(stream_id)
+        row = self.sessions.get(stream_id) or await self.store.fetch_session(host, name) or {}
+        provider = str(row.get("provider") or "")
+        tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
+        # A fixture may patch a transport's capture with another fake's method.
+        pane = getattr(getattr(tmux, "capture", None), "__self__", tmux)
+        screen = next((value for attr in ("screen", "_panes", "panes", "screens")
+                       if (value := getattr(pane, attr, None)) is not None), None)
+        if isinstance(screen, dict):
+            screen = screen.get(name)
+        return (isinstance(screen, str) and provider in SUBMIT_PREDICATES
+                and SUBMIT_PREDICATES[provider](screen, body))
+
+    monkeypatch.setattr(comms.Comms, "_submission_event_proven", echoed)

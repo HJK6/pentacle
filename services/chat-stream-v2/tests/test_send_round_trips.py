@@ -126,13 +126,29 @@ def run_send(tmp_path, tmux, **extra):
 #: and one locked recheck (its row is the one read under the send's locks).
 GUARD = 2
 #: S2 dedupe: one watermark per send and one locked capacity cancel (was 21).
-PLAIN = 19
+#: S2 PR 2: proof is the transcript, so one event-tail read replaces the pane
+#: predicate (was 19).
+PLAIN = 20
+
+
+class CountingTmux(FakeTmux):
+    def __init__(self):
+        super().__init__()
+        self.captures = 0
+
+    async def capture(self, name):
+        self.captures += 1
+        return await super().capture(name)
 
 
 def test_plain_send_makes_the_counted_writer_round_trips(tmp_path):
-    reply, names = run_send(tmp_path, FakeTmux())
+    tmux = CountingTmux()
+    reply, names = run_send(tmp_path, tmux)
     assert reply["type"] == "send.result" and reply["submission_confirmed"] is True, reply
     assert len(names) == PLAIN, "\n".join(names)
+    assert names.count("Store.fetch_session_event_tail_for_proof.locals.snapshot") == 1
+    # A plain Claude send is load, paste and Enter: no capture at all (S2 PR 2).
+    assert tmux.captures == 0 and len(tmux.pastes) == 1
 
 
 def test_urgent_send_adds_one_guard_for_the_escape(tmp_path):
@@ -143,7 +159,7 @@ def test_urgent_send_adds_one_guard_for_the_escape(tmp_path):
 
 #: An operator send through Comms (dispatch adds no actor reads for operators):
 #: the guard keeps its direct-order cap write as its own settled submission.
-OPERATOR_COMMS = 16  # S2 dedupe (was 18)
+OPERATOR_COMMS = 17  # S2 dedupe (was 18), then PR 2's one event-tail read (was 16)
 
 
 def test_operator_send_keeps_the_settled_cap_write_as_its_own_submission(tmp_path):

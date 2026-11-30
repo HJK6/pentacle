@@ -16,6 +16,7 @@ class SendAttempt(RequestTiming):
     paste_ms = proof_poll_ms = 0.0
     proof_polls = 0
     parent = None
+    started: float | None = None  # send_start, monotonic: the transcript proof bound's origin
 
     def add(self, queued, started, finished):
         super().add(queued, started, finished)
