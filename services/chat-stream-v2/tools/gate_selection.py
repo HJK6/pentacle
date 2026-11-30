@@ -27,7 +27,8 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
 
     modules = {module_key(p): p for p in files}
     config = root / 'scripts/test-selection.json'
-    mapped = json.loads(config.read_text()).get('module_aliases', {}) if config.exists() else {}
+    selection = json.loads(config.read_text()) if config.exists() else {}
+    mapped = selection.get('module_aliases', {})
     moved = {module_key(root / physical): module_key(root / logical)
              for physical, logical in mapped.items()
              if (root / physical).is_file() or not (root / logical).is_file()}
@@ -88,6 +89,11 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
             selected.update(tests)
         else:
             unmapped.append(path)
+    # Some tests read service source by path, not by import, so any service .py change selects them.
+    # Only beside a unit test, so an empty or contract-only selection still runs the full unit tier.
+    if (any(path.startswith(SERVICE) and path.endswith('.py') for path in changed)
+            and any(Path(test).parent == Path('tests') for test in selected)):
+        selected.update(selection.get('service_py_always_selects', []))
     return sorted(selected), sorted(unmapped)
 
 
