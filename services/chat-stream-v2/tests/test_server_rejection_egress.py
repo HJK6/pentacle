@@ -272,12 +272,8 @@ def test_rejected_operator_cannot_reprove_but_same_credential_works_on_fresh_soc
             async with connected(daemon, peer("remote")) as (fresh, fresh_welcome, _):
                 assert (await fresh.rpc(proof_for(fresh_welcome)))["type"] == "ready"
                 assert (await fresh.rpc({"type": "list_sessions"}))["active"]
-        from test_deploy_script import deploy_mod
         rows = records(caplog)
         close = rows[-1]
         assert close["event"] == "close" and close["non_handshake_tx"] >= count
         assert any(row["event"] == "auth_ok" and row["conn_id"] == close["conn_id"] for row in rows)
-        close = {**close, "auth_state": "failed", "close_code": 1011, "close_reason": "keepalive_ping_timeout"}
-        result = deploy_mod.classify_slow_consumer_lines(["conn_diag " + json.dumps(row) for row in [*rows[:-1], close]])
-        assert result["failure_count"] == 1 and result["excluded_auth_failure_count"] == 0
     asyncio.run(run())

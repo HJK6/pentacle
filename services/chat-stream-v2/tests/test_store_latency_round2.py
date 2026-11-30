@@ -141,10 +141,14 @@ def test_delivery_parse_cache_legacy_row_is_identical():
     asyncio.run(run())
 
 
-# --- Fix 3: durable interim-relief env on the coordinated release --------------
+# --- Fix 3: durable interim-relief env in the installed launch agent ----------
 
-def test_service_config_sets_work_lanes_refresh_min_s():
-    from deploy.deploy import SERVICES
-    env = dict(SERVICES["chat-streamd-v2"].launchd_environment)
+def test_service_config_sets_work_lanes_refresh_min_s(tmp_path):
+    import plistlib
+    from types import SimpleNamespace
+    from deploy import install_daemon_service as installer
+    params = SimpleNamespace(command=("python", "main.py"), release_checkout=tmp_path, path_value="/usr/bin", log_dir=tmp_path)
+    (rendered,) = installer.render_launchd(params).values()
+    env = plistlib.loads(rendered)["EnvironmentVariables"]
     assert env.get("WORK_LANES_REFRESH_MIN_S") == "10"
     assert env.get("PENTACLE_SPAWN_RESERVATION_TTL_S") == "600"   # preserved

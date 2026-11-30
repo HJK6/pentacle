@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from .test_client_contract_probe import _process_group_popen_kwargs, terminate_process_group
-from .test_deploy_script import deploy_mod
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
 REPO = SERVICE_DIR.parents[1]
@@ -108,7 +107,7 @@ def test_plist_is_a_login_agent_with_explicit_stores_and_logs(params, home: Path
     rendered = installer.render_launchd(params)["com.pentacle.chat-streamd-v2.plist"]
     plist = plistlib.loads(rendered)
 
-    assert plist["Label"] == deploy_mod.V2_DAEMON_LABEL == "com.pentacle.chat-streamd-v2"
+    assert plist["Label"] == "com.pentacle.chat-streamd-v2"
     assert plist["RunAtLoad"] is True and plist["KeepAlive"] is True
     state = home / ".local/share/pentacle-stream"
     assert plist["ProgramArguments"] == params.command == [
@@ -131,19 +130,6 @@ def test_plist_passes_plutil_lint(params, tmp_path: Path) -> None:
     path.write_bytes(installer.render_launchd(params)["com.pentacle.chat-streamd-v2.plist"])
     result = subprocess.run(["plutil", "-lint", str(path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_deploy_readers_accept_the_rendered_plist(params, release: Path, home: Path, tmp_path: Path, monkeypatch) -> None:
-    path = tmp_path / "com.pentacle.chat-streamd-v2.plist"
-    path.write_bytes(installer.render_launchd(params)["com.pentacle.chat-streamd-v2.plist"])
-    monkeypatch.setattr(deploy_mod, "_launchd_plist_path", lambda _label: path)
-    service = deploy_mod.SERVICES["chat-streamd-v2"]
-
-    program = deploy_mod._validate_v2_launchd_program(release, plistlib.loads(path.read_bytes())["ProgramArguments"])
-
-    assert program == release / installer.VENV_PYTHON
-    logs = home / "Library/Logs/pentacle/chat-streamd-v2"
-    assert deploy_mod._daemon_log_paths(service) == (logs / "daemon.out.log", logs / "daemon.err.log")
 
 
 def test_systemd_unit_runs_the_same_command_as_the_plist(params) -> None:

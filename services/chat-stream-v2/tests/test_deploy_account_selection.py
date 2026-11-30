@@ -1,52 +1,14 @@
 """Deployment captures account intent; synthetic transports, no runtime writes."""
 import json
 import os
-import plistlib
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 from deploy.coordinated_runtime import Runtime
-from .test_deploy_script import deploy_mod
-from .test_deploy_fleet_verdict import _rows
-from .test_deploy_coordinated_helpers import transaction
 from .test_deploy_account_admission import history
-from deploy import coordinated
-
-
-def test_coordinated_intent_seals_explicit_accounts(transaction):
-    _, _, path, _ = transaction
-    value = json.loads(path.read_text())
-    value['smoke_accounts'] = ['codex=spare', 'claude=primary']
-    path.write_text(json.dumps(value))
-    assert coordinated.validate_intent(path)['smoke_accounts'] == value['smoke_accounts']
-
-
-def test_explicit_intent_cannot_change_after_sealing(transaction):
-    tx, adapter, path, receipt = transaction
-    value = json.loads(path.read_text())
-    value['smoke_accounts'] = ['codex=spare', 'claude=primary']
-    path.write_text(json.dumps(value))
-    tx.prepare(path, receipt)
-    value['smoke_accounts'] = ['codex=primary', 'claude=primary']
-    path.write_text(json.dumps(value))
-    with pytest.raises(coordinated.Invalid):
-        tx.apply(path, receipt)
-    assert 'stop' not in adapter.calls
-
-
-@pytest.mark.parametrize('entries', [None, ['codex=spare'], ['codex=spare', 'codex=primary'],
-    ['codex=../home', 'claude=primary'], ['unknown=primary'], [None]])
-def test_invalid_deploy_map_refuses_before_preparation(transaction, entries):
-    tx, adapter, path, receipt = transaction
-    value = json.loads(path.read_text()); value['smoke_accounts'] = entries
-    path.write_text(json.dumps(value))
-    with pytest.raises(coordinated.Invalid):
-        tx.prepare(path, receipt)
-    assert not adapter.calls
 
 
 def test_coordinated_smoke_invocation_selects_account_and_clears_ambient(tmp_path):
@@ -81,47 +43,6 @@ def test_explicit_helper_proof_selection_is_independent_of_defaults(history):
         accounts=['codex=spare', 'claude=spare'], scope={'included_hosts': ['host-a']})
     assert {r['alias'] for r in snapshot['selected_bindings']} == {'spare'}
     assert {r[2] for r in snapshot['defaults']} == {'primary'}
-
-
-@pytest.mark.parametrize('actual', ['spare', 'primary', None])
-def test_deploy_verdict_checks_selected_binding(tmp_path, actual):
-    machines = tmp_path/'machines.json'
-    machines.write_text(json.dumps([{'name': 'primary', 'ssh_target': None}]))
-    rows = _rows('primary')
-    for row in rows:
-        alias = actual if row['provider'] == 'codex' else 'primary'
-        row.update(account=alias, account_binding={'host': 'primary', 'provider': row['provider'],
-            'alias': alias, 'generation': 'login-one'})
-    result = subprocess.CompletedProcess([], 0, json.dumps({'status': 'PASS', 'cells': rows}), '')
-    verdict = deploy_mod._fleet_smoke_verdict(result, str(machines),
-        accounts=['codex=spare', 'claude=primary'])
-    assert (verdict['outcome'] == 'passed') == (actual == 'spare')
-
-
-def test_coordinated_schedule_switch_and_rollback_restore_owned_preimage(tmp_path):
-    runtime = Runtime.__new__(Runtime)
-    runtime.repo = tmp_path/'release'
-    runtime.d = deploy_mod
-    runtime.stopped = True
-    calls = []
-    runtime.checked = lambda args: calls.append(args)
-    source = {'snapshot': str(tmp_path/'target-source'), 'sha': 'b'*40}
-    after = tmp_path/'schedule.after'
-    after.write_bytes(b'old sealed schedule')
-    preimages = {}
-    for key in ('policy', 'plist', 'collector', 'stamp', 'schedule', 'test_settings'):
-        before = tmp_path/(key+'.before'); before.write_bytes(b'original '+key.encode())
-        preimages[key] = {'path': str(tmp_path/(key+'.live')), 'saved': str(before), 'mode': 0o600}
-    receipt = {'source': {'target': source, 'prior': {'sha': 'a'*40, 'original_helpers': {}}},
-        'intent': {'policy_file': preimages['policy']['path']}, 'preimages': preimages,
-        'post_policy': {'path': str(after)}, 'post_plist': {'path': str(after)},
-        'post_schedule': {'path': str(after)}}
-    runtime.switch(receipt, rollback=False)
-    assert not Path(preimages['schedule']['path']).exists()  # no automatic reinstall
-    runtime.switch(receipt, rollback=True)
-    assert Path(preimages['schedule']['path']).read_bytes() == b'original schedule'
-    assert Path(preimages['test_settings']['path']).read_bytes() == b'original test_settings'
-    assert Path(preimages['test_settings']['path']).stat().st_mode & 0o777 == 0o600
 
 
 def test_explicit_snapshot_and_prior_qualification_survive_hash_seed_changes(history, tmp_path):

@@ -211,7 +211,7 @@ def _read_checkout_sha() -> str:
 
 
 def _read_deploy_stamp_sha(path: str | None) -> str:
-    """The deploy stamp deploy.py writes records the deployed SHA; use it when a
+    """A deploy stamp records the deployed SHA; use it when a
     non-git runtime (an exported tree) has no reachable git HEAD."""
     if not path:
         return ""

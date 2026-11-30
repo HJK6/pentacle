@@ -55,43 +55,6 @@ both contribute, including frames sent before a proof rejection. Failed sends
 do not contribute. Existing traffic buckets and `tx_messages` remain unchanged;
 the handshake frames still belong to the `other` traffic bucket.
 
-## Conservative liveness exclusion
-
-`deploy.deploy.classify_slow_consumer_lines` excludes a structured keepalive or
-1011 close only when the whole selected input proves all of the following for
-the same nonempty `conn_id`:
-
-- An `auth_fail` exists and no `auth_ok` exists, regardless of record order.
-- Every observed close has `auth_state="failed"` and an explicit integer
-  `non_handshake_tx=0`.
-- Present delivery counters do not contradict that evidence, and authentication
-  telemetry does not report suppressed decisions.
-
-Missing, legacy, pending, malformed or contradictory evidence remains a failure.
-In particular, a sticky rejection marker does not prove no prior access.
-Booleans, floating-point values and strings are not integer counter evidence.
-An overflow or peer-liveness failure is never excluded by this rule. Plaintext
-failures cannot borrow evidence from a structured record with a matching label.
-
-The result adds `excluded_auth_failure_count`, `excluded_auth_failure_conn_ids`
-and `excluded_auth_failures`. The count and connection IDs cover all exclusions;
-the rows honor `max_examples`. `failure_count`, `failures`, `kinds` and `outcome`
-continue to describe the non-excluded failures. Authentication failures remain
-diagnostics and still fail required authentication or restoration probes.
-
-The classifier also excludes an unauthenticated idle keepalive lapse when every
-observed close for that connection reports `auth_state="never"`, close code
-1011, reason `keepalive_ping_timeout`, and integer zero queue depth and peak,
-with no `auth_ok` in the window. Stronger overflow or peer-liveness evidence
-still fails. These exclusions are reported separately in
-`excluded_unauthenticated_keepalive_count`,
-`excluded_unauthenticated_keepalive_conn_ids` and
-`excluded_unauthenticated_keepalives`; the rows honor `max_examples`.
-
-Replaying a historical window is a control, not candidate certification. A
-legacy close without the new field continues to count, even if its old bucket
-counters look like a handshake-only exchange.
-
 ## Focused controls
 
 `tests/test_server_hello_receive_time.py` drives the application receive path,
@@ -106,5 +69,5 @@ servers. No production endpoints are needed.
 
 `tests/test_server_rejection_egress.py` covers the direct-lock race, previously
 authenticated remote/native/Origin sockets, rejection across iterator and
-authentication waits, minimal errors, fresh-socket recovery with the same
-credential, and preservation of prior-access evidence for the classifier.
+authentication waits, minimal errors, and fresh-socket recovery with the same
+credential.

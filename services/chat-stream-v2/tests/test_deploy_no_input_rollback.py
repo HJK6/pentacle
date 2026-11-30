@@ -1,100 +1,10 @@
 """Rollback restoration must launch and close without any inference input."""
-from pathlib import Path
 import json
-import subprocess
-import sqlite3
-import time
 from types import SimpleNamespace
 
 import pytest
 
 from deploy import coordinated as c
-from deploy.coordinated_runtime import code_identity_at
-from .test_deploy_coordinated_helpers import runtime_preparation, transaction
-from .test_deploy_log_guard import isolated_release
-from .test_deploy_script import deploy_mod
-
-
-def test_prior_prepare_never_plans_a_model_matrix(runtime_preparation, monkeypatch):
-    runtime, fixture, intent, root = runtime_preparation
-    actual = runtime.smoke_plan
-    def plan(snapshot, *args, **kwargs):
-        assert Path(snapshot).name != 'prior-source', 'rollback preparation invoked prior model/profile runner'
-        return actual(snapshot, *args, **kwargs)
-    monkeypatch.setattr(runtime, 'smoke_plan', plan)
-    folder = root / 'no-prior-plan'; folder.mkdir(mode=0o700)
-    result = runtime.prepare(intent, folder)
-    assert 'test_profile' not in result['source']['prior']
-    assert 'smoke_plan' not in result['source']['prior']
-    assert result['source']['target']['test_profile']
-
-
-def test_legacy_profile_module_passes_generic_helper_closure(runtime_preparation):
-    runtime, fixture, intent, root = runtime_preparation
-    # Exercise the legacy API shape without requiring Git history in public CI.
-    # Actual archived prior bytes are qualified separately in local gate evidence.
-    module = fixture.repo / 'services/_shared/spawn_profiles.py'
-    data = module.read_bytes().replace(b'def resolve_test_profile(', b'def retired_test_profile(')
-    assert b'def resolve_test_profile(' not in data
-    module.write_bytes(data)
-    fixture.git('commit', '-qam', 'legacy profile API shape')
-    sha = fixture.git('rev-parse', 'HEAD')
-    helper = {'target': {'name': 'fixture', 'local': True, 'ssh': 'localhost', 'root': str(root)},
-              'python': __import__('sys').executable,
-              'script': str(fixture.repo / 'services/chat-stream-v2/provider_account_host.py')}
-    identity = code_identity_at(fixture.repo, sha, runtime.runner)
-    proof = runtime.helper_proof(helper, {}, identity, {}, sha, verify_release=False, closure_only=True)
-    assert proof['identity'] == identity
-    assert 'test_profile' not in proof
-    assert proof['modules'] and proof['dependencies']
-
-
-def test_rollback_start_verify_never_invokes_model_smoke(runtime_preparation, monkeypatch):
-    runtime, fixture, intent, root = runtime_preparation
-    folder = root / 'no-input-start'; folder.mkdir(mode=0o700)
-    receipt = {'intent': intent, 'transaction_directory': str(folder), 'receipt_path': str(root/'receipt'),
-               'receipt_sha256': 'a'*64, **runtime.prepare(intent, folder)}
-    runtime.old_pid = 10; runtime.old_start = 'old'; runtime.log_offsets = {}
-    monkeypatch.setattr(runtime, 'validate_common', lambda r, **k: None)
-    monkeypatch.setattr(runtime.d, 'verify_fresh_daemon_log_line', lambda *a, **k:
-        deploy_mod.BootReadback(deploy_mod.BOOT_OBSERVED, 'fresh', 0, 20, 10))
-    monkeypatch.setattr(runtime.d, '_verify_runtime_sha', lambda sha, pid: (True, {'sha': sha, 'pid': pid}))
-    monkeypatch.setattr(runtime.d, '_process_start', lambda *a: 'fresh-birth')
-    monkeypatch.setattr(runtime.d, '_scan_slow_consumer_window', lambda *a, **k: {'outcome': 'passed'})
-    observed = []
-    def restore(*args, **kwargs):
-        observed.append('zero-input')
-        return {'outcome': 'passed', 'mode': 'zero_input', 'cells': [{'outcome':'passed'}]}
-    monkeypatch.setattr(runtime, 'restoration_proof', restore, raising=False)
-    monkeypatch.setattr(runtime, 'prior_still_running', lambda *a: True)
-    monkeypatch.setattr(runtime, 'dispatched_proofs', lambda *a: [{'fresh':True}])
-    actual_runner = runtime.runner
-    def runner(argv, cwd):
-        assert argv[0] != '/usr/bin/env', 'rollback invoked paid smoke/profile runner'
-        if argv[0] == 'launchctl': return subprocess.CompletedProcess(argv, 0, '', '')
-        return actual_runner(argv, cwd)
-    runtime.runner = runner
-    result = runtime.start_verify(receipt, rollback=True)
-    assert observed == ['zero-input']
-    assert result['restoration']['outcome'] == 'passed'
-    assert result['model_canary']['outcome'] == 'not_run_by_design'
-    assert 'fleet_smoke' not in result
-
-
-def test_legacy_rollback_never_resolves_test_profile(isolated_release, monkeypatch):
-    module, service, repo, prior, target, before, calls, activate = isolated_release
-    stamp = module._read_stamp(repo, service)
-    stamp.update(prior_sha=target)
-    module._write_stamp(repo, service, stamp)
-    def forbidden(*a, **k):
-        pytest.fail('direct rollback resolved a test profile')
-    monkeypatch.setattr(module, '_release_test_profile', forbidden)
-    stamp['prior_qualification'] = {'sha':target, 'stamp':{'sha':target,
-        'daemon_runtime_readback':{'sha':target}, 'daemon_boot_readback':{'outcome':'observed'},
-        'fleet_smoke':{'outcome':'passed','cells':[]}}}
-    module._write_stamp(repo, service, stamp)
-    result = activate(rollback=True)
-    assert result['sha'] == target
 
 
 @pytest.mark.parametrize("binding_count", [1, 5])
@@ -131,15 +41,6 @@ def test_zero_input_verifier_raw_rpc_and_owned_close(tmp_path, monkeypatch, bind
     assert len(result['cells']) == binding_count and all(c['session_generation']=='runtime-one' for c in result['cells'])
     assert prepared and closed == owned and len(closed) == binding_count
     assert [p['type'] for p in wire].count('spawn') == binding_count
-
-def test_coordinated_recovery_accepts_serving_prior_without_optional_report(transaction, monkeypatch):
-    tx, adapter, intent, receipt = transaction
-    tx.prepare(intent, receipt)
-    tx.apply(intent, receipt)
-    monkeypatch.setattr(adapter, 'start_verify', lambda *a, **k:{'outcome':'passed'})
-    result = tx.rollback(receipt)
-    assert result['phase'] == 'rolled_back'
-    assert result['outcome'] == 'passed'
 
 
 @pytest.mark.parametrize('failure', ['account','readiness','binding','cleanup'])
@@ -178,116 +79,11 @@ def test_no_input_wire_failure_is_not_accepted_and_owned_close_runs(tmp_path, mo
     assert not any(r['type'] in {'send','resume'} or 'initial_prompt' in r for r in requests)
 
 
-@pytest.mark.parametrize('failure', ['missing','stale','helper','pin','binding'])
-def test_restored_dispatch_proof_stays_strict(runtime_preparation, failure):
-    from provider_accounts import Binding, AccountError
-    runtime,fixture,intent,root=runtime_preparation
-    accounts=runtime.account_snapshot(c.read_json(fixture.policy),runtime.database())
-    identity=code_identity_at(fixture.repo,fixture.prior,runtime.runner)
-    helper={'target':{'name':'fixture','local':True,'ssh':'localhost','root':str(root)},
-            **c.read_json(fixture.policy)['executors']['fixture']}
-    runtime.verification_started=time.time()
-    for raw in accounts['selected_bindings']:
-        binding=Binding(**raw)
-        proof=runtime.remote_json(helper,[helper['python'],helper['script'],'verify-artifact',
-            '--provider',binding.provider,'--account',binding.alias,'--login-generation',binding.generation,
-            '--operation-id','no-input-control','--pin-json',json.dumps(accounts['pin'])])
-        with sqlite3.connect(accounts['database']) as conn:
-            value={'proof':proof,'verified_at':time.time()}
-            if failure=='stale': value['verified_at']=runtime.verification_started-1
-            if failure=='helper': value['proof']['code_identity']='0'*64
-            if failure=='binding': value['proof']['binding_key']='wrong'
-            if failure=='pin': value['proof']['pin_digest']='0'*64
-            if failure!='missing':
-                conn.execute('INSERT OR REPLACE INTO kv VALUES (?,?)',('provider_cli.verified:'+binding.key,json.dumps(value)))
-    with pytest.raises((c.Invalid,AccountError)):
-        runtime.dispatched_proofs({'accounts':accounts,'scope':{'included_hosts':['fixture']}},
-            {'code_identity':identity},None)
-
-
-@pytest.mark.parametrize('failure',['empty','missing','duplicate','cleanup','generation'])
-def test_restoration_requires_complete_binding_population(runtime_preparation, monkeypatch, failure):
-    from deploy import restoration
-    runtime,fixture,intent,root=runtime_preparation
-    accounts=runtime.account_snapshot(c.read_json(fixture.policy),runtime.database())
-    cells=[{k:b[k] for k in ('host','provider','alias','generation')}|
-           {'outcome':'passed','cleanup':'passed','session_generation':'fresh'}
-           for b in accounts['selected_bindings']]
-    if failure=='empty': cells=[]
-    if failure=='missing': cells=cells[:1]
-    if failure=='duplicate': cells=[cells[0],cells[0]]
-    if failure=='cleanup': cells[0]['cleanup']='failed'
-    if failure=='generation': cells[0]['session_generation']=''
-    monkeypatch.setattr(restoration,'verify_no_input',lambda *a,**k:{'outcome':'passed','cells':cells})
-    with pytest.raises(c.Invalid,match='incomplete'):
-        runtime.restoration_proof({'accounts':accounts,'scope':{'included_hosts':['fixture']},
-                                  'transaction_directory':str(root)}, {'sha':fixture.prior},None)
-
-
 def test_old_receipt_cannot_be_reinterpreted_under_new_policy(tmp_path):
     path=tmp_path/'receipt.json'
     c.atomic_json(path,c.seal_receipt({'schema':'pentacle.coordinated-deploy.receipt.v1'}))
     with pytest.raises(c.Invalid,match='invalid sealed'):
         c.load_receipt(path)
-
-
-def test_full_scope_restoration_is_not_fresh_full_fleet_model_acceptance():
-    receipt={'receipt_path':'/private/receipt','receipt_sha256':'a'*64,'intent':{'excluded_hosts':[]}}
-    result=c.Transaction.result(receipt,{'phase':'rolled_back','rollback_result':{'restoration':{'outcome':'passed'}}},explicit_rollback=True)
-    assert result['disposition']=='active and checks passed' and result['outcome']=='passed'
-    assert result['verification_kind']=='restoration' and result['full_fleet_acceptance'] is False
-
-
-@pytest.mark.parametrize('restoration_result',[None,{'outcome':'failed'},{'outcome':'passed'}])
-def test_direct_rollback_exit_uses_serving_disposition_not_restoration_report(monkeypatch,restoration_result):
-    stamp={'verification_kind':'restoration','sha':'a'*40,'model_canary':{'outcome':'not_run_by_design'}, 'disposition':'active and checks passed'}
-    if restoration_result is not None: stamp['restoration']=restoration_result
-    monkeypatch.setattr(deploy_mod,'deploy',lambda *a,**k:stamp)
-    code=deploy_mod.main(['chat-streamd-v2','--release-checkout','/unused','--rollback'])
-    assert code == 0
-
-
-def test_direct_post_activation_uses_no_input_proof_only(tmp_path,monkeypatch):
-    from .test_deploy_script import _synthetic_boot_log,_boot_observed,V2_SERVICE,TARGET_SHA
-    _synthetic_boot_log(tmp_path,monkeypatch)
-    monkeypatch.setattr(deploy_mod,'_write_stamp',lambda *a:None)
-    monkeypatch.setattr(deploy_mod,'_verify_direct_restoration',lambda *a:{'outcome':'passed','mode':'zero_input'})
-    monkeypatch.setattr(deploy_mod,'_scan_slow_consumer_window',lambda *a,**k:{'outcome':'passed'})
-    def runner(argv,cwd):
-        assert 'spawn_fleet_smoke.py' not in ' '.join(argv)
-        return subprocess.CompletedProcess(argv,0,'','')
-    stamp={'sha':TARGET_SHA,'verification_kind':'restoration'}
-    deploy_mod._apply_post_activation(V2_SERVICE,tmp_path,TARGET_SHA,stamp,prior_log_size=0,prior_pid=111,
-        reload_launchd=False,runner=runner,verify_boot=_boot_observed,
-        verify_runtime=lambda sha,pid:(True,{'sha':sha,'pid':pid}))
-    assert stamp['restoration']['outcome']=='passed' and 'fleet_smoke' not in stamp
-    assert stamp['model_canary']['outcome']=='not_run_by_design'
-
-
-def test_direct_rollback_binds_controller_before_checkout(isolated_release, monkeypatch):
-    from deploy import coordinated_runtime
-    module,service,repo,prior,target,before,calls,activate=isolated_release
-    created=[]
-    def runtime(*a,**k):
-        created.append(module._git(repo,'rev-parse','HEAD',runner=module._run))
-        return SimpleNamespace()
-    monkeypatch.setattr(coordinated_runtime,'Runtime',runtime)
-    activate(rollback=True)
-    assert created==[prior], 'rollback controller dependencies must bind before switching source'
-
-
-@pytest.mark.parametrize('damage',['missing','invalid'])
-def test_forward_profile_failure_cannot_block_intact_prior_recovery(runtime_preparation,damage):
-    runtime,fixture,intent,root=runtime_preparation
-    folder=root/'damaged-target-profile';folder.mkdir(mode=0o700)
-    receipt={'intent':intent,'transaction_directory':str(folder),'receipt_path':str(root/'receipt'),
-             'receipt_sha256':'a'*64,**runtime.prepare(intent,folder)}
-    profile=Path(receipt['source']['target']['test_profile']['path'])
-    if damage=='missing': profile.unlink()
-    else: c.atomic_json(profile,{})
-    with pytest.raises((c.Invalid,OSError)):
-        runtime.revalidate(receipt,forward=True)
-    runtime.validate_recovery(receipt,{'phase':'verifying'})
 
 
 @pytest.mark.parametrize('damage',['sha','health','runtime','binding','version','missing_cell'])
@@ -308,21 +104,6 @@ def test_prior_requires_matching_production_qualification(damage):
     if damage=='version': stamp['fleet_smoke']['cells'][0]['account_binding']['version']='other'
     if damage=='missing_cell': stamp['fleet_smoke']['cells'].pop()
     with pytest.raises(c.Invalid): qualified_prior(stamp,'a'*40,[binding])
-
-
-def test_direct_forward_binds_qualification_before_checkout(isolated_release, monkeypatch):
-    import builtins
-    module,service,repo,prior,target,before,calls,activate=isolated_release
-    actual_import=builtins.__import__
-    observed=[]
-    def guarded(name,globals=None,locals=None,fromlist=(),level=0):
-        if name=='deploy.restoration' and 'qualification_stamp' in fromlist:
-            observed.append(module._git(repo,'rev-parse','HEAD',runner=module._run))
-            assert observed[-1]==prior, 'qualification dependency loaded from switched target source'
-        return actual_import(name,globals,locals,fromlist,level)
-    monkeypatch.setattr(builtins,'__import__',guarded)
-    activate()
-    assert observed==[prior]
 
 
 @pytest.mark.parametrize('replaced_generation', [False, True])
