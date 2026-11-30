@@ -365,6 +365,54 @@ def test_probe_watermark_excludes_an_earlier_matching_event(tmp_path):
     asyncio.run(go())
 
 
+# -- remote seats keep the base pane proof (repair 3, planner diff read) --------
+
+def _remote_fixture(tmp_path, remote_tmux):
+    from test_send_semantics import FakeHosts
+    comms, store, sessions = _new_comms(FakeTmux(), tmp_path, hosts=FakeHosts(FakeTmux(), remote_tmux=remote_tmux))
+    ingest = bare_ingest(sessions)
+    comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+    taken = []
+    for owner, method in ((ingest, "hint"), (ingest.queue_map, "watch"), (ingest.queue_map, "snapshot")):
+        original = getattr(owner, method)
+        setattr(owner, method, lambda *a, _m=method, _o=original, **k: (taken.append(_m), _o(*a, **k))[1])
+    return comms, store, sessions, taken
+
+
+@pytest.mark.parametrize("mid_turn", [False, True])
+def test_a_remote_claude_send_keeps_the_pane_proof(tmp_path, mid_turn):
+    from test_send_semantics import REMOTE, ClaudeQueueTmux
+
+    async def go():
+        tmux = ClaudeQueueTmux() if mid_turn else FakeTmux()
+        comms, store, sessions, taken = _remote_fixture(tmp_path, tmux)
+        try:
+            await sessions.open(REMOTE, NAME, provider="claude", bootstrap_state="ready")
+            result = await comms.send({"stream_id": f"{REMOTE}:{NAME}", "message": "remote work",
+                                       "request_id": f"send-remote-{mid_turn}"})
+            assert result["delivery"] == "landed" and result["submission_confirmed"] is True
+            assert result.get("provider_queued", False) is mid_turn
+            assert taken == []  # no queue-map watch or snapshot, no ingest hint
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_a_remote_claude_tell_keeps_the_pane_proof(tmp_path):
+    from test_send_semantics import REMOTE
+
+    async def go():
+        comms, store, sessions, taken = _remote_fixture(tmp_path, FakeTmux())
+        try:
+            await sessions.open(REMOTE, NAME, provider="claude", bootstrap_state="ready")
+            reply = await comms.tell({"stream_id": f"{REMOTE}:{NAME}", "message": "remote tell"})
+            assert reply["submission_confirmed"] is True, reply
+            assert taken == []
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 # -- Codex unchanged, other providers unchanged --------------------------------
 
 class StaleCursorTmux(FakeTmux):
