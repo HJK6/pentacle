@@ -19,6 +19,10 @@ from main import assemble_sessions
 from store import Store
 
 from test_send_semantics import FakeTmux, _new_comms, HOST as S_HOST, NAME as S_NAME
+from transcript_records import write_provider_records
+
+# The fake pane does not stand in for the transcript: delivery is this file's subject.
+pytestmark = pytest.mark.real_transcript_proof
 
 HOST = "fixture-host-chat"
 COMPOSITE = f"{HOST}:assistant"
@@ -180,6 +184,7 @@ def test_plain_seat_desk_send_receipt_landed_and_duplicate_request_id_one_delive
     async def go():
         tmux = FakeTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path)
+        write_provider_records(comms, tmux, host=S_HOST)
         try:
             await sessions.open(S_HOST, S_NAME, provider="claude")
             server = assemble_server(store=store, sessions=sessions, comms=comms, local_host=S_HOST)

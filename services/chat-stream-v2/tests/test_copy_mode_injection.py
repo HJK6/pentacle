@@ -16,6 +16,7 @@ from main import assemble_sessions
 from spawnctl import SpawnCtl
 from tmux_transport import Tmux
 from store import Store
+from transcript_records import write_provider_records
 
 
 HOST = "localhost"
@@ -153,12 +154,15 @@ class CopyModeClaudeTmux(Tmux):
         return 0, ""
 
 
+@pytest.mark.real_transcript_proof
 def test_send_cancels_copy_mode_once_then_confirms_submission(tmp_path) -> None:
     tmux = CopyModeClaudeTmux()
     store = Store(":memory:")
     store.start()
     sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
     comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux), attachment_root=tmp_path)
+    # Out of copy mode, the paste's Enter submits and Claude writes its echo.
+    write_provider_records(comms, tmux, host=HOST, when=lambda _text: not tmux.in_mode)
     try:
         async def go() -> dict[str, object]:
             await sessions.open(HOST, NAME, provider="claude")

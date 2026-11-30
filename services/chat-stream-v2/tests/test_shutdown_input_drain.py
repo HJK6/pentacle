@@ -26,6 +26,10 @@ from shutdown_budget import ShutdownBudget
 from spawnctl import SpawnCtl
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from test_dead_connection_auth_binding import SyntheticProvider, until
+from transcript_records import write_provider_records
+
+# The fake pane does not stand in for the transcript: delivery is this file's subject.
+pytestmark = pytest.mark.real_transcript_proof
 
 TOKEN = "synthetic-shutdown-token"
 SENDER, TARGET = "fixture:sender", "fixture:seat"
@@ -42,6 +46,7 @@ async def _daemon(path):
     sessions = assemble_sessions(store, tmux=provider, local_host="fixture")
     spawnctl = SpawnCtl(store, sessions, tmux=provider)
     comms = Comms(store, sessions, spawnctl, attachment_root=path.parent / "attachments")
+    write_provider_records(comms, provider, host="fixture")
     daemon = assemble_server(store=store, sessions=sessions, spawnctl=spawnctl, comms=comms,
                     local_host="fixture", seat_operator_authority=False)
     listener = await serve(daemon._handle_client, "127.0.0.1", 0, max_size=WS_MAX_SIZE,

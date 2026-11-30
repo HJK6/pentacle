@@ -36,10 +36,10 @@ def _digest(text: str) -> str:
 
 
 class _Entry:
-    __slots__ = ("seq", "markers", "digest", "at", "used")
+    __slots__ = ("seq", "markers", "digest", "at", "live", "used")
 
-    def __init__(self, seq: int, markers: list[str], digest: str, at: float) -> None:
-        self.seq, self.markers, self.digest, self.at = seq, markers, digest, at
+    def __init__(self, seq: int, markers: list[str], digest: str, at: float, live: bool) -> None:
+        self.seq, self.markers, self.digest, self.at, self.live = seq, markers, digest, at, live
         self.used: set[str] = set()
 
 
@@ -47,7 +47,7 @@ class QueueMap:
     """Bounded per-stream map; loop-local, so a check and a release with no
     await between them cannot interleave with `add`."""
 
-    def __init__(self, *, on_unclaimed: Callable[[str, str | None, str], None] | None = None,
+    def __init__(self, *, on_unclaimed: Callable[[str, str], None] | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.on_unclaimed = on_unclaimed
         self._clock = clock
@@ -66,18 +66,17 @@ class QueueMap:
             entries.popleft()
         markers = header_markers(content)
         digest = "" if markers else _digest(content)
-        entries.append(_Entry(seq, markers, digest, now))
+        entries.append(_Entry(seq, markers, digest, now, live))
         if not live or self.on_unclaimed is None:
             return
         # A send's enqueue that lands after its waiter returned promotes its
-        # pending receipt in the background: by request id from its header, or
-        # (an operator send has none) by its text.
+        # pending receipt in the background, by the request id in its header.
+        # A no-header (operator or desktop) enqueue promotes nothing; that
+        # receipt waits for its echo.
         watched = self._watched.get(stream_id) or Counter()
-        if not markers and not watched[digest]:
-            self.on_unclaimed(stream_id, None, content)
         for marker in markers:
             if marker.startswith("send:") and not watched[marker]:
-                self.on_unclaimed(stream_id, marker[len("send:"):], content)
+                self.on_unclaimed(stream_id, marker[len("send:"):])
 
     def _key(self, wire: str) -> str:
         markers = header_markers(wire)
@@ -86,7 +85,8 @@ class QueueMap:
     def claim(self, stream_id: str, wire: str, snapshot: int) -> bool:
         key = self._key(wire)
         for entry in self._entries.get(stream_id, ()):
-            if entry.seq <= snapshot or key in entry.used:
+            # A replayed (historical) entry proves no send.
+            if entry.seq <= snapshot or not entry.live or key in entry.used:
                 continue
             if key in entry.markers or (not entry.markers and entry.digest == key):
                 entry.used.add(key)
@@ -110,3 +110,6 @@ class QueueMap:
     def forget(self, stream_id: str) -> None:
         """A closed or rotated stream's entries never prove a later send."""
         self._entries.pop(stream_id, None)
+        # Its counter goes too, unless a waiter still holds a snapshot of it.
+        if stream_id not in self._watched:
+            self._seq.pop(stream_id, None)

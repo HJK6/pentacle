@@ -477,6 +477,7 @@ class Ingest:
         self.proof_wake = ProofWake()
         self._hints: dict[tuple[str, str], float] = {}
         self._hint_due: dict[tuple[str, str], float] = {}
+        self._hint_waiters: dict[tuple[str, str], int] = {}
         self._hinted = asyncio.Event()
 
     @staticmethod
@@ -492,13 +493,22 @@ class Ingest:
             return False
         self._hints[key] = max(self._hints.get(key, 0.0), deadline)
         self._hint_due.setdefault(key, 0.0)
+        self._hint_waiters[key] = self._hint_waiters.get(key, 0) + 1
         self._hinted.set()
         return True
 
     def unhint(self, stream_id: str, generation: str) -> None:
-        """The waiter returned: drop its hint."""
-        self._hints.pop((stream_id, generation), None)
-        self._hint_due.pop((stream_id, generation), None)
+        """A waiter returned: its hint goes when no other waiter holds it."""
+        key = (stream_id, generation)
+        if self._hint_waiters.get(key, 0) > 1:
+            self._hint_waiters[key] -= 1
+        else:
+            self._drop_hint(key)
+
+    def _drop_hint(self, key: tuple[str, str]) -> None:
+        self._hints.pop(key, None)
+        self._hint_due.pop(key, None)
+        self._hint_waiters.pop(key, None)
 
     async def _wait_turn(self, delay: float) -> bool:
         """Sleep `delay` (the pass cadence), ended early by a new hint or a due
@@ -537,7 +547,7 @@ class Ingest:
                     or str(row.get("host") or "") != self.local_host
                     or str(row.get("provider") or "") == "composite"
                     or self.generation_of(row) != generation):
-                self.unhint(sid, generation)
+                self._drop_hint(key)
                 continue
             served += 1
             self._hint_due[key] = now + HINT_STEP_S

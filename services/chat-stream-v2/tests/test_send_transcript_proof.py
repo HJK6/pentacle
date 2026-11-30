@@ -178,17 +178,17 @@ def test_a_late_enqueue_promotes_the_pending_receipt(tmp_path, monkeypatch):
         comms.queue_map = QueueMap(on_unclaimed=comms.promote_queued_send)
         try:
             await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
-            # An operator wire has no header: the late enqueue matches its text.
             result = await comms.send(_send(comms, "send-late", "late work"))
             assert result["delivery"] == "committed_pending_proof"
-            comms.queue_map.add(STREAM, tmux.pastes[0])  # the enqueue lands after the bound
+            # The enqueue lands after the bound; its header names the request.
+            comms.queue_map.add(STREAM, wire("send-late", "late work"))
             await asyncio.gather(*comms._background_promotions)
             receipt = await store.get_send_receipt(STREAM, "send-late")
             assert receipt["state"] == "landed" and receipt["reason"] == "provider_queued"
             assert receipt["submission_confirmed"] is True
             assert len(tmux.pastes) == 1  # evidence only, nothing pasted again
             # A second sighting of the same enqueue appends nothing more.
-            comms.queue_map.add(STREAM, tmux.pastes[0])
+            comms.queue_map.add(STREAM, wire("send-late", "late work"))
             await asyncio.gather(*comms._background_promotions)
             assert (await store.get_send_receipt(STREAM, "send-late"))["receipt_id"] == receipt["receipt_id"]
         finally:
@@ -198,7 +198,7 @@ def test_a_late_enqueue_promotes_the_pending_receipt(tmp_path, monkeypatch):
 
 def test_a_watched_send_is_not_promoted_behind_its_waiter():
     promoted = []
-    queue = QueueMap(on_unclaimed=lambda sid, rid, _content: promoted.append(rid))
+    queue = QueueMap(on_unclaimed=lambda sid, rid: promoted.append(rid))
     queue.watch(STREAM, wire("send-w", "x"))
     queue.add(STREAM, wire("send-w", "x"))
     assert promoted == []
@@ -206,9 +206,78 @@ def test_a_watched_send_is_not_promoted_behind_its_waiter():
     queue.add(STREAM, wire("send-w", "x"))
     assert promoted == ["send-w"]
     queue.add(STREAM, wire("send-r", "replayed"), live=False)  # replay never promotes
-    queue.add(STREAM, "operator words")  # no header: promoted by text
+    queue.add(STREAM, "operator words")  # no header: promotes nothing (F2)
     queue.add(STREAM, wire("tell-1", "x").replace("[send:", "[tell:"))  # tells have their own path
-    assert promoted == ["send-w", None]
+    assert promoted == ["send-w"]
+
+
+def test_a_late_no_header_enqueue_promotes_nothing(tmp_path, monkeypatch):
+    """Operator and desktop wires carry no header: their receipt waits for its echo."""
+    monkeypatch.setattr(comms_module, "TRANSCRIPT_PROOF_BOUND_S", 0.05)
+
+    async def go():
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        comms.queue_map = QueueMap(on_unclaimed=comms.promote_queued_send)
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            result = await comms.send(_send(comms, "send-bare", "late work"))
+            assert result["delivery"] == "committed_pending_proof"
+            comms.queue_map.add(STREAM, tmux.pastes[0])
+            assert not comms._background_promotions
+            receipt = await store.get_send_receipt(STREAM, "send-bare")
+            assert receipt["state"] == "accepted" and receipt["delivery"] == "committed_pending_proof"
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_a_no_header_entry_from_before_the_paste_proves_and_promotes_nothing(tmp_path, monkeypatch):
+    """Review F2 probe: someone else's "yes" ingested after this send's claim
+    and before its watch and paste; the paste itself is swallowed."""
+    monkeypatch.setattr(comms_module, "TRANSCRIPT_PROOF_BOUND_S", 0.05)
+
+    async def go():
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        comms.queue_map = queue = QueueMap(on_unclaimed=comms.promote_queued_send)
+        watch = queue.watch
+
+        def other_yes_then_watch(stream_id, body):
+            queue.add(stream_id, "yes")  # after this send's claim row, before its watch
+            watch(stream_id, body)
+
+        queue.watch = other_yes_then_watch
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            result = await comms.send(_send(comms, "send-pre", "yes"))
+            await asyncio.gather(*comms._background_promotions)
+            assert result["delivery"] == "committed_pending_proof"
+            states = await store.submit(lambda c: [r[0] for r in c.execute(
+                "SELECT state FROM v2_send_receipts WHERE request_id='send-pre' ORDER BY rowid")])
+            assert "landed" not in states
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_a_replayed_entry_proves_no_send():
+    queue = QueueMap()
+    queue.add(STREAM, wire("send-old", "x"), live=False)
+    queue.add(STREAM, "historical words", live=False)
+    assert queue.claim(STREAM, wire("send-old", "x"), 0) is False
+    assert queue.claim(STREAM, "historical words", 0) is False
+
+
+def test_forget_prunes_the_stream_counter_unless_a_waiter_holds_it():
+    queue = QueueMap()
+    queue.add(STREAM, "a")
+    queue.forget(STREAM)
+    assert queue.snapshot(STREAM) == 0 and STREAM not in queue._seq
+    queue.add(STREAM, "b")
+    queue.watch(STREAM, "c")
+    queue.forget(STREAM)
+    assert queue.snapshot(STREAM) == 1  # a held snapshot stays comparable
 
 
 # -- PR 1 reviewer probes (planner note 2) -----------------------------------
@@ -240,7 +309,29 @@ def test_probe_watermark_excludes_an_earlier_matching_event(tmp_path):
     asyncio.run(go())
 
 
-# -- Codex unchanged ----------------------------------------------------------
+# -- Codex unchanged, other providers unchanged --------------------------------
+
+class StaleCursorTmux(FakeTmux):
+    """Review F1 probe: the pane already shows this prompt's receipt from an
+    earlier turn, and this paste is swallowed."""
+
+    def __init__(self) -> None:
+        super().__init__(submit_on_paste=False)
+        self.screen = "» #3 repeat me\nok\n›\n"
+
+
+def test_cursor_keeps_its_baseline_so_a_stale_receipt_is_not_proof(tmp_path):
+    async def go():
+        tmux = StaleCursorTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        try:
+            await sessions.open(HOST, NAME, provider="cursor", bootstrap_state="ready")
+            result = await comms.send(_send(comms, "probe-cursor", "repeat me"))
+            assert result["delivery"] != "landed", result
+        finally:
+            store.stop()
+    asyncio.run(go())
+
 
 def test_codex_send_keeps_its_reset_capture_and_one_capture_after_enter(tmp_path):
     async def go():
@@ -316,10 +407,14 @@ def test_two_hints_for_one_stream_make_one_visit_per_step():
         await asyncio.sleep(ingest_module.HINT_STEP_S)
         await ingest._serve_hints()
         assert len(seen) == 2
-        ingest.unhint(STREAM, "g1")  # the waiter returned
+        ingest.unhint(STREAM, "g1")  # the first waiter returned; the second still holds it
         await asyncio.sleep(ingest_module.HINT_STEP_S)
         await ingest._serve_hints()
-        assert len(seen) == 2
+        assert len(seen) == 3
+        ingest.unhint(STREAM, "g1")  # the second waiter returned
+        await asyncio.sleep(ingest_module.HINT_STEP_S)
+        await ingest._serve_hints()
+        assert len(seen) == 3
     asyncio.run(go())
 
 

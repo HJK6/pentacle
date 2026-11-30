@@ -7081,37 +7081,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(finish)
 
-    async def promote_send_receipt_queued(
-        self, to_stream_id: str, request_id: str | None, *, wire_text: str = "",
-    ) -> dict[str, Any] | None:
+    async def promote_send_receipt_queued(self, to_stream_id: str, request_id: str) -> dict[str, Any] | None:
         """A late Claude `enqueue` for a still-pending send: append one
         evidence-only landed + provider_queued row (S2 PR 2). Never delivers.
-
-        With no request id (an operator wire has no header) the enqueue's text
-        picks the oldest pending send to this stream with that wire digest,
-        claimed within the queue map's age."""
+        Only a `[send:]` header names the receipt; a no-header enqueue promotes
+        nothing."""
         import receipt_proof as proof
-        from claude_jsonl_norm import strip_peer_delivery_envelope
-        from queue_map import MAX_AGE_S
 
         target = str(to_stream_id or "").strip()
-        digest = _send_wire_digest(strip_peer_delivery_envelope(wire_text)) if wire_text else ""
-        if not target or not (request_id or digest):
+        request = str(request_id or "").strip()
+        if not target or not request:
             return None
 
         def _op(conn):
-            request = str(request_id or "").strip()
-            if not request:
-                floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - MAX_AGE_S))
-                candidates = history_query(conn,
-                    "SELECT r.request_id FROM v2_send_receipts r JOIN "
-                    "(SELECT request_id, MAX(rowid) AS rid, MIN(rowid) AS first FROM v2_send_receipts "
-                    "WHERE to_stream_id=? GROUP BY request_id) x ON x.rid=r.rowid "
-                    "WHERE r.to_stream_id=? AND r.wire_digest=? AND r.state='accepted' AND r.created_at>=? "
-                    "ORDER BY x.first LIMIT 1", (target, target, digest, floor), receipt_stream=target).fetchall()
-                if not candidates:
-                    return None
-                request = candidates[0][0]
             rows = history_query(conn,
                 "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
                 "WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
