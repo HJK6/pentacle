@@ -252,15 +252,15 @@ class CapacityRetry:
             return
         self._tick_running = True
         try:
-            rows = [row for row in self.sessions.list_open() if row.get("provider") == "codex"]
-            if not rows:
-                return
-
-            def discover(conn):
-                return [(row, policy.load(conn, row["stream_id"])) for row in rows]
-
-            for row, state in await self.store.read_feature(discover):
+            for row in self.sessions.list_open():
+                if row.get("provider") != "codex":
+                    continue
                 sid = row["stream_id"]
+
+                def discover(conn, sid=sid):
+                    return policy.load(conn, sid)
+
+                state = await self.store.read_feature(discover)
                 if not state or state["generation"] != row.get("session_generation"):
                     continue
                 if state["state"] == "waiting" and self.clock() >= state["next_retry_at"]:

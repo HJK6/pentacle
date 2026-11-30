@@ -131,6 +131,27 @@ async def test_capacity_idle_discovery_and_reader_deadline(tmp_path, monkeypatch
         harness.close()
 
 
+async def test_capacity_retries_due_work_on_next_tick_after_reader_timeout(tmp_path, monkeypatch):
+    harness = CapacityHarness(tmp_path / "capacity.db")
+    try:
+        await harness.open()
+        await harness.error("due-turn")
+        harness.now = (await harness.state())["next_retry_at"]
+        with monkeypatch.context() as recording:
+            calls = record(harness.store, recording, fail="read_feature")
+            with pytest.raises(FeatureReadTimeout):
+                await harness.controller.tick()
+        assert calls == ["read_feature"]
+        assert harness.tmux.pastes == []
+        assert (await harness.state())["state"] == "waiting"
+
+        await harness.controller.tick()
+        assert harness.tmux.pastes == ["continue"]
+        assert (await harness.state())["state"] == "submitted"
+    finally:
+        harness.close()
+
+
 async def test_capacity_reads_each_seat_after_the_previous_action(tmp_path, monkeypatch):
     harness = CapacityHarness(tmp_path / "capacity.db")
     successor = "fixture:v2-exhausted"
@@ -294,15 +315,20 @@ async def test_nudger_tail_uses_history_and_matches_live_birth(db, monkeypatch, 
     assert calls == (["history", "restore"] if journey == "steady" else ["history"])
 
 
-async def test_inspect_remains_available_on_usage_history_reader_failure(db, monkeypatch):
+@pytest.mark.parametrize("paired", [False, True], ids=["unpaired", "paired"])
+async def test_inspect_remains_available_on_usage_reader_failure(db, monkeypatch, paired):
     sessions = assemble_sessions(db, local_host=HOST)
     child = await _open_child(sessions)
     server = assemble_server(store=db, sessions=sessions)
+    if paired:
+        await seed_history(db)
 
-    async def failed_summary(_fn):
-        raise RuntimeError("history fixture failure")
+    async def failed_summary(_fn, **_kwargs):
+        if paired:
+            raise RuntimeError("history fixture failure")
+        raise FeatureReadTimeout("fixture deadline")
 
-    monkeypatch.setattr(db, "read_history", failed_summary)
+    monkeypatch.setattr(db, "read_history" if paired else "read_feature", failed_summary)
     reply = await server._on_inspect_stream({"stream_id": child["stream_id"], "event_tail": 0})
     assert reply["type"] == "inspect_stream.ok"
     assert reply["usage_provenance"] is None

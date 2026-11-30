@@ -153,6 +153,9 @@ class UsageStoreMixin:
 
         if actor_context.get() is not None:
             return await self.submit(summary)
+        if self._shareable and self._history_binding is None:
+            # Provenance only uses main tables, so it can run before archive pairing.
+            return await self.read_feature(summary, slow=True)
         return await self.read_history(summary)
 
     async def record_usage(self, expected: dict[str, Any], records: list[dict[str, Any]], *,

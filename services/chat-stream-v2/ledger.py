@@ -2324,6 +2324,8 @@ class NudgeJob:
             if row.get("working") is not False:
                 continue
             if row.get("operator_activity_generation") != row.get("session_generation"):
+                # The history API keeps this projection on the writer until archive
+                # pairing is bound. The tail needs retained receipt metadata.
                 page = await self.store.fetch_session_event_page(
                     sid, before_daemon_seq=None, limit=500, history=True,
                     history_name="NudgeJob.event_tail",
