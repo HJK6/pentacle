@@ -5,6 +5,7 @@ import pytest
 
 from error_alerts_fixture import ErrorAlertsHarness
 from event_push import EventPush
+from main import attach_event_push_reactions
 from test_event_push import _push
 
 
@@ -15,7 +16,7 @@ async def test_pin_drift_recurrence_and_restart(tmp_path, monkeypatch, restart_f
     h = ErrorAlertsHarness(tmp_path / 'pin-drift')
     await h.start()
     def producer():
-        ep = EventPush(h.store, AsyncMock(), h.alerts, recent_limit=20, daemon_sha='b'*40)
+        ep = attach_event_push_reactions(EventPush(h.store, AsyncMock(), h.alerts, recent_limit=20, daemon_sha='b'*40))
         ep._secret = AsyncMock(return_value='s3cret')
         return ep
     try:
@@ -65,7 +66,7 @@ async def test_authenticated_recovery_is_host_scoped_and_equality_does_not_clear
     await h.start()
     try:
         await h.store.put('event_push.target_sha', 'b'*40)
-        ep = EventPush(h.store, AsyncMock(), h.alerts, recent_limit=20, daemon_sha='b'*40)
+        ep = attach_event_push_reactions(EventPush(h.store, AsyncMock(), h.alerts, recent_limit=20, daemon_sha='b'*40))
         ep._secret = AsyncMock(return_value='s3cret')
         # Concurrent rejected pushes for one host coalesce to one real episode.
         await asyncio.gather(*(ep.handle_push(_push(ep, [], host='peer_a', sha='c'*40)) for _ in range(2)))

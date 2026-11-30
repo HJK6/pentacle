@@ -18,7 +18,7 @@ class _LocalPeer:
 import launch  # noqa: E402
 from seat_token_telemetry import SeatTokenTelemetry  # noqa: E402
 from server import Server  # noqa: E402
-from main import assemble_server
+from main import assemble_server, attach_spawnctl_reactions
 from sessions import Sessions, VerbError  # noqa: E402
 from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
@@ -182,6 +182,7 @@ def test_tuple_spawn_stages_token_and_records_issuance(tmp_path: Path) -> None:
             machine=machine,
             token_telemetry=telemetry,
         )
+        attach_spawnctl_reactions(ctl)
 
         from tmux_transport import _ACTIVE_LAUNCH_TMUX
 
@@ -229,6 +230,7 @@ def test_fresh_tuple_spawn_enrolls_only_its_staged_token() -> None:
                 ),
                 token_telemetry=telemetry,
             )
+            attach_spawnctl_reactions(ctl)
             intents: list[dict] = []
             record_intent = store.record_spawn_intent
 

@@ -28,7 +28,7 @@ class Repo:
             for path in item["files"]:
                 self.write(path + "/test_placeholder.py" if path.endswith("/tests") else path)
         for path in (V2 + "provider_account_native.py", V2 + "satellite.py", V2 + "event_push.py",
-                     V2 + "deploy/deploy.py", "renderer/view.js", "README.md", "package-lock.json"):
+                     "renderer/view.js", "README.md", "package-lock.json"):
             self.write(path)
         self.base = self.commit()
 
@@ -81,7 +81,6 @@ def ids(report):
     (V2 + "provider_account_native.py", {"provider_startup"}),
     (V2 + "satellite.py", {"satellite_transition", "client_wire_render"}),
     (V2 + "event_push.py", {"satellite_transition", "client_wire_render"}),
-    (V2 + "deploy/deploy.py", {"deploy_invocation"}),
     ("pentacle-chat-core/src/state.ts", {"client_wire_render"}),
     (V2 + "tests/test_provider_account_native.py", {"provider_startup"}),
 ])
@@ -188,7 +187,7 @@ def test_multiple_external_inputs_union_and_determinism(repo):
 def test_actual_baseline_older_than_one_commit(repo):
     repo.write(V2 + "provider_account_native.py", "provider\n")
     previous = repo.commit()
-    repo.write(V2 + "deploy/deploy.py", "deploy\n")
+    repo.write(V2 + "deploy/plain_release.sh", "deploy\n")
     repo.commit()
     assert ids(repo.run()) == {"provider_startup", "deploy_invocation"}
     assert ids(repo.run(base=previous)) == {"deploy_invocation"}

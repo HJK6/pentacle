@@ -45,62 +45,18 @@ The vendored core corresponds to public `HJK6/pentacle-chat-core` commit `add42a
 
 Machine identities come from configuration, never a built-in fleet. The CLI uses `AGENT_ORCH_HOST_ID`, then `local_host_id` in its user config, then a sanitized local hostname. Daemon launch uses `--local-host` and the configured machine allowlist. Web host identity and browser appearance follow [web configuration](desktop_config.md).
 
-Daemon activation and same-ref restarts use `services/chat-stream-v2/deploy/deploy.py`,
-including when a plist change requires a reload. The default log guard is the
-executing user's `~/Library/Logs/pentacle/chat-streamd-v2`; use `--log-guard-dir`
-for another layout. A missing directory refuses activation; volume-root overrides
-must be mounted. The deployer does not create a missing guard directory.
-
-Before activation, verify that the release checkout matches the running artifact
-and record its SHA/PID. The deploy transaction stamps that checkout SHA as
-`prior_sha` before either kickstart or plist reload; `--rollback` selects the
-previously stamped `prior_sha`. Post-activation failures retain the applied stamp
-and require inspection before retrying. Direct daemon `launchctl` restarts bypass
-this contract and are not a sanctioned release path. Land source through the
-[protected PR route](repo_workflow.md#landing-on-main), then use the gated deploy
-entrypoint in the coordinated runtime window. `tools/merge_gate.py promote` is
-retired and refuses before any external command; merging a PR does not deploy. Focused coverage is in
-`services/chat-stream-v2/tests/test_deploy_log_guard.py`; the local release gate is
+Daemon releases use `plain_release.sh`, or `helper_release.py` when account helper
+code moves; see [Plain daemon release](plain_daemon_release.md). Direct daemon
+`launchctl` restarts are not a sanctioned release path. Land source through the
+[protected PR route](repo_workflow.md#landing-on-main) first. `tools/merge_gate.py
+promote` is retired and refuses before any external command; merging a PR does not
+deploy. The local release gate is
 `python services/chat-stream-v2/tools/run_gate.py merge`.
 
 Smoke account selection uses the [named-account declarations](provider_accounts.md#controls).
-An optional coordinated intent `smoke_accounts` array is sealed with the transaction
-and applies to both forward and rollback checks. Preparation refuses a prior or target
-runner that cannot honor it. Ordinary full-matrix activation accepts repeatable
-`--account` declarations; it cannot override a sealed coordinated intent.
-Omitted maps preserve legacy defaults. A new forward ordinary deployment does
-not inherit a prior stamped map; repeat explicit declarations when needed.
-Rollback uses the map recorded in its stamp. The retired 12-hourly smoke job is
-not installed by deployment. Nightly checks use the deployed release and its
-stamped account selection.
 
-Coordinated prepare qualifies a prior through its own sealed receipt, or through
-its own forward fleet smoke when a plain deployment inherited an ancestor receipt
-pointer backed by a genuine seal and a matching nested `prior_qualification`
-pointer. A stripped seal on the prior's own receipt and a coordinated-rollback
-stamp still refuse qualification.
-
-FD is the release owner for the deploy gate-evidence choice. When a fresh,
-accepted local v2-merge receipt names the exact public candidate SHA, clean
-source before and after, and passing unit and smoke tiers, FD may pass
-`--gate-evidence /path/to/public-release-merge-gate.json` to `deploy.py`
-instead of rerunning the inline merge gate. As with the
-[satellite pin step](../services/chat-stream-v2/deploy/satellite/README.md#serialized-deploy-window-pin-step),
-generate evidence on the actual public candidate; never relabel private-candidate
-evidence. FD must prove the candidate artifact/source, tested harness, executable
-interpreter/toolchain, environment/configuration, and tested path/cell scope are
-unchanged using the release packet and actual readbacks. A matching SHA label or
-successful CI alone is insufficient. If any input is unknown or changed, omit
-`--gate-evidence` and run the inline gate in the authorized serialized window.
-The inline gate runs with four unit workers and the qualified `v2-merge` tier
-bounds in `scripts/gate-env.json`; a `V2_UNIT_TIMEOUT_S` or `V2_SMOKE_TIMEOUT_S` set in the
-`deploy.py` environment replaces that bound and must be a finite positive number.
-Reusing evidence grants no restart authority and preserves the deploy transaction,
-rollback, and runtime readback requirements above.
-
-A forward daemon deploy may optionally take `--read-timing-receipt` from
-`services/chat-stream-v2/tools/read_timing.py`, run on a clean checkout of the
-exact candidate; see
+`services/chat-stream-v2/tools/read_timing.py` is an optional manual spot check,
+run on a clean checkout of the exact candidate; see
 [Read-timing receipt](../services/chat-stream-v2/deploy/daemon/README.md#read-timing-receipt).
 
 Release notes are the root `CHANGELOG.md`. A PR with a user-visible change adds

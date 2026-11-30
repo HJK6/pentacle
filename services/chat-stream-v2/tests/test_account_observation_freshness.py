@@ -10,6 +10,7 @@ import uuid
 
 import pytest
 
+from _shared.tmux_belt import belt, carry_belt
 import provider_account_native as native
 import provider_account_host as host_module
 from provider_account_host import NativeHost
@@ -177,10 +178,11 @@ finally:
     f.host.config['claude_usage_command']=[sys.executable,str(script)]
     def timeout_run(argv,**kwargs):
         assert kwargs.pop('timeout')==70
+        assert belt() and kwargs['env']['TMUX_TMPDIR']==belt(),'usage child left the tmux belt'
         return native.native_run(argv,timeout=1,**kwargs)
     f.host.run=timeout_run
     try:
-        with pytest.raises(AccountError):NativeHost._claude_usage(f.host,f.account,{'PATH':__import__('os').environ['PATH']})
+        with pytest.raises(AccountError):NativeHost._claude_usage(f.host,f.account,carry_belt({'PATH':__import__('os').environ['PATH']}))
         assert done.exists(),'adapter finally was bypassed by unconditional SIGKILL'
         assert subprocess.run(['tmux','-L',socket,'has-session'],capture_output=True).returncode!=0
     finally:subprocess.run(['tmux','-L',socket,'kill-server'],capture_output=True)

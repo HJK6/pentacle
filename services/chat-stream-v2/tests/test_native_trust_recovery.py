@@ -8,7 +8,7 @@ import time
 import pytest
 import spawnctl as spawnctl_mod
 from sessions import Sessions
-from main import assemble_sessions
+from main import assemble_sessions, attach_spawnctl_reactions
 from spawnctl import SpawnCtl
 from store import Store
 from submission_events import EventProof
@@ -104,6 +104,7 @@ def test_disconnected_native_failure_notifies_parent_durably(monkeypatch, caplog
             class Proof:
                 async def wait_for_initial_user_event(self,sid,**kw): return EventProof('pending',sid,0,reason='timeout')
             ctl=SpawnCtl(store,sessions,tmux=tmux,submission_proof=Proof())
+            attach_spawnctl_reactions(ctl)
             ctl._resolve_launch=_resolved_native_codex
             await sessions.open(HOST,'parent',objective='Receive child failure')
             task=asyncio.create_task(ctl.spawn({'schema':'SpawnRequestV2','provider':'codex','model':'gpt-6.2-sol',

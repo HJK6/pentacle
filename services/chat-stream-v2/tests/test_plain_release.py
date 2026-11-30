@@ -219,7 +219,7 @@ def test_missing_configuration_refuses_before_any_change(rig, setting):
     ("unreadable", "runtime checkout unreadable"), ("dirty", "checkout is not clean"),
     ("prior", "different full sha"), ("absent", "target not in origin"),
     ("only_local", "not contained in an origin ref"), ("diverged", "not an ancestor"),
-    ("changed_requirements", "requirements changed"), ("no_pid", "no running daemon pid"),
+    ("changed_requirements", "requirements changed"),
     ("wrong_serving", "not serving the checked-out commit"), ("fetch", "fetch failed"),
 ])
 def test_refusals_do_not_check_out_or_restart(rig, case, reason):
@@ -229,8 +229,6 @@ def test_refusals_do_not_check_out_or_restart(rig, case, reason):
         env[PREFIX + "RUNTIME_CHECKOUT"] = str(rt / "missing")
     elif case == "dirty":
         (rt / "version").write_text("unsaved")
-    elif case == "no_pid":
-        change(state, pid=None)
     elif case == "wrong_serving":
         change(state, serving=target)
     elif case == "fetch":
@@ -252,6 +250,46 @@ def test_plain_dry_run_then_release(rig):
     observed = json.loads(state.read_text())
     assert observed["restarts"] == [shas["target"]]
     assert observed["pid"] == 101 and observed["serving"] == shas["target"]
+
+
+@pytest.mark.parametrize(("loaded", "mode", "code", "outcome"), [
+    (True, "normal", 0, "PUT BACK"), (False, "normal", 0, "PUT BACK"), (False, "failure", 5, "NEEDS A HUMAN"),
+])
+def test_no_running_pid_puts_back_the_named_commit(rig, loaded, mode, code, outcome):
+    env, rt, state, shas = rig
+    git(rt, "checkout", "-q", "--detach", shas["target"])
+    change(state, pid=None, serving=None, loaded=loaded, mode=mode)
+    dry = invoke(env, shas["prior"], "--dry-run")
+    assert dry.returncode == 0 and "DRY RUN" in dry.stdout, dry
+    assert git(rt, "rev-parse", "HEAD") == shas["target"] and "calls" not in json.loads(state.read_text())
+    result = invoke(env, shas["prior"])
+    assert result.returncode == code and outcome in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    observed = json.loads(state.read_text())
+    assert observed["calls"][0][0] == ("kickstart" if loaded else "bootstrap")
+    assert observed["restarts"] == [shas["prior"]] and (observed["serving"] == shas["prior"]) == (code == 0)
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("absent", "target not in the runtime checkout"), ("forward", "start the daemon, then release"),
+    ("changed_requirements", "requirements changed"), ("helper", "not serving the checked-out commit"),
+])
+def test_no_running_pid_refusals_do_not_check_out_or_start(rig, tmp_path, case, reason):
+    env, rt, state, shas = rig
+    target = {"absent": SHA_UNAVAILABLE, "forward": shas["target"]}.get(case, shas["prior"])
+    if case == "changed_requirements":
+        git(rt, "checkout", "-q", "--detach", shas["changed_requirements"])
+    elif case == "helper":
+        # The helper wrapper never takes the put-back branch.
+        git(rt, "checkout", "-q", "--detach", shas["target"])
+        env[PREFIX + "PUTBACK_WORK"] = str(tmp_path / "work")
+    head = git(rt, "rev-parse", "HEAD")
+    change(state, pid=None, serving=None)
+    result = invoke(env, target)
+    assert result.returncode == 2 and "REFUSED" in result.stdout and reason in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == head
+    observed = json.loads(state.read_text())
+    assert "calls" not in observed and not observed["restarts"]
 
 
 @pytest.mark.parametrize(("mode", "code", "outcome"), [
@@ -675,7 +713,12 @@ def wait_for_call(state, call, proc):
     import time
 
     deadline = time.monotonic() + 15
-    while call not in json.loads(state.read_text()).get("calls", []):
+    while True:
+        try:  # a stub may be mid-rewrite: an empty or partial file means "not yet"
+            if call in json.loads(state.read_text()).get("calls", []):
+                return
+        except json.JSONDecodeError:
+            pass
         assert time.monotonic() < deadline and proc.poll() is None
         time.sleep(0.05)
 

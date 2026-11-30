@@ -60,7 +60,6 @@ from _shared.asset_schema import hosted_dashboard_policy
 from _shared.report_payload_v1 import is_advisor_rule_report
 from comms import ATTACHMENT_MAX_BYTES, AttachmentValidationError, _INGRESS_ROUTE, validate_send_attachments
 from tmux_transport import sanitize_injectable
-from error_adapters import ErrorFact
 from ingest import BROADCAST_FAILED
 import store_lifecycle_authority as lifecycle_authority
 from loop_watchdog import RequestTiming, request_timing
@@ -458,6 +457,26 @@ class _RequestCredit:
 
 Handler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
+
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class ServerHooks:
+    """Facts the server just recorded; `main.assemble_server` attaches the
+    reactions. Each runs at its stage with the caller's await and handling."""
+    on_broadcast_failed: Callable[[str], Awaitable[None]] = _ignore_async
+    on_scoped_blob_uploaded: Callable[[str, str], Awaitable[None]] = _ignore_async
+    on_token_checked: Callable[..., None] = _ignore
+    on_spawn_unfrozen: Callable[[], Awaitable[None]] = _ignore_async
+    on_assistant_rebound: Callable[[Any], None] = _ignore
+
+
 # Each client has a bounded broadcast queue drained by one writer task. Overflow
 # coalesces full state; append-only chat events on a stuck client disconnect it.
 CLIENT_SEND_QUEUE_MAX = int(os.environ.get("PENTACLE_CLIENT_SEND_QUEUE_MAX", "256"))
@@ -849,6 +868,7 @@ class Server:
         #: through it (spec: the connection is an upload's one owning path).
         self.blobs: Any = None
         self.error_alerts: Any = None
+        self.hooks = ServerHooks()
         #: Monotonic time of the last broadcast-failure close, daemon-wide.
         self._broadcast_failure_closed_at: float | None = None
         #: Assigned by `main.py` after construction. Its fixed-order cache is
@@ -2327,12 +2347,10 @@ class Server:
                     continue
                 if any(self._frame_for_client(websocket, "chat.event", p) is not None for p in probes):
                     self._drop_slow_consumer(websocket, "broadcast_failed")
-        if self.error_alerts is not None:
-            try:
-                await self.error_alerts.emit(ErrorFact("daemon_runtime.v1", "broadcast_failed",
-                                                       f"{site}:{datetime.now(timezone.utc):%Y-%m-%d}", stage=site))
-            except Exception as exc:  # noqa: BLE001 - a stopping Store must not mask the caller's failure
-                log.error("broadcast failure alert failed streams=%s: %s", ",".join(stream_ids), exc)
+        try:
+            await self.hooks.on_broadcast_failed(site)
+        except Exception as exc:  # noqa: BLE001 - a stopping Store must not mask the caller's failure
+            log.error("broadcast failure alert failed streams=%s: %s", ",".join(stream_ids), exc)
 
     @staticmethod
     async def _close_ws(websocket: Any, code: int, reason: str) -> None:
@@ -2784,9 +2802,7 @@ class Server:
                 and frames[0].get("type") == "upload_blob.ok" and frames[0].get("blob_sha")):
             cred = str(dispatch_msg.get("_auth_context", {}).get("credential_id") or "")
             if cred:
-                await self.store.record_scoped_owner(
-                    kind="blob", key=str(frames[0]["blob_sha"]), credential_id=cred,
-                )
+                await self.hooks.on_scoped_blob_uploaded(str(frames[0]["blob_sha"]), cred)
         if any(frame.get("error_code") == "unsupported_in_v2" for frame in frames):
             # Some lifted handlers reject a supported wire verb with the same
             # capability-gap code instead of falling through the dispatch table.
@@ -3062,20 +3078,12 @@ class Server:
                     self._client_token_hashes[websocket] = token_hash
 
         if reason_code == TOKEN_REASON_VERIFIED:
-            self.token_telemetry.record_verification(
-                reason_code=TOKEN_REASON_VERIFIED,
-                stream_id=owner or claim,
-                operation=operation,
-            )
+            checked = {"reason_code": TOKEN_REASON_VERIFIED, "stream_id": owner or claim}
         else:
             self._client_authenticated_streams.pop(websocket, None)
             self._client_token_hashes.pop(websocket, None)
-            telemetry_stream_id = ""
-            self.token_telemetry.record_verification(
-                reason_code=reason_code or TOKEN_REASON_INTERNAL_ERROR,
-                stream_id=telemetry_stream_id,
-                operation=operation,
-            )
+            checked = {"reason_code": reason_code or TOKEN_REASON_INTERNAL_ERROR, "stream_id": ""}
+        self.hooks.on_token_checked(**checked, operation=operation)
         token_verified = reason_code == TOKEN_REASON_VERIFIED
         context.update(
             {
@@ -4440,8 +4448,7 @@ class Server:
             if any(k in msg for k in ("maintenance_id","expected_maintenance_digest","expected_hold_digest","recover_expired_maintenance")):
                 raise VerbError("provider_cli_maintenance_unavailable","account runtime required")
             receipt = await self.spawnctl.clear_spawn_freeze(host)
-        if self.lane_rulings is not None:
-            await self.lane_rulings.tick()
+        await self.hooks.on_spawn_unfrozen()
         return receipt
 
     async def _on_reparent(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -5701,7 +5708,7 @@ class Server:
             # old pane was dead must now replay to the new binding.  The route
             # worker does not observe a rebind on its own.
             try:
-                composite.wake_route_worker()
+                self.hooks.on_assistant_rebound(composite)
             except Exception:  # noqa: BLE001 - a wake failure must not fail the rebind
                 log.exception("composite route-worker wake failed after rebind stream=%s", composite.config.stream_id)
         return receipt
@@ -6498,7 +6505,8 @@ class Server:
         """
         actor_kind = actor_kind or self.sessions.assistant.manager_kind
         revision = (await self.store.lifecycle_authority_current())["revision"]
-        await self.store.lifecycle_authority_audit(
+        await lifecycle_authority.append_audit(
+            self.store,
             action=f"manager_{action}", actor_kind=actor_kind,
             actor_identity=str(auth.get("stream_id") or "") or None,
             actor_generation=auth.get("session_generation"), target_stream_id=target,

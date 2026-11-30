@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from .test_deploy_script import deploy_mod
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 _SPEC = importlib.util.spec_from_file_location("install_usage_collector", DEPLOY / "install_usage_collector.py")
@@ -86,27 +85,6 @@ def test_merlin_plist_is_pinned_and_600s(params):
     assert plist["StartInterval"] == 600
     assert plist["Label"] == "com.pentacle.usage-state-collector"
     _assert_pinned(plist["EnvironmentVariables"], plist["ProgramArguments"], params)
-
-
-def test_thoth_plist_keeps_300s_and_pins_the_clis(tmp_path):
-    template = DEPLOY / "com.pentacle.usage-state-collector.plist"
-    repo = tmp_path / "release"
-    destination = repo / "services/chat-stream-v2/deploy/com.pentacle.usage-state-collector.plist"
-    destination.parent.mkdir(parents=True)
-    destination.write_bytes(template.read_bytes())
-    rendered = plistlib.loads(deploy_mod._render_v2_usage_collector_plist(repo))
-    assert rendered["StartInterval"] == 300  # AC8: Thoth cadence unchanged
-    env = rendered["EnvironmentVariables"]
-    assert Path(env["PENTACLE_CLAUDE_BIN"]).is_absolute()
-    assert Path(env["PENTACLE_CODEX_BIN"]).is_absolute()
-    # host-b keeps its CLIs under the user home (there is no /opt/homebrew/bin/codex there): a pin
-    # to a path that does not exist fails the probe closed, so the template must bind to the home.
-    home = str(Path.home())
-    assert env["PENTACLE_CLAUDE_BIN"] == f"{home}/.local/bin/claude"
-    assert env["PENTACLE_CODEX_BIN"] == f"{home}/.local/bin/codex"
-    assert env["PENTACLE_USAGE_CLAUDE_OAUTH"] == "0"
-    assert not [key for key in env if any(word in key.upper() for word in ("TOKEN", "SECRET"))]
-    assert Path(rendered["ProgramArguments"][1]).is_relative_to(repo)
 
 
 def test_cadences_are_pinned_across_the_three_templates():
