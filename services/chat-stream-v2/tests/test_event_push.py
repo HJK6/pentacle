@@ -418,12 +418,12 @@ def test_p0_lifecycle_cas_loss_after_admission_drops_without_broadcast() -> None
             assert lifecycle is not None
             original_append = store.append_session_events_lifecycle_cas
 
-            async def _close_after_admission(entries, *, limit):
+            async def _close_after_admission(entries, *, limit, **kwargs):
                 assert await store.mark_closed(
                     "hostc", "v2-codex-current", closed_at="2026-08-13T15:07:00Z",
                     pane_status="pane_dead", expected_generation=lifecycle["generation"],
                 ) is not None
-                return await original_append(entries, limit=limit)
+                return await original_append(entries, limit=limit, **kwargs)
 
             store.append_session_events_lifecycle_cas = _close_after_admission  # type: ignore[method-assign]
             ep, casts, _ = _sink(store)
@@ -514,12 +514,12 @@ def test_codex_lifecycle_cas_race_drops_only_that_entry() -> None:
             assert raced is not None
             original_append = store.append_session_events_lifecycle_cas
 
-            async def _close_raced_after_admission(entries, *, limit):
+            async def _close_raced_after_admission(entries, *, limit, **kwargs):
                 assert await store.mark_closed(
                     "hostc", "v2-codex-raced", closed_at="2026-09-02T12:00:00Z",
                     pane_status="pane_dead", expected_generation=raced["generation"],
                 ) is not None
-                return await original_append(entries, limit=limit)
+                return await original_append(entries, limit=limit, **kwargs)
 
             store.append_session_events_lifecycle_cas = _close_raced_after_admission  # type: ignore[method-assign]
             ep, casts, _ = _sink(store)
@@ -700,7 +700,7 @@ def test_p0_storage_failure_returns_non_success_without_broadcast() -> None:
                 provider="codex", pane_pid="8123",
             )
 
-            async def _storage_failure(_entries, *, limit):
+            async def _storage_failure(_entries, *, limit, **_kwargs):
                 raise OSError(f"forced storage failure at limit={limit}")
 
             store.append_session_events_lifecycle_cas = _storage_failure  # type: ignore[method-assign]

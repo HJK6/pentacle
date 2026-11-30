@@ -144,6 +144,17 @@ async def _batch(site, tmp_path, *, fail="mirror"):
             await asyncio.Event().wait()  # Held until the test cancels the push.
         return await lookup(source_event_id)
     store.assistant_mirror_event_for_source = counted
+    fetch = store.assistant_mirror_event
+    async def fetched(event_id):  # A mirror the append reported is fetched by id.
+        lookups.append(event_id)
+        return await fetch(event_id)
+    store.assistant_mirror_event = fetched
+    if fail in {"lookup", "cancel"}:  # A store that reports no fates: the repair looks the mirrors up by source.
+        append = store.append_session_events_lifecycle_cas
+        async def unreported(entries, **kwargs):
+            kwargs.pop("mirror_fates", None)
+            return await append(entries, **kwargs)
+        store.append_session_events_lifecycle_cas = unreported
     async def failing(frame):
         event = frame.get("event") or {}
         if frame.get("type") == "chat.event" and ((event.get("stream_id") == ASSISTANT) if fail == "mirror"

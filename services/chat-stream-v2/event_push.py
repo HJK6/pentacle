@@ -54,7 +54,8 @@ from typing import Any, Awaitable, Callable, Mapping
 from usage_admission import iso_ms
 from store_usage import is_store_contention
 
-from ingest import _identity_key, broadcast_assistant_mirror, codex_source_pane_pid, report_broadcast_failure, validate_event_payload
+from ingest import (_identity_key, broadcast_assistant_mirror, codex_source_pane_pid, mirror_fates_for,
+                    report_broadcast_failure, validate_event_payload)
 from machine_stats import WIRE_VERSION as STATS_WIRE_VERSION, validate_machine_stats
 from message_envelopes import annotate_message_envelope
 from store import ENTRY_DROPPED
@@ -701,9 +702,10 @@ class EventPush:
         # admitted append.  A close/reopen or pane replacement is that one
         # entry's verdict; a storage fault still rolls the complete batch back
         # before anything can broadcast.
+        fates: list = []
         try:
             sequences = await self.store.append_session_events_lifecycle_cas(
-                entries, limit=self.recent_limit,
+                entries, limit=self.recent_limit, mirror_fates=fates,
             )
         except Exception as exc:  # noqa: BLE001 - fail closed before broadcast
             log.warning("event.push durable batch failed host=%s: %s", host, exc)
@@ -716,14 +718,15 @@ class EventPush:
         # ingesting; reporting it as a drop instead stops just that stream's
         # tail (the behaviour admission drops already established) and lets the
         # host's other streams land.
-        admitted: list[tuple[dict[str, Any], int | None]] = []
-        for entry, seq in zip(entries, sequences):
+        admitted: list[tuple[dict[str, Any], int | None, Any]] = []
+        for entry, seq, fate in zip(entries, sequences, mirror_fates_for(fates, sequences)):
             if seq is ENTRY_DROPPED:
                 drop(entry["stream_id"], "lifecycle_changed")
                 continue
-            admitted.append((entry, seq))
-        entries = [entry for entry, _ in admitted]
-        sequences = [seq for _, seq in admitted]
+            admitted.append((entry, seq, fate))
+        entries = [entry for entry, _, _ in admitted]
+        sequences = [seq for _, seq, _ in admitted]
+        fates = [fate for _, _, fate in admitted]
 
         # A new event that passed the durable lifecycle CAS is genuine session
         # activity. Rejected, pre-admission, lifecycle-raced, and replayed
@@ -769,10 +772,11 @@ class EventPush:
             for entry, seq in zip(entries, sequences)
             if seq is not None
         ]
+        inserted_fates = [fate for fate, seq in zip(fates, sequences) if seq is not None]
         projected_index, mirror_failed = 0, []
         try:
             projected = await self.store.project_session_events(inserted_events)
-            for entry, seq in zip(entries, sequences):
+            for entry, seq, fate in zip(entries, sequences, fates):
                 if seq is not None:
                     if self.sessions is not None:
                         lifecycle = entry["lifecycle"]
@@ -785,12 +789,12 @@ class EventPush:
                         "event": projected[projected_index],
                     })
                     await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
-                                                     failed=mirror_failed)
+                                                     failed=mirror_failed, fate=fate)
                     projected_index += 1
         except Exception as exc:  # noqa: BLE001 - never acknowledge a failed push
             log.warning("event.push broadcast failed host=%s: %s", host, exc)
             await report_broadcast_failure(self.broadcast, inserted_events[projected_index:] + mirror_failed, "event_push",
-                                           self.store)
+                                           self.store, inserted_fates[projected_index:] + [None] * len(mirror_failed))
             return err("ingest_failed")
         await self.hooks.on_batch_broadcast(list(snapshots))
         inserted = sum(seq is not None for seq in sequences)
