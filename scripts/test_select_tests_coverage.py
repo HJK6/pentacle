@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from select_tests import check_coverage
+from select_tests import _collect_coverage, check_coverage
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +22,30 @@ NODE_DUP = 'test/duplicate.test.js::["a b","c"]'
 NODE_DOUBLE_LOSS = "test/duplicate.test.js::both"
 DAEMON_QUARANTINE = "daemon::tests/test_sentinel.py::test_quarantine[a]"
 DAEMON_RENAME = "daemon::tests/test_old.py::test_rename"
+
+
+def test_coverage_npm_setup_keeps_owned_tmux_path(tmp_path, monkeypatch):
+    root = tmp_path / "coverage"
+    socket_root = tmp_path / "socket"
+    socket_root.mkdir()
+    monkeypatch.setenv("TMUX_TMPDIR", str(socket_root))
+    seen = []
+    real_popen = subprocess.Popen
+
+    def popen(argv, **kwargs):
+        if argv[:2] == ["git", "clone"]:
+            (root / "scripts").mkdir(parents=True)
+            shutil.copyfile(ROOT / "scripts/gate-env.json", root / "scripts/gate-env.json")
+            (root / "package-lock.json").write_text("{}")
+        if argv == ["npm", "ci"]:
+            seen.append(kwargs["env"].get("TMUX_TMPDIR"))
+            raise OSError("end after observing npm environment")
+        return real_popen([sys.executable, "-c", "pass"], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    _collect_coverage(tmp_path, "fixture", root, sys.executable, lambda: 30,
+                      historical=False, errors=[], suites={"npm"})
+    assert seen == [str(socket_root)]
 
 
 class Repo:

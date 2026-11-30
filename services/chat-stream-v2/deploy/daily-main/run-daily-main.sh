@@ -61,7 +61,8 @@ if [[ ${1:-} == --execute ]]; then
     SHA=$(git -C "$GATE_PEER_TOOL_CHECKOUT" rev-parse origin/main) || exit 70
     git -C "$GATE_PEER_TOOL_CHECKOUT" bundle create -q "$RUN/main.bundle" origin/main~1..origin/main || exit 70
     print reason=peer_unavailable > "$RUN/launch" || exit 70
-    GATE_PEER_TOOL_CHECKOUT=$GATE_PEER_TOOL_CHECKOUT "$HOME/.config/pentacle-stream/gate-peer" "$RUNNER" merge "$RUN/main.bundle" "$SHA" "$RUN"
+    env -u TMUX GATE_PEER_TOOL_CHECKOUT="$GATE_PEER_TOOL_CHECKOUT" GATE_PEER_DEADLINE_SECONDS=10800 \
+      "$HOME/.config/pentacle-stream/gate-peer" "$RUNNER" merge "$RUN/main.bundle" "$SHA" "$RUN"
     rc=$?
     if [[ -s $RUN/v2-merge-evidence.json ]]; then
       print "source=$SHA comparison=$SHA profile=merge" > "$RUN/launch" || exit 70

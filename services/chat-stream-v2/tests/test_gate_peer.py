@@ -1,6 +1,7 @@
 """Exercise bundle admission and the peer's real lock through a fake SSH transport."""
 import importlib.util
 import io
+import json
 import os
 import shlex
 import subprocess
@@ -37,7 +38,8 @@ def candidate(tmp_path, monkeypatch):
 def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False):
     def command(_target, remote, **_kwargs):
         parts = shlex.split(remote)
-        code = parts[2].replace('Path("/tmp")', f'Path({str(tmp_path)!r})')
+        python = parts.index("-c") - 1
+        code = parts[python + 2].replace('Path("/tmp")', f'Path({str(tmp_path)!r})')
         code = code.replace('dir="/tmp"', f'dir={str(tmp_path)!r}')
         if takeover:
             code = code.replace('(lock / "owner").write_text(run_id)',
@@ -45,7 +47,7 @@ def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False):
         if mismatch:
             code = code.replace('path = (repo / selected).resolve()',
                                 'commit = "0" * 40\n            path = (repo / selected).resolve()')
-        return [sys.executable, "-c", code, *parts[3:]]
+        return [*parts[:python], sys.executable, "-c", code, *parts[python + 3:]]
 
     monkeypatch.setattr(peer.machines, "ssh_command", command)
 
@@ -225,6 +227,8 @@ def build_env(config, profile, target, **kw):
     python.write_text(f'''#!{sys.executable}
 import getpass, json, pathlib, sys
 assert sys.argv[1].endswith("tools/run_gate.py") and sys.argv[2:5] == ["merge", "--unit-workers", "2"]
+assert "--peer-unit" in sys.argv
+assert sys.argv[sys.argv.index("--deadline-seconds") + 1] == "10800"
 evidence = pathlib.Path(sys.argv[sys.argv.index("--evidence-dir") + 1])
 (evidence / "v2-merge-evidence.json").write_text(json.dumps({{"sha": {sha!r}, "passed": {passed!r}}}))
 for name in ("unit.junit.xml", "unit-advisory.junit.xml", "smoke.log", "daemon_contract.log"):
@@ -240,10 +244,18 @@ sys.exit(0 if {passed!r} else 1)
     candidate[candidate.index("--commit") + 1] = sha
     candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
     fake_ssh(monkeypatch, tmp_path)
-    assert peer.main(candidate) == (0 if passed else 1)
+    monkeypatch.setenv("TMUX", "ambient")
+    monkeypatch.setenv("FIXTURE_PEER_ENV", "private fixture value")
+    assert peer.main([*candidate, "--deadline-seconds", "10800"]) == (0 if passed else 1)
     assert ("merge PASS" in capsys.readouterr().out) == passed
     assert 11400 in timeouts
     evidence = tmp_path / "evidence"
-    assert sorted(p.name for p in evidence.iterdir()) == ["daemon_contract.log", "runner.log", "smoke.log",
+    env_receipt = (evidence / "peer-env.json").read_text()
+    env_names = json.loads(env_receipt)
+    assert "TMUX" not in env_names["remote_python"]
+    assert "FIXTURE_PEER_ENV" in env_names["remote_python"]
+    assert "FIXTURE_PEER_ENV" not in env_names["runner"]
+    assert "private fixture value" not in env_receipt
+    assert sorted(p.name for p in evidence.iterdir()) == ["daemon_contract.log", "peer-env.json", "runner.log", "smoke.log",
         "unit-advisory.junit.xml", "unit.junit.xml", "v2-merge-evidence.json"]
     assert (evidence / "unit.junit.xml").read_text() == "user=[redacted]"

@@ -424,14 +424,17 @@ def test_daily_launcher_classifies_peer_runner_by_returned_evidence(tmp_path, ev
     peer = tmp_path / ".config/pentacle-stream/gate-peer"
     peer.parent.mkdir(parents=True)
     write = "" if evidence is None else f"echo {shlex.quote(json.dumps(evidence))} > \"$5/v2-merge-evidence.json\"\n"
-    peer.write_text(f'#!/bin/sh\n[ "$1 $2 $4" = "peer-1 merge abc123" ] && [ -e "$3" ] || exit 99\n{write}exit {peer_rc}\n')
+    peer.write_text(f'#!/bin/sh\n[ "$1 $2 $4" = "fixture-peer merge abc123" ] && [ -e "$3" ] || exit 99\n'
+                    f'[ -z "${{TMUX+x}}" ] && [ "$GATE_PEER_DEADLINE_SECONDS" = 10800 ] || exit 98\n'
+                    f'touch "$5/peer-invoked"\n{write}exit {peer_rc}\n')
     for stub in (git, peer):
         stub.chmod(0o755)
     config = tmp_path / "config.zsh"
-    config.write_text('CHECKOUT="$HOME"\nREPOSITORY=unused\nRUNNER=peer-1\nGATE_PEER_TOOL_CHECKOUT="$HOME"\n')
+    config.write_text('CHECKOUT="$HOME"\nREPOSITORY=unused\nRUNNER=fixture-peer\nGATE_PEER_TOOL_CHECKOUT="$HOME"\n')
     run = tmp_path / "run"
     run.mkdir()
     result = subprocess.run(["zsh", str(launcher), "--execute", str(run)], text=True, capture_output=True, timeout=10,
-                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config)})
+                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config), "TMUX": "ambient"})
     assert result.returncode == expected_rc, result.stderr
     assert (run / "launch").read_text().strip() == launch
+    assert (run / "peer-invoked").is_file()

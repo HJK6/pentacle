@@ -111,3 +111,22 @@ def test_blocking_tiers_finish_before_frozen_advisory(tmp_path, monkeypatch):
                                      '--basetemp', str(tmp_path/'base'), '--timeout-seconds', '10'])
     assert run_gate.main() == 0
     assert seen == ['unit', 'advisory']
+
+
+def test_advisory_removes_peer_excluded_paths_before_pytest(tmp_path, monkeypatch):
+    excluded = 'tests/test_hosted_only.py'
+    allowed = 'tests/test_portable.py::test_case'
+    (tmp_path / 'unit.quarantine.json').write_text(json.dumps({
+        'complete': True, 'quarantined': [excluded + '::test_case', allowed],
+    }))
+    calls = []
+
+    def capture(command, **kwargs):
+        calls.append(command)
+        return 0, False
+
+    monkeypatch.setattr(run_gate, '_run_process', capture)
+    result = {'tier': 'unit', 'passed': True, 'excluded': [excluded]}
+    run_gate._run_advisory(result, tmp_path, tmp_path / 'temp', tmp_path / 'owner', 10)
+    assert len(calls) == 1
+    assert calls[0][3:calls[0].index('-m', 3)] == [allowed]

@@ -129,7 +129,7 @@ def _collect_coverage(repo, revision, root, python, remaining, *, historical, er
     home.mkdir()
     temp.mkdir()
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "npm_config_offline",
-                                           "V2_GATE_OWNER_MANIFEST") if key in os.environ}
+                                           "TMUX_TMPDIR", "V2_GATE_OWNER_MANIFEST") if key in os.environ}
     env.update(HOME=str(home), TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp),
                PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,

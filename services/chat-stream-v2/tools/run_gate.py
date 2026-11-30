@@ -36,6 +36,10 @@ SERVICE_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SERVICE_DIR.parents[1]
 PRE_FLIGHT = SERVICE_DIR / "tools" / "gate_preflight.sh"
 UNIT_SEPARATE_MARKERS = ("repin_exhaustive",)
+PEER_UNIT_EXCLUSIONS = tuple(f"tests/test_{name}.py" for name in (
+    "close_ladder", "managed_logs", "boot_awaiter_readiness", "assistant_prose_mirror",
+    "codex_capacity_native_journey", "fd_close_visible_socket",
+))
 DEFAULT_TIMEOUTS = {"contract": 300.0, "unit": 18000.0, "smoke": 600.0, "soak": 7200.0}
 MERGE_TIERS = ("contract", "unit", "smoke")
 MERGE_BASE_TIMEOUT_S = 20.0
@@ -298,7 +302,7 @@ def _classify(*, code: int, timed_out: bool, terminated: bool, counts: dict[str,
 
 def _run_tier(tier: str, evidence: Path, timeout: float, *, basetemp: Path, manifest: Path, unit_workers: int = 1,
               shard_index: int | None = None, shard_count: int | None = None,
-              selection: list[str] | None = None) -> dict[str, Any]:
+              selection: list[str] | None = None, excluded: tuple[str, ...] = ()) -> dict[str, Any]:
     started = time.monotonic()
     if "TMUX" in os.environ:
         return _result(tier, code=2, passed=False, reason="ambient_tmux")
@@ -322,10 +326,14 @@ def _run_tier(tier: str, evidence: Path, timeout: float, *, basetemp: Path, mani
             soak = _effective_soak_parameters(env)
         except ValueError as exc:
             return _result(tier, code=2, passed=False, reason="invalid_soak_tier", junit=junit, log=log, soak={"error": str(exc)})
+    if tier == "unit" and excluded and selection is not None:
+        selection = [node for node in selection if node.split("::", 1)[0] not in excluded]
+    exclusion_evidence = {"excluded": list(excluded)} if excluded else {}
     if tier == "unit" and selection == []:
         print("[v2-gate] unit: empty selection, not run")
-        return _result(tier, code=0, passed=True, reason=None)
+        return _result(tier, code=0, passed=True, reason=None, **exclusion_evidence)
     command = _tier_command(tier, junit, basetemp)
+    command.extend(f"--ignore={path}" for path in excluded)
     if tier == "unit" and selection is not None:
         command[3:4] = selection
     if tier != "contract":
@@ -361,6 +369,7 @@ def _run_tier(tier: str, evidence: Path, timeout: float, *, basetemp: Path, mani
     result = _result(tier, code=code, passed=reason is None, reason=reason, command=command, timed_out=timed_out, junit=junit, log=log, counts=counts, soak=soak,
                      bound_s=timeout, subprocess_returncode=facts.get("subprocess_returncode"), termination=facts.get("termination"), output=facts.get("output"), progress=progress)
     result["secondary_outcomes"] = secondary
+    result.update(exclusion_evidence)
     return result
 
 
@@ -376,6 +385,8 @@ def _run_advisory(result: dict[str, Any], evidence: Path, basetemp: Path, manife
         tests = state['quarantined']
         if state.get('complete') is not True or not isinstance(tests, list):
             raise ValueError('quarantine collection incomplete')
+        excluded = result.get('excluded', ())
+        tests = [node for node in tests if node.split('::', 1)[0] not in excluded]
         if not tests:
             result['advisory'] = {'status': 'empty'}
             return
@@ -528,6 +539,7 @@ def main() -> int:
     parser.add_argument("--timeout-seconds", type=float)
     parser.add_argument("--unit-workers", type=int, help="fixed contract and unit workers; 1 keeps serial execution")
     parser.add_argument("--changed-tests", action="store_true", help="select unit tests affected by the stack against origin/main")
+    parser.add_argument("--peer-unit", action="store_true", help="exclude hosted-only files from the peer unit tier")
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--deadline-seconds", type=_positive_finite,
@@ -664,6 +676,8 @@ def main() -> int:
                     options = {"selection": unit_selection} if unit_selection is not None else {}
                     if args.shard_index is not None:
                         options.update(shard_index=args.shard_index, shard_count=args.shard_count)
+                    if args.peer_unit and tier == "unit":
+                        options["excluded"] = PEER_UNIT_EXCLUSIONS
                     results.append(_run_tier(tier, evidence, limit, basetemp=basetemp, manifest=manifest,
                                              unit_workers=args.unit_workers, **options))
                     if tier == "contract" and not results[-1]["passed"]:

@@ -44,13 +44,14 @@ def closed_env(scratch, venv, tier="contract", tool_bin=None):
 REMOTE = r'''
 import getpass
 import io
+import json
 import socket
 import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
 sys.dont_write_bytecode = True
-venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin = sys.argv[1:]
+venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin, deadline = sys.argv[1:]
 if tool_bin:
     relative = Path(tool_bin)
     home = Path.home().resolve()
@@ -84,6 +85,10 @@ try:
         runner = repo / "services/chat-stream-v2/tools/run_gate.py"
         cmd = [str(Path(venv) / "bin/python"), str(runner), tier, "--unit-workers", workers,
                "--evidence-dir", str(scratch / "evidence"), "--basetemp", str(scratch / "tmp/gate")]
+        if tier in {"unit", "merge"}:
+            cmd.append("--peer-unit")
+        if deadline:
+            cmd += ["--deadline-seconds", deadline]
         if tier == "file":
             path = (repo / selected).resolve()
             if not path.is_file() or not path.is_relative_to((repo / "services/chat-stream-v2/tests").resolve()):
@@ -92,13 +97,15 @@ try:
                 raise ValueError("checkout commit mismatch")
             cmd = [str(Path(venv) / "bin/python"), "-m", "pytest", str(path), "-q", "-p", "no:cacheprovider",
                    "--junitxml", str(scratch / "evidence/file-junit.xml")]
+        env = closed_env(scratch, Path(venv), tier, tool_bin)
+        (scratch / "evidence/peer-env.json").write_text(json.dumps({"remote_python": sorted(os.environ), "runner": sorted(env)}))
         result = subprocess.run(cmd, cwd=repo / "services/chat-stream-v2" if tier == "file" else repo,
-                                env=closed_env(scratch, Path(venv), tier, tool_bin), capture_output=True,
+                                env=env, capture_output=True,
                                 timeout=900 if tier == "file" else None, umask=0o022)  # same as run_gate.py
         (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
             for path in (scratch / "evidence").iterdir():
-                if path.name not in ("v2-" + tier + "-evidence.json", "runner.log") and not (
+                if path.name not in ("v2-" + tier + "-evidence.json", "runner.log", "peer-env.json") and not (
                     tier == "file" and (path.name == "file-junit.xml" or path.suffix == ".json")
                 ) and not (tier == "merge" and path.name.endswith((".junit.xml", ".log"))):
                     continue
@@ -128,11 +135,14 @@ def main(argv=None):
     for name in ("peer", "bundle", "commit", "venv"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--tier", choices=("unit", "contract", "file", "merge"), required=True)
+    parser.add_argument("--deadline-seconds", type=int, help="peer merge gate deadline in seconds")
     parser.add_argument("--path")
     parser.add_argument("--tool-bin", help="peer-home-relative tool directory")
     parser.add_argument("--evidence-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args(argv)
+    if args.deadline_seconds is not None and (args.tier != "merge" or args.deadline_seconds <= 0):
+        parser.error("--deadline-seconds requires a positive integer and --tier merge")
     try:
         if (args.tier == "file") != bool(args.path) or (args.path and
                 not args.path.startswith("services/chat-stream-v2/tests/")):
@@ -147,8 +157,9 @@ def main(argv=None):
         origin = subprocess.check_output(["git", "-C", str(ROOT), "remote", "get-url", "origin"], text=True).strip()
         code = "import os, shutil, sys\nfrom pathlib import Path\n" + inspect.getsource(closed_env) + "\n" + REMOTE
         floor = json.loads((ROOT / "scripts/gate-env.json").read_text())["min_free_mb"]
-        command = shlex.join(["python3", "-c", code, args.venv, origin, args.commit, args.tier,
-                              str(args.workers), os.urandom(16).hex(), str(floor), args.path or "", args.tool_bin or ""])
+        command = shlex.join(["env", "-u", "TMUX", "python3", "-c", code, args.venv, origin, args.commit, args.tier,
+                              str(args.workers), os.urandom(16).hex(), str(floor), args.path or "", args.tool_bin or "",
+                              str(args.deadline_seconds) if args.deadline_seconds is not None else ""])
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
                                 input=Path(args.bundle).read_bytes(), capture_output=True,
                                 timeout={"contract": 600, "unit": 18600, "file": 1500, "merge": 11400}[args.tier])
@@ -158,7 +169,7 @@ def main(argv=None):
             with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
                 for item in archive:
                     if item.isfile() and Path(item.name).name == item.name and (
-                        item.name in ("v2-" + args.tier + "-evidence.json", "runner.log") or
+                        item.name in ("v2-" + args.tier + "-evidence.json", "runner.log", "peer-env.json") or
                         (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json"))) or
                         (args.tier == "merge" and item.name.endswith((".junit.xml", ".log")))
                     ):
