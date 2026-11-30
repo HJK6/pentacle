@@ -202,6 +202,36 @@ def test_hourly_line_group_totals(caplog):
     assert line["all_calls"] == {"calls": 12, "execution_ms": 2000.0}
 
 
+FEATURE_GROUPS = (
+    "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items", "external_work",
+    "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
+    "nudge_states", "usage_provenance", "session_lineage", "composite_activity",
+)
+
+
+def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wait(caplog):
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.store")
+    writer = store_call_diag.StoreCallDiag()
+    writer.record("Store.assistant_mirror_event_for_source.locals._op", False, None, 0, 0, 0.125, "ingest.Ingest.append")
+    writer.record("WindowSchedule.run_forever.locals.due", False, None, 0, 0, 0.125, "window_schedule.WindowSchedule.run_forever")
+    writer.record("Store.fetch_session.locals._op", False, None, 0, 0, 0.25, "queued_send_now.QueuedSendNow._tick")
+    writer.record("Store.fetch_session.locals._op", False, None, 0, 0, 0.5, "server.ChatServer.hello")
+    writer.record("next", False, None, 3601, 3601, 3601)
+    [line] = lines(caplog, "store_call_top")
+    assert list(line["feature_groups"]) == list(FEATURE_GROUPS)
+    assert line["feature_groups"]["mirror_lookup"] == line["feature_groups"]["window_schedule"] == {
+        "calls": 1, "execution_ms": 125.0}
+    assert line["feature_total"]["calls"] == 0
+    assert line["feature_ungrouped"] == {"calls": 1, "execution_ms": 250.0}
+
+    feature = store_call_diag.StoreCallDiag(summary_label="store_read_top", flush_send=False, worker="feature")
+    feature.record("first", False, None, 0, 0.25, 0.25)
+    feature.record("second", False, None, 1, 1.5, 1.5)
+    feature.record("next", False, None, 3601, 3601, 3601)
+    [read_line] = lines(caplog, "store_read_top")
+    assert (read_line["worker"], read_line["queue_ms"], read_line["queue_max_ms"]) == ("feature", 750.0, 500.0)
+
+
 @pytest.mark.asyncio
 async def test_snapshot_and_other_notice_reads_are_named_separately(store, caplog, monkeypatch):
     from error_alerts import ErrorAlerts
