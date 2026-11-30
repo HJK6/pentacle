@@ -148,6 +148,84 @@ def test_rotation_forgets_entries():
 
 # -- (b) bound and late promotion -------------------------------------------
 
+@pytest.mark.parametrize("claim_delay", [0.688, 1.0], ids=["688ms-claim", "over-bound-claim"])
+def test_slow_claim_leaves_time_for_queue_proof_after_enter(tmp_path, monkeypatch, claim_delay):
+    async def go():
+        now = 10.0
+        record_at = None
+        monkeypatch.setattr(comms_module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        ingest = bare_ingest(sessions)
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        claim = store.claim_or_coalesce_send
+
+        async def delayed_claim(**kwargs):
+            nonlocal now
+            result = await claim(**kwargs)
+            now += claim_delay
+            return result
+
+        def after_enter(_text):
+            nonlocal now, record_at
+            now += 0.125  # Paste and Enter also take time after the claim.
+            record_at = now + 0.4375
+
+        async def wait_for_record(stream_id, seen, timeout):
+            nonlocal now
+            # Advance only as far as the current proof wait allows.
+            now = min(now + timeout, record_at)
+            if now == record_at:
+                ingest.queue_map.add(stream_id, tmux.pastes[0])
+                return seen + 1
+            return seen
+
+        monkeypatch.setattr(store, "claim_or_coalesce_send", delayed_claim)
+        monkeypatch.setattr(ingest.proof_wake, "wait", wait_for_record)
+        tmux.on_paste = after_enter
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            result = await comms.send(_send(comms, "send-slow-claim", "queued work"))
+            assert result["delivery"] == "landed"
+            assert result["submission_confirmed"] is True
+            assert len(tmux.pastes) == 1 and tmux.enters == 0
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_fast_claim_keeps_the_send_start_proof_deadline(tmp_path, monkeypatch):
+    async def go():
+        now = 10.0
+        monkeypatch.setattr(comms_module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        ingest = bare_ingest(sessions)
+        comms.ingest, comms.queue_map = ingest, ingest.queue_map
+        deadlines = []
+        hint = ingest.hint
+
+        def after_enter(text):
+            nonlocal now
+            now = 10.125
+            ingest.queue_map.add(STREAM, text)
+
+        def record_hint(stream_id, generation, deadline):
+            deadlines.append(deadline)
+            return hint(stream_id, generation, deadline)
+
+        monkeypatch.setattr(ingest, "hint", record_hint)
+        tmux.on_paste = after_enter
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            result = await comms.send(_send(comms, "send-fast-claim", "queued work"))
+            assert result["delivery"] == "landed"
+            assert deadlines == [10.8]
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 def test_no_proof_answers_committed_pending_proof_at_the_bound(tmp_path):
     async def go():
         tmux = SilentTmux()
