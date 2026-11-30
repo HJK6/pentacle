@@ -776,22 +776,61 @@ def _sweep_agent_sender(conn: sqlite3.Connection, row: sqlite3.Row) -> str | Non
     return sender
 
 
+def _sweep_candidate_conn(conn: sqlite3.Connection, target: str, request: str, generation: str,
+                          born: str) -> tuple[sqlite3.Row, dict] | None:
+    """The request's effective row and `_input_proof` when it is pending, has
+    no `landed` row anywhere in its history, and was pasted into this
+    generation and lifecycle; otherwise None."""
+    from receipt_proof import PENDING_DELIVERIES
+
+    row = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
+    if (row is None or row["state"] != "accepted" or row["delivery"] not in PENDING_DELIVERIES
+            or row["reason"] == "front_desk_held"):
+        return None
+    if history_query(conn, "SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                     "AND state='landed' LIMIT 1", (target, request), receipt_stream=target).fetchone():
+        return None
+    proof = json.loads(row["meta_json"]).get("_input_proof") or {}
+    if proof.get("proof_generation") != generation or proof.get("proof_session_created_at") != born:
+        return None
+    return row, proof
+
+
+def _sweep_row_conn(conn: sqlite3.Connection, target: str, request: str, row: sqlite3.Row) -> None:
+    """Append `not_landed` / `seat_closed_unproven` and tell an agent sender once."""
+    from store_routing import _insert_outbound_notice_conn
+    from outbound_notices import ensure_notice_marker
+
+    _insert_send_receipt_row(
+        conn, to_stream_id=target, request_id=request, receipt_id=row["receipt_id"],
+        state="not_landed", optimistic_id=row["optimistic_id"], wire_digest=row["wire_digest"],
+        display_text=row["display_text"], content_kind=row["content_kind"],
+        attachments_json=row["attachments_json"], delivery="not_landed", submission_confirmed=False,
+        reason=SWEPT_REASON, attempts=row["attempts"], created_at=iso_now(),
+        from_stream_id=row["from_stream_id"], actor_stream_id=row["actor_stream_id"],
+        actor_trusted=bool(row["actor_trusted"]), meta_json=row["meta_json"], commit=False)
+    if sender := _sweep_agent_sender(conn, row):
+        notice_id = f"{SWEEP_NOTICE_KIND}:{target}:{request}:{row['receipt_id']}"
+        _insert_outbound_notice_conn(
+            conn, notice_id=notice_id, kind=SWEEP_NOTICE_KIND, dedupe_key=notice_id,
+            recipient_stream_id=sender, tell_id=notice_id, source_stream_id=target,
+            body=ensure_notice_marker(notice_id, SWEEP_NOTICE_TEXT.format(request=request, target=target)))
+
+
 def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name: str, generation: str | None,
-                               evidence: str, *, limit: int | None = None) -> int:
+                               evidence: str, *, limit: int | None = None) -> list[str]:
     """S3 sweep (S2 PR 3), inside the close CAS's writer transaction and only for
     a close with death evidence. Store the evidence, then end the dead
     generation's pasted, unproven sends with `not_landed` / `seat_closed_unproven`
     and tell an agent sender once, in a SAVEPOINT: a sweep error never fails the
     close. Nothing reads the dead seat's transcript afterwards, so the reason
     means unproven; a `landed` row anywhere in a request's history is never
-    touched, and receipt precedence is unchanged. A send whose echo ingest
-    already bound (`_input_proof.proof_event_id`) was read: it gets the
-    existing `late_user_proof` landing instead, since a plain receipt read never
-    reconciles, and no notice."""
-    from receipt_proof import PENDING_DELIVERIES
-    from store_routing import _insert_outbound_notice_conn
-    from outbound_notices import ensure_notice_marker
+    touched, and receipt precedence is unchanged.
 
+    A send whose echo ingest already bound (`_input_proof.proof_event_id`) may
+    have been read, so it is skipped here and returned: after the close commits,
+    `Store.mark_closed` runs the existing `late_user_proof` transition for it,
+    off the writer, then `_sweep_after_proof_conn` sweeps it if still pending."""
     target = f"{host}:{session_name}"
     conn.execute("UPDATE v2_session_generation_history SET death_evidence=? "
                  "WHERE host=? AND session_name=? AND generation=?", (evidence, host, session_name, generation))
@@ -799,9 +838,9 @@ def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name
     born = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
                         (host, session_name)).fetchone()
     if not generation or born is None:
-        return 0
+        return []
     limit = SWEEP_LIMIT if limit is None else limit
-    swept = promoted = 0
+    swept, bound = 0, []
     conn.execute("SAVEPOINT receipt_sweep")
     try:
         requests = [r[0] for r in conn.execute(
@@ -812,45 +851,43 @@ def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name
             log.warning("receipt_sweep_overflow stream=%s generation=%s count=%d", target, generation, total - limit)
             requests = requests[:limit]
         for request in requests:
-            row = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
-            if (row is None or row["state"] != "accepted" or row["delivery"] not in PENDING_DELIVERIES
-                    or row["reason"] == "front_desk_held"):
+            if (candidate := _sweep_candidate_conn(conn, target, request, generation, born[0])) is None:
                 continue
-            if history_query(conn, "SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
-                             "AND state='landed' LIMIT 1", (target, request), receipt_stream=target).fetchone():
+            row, proof = candidate
+            if proof.get("proof_event_id") is not None:
+                bound.append(request)
                 continue
-            proof = json.loads(row["meta_json"]).get("_input_proof") or {}
-            if proof.get("proof_generation") != generation or proof.get("proof_session_created_at") != born[0]:
-                continue
-            read = proof.get("proof_event_id") is not None
-            _insert_send_receipt_row(
-                conn, to_stream_id=target, request_id=request, receipt_id=row["receipt_id"],
-                state="landed" if read else "not_landed", optimistic_id=row["optimistic_id"],
-                wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],
-                attachments_json=row["attachments_json"], delivery="landed" if read else "not_landed",
-                submission_confirmed=read, reason="late_user_proof" if read else SWEPT_REASON,
-                attempts=row["attempts"], created_at=iso_now(),
-                from_stream_id=row["from_stream_id"], actor_stream_id=row["actor_stream_id"],
-                actor_trusted=bool(row["actor_trusted"]), meta_json=row["meta_json"], commit=False)
-            if read:
-                promoted += 1
-                continue
+            _sweep_row_conn(conn, target, request, row)
             swept += 1
-            if sender := _sweep_agent_sender(conn, row):
-                notice_id = f"{SWEEP_NOTICE_KIND}:{target}:{request}:{row['receipt_id']}"
-                _insert_outbound_notice_conn(
-                    conn, notice_id=notice_id, kind=SWEEP_NOTICE_KIND, dedupe_key=notice_id,
-                    recipient_stream_id=sender, tell_id=notice_id, source_stream_id=target,
-                    body=ensure_notice_marker(notice_id, SWEEP_NOTICE_TEXT.format(request=request, target=target)))
     except Exception as exc:  # noqa: BLE001 - the pane is already dead; the close must commit
         conn.execute("ROLLBACK TO receipt_sweep")
         conn.execute("RELEASE receipt_sweep")
         log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
-        return 0
+        return []
     conn.execute("RELEASE receipt_sweep")
-    if swept or promoted:
-        log.info("receipt_sweep stream=%s generation=%s evidence=%s swept=%d promoted=%d",
-                 target, generation, evidence, swept, promoted)
+    if swept or bound:
+        log.info("receipt_sweep stream=%s generation=%s evidence=%s swept=%d bound=%d",
+                 target, generation, evidence, swept, len(bound))
+    return bound
+
+
+def _sweep_after_proof_conn(conn: sqlite3.Connection, target: str, generation: str,
+                            requests: list[str]) -> int:
+    """The sweep's second transaction (S2 PR 3 repair 2): each bound request the
+    existing transition did not promote, and that is still the latest pending
+    row by the same candidate check, is swept with its notice."""
+    host, session_name = target.split(":", 1)
+    born = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
+                        (host, session_name)).fetchone()
+    swept = 0
+    if born is not None:
+        for request in requests:
+            if (candidate := _sweep_candidate_conn(conn, target, request, generation, born[0])) is not None:
+                _sweep_row_conn(conn, target, request, candidate[0])
+                swept += 1
+    conn.commit()
+    if swept:
+        log.info("receipt_sweep_after_proof stream=%s generation=%s swept=%d", target, generation, swept)
     return swept
 
 
@@ -4043,7 +4080,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 disposition="closed", attribution=attribution, reason=reason,
             ))
             if close_kind not in NO_EVIDENCE_CLOSE_KINDS and death_evidence in DEATH_EVIDENCE:
-                _sweep_unproven_sends_conn(conn, host, session_name, expected_generation, death_evidence)
+                bound.extend(_sweep_unproven_sends_conn(conn, host, session_name, expected_generation,
+                                                        death_evidence) or ())
             with conn:
                 lifecycle_watch_conn(conn, time.time())
             conn.commit()
@@ -4052,6 +4090,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone())
 
         stream_id = f"{host}:{session_name}"
+        bound: list[str] = []
         lifecycle_lock = self.routing_integrity_lifecycle_lock(stream_id)
         try:
             async with lifecycle_lock:
@@ -4063,9 +4102,32 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 def transaction(conn: sqlite3.Connection) -> dict[str, Any] | None:
                     with conn:
                         return _op(conn)
-                return await self.submit(transaction)
+                closed = await self.submit(transaction)
         finally:
             self._retire_routing_integrity_lifecycle_lock(stream_id)
+        if bound and expected_generation:
+            # Sends the close's sweep skipped because ingest bound their echo
+            # (S2 PR 3 repair 2): the existing `late_user_proof` transition runs
+            # for each, its guards and off-writer archive scan unchanged, then one
+            # short transaction sweeps what is still pending. A crash in between
+            # leaves them pending on a closed seat.
+            for request in bound:
+                try:
+                    await self.reconcile_send_receipt(stream_id, request, original_generation=expected_generation)
+                except Exception as exc:  # noqa: BLE001 - the recheck below still sweeps it
+                    log.warning("receipt_sweep_proof_failed stream=%s error=%s", stream_id, type(exc).__name__)
+
+            def sweep(conn: sqlite3.Connection) -> int:
+                try:
+                    return _sweep_after_proof_conn(conn, stream_id, expected_generation, bound)
+                except Exception:
+                    conn.rollback()
+                    raise
+            try:
+                await self.submit(sweep)
+            except Exception as exc:  # noqa: BLE001 - the close already committed
+                log.warning("sweep_failed stream=%s error=%s", stream_id, type(exc).__name__)
+        return closed
 
     async def mark_reconciled_dead(
         self,

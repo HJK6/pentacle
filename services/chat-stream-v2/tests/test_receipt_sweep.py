@@ -25,6 +25,8 @@ HOST = "localhost"
 NAME = "s-sweep-target"
 TARGET = f"{HOST}:{NAME}"
 SENDER = f"{HOST}:s-sweep-sender"
+#: The comms journeys' target (`test_send_semantics`).
+TARGET_SEND = "localhost:send-target"
 
 
 class _Tmux:
@@ -462,46 +464,93 @@ def test_a_same_id_resubmit_after_a_same_name_reopen_pastes_once_into_the_new_se
     asyncio.run(go())
 
 
-def test_a_bound_echo_is_promoted_not_swept(tmp_path, monkeypatch):
-    """Review F1: ingest bound the send's echo (`_input_proof.proof_event_id`),
-    so the seat read it. A plain receipt read never reconciles (only a verified
-    original request does), so the sweep applies the existing `late_user_proof`
-    transition instead of `seat_closed_unproven`, and tells no one."""
+async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None):
+    """Sends of one text end `committed_pending_proof`, ingest binds one real
+    USER echo to them, a confirmed-death close follows; return each request's
+    receipt as `send.receipt.get` reads it, and the notices (file store: the
+    existing transition reads only a file-backed store)."""
     import comms as comms_module
+    import test_send_semantics
     from test_send_semantics import FakeTmux, NAME as SEND_NAME, HOST as SEND_HOST, _new_comms
 
     monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
     monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
-
-    async def go():
-        tmux = FakeTmux(submit_on_paste=False)
-        comms, store, sessions = _new_comms(tmux, tmp_path)
-        target = f"{SEND_HOST}:{SEND_NAME}"
-        try:
-            await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready")
-            row = await store.fetch_session(SEND_HOST, SEND_NAME)
-            result = await comms.send({"stream_id": target, "message": "read work", "request_id": "send-bound",
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _path: Store(str(tmp_path / "sessions.db")))
+    tmux = FakeTmux(submit_on_paste=False)
+    comms, store, sessions = _new_comms(tmux, tmp_path)
+    target = f"{SEND_HOST}:{SEND_NAME}"
+    try:
+        await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready")
+        row = await store.fetch_session(SEND_HOST, SEND_NAME)
+        # Stamps are whole seconds; the transition refuses a claim in its birth second.
+        await asyncio.sleep(1.05)
+        for request in requests:
+            result = await comms.send({"stream_id": target, "message": "read work", "request_id": request,
                                        "from_stream_id": SENDER})
             assert result["delivery"] == "committed_pending_proof"
-            echo = {"kind": "USER", "stream_id": target, "provider": "claude", "uuid": "echo-bound",
-                    "text": tmux.pastes[0], "timestamp": "2026-11-30T03:00:00Z"}
-            await store.append_session_event(target, echo, identity="echo-bound", limit=500)
+        echo = {"kind": "USER", "stream_id": target, "provider": "claude", "uuid": "echo-bound",
+                "text": tmux.pastes[0], "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        await store.append_session_event(target, echo, identity="echo-bound", limit=500)
+        for request in requests:
             bound = await store.submit(lambda c: c.execute(
-                "SELECT meta_json FROM v2_send_receipts WHERE request_id='send-bound' "
-                "ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+                "SELECT meta_json FROM v2_send_receipts WHERE request_id=? ORDER BY rowid DESC LIMIT 1",
+                (request,)).fetchone()[0])
             assert json.loads(bound)["_input_proof"]["proof_event_id"]  # bound, still pending
-            await store.mark_closed(SEND_HOST, SEND_NAME, closed_at="2026-11-30T03:01:00Z",
-                                    pane_status="pane_dead", close_kind="session_close",
-                                    expected_generation=row["session_generation"], death_evidence="terminated")
-            server = assemble_server(store=store, sessions=sessions)
+        if between is not None:
+            between(store, target)
+        await store.mark_closed(SEND_HOST, SEND_NAME, closed_at="2026-11-30T03:01:00Z",
+                                pane_status="pane_dead", close_kind="session_close",
+                                expected_generation=row["session_generation"], death_evidence="terminated")
+        server = assemble_server(store=store, sessions=sessions)
+        receipts = {}
+        for request in requests:
             (reply,) = await server._dispatch(json.dumps(
-                {"type": "send.receipt.get", "to_stream_id": target, "request_id": "send-bound"}))
-            (receipt,) = reply["receipts"]
-            assert receipt["delivery"] == "landed" and receipt["reason"] == "late_user_proof", receipt
-            assert receipt["submission_confirmed"] is True
-            assert await _notices(store) == []
-        finally:
-            store.stop()
+                {"type": "send.receipt.get", "to_stream_id": target, "request_id": request}))
+            (receipts[request],) = reply["receipts"]
+        return receipts, await _notices(store)
+    finally:
+        store.stop()
+
+
+def test_a_bound_echo_is_promoted_by_the_existing_transition_after_the_close(tmp_path, monkeypatch):
+    """Review F1 (repair 2, option 2): the close skips a bound-echo row, the
+    existing `late_user_proof` transition runs after the commit, and a row it
+    promotes is not swept and tells no one."""
+    async def go():
+        receipts, notices = await _bound_close_journey(tmp_path, monkeypatch, ["send-bound"])
+        receipt = receipts["send-bound"]
+        assert receipt["delivery"] == "landed" and receipt["reason"] == "late_user_proof", receipt
+        assert receipt["submission_confirmed"] is True
+        assert notices == []
+
+    asyncio.run(go())
+
+
+def test_one_echo_for_two_identical_sends_promotes_neither_and_sweeps_both(tmp_path, monkeypatch):
+    """Review re-read R1: one echo binds every identical pending send; the
+    existing transition refuses (peers == 2), so both are swept with notices."""
+    async def go():
+        receipts, notices = await _bound_close_journey(tmp_path, monkeypatch, ["send-a", "send-b"])
+        assert all(_swept(receipt) for receipt in receipts.values()), receipts
+        keys = sorted(n["dedupe_key"].rsplit(":", 1)[0] for n in notices)
+        assert keys == [f"send_swept:{TARGET_SEND}:send-a", f"send_swept:{TARGET_SEND}:send-b"]
+
+    asyncio.run(go())
+
+
+def test_a_bound_send_promoted_by_another_path_after_the_close_is_not_swept(tmp_path, monkeypatch):
+    """Between the transition and the recheck, a late enqueue promotes the
+    send; the recheck sees `landed` and sweeps nothing."""
+    async def go():
+        def promote_instead(store, target):
+            async def other_path(to_stream_id, request_id, **_kwargs):
+                return await store.promote_send_receipt_queued(to_stream_id, request_id)
+            monkeypatch.setattr(store, "reconcile_send_receipt", other_path)
+
+        receipts, notices = await _bound_close_journey(tmp_path, monkeypatch, ["send-bound"], between=promote_instead)
+        receipt = receipts["send-bound"]
+        assert receipt["delivery"] == "landed" and receipt["reason"] == "provider_queued", receipt
+        assert notices == []
 
     asyncio.run(go())
 
