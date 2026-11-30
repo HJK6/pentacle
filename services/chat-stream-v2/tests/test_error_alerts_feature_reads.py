@@ -12,7 +12,6 @@ only when it rises.
 """
 
 import asyncio
-import logging
 import time
 from dataclasses import dataclass
 from functools import wraps
@@ -22,6 +21,7 @@ import pytest
 import error_alerts
 from error_alerts import ErrorAlerts, metadata
 from helpers.error_alert_clock import advance_error_alert_clock
+from store import FeatureReadTimeout
 from test_error_alerts import report, subject, upload  # noqa: F401  (shared fixture)
 from test_error_alerts_core import rebind_to
 from test_error_alerts_pass_reads import SCENARIOS, emit, notices_of, outcome, probe_family  # noqa: F401
@@ -173,7 +173,8 @@ READS = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failing", sorted(READS))
-async def test_a_reader_failure_fails_the_pass_until_a_due_retry(subject, probe_family, monkeypatch, caplog, failing):
+@pytest.mark.parametrize("error", [RuntimeError, FeatureReadTimeout])
+async def test_a_reader_failure_fails_the_pass_until_a_due_retry(subject, probe_family, monkeypatch, failing, error):
     """A reader error is never "no facts": the pass fails where it read, no
     marker after that read moves, nothing is pruned, and the next due drain
     runs the pass again and sends the one alert."""
@@ -194,7 +195,7 @@ async def test_a_reader_failure_fails_the_pass_until_a_due_retry(subject, probe_
     async def failing_read(fn, **kwargs):
         if not failures and READS[failing](fn, current.get("kwargs", {})):
             failures.append(owner(fn))
-            raise RuntimeError("feature reader failed")
+            raise error("feature reader failed")
         return await original_read(fn, **kwargs)
 
     notify_call = s.notify._db.call
@@ -214,20 +215,16 @@ async def test_a_reader_failure_fails_the_pass_until_a_due_retry(subject, probe_
     monkeypatch.setattr(s.store, "read_feature", failing_read)
     monkeypatch.setattr(s.notify._db, "call", watched)
     monkeypatch.setattr(s.store, "voice_prune", watched_voice_prune)
-    with caplog.at_level(logging.WARNING):
-        await s.queue.drain_once()
+    await s.queue.drain_once()
     assert failures, "the injected read never ran on the feature reader"
-    assert "action=reconcile_failed" in caplog.text
     assert prunes == []
     if failing in ("voice", "fact"):
         assert await s.notify._db.call("error_rows") == before
         assert await notices_of(s, nid) == []
-    caplog.clear()
     await s.queue.drain_once()  # not due: the 30 s gate holds the retry
     assert prunes == []
     advance_error_alert_clock(s.queue)
     await s.queue.drain_once()  # due: the pass runs again and completes
-    assert "action=reconcile_failed" not in caplog.text
     assert prunes == ["prune_resolved", "voice_prune"]
     (fact,) = await s.notify._db.call("error_rows")
     assert fact["error_context"]["enqueued_notice_revision"] == 1

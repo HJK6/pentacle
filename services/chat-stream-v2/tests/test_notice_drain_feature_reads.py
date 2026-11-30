@@ -4,13 +4,15 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
 import store_call_diag
 import store_host_transfer
 from assistant_composite import AssistantComposite
 from front_desk_digest import HELD_KIND
 from outbound_finisher import OutboundFinisher
 from outbound_notices import OutboundNoticeQueue
-from store import Store
+from store import FeatureReadTimeout, Store
 from test_assistant_dispatch_turn_final import Harness
 from test_assistant_prose_mirror import ROOT, _config
 
@@ -22,7 +24,8 @@ class RecordingStore(Store):
 
     def __init__(self, path):
         super().__init__(path)
-        self.jobs, self.locks, self.fail = [], (), False
+        self.jobs, self.locks = [], ()
+        self.read_error, self.fail_read = None, ""
 
     def holding(self):
         routing = [entry.lock for entry in self._routing_lifecycle_locks.values()]
@@ -34,9 +37,10 @@ class RecordingStore(Store):
         return await super().submit(fn, **kwargs)
 
     async def read_feature(self, fn, **kwargs):
-        self.jobs.append(("read", store_call_diag.call_name(fn), self.holding()))
-        if self.fail:
-            raise RuntimeError("fixture reader failure")
+        name = store_call_diag.call_name(fn)
+        self.jobs.append(("read", name, self.holding()))
+        if self.read_error is not None and name.startswith(self.fail_read):
+            raise self.read_error("fixture reader failure")
         return await super().read_feature(fn, **kwargs)
 
     def named(self, kind):
@@ -145,15 +149,44 @@ def test_a_bucket_due_by_time_alone_runs_the_writer(tmp_path):
     run(tmp_path, body)
 
 
-def test_a_reader_error_runs_the_writer(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("error", "target"), [
+    (RuntimeError, ""),
+    (FeatureReadTimeout, "FrontDeskDigest.tick"),
+    (FeatureReadTimeout, "OwedItems.tick"),
+], ids=["reader_error", "digest_timeout", "owed_timeout"])
+def test_a_reader_error_runs_the_writer(tmp_path, monkeypatch, error, target):
     monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_S", "0")
     async def body(h, queue):
         await open_due(h)
         await hold(h, "due-hold")
         h.store.jobs.clear()
-        h.store.fail = True
+        h.store.read_error, h.store.fail_read = error, target
         await queue.drain_once()
         assert h.store.named("read") == list(PASSES)
         assert h.store.named("write") == ["FrontDeskDigest.tick", "OwedItems.tick"]
         assert len(await rows(h, "lane_digest")) == 1 and len(await rows(h, "owed_due")) == 1
+    run(tmp_path, body)
+
+
+def test_finisher_retries_after_a_feature_read_timeout(tmp_path, monkeypatch):
+    async def body(h, queue):
+        await queue.drain_once()
+        key = ("operator:fixture", "pending-operation")
+        await h.store.voice_register_implicit(*key, "voice", ROOT, h.generation)
+        await h.store.voice_mutate(*key, lambda row: row["data"].update(server_mandate={}, state="pending"))
+        finisher = queue.error_alerts.finisher
+        kicked = []
+        monkeypatch.setattr(finisher, "kick", lambda *args: kicked.append(args))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h.store, "read_error", FeatureReadTimeout)
+            patch.setattr(h.store, "fail_read", PASSES[0])
+            h.store.jobs.clear()
+            await queue.drain_once()
+            assert h.store.named("read").count(PASSES[0]) == 1
+            assert kicked == []
+
+        await queue.drain_once()
+        assert kicked == [key]
+
     run(tmp_path, body)

@@ -457,7 +457,18 @@ def timeout_warnings(caplog):
 
 async def test_queued_feature_read_past_its_deadline_is_dropped_at_dequeue(db, monkeypatch, caplog):
     entered, release, pause = rendezvous()
+    drained = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    wait_for_work = db._read_ready.wait_for
     ran = []
+
+    def wait_after_drain(predicate):
+        if (threading.current_thread() is db._feature.thread
+                and not db._feature.queue and db.feature_read_diag.expired == 2):
+            loop.call_soon_threadsafe(drained.set)
+        return wait_for_work(predicate)
+
+    monkeypatch.setattr(db._read_ready, "wait_for", wait_after_drain)
 
     def stuck_fixture(conn):
         pause()
@@ -473,6 +484,8 @@ async def test_queued_feature_read_past_its_deadline_is_dropped_at_dequeue(db, m
     finally:
         release.set()
     assert await stuck == "held"
+    # The held result can arrive before the worker dequeues either expired read.
+    await asyncio.wait_for(drained.wait(), 10)
     monkeypatch.setattr(store_call_diag, "SUMMARY_INTERVAL_S", 0)
     with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
         assert await db.read_feature(lambda conn: "next") == "next"
