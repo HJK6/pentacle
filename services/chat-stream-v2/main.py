@@ -1398,6 +1398,7 @@ async def run(args: argparse.Namespace) -> int:
         # S2 PR 2: send and tell proof waiters read the queue map, hint the
         # ingest task and wake on its commit signal.
         comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        send_counter.pending_probe = store.pending_send_receipt_counts
         comms.submission_proof.proof_wake = ingest.proof_wake
         ingest.queue_map.on_unclaimed = comms.promote_queued_send
         tasks.append(asyncio.create_task(ingest.run_forever(), name="ingest"))
