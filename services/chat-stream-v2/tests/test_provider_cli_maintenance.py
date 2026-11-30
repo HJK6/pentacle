@@ -329,7 +329,8 @@ def test_tell_freeze_between_paste_and_enter_retains_receipt_and_never_repastes(
             comms._submission_evidence=evidence
             message={"stream_id":row["stream_id"],"text":"one physical paste","tell_id":"paste-once"}
             result=await comms.tell(message)
-            assert result["delivery_status"]=="pasted_unsubmitted" and not result["submission_confirmed"]
+            # S2: no Enter-only retry, so the freeze never meets a second Enter.
+            assert result["delivery_status"]=="committed_pending_proof" and not result["submission_confirmed"]
             assert len(tmux.pastes)==1 and tmux.enter_only==0
             assert (await store.get_tell_delivery("paste-once"))["reply"]==result
             assert (await rpc(daemon,"spawn_unfreeze",**clear_request(request,frozen)))["type"]=="spawn_freeze.ok"

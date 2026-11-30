@@ -42,9 +42,11 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
     for physical, logical in moved.items():
         aliases.setdefault(logical, set()).add(physical)
     reverse: dict[str, set[str]] = {}
+    sources = {}
     for name, path in modules.items():
         try:
-            tree = ast.parse(path.read_text(encoding='utf-8'))
+            sources[name] = path.read_text(encoding='utf-8')
+            tree = ast.parse(sources[name])
         except (SyntaxError, UnicodeDecodeError):
             continue
         for node in ast.walk(tree):
@@ -66,6 +68,10 @@ def resolve(root: Path, changed: list[str], links: dict = LINKS) -> tuple[list[s
         module = module_key(service / rel) if rel.endswith('.py') else ''
         physical = next((key for key, alias in moved.items() if alias == module), module)
         seen = {physical} if physical else set()
+        # A test data file is read by path, so it selects every module that names it or its folder.
+        if rel.startswith('tests/') and not rel.endswith('.py'):
+            names = {Path(rel).name, *Path(rel).parent.parts} - {'tests', 'fixtures'}
+            seen = {name for name, source in sources.items() if any(part in source for part in names)}
         pending = list(seen)
         while pending:
             for dependent in reverse.get(pending.pop(), set()) - seen:

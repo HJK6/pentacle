@@ -52,7 +52,6 @@ from codex_rollout_norm import codex_is_guardian_review, codex_session_identity,
 from context_adapters import parse_codex_context_reading
 from message_envelopes import annotate_message_envelope
 from prockill import canonical_start, process_tree, process_record, pid_alive
-from error_adapters import ErrorFact
 from loop_watchdog import RequestTiming, request_timing
 from store import ENTRY_DROPPED
 from tell_proof import is_native_input_event
@@ -82,6 +81,26 @@ DEFAULT_BACKOFF_MAX_S = 30.0
 ENV_PREFIX = "PENTACLE_INGEST_"
 #: Writer operations named in one slow-pass line; `writer_total` still covers all.
 WRITER_OPS_LOGGED = 16
+
+
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class IngestHooks:
+    """Facts the pump just established; `main.attach_ingest_reactions` attaches
+    the reactions. Each runs at its stage with the pump's await and handling."""
+    #: (provider, consumed records, *, native_session_id, state): a capped pass
+    #: kept only this prefix of the span, so carried state realigns to it.
+    on_span_partly_consumed: Callable[..., None] = _ignore
+    on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # stream ids
+    #: (episode, reason) -> a truthy ref once the incident is recorded, else None.
+    on_identity_blocked: Callable[[str, str], Awaitable[Any]] = _ignore_async
 
 
 @dataclass
@@ -416,6 +435,7 @@ class Ingest:
         self.config = config or IngestConfig()
         self.routing_integrity = routing_integrity
         self.inventory_emitter = inventory_emitter
+        self.hooks = IngestHooks()
         self._streams: dict[str, _StreamIngest] = {}
         self._last_visited_sid: str | None = None
         self._previous_inventory: tuple[str, ...] = ()
@@ -619,8 +639,8 @@ class Ingest:
         if before.get("_bound") != bound:
             before.clear()
             before["_bound"] = bound
-        native_provenance(provider, consumed, native_session_id=st.session_id or None,
-                          state=before, proof=True)
+        self.hooks.on_span_partly_consumed(provider, consumed, native_session_id=st.session_id or None,
+                                           state=before)
 
     # -- loop --------------------------------------------------------------
 
@@ -1310,8 +1330,7 @@ class Ingest:
                         await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
                                                          failed=mirror_failed)
                         projected_index += 1
-                from store_capacity_retry import refresh_after_broadcast
-                await refresh_after_broadcast(self.store, self.sessions, sid)
+                await self.hooks.on_batch_broadcast([sid])
                 if any(seq is not None for seq in sequences) and self.inventory_emitter is not None:
                     await self.inventory_emitter.emit_if_changed()
             except Exception as exc:  # noqa: BLE001 - never claim the failed batch
@@ -1640,8 +1659,7 @@ class Ingest:
                                "expected_binding_digest": digest, "stored_pid": binding.get("pane_pid"),
                                "observed_pid": row.get("pane_pid"), "stored_start": canonical_start(binding.get("pane_started_at")),
                                "observed_start": started, "reason": reason})
-            fact = ErrorFact("integrity", "ingest_identity_blocked", episode, stage=reason)
-            ref = await self.alerts.error(fact) if self.alerts is not None else None
+            ref = await self.hooks.on_identity_blocked(episode, reason)
             if ref:
                 st.identity_incident_id = episode
             else:
