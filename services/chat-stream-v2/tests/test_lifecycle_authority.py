@@ -664,14 +664,14 @@ def test_manager_reparent_admission_audit_failure_does_not_move(monkeypatch):
         await env.open("other", role="lead")
         await env.open("child", role="worker", parent_stream_id=f"{HOST}:other")
         await env.open("destination", role="lead")
-        real_audit = env.store.lifecycle_authority_audit
+        real_audit = lifecycle_authority.append_audit
 
-        async def failing_audit(**fields):
+        async def failing_audit(store, **fields):
             if fields.get("action") == "manager_reparent" and fields.get("result") == "admitted":
                 raise RuntimeError("audit unavailable")
-            await real_audit(**fields)
+            await real_audit(store, **fields)
 
-        monkeypatch.setattr(env.store, "lifecycle_authority_audit", failing_audit)
+        monkeypatch.setattr(lifecycle_authority, "append_audit", failing_audit)
         with pytest.raises(RuntimeError, match="audit unavailable"):
             await env.server._on_reparent({
                 "stream_id": f"{HOST}:child", "new_parent_stream_id": f"{HOST}:destination",
@@ -940,13 +940,18 @@ def test_unauthorized_seat_reparent_is_audited(monkeypatch):
 
 # -- authority mutations are linearized with manager effects ---------------
 
+def _owner(env: Env, attr: str):
+    """The audit write is a `store_lifecycle_authority` function; other seams are Store methods."""
+    return lifecycle_authority if attr == "append_audit" else env.store
+
+
 async def _pause_during(env: Env, attr: str, action) -> tuple[bool, object]:
     """Pause the manager action inside `store.<attr>`, run `action` meanwhile.
 
     Returns whether `action` finished while the manager action was paused
     (it must not: the grant cannot change under an admitted effect).
     """
-    real = getattr(env.store, attr)
+    real = getattr(_owner(env, attr), attr)
     paused, release = asyncio.Event(), asyncio.Event()
 
     async def gated(*args, **kwargs):
@@ -955,21 +960,23 @@ async def _pause_during(env: Env, attr: str, action) -> tuple[bool, object]:
             await release.wait()
         return await real(*args, **kwargs)
 
-    setattr(env.store, attr, gated)
+    setattr(_owner(env, attr), attr, gated)
     return paused, release, real
 
 
 async def _race(env: Env, manager_call, attr: str, authority_call):
     paused, release, real = await _pause_during(env, attr, None)
-    effect = asyncio.create_task(manager_call())
-    await asyncio.wait_for(paused.wait(), 5)
-    mutation = asyncio.create_task(authority_call())
-    for _ in range(100):
-        await asyncio.sleep(0)
-    finished_while_paused = mutation.done()
-    release.set()
-    results = await asyncio.gather(effect, mutation, return_exceptions=True)
-    setattr(env.store, attr, real)
+    try:
+        effect = asyncio.create_task(manager_call())
+        await asyncio.wait_for(paused.wait(), 5)
+        mutation = asyncio.create_task(authority_call())
+        for _ in range(100):
+            await asyncio.sleep(0)
+        finished_while_paused = mutation.done()
+        release.set()
+        results = await asyncio.gather(effect, mutation, return_exceptions=True)
+    finally:
+        setattr(_owner(env, attr), attr, real)
     return finished_while_paused, results
 
 
@@ -998,7 +1005,7 @@ def test_authority_change_is_linearized_with_manager_close(monkeypatch, change, 
                                        expected=1)
 
         finished_early, results = await _race(env, lambda: env.server._on_close(_close(manager, "fixture")),
-                                              "lifecycle_authority_audit", authority)
+                                              "append_audit", authority)
         assert not finished_early, "authority changed while an admitted manager close was in flight"
         assert results[0]["type"] == "close.ok"
         assert not isinstance(results[1], BaseException)
@@ -1075,7 +1082,8 @@ def _pause_after(env: Env, method: str, when=lambda *a, **k: True, *, monkeypatc
             return result
         monkeypatch.setattr(type(env.store), method, paused_close)
         return committed, resume
-    original = getattr(env.store, method)
+    owner = _owner(env, method)
+    original = getattr(owner, method)
 
     async def paused(*args, **kwargs):
         result = await original(*args, **kwargs)
@@ -1084,7 +1092,11 @@ def _pause_after(env: Env, method: str, when=lambda *a, **k: True, *, monkeypatc
             await resume.wait()
         return result
 
-    setattr(env.store, method, paused)
+    if owner is env.store:
+        setattr(owner, method, paused)
+    else:
+        assert monkeypatch is not None
+        monkeypatch.setattr(owner, method, paused)
     return committed, resume
 
 
@@ -1178,7 +1190,8 @@ def test_manager_refusal_cancelled_after_audit_stays_refused(monkeypatch):
     async def check(env: Env):
         manager = await _manager(env)
         await env.open("fixture", role="worker")
-        committed, resume = _pause_after(env, "lifecycle_authority_audit", lambda *a, **k: k.get("result") == "refused")
+        committed, resume = _pause_after(env, "append_audit", lambda *a, **k: k.get("result") == "refused",
+                                         monkeypatch=monkeypatch)
         task = asyncio.create_task(env.server._on_close(_close(manager, "fixture", reason="manual")))
         await committed.wait()
         task.cancel()
@@ -1272,7 +1285,7 @@ def test_manager_action_cancelled_inside_authority_lock_finishes_then_cancels(mo
             # The reparent's ordinary attempt holds the graph lock before the
             # authority lock, so cancel once admission is recorded instead.
             committed, resume = _pause_after(
-                env, "lifecycle_authority_audit", lambda *a, **k: k.get("result") == "admitted")
+                env, "append_audit", lambda *a, **k: k.get("result") == "admitted", monkeypatch=monkeypatch)
             task = asyncio.create_task(env.server._on_reparent({
                 "stream_id": f"{HOST}:fixture", "new_parent_stream_id": f"{HOST}:a", "reason": "adopt orphan",
                 "expected_generation": await env.gen("fixture"),

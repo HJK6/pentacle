@@ -100,8 +100,7 @@ def fire_guard():
         executable = Path(tokens[0]).name.lower()
         if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable):
             script = tokens[2] if len(tokens) > 2 and tokens[1] in ("-u", "-B", "-I", "-s", "-S") else (tokens[1] if len(tokens) > 1 else "")
-            if (Path(script).name in ("gate_env.py", "run_gate.py", "deploy.py")
-                    or tokens[1:3] == ["-m", "deploy.deploy"]):
+            if Path(script).name in ("gate_env.py", "run_gate.py"):
                 return "BLOCKED:active_gate_or_deploy"
     return "ADMIT"
 

@@ -434,3 +434,122 @@ async def test_unshareable_store_reads_on_writer(path):
         assert await store.read(read_back) == await store.submit(read_back)
     finally:
         assert store.stop()
+
+
+def hourly_feature_line(caplog):
+    [line] = [json.loads(record.getMessage().partition(" ")[2]) for record in caplog.records
+              if record.getMessage().startswith("store_read_top ")]
+    return line
+
+
+def timeout_warnings(caplog):
+    return [record.getMessage() for record in caplog.records
+            if record.levelno == logging.WARNING and "feature read timed out" in record.getMessage()]
+
+
+async def test_queued_feature_read_past_its_deadline_is_dropped_at_dequeue(db, monkeypatch, caplog):
+    entered, release, pause = rendezvous()
+    ran = []
+
+    def stuck_fixture(conn):
+        pause()
+        return "held"
+
+    stuck = asyncio.create_task(db.read_feature(stuck_fixture))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.store"):
+            for _ in range(2):
+                with pytest.raises(store_module.FeatureReadTimeout):
+                    await db.read_feature(lambda conn: ran.append(1), deadline_s=0.05)
+    finally:
+        release.set()
+    assert await stuck == "held"
+    monkeypatch.setattr(store_call_diag, "SUMMARY_INTERVAL_S", 0)
+    with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
+        assert await db.read_feature(lambda conn: "next") == "next"
+    assert not ran
+    [warning] = timeout_warnings(caplog)
+    assert " queued " in warning and "reader running " in warning and "stuck_fixture" in warning
+    line = hourly_feature_line(caplog)
+    assert (line["timeouts"], line["expired"], line["queue_depth_max"]) == ({"queued": 2, "running": 0}, 2, 2)
+
+
+async def test_running_feature_read_past_its_deadline_is_discarded(db, monkeypatch, caplog):
+    entered, release, pause = rendezvous()
+    finished = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_fixture(conn):
+        pause()
+        loop.call_soon_threadsafe(finished.set)
+        return "late"
+
+    assert await db.read_feature(lambda conn: "first") == "first"
+    thread = db._feature.thread
+    with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.store"):
+        task = asyncio.create_task(db.read_feature(slow_fixture, deadline_s=0.5))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            with pytest.raises(store_module.FeatureReadTimeout):
+                await task
+        finally:
+            release.set()
+    await asyncio.wait_for(finished.wait(), 10)
+    monkeypatch.setattr(store_call_diag, "SUMMARY_INTERVAL_S", 0)
+    with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
+        assert await db.read_feature(lambda conn: "next") == "next"
+    assert db._feature.thread is thread
+    [warning] = timeout_warnings(caplog)
+    assert " running " in warning and warning.count("slow_fixture") == 2
+    assert hourly_feature_line(caplog)["timeouts"] == {"queued": 0, "running": 1}
+    # That hourly line opened a new window, so its first timeout logs again.
+    entered, release, pause = rendezvous()
+    with caplog.at_level(logging.WARNING, logger="chat_streamd_v2.store"):
+        try:
+            with pytest.raises(store_module.FeatureReadTimeout):
+                await db.read_feature(lambda conn: pause(), deadline_s=0.05)
+        finally:
+            release.set()
+    assert len(timeout_warnings(caplog)) == 2
+
+
+async def test_feature_read_deadline_defaults_to_five_seconds_and_cannot_be_loosened(db, monkeypatch):
+    assert store_module.FEATURE_READ_DEADLINE_S == 5
+    assert issubclass(store_module.FeatureReadTimeout, Exception)
+    assert not issubclass(store_module.FeatureReadTimeout, asyncio.CancelledError)
+    for loosened in (5.01, float("nan")):
+        with pytest.raises(ValueError, match="feature read deadline"):
+            await db.read_feature(lambda conn: pytest.fail("loosened read ran"), deadline_s=loosened)
+
+    def own_timeout(conn):
+        raise TimeoutError("fixture timeout")
+
+    with pytest.raises(TimeoutError, match="fixture timeout") as raised:
+        await db.read_feature(own_timeout)
+    assert type(raised.value) is TimeoutError
+    entered, release, pause = rendezvous()
+    monkeypatch.setattr(store_module, "FEATURE_READ_DEADLINE_S", 0.05)
+    try:
+        with pytest.raises(store_module.FeatureReadTimeout):
+            await db.read_feature(lambda conn: pause())
+    finally:
+        release.set()
+    assert await db.read_feature(lambda conn: "next") == "next"
+
+
+async def test_stop_after_a_running_feature_read_timed_out(db):
+    entered, release, pause = rendezvous()
+    ran = []
+    task = asyncio.create_task(db.read_feature(lambda conn: pause() or "late", deadline_s=0.5))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        with pytest.raises(store_module.FeatureReadTimeout):
+            await task
+        queued = await queue_read(db, lambda conn: ran.append(1), db.read_feature)
+        assert not db.stop(timeout=0)
+        with pytest.raises(RuntimeError, match="store stopped before this read ran"):
+            await asyncio.wait_for(queued, 10)
+    finally:
+        release.set()
+    assert not ran

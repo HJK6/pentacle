@@ -52,6 +52,7 @@ import store_lifecycle_authority as lifecycle_authority
 
 import asyncio
 from contextlib import nullcontext
+from dataclasses import dataclass
 import tmux_transport
 import spawn_creation
 import hashlib
@@ -67,7 +68,6 @@ from boot_ready import (
     CODEX_RESET_BLOCKED,
     READY_PREDICATES,
     SUBMIT_PREDICATES,
-    approval_prompt_visible,
     codex_reset_interstitial_visible,
     codex_tui_readiness,
 )
@@ -362,6 +362,24 @@ class _SpecBinding(dict):
     small_read = None
 
 
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class SpawnCtlHooks:
+    """Facts spawn control just recorded; `main.attach_spawnctl_reactions` attaches
+    the reactions. Each runs at its stage with the caller's await and handling."""
+    on_spawn_refused: Callable[..., Awaitable[None]] = _ignore_async  # (exc, msg, host, name, role)
+    on_token_staged: Callable[..., None] = _ignore  # (stream_id=, operation=)
+    on_native_delivery_failed: Callable[..., Awaitable[None]] = _ignore_async
+    on_authority_carried: Callable[..., Awaitable[None]] = _ignore_async  # (moved, successor, scheduled)
+
+
 class SpawnCtl:
     """spawn / await_spawn + receipt-confirmed brief delivery."""
 
@@ -405,6 +423,7 @@ class SpawnCtl:
         #: specs subsystem.
         self.specs = specs
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
+        self.hooks = SpawnCtlHooks()
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
         # sharing a key on this controller.
@@ -839,43 +858,6 @@ class SpawnCtl:
         among the classified keys (pinned by a test).
         """
         return {**tmux_transport.open_fields(msg), "role": role}
-
-    async def _signal_spawn_refusal(self, exc, msg, host, name, role):
-        """At the selection owner, mark only when no replay, lane, QA, handoff
-        or pool decision is pending.
-
-        A request to which lane provisioning applies (_provisioning_applies)
-        still has its privileged provisioning decision ahead of it.
-        """
-        runtime = getattr(self, "account_runtime", None)
-        if runtime is None or not runtime.refusal_eligible(exc):
-            return
-        from account_runtime import pool_override_requested
-        if (msg.get("_account_admitted_replay") or msg.get("provision_only") or msg.get("handoff")
-                or pool_override_requested(msg) or qa_dispatch.classified(msg, self._refusal_qa_row(msg, role))):
-            return
-        if self._provisioning_form(msg, role):
-            if msg.get("resume_session_id") is not None:
-                return  # The retained row's assignment is resolved only in _spawn_impl.
-            try:
-                binding = await self._resolve_spec_binding(msg, host, name)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return  # Unknown assignment: no signal; the refusal stands.
-            if self._provisioning_applies(msg, binding, role):
-                return
-        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
-        if key:
-            try:
-                if await self.store.spawn_record_for_key(host, key):
-                    return  # A retained record is replay, never a fresh signal.
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return  # Unknown replay state: no signal; the refusal stands.
-        runtime.arm_ingress("spawn", f"{host}:{name}")
-        runtime.signal_refusal(exc, "spawn", f"{host}:{name}")
 
     def _provisioning_form(self, msg, role):
         """The request form ``_lane_admission`` provisions: a promptless,
@@ -1396,10 +1378,7 @@ class SpawnCtl:
             await stager(plan.stream_token_file, plan.stream_token.encode("utf-8"))
         except Exception as exc:  # never expose transport/token/command bytes
             raise VerbError("token_stage_failed", "private stream token could not be staged") from exc
-        self.token_telemetry.record_issuance(
-            stream_id=f"{host}:{name}",
-            operation=f"spawn:{provider}",
-        )
+        self.hooks.on_token_staged(stream_id=f"{host}:{name}", operation=f"spawn:{provider}")
 
     @staticmethod
     def _envelope_command(command: str, machine: "launch.LocalMachine | None") -> str:
@@ -1480,7 +1459,7 @@ class SpawnCtl:
 
     async def _await_provider_ready(
         self, name: str, provider: str, tmux: "tmux_transport.Tmux",
-        *, absolute_deadline: float | None = None, guard_approval: bool = False,
+        *, absolute_deadline: float | None = None,
     ) -> "BootReadyOutcome":
         """Poll readiness against one absolute deadline."""
         predicate = READY_PREDICATES[provider]
@@ -1502,8 +1481,6 @@ class SpawnCtl:
                     raise
                 # A capture timeout is transport ambiguity, not a dead pane.
             now = time.monotonic()
-            if guard_approval and approval_prompt_visible(pane_text):
-                return _outcome(False, reason=tmux_transport.PROVIDER_PROMPT_WAITING)
             if provider == "codex" and pane_text:
                 if codex_tui_readiness(pane_text) == CODEX_RESET_BLOCKED:
                     return _outcome(False, reason=CODEX_RESET_BLOCKED)
@@ -1765,7 +1742,6 @@ class SpawnCtl:
                         # Mark before input: ambiguity never authorizes a second Enter.
                         self._native_trust_entered.add(stream_id)
                         log.warning("native trust_dialog recovery stream=%s action=single_enter", stream_id)
-                        tmux_transport.a14b_observed(False, pane, "trust_enter", provider="codex", path="trust")
                         await tmux.send_enter(name)
                 except Exception:
                     log.debug("native proof pane recovery unavailable stream=%s", stream_id, exc_info=True)
@@ -1782,28 +1758,11 @@ class SpawnCtl:
 
     async def _notice_native_delivery_failure(self, host, name, request_id, parent_id, code, pane):
         from boot_ready import codex_trust_dialog_visible
-        from message_envelopes import build_notice_body
         classification = ("reset_interstitial" if codex_reset_interstitial_visible(pane)
                           else "trust_dialog" if codex_trust_dialog_visible(pane) else "silent")
         log.warning("native_initial_prompt_delivery_failed stream=%s key=%s failure_code=%s pane=%s",
                     f"{host}:{name}", request_id, code, classification)
-        if not parent_id or ":" not in parent_id:
-            return
-        notice_id = "spawn-delivery-failed:" + hashlib.sha256(
-            json.dumps([host, name, request_id]).encode()).hexdigest()
-        try:
-            parent = await self.store.fetch_session(*self.sessions.split(parent_id))
-            await self.store.enqueue_outbound_notice(
-                notice_id=notice_id, tell_id=notice_id, kind="spawn_delivery_failed", dedupe_key=notice_id,
-                recipient_stream_id=parent_id, source_stream_id=f"{host}:{name}",
-                body=build_notice_body(notice_id,
-                    f"Native spawn delivery failed for {host}:{name}; key={request_id}; "
-                    f"failure_code={code}; pane_classification={classification}. "
-                    "Inspect the existing spawn handle before recovery; do not spawn a duplicate."),
-                metadata={"failure_code": code, "pane_classification": classification,
-                          "parent_generation": (parent or {}).get("session_generation")})
-        except Exception:
-            log.exception("native failure parent notice persistence failed stream=%s", f"{host}:{name}")
+        await self.hooks.on_native_delivery_failed(host, name, request_id, parent_id, code, classification)
 
     # -- spawn -------------------------------------------------------------
 
@@ -2837,7 +2796,6 @@ class SpawnCtl:
                         raise
                     if (
                         full_brief and created[0]
-                        and getattr(exc, "code", None) != tmux_transport.PROVIDER_PROMPT_WAITING
                         and await self._admitted_live_pane(
                             host, name, tmux, expected_generation=spawn_generation,
                         )
@@ -2918,9 +2876,6 @@ class SpawnCtl:
                 if isinstance(exc, SpecInputsUnavailable):
                     exc = VerbError("spec_source_changed", "source lifecycle or spec binding changed")
                 reason = getattr(exc, "code", None) or "spawn_failed"
-                prompt_refused = reason == tmux_transport.PROVIDER_PROMPT_WAITING
-                if prompt_refused:
-                    exc = tmux_transport.approval_prompt_refusal(f"{host}:{name}", "spawn", exc.extra["phase"])
                 if await self.store.spawn_cancelled(host, name, request_id):
                     keep_reservation = intent_recorded
                     if not created[0] and not creation_uncertain[0]:
@@ -3128,7 +3083,7 @@ class SpawnCtl:
                 # skip recording the outcome (SessionReconciler re-collects a stray pane).
                 row = None
                 pane_gone = False
-                if created[0] and not prompt_refused:
+                if created[0]:
                     rolled_back = await self._rollback_kill(
                         host, name, tmux, expected_generation=spawn_generation,
                     )
@@ -3149,7 +3104,7 @@ class SpawnCtl:
                     # marks a row closed over a live remote pane (the
                     # `row_closed_tree_alive` cascade the close ladder forbids).
                     pane_gone = await tmux.session_state(name) == "gone"
-                elif not prompt_refused and admission is not None and admission.done():
+                elif admission is not None and admission.done():
                     row = await self.store.fetch_session(host, name)
                 # Key the FAILED outcome (DATA-only) so a same-key retry finds this
                 # terminal failure after the reservation is released and replays it
@@ -3729,9 +3684,6 @@ class SpawnCtl:
         if brief:
             before = await tmux.capture(name)  # anchor the receipt (QA #15)
             stream_id = f"{host}:{name}"
-            if tmux_transport.a14b_observed(approval_prompt_visible(before), before, "before_paste",
-                                            provider=provider, path="spawn", attempt_id=request_id):
-                raise VerbError(tmux_transport.PROVIDER_PROMPT_WAITING, phase="not_started")
             watermark = None
             # Watermark-to-paste is the one window a shutdown drain must not cut:
             # once the intent carries the pre-paste watermark, adoption may never
@@ -3970,7 +3922,7 @@ class SpawnCtl:
                 account_binding = await account_runtime.choose_launch(host=host, provider=provider, model=model,
                     effort=effort, message=msg)
             except AccountError as exc:
-                await self._signal_spawn_refusal(exc, msg, host, name, resolved.get("role", msg.get("role")))
+                await self.hooks.on_spawn_refused(exc, msg, host, name, resolved.get("role", msg.get("role")))
                 raise VerbError(str(exc), str(exc), **exc.context) from None
         if account_binding is not None and handoff and not self._prompt_requested(msg):
             raise VerbError("account_handoff_checkpoint_required", "Prepare the conversation checkpoint before the requested handoff")
@@ -4272,12 +4224,8 @@ class SpawnCtl:
                             moved = await self.store.lifecycle_authority_carry_on_handoff(
                                 handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
                                 str(successor.get("session_generation") or ""), policy.role)
-                            if moved and notify is not None:
-                                await notify.notification({"type": "notification.create", "producer": "lifecycle.continuity",
-                                    "title": "Lifecycle manager continued",
-                                    "body": f"Lifecycle manager continued to {successor_stream_id} ({'scheduled' if scheduled else 'live'})",
-                                    "severity": "info", "actions": [],
-                                    "dedup_key": f"lifecycle-carry:{moved['revision']}"})
+                            if moved:
+                                await self.hooks.on_authority_carried(moved, successor_stream_id, scheduled)
         except Exception as exc:
             if getattr(exc, "code", "") == "stale_owner_generation":
                 raise
@@ -4700,7 +4648,8 @@ class SpawnCtl:
         queued_outcome = await self.store.get_spawn_outcome(host, name)
         if (queued_outcome and queued_outcome.get("request_id") == request_id
                 and (queued_outcome.get("delivery_receipt") or {}).get("failure_code")
-                == tmux_transport.PROVIDER_PROMPT_WAITING):
+                # Outcomes recorded before S2 removed the approval-prompt refusal.
+                == "provider_prompt_waiting"):
             await self.store.release_stream_id_fenced(host, name, request_id)
             return "released"
         if str((queued_outcome or {}).get("state") or "") == "queued":
@@ -5085,9 +5034,6 @@ class SpawnCtl:
             return "deferred"
         if isinstance(receipt, dict) and state == "delivered" and receipt.get("delivery_failed_at"):
             receipt = {**receipt, "delivered_late_at": iso_now()}
-        if evidence == tmux_transport.PROVIDER_PROMPT_WAITING:
-            receipt = {**(receipt or {}), "state": "failed", "delivery_status": "failed",
-                       "failure_code": evidence, "failure_reason": reason}
         if isinstance(receipt, dict) and state == "delivered":
             receipt = {
                 **receipt,
@@ -5561,11 +5507,7 @@ class SpawnCtl:
         stream_id = f"{host}:{name}"
         ready = await self._await_provider_ready(
             name, provider, tmux, absolute_deadline=time.monotonic() + ADOPTION_BOOT_DEADLINE_S,
-            guard_approval=True,
         )
-        if ready.reason == tmux_transport.PROVIDER_PROMPT_WAITING:
-            refusal = tmux_transport.approval_prompt_refusal(stream_id, "spawn", "not_started")
-            return ("failed", refusal.code, str(refusal)), receipt
         if not ready.ready:
             if not await tmux.has_session(name):
                 return ("failed", "pane_died_during_boot", "adopted pane died before its brief was delivered"), receipt
@@ -5590,16 +5532,7 @@ class SpawnCtl:
         input_runtime=getattr(self,"account_runtime",None)
         async with (input_runtime.input_guard(await self.store.fetch_session(host,name) or {},phase="admitted_spawn")
                     if input_runtime is not None else nullcontext()):
-            # Adoption's frame stays inside the readiness wait; Enter's frame is observed.
-            tmux_transport.a14b_observed(False, None, "before_paste", provider=provider, path="spawn",
-                                         attempt_id=str(resume.get("request_id") or "") or None)
-            try:
-                await tmux.paste(name, brief)
-            except VerbError as exc:
-                if exc.code != tmux_transport.PROVIDER_PROMPT_WAITING:
-                    raise
-                refusal = tmux_transport.approval_prompt_refusal(stream_id, "spawn", exc.extra["phase"])
-                return ("failed", refusal.code, str(refusal)), receipt
+            await tmux.paste(name, brief)
         log.info("adoption pasted the never-delivered brief once for %s", stream_id)
         return None, receipt
 

@@ -599,13 +599,3 @@ def test_lineage_reads_survive_a_store_restart():
 
 
 # --- Fix 4: read-timing receipt is optional, still validated when supplied ----
-
-def test_read_timing_receipt_optional_but_validated(tmp_path):
-    from deploy.deploy import _load_read_timing_receipt, DeployError
-
-    assert _load_read_timing_receipt(None, "a" * 40) == {}
-
-    bad = tmp_path / "receipt.json"
-    bad.write_text("{not json", encoding="utf-8")
-    with pytest.raises(DeployError):
-        _load_read_timing_receipt(bad, "a" * 40)

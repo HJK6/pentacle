@@ -687,7 +687,7 @@ def classify_run_gate(evidence_json: Path, returncode: int, timed_out: bool, can
         return "cancelled", ff, secondary
     if reason == "deadline_envelope_exceeded":
         return "setup_failure", ff, secondary
-    if reason in ("ambient_tmux", "tmux_missing", "preflight_failed", "dirty_worktree", "invalid_soak_tier", "invalid_basetemp", "quarantine_invalid") or reason.startswith("manifest_error"):
+    if reason in ("ambient_tmux", "tmux_missing", "preflight_failed", "dirty_worktree", "live_daemon_host_needs_window", "invalid_soak_tier", "invalid_basetemp", "quarantine_invalid") or reason.startswith("manifest_error"):
         return "setup_failure", ff, secondary
     if reason == "timeout":
         return "timeout_unclassified", ff, secondary

@@ -488,6 +488,7 @@ def test_handoff_after_revocation_or_replacement_carries_nothing(tmp_path, monke
 
 @pytest.mark.parametrize('mode', ['live','operator','scheduled'])
 def test_real_handoff_finish_emits_informational_continuity_card(tmp_path, monkeypatch, mode):
+    from main import attach_spawnctl_reactions
     from spawnctl import SpawnCtl
     monkeypatch.setenv('PENTACLE_ASSISTANT_ROLE', 'assistant')
     async def check(env):
@@ -497,6 +498,7 @@ def test_real_handoff_finish_emits_informational_continuity_card(tmp_path, monke
         await c.enroll()
         await c.approve(await c.request())
         ctl = SpawnCtl(env.store, env.sessions, tmux=env.tmux)
+        attach_spawnctl_reactions(ctl)
         records = []
         class Notify:
             async def transfer_questions_for_handoff(self, source, successor):

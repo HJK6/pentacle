@@ -238,6 +238,15 @@ def audit(conn: sqlite3.Connection, **fields: Any) -> None:
                  f"VALUES ({','.join('?' * len(cols))}, ?)", (*values, time.time()))
 
 
+async def append_audit(store: Any, **fields: Any) -> None:
+    """Commit one `audit` row on the Store writer."""
+    def _op(conn: sqlite3.Connection) -> None:
+        audit(conn, **fields)
+        conn.commit()
+
+    await store.submit(_op)
+
+
 def _actor(auth: dict[str, Any]) -> tuple[str, str | None, str | None]:
     """(actor_kind, identity, generation) from the server-derived context only.
 
