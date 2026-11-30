@@ -6690,42 +6690,45 @@ class Server:
     async def consent_expiry_loop(self) -> None:
         # Each timer's probe runs on the feature reader before authority_lock is taken, never under it.
         # Only a clear no within the bound skips the writer step, which asks the same probe again.
-        # A stalled probe stays the timer's one outstanding read; until it finishes, each tick is unknown.
+        # The loop keeps at most one probe outstanding: while a stalled one is pending, every timer is
+        # unknown and runs its writer step without a read. Leaving the loop cancels that probe.
         probe_bound_s = 2.0
-        outstanding: dict[str, asyncio.Future] = {}
+        outstanding: asyncio.Future | None = None
 
-        async def has_work(timer: str, probe) -> bool:
-            if timer in outstanding and not outstanding[timer].done():
+        async def has_work(probe) -> bool:
+            nonlocal outstanding
+            if outstanding is not None and not outstanding.done():
                 return True
-            read = outstanding[timer] = asyncio.ensure_future(self.store.read_feature(probe))
+            read = outstanding = asyncio.ensure_future(self.store.read_feature(probe))
             read.add_done_callback(lambda done: done.cancelled() or done.exception())
             try:
                 return await asyncio.wait_for(asyncio.shield(read), probe_bound_s) is not False
-            except asyncio.CancelledError:
-                read.cancel()
-                raise
             except Exception:
                 return True
 
-        while True:
-            await asyncio.sleep(1)
-            try:
-                expired, jobs = [], []
-                if await has_work('expire', self.store.consent_expire_probe):
-                    async with self.sessions.assistant.authority_lock:
-                        expired = await _finish_despite_cancel(self.store.consent_expire(self.operator_credential_registry, self.sessions.assistant.role))
-                if expired:
-                    await self._publish_consent()
-                # Transport occurs outside authority_lock; no remote I/O holds admission.
-                if await has_work('push', self.store.consent_push_due_probe):
-                    async with self.sessions.assistant.authority_lock:
-                        jobs = await _finish_despite_cancel(self.store.consent_push_due(self.operator_credential_registry, self.sessions.assistant.role))
-                import consent_push
-                for job in jobs:
-                    outcome = await consent_push.send(job)
-                    await self.store.consent_push_finish(job, outcome)
-            except Exception:
-                log.exception("consent expiry failed", extra={"subsystem": "consent", "bug_ref": "mobile_faceid_privileged_consent_2026_09"})
+        try:
+            while True:
+                await asyncio.sleep(1)
+                try:
+                    expired, jobs = [], []
+                    if await has_work(self.store.consent_expire_probe):
+                        async with self.sessions.assistant.authority_lock:
+                            expired = await _finish_despite_cancel(self.store.consent_expire(self.operator_credential_registry, self.sessions.assistant.role))
+                    if expired:
+                        await self._publish_consent()
+                    # Transport occurs outside authority_lock; no remote I/O holds admission.
+                    if await has_work(self.store.consent_push_due_probe):
+                        async with self.sessions.assistant.authority_lock:
+                            jobs = await _finish_despite_cancel(self.store.consent_push_due(self.operator_credential_registry, self.sessions.assistant.role))
+                    import consent_push
+                    for job in jobs:
+                        outcome = await consent_push.send(job)
+                        await self.store.consent_push_finish(job, outcome)
+                except Exception:
+                    log.exception("consent expiry failed", extra={"subsystem": "consent", "bug_ref": "mobile_faceid_privileged_consent_2026_09"})
+        finally:
+            if outstanding is not None:
+                outstanding.cancel()
 
     @staticmethod
     def _log_close_unauthorized(auth: dict[str, Any]) -> None:

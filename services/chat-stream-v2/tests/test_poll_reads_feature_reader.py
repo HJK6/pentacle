@@ -215,10 +215,11 @@ class StopTicks(BaseException):
 
 
 class Ticks:
-    """`server.asyncio` that lets `ticks` one-second tick sleeps pass, then stops the loop."""
+    """`server.asyncio` that records each one-second tick sleep without sleeping it, and stops the
+    loop after `ticks` ticks. With `hold_at`, that tick sleep is held (cancellably) instead."""
 
-    def __init__(self, ticks):
-        self.left = ticks
+    def __init__(self, ticks, hold_at=None):
+        self.left, self.hold_at, self.count, self.holding = ticks, hold_at, 0, asyncio.Event()
 
     def __getattr__(self, name):
         return getattr(asyncio, name)
@@ -226,6 +227,10 @@ class Ticks:
     async def sleep(self, delay, *args):
         if delay != 1:
             return await asyncio.sleep(delay, *args)
+        self.count += 1
+        if self.count == self.hold_at:
+            self.holding.set()
+            await asyncio.Event().wait()
         if self.left == 0:
             raise StopTicks
         self.left -= 1
@@ -243,17 +248,26 @@ async def run_ticks(env, monkeypatch, ticks):
             loop.result()
 
 
-def stalled_reads(monkeypatch, env):
-    """A feature reader that never answers until released; records each read's task and lock state."""
-    release, reads = asyncio.Event(), []
+class StalledReader:
+    """A feature reader that never answers until released. Records each read's name, task and
+    lock state, and the most reads in flight at once."""
 
-    async def stall(fn, **_):
-        reads.append((store_call_diag.call_name(fn), asyncio.current_task(),
-                      env.sessions.assistant.authority_lock.locked()))
-        await release.wait()
-        return False
-    monkeypatch.setattr(env.store, "read_feature", stall)
-    return release, reads
+    def __init__(self, monkeypatch, env):
+        self.env, self.release, self.entered = env, asyncio.Event(), asyncio.Event()
+        self.reads, self.in_flight, self.peak = [], 0, 0
+        monkeypatch.setattr(env.store, "read_feature", self.read)
+
+    async def read(self, fn, **_):
+        self.reads.append((store_call_diag.call_name(fn), asyncio.current_task(),
+                           self.env.sessions.assistant.authority_lock.locked()))
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        self.entered.set()
+        try:
+            await self.release.wait()
+            return False
+        finally:
+            self.in_flight -= 1
 
 
 def push_sends(monkeypatch):
@@ -358,37 +372,66 @@ def test_a_stalled_probe_is_bounded_outside_the_lock_and_never_queued_twice(tmp_
     async def check(env):
         await consent_world(env, tmp_path, "challenge")
         seen = record_calls(monkeypatch)
-        release, reads = stalled_reads(monkeypatch, env)
+        reader = StalledReader(monkeypatch, env)
         try:
+            started = time.monotonic()
             await run_ticks(env, monkeypatch, PASSES)
-            # One outstanding probe per timer across every tick, none under the lock; each tick is unknown.
-            assert sorted(name for name, _, _ in reads) == sorted(CONSENT_DUE)
-            assert [locked for _, _, locked in reads] == [False, False]
+            elapsed = time.monotonic() - started
+            # One probe in flight for the whole loop, issued outside the lock; only the first tick waits
+            # the 2 s bound, once; every timer on every tick is unknown and runs its writer step.
+            assert [(name, locked) for name, _, locked in reader.reads] == [("Store.consent_expire_probe", False)]
+            assert reader.peak == 1
+            assert 1.9 <= elapsed < 3.5
             assert Counter(await writer_calls(env.store, seen)) == Counter({EXPIRE_STEP: PASSES, PUSH_STEP: PASSES})
             assert ("expired",) in (await consent_rows(env.store))["v2_consent_challenges"]
-        finally:
-            release.set()
-    consent_scenario(tmp_path, check)
-
-
-def test_cancelling_the_loop_during_a_probe_reraises_and_cancels_the_probe(tmp_path, monkeypatch):
-    async def check(env):
-        await consent_world(env, tmp_path, "challenge")
-        release, reads = stalled_reads(monkeypatch, env)
-        try:
-            with monkeypatch.context() as patch:
-                patch.setattr(server_module, "asyncio", Ticks(PASSES))
-                loop = asyncio.create_task(env.server.consent_expiry_loop())
-                while not reads:
-                    await asyncio.sleep(0.01)
-                loop.cancel()
-                await asyncio.wait({loop}, timeout=10)
-            assert loop.cancelled()
-            [(_, read, _)] = reads
+            # Leaving the loop cancels the outstanding probe.
+            [(_, read, _)] = reader.reads
             await asyncio.wait({read}, timeout=10)
             assert read.cancelled()
         finally:
-            release.set()
+            reader.release.set()
+    consent_scenario(tmp_path, check)
+
+
+@pytest.mark.parametrize("stage", ["probe", "sleep", "writer"])
+def test_cancelling_the_loop_reraises_and_cancels_the_outstanding_probe(tmp_path, monkeypatch, stage):
+    """Cancelled while it waits on the probe, while it sleeps after the probe timed out, or while its
+    writer step runs after the probe timed out: the loop ends cancelled and so does the probe."""
+    async def check(env):
+        await consent_world(env, tmp_path, "challenge")
+        reader = StalledReader(monkeypatch, env)
+        ticks = Ticks(PASSES, hold_at=2 if stage == "sleep" else None)
+        writing, finish = asyncio.Event(), asyncio.Event()
+        expire = env.store.consent_expire
+
+        async def held_expire(*args, **kwargs):
+            writing.set()
+            await finish.wait()
+            return await expire(*args, **kwargs)
+        if stage == "writer":
+            monkeypatch.setattr(env.store, "consent_expire", held_expire)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(server_module, "asyncio", ticks)
+                loop = asyncio.create_task(env.server.consent_expiry_loop())
+                ready = {"probe": reader.entered, "sleep": ticks.holding, "writer": writing}[stage]
+                await asyncio.wait_for(ready.wait(), 10)
+                loop.cancel()
+                if stage == "writer":
+                    # The writer step finishes before the cancellation is raised.
+                    await asyncio.sleep(0.05)
+                    assert not loop.done()
+                    finish.set()
+                await asyncio.wait({loop}, timeout=10)
+            assert loop.cancelled()
+            [(_, read, _)] = reader.reads
+            await asyncio.wait({read}, timeout=10)
+            assert read.cancelled()
+            if stage == "writer":
+                assert ("expired",) in (await consent_rows(env.store))["v2_consent_challenges"]
+        finally:
+            reader.release.set()
+            finish.set()
     consent_scenario(tmp_path, check)
 
 
