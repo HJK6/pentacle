@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standing-window admission, deployed release checks and nightly reporting."""
+"""Standing-window admission and nightly reporting."""
 from __future__ import annotations
 
 import argparse
@@ -238,54 +238,9 @@ def wait_for_admission(window, job, *, now=None, sleep=time.sleep):
         sleep(min(60, max(0, (occurrence_end - instant).total_seconds())))
 
 
-def check_release(args, *, deploy_module=None):
-    """Exercise the same release checks without installing or restarting anything."""
-    if deploy_module is None:
-        if str(SERVICE) not in sys.path:
-            sys.path.insert(0, str(SERVICE))
-        from deploy import deploy as deploy_module
-    d = deploy_module
-    repo = Path(args.checkout).resolve()
-    path = Path(args.evidence) / "receipt.json"
-    record = {"checkout": str(repo)}
-    try:
-        service = d.SERVICES[args.service]
-        pid = d._launchd_state(service.launchd_label, d._run).pid
-        start = d._process_start(pid, d._run)
-        with d.connect("ws://127.0.0.1:7791", open_timeout=2, close_timeout=1) as socket:
-            welcome = json.loads(socket.recv(timeout=2))
-        sha = welcome["runtime_sha"]
-        record["source_sha"] = sha
-        record["identity_basis"] = "serving welcome and launchd process"
-        offsets = d._capture_log_offsets(d._daemon_log_paths(service), retained=d._managed_log_config(service))
-        for captured in (offsets or {}).values():
-            if isinstance(captured, dict):
-                captured["size"] = 0
-        checks = {
-            "slow_consumer": d._scan_slow_consumer_window(service, offsets, expected_pid=pid,
-                expected_start=start, no_outgoing_writer=True, runner=d._run),
-            "client_delivery": d._check_client_delivery(service, repo, sha, pid, start, d._run),
-        }
-        checks["client_delivery"]["cause_target"] = d._client_delivery_cause(service, repo)
-        checks["client_delivery"]["receipt"] = str(path)
-        passed = bool(checks) and all(row.get("outcome") == "passed" for row in checks.values())
-        record.update(checks=checks, result="PASS" if passed else "FAIL",
-                      primary_error="" if passed else "post-release checks failed")
-    except Exception as exc:
-        record.update(result="FAIL", primary_error=f"post-release checks: {type(exc).__name__}: {exc}")
-    prior = json.loads(path.read_text()) if path.exists() else {}
-    atomic(path, {**prior, **record})
-    print(json.dumps(record, sort_keys=True))
-    return 0 if record["result"] == "PASS" else 1
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="subcommand", required=True)
-    check = subs.add_parser("check-release")
-    check.add_argument("--checkout", required=True, help="deployed runtime checkout")
-    check.add_argument("--evidence", required=True)
-    check.add_argument("--service", default="chat-streamd-v2")
     for name in ("admit", "report"):
         sub = subs.add_parser(name)
         sub.add_argument("--job", required=True, choices=ENVELOPES)
@@ -309,8 +264,6 @@ def main(argv=None):
             sub.add_argument("--notice-wait-s", type=float, default=30)
     args = parser.parse_args(argv)
     try:
-        if args.subcommand == "check-release":
-            return check_release(args)
         if args.subcommand == "admit":
             if args.wait_within_window:
                 if args.now_utc:

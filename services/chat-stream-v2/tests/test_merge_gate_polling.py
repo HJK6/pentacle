@@ -19,7 +19,7 @@ def test_h5_synthetic_fixture_manifest_is_complete_and_hash_pinned():
     root=Path(__file__).parents[1]
     manifest=json.loads((root/"tests/fixtures/th_h5/MANIFEST.json").read_text())
     assert {row["path"] for row in manifest["files"]} == {
-        "tests/fixtures/th_h5/tag_checkout.txt","tests/test_merge_gate_polling.py","tests/test_deploy_fleet_verdict.py"}
+        "tests/fixtures/th_h5/tag_checkout.txt","tests/test_merge_gate_polling.py"}
     for row in manifest["files"]:
         assert row["synthetic"] is True and row["contains_real_traffic"] is False
         assert hashlib.sha256((root/row["path"]).read_bytes()).hexdigest()==row["sha256"]

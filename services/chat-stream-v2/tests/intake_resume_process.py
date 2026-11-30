@@ -53,6 +53,9 @@ async def main():
     store = Store(str(root / "sessions.db"))
     store.start()
     sessions = Sessions(store, local_host="fixture")
+    if hasattr(sessions, "hooks"):  # since D5 P2 assembly attaches the routing overlay
+        from routing_integrity import overlay_inventory_episode
+        sessions.hooks.on_row_rebuilt = lambda sid, row: overlay_inventory_episode(store, sid, row)
     await sessions.refresh()
     if await store.fetch_session("fixture", "replay") is None:
         await sessions.open("fixture", "replay", provider=provider, jsonl_path=str(transcript),
@@ -68,6 +71,9 @@ async def main():
     pump = Ingest(store, sessions, None, broadcast, local_host="fixture", recent_limit=10000,
                   routing_integrity=routing, provenance=provenance,
                   config=IngestConfig(max_events_per_pass=4096))
+    if hasattr(pump, "hooks"):  # since D5 P9 assembly attaches the ingest reactions
+        from main import attach_ingest_reactions
+        attach_ingest_reactions(pump)
     calls = Counter()
     injected = []
     writes = []

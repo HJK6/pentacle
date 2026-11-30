@@ -197,7 +197,7 @@ _streams: tuple[ManagedStream, ManagedStream] | None = None
 def _hourly_filter(record: logging.LogRecord) -> bool:
     try:
         return record.getMessage().startswith(
-            ("store_call_top", "store_read_top", "send_latency", "send_start", "send_attempt", "ingest_pass_summary"))
+            ("store_call_top", "store_read_top", "send_latency", "send_pending", "send_start", "send_attempt", "ingest_pass_summary"))
     except Exception:
         return False
 

@@ -7,11 +7,12 @@ import pytest
 
 from assistant_composite import AssistantComposite
 from store import Store
+from mirror_fixtures import _file_db_dir, file_db, mirror_fate_agreement  # noqa: F401
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config, _answer_rows, _route_for
 
 
 async def setup():
-    store = Store(':memory:')
+    store = Store(file_db())
     store.start()
     root = await store.open_session('fixture-root', 'visible', provider='codex', pane_pid='4242')
     composite = AssistantComposite(store, config=_config(root['session_generation']))

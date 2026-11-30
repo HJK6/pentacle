@@ -10,6 +10,8 @@ and each failure prints `file:line · name · FEATURE-RULES.md#section`.
 Features read on the feature reader, `Store.read_feature`. Callers wait for it; it never
 answers busy and never falls back to the writer, so each read has one path. A read that has
 shown over 250 ms in `store_call_slow` lines passes `slow=True` and runs on the history reader.
+A feature read has a 5 s deadline from submit, which a caller may only shorten; on
+`FeatureReadTimeout` the caller does exactly what it does on a reader error.
 Under a host-transfer actor scope the read first checks the actor's authority on the same
 connection. Use `Store.submit` for every write and for reads that decide an effect inside a write
 transaction, require ordering with a write, or use connection-local state. User-facing advisory

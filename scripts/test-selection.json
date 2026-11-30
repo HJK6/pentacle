@@ -3,6 +3,9 @@
   "module_aliases": {
     "services/chat-stream-v2/features/workflow/recurrence.py": "services/chat-stream-v2/recurrence.py"
   },
+  "service_py_always_selects": [
+    "tests/test_feature_rules.py"
+  ],
   "docs_only": [
     "README.md",
     "CHANGELOG.md",
@@ -259,10 +262,7 @@
           "target": "v2-pytest",
           "select": [
             "tests/test_deploy_gate_bounds.py",
-            "tests/test_deploy_gate_evidence.py",
-            "tests/test_deploy_direct_script.py",
             "tests/test_deploy_log_guard.py",
-            "tests/test_deploy_fleet_verdict.py",
             "tests/test_nightly_release_path.py",
             "tests/test_deploy_ordinary_path.py",
             "tests/test_deploy_release_checks.py",
@@ -270,10 +270,7 @@
           ],
           "files": [
             "services/chat-stream-v2/tests/test_deploy_gate_bounds.py",
-            "services/chat-stream-v2/tests/test_deploy_gate_evidence.py",
-            "services/chat-stream-v2/tests/test_deploy_direct_script.py",
             "services/chat-stream-v2/tests/test_deploy_log_guard.py",
-            "services/chat-stream-v2/tests/test_deploy_fleet_verdict.py",
             "services/chat-stream-v2/tests/test_nightly_release_path.py",
             "services/chat-stream-v2/tests/test_deploy_ordinary_path.py",
             "services/chat-stream-v2/tests/test_deploy_release_checks.py",

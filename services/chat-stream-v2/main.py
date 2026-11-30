@@ -29,7 +29,7 @@ import time
 import uuid
 
 import socket
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from module_paths import install as install_module_paths
@@ -76,9 +76,9 @@ from usage_provenance import ProvenanceSink
 from retention import RetentionConfig, RetentionJob
 from routing_integrity import RoutingIntegrity
 from send_timing import send_counter
-from server import RECENT_LIMIT, Server
+from server import RECENT_LIMIT, Server, ServerHooks
 from shutdown_budget import ShutdownBudget, configured_budget_s
-from sessions import Sessions
+from sessions import Sessions, SessionsHooks
 from spawnctl import SHUTDOWN_SPAWN_DRAIN_S, SpawnCtl
 from tmux_transport import Tmux
 from store import Store
@@ -137,6 +137,38 @@ async def _deliver_composite_notice(
     return "handoff"
 
 
+def assemble_retention(store, config=None) -> RetentionJob:
+    """The construction path for RetentionJob that `run()` uses; the usage-history
+    prune and the managed-attachment sweep follow their archive stages."""
+    import attachment_retention
+    import store_usage
+    from retention import RetentionHooks
+    job = RetentionJob(store, config)
+    cursor = [""]
+
+    async def sessions_archived(result) -> None:
+        # Usage generation history (AC10) is never archived with its session:
+        # a row is deleted only 30 days after its close, open rows never.
+        result.history_pruned = await store.submit(
+            lambda conn: store_usage.prune_generation_history_conn(conn, time.time()))
+
+    async def events_stage_done(result, archive_path) -> None:
+        cfg = job.config
+        if cfg.blob_root is None:
+            return
+        # Advance past pinned digests so bounded batches cannot starve later orphans.
+        counts = await store.submit(lambda conn: attachment_retention.sweep_managed(
+            conn, cfg.blob_root, archive_path=archive_path,
+            limit=min(cfg.batch_size, 500), after_sha=cursor[0]))
+        cursor[0] = counts["next_cursor"]
+        result.managed_blobs_deleted = counts["deleted"]
+        result.managed_uploads_reconciled = counts["reconciled"]
+        result.managed_uploads_promoted = counts["promoted"]
+
+    job.hooks = RetentionHooks(on_sessions_archived=sessions_archived, on_events_stage_done=events_stage_done)
+    return job
+
+
 async def _start_restart_notice(*, enabled: bool, **kwargs: Any) -> "asyncio.Task | None":
     """Capture the startup snapshot and schedule the restart notice, or do nothing.
 
@@ -179,7 +211,7 @@ def _read_checkout_sha() -> str:
 
 
 def _read_deploy_stamp_sha(path: str | None) -> str:
-    """The deploy stamp deploy.py writes records the deployed SHA; use it when a
+    """A deploy stamp records the deployed SHA; use it when a
     non-git runtime (an exported tree) has no reachable git HEAD."""
     if not path:
         return ""
@@ -233,6 +265,27 @@ async def _run_machine_stats(server: Server, host: str) -> None:
         except Exception as exc:  # noqa: BLE001 - a host sample must not stop the daemon
             log.warning("machine stats sample failed host=%s: %s", host, exc)
         await asyncio.sleep(STATS_INTERVAL_S)
+
+
+def attach_reconciler_reactions(reconciler):
+    """The presence overlay and the dead-session and survivor notices follow
+    the reconcile facts; `run()` and the tests that assert them call this."""
+    from outbound_notices import reconciler_dead_session_notice, reconciler_survivor_notice
+    from reconciler import ReconcilerHooks
+
+    async def hosts_observed(rows_by_host: dict, observations: dict) -> None:
+        for host, rows in rows_by_host.items():
+            reconciler.presence.apply_observation(rows, observations[host])
+        await reconciler.presence.capture_previews()
+
+    reconciler.hooks = ReconcilerHooks(
+        on_hosts_observed=hosts_observed,
+        on_session_confirmed_dead=lambda row, episode, reason: reconciler_dead_session_notice(
+            reconciler, row, episode, reason),
+        on_survivors_remain=lambda sid, survivors, exhausted: reconciler_survivor_notice(
+            reconciler, sid, survivors, exhausted),
+    )
+    return reconciler
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -322,6 +375,57 @@ def _local_machine_for_spawn(args: argparse.Namespace, configured_machines: tupl
     )
 
 
+def attach_event_push_reactions(event_push):
+    """Presence activity, the routing observer, the capacity refresh and the
+    pin-drift episodes follow the sink's facts; `run()` and the tests that
+    assert them call this."""
+    from event_push import EventPushHooks
+    from pin_drift import PinDrift
+
+    def activity_admitted(stream_id: str, *, generation: str, now_ms: int) -> None:
+        event_push.presence.record_admitted_activity(stream_id, generation=generation, now_ms=now_ms)
+
+    async def event_appended(event: dict) -> None:
+        if event_push.routing_integrity is not None:
+            await event_push.routing_integrity.observe_claude_event(event)
+
+    event_push.hooks = EventPushHooks(
+        on_activity_admitted=activity_admitted, on_event_appended=event_appended,
+        on_batch_broadcast=_refresh_capacity(event_push), on_pin_verdict=PinDrift(event_push).record)
+    return event_push
+
+
+def _refresh_capacity(owner):
+    """The registry copy of capacity after a batch's frames, for event.push and ingest."""
+    import store_capacity_retry
+
+    async def batch_broadcast(stream_ids: list[str]) -> None:
+        if owner.sessions is not None:
+            for sid in stream_ids:
+                await store_capacity_retry.refresh_after_broadcast(owner.store, owner.sessions, sid)
+    return batch_broadcast
+
+
+def attach_ingest_reactions(ingest):
+    """The provenance realign, the capacity refresh and the identity incident
+    follow the pump's facts; `run()` and the tests that assert them call this."""
+    import usage_accounting
+    from error_adapters import ErrorFact
+    from ingest import IngestHooks
+
+    def span_partly_consumed(provider: str, consumed: list[dict], *, native_session_id, state: dict) -> None:
+        usage_accounting.native_provenance(provider, consumed, native_session_id=native_session_id,
+                                           state=state, proof=True)
+
+    async def identity_blocked(episode: str, reason: str):
+        fact = ErrorFact("integrity", "ingest_identity_blocked", episode, stage=reason)
+        return await ingest.alerts.error(fact) if ingest.alerts is not None else None
+
+    ingest.hooks = IngestHooks(on_span_partly_consumed=span_partly_consumed,
+                               on_batch_broadcast=_refresh_capacity(ingest), on_identity_blocked=identity_blocked)
+    return ingest
+
+
 def _spec_catalog(sessions: Sessions) -> object | None:
     """Build the shared memory catalog without importing the v1 service tree."""
     services_root = Path(__file__).resolve().parents[1]
@@ -359,18 +463,84 @@ def assemble_sessions(store, **kwargs) -> Sessions:
     """The one construction path for Sessions, shared by `run()` and tests.
     A bare `Sessions(...)` has no assistant policy."""
     from assistant_policy import AssistantPolicy
+    from notify import offline_close_notification
+    from routing_integrity import overlay_inventory_episode
     sessions = Sessions(store, **kwargs)
     sessions.assistant = AssistantPolicy(store, sessions.local_host)
+
+    def condition(kind: str, **fields: Any) -> None:
+        if sessions.alerts is not None:
+            sessions.alerts.emit(kind, **fields)
+
+    async def durable_condition(kind: str, **fields: Any) -> None:
+        if sessions.alerts is not None:
+            await sessions.alerts.record(kind, **fields)
+
+    sessions.hooks = SessionsHooks(
+        on_condition=condition, on_durable_condition=durable_condition,
+        on_row_rebuilt=lambda sid, row: overlay_inventory_episode(sessions.store, sid, row),
+        on_offline_close=lambda notify, deferred: offline_close_notification(notify, sessions.store, deferred),
+    )
     return sessions
+
+
+def slow_call_reaction(error: Callable[[Any], Awaitable[Any]]) -> Callable[[str, str], Awaitable[None]]:
+    """A Store call past the alert bound becomes one typed daemon fact."""
+    from error_adapters import ErrorFact
+
+    async def slow_call(name: str, day: str) -> None:
+        await error(ErrorFact("daemon_runtime.v1", "store_call_slow", f"{name}:{day}"))
+    return slow_call
+
+
+def loop_stall_reaction(alerts: Any) -> Callable[..., Awaitable[Any]]:
+    """A stalled-loop episode is recorded as the `daemon_loop_stalled` alert."""
+    return lambda **fields: alerts.record("daemon_loop_stalled", **fields)
 
 
 def assemble_blobs(*args, **kwargs) -> BlobStore:
     """The one construction path for BlobStore, shared by `run()` and tests.
     A bare `BlobStore(...)` has no voice uploads."""
+    from blobs import BlobHooks
     from voice_uploads import VoiceUploadStore
     blobs = BlobStore(*args, **kwargs)
+
+    async def blob_committed(msg: dict, sha: str) -> None:
+        finisher = getattr(blobs.error_alerts, "finisher", None)
+        if finisher is not None:
+            await finisher.kick_blob(await blobs.error_alerts.principal(msg), sha)
+
+    async def voice_upload_committed(voice_operation: tuple, sha: str) -> None:
+        await blobs.error_alerts.store.voice_milestone(*voice_operation, 'upload_committed', blob_sha=sha)
+
+    blobs.hooks = BlobHooks(on_blob_committed=blob_committed, on_voice_upload_committed=voice_upload_committed)
     blobs.voice_uploads = VoiceUploadStore(blobs)
     return blobs
+
+
+def attach_spawnctl_reactions(spawnctl: SpawnCtl) -> None:
+    """Reactions to facts spawn control recorded, read late so `run()` may
+    attach the account runtime and notify after construction."""
+    from account_runtime import signal_spawn_refusal
+    from outbound_notices import native_delivery_failure_notice
+    from spawnctl import SpawnCtlHooks
+
+    async def authority_carried(moved: dict, successor_stream_id: str, scheduled: bool) -> None:
+        notify = getattr(spawnctl, "consent_notify", None)
+        if notify is not None:
+            await notify.notification({"type": "notification.create", "producer": "lifecycle.continuity",
+                "title": "Lifecycle manager continued",
+                "body": f"Lifecycle manager continued to {successor_stream_id} ({'scheduled' if scheduled else 'live'})",
+                "severity": "info", "actions": [],
+                "dedup_key": f"lifecycle-carry:{moved['revision']}"})
+
+    spawnctl.hooks = SpawnCtlHooks(
+        on_spawn_refused=lambda *refusal: signal_spawn_refusal(spawnctl, *refusal),
+        on_token_staged=lambda **fields: spawnctl.token_telemetry.record_issuance(**fields),
+        on_native_delivery_failed=lambda *failure: native_delivery_failure_notice(
+            spawnctl.store, spawnctl.sessions, *failure),
+        on_authority_carried=authority_carried,
+    )
 
 
 def assemble_server(**kwargs) -> Server:
@@ -394,7 +564,35 @@ def assemble_server(**kwargs) -> Server:
     server.handlers.update(server.watch_wake.wire_handlers())
     # Operator-only adapter to the Cosmo household store (Pentacle Personal).
     server.handlers.update(Household().wire_handlers())
+    _attach_server_reactions(server)
     return server
+
+
+def _attach_server_reactions(server: Server) -> None:
+    """Reactions to facts the server recorded, read late so tests and
+    `run()` may replace the feature after assembly."""
+    from datetime import datetime, timezone
+    from error_adapters import ErrorFact
+
+    async def broadcast_failed(site: str) -> None:
+        if server.error_alerts is not None:
+            await server.error_alerts.emit(ErrorFact("daemon_runtime.v1", "broadcast_failed",
+                                                     f"{site}:{datetime.now(timezone.utc):%Y-%m-%d}", stage=site))
+
+    async def scoped_blob_uploaded(sha: str, credential_id: str) -> None:
+        await server.store.record_scoped_owner(kind="blob", key=sha, credential_id=credential_id)
+
+    async def spawn_unfrozen() -> None:
+        if server.lane_rulings is not None:
+            await server.lane_rulings.tick()
+
+    server.hooks = ServerHooks(
+        on_broadcast_failed=broadcast_failed,
+        on_scoped_blob_uploaded=scoped_blob_uploaded,
+        on_token_checked=lambda **fields: server.token_telemetry.record_verification(**fields),
+        on_spawn_unfrozen=spawn_unfrozen,
+        on_assistant_rebound=lambda composite: composite.wake_route_worker(),
+    )
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -407,9 +605,9 @@ async def run(args: argparse.Namespace) -> int:
     lifecycle = DaemonLifecycle(store, host=args.local_host)
     tmux = Tmux(args.tmux_bin)
     alerts = Alerts(store)
-    store.call_diag.alert = alerts.error
-    store.read_diag.alert = store.history_read_diag.alert = alerts.error
-    watchdog = LoopWatchdog.from_env(store, alerts)
+    store.call_diag.on_slow_call = store.read_diag.on_slow_call = store.history_read_diag.on_slow_call = (
+        slow_call_reaction(alerts.error))
+    watchdog = LoopWatchdog.from_env(store, loop_stall_reaction(alerts))
     # Peers come from `machines.json` (lifted v1 config: PENTACLE_MACHINES_JSON /
     # PENTACLE_MACHINES_FILE / ~/.config/pentacle-stream/machines.json). Every
     # machine with an ssh_target that is not this host is a peer; with none, v2
@@ -453,6 +651,7 @@ async def run(args: argparse.Namespace) -> int:
         owner_instance_id=lifecycle.instance_id,
         submission_proof=submission_proof,
     )
+    attach_spawnctl_reactions(spawnctl)
     comms = Comms(
         store, sessions, spawnctl, hosts=hosts, blob_store=blobs,
         submission_proof=submission_proof,
@@ -887,6 +1086,7 @@ async def run(args: argparse.Namespace) -> int:
         host_stats_handler=server.merge_host_stats,
         provenance=provenance_sink,
     )
+    attach_event_push_reactions(event_push)
     server.handlers.update(event_push.wire_handlers())
     from watch_wake import WatchWake, run_reconcile_callbacks
     watch_wake = WatchWake(
@@ -928,6 +1128,7 @@ async def run(args: argparse.Namespace) -> int:
         spawnctl=spawnctl,
         on_reconcile_tick=reconcile_callbacks,
     )
+    attach_reconciler_reactions(reconciler)
     server.reconciler = reconciler
 
     # Daff seat recovery: daemon-owned respawn of the Daff assistant only.  The primary
@@ -1180,7 +1381,7 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_retention:
         cfg = RetentionConfig.from_env()
         cfg.blob_root = Path(args.blob_root)
-        tasks.append(asyncio.create_task(RetentionJob(store, cfg).run_forever(), name="retention"))
+        tasks.append(asyncio.create_task(assemble_retention(store, cfg).run_forever(), name="retention"))
         log.info("retention: every %.0fs, cap %d rows/pass", cfg.interval_s, cfg.max_rows_per_pass)
     # Structured transcript ingest owns local transcript event persistence and
     # activity.
@@ -1193,6 +1394,13 @@ async def run(args: argparse.Namespace) -> int:
                         inventory_emitter=inventory_emitter,
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
+        attach_ingest_reactions(ingest)
+        # S2 PR 2: send and tell proof waiters read the queue map, hint the
+        # ingest task and wake on its commit signal.
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        send_counter.pending_probe = store.pending_send_receipt_counts
+        comms.submission_proof.proof_wake = ingest.proof_wake
+        ingest.queue_map.on_unclaimed = comms.promote_queued_send
         tasks.append(asyncio.create_task(ingest.run_forever(), name="ingest"))
         log.info("ingest: every %.1fs, cap %d events/pass", icfg.interval_s, icfg.max_events_per_pass)
 

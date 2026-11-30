@@ -2,7 +2,6 @@
 import asyncio
 from dataclasses import replace
 import json
-import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -92,68 +91,6 @@ def test_precondition_failure_does_not_enter_journey(monkeypatch):
     assert result['phase'] == 'precondition'
     assert result['reason'] == 'active_pid_missing'
     assert result['teardown'] == 'not_run'
-
-
-def test_delivery_red_is_independent_in_release_and_nightly(tmp_path, monkeypatch):
-    from deploy import deploy as d
-    from tools import nightly_journey as nightly
-
-    failure = {**probe.new_receipt(SHA), 'classification': 'delivery_failure',
-               'phase': 'receive', 'teardown': 'passed', 'active_instance': {'sha': SHA, 'pid': 999}}
-    failure['assertions']['publish'] = 'passed'
-    failure['assertions']['receive'] = 'failed'
-    service = d.SERVICES['chat-streamd-v2']
-    machines = tmp_path / 'machines.json'
-    machines.write_text(json.dumps({'machines': [{'name': 'fixture', 'ssh_target': None}],
-                                    'client_delivery_incident': 'fixture__existing_delivery'}))
-    notices = []
-    monkeypatch.setattr(d, '_release_machines_file', lambda *a: str(machines))
-    monkeypatch.setattr(d, '_launchd_state', lambda *a: d.LaunchdState(loaded=True, pid=999))
-    monkeypatch.setattr(d, '_daemon_log_paths', lambda *a: (tmp_path / 'out', tmp_path / 'err'))
-    monkeypatch.setattr(d, '_managed_log_config', lambda *a: None)
-    monkeypatch.setattr(d, '_process_start', lambda *a: 'fixture start')
-    monkeypatch.setattr(d, '_scan_slow_consumer_window', lambda *a, **k: {'outcome': 'passed'})
-    monkeypatch.setattr(d, '_notify_failed_checks', lambda *args: notices.append(args[3]))
-
-    def runner(argv, cwd):
-        if any(arg.endswith('release_client_delivery.py') for arg in argv):
-            assert argv[-4:] == ('--target-sha', SHA, '--active-pid', '999')
-            return subprocess.CompletedProcess(argv, 1, json.dumps(failure), '')
-        if any(arg.endswith('spawn_fleet_smoke.py') for arg in argv):
-            cells = [dict(host='fixture', provider=provider, prompt_mode=mode, outcome='passed')
-                     for provider in ('claude', 'codex') for mode in ('prompted', 'promptless')]
-            return subprocess.CompletedProcess(argv, 0, json.dumps({'cells': cells}), '')
-        return subprocess.CompletedProcess(argv, 0, '{"outcome":"passed"}', '')
-
-    original = {'sha': SHA}
-    release_stamp = dict(original)
-    checks = d.run_post_release_checks(service, tmp_path, SHA, release_stamp, runner=runner)
-    assert release_stamp['disposition'] == 'active with failed checks'
-    assert checks['client_delivery'] == {
-        **failure,
-        'active_instance': {**failure['active_instance'], 'process_start': 'fixture start'},
-        'cause_target': 'fixture__existing_delivery',
-        'receipt': str(d._stamp_path(tmp_path, service)),
-    }
-    assert all(result['outcome'] == 'passed' for name, result in checks.items() if name != 'client_delivery')
-
-    # Nightly uses the same delivery verdict but no longer runs fleet or front-desk smoke.
-    class Socket:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def recv(self, **kwargs): return json.dumps({'type': 'welcome', 'runtime_sha': SHA})
-    monkeypatch.setattr(d, 'connect', lambda *a, **k: Socket())
-    monkeypatch.setattr(d, '_run', runner)
-    monkeypatch.setattr(d, '_capture_log_offsets', lambda *a, **k: {})
-    args = SimpleNamespace(checkout=tmp_path, service=service.name, evidence=tmp_path / 'evidence')
-    assert nightly.check_release(args, deploy_module=d) == 1
-    record = json.loads((args.evidence / 'receipt.json').read_text())
-    nightly_receipt = str(args.evidence / 'receipt.json')
-    assert record['checks'] == {'slow_consumer': checks['slow_consumer'],
-                                'client_delivery': {**checks['client_delivery'], 'receipt': nightly_receipt}}
-    assert record['result'] == 'FAIL'
-    assert notices == [checks]
-    assert original == {'sha': SHA}
 
 
 def test_nightly_delivery_incident_preserves_notification_and_skips_generic_writer(tmp_path, monkeypatch):

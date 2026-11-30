@@ -17,7 +17,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from boot_ready import approval_prompt_visible
 from machines import ssh_command, ssh_tmux_command
 from prockill import spawn_options, terminate_and_reap
 from sessions import VerbError
@@ -28,86 +27,7 @@ RECEIPT_TIMEOUT_S = 15.0
 POLL_INTERVAL_S = 0.1
 CAPTURE_LINES = "-200"
 NEEDLE_MAX = 24
-PROVIDER_PROMPT_WAITING = "provider_prompt_waiting"
-_PROMPT_WAITING_MESSAGE = "The seat is waiting on an approval prompt in its terminal"
 
-
-def approval_prompt_refusal(stream_id: str, path: str, phase: str) -> VerbError:
-    stream_hash = hashlib.sha256(stream_id.encode()).hexdigest()[:16]
-    log.info("%s stream_hash=%s path=%s phase=%s", PROVIDER_PROMPT_WAITING, stream_hash, path, phase)
-    detail = " and nothing was sent" if phase == "not_started" else ""
-    return VerbError(PROVIDER_PROMPT_WAITING, _PROMPT_WAITING_MESSAGE + detail, phase=phase)
-
-
-# A14b Step 2 observes the positive-composer rule and never enforces it. A
-# caller records its pre-paste or pre-retry frame here, and Tmux.paste or
-# Tmux.send_enter emits the attempt's single `a14b_input` line.
-_A14B_PENDING: ContextVar[dict[str, Any] | None] = ContextVar("a14b_pending", default=None)
-
-
-def _a14b_attempt(provider: str | None, path: str | None, attempt_id: str | None) -> dict[str, Any]:
-    return {
-        "provider": provider if provider in ("claude", "codex") else "other" if provider else "unbound",
-        "path": path,
-        "attempt_hash": hashlib.sha256(attempt_id.encode()).hexdigest()[:16] if attempt_id else None,
-    }
-
-
-def a14b_observed(
-    refused: bool, pane: str | None, boundary: str, *,
-    provider: str | None = None, path: str | None = None, attempt_id: str | None = None,
-) -> bool:
-    """Return Step 1's `refused` unchanged. A Step 1 refusal emits its line now;
-    otherwise the frame waits for the paste or Enter that follows."""
-    try:
-        attempt = {**_a14b_attempt(provider, path, attempt_id), "boundary": boundary}
-        if pane is not None:
-            _a14b_evaluate(attempt, pane, boundary)
-        if refused:
-            _a14b_emit(attempt, "refuse", boundary)
-        else:
-            _A14B_PENDING.set(attempt)
-    except Exception:  # noqa: BLE001 - observation can never change input
-        log.debug("a14b_input observation failed", exc_info=True)
-    return refused
-
-
-def _a14b_take(boundaries: tuple[str, ...]) -> dict[str, Any]:
-    pending = _A14B_PENDING.get()
-    _A14B_PENDING.set(None)
-    if pending is not None and pending["boundary"] in boundaries:
-        return pending
-    return {**_a14b_attempt(None, None, None), "boundary": boundaries[0]}
-
-
-def _a14b_evaluate(attempt: dict[str, Any], pane: str | None, boundary: str) -> None:
-    """Keep the first refusing boundary, else the latest allowing frame."""
-    if attempt.get("decision") not in (None, "allow"):
-        return
-    try:
-        from boot_ready import composer_redacted_tail, composer_shape, positive_composer_decision
-        provider = attempt["provider"]
-        decision = positive_composer_decision(pane or "", provider)
-        shape = "\n".join(("a14b-shape-v1", provider, *composer_shape(pane or "")))
-        attempt.update(boundary=boundary, decision=decision,
-                       shape_hash=hashlib.sha256(shape.encode()).hexdigest()[:16])
-        attempt.pop("tail_shape", None)
-        if decision != "allow" and (pane or "").strip():
-            # A failed exemption retains the last three rows, reduced to structure.
-            attempt["tail_shape"] = composer_redacted_tail(pane or "")
-    except Exception:  # noqa: BLE001 - observation can never change input
-        log.debug("a14b_input evaluation failed", exc_info=True)
-
-
-def _a14b_emit(attempt: dict[str, Any], baseline: str, boundary: str) -> None:
-    try:
-        if "decision" not in attempt:
-            _a14b_evaluate(attempt, None, attempt.get("boundary", boundary))  # no frame
-        fields = ("provider", "path", "boundary", "decision", "attempt_hash", "shape_hash", "tail_shape")
-        payload = {key: attempt[key] for key in fields if key in attempt}
-        log.info("a14b_input %s", json.dumps({**payload, "baseline": baseline}, sort_keys=True))
-    except Exception:  # noqa: BLE001 - observation can never change input
-        log.debug("a14b_input emission failed", exc_info=True)
 
 TRANSCRIPT_DIRS = ("/.claude/projects/", "/.codex/sessions/", "/.gemini/sessions/", "/.cursor/sessions/")
 #: A delayed-restart adoption means the brief was among the LAST things
@@ -563,20 +483,8 @@ class Tmux:
 
     async def paste(self, name: str, text: str, *, reject_mode: bool = False,
                     preserve_newlines: bool = False) -> str | None:
-        a14b = _a14b_take(("before_paste",))
-        a14b["baseline"] = "aborted"
-        try:
-            return await self._paste(name, text, reject_mode=reject_mode,
-                                     preserve_newlines=preserve_newlines, a14b=a14b)
-        finally:
-            _a14b_emit(a14b, a14b.pop("baseline"), "before_enter")
-
-    async def _paste(
-        self, name: str, text: str, *, reject_mode: bool, preserve_newlines: bool,
-        a14b: dict[str, Any],
-    ) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
-        paste of the whole message, then Enter unless an approval menu is focused.
+        paste of the whole message, then Enter.
         No chunking or stray control sequences. tmux 3.4 does not treat `-` as a
         portable stdin path for `load-buffer`, so stage one private local or
         remote file and load that path instead."""
@@ -623,20 +531,10 @@ class Tmux:
                     "pane_mode_active", "pane mode changed after compaction paste",
                     phase=phase,
                 )
-            try:
-                pane = await self.capture_checked(name)
-            except VerbError as exc:
-                log.warning("pre_enter_capture_failed code=%s", exc.code)
-                pane = ""
-            _a14b_evaluate(a14b, pane, "before_enter")
-            if approval_prompt_visible(pane):
-                a14b["baseline"] = "refuse"
-                raise VerbError(PROVIDER_PROMPT_WAITING, _PROMPT_WAITING_MESSAGE, phase=phase)
             phase = "enter_failed"
             rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "send-keys Enter failed", phase=phase)
-            a14b["baseline"] = "allow"
         finally:
             if local_path is not None:
                 await asyncio.to_thread(Path(local_path).unlink, missing_ok=True)
@@ -668,26 +566,21 @@ class Tmux:
 
     async def send_enter(self, name: str, *, reject_mode: bool = False) -> str | None:
         """Enter-only retry seam; callers must never paste the body again."""
-        a14b, baseline = _a14b_take(("retry_enter", "trust_enter")), "aborted"
-        try:
-            if reject_mode:
-                if not await self.input_mode_clear(name):
-                    raise VerbError(
-                        "pane_mode_active", "pane mode blocks compaction Enter",
-                        phase="not_started",
-                    )
-                pane_in_mode = False
-            else:
-                pane_in_mode = await self._cancel_copy_mode(name)
-            rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
-            if rc != 0:
+        if reject_mode:
+            if not await self.input_mode_clear(name):
                 raise VerbError(
-                    "paste_failed", out.strip() or "send-keys Enter failed", phase="enter_failed",
+                    "pane_mode_active", "pane mode blocks compaction Enter",
+                    phase="not_started",
                 )
-            baseline = "allow"
-            return "pane_in_mode" if pane_in_mode else None
-        finally:
-            _a14b_emit(a14b, baseline, a14b["boundary"])
+            pane_in_mode = False
+        else:
+            pane_in_mode = await self._cancel_copy_mode(name)
+        rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
+        if rc != 0:
+            raise VerbError(
+                "paste_failed", out.strip() or "send-keys Enter failed", phase="enter_failed",
+            )
+        return "pane_in_mode" if pane_in_mode else None
 
     async def pretrust_codex_cwd(self, cwd: str, *, code_home: str | None = None) -> None:
         """Persist trust on the same host and CODEX_HOME as the provider."""

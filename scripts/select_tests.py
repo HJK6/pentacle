@@ -364,7 +364,8 @@ def check_coverage(repo: Path, base: str, head: str, *, python: str, timeout: fl
 
 def validate_map(mapping, targets):
     require(isinstance(mapping, dict) and set(mapping) == {
-        "schema", "module_aliases", "docs_only", "broad_paths", "external_inputs", "full_gates", "boundaries"
+        "schema", "module_aliases", "service_py_always_selects", "docs_only", "broad_paths", "external_inputs",
+        "full_gates", "boundaries"
     }, "invalid map fields")
     require(mapping["schema"] == "pentacle.test-selection.v1", "unsupported map schema")
     aliases = mapping["module_aliases"]

@@ -16,7 +16,7 @@ from comms import Comms  # noqa: E402
 from ledger import Ledger  # noqa: E402
 from reconciler import ReconcileConfig, SessionReconciler  # noqa: E402
 from server import Server  # noqa: E402
-from main import assemble_server
+from main import assemble_server, attach_reconciler_reactions
 from sessions import Sessions, VerbError  # noqa: E402
 from main import assemble_sessions
 from store import Store  # noqa: E402
@@ -122,12 +122,12 @@ async def _open_remote(tmux: _FakeTmux, *, online: bool = True):
         hosts,
         config=PresenceConfig(list_timeout_s=0.1),
     )
-    reconciler = SessionReconciler(
+    reconciler = attach_reconciler_reactions(SessionReconciler(
         sessions,
         hosts,
         presence=presence,
         config=ReconcileConfig(interval_s=60, threshold_checks=2),
-    )
+    ))
     return store, sessions, hosts, reconciler
 
 
@@ -564,7 +564,7 @@ def test_local_observation_precedes_presence_capture() -> None:
             await sessions.refresh()
             hosts = _FakeHosts(_FakeTmux((0, "")), online=True)
             presence = RemotePresence(sessions, hosts)
-            reconciler = SessionReconciler(sessions, hosts, presence=presence)
+            reconciler = attach_reconciler_reactions(SessionReconciler(sessions, hosts, presence=presence))
             trace: list[str] = []
             observe_local = reconciler._observe_local
 
@@ -599,10 +599,10 @@ def test_remote_dead_pane_closes_after_two_passes() -> None:
             return None
 
         alert_sink = type("Alerts", (), {"emit": lambda _self, kind, **fields: alerts.append((kind, fields)), "record": record})()
-        reconciler = SessionReconciler(
+        reconciler = attach_reconciler_reactions(SessionReconciler(
             sessions, hosts, presence=original.presence, alerts=alert_sink,
             config=ReconcileConfig(threshold_checks=2),
-        )
+        ))
         try:
             first = await reconciler.reconcile_once()
             second = await reconciler.reconcile_once()
@@ -625,10 +625,10 @@ def test_terminal_report_authorization_is_generation_scoped() -> None:
         tmux = _FakeTmux((1, "no server running on socket"))
         store, sessions, hosts, original = await _open_remote(tmux)
         outbound = AsyncMock()
-        reconciler = SessionReconciler(
+        reconciler = attach_reconciler_reactions(SessionReconciler(
             sessions, hosts, presence=original.presence, outbound=outbound,
             config=ReconcileConfig(threshold_checks=2),
-        )
+        ))
         try:
             await store.update_session(
                 "hostb", "v2-ghost", parent_stream_id="hosta:parent",

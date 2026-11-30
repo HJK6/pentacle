@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 import retention as r
+from main import assemble_retention
 from store import Store
 from test_retention import CREATED_AT, EVENT_SCHEMA_SQL, HOST, cfg, run_pass, seed, sid
 from test_retention_archive_order import archive_of, rows, write
@@ -115,7 +116,7 @@ def store_pass(db: Path, config: r.RetentionConfig, on_store_connection) -> r.Pa
         store.start()
         try:
             await store.submit(on_store_connection)
-            return await r.RetentionJob(store, config).run_pass()
+            return await assemble_retention(store, config).run_pass()
         finally:
             store.stop()
     return asyncio.run(go())
@@ -200,7 +201,7 @@ def captured_probes(db: Path) -> list[str]:
         store.start()
         try:
             await store.submit(lambda conn: conn.set_trace_callback(trace))
-            return await r.RetentionJob(store, cfg()).run_pass()
+            return await assemble_retention(store, cfg()).run_pass()
         finally:
             store.stop()
     assert asyncio.run(go()).events_moved == 3

@@ -336,7 +336,7 @@ class Runtime:
             intent["prior_sha"], [b for b in accounts["selected_bindings"] if b["host"] in prior_scope["included_hosts"]])
         arguments = plist.get("ProgramArguments", [])
         self.d._validate_v2_launchd_program(self.repo, arguments)
-        # Match packet/activation-evidence.py's optional unbuffered prefix.
+        # The launch arguments may carry an optional unbuffered -u prefix.
         main_index = 2 if len(arguments) > 1 and arguments[1] == "-u" else 1
         if len(arguments) <= main_index or arguments[main_index] != str(self.repo / SERVICE / "main.py"):
             raise Invalid("installed daemon must execute the target checkout main.py")

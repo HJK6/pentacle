@@ -16,6 +16,7 @@ import pytest
 from alerts import Alerts
 from error_adapters import ErrorFact
 from loop_watchdog import RequestTiming, request_timing
+from main import slow_call_reaction
 from store import Store
 import store_call_diag
 import store_host_transfer as host_transfer
@@ -118,7 +119,7 @@ async def test_long_qualname_is_bounded_in_line_and_alert(tmp_path, caplog, monk
         return 7
     op.__qualname__ = "Very.long<locals>." + "x" * 250
     s = Store(str(tmp_path / "hot.db")); s.start()
-    s.call_diag.alert = sink
+    s.call_diag.on_slow_call = slow_call_reaction(sink)
     try:
         assert await s.submit(op) == 7
         await finish_prior_store_calls(s)
@@ -232,6 +233,29 @@ def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wa
     assert (read_line["worker"], read_line["queue_ms"], read_line["queue_max_ms"]) == ("feature", 750.0, 500.0)
 
 
+def test_hourly_line_names_top_ten_ungrouped_callables(caplog):
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.store")
+    diag = store_call_diag.StoreCallDiag()
+    caller = "queued_send_now.QueuedSendNow._tick"
+    mix = {f"Feature.op{i}": (1 if i % 2 == 0 else 3, (i + 1) / 64) for i in range(12)}
+    for name, (calls, each) in mix.items():
+        for _ in range(calls):
+            diag.record(name, False, None, 0, 0, each, caller)
+    # Grouped, core-caller and unknown-caller calls stay out of the list.
+    diag.record("QueuedSendNow._tick.locals.pending", False, None, 0, 0, 1, caller)
+    diag.record("Feature.op0", False, None, 0, 0, 1, "server.ChatServer.hello")
+    diag.record("Feature.op0", False, None, 0, 0, 1)
+    diag.record("next", False, None, 3601, 3601, 3601)
+    [line] = lines(caplog, "store_call_top")
+    expected = sorted(((name, calls, round(calls * each * 1000, 3)) for name, (calls, each) in mix.items()),
+                      key=lambda op: op[2], reverse=True)[:10]
+    assert [(op["name"], op["calls"], op["execution_ms"]) for op in line["feature_ungrouped_top"]] == expected
+    assert line["feature_ungrouped"]["calls"] == 24
+    # The next window starts empty.
+    diag.record("later", False, None, 7201, 7201, 7201)
+    assert lines(caplog, "store_call_top")[1]["feature_ungrouped_top"] == []
+
+
 @pytest.mark.asyncio
 async def test_snapshot_and_other_notice_reads_are_named_separately(store, caplog, monkeypatch):
     from error_alerts import ErrorAlerts
@@ -300,7 +324,7 @@ async def test_ten_slow_calls_of_one_operation_schedule_one_alert_per_day():
 
     async def sink(fact):
         facts.append(fact)
-    diag.alert = sink
+    diag.on_slow_call = slow_call_reaction(sink)
     loop = asyncio.get_running_loop()
     for _ in range(10):
         diag.record("Store.op_one", False, loop, 0.0, 0.0, 3.0)
@@ -327,7 +351,7 @@ async def test_alert_reaches_error_alerts_emit_through_alerts_error():
     alerts = Alerts()
     alerts.sink = Sink()
     diag = store_call_diag.StoreCallDiag(today=lambda: "2026-11-11")
-    diag.alert = alerts.error
+    diag.on_slow_call = slow_call_reaction(alerts.error)
     diag.record("Store.op", False, asyncio.get_running_loop(), 0.0, 0.5, 3.0)
     await settle()
     assert emitted == [(ErrorFact("daemon_runtime.v1", "store_call_slow", "Store.op:2026-11-11"), None)]
@@ -343,7 +367,7 @@ async def test_raising_alert_sink_never_changes_results_or_futures(tmp_path, mon
         calls.append(fact)
         raise RuntimeError("sink down")
     s = Store(str(tmp_path / "hot.db")); s.start()
-    s.call_diag.alert = sink
+    s.call_diag.on_slow_call = slow_call_reaction(sink)
     try:
         assert await asyncio.wait_for(s.submit(slow_client_op), 5) == "client"
         with pytest.raises(LookupError, match="kept"):
@@ -381,7 +405,7 @@ async def test_alert_path_store_calls_are_logged_but_never_alert(tmp_path, caplo
         facts.append(fact)
         await s.submit(slow_job_op)  # the alert path's own slow store call
         done.set()
-    s.call_diag.alert = sink
+    s.call_diag.on_slow_call = slow_call_reaction(sink)
     try:
         assert await s.submit(slow_client_op) == "client"
         await asyncio.wait_for(done.wait(), 5)
