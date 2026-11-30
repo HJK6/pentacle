@@ -143,6 +143,8 @@ class StoreCallDiag:
         self.worker = worker
         self.expired = 0
         self._queue_wait = self._queue_max = 0.0
+        #: Most reads waiting at once in this window; set by the reader thread at dequeue.
+        self.queue_depth_max = 0
         self._ungrouped = [0, 0.0]
         self._window_origin: float | None = window_origin
         self._totals: dict[str, list] = {}
@@ -215,10 +217,12 @@ class StoreCallDiag:
                            "execution_ms": round(sum(t[1] for t in self._totals.values()) * 1000, 3)},
              "instrumentation_failures": self.failures, "worker": self.worker, "expired": self.expired,
              **({"queue_ms": round(self._queue_wait * 1000, 3), "queue_max_ms": round(self._queue_max * 1000, 3)}
-                if self.worker != "writer" else {})},
+                if self.worker != "writer" else {}),
+             **({"queue_depth_max": self.queue_depth_max} if self.worker == "feature" else {})},
             separators=(",", ":")))
         self._totals, self._window_start = {}, self._window_boundary(now)
         self.expired, self._queue_wait, self._queue_max, self._ungrouped = 0, 0.0, 0.0, [0, 0.0]
+        self.queue_depth_max = 0
 
     def _hand_off(self, name: str, loop) -> None:
         # Schedule only; the worker never waits on, re-enters or networks for the alert.
