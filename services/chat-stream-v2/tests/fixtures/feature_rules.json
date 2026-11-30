@@ -75,7 +75,7 @@
   "error_alerts:ErrorAlerts.notice_rows": "feature_read_pending",
   "front_desk_digest:FrontDeskDigest._retained_tell_hold": "feature_write",
   "front_desk_digest:FrontDeskDigest._rows": "feature_write",
-  "front_desk_digest:FrontDeskDigest.tick": "feature_read_pending",
+  "front_desk_digest:FrontDeskDigest.tick": "feature_write",
   "host_transfer:HostTransfer.cleanup_preparations": "feature_write",
   "host_transfer:HostTransfer.commit": "feature_write",
   "host_transfer:HostTransfer.drive": "feature_write",

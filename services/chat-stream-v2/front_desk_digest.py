@@ -212,38 +212,58 @@ class FrontDeskDigest:
             evaluated_at=rows[-1]['created_at'])
         return nid, body
 
+    @staticmethod
+    def _held(conn, target):
+        """Typed and plain held rows for the binding, oldest first."""
+        import store_lifecycle_authority
+        from store_assistant_binding import front_desk_aliases_conn
+        # Held rows were never attempted, so rows held for a proved former
+        # FD seat fold for the current binding with their original deadline.
+        recipients = sorted({target} | front_desk_aliases_conn(conn, store_lifecycle_authority.configured(conn)))
+        marks = ','.join('?' * len(recipients))
+        pending = [dict(row) for row in conn.execute(
+            f"SELECT * FROM v2_outbound_notices WHERE kind=? AND recipient_stream_id IN ({marks}) "
+            "AND delivered_at IS NULL AND terminal_at IS NULL ORDER BY created_at,notice_id",
+            (HELD_KIND, *recipients))]
+        typed = [row for row in pending if json.loads(row.get('metadata') or '{}').get('error_alert_v1')]
+        return typed, [row for row in pending if row not in typed]
+
+    def _due(self, rows, now, deadline_s):
+        """Whether a bucket folds now: its oldest row is past the deadline, or holding is off."""
+        from datetime import datetime
+        if not rows:
+            return False
+        oldest = datetime.fromisoformat(rows[0]['created_at'].replace('Z', '+00:00')).timestamp()
+        return not self.enabled() or now >= oldest + deadline_s
+
     async def tick(self, now=None):
         """Atomically fold due held rows into the existing lane_digest outbox."""
-        from datetime import datetime
+        binding = self.binding()
+        if not binding:
+            return
+        now = time.time() if now is None else now
+        deadline_s = self.deadline_s()
+        # Only a due bucket can change anything. The writer takes the binding
+        # afresh and recomputes its own members; an error lets it decide.
+        try:
+            if not await self.store.read_feature(lambda conn: any(
+                    self._due(rows, now, deadline_s) for rows in self._held(conn, binding[0]))):
+                return
+        except Exception:
+            pass
         binding = self.binding()
         if not binding:
             return
         target, generation = binding
-        now = time.time() if now is None else now
-        deadline_s = self.deadline_s()
         def op(conn):
-            import store_lifecycle_authority
-            from store_assistant_binding import front_desk_aliases_conn
-            # Held rows were never attempted, so rows held for a proved former
-            # FD seat fold for the current binding with their original deadline.
-            recipients = sorted({target} | front_desk_aliases_conn(conn, store_lifecycle_authority.configured(conn)))
-            marks = ','.join('?' * len(recipients))
             with conn:
-                pending = [dict(row) for row in conn.execute(
-                    f"SELECT * FROM v2_outbound_notices WHERE kind=? AND recipient_stream_id IN ({marks}) "
-                    "AND delivered_at IS NULL AND terminal_at IS NULL ORDER BY created_at,notice_id",
-                    (HELD_KIND, *recipients))]
-                typed = [row for row in pending if json.loads(row.get('metadata') or '{}').get('error_alert_v1')]
-                pending = [row for row in pending if row not in typed]
+                typed, pending = self._held(conn, target)
                 self._fold_errors(conn, typed, target, generation, now, deadline_s)
-                if not pending:
-                    return
-                oldest = datetime.fromisoformat(pending[0]['created_at'].replace('Z', '+00:00')).timestamp()
                 # Turning admission off also drains the pre-existing backlog
                 # on the next sweep. A restart retains the original deadline;
                 # held rows from a prior generation or a prior bound seat are
                 # folded for the current binding rather than stranded forever.
-                if self.enabled() and now < oldest + deadline_s:
+                if not self._due(pending, now, deadline_s):
                     return
                 nid, body = self._block(pending)
                 _insert_outbound_notice_conn(conn, notice_id=nid, tell_id=nid, kind='lane_digest', dedupe_key=nid,
@@ -258,11 +278,7 @@ class FrontDeskDigest:
 
     def _fold_errors(self, conn, rows, target, generation, now, deadline_s):
         """Bound typed members separately; commit digest and member links together."""
-        from datetime import datetime
-        if not rows:
-            return
-        oldest = datetime.fromisoformat(rows[0]['created_at'].replace('Z', '+00:00')).timestamp()
-        if self.enabled() and now < oldest + deadline_s:
+        if not self._due(rows, now, deadline_s):
             return
         batches = []
         batch = []
