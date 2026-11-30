@@ -115,7 +115,6 @@
   "store:Store.append_send_receipt": "core",
   "store:Store.append_session_event": "core",
   "store:Store.append_session_events_lifecycle_cas": "core",
-  "store:Store.assistant_mirror_event_for_source": "feature_read_pending",
   "store:Store.assistant_mirror_state": "core",
   "store:Store.atomic_claim_or_replay": "core",
   "store:Store.begin_satellite_push": "core",

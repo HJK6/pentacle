@@ -45,7 +45,7 @@ GROUPS = (
 )
 #: Reported apart from `groups`, so `feature_total` keeps its earlier sum.
 FEATURE_GROUPS = (
-    ("mirror_lookup", ("Store.assistant_mirror_event_for_source",)),
+    ("mirror_lookup", ("Store.assistant_mirror_event",)),
     ("lane_lifecycle", ("_WorkLanesStoreMixin.reconcile_lane_lifecycle",)),
     ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm")),
     ("window_schedule", ("WindowSchedule.run_forever.locals.due", "WindowSchedule.materialise_due_recurring.locals.due")),

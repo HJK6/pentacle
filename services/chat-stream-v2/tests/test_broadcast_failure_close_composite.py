@@ -16,6 +16,7 @@ from assistant_lane_rulings import AssistantLaneRulings
 from sessions import Sessions
 from main import assemble_server, assemble_sessions
 from store import Store
+from mirror_fixtures import _file_db_dir, file_db, mirror_fate_agreement  # noqa: F401
 from event_push import EventPush
 from ingest import Ingest, report_broadcast_failure
 from test_assistant_dispatch_turn_final import Harness
@@ -59,7 +60,7 @@ async def _commit(site, h, broadcast):
 
 
 async def _run(site, *, fail=True):
-    store = Store(":memory:"); store.start()
+    store = Store(file_db()); store.start()
     root = await store.open_session("fixture-root", "visible", provider="claude", pane_pid="4242", visibility="hidden")
     dispatch = lambda _route: asyncio.sleep(0, {"delivery": "landed"})  # noqa: E731
     config = replace(_config(root["session_generation"]), strict_publication_default=site == "unanswered")
@@ -124,7 +125,7 @@ def _row(i, *, pushed):
 async def _batch(site, tmp_path, *, fail="mirror"):
     """Every row of one batch mirrors to the composite stream; row 0's mirror send, or row 1's source send, fails."""
     (rollout := tmp_path / "rollout.jsonl").write_text("\n".join([_SESSION_META, *(_row(i, pushed=False) for i in range(3))]) + "\n")
-    store = Store(":memory:"); store.start()
+    store = Store(file_db()); store.start()
     root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242",
                                     visibility="hidden", jsonl_path=str(rollout))
     composite = AssistantComposite(store, config=_config(root["session_generation"]),
@@ -143,6 +144,17 @@ async def _batch(site, tmp_path, *, fail="mirror"):
             await asyncio.Event().wait()  # Held until the test cancels the push.
         return await lookup(source_event_id)
     store.assistant_mirror_event_for_source = counted
+    fetch = store.assistant_mirror_event
+    async def fetched(event_id):  # A mirror the append reported is fetched by id.
+        lookups.append(event_id)
+        return await fetch(event_id)
+    store.assistant_mirror_event = fetched
+    if fail in {"lookup", "cancel"}:  # A store that reports no fates: the repair looks the mirrors up by source.
+        append = store.append_session_events_lifecycle_cas
+        async def unreported(entries, **kwargs):
+            kwargs.pop("mirror_fates", None)
+            return await append(entries, **kwargs)
+        store.append_session_events_lifecycle_cas = unreported
     async def failing(frame):
         event = frame.get("event") or {}
         if frame.get("type") == "chat.event" and ((event.get("stream_id") == ASSISTANT) if fail == "mirror"

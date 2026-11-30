@@ -2759,7 +2759,9 @@ class Server:
                 actor = (auth.get('stream_id'), auth.get('session_generation'))
                 await self.store.require_current_actor(*actor)
                 actor_reset = host_transfer.actor_context.set(actor)
-            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events'}:
+            # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
+            if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
+                                                        'event.push'}:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):

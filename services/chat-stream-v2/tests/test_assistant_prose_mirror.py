@@ -9,6 +9,7 @@ from ingest import append_ingested_event
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from store import Store
+from mirror_fixtures import _file_db_dir, file_db, mirror_fate_agreement  # noqa: F401
 
 
 ASSISTANT = "fixture-chat:assistant"
@@ -48,7 +49,7 @@ def _source_event(text: str = "A proactive milestone") -> dict:
 
 def test_bound_operator_prose_is_projected_into_canonical_chat():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -162,7 +163,7 @@ async def _operator_trigger(store, composite, *, identity="operator-fixture",
 
 def test_held_dispatch_receipt_suppresses_reply_before_final_publish():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -198,7 +199,7 @@ def test_held_dispatch_receipt_suppresses_reply_before_final_publish():
 def test_ambiguous_route_states_suppress_and_failed_releases():
     async def _go():
         for state in ("intent", "committed_pending", "uncertain", "landed"):
-            store = Store(":memory:")
+            store = Store(file_db())
             store.start()
             try:
                 root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -230,7 +231,7 @@ def test_ambiguous_route_states_suppress_and_failed_releases():
 
 def test_publication_first_reply_is_not_mirrored_and_public_guard_remains():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -266,7 +267,7 @@ def test_publication_first_reply_is_not_mirrored_and_public_guard_remains():
 
 def test_kv_disable_invalid_value_and_nonprose_are_excluded():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -303,7 +304,7 @@ def test_kv_disable_invalid_value_and_nonprose_are_excluded():
 
 def test_unbound_generation_and_other_seat_never_project():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -330,7 +331,7 @@ def test_unbound_generation_and_other_seat_never_project():
 
 def test_unfenced_source_append_never_projects():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -361,7 +362,7 @@ def test_remote_claude_binding_fenced_prose_is_projected():
     moving from a daemon-local seat to a remote push-based seat, whose events
     arrive via event.push with lifecycle=None."""
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session(
@@ -473,7 +474,7 @@ def test_restart_replay_and_generation_rebind(tmp_path):
 
 def test_concurrent_source_and_publication_have_one_published_row():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -502,7 +503,7 @@ def test_concurrent_source_and_publication_have_one_published_row():
 
 def test_live_projection_reuses_history_sequence_and_replay_does_not_broadcast():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         frames = []
         async def broadcast(frame):
@@ -537,7 +538,7 @@ def test_live_projection_reuses_history_sequence_and_replay_does_not_broadcast()
 
 def test_publication_text_dedupe_expires_at_120_seconds():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -575,7 +576,7 @@ def test_publication_text_dedupe_expires_at_120_seconds():
 
 def test_wrong_dispatch_generation_does_not_suppress_current_source():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -599,7 +600,7 @@ def test_wrong_dispatch_generation_does_not_suppress_current_source():
 
 def test_projection_unavailable_rolls_source_insert_back():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -629,7 +630,7 @@ def test_inspect_readback_exposes_effective_toggle_and_binding():
     from sessions import Sessions
     from main import assemble_sessions
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -689,7 +690,7 @@ async def _append_from(store: Store, stream_id: str, pane_pid: str, text: str, i
 def test_durable_hot_rebind_moves_mirror_source_without_restart():
     """A no-restart durable rebind must carry the mirror to the new seat."""
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             # Startup binds the mirror to the env source seat A.
@@ -738,7 +739,7 @@ def test_dispatched_reply_under_durable_binding_suppresses_and_publishes_once():
     open-route suppression and 120s dedupe joins must key on the effective
     (durable) generation, not the startup env pair."""
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             desk = await store.open_session("fixture-newdesk", "visible", provider="codex", pane_pid="5252")
@@ -784,7 +785,7 @@ def test_dispatched_reply_under_durable_binding_suppresses_and_publishes_once():
 def test_corrupt_durable_binding_fails_closed_without_breaking_ingest():
     """A malformed durable row suppresses the mirror but never breaks ingest."""
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -818,7 +819,7 @@ def test_published_dispatch_final_with_different_markdown_is_not_mirrored():
     from claude_jsonl_norm import normalize_claude_jsonl_record
 
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="claude", pane_pid="4242")
@@ -892,7 +893,7 @@ def test_sidechain_final_does_not_fence_primary_published_turn():
     import json
 
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         composite = None
         try:
@@ -935,7 +936,7 @@ def test_structured_dispatch_turn_correlation_and_next_non_dispatch_reply():
 
     async def _go():
         for provider in ("claude", "codex"):
-            store = Store(":memory:")
+            store = Store(file_db())
             store.start()
             try:
                 root = await store.open_session("fixture-root", "visible", provider=provider, pane_pid="4242")
@@ -1121,7 +1122,7 @@ def test_legacy_final_fences_old_dispatch_after_phase_upgrade():
     import json
 
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="codex", pane_pid="4242")
@@ -1155,7 +1156,7 @@ def test_publication_precedes_delayed_source_transcript_rows():
 
     async def _go():
         for provider in ("claude", "codex"):
-            store = Store(":memory:")
+            store = Store(file_db())
             store.start()
             try:
                 root = await store.open_session("fixture-root", "visible", provider=provider, pane_pid="4242")
@@ -1200,7 +1201,7 @@ def test_other_dispatch_publication_does_not_suppress_released_turn():
     import json
 
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="claude", pane_pid="4242")
@@ -1237,7 +1238,7 @@ def test_other_dispatch_publication_does_not_suppress_released_turn():
 
 def test_unknown_turn_metadata_preserves_source_without_mirroring():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root = await store.open_session("fixture-root", "visible", provider="claude", pane_pid="4242")

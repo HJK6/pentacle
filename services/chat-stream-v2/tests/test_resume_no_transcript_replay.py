@@ -12,6 +12,7 @@ import asyncio
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from ingest import append_ingested_event
 from store import Store
+from mirror_fixtures import _file_db_dir, file_db  # noqa: F401
 from test_assistant_prose_mirror import _operator_trigger
 
 ASSISTANT = "fixture-chat:assistant"
@@ -58,7 +59,7 @@ async def _mirrored(store: Store) -> list[str]:
 
 def test_resumed_seat_rereads_history_silently_and_new_records_are_live():
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             frames: list[dict] = []
@@ -104,7 +105,7 @@ def test_resumed_seat_rereads_history_silently_and_new_records_are_live():
 def test_same_stream_name_with_other_records_is_not_treated_as_replay():
     """A different conversation under the same stream name has other identities."""
     async def _go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             async def broadcast(frame):

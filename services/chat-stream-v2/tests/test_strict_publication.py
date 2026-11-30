@@ -2,6 +2,7 @@
 import pytest
 import desk_stamp
 from test_assistant_dispatch_turn_final import run
+from mirror_fixtures import _file_db_dir, mirror_fate_agreement  # noqa: F401
 from test_assistant_prose_mirror import ASSISTANT, ROOT
 import asyncio
 import json
