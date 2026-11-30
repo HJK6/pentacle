@@ -16,6 +16,7 @@ from ingest import broadcast_assistant_mirror
 from sessions import Sessions, VerbError
 from main import assemble_sessions
 from store import Store
+from mirror_fixtures import _file_db_dir, file_db  # noqa: F401
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config, _normalized_turn_event, _operator_trigger
 from test_assistant_lane_rulings import BlockedSpawn, RecordingSpawn, _chat_lines, _rulings_rig, _spawn_msg
 from test_work_lanes import Env
@@ -25,7 +26,7 @@ pytestmark = pytest.mark.usefixtures("ruling_spec_root")
 
 def _run(body):
     async def go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         composite = None
         try:
@@ -131,7 +132,7 @@ def test_mirror_projection_advances_preview():
 def test_unruled_ruling_status_advances_preview(spawnctl):
     """The authority-unavailable status line (AssistantLaneRulings._mirror_unruled) is a visible composite row."""
     async def go():
-        store = Store(":memory:")
+        store = Store(file_db())
         store.start()
         try:
             root, _advisor, server, _spawned = await _rulings_rig(

@@ -1826,6 +1826,14 @@ class _StoreReadExpired(TimeoutError):
     """An unscoped history callback expired before its writer turn."""
 
 
+#: A feature read's deadline from submit, in seconds; a caller may pass a smaller one.
+FEATURE_READ_DEADLINE_S = 5.0
+
+
+class FeatureReadTimeout(TimeoutError):
+    """A feature read passed its deadline; its caller handles it as a reader error."""
+
+
 def _materialize_history_result(result):
     if isinstance(result, sqlite3.Cursor):
         with closing(result):
@@ -1839,7 +1847,7 @@ class _StoreReader:
             summary_label="store_read_top", flush_send=False, worker=worker, window_origin=window_origin)
         self.queue = deque()
         self.thread = None
-        self.active = False
+        self.active = False  # else the running callable's name
 
 
 class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStoreMixin, WorkLaneEpisodesStoreMixin, VoiceOperationsStoreMixin, WorkIndexStoreMixin, store_attachments.AttachmentStoreMixin, _WorkLanesStoreMixin, _ExternalWorkStoreMixin, QaStoreMixin, store_usage.UsageStoreMixin, ExchangeStoreMixin, AssistantBindingStoreMixin, _RoutingStoreMixin, _SpecPersistenceMixin, _WatchWakeStoreMixin, VoiceAnswersStoreMixin):
@@ -2499,7 +2507,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return
                     reader.diag.queue_depth_max = max(reader.diag.queue_depth_max, len(reader.queue))
                     fn, fut, loop, queued, name, quiet, caller, deadline, timing = reader.queue.popleft()
-                    reader.active = True
+                    reader.active = name
                     is_closing = self._closing
                 started = time.monotonic()
                 if fut.cancelled() or (deadline is not None and started >= deadline):
@@ -2556,8 +2564,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Run an advisory main-database read and return materialized results."""
         return await self._read(self._advisory, fn, deadline=None)
 
-    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False) -> Any:
-        """Run a feature's main-database read on the feature reader; the caller waits, never busy.
+    async def read_feature(self, fn: Callable[[sqlite3.Connection], Any], *, slow: bool = False,
+                           deadline_s: float | None = None) -> Any:
+        """Run a feature's main-database read on the feature reader; the caller waits up to
+        its deadline, never busy.
+
+        A feature read has a 5 s deadline from submit (`FEATURE_READ_DEADLINE_S`); `deadline_s`
+        may only shorten it. Past it the caller gets `FeatureReadTimeout` and does exactly what
+        it does on a reader error. A read still queued is dropped at dequeue; one already
+        running finishes on the reader and its result is discarded.
 
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
         lines: it runs on the history reader, when one is bound, so it cannot hold up
@@ -2568,20 +2583,44 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         results (no cursor or iterator), manages no transaction, and never waits on
         another read: a read submitted from inside the reader's callback, on its thread
         or bridged to an event loop, raises."""
+        if deadline_s is None:
+            deadline_s = FEATURE_READ_DEADLINE_S
+        elif not deadline_s <= FEATURE_READ_DEADLINE_S:
+            raise ValueError(f"feature read deadline cannot exceed {FEATURE_READ_DEADLINE_S} s, "
+                             f"got {deadline_s!r}")
+        submitted = time.monotonic()
         if not self._shareable:
             raise RuntimeError("feature reads need a file-backed Store")
         reader = self._history if slow and self._history_binding is not None else self._feature
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
         actor = host_transfer.actor_context.get()
-        if actor is not None:
-            operation = fn
+        operation, started = fn, []
 
-            @wraps(operation)
-            def fn(conn):
+        # Always wrapped, so a timed-out caller knows whether its callback started.
+        @wraps(operation)
+        def fn(conn):
+            started.append(True)
+            if actor is not None:
                 host_transfer.require_active(conn, *actor)
-                return operation(conn)
-        return await self._read(reader, fn, deadline=None, fenced=True)
+            return operation(conn)
+        try:
+            async with asyncio.timeout(deadline_s):
+                return await self._read(reader, fn, deadline=submitted + deadline_s, fenced=True)
+        except TimeoutError:
+            if time.monotonic() < submitted + deadline_s:
+                raise
+            ran = bool(started)
+            with self._read_ready:
+                # Every timeout is counted; only the first since the reader's last hourly line logs.
+                first = sum(reader.diag.timeouts) == sum(reader.diag.timeouts_reported)
+                reader.diag.timeouts[1 if ran else 0] += 1
+                running = reader.active or "nothing"
+            if first:
+                log.warning("feature read timed out: %s %s after %.3f s; reader running %s",
+                            store_call_diag.call_name(fn), "running" if ran else "queued",
+                            time.monotonic() - submitted, running)
+            raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
 
     async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
         """Run a materialized history callback with an optional monotonic deadline at dequeue."""
@@ -2850,18 +2889,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     def _mirror_source_event_conn(
         self, conn: sqlite3.Connection, *, source_stream_id: str,
         source_event: dict[str, Any], source_event_id: int, recorded_at: float,
-    ) -> None:
+    ) -> tuple[int, str] | None:
         """Project an admitted source event for whichever named assistant owns it.
 
         Each named assistant has at most one mirror binding and a
         distinct source seat, so at most one binding matches ``source_stream_id``.
+        Returns the mirror's fate: its (event id, composite stream id), or None.
         """
+        fate = None
         for binding in list(self._assistant_mirror_binding.values()):
-            self._mirror_source_event_for_binding(
+            projected = self._mirror_source_event_for_binding(
                 conn, binding, source_stream_id=source_stream_id,
                 source_event=source_event, source_event_id=source_event_id,
                 recorded_at=recorded_at,
             )
+            if fate is None:
+                fate = projected
+        return fate
 
     def _assistant_turn_inputs_conn(self, conn, source_stream_id, session_created_at,
                                     source_event_id, transcript, window_start=0):
@@ -2916,7 +2960,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         source_stream_id: str, source_generation: str, session_created_at: str, transcript: str,
         window_start: int, source_event: dict[str, Any], source_event_id: int, body: str,
         recorded_at: float,
-    ) -> bool:
+    ) -> tuple[int, str] | None:
         """Project the proven operator dispatch across later excluded peer inputs."""
         from tell_proof import input_origin, operator_dispatch, delivery_wire
         route = None
@@ -2929,7 +2973,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if origin["kind"] in {"peer", "service"} and origin["verified"]:
                 continue
             if origin["kind"] != "operator":
-                return False
+                return None
             dispatch = operator_dispatch(conn, source_stream_id, delivery_wire(event), source_generation)
             route = conn.execute(
                 "SELECT dispatch_id,input_identity,reply_to_question_id FROM v2_assistant_composite_routes "
@@ -2940,13 +2984,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             ).fetchone() if dispatch else None
             break
         if route is None:
-            return False
+            return None
         dispatch_id = str(route["dispatch_id"])
         if conn.execute(
             "SELECT 1 FROM v2_assistant_composite_publications WHERE stream_id=? AND dispatch_id=? LIMIT 1",
             (composite_stream_id, dispatch_id),
         ).fetchone() is not None:
-            return False
+            return None
         reply_to_message_id = route["input_identity"]
         reply_to_question_id = route["reply_to_question_id"]
         origin = {"stream_id": source_stream_id, "generation": source_generation,
@@ -2994,7 +3038,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             extra={"subsystem": "assistant_mirror",
                    "bug_ref": "pentacle__dispatch_turn_final_projection_2026_10"},
         )
-        return True
+        return int(cur.lastrowid), composite_stream_id
 
     def _proactive_turn_publication_conn(
         self, conn: sqlite3.Connection, composite_stream_id: str, *, source_stream_id: str,
@@ -3125,8 +3169,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, conn: sqlite3.Connection, binding: tuple[str, str, str, bool, str], *,
         source_stream_id: str, source_event: dict[str, Any], source_event_id: int,
         recorded_at: float,
-    ) -> None:
-        """Project an admitted source event in its ingest transaction only."""
+    ) -> tuple[int, str] | None:
+        """Project an admitted source event in its ingest transaction only; return the mirror's fate."""
         effective = self._effective_mirror_source_conn(conn, binding)
         if effective is None:
             return
@@ -3193,15 +3237,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # the search too, preventing old dispatches crossing a metadata upgrade.
             boundary = self._assistant_turn_boundary_conn(conn, source_stream_id, source["created_at"],
                                                           source_event_id, transcript, record)
-            if self._project_dispatch_turn_final_conn(
+            fate = self._project_dispatch_turn_final_conn(
                 conn, binding[0], composite_created_at=composite["created_at"],
                 source_stream_id=source_stream_id, source_generation=source_generation,
                 session_created_at=source["created_at"], transcript=transcript,
                 window_start=boundary["event_id"] if boundary else 0,
                 source_event=source_event, source_event_id=source_event_id,
                 body=body, recorded_at=recorded_at,
-            ):
-                return
+            )
+            if fate is not None:
+                return fate
         # A direct intent is durable before any provider input. Suppress through
         # all ambiguous delivery states, including a held receipt, until the
         # matching final publication or a proven no-submit failure. A landed,
@@ -3356,29 +3401,41 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             extra={"subsystem": "assistant_mirror",
                    "bug_ref": "assistant_chat_prose_mirror"},
         )
+        return int(cur.lastrowid), binding[0]
 
     async def assistant_mirror_event_for_source(self, source_event_id: int) -> dict[str, Any] | None:
-        """Return the committed canonical row for the live broadcaster."""
+        """Return the committed canonical row for a source whose mirror fate is unknown."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            return self._mirror_event_for_source_conn(conn, source_event_id)
+        return await self.read_feature(_op)
+
+    async def assistant_mirror_event(self, event_id: int) -> dict[str, Any] | None:
+        """Return the committed canonical row an append's mirror fate names."""
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute("SELECT event_json FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()
+            return None if row is None else dict(json.loads(row["event_json"])) | {"daemon_seq": event_id}
+        return await self.read_feature(_op)
+
+    @staticmethod
+    def _mirror_event_for_source_conn(conn: sqlite3.Connection, source_event_id: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
+            "JOIN session_event_tail t ON t.event_id=p.event_id "
+            "WHERE p.publication_key=? AND p.publish_kind='status' AND p.dispatch_id=''",
+            (f"mirror:{source_event_id}",),
+        ).fetchone()
+        if row is None:
+            # A dispatch turn final is keyed by its dispatch, so resolve it by origin.
             row = conn.execute(
                 "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
                 "JOIN session_event_tail t ON t.event_id=p.event_id "
-                "WHERE p.publication_key=? AND p.publish_kind='status' AND p.dispatch_id=''",
-                (f"mirror:{source_event_id}",),
+                "WHERE p.publication_key LIKE 'turnfinal:%' AND p.publish_kind='status' "
+                "AND json_extract(p.canonical_payload_json,'$.mirrored_from.event_id')=?",
+                (source_event_id,),
             ).fetchone()
-            if row is None:
-                # A dispatch turn final is keyed by its dispatch, so resolve it by origin.
-                row = conn.execute(
-                    "SELECT t.event_id,t.event_json FROM v2_assistant_composite_publications p "
-                    "JOIN session_event_tail t ON t.event_id=p.event_id "
-                    "WHERE p.publication_key LIKE 'turnfinal:%' AND p.publish_kind='status' "
-                    "AND json_extract(p.canonical_payload_json,'$.mirrored_from.event_id')=?",
-                    (source_event_id,),
-                ).fetchone()
-            if row is None:
-                return None
-            return dict(json.loads(row["event_json"])) | {"daemon_seq": int(row["event_id"])}
-        return await self.submit(_op)
+        if row is None:
+            return None
+        return dict(json.loads(row["event_json"])) | {"daemon_seq": int(row["event_id"])}
 
     # -- event.push target pin ------------------------------------------------
 
@@ -6899,6 +6956,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         *,
         limit: int,
         commit_gaps_ms: list[float] | None = None,
+        mirror_fates: list[tuple[int, str] | None] | None = None,
     ) -> list[int | None | _EntryDropped] | None:
         """Append one submitted batch, fencing each lifecycle-bound row.
 
@@ -6912,7 +6970,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         Every predicate for an entry is evaluated before any write for it, so
         a drop leaves nothing partial behind.  Storage faults still fail the
         whole batch closed.  Entries without a lifecycle or binding retain the
-        existing non-Codex ingest behaviour.
+        existing non-Codex ingest behaviour.  Given ``mirror_fates``, a committed
+        batch appends one fate per result: the (event id, composite stream id)
+        of the mirror that row's transaction wrote, or None.
         """
         if limit <= 0:
             return None
@@ -6948,10 +7008,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if not prepared:
             return []
 
-        def _op(conn: sqlite3.Connection) -> tuple[list[int | None | _EntryDropped], float | None]:
+        def _op(conn: sqlite3.Connection) -> tuple[list[int | None | _EntryDropped], float | None,
+                                                   dict[int, tuple[int, str]]]:
             conn.execute("BEGIN")
             try:
                 inserted: list[int | None | _EntryDropped] = []
+                fates: dict[int, tuple[int, str]] = {}
                 for stream_id, event_json, event_key, identity, recorded_at, lifecycle, binding in prepared:
                     host, separator, session_name = stream_id.partition(":")
                     rebind: tuple[str, str] | None = None
@@ -7032,19 +7094,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     # the binding fence is safe.
                     # bug_ref: assistant_proactive_chat_status_publish
                     if source_id is not None and (lifecycle is not None or binding is not None):
-                        self._mirror_source_event_conn(
+                        fate = self._mirror_source_event_conn(
                             conn, source_stream_id=stream_id,
                             source_event=json.loads(event_json), source_event_id=source_id,
                             recorded_at=recorded_at,
                         )
+                        if fate is not None:
+                            fates[len(inserted)] = fate
                     inserted.append(source_id)
                 conn.commit()
-                return inserted, time.time() if commit_gaps_ms is not None else None
+                return inserted, time.time() if commit_gaps_ms is not None else None, fates
             except BaseException:
                 conn.rollback()
                 raise
 
-        inserted, committed_at = await self.submit(_op)
+        inserted, committed_at, fates = await self.submit(_op)
+        if mirror_fates is not None:
+            mirror_fates.extend(fates.get(index) for index in range(len(inserted)))
         # Count committed sequences before post-commit proof reconciliation.
         timing = request_timing.get()
         if timing is not None and timing.owner is not None and timing.owner is asyncio.current_task():
@@ -7794,6 +7860,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def append_session_event(
         self, stream_id: str, event: dict[str, Any], *, identity: str | None, limit: int,
+        mirror_fates: list[tuple[int, str] | None] | None = None,
     ) -> int | None:
         """Durably record one normalized transcript event; return its `event_id`
         (the durable per-daemon `daemon_seq`) iff it was newly inserted, else None
@@ -7807,7 +7874,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         index is the exactly-once floor B13 needs — a replay-from-start after a
         rediscovery re-appends nothing. v1's suppression_frontier / send-correlation
         machinery is NOT lifted (D3 removed in v2). The caller broadcasts
-        `chat.event` iff this returns True, so a duplicate never re-broadcasts."""
+        `chat.event` iff this returns True, so a duplicate never re-broadcasts.
+        It writes no assistant mirror, so a committed call reports a None fate."""
         if not stream_id or limit <= 0:
             return False
         event_json = json.dumps(event, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
@@ -7838,6 +7906,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.rollback()
                 raise
         event_id = await self.submit(transaction)
+        if mirror_fates is not None:
+            mirror_fates.append(None)
         timing = request_timing.get()
         if (event_id is not None and timing is not None
                 and timing.owner is not None and timing.owner is asyncio.current_task()):

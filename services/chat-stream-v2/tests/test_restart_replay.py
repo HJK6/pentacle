@@ -134,13 +134,14 @@ def test_stored_output_replay_skips_prepare_and_keeps_wire_binding(tmp_path, pro
 
 
 @pytest.mark.parametrize("ingress", ["local", "push"])
+# An inserted row's mirror lookup no longer runs on the writer: its fate comes from the append.
 @pytest.mark.parametrize("kind,text,raw,expected", [
-    pytest.param("USER", "some input", {}, (6, 4), id="user"),
-    pytest.param("TELL", "some input", {"tell_id": "fixture-tell"}, (7, 5), id="tell"),
-    pytest.param("TELL", None, {"tell_id": "fixture-tell"}, (5, 3), id="tell-without-wire"),
-    pytest.param("ASSIST_TEXT", "some output", {}, (4, 2), id="output"),
-    pytest.param("TOOL_USE", None, {}, (3, 1), id="non-wire"),
-    pytest.param("TOOL_USE", None, {"peer_wire_text": "wire"}, (4, 2), id="raw-wire"),
+    pytest.param("USER", "some input", {}, (5, 4), id="user"),
+    pytest.param("TELL", "some input", {"tell_id": "fixture-tell"}, (6, 5), id="tell"),
+    pytest.param("TELL", None, {"tell_id": "fixture-tell"}, (4, 3), id="tell-without-wire"),
+    pytest.param("ASSIST_TEXT", "some output", {}, (3, 2), id="output"),
+    pytest.param("TOOL_USE", None, {}, (2, 1), id="non-wire"),
+    pytest.param("TOOL_USE", None, {"peer_wire_text": "wire"}, (3, 2), id="raw-wire"),
 ])
 def test_ingest_writer_trips_by_event_kind(tmp_path, ingress, kind, text, raw, expected, monkeypatch, record_property):
     async def run():

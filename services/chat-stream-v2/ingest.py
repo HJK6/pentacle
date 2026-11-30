@@ -304,16 +304,35 @@ def codex_source_pane_pid(value: Any) -> str | None:
 Broadcast = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+#: The fate of a row whose append did not report one: its mirror is looked up by source.
+MIRROR_UNKNOWN: Any = object()
+
+
+def mirror_fates_for(fates: list, sequences: list) -> list:
+    """One fate per sequence; an append that reported none leaves each unknown."""
+    return fates if len(fates) == len(sequences) else [MIRROR_UNKNOWN] * len(sequences)
+
+
 async def broadcast_assistant_mirror(
     store: Any, broadcast: Broadcast, source_event_id: int, *, sessions: Any = None,
-    failed: list[dict[str, Any]] | None = None,
+    failed: list[dict[str, Any]] | None = None, fate: Any = MIRROR_UNKNOWN,
 ) -> None:
     """Fan out the already-committed canonical projection of one source row.
 
+    The append's `fate` says what it wrote: None, no mirror and no read; an (event
+    id, composite) pair, that row fetched on the feature reader; unknown, a lookup
+    by source there. A known row that cannot be read raises, never "no mirror".
     The mirror row lands on the composite stream without touching the session
     registry, so it advances that stream's preview here. A batch caller folds a failed row into its report via `failed`.
     """
-    event = await store.assistant_mirror_event_for_source(source_event_id)
+    if fate is None:
+        return
+    if fate is MIRROR_UNKNOWN:
+        event = await store.assistant_mirror_event_for_source(source_event_id)
+    else:
+        event = await store.assistant_mirror_event(fate[0])
+        if event is None:
+            raise LookupError(f"committed mirror {fate[0]} is not readable")
     if event is not None:
         try:
             if sessions is not None:
@@ -330,12 +349,20 @@ async def broadcast_assistant_mirror(
 BROADCAST_FAILED = "chat.broadcast_failed"
 
 
-async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str, store: Any = None) -> None:
-    """Committed rows a replay never re-sends, plus (given `store`) their unsent mirrors: one ERROR per stream, one frame to refetch."""
-    mirrors, cancelled = [], None
+async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str, store: Any = None,
+                                   fates: list | None = None) -> None:
+    """Committed rows a replay never re-sends, plus (given `store`) their unsent mirrors: one ERROR per stream, one frame to refetch.
+
+    `fates`, one per event, name a mirror's composite without a read, so a reader
+    failure still closes it; an unknown fate is looked up by source."""
+    fates = [MIRROR_UNKNOWN] * len(events) if fates is None else fates
+    mirrors = [{"stream_id": fate[1], "daemon_seq": fate[0], "kind": "ASSIST_TEXT"}
+               for fate in fates if fate is not None and fate is not MIRROR_UNKNOWN]
+    cancelled = None
     try:
-        for event in events if store is not None else []:
-            mirrors.append(await store.assistant_mirror_event_for_source(int(event["daemon_seq"])))
+        for event, fate in zip(events, fates) if store is not None else []:
+            if fate is MIRROR_UNKNOWN:
+                mirrors.append(await store.assistant_mirror_event_for_source(int(event["daemon_seq"])))
     except Exception as exc:  # noqa: BLE001 - still close the source streams
         log.warning("mirror lookup failed after broadcast failure site=%s: %s", site, exc)
     except asyncio.CancelledError as exc:  # Send the close with the streams known so far, then re-raise.
@@ -383,19 +410,21 @@ async def append_ingested_event(
     corrected = annotate_message_envelope(
         await store.stamp_event_with_send_receipt(payload),
     )
+    fates: list = []
     if lifecycle is None:
         seq = await store.append_session_event(
-            stream_id, corrected, identity=raw_identity, limit=recent_limit,
+            stream_id, corrected, identity=raw_identity, limit=recent_limit, mirror_fates=fates,
         )
+        fate = mirror_fates_for(fates, [seq])[0]
     else:
         sequences = await store.append_session_events_lifecycle_cas([
             {"stream_id": stream_id, "event": corrected, "identity": raw_identity, "lifecycle": lifecycle},
-        ], limit=recent_limit, commit_gaps_ms=commit_gaps_ms)
+        ], limit=recent_limit, commit_gaps_ms=commit_gaps_ms, mirror_fates=fates)
         if sequences is None or sequences[0] is ENTRY_DROPPED:
             if on_incomplete is not None:
                 on_incomplete("lifecycle_refused")
             return None
-        seq = sequences[0]
+        seq, fate = sequences[0], mirror_fates_for(fates, sequences)[0]
     if seq is not None and proof_wake is not None:
         # The commit returned: wake proof waiters before projection can fail.
         proof_wake.signal(stream_id)
@@ -419,9 +448,9 @@ async def append_ingested_event(
                     expected_generation=lifecycle["generation"] if lifecycle else None,
                 )
             await broadcast({"type": "chat.event", "event": projected[0]})
-            await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
+            await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions, fate=fate)
         except Exception:
-            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store)
+            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store, [fate])
             raise
     return seq
 
@@ -1427,9 +1456,10 @@ class Ingest:
                 return 0
             for entry in entries:
                 entry["lifecycle"] = lifecycle
+            fates: list = []
             try:
                 sequences = await self.store.append_session_events_lifecycle_cas(
-                    entries, limit=self.recent_limit, commit_gaps_ms=self._pass_commit_gaps_ms,
+                    entries, limit=self.recent_limit, commit_gaps_ms=self._pass_commit_gaps_ms, mirror_fates=fates,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed before broadcast
                 self._hold_position(sid, st, "append_binding_promotion")
@@ -1455,10 +1485,12 @@ class Ingest:
                 for entry, seq in zip(entries, sequences)
                 if seq is not None
             ]
+            fates = mirror_fates_for(fates, sequences)
+            inserted_fates = [fate for fate, seq in zip(fates, sequences) if seq is not None]
             projected_index, mirror_failed = 0, []
             try:
                 projected = await self.store.project_session_events(inserted)
-                for entry, seq in zip(entries, sequences):
+                for entry, seq, fate in zip(entries, sequences, fates):
                     if seq is not None:
                         self.sessions.apply_genuine_activity_event(
                             sid, projected[projected_index], expected_generation=lifecycle["generation"],
@@ -1468,7 +1500,7 @@ class Ingest:
                             "event": projected[projected_index],
                         })
                         await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
-                                                         failed=mirror_failed)
+                                                         failed=mirror_failed, fate=fate)
                         projected_index += 1
                 await self.hooks.on_batch_broadcast([sid])
                 if any(seq is not None for seq in sequences) and self.inventory_emitter is not None:
@@ -1477,7 +1509,7 @@ class Ingest:
                 self._hold_position(sid, st, "projection_publication")
                 log.warning("local Codex broadcast failed sid=%s: %s", sid, exc)
                 await report_broadcast_failure(self.broadcast, inserted[projected_index:] + mirror_failed, "codex_batch",
-                                               self.store)
+                                               self.store, inserted_fates[projected_index:] + [None] * len(mirror_failed))
                 return 0
             st.offset = consumed_to
             return sum(seq is not None for seq in sequences)

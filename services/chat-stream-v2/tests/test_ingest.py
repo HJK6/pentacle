@@ -602,7 +602,7 @@ def test_codex_lifecycle_cas_loss_rejects_the_local_batch_without_broadcast() ->
         try:
             await store.open_session("h", "v2-codex", visibility="visible", pane_pid="8123")
 
-            async def cas_loss(_entries, *, limit):
+            async def cas_loss(_entries, *, limit, **_kwargs):
                 return None
 
             store.append_session_events_lifecycle_cas = cas_loss  # type: ignore[method-assign]
@@ -638,12 +638,12 @@ def test_codex_per_entry_drop_leaves_the_local_stream_unadvanced() -> None:
             assert lifecycle is not None
             original_append = store.append_session_events_lifecycle_cas
 
-            async def close_after_admission(entries, *, limit):
+            async def close_after_admission(entries, *, limit, **kwargs):
                 assert await store.mark_closed(
                     "h", "v2-codex", closed_at="2026-09-02T12:00:00Z",
                     pane_status="pane_dead", expected_generation=lifecycle["generation"],
                 ) is not None
-                return await original_append(entries, limit=limit)
+                return await original_append(entries, limit=limit, **kwargs)
 
             store.append_session_events_lifecycle_cas = close_after_admission  # type: ignore[method-assign]
             ingest = _codex_ingest(store, broadcast)
@@ -672,7 +672,7 @@ def test_codex_storage_failure_rejects_the_local_batch_without_broadcast() -> No
         try:
             await store.open_session("h", "v2-codex", visibility="visible", pane_pid="8123")
 
-            async def storage_failure(_entries, *, limit):
+            async def storage_failure(_entries, *, limit, **_kwargs):
                 raise OSError("forced lifecycle-CAS storage failure")
 
             store.append_session_events_lifecycle_cas = storage_failure  # type: ignore[method-assign]
