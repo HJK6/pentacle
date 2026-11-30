@@ -380,6 +380,22 @@ class _TranscriptProof:
     queued: bool = False
 
 
+async def _ignore_tell_prerequisite(_route: dict, _prerequisite: tuple[str, str, str]) -> None:
+    pass
+
+
+def _no_tell_delivery_fields(_binding: dict | None, _tell_id: str, _body: str, _enqueued_at: str) -> dict:
+    return {}
+
+
+@dataclass
+class CommsHooks:
+    """Reactions at the prerequisite and delivery-row boundaries, wired in main."""
+
+    on_tell_prerequisite_ready: Callable[[dict, tuple[str, str, str]], Awaitable[None]] = _ignore_tell_prerequisite
+    tell_delivery_fields: Callable[[dict | None, str, str, str], dict] = _no_tell_delivery_fields
+
+
 class Comms:
     """tell/send delivery through one per-resolved-pane input lock.
 
@@ -404,6 +420,7 @@ class Comms:
         self.store = store
         self.sessions = sessions
         self.spawnctl = spawnctl
+        self.hooks = CommsHooks()
         #: The probe pool + transport seam. When present, a tell whose resolved
         #: target is a peer is fenced behind `ensure_reachable` and injected over
         #: that peer's `tmux_for`. None keeps tell localhost-only (unit suite).
@@ -696,28 +713,12 @@ class Comms:
             msg={**msg,"tell_id":tell_id}
             async with self._pane_input_lock(str(route["final_target"])):
                 await self._validate_assistant_request_target(msg, route)
-                # The pane lock keeps the advisor's baseline immediately before
-                # its request, even when several peers send concurrently.
                 advisor_input = (msg.get('_outbound_notice_kind') == 'assistant_lane_ruling_request'
                                  or bool((msg.get('_auth_context') or {}).get('token_verified')))
                 if advisor_input and self.guidelines is not None:
                     supplied = await self.guidelines.advisor_for_target(str(route['final_target']))
                     if supplied is not None:
-                        generation, identity, baseline = supplied
-                        baseline_id = 'guidelines:' + uuid.uuid4().hex
-                        from assistant_guidelines import DELIVERY_TOKEN
-                        baseline_msg = {'to_stream_id': str(route['final_target']), 'from_stream_id': 'daemon:guidelines',
-                                        'tell_id': baseline_id, 'sanitize': True, '_guidelines_token': DELIVERY_TOKEN,
-                                        '_guidelines_role': 'advisor', '_guidelines_generation': generation}
-                        baseline = sanitize_injectable(baseline)
-                        baseline_reply = await self._deliver_tell(baseline_msg, baseline_id, route, baseline,
-                            payload_digest(str(route['final_target']), baseline))
-                        status = baseline_reply.get('delivery_status')
-                        if status in {'delivered', 'committed_pending_proof', 'pasted_unsubmitted', 'proof_unavailable'}:
-                            await self.guidelines.advisor_record(str(route['final_target']), generation, identity,
-                                                                 baseline_id, status)
-                        if status not in {'delivered', 'committed_pending_proof'}:
-                            raise VerbError('guidelines_delivery_unconfirmed', 'advisor guidelines delivery is unconfirmed')
+                        await self.hooks.on_tell_prerequisite_ready(route, supplied)
                 self._arm_tell_ingress(msg, route)
                 reply = await self._deliver_tell(msg, tell_id, route, wire, digest)
             if reply.get("delivery_status") == "delivered":
@@ -1112,8 +1113,7 @@ class Comms:
                 if not confirmed else {}
             ),
         }
-        from store_exchange import source
-        delivery["exchange"] = source(binding, "tell", tell_id, strip_peer_delivery_envelope(body), enqueued_at)
+        delivery.update(self.hooks.tell_delivery_fields(binding, tell_id, body, enqueued_at))
         envelope = {"payload_digest": digest, "reply": reply, "delivery": delivery}
         if prepared:
             finalized = await self.store.promote_tell_delivery(tell_id, digest, prepared_result=envelope)

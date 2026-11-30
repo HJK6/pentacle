@@ -33,7 +33,7 @@ class _FakeSessions:
     def get(self, stream_id: str):
         return self._rows.get(stream_id)
 
-    async def list_session_lineage(self):
+    async def list_session_lineage(self, *, reader: bool = False):
         return [{"stream_id": sid, **row} for sid, row in self._rows.items()]
 
 

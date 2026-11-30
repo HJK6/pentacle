@@ -11,7 +11,7 @@
   "advisor_sessions:AdvisorSessions.owns": "feature_write",
   "advisor_sessions:AdvisorSessions.status": "feature_write",
   "advisor_sessions:AdvisorSessions.thread": "feature_write",
-  "advisor_sessions:AdvisorSessions.tick": "feature_read_pending",
+  "advisor_sessions:AdvisorSessions.tick": "feature_write",
   "assistant_authority_restore:AuthorityRestore.create": "feature_write",
   "assistant_authority_restore:AuthorityRestore.current": "feature_write",
   "assistant_authority_restore:AuthorityRestore.initialize": "feature_write",
@@ -63,7 +63,6 @@
   "assistant_priorities:Priorities.request": "feature_write",
   "capacity_retry:CapacityRetry._transaction": "feature_write",
   "capacity_retry:CapacityRetry.notice_guard": "feature_write",
-  "capacity_retry:CapacityRetry.tick": "feature_read_pending",
   "comms:Comms._validate_assistant_request_target": "core",
   "coordination_holds:Holds.request": "feature_write",
   "digest_delivery_proof:reconcile": "feature_write",
@@ -175,7 +174,7 @@
   "store:Store.list_delivered_tell_ids": "core",
   "store:Store.list_open_sessions_with_event_summary": "core",
   "store:Store.list_open_usage_fence_rows": "core",
-  "store:Store.list_session_lineage": "feature_read_pending",
+  "store:Store.list_session_lineage": "feature_write",
   "store:Store.list_session_reap_all": "core",
   "store:Store.list_session_reap_unreaped": "core",
   "store:Store.list_sessions": "core",
@@ -184,7 +183,7 @@
   "store:Store.mark_reconciled_dead": "core",
   "store:Store.mark_tmux_created": "core",
   "store:Store.nudge_state": "core",
-  "store:Store.nudge_states": "feature_read_pending",
+  "store:Store.nudge_states": "feature_write",
   "store:Store.open_session": "core",
   "store:Store.outbound_notice_for_dedupe": "core",
   "store:Store.owns_spawn_intent": "core",
@@ -215,7 +214,7 @@
   "store:Store.reserve_advisor_rule_tell": "core",
   "store:Store.reserve_stream_id": "core",
   "store:Store.resolve_awaiters_on_close": "core",
-  "store:Store.resolve_closed_awaiters": "feature_read_pending",
+  "store:Store.resolve_closed_awaiters": "feature_write",
   "store:Store.restore_spawn_intent_owner": "core",
   "store:Store.retired_assistant_handoff_receipt": "core",
   "store:Store.self_close_intents": "core",
@@ -285,7 +284,7 @@
   "store_routing:_RoutingStoreMixin.apply_assistant_composite_operation": "feature_write",
   "store_routing:_RoutingStoreMixin.apply_routing_integrity": "feature_write",
   "store_routing:_RoutingStoreMixin.assistant_composite_activity": "feature_write",
-  "store_routing:_RoutingStoreMixin.assistant_composite_activity_summary": "feature_read_pending",
+  "store_routing:_RoutingStoreMixin.assistant_composite_activity_summary": "feature_write",
   "store_routing:_RoutingStoreMixin.authorize_assistant_composite_dispatch": "feature_write",
   "store_routing:_RoutingStoreMixin.claim_assistant_composite_route": "feature_write",
   "store_routing:_RoutingStoreMixin.claim_outbound_notice": "feature_write",
@@ -318,7 +317,7 @@
   "store_usage:UsageStoreMixin.record_provenance": "feature_write",
   "store_usage:UsageStoreMixin.record_unfenced": "feature_write",
   "store_usage:UsageStoreMixin.record_usage_checked": "feature_write",
-  "store_usage:UsageStoreMixin.usage_provenance_summary": "feature_read_pending",
+  "store_usage:UsageStoreMixin.usage_provenance_summary": "feature_write",
   "store_voice_operations:VoiceOperationsStoreMixin.outbound_rows": "feature_read_pending",
   "store_voice_operations:VoiceOperationsStoreMixin.voice_bind_send": "feature_write",
   "store_voice_operations:VoiceOperationsStoreMixin.voice_get": "feature_write",
@@ -341,7 +340,7 @@
   "store_work_index:WorkIndexStoreMixin.lead_close_context": "feature_write",
   "store_work_index:WorkIndexStoreMixin.lead_close_contexts": "feature_write",
   "store_work_index:WorkIndexStoreMixin.mark_work_index_pending": "feature_write",
-  "store_work_index:WorkIndexStoreMixin.reconcile_work_observations": "feature_read_pending",
+  "store_work_index:WorkIndexStoreMixin.reconcile_work_observations": "feature_write",
   "store_work_index:WorkIndexStoreMixin.work_index_status": "feature_write",
   "store_work_index:WorkIndexStoreMixin.work_owed": "feature_write",
   "store_work_index:WorkIndexStoreMixin.work_unattended": "feature_write",
@@ -392,7 +391,6 @@
   "comms -> outbound_notices",
   "comms -> provider_accounts",
   "comms -> qa_dispatch",
-  "comms -> store_exchange",
   "comms -> store_host_transfer",
   "comms -> store_lifecycle_authority",
   "event_push -> machine_stats",
@@ -613,8 +611,6 @@
     ]
    }
   ],
-  "residuals": {
-   "comms.py": 3
-  }
+  "residuals": {}
  }
 }

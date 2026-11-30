@@ -380,8 +380,11 @@ class WorkIndexStoreMixin:
         worker = self._thread
         prepared = None
         if self.path not in ("", ":memory:"):
-            # Also waits for schema initialization before opening the reader.
-            await self.submit(lambda conn: None)
+            def writer_barrier(_conn):
+                # Wait for previously admitted writes and schema initialization.
+                pass
+
+            await self.submit(writer_barrier)
             prepared = await asyncio.to_thread(_prepare_file, self.path, scan,
                                                 settle_s=settle_s, sweep=sweep)
         if worker is not self._thread:

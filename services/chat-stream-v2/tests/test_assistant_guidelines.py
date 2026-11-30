@@ -8,6 +8,7 @@ import pytest
 
 import assistant_guidelines as ag
 from front_desk_digest import WAKE_TOKEN
+from main import attach_comms_reactions
 from test_peer_message_provenance import RecordingClaude, _comms, HOST, NAME, STREAM_ID, PEER, PEER_AUTH
 
 
@@ -127,6 +128,7 @@ def test_advisor_tells_are_immediately_preceded_with_fresh_guidelines(tmp_path, 
         tmux = RecordingClaude()
         comms, store, sessions = _comms(tmux)
         try:
+            attach_comms_reactions(comms)
             await sessions.open(HOST, NAME, provider='claude')
             binding = Rulings(STREAM_ID)
             binding.current['generation'] = (await store.fetch_session(HOST, NAME))['session_generation']
@@ -187,6 +189,7 @@ def test_ruling_notice_and_other_seat_delivery(tmp_path, monkeypatch):
         tmux = RecordingClaude()
         comms, store, sessions = _comms(tmux)
         try:
+            attach_comms_reactions(comms)
             await sessions.open(HOST, NAME, provider='claude')
             binding = Rulings(STREAM_ID)
             binding.current['generation'] = (await store.fetch_session(HOST, NAME))['session_generation']
@@ -425,6 +428,7 @@ def test_unconfirmed_advisor_baseline_does_not_wedge_later_tells(tmp_path, monke
         tmux = RecordingClaude()
         comms, store, sessions = _comms(tmux)
         try:
+            attach_comms_reactions(comms)
             await sessions.open(HOST, NAME, provider='claude')
             binding = Rulings(STREAM_ID)
             generation = binding.current['generation'] = (await store.fetch_session(HOST, NAME))['session_generation']

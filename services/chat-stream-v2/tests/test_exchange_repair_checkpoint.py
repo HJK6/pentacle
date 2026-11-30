@@ -632,7 +632,7 @@ def test_socket_restart_keeps_replay_identity_and_never_redelivers(tmp_path):
     from ledger import Ledger
     from routing_integrity import RoutingIntegrity
     from server import Server
-    from main import assemble_server
+    from main import assemble_server, attach_comms_reactions
     from sessions import Sessions
     from main import assemble_sessions
     from spawnctl import SpawnCtl
@@ -667,7 +667,7 @@ def test_socket_restart_keeps_replay_identity_and_never_redelivers(tmp_path):
                 else:
                     await sessions.refresh()
                 ctl = SpawnCtl(store, sessions, tmux=tmux)
-                comms = Comms(store, sessions, ctl)
+                comms = attach_comms_reactions(Comms(store, sessions, ctl))
                 ledger = Ledger(store, sessions=sessions, routing_integrity=RoutingIntegrity(store, sessions))
                 daemon = assemble_server(port=0, store=store, sessions=sessions, spawnctl=ctl,
                                 comms=comms, ledger=ledger, local_host="test-host")
