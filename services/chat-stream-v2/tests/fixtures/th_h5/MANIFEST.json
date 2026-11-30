@@ -12,15 +12,8 @@
       "path": "tests/test_merge_gate_polling.py",
       "synthetic": true,
       "contains_real_traffic": false,
-      "sha256": "055106998c5b17b5a3d45959fded379d8ab3f68c1b50510121045dfa95f2372c",
+      "sha256": "ec2f71c7c554051f6f519ce9d153cbaeaa841e047e241ef749c213442ca4a430",
       "purpose": "Retained shared-wrapper and historical fixture-integrity checks after promote retirement"
-    },
-    {
-      "path": "tests/test_deploy_fleet_verdict.py",
-      "synthetic": true,
-      "contains_real_traffic": false,
-      "sha256": "3af2a3acda43528654734797d954853bf14b3648896fd4e2b06c9e8bb5b15b65",
-      "purpose": "Authored synthetic ops evidence; checkout log is source-derived, not captured traffic"
     }
   ],
   "status": "historical"

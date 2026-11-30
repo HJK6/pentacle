@@ -204,7 +204,8 @@ def main(argv=None) -> int:
     if args.boundary != "none":
         threading.setprofile(observer.profile)
 
-    from retention import RetentionConfig, RetentionJob, default_archive_path
+    from main import assemble_retention
+    from retention import RetentionConfig, default_archive_path
     from store import Store
 
     if os.path.realpath(default_archive_path(Path(args.db))) != observer.archive:
@@ -215,7 +216,7 @@ def main(argv=None) -> int:
         store.start()
         try:
             config = RetentionConfig(tail_keep=args.tail_keep, batch_size=args.batch_size)
-            return await RetentionJob(store, config).run_pass()
+            return await assemble_retention(store, config).run_pass()
         finally:
             store.stop()
 

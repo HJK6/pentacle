@@ -5904,13 +5904,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
-    async def lifecycle_authority_audit(self, **fields: Any) -> None:
-        def _op(conn: sqlite3.Connection) -> None:
-            lifecycle_authority.audit(conn, **fields)
-            conn.commit()
-
-        await self.submit(_op)
-
     async def lifecycle_authority_audit_rows(self, target_stream_id: str | None = None,
                                              limit: int = 20) -> list[dict[str, Any]]:
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
