@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
@@ -464,20 +466,30 @@ def test_a_same_id_resubmit_after_a_same_name_reopen_pastes_once_into_the_new_se
     asyncio.run(go())
 
 
-async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None, during=None):
-    """Sends of one text end `committed_pending_proof`, ingest binds one real
-    USER echo to them, and `Sessions.close` (graph and lifecycle locks, as in
+async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None, during=None,
+                               peer=False, after=None):
+    """Sends of one text end `committed_pending_proof`, ingest binds an echo,
+    and `Sessions.close` (graph and lifecycle locks, as in
     production) closes the seat with confirmed death. Once the close's tracked
     follow-up task finishes, return each request's receipt as `send.receipt.get`
     reads it, and the notices (file store: the existing transition reads only a
     file-backed store). `during(sessions, close_task)` runs while the close does."""
     import comms as comms_module
+    import sessions as sessions_module
     import test_send_semantics
     from test_send_semantics import FakeTmux, NAME as SEND_NAME, HOST as SEND_HOST, _new_comms
 
     monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
     monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _path: Store(str(tmp_path / "sessions.db")))
+    birth = "2026-11-01T12:00:00Z"
+    claim = "2026-11-01T12:00:01Z"
+    event_time = "2026-11-01T12:00:02Z"
+    close_time = "2026-11-01T12:05:02Z"
+    stamp = claim
+    monkeypatch.setattr(store_module, "iso_now", lambda: stamp)
+    monkeypatch.setattr(sessions_module, "iso_now", lambda: stamp)
+
     class ClosableTmux(FakeTmux):
         """A live pane until killed, for the real close path (as `_Tmux`)."""
         has_session, session_state = _Tmux.has_session, _Tmux.session_state
@@ -488,34 +500,60 @@ async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None,
     comms, store, sessions = _new_comms(tmux, tmp_path)
     target = f"{SEND_HOST}:{SEND_NAME}"
     try:
-        await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready")
+        await sessions.open(SEND_HOST, SEND_NAME, provider="claude", bootstrap_state="ready",
+                            created_at=birth)
         row = await store.fetch_session(SEND_HOST, SEND_NAME)
-        # Stamps are whole seconds; the transition refuses a claim in its birth second.
-        await asyncio.sleep(1.05)
         for request in requests:
-            result = await comms.send({"stream_id": target, "message": "read work", "request_id": request,
-                                       "from_stream_id": SENDER})
+            send = {"stream_id": target, "message": "read work", "request_id": request,
+                    "from_stream_id": SENDER}
+            if peer:
+                send["_auth_context"] = {"token_verified": True, "stream_id": SENDER,
+                                         "session_generation": "sender-generation"}
+            result = await comms.send(send)
             assert result["delivery"] == "committed_pending_proof"
-        echo = {"kind": "USER", "stream_id": target, "provider": "claude", "uuid": "echo-bound",
-                "text": tmux.pastes[0], "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        await store.append_session_event(target, echo, identity="echo-bound", limit=500)
-        for request in requests:
+        stamp = event_time
+        if peer:
+            from claude_jsonl_norm import normalize_claude_jsonl_record
+            from ingest import append_ingested_event
+
+            async def broadcast(_event):
+                pass
+
+            event_ids = []
+            for index, wire in enumerate(tmux.pastes):
+                (echo,) = normalize_claude_jsonl_record({
+                    "type": "user", "uuid": f"echo-bound-{index}", "timestamp": event_time,
+                    "message": {"content": wire},
+                }, host=SEND_HOST, session_name=SEND_NAME)
+                assert echo["kind"] == "TELL"
+                event_ids.append(await append_ingested_event(store, broadcast, echo, recent_limit=500))
+        else:
+            echo = {"kind": "USER", "stream_id": target, "provider": "claude", "uuid": "echo-bound",
+                    "text": tmux.pastes[0], "timestamp": event_time}
+            event_id = await store.append_session_event(target, echo, identity="echo-bound", limit=500)
+            event_ids = [event_id] * len(requests)
+        for request, event_id in zip(requests, event_ids, strict=True):
+            assert event_id is not None
             bound = await store.submit(lambda c: c.execute(
                 "SELECT meta_json FROM v2_send_receipts WHERE request_id=? ORDER BY rowid DESC LIMIT 1",
                 (request,)).fetchone()[0])
-            assert json.loads(bound)["_input_proof"]["proof_event_id"]  # bound, still pending
+            assert json.loads(bound)["_input_proof"]["proof_event_id"] == event_id
+            assert (await store.get_send_receipt(target, request))["submission_confirmed"] is False
         if between is not None:
-            between(store, target)
+            await between(store, event_id)
 
         async def terminate_pane(_name):
             return "ok", "4242", {"reap_status": "reaped", "survivors": []}
         monkeypatch.setattr(sessions, "_terminate_pane", terminate_pane)
+        stamp = close_time
         close = asyncio.ensure_future(sessions.close(SEND_HOST, SEND_NAME, "fixture",
                                                      expected_generation=row["session_generation"]))
         if during is not None:
             await during(sessions, close)
         assert (await close)["failed"] is False
         await asyncio.gather(*getattr(store, "_after_close_tasks", ()))
+        if after is not None:
+            await after(store, target, row["session_generation"], event_id, tmux)
         server = assemble_server(store=store, sessions=sessions)
         receipts = {}
         for request in requests:
@@ -536,6 +574,93 @@ def test_a_bound_echo_is_promoted_by_the_existing_transition_after_the_close(tmp
         receipt = receipts["send-bound"]
         assert receipt["delivery"] == "landed" and receipt["reason"] == "late_user_proof", receipt
         assert receipt["submission_confirmed"] is True
+        assert notices == []
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("proof_copy", ["hot", "archive", "both", "unbound", "wrong_event",
+                                        "request_id", "receipt_id", "birth", "session_generation"])
+def test_close_settles_only_the_exact_bound_peer_send(tmp_path, monkeypatch, proof_copy):
+    """Native peer send, transcript ingest, confirmed close and receipt read."""
+    from test_send_receipt_late_proof import _copy_to_archive
+
+    request = "send-bound-tell"
+    proven = proof_copy in {"hot", "archive", "both"}
+    expected = ("landed", "late_user_proof") if proven else ("not_landed", SWEPT_REASON)
+
+    async def prepare(store, event_id):
+        def adjust(conn):
+            event = dict(conn.execute("SELECT * FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone())
+            payload = json.loads(event["event_json"])
+            assert (payload["kind"], payload["request_id"], payload["text"]) == ("TELL", request, "read work")
+            assert payload["receipt_id"] == conn.execute(
+                "SELECT receipt_id FROM v2_send_receipts WHERE request_id=? LIMIT 1", (request,)).fetchone()[0]
+            with conn:
+                if proof_copy == "unbound":
+                    conn.execute("UPDATE v2_send_receipts SET meta_json=json_remove(meta_json, "
+                                 "'$._input_proof.proof_event_id') WHERE request_id=?", (request,))
+                elif proof_copy == "wrong_event":
+                    conn.execute("UPDATE v2_send_receipts SET meta_json=json_replace(meta_json, "
+                                 "'$._input_proof.proof_event_id', ?) WHERE request_id=?", (event_id + 1, request))
+                elif proof_copy in {"request_id", "receipt_id", "session_generation"}:
+                    payload[proof_copy] = "other-attempt"
+                    conn.execute("UPDATE session_event_tail SET event_json=? WHERE event_id=?",
+                                 (json.dumps(payload), event_id))
+                elif proof_copy == "birth":
+                    conn.execute("UPDATE session_event_tail SET session_created_at=? WHERE event_id=?",
+                                 ("2026-11-01T11:00:00Z", event_id))
+            return event
+
+        event = await store.submit(adjust)
+        if proof_copy in {"archive", "both"}:
+            await asyncio.to_thread(_copy_to_archive, tmp_path, event)
+        if proof_copy == "archive":
+            def remove_hot(conn):
+                with conn:
+                    conn.execute("DELETE FROM session_event_tail WHERE event_id=?", (event_id,))
+            await store.submit(remove_hot)
+
+    async def check(store, target, generation, event_id, tmux):
+        # Exercise both idempotency guards independently after the normal close.
+        async def outcomes():
+            return await store.submit(lambda c: [tuple(row) for row in c.execute(
+                "SELECT state,reason FROM v2_send_receipts WHERE request_id=? AND state!='accepted'",
+                (request,))])
+
+        terminal = await outcomes()
+        host, name = target.split(":", 1)
+        assert await store.mark_closed(host, name, closed_at="2026-11-01T12:05:02Z", pane_status="pane_dead",
+                                       expected_generation=generation, death_evidence="absent_confirmed") is None
+        assert await store.submit(lambda c: store_module._sweep_after_proof_conn(
+            c, target, generation, [request])) == 0
+        assert await outcomes() == terminal
+        sql = "SELECT event_id FROM session_event_tail WHERE stream_id=?"
+        hot = await store.submit(lambda c: [r[0] for r in c.execute(sql, (target,))])
+        archive = []
+        if proof_copy in {"archive", "both"}:
+            with closing(sqlite3.connect(tmp_path / "sessions_archive.db")) as conn:
+                archive = [r[0] for r in conn.execute(sql, (target,))]
+        assert hot == ([] if proof_copy == "archive" else [event_id])
+        assert archive == ([event_id] if proof_copy in {"archive", "both"} else [])
+        assert len(tmux.pastes) == 1 and tmux.enters == 0
+        assert terminal == [expected]
+
+    async def go():
+        receipts, notices = await _bound_close_journey(
+            tmp_path, monkeypatch, [request], between=prepare, peer=True, after=check)
+        receipt = receipts[request]
+        assert (receipt["state"], receipt["reason"]) == expected, receipt
+        assert receipt["submission_confirmed"] is proven
+        assert len(notices) == (0 if proven else 1)
+
+    asyncio.run(go())
+
+
+def test_identical_peer_text_settles_each_exact_bound_send(tmp_path, monkeypatch):
+    async def go():
+        receipts, notices = await _bound_close_journey(tmp_path, monkeypatch, ["send-a", "send-b"], peer=True)
+        assert all(receipt["delivery"] == "landed" for receipt in receipts.values()), receipts
         assert notices == []
 
     asyncio.run(go())
@@ -586,7 +711,7 @@ def test_a_bound_send_promoted_by_another_path_after_the_close_is_not_swept(tmp_
     """Between the transition and the recheck, a late enqueue promotes the
     send; the recheck sees `landed` and sweeps nothing."""
     async def go():
-        def promote_instead(store, target):
+        async def promote_instead(store, _event_id):
             async def other_path(to_stream_id, request_id, **_kwargs):
                 return await store.promote_send_receipt_queued(to_stream_id, request_id)
             monkeypatch.setattr(store, "reconcile_send_receipt", other_path)
@@ -662,11 +787,11 @@ def test_a_stuck_send_in_a_quiet_hour_is_counted_once(monkeypatch, caplog):
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 7200))
             await store.submit(lambda c: (c.execute(
                 "UPDATE v2_send_receipts SET created_at=? WHERE request_id='send-stuck'", (stamp,)), c.commit()))
-            timing = SendTiming()
+            timing = SendTiming(clock=lambda: 1000.0)
             timing.pending_probe = store.pending_send_receipt_counts
             with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
                 # The previous roll was the stuck send itself, two quiet hours ago.
-                timing.flush(timing._window_start + 7200)
+                timing.flush(8200.0)
                 await asyncio.gather(*timing._pending_tasks)
             (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("send_pending ")]
             assert json.loads(line.split(" ", 1)[1]) == {

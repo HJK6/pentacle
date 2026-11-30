@@ -112,7 +112,58 @@ def proved_pending_precedence(rows):
     return None, bool(followers)
 
 
-def scan_archive(path: Path, target: str, birth: str, claim: float):
+def bound_input_proof(receipt, birth, generation):
+    """Read ingest's durable, lifecycle-bound proof for this receipt."""
+    meta = json.loads(receipt["meta_json"])
+    binding = meta.get("_input_proof") if isinstance(meta, dict) else None
+    if not isinstance(binding, dict):
+        return None
+    anchor = binding.get("proof_event_id")
+    watermark = binding.get("proof_watermark")
+    if (binding.get("proof_state") == "proven"
+            and binding.get("to_stream_id") == receipt["to_stream_id"]
+            and binding.get("proof_session_created_at") == birth
+            and binding.get("proof_generation") == generation
+            and binding.get("proof_watermark_state") == "reachable"
+            and type(anchor) is int and type(watermark) is int
+            and 0 <= watermark < anchor <= (1 << 63) - 1):
+        return binding
+    return None
+
+
+def exact_bound_tell(hot, archive, receipt, binding, anchor):
+    """Verify the named occurrence and its receipt stamp, including retained copies."""
+    if binding is None or binding["proof_event_id"] != anchor:
+        return False
+    copies = [row for row in archive if row["event_id"] == anchor]
+    if hot is not None:
+        copies.append(hot)
+    if not copies or any(row["event_json"] != copies[0]["event_json"] for row in copies):
+        return False
+    event = json.loads(copies[0]["event_json"])
+    if (not isinstance(event, dict) or event.get("kind") != "TELL"
+            or event.get("stream_id") != receipt["to_stream_id"]
+            or event.get("request_id") != receipt["request_id"]
+            or event.get("receipt_id") != receipt["receipt_id"]
+            or event.get("session_generation", binding["proof_generation"]) != binding["proof_generation"]):
+        return False
+    raw = event.get("raw")
+    if not isinstance(raw, dict) or raw.get("tell_id") != receipt["request_id"]:
+        return False
+    wire = raw.get("peer_wire_text")
+    return isinstance(wire, str) and wire == binding.get("wire_text") and (
+        hashlib.sha256(wire.encode()).hexdigest() == binding.get("wire_sha256"))
+
+
+def find_bound_event(conn, target, birth, anchor):
+    return conn.execute(
+        "SELECT *,json_extract(event_json,'$.kind') AS event_kind FROM session_event_tail "
+        "WHERE event_id=? AND stream_id=? AND session_created_at=?",
+        (anchor, target, birth)).fetchone()
+
+
+def scan_archive(path: Path, target: str, birth: str, claim: float | None, *,
+                 anchor: int | None = None, scan_users: bool = True):
     if not path.is_file():
         return [], True
     deadline = time.monotonic() + ARCHIVE_SECONDS
@@ -123,12 +174,20 @@ def scan_archive(path: Path, target: str, birth: str, claim: float):
             conn.execute("PRAGMA query_only=ON")
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             rows = []
+            if anchor is not None:
+                row = find_bound_event(conn, target, birth, anchor)
+                if row is not None:
+                    rows.append({**dict(row), "proof_store": "archive"})
+                    if row["event_kind"] == "TELL":
+                        return rows, True  # An exact TELL never needs the wider USER scan.
+            if not scan_users:
+                return rows, True
             cursor = conn.execute(
                 "SELECT * FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
                 "AND recorded_at>=? AND json_extract(event_json,'$.kind')='USER'",
                 (target, birth, claim))
-            for row in cursor:
-                if len(rows) >= ARCHIVE_USER_LIMIT or time.monotonic() >= deadline:
+            for count, row in enumerate(cursor):
+                if count >= ARCHIVE_USER_LIMIT or time.monotonic() >= deadline:
                     return [], False
                 rows.append({**dict(row), "proof_store": "archive"})
             return rows, True

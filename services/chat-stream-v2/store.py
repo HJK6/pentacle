@@ -4174,14 +4174,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return closed
 
     async def _settle_bound_sends_after_close(self, target: str, generation: str, requests: list[str]) -> None:
-        """Run the existing `late_user_proof` transition for each bound send (its
-        guards and off-writer archive scan unchanged), then sweep what is still
-        pending in one short transaction (S2 PR 3 repairs 2-3). Runs as a tracked
+        """Run `late_user_proof` and its off-writer archive lookup for each bound
+        send, then sweep what is still pending in one short transaction. Runs as a tracked
         task with no lock held; logs and drops its own errors. A crash or
         shutdown in between leaves the sends pending on a closed seat."""
         for request in requests:
             try:
-                await self.reconcile_send_receipt(target, request, original_generation=generation)
+                await self.reconcile_send_receipt(
+                    target, request, original_generation=generation, allow_bound_tell=True)
             except Exception as exc:  # noqa: BLE001 - the recheck below still sweeps it
                 log.warning("receipt_sweep_proof_failed stream=%s error=%s", target, type(exc).__name__)
 
@@ -7234,7 +7234,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return await self.submit(_op)
 
     async def reconcile_send_receipt(
-        self, to_stream_id: str, request_id: str, *, original_generation: str,
+        self, to_stream_id: str, request_id: str, *, original_generation: str, allow_bound_tell: bool = False,
     ) -> dict[str, Any] | None:
         """Append evidence-only landed proof; never perform another delivery."""
         import asyncio
@@ -7283,8 +7283,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if (current is None or current["generation"] != original_generation or
                     not proof.pending(latest) or len({r["receipt_id"] for r in rows}) != 1):
                 return {"ready": False, "result": result}
-            claim, birth_time = proof.epoch(rows[0]["created_at"]), proof.epoch(current["created_at"])
-            if claim is None or birth_time is None or birth_time >= claim:
+            birth = str(current["created_at"])
+            binding = proof.bound_input_proof(latest, birth, original_generation) if allow_bound_tell else None
+            anchor = binding["proof_event_id"] if binding is not None else None
+            claim, birth_time = proof.epoch(rows[0]["created_at"]), proof.epoch(birth)
+            legacy_times = claim is not None and birth_time is not None and birth_time < claim
+            if anchor is None and not legacy_times:
                 return {"ready": False, "result": result}
             prior, conflict = proof.proved_pending_precedence(rows)
             if prior is not None:
@@ -7293,36 +7297,44 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                proof.immutable_identity(r) != proof.immutable_identity(latest)
                                for r in rows):
                 return {"ready": False, "result": result}
-            birth = str(current["created_at"])
-            if peers(conn, latest, birth) != 1:
-                return {"ready": False, "result": result}
             # Count against the whole hot lifecycle before reading claim payloads.
             # Keep the bound, payload selection and event sequence in one snapshot.
             conn.execute("SAVEPOINT receipt_proof_snapshot")
             try:
-                overflow = conn.execute(
+                hot_bound = proof.find_bound_event(conn, target, birth, anchor) if anchor is not None else None
+                # Only USER inference needs unique text and a claim-time search window.
+                scan_users = (legacy_times and (hot_bound is None or hot_bound["event_kind"] != "TELL")
+                              and peers(conn, latest, birth) == 1)
+                overflow = scan_users and conn.execute(
                     "SELECT 1 FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
                     "LIMIT 1 OFFSET ?", (target, birth, proof.HOT_ROW_LIMIT)).fetchone()
-                if overflow is not None:
+                if overflow:
+                    scan_users = False
+                if anchor is None and not scan_users:
                     return {"ready": False, "result": result}
-                events = conn.execute(
-                    "SELECT * FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
-                    "AND recorded_at>=? ORDER BY event_id DESC", (target, birth, claim)).fetchall()
+                events = []
+                if scan_users:
+                    events = conn.execute(
+                        "SELECT * FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
+                        "AND recorded_at>=? ORDER BY event_id DESC", (target, birth, claim)).fetchall()
                 event_sequence = sequence(conn)
             finally:
                 conn.execute("RELEASE receipt_proof_snapshot")
             # Preserve the original conversion for legacy values stored outside REAL affinity.
             hot = [{**dict(r), "proof_store": "hot"} for r in events if float(r["recorded_at"]) >= claim]
             return {"ready": True, "result": result, "hot": hot, "sequence": event_sequence,
+                    "anchor": anchor, "hot_bound": hot_bound, "scan_users": scan_users,
                     "birth": birth, "claim": claim, "signature": proof.immutable_identity(latest),
                     "first": (rows[0]["receipt_rowid"], rows[0]["created_at"], rows[0]["receipt_id"])}
 
         observed = await self.submit(observe)
         if not observed["ready"]:
             return observed["result"]
+        archive_options = ({"anchor": observed["anchor"], "scan_users": observed["scan_users"]}
+                           if observed["anchor"] is not None else {})
         archive, complete = await asyncio.to_thread(
             proof.scan_archive, await self.submit(lambda conn: conn.history_archive_path),
-            target, observed["birth"], observed["claim"])
+            target, observed["birth"], observed["claim"], **archive_options)
         if not complete:
             return await self.get_send_receipt(target, request)
 
@@ -7340,7 +7352,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     (rows[0]["receipt_rowid"], rows[0]["created_at"], rows[0]["receipt_id"]) != observed["first"] or
                     len({r["receipt_id"] for r in rows}) != 1 or
                     proof.immutable_identity(latest) != observed["signature"] or
-                    not proof.pending(latest) or peers(conn, latest, observed["birth"]) != 1):
+                    not proof.pending(latest)):
+                return result
+            scan_users = (observed["scan_users"] and not any(row.get("event_kind") == "TELL" for row in archive)
+                          and peers(conn, latest, observed["birth"]) == 1)
+            anchor = observed["anchor"]
+            if not scan_users and anchor is None:
                 return result
             prior, conflict = proof.proved_pending_precedence(rows)
             if prior is not None:
@@ -7349,8 +7366,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                proof.immutable_identity(r) != observed["signature"]
                                for r in rows):
                 return result
-            valid, _reason = proof.decide(
-                observed["hot"] + archive, latest, observed["birth"], observed["claim"], _send_wire_digest)
+            binding = proof.bound_input_proof(latest, observed["birth"], original_generation) if anchor is not None else None
+            valid = proof.exact_bound_tell(observed["hot_bound"], archive, latest, binding, anchor)
+            if not valid and scan_users:
+                valid, _reason = proof.decide(
+                    observed["hot"] + archive, latest, observed["birth"], observed["claim"], _send_wire_digest)
             if not valid:
                 return result
             inserted = _insert_send_receipt_row(
