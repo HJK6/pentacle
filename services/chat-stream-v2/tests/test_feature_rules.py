@@ -135,6 +135,16 @@ def test_tree_matches_the_pin():
     assert shrunk == []
 
 
+def test_comms_guidelines_token_import_stays_at_the_target_fence():
+    tree = ast.parse(daemon_files()["comms"].read_text())
+    fence = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
+                 and node.name == "_validate_assistant_request_target")
+    imports = sorted(node.lineno for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                     and node.module == "assistant_guidelines" and any(alias.name == "DELIVERY_TOKEN" for alias in node.names))
+    [line] = imports
+    assert fence.lineno < line <= fence.end_lineno
+
+
 @pytest.mark.parametrize("module, source, section", [
     ("synthetic_feature", "async def tick(store):\n    await store.submit(lambda conn: None)\n", "#reads"),
     ("session_names", "def late():\n    import synthetic_feature\n", "#chat-core-and-features"),

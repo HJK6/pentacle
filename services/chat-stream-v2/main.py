@@ -595,6 +595,42 @@ def _attach_server_reactions(server: Server) -> None:
     )
 
 
+def attach_comms_reactions(comms: Comms) -> Comms:
+    """Attach the reactions shared by daemon startup and composed tell tests."""
+    from claude_jsonl_norm import strip_peer_delivery_envelope
+    from comms import CommsHooks, payload_digest
+    from sessions import VerbError
+    from store_exchange import source
+    from tmux_transport import sanitize_injectable
+
+    async def tell_prerequisite_ready(route: dict, prerequisite: tuple[str, str, str]) -> None:
+        from assistant_guidelines import DELIVERY_TOKEN
+
+        # The caller's pane lock keeps the baseline immediately before its request.
+        target = str(route["final_target"])
+        generation, identity, baseline = prerequisite
+        baseline_id = "guidelines:" + uuid.uuid4().hex
+        baseline_msg = {
+            "to_stream_id": target, "from_stream_id": "daemon:guidelines",
+            "tell_id": baseline_id, "sanitize": True, "_guidelines_token": DELIVERY_TOKEN,
+            "_guidelines_role": "advisor", "_guidelines_generation": generation,
+        }
+        baseline = sanitize_injectable(baseline)
+        reply = await comms._deliver_tell(baseline_msg, baseline_id, route, baseline, payload_digest(target, baseline))
+        status = reply.get("delivery_status")
+        if status in {"delivered", "committed_pending_proof", "pasted_unsubmitted", "proof_unavailable"}:
+            await comms.guidelines.advisor_record(target, generation, identity, baseline_id, status)
+        if status not in {"delivered", "committed_pending_proof"}:
+            raise VerbError("guidelines_delivery_unconfirmed", "advisor guidelines delivery is unconfirmed")
+
+    def tell_delivery_fields(binding: dict | None, tell_id: str, body: str, enqueued_at: str) -> dict:
+        return {"exchange": source(binding, "tell", tell_id, strip_peer_delivery_envelope(body), enqueued_at)}
+
+    comms.hooks = CommsHooks(on_tell_prerequisite_ready=tell_prerequisite_ready,
+                            tell_delivery_fields=tell_delivery_fields)
+    return comms
+
+
 async def run(args: argparse.Namespace) -> int:
     daemon_started_monotonic = time.monotonic()
     # A malformed value fails startup before anything is opened.
@@ -656,6 +692,7 @@ async def run(args: argparse.Namespace) -> int:
         store, sessions, spawnctl, hosts=hosts, blob_store=blobs,
         submission_proof=submission_proof,
     )
+    attach_comms_reactions(comms)
     outbound = OutboundNoticeQueue(
         store,
         comms,

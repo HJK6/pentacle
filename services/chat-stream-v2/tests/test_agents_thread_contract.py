@@ -8,7 +8,7 @@ import pytest
 from agent_orch import cli
 from inventory import InventoryEmitter
 from server import Server
-from main import assemble_server
+from main import assemble_server, attach_comms_reactions
 from sessions import Sessions, VerbError
 from main import assemble_sessions
 from spawnctl import SpawnCtl
@@ -130,7 +130,7 @@ def test_retained_sources_restart_repair_and_report_state(tmp_path, monkeypatch)
             await sessions.open("hosta", "child", parent_stream_id="hosta:parent", provider="codex",
                                 requested_model="gpt-5.6-luna", effective_model="gpt-5.6-luna",
                                 requested_effort="max", effective_effort="max")
-            comms = Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux))
+            comms = attach_comms_reactions(Comms(store, sessions, SpawnCtl(store, sessions, tmux=tmux)))
             msg = dict(stream_id="hosta:child", from_stream_id="hosta:parent", message="Plain brief question", tell_id="tell-source")
             first = await comms.tell(msg)
             assert (await comms.tell(msg))["duplicate"]
