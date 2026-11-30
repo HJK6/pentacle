@@ -634,11 +634,15 @@ def test_the_hourly_line_counts_pending_receipts_by_seat_alive_and_gone(monkeypa
                 (stamp,)), c.commit()))
             await store.submit(lambda c: (c.execute(
                 "UPDATE sessions SET status='closed' WHERE session_name=?", (NAME,)), c.commit()))
-            timing = SendTiming()
+            # A fixed clock: from a real monotonic start, (start + 3600) - start can
+            # round to just under the hour and the window never rolls.
+            timing = SendTiming(clock=lambda: 1000.0)
             timing.pending_probe = store.pending_send_receipt_counts
             with caplog.at_level(logging.INFO, logger="chat_streamd_v2.store"):
-                timing.flush(timing._window_start + 3600)
-                await asyncio.gather(*timing._pending_tasks)
+                timing.flush(4600.0)
+                assert timing._pending_tasks, "the hour rolled and the pending probe was scheduled"
+                await asyncio.wait_for(asyncio.gather(*timing._pending_tasks), 10)
+            assert timing.failures == 0
             (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("send_pending ")]
             assert json.loads(line.split(" ", 1)[1]) == {
                 "pending_over_60s_seat_alive": 1, "pending_over_60s_seat_gone": 1, "bound_unpromoted_over_60s": 0}
