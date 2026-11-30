@@ -71,7 +71,8 @@ CORE_MODULES = frozenset((
     "sessions spawnctl spawn_creation launch reconciler session_names prockill ingest event_push "
     "chat_recovery ingest_checkpoint store_ingest_checkpoint claude_jsonl_norm codex_rollout_norm "
     "cursor_stream_norm gemini_jsonl_norm provider_wrappers cursor_admission cursor_receipts "
-    "cursor_repl daemon_identity loop_watchdog shutdown_budget store_call_diag v2_runtime").split())
+    "cursor_repl daemon_identity loop_watchdog shutdown_budget store_call_diag v2_runtime "
+    "commit_wake queue_map").split())
 NAME_MAX = 96
 UNNAMED = "unnamed"
 UNKNOWN = "unknown"
