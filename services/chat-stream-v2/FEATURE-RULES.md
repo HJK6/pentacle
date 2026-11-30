@@ -16,11 +16,13 @@ Under a host-transfer actor scope the read first checks the actor's authority on
 connection. Use `Store.submit` for every write and for reads that decide an effect inside a write
 transaction, require ordering with a write, or use connection-local state. User-facing advisory
 reads keep `Store.read`.
-Never await a feature read while holding a lock: read before the lock is taken, and the writer
-step under it keeps its own check. A read that must agree with the lock it is taken under stays
-on the writer, is labelled `feature_write`, and is named here: `get_assistant_binding` under the
-assistant binding lock, and the error-alert rebind's notice reads, `notice_rows(writer=True)`,
-under the same lock.
+Never await a feature read under a lock that send, tell, ingest or close can take: read before
+the lock is taken, and the writer step under it keeps its own check. A feature's own pass mutex,
+taken only by its tick, may be held: `QueuedSendNow.tick_lock` is one. A feature read only finds
+candidates; the locked writer step re-reads current state before it acts. A read that must agree
+with the lock it is taken under stays on the writer, is labelled `feature_write`, and is named
+here: `get_assistant_binding` under the assistant binding lock, and the error-alert rebind's
+notice reads, `notice_rows(writer=True)`, under the same lock.
 A feature read callback is synchronous and returns fully materialised results, never a cursor
 or iterator. It manages no transaction and never waits on another read; a read submitted from
 inside the reader's callback, on its thread or bridged to an event loop, raises.

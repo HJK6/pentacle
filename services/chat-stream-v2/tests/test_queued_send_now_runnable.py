@@ -32,31 +32,34 @@ async def seed(h, rows, raw=()):
 def test_drain_matches_base_filter_decodes_only_runnable_rows_and_uses_indexes(monkeypatch):
     async def run():
         h = await setup()
-        probe, submit, loads = {'loads': 0, 'sql': []}, h.store.submit, json.loads
+        probe, submit, read_feature, loads = {'loads': 0, 'sql': []}, h.store.submit, h.store.read_feature, json.loads
 
         def counting(text):
             probe['loads'] += 1
             return loads(text)
 
-        async def tracked(operation, **kwargs):
-            def traced(conn):
-                conn.set_trace_callback(lambda sql: probe['sql'].append((operation.__name__, sql)))
-                before = probe['loads']
-                try:
-                    return operation(conn)
-                finally:
-                    conn.set_trace_callback(None)
-                    probe[operation.__name__] = probe['loads'] - before
-            result = await submit(traced, **kwargs)
-            probe[operation.__name__ + '_rows'] = result
-            return result
+        def tracked(runner):
+            async def run_traced(operation, **kwargs):
+                def traced(conn):
+                    conn.set_trace_callback(lambda sql: probe['sql'].append((operation.__name__, sql)))
+                    before = probe['loads']
+                    try:
+                        return operation(conn)
+                    finally:
+                        conn.set_trace_callback(None)
+                        probe[operation.__name__] = probe['loads'] - before
+                result = await runner(traced, **kwargs)
+                probe[operation.__name__ + '_rows'] = result
+                return result
+            return run_traced
 
         async def plan(name):
             sql = next(s for n, s in probe['sql'] if n == name and 'FROM kv' in s and 'k=' not in s)
             return await submit(lambda conn: [r[3] for r in conn.execute('EXPLAIN QUERY PLAN ' + sql)])
 
         monkeypatch.setattr(queued_send_now, 'json', SimpleNamespace(loads=counting, dumps=json.dumps))
-        monkeypatch.setattr(h.store, 'submit', tracked)
+        monkeypatch.setattr(h.store, 'submit', tracked(submit))
+        monkeypatch.setattr(h.store, 'read_feature', tracked(read_feature))
         try:
             rows = [row(f's-{state}', state) for state in (
                 'queued', 'dispatch_claimed', 'wait_interrupt', 'continue_claimed', 'continue_retry_wait',
