@@ -286,12 +286,14 @@ async def test_feature_read_never_runs_on_the_writer(db, monkeypatch):
                       ("store-feature", ("fixture-stream", "retired-generation"))]
     assert seen[db.feature_read_diag][0] == store_call_diag.call_name(feature_read)
 
+    assert not seen[db.call_diag]
+
+    # An in-memory test Store has one connection, so its feature reads run there.
     memory = Store(":memory:")
     memory.start()
-    with pytest.raises(RuntimeError, match="feature reads need a file-backed Store"):
-        await memory.read_feature(lambda conn: pytest.fail("feature read ran"))
+    assert await memory.read_feature(feature_read) == "store"
     assert memory.stop()
-    assert not seen[db.call_diag] and not seen[memory.call_diag]
+    assert seen[memory.call_diag] == [store_call_diag.call_name(feature_read)]
 
 
 async def test_reader_error_is_local_and_stop_joins_in_flight_read(db):

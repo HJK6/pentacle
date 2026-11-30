@@ -2398,15 +2398,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         Pass `slow=True` for a read that has shown over 250 ms in `store_call_slow`
         lines: it runs on the history reader, when one is bound, so it cannot hold up
-        other feature reads. It never runs on the writer: an in-memory Store refuses
-        it, and a host-transfer actor scope is checked at the start of the read.
+        other feature reads. A file-backed Store never runs it on the writer; an
+        in-memory Store runs it on its one connection. A host-transfer actor
+        scope is checked at the start of the read.
 
         `fn` runs synchronously on the reader's thread. It returns fully materialised
         results (no cursor or iterator), manages no transaction, and never waits on
         another read: a read submitted from inside the reader's callback, on its thread
         or bridged to an event loop, raises."""
-        if not self._shareable:
-            raise RuntimeError("feature reads need a file-backed Store")
         reader = self._history if slow and self._history_binding is not None else self._feature
         if _READER_CALLBACK.get() is reader:
             raise RuntimeError("a feature read cannot wait on its own reader thread")
