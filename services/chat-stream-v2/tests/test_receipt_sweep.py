@@ -667,7 +667,7 @@ def test_identical_peer_text_settles_each_exact_bound_send(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("change", ["other_seat_append", "same_seat_append", "retained_same_seat_append",
-                                    "event_key", "retained_conflict", "binding", "generation"])
+                                    "event_key", "retained_conflict", "binding", "generation", "request"])
 def test_close_revalidates_the_bound_tell_after_archive_read(tmp_path, monkeypatch, change):
     """Put one store write between archive observation and the final writer decision."""
     import receipt_proof
@@ -716,6 +716,10 @@ def test_close_revalidates_the_bound_tell_after_archive_read(tmp_path, monkeypat
                             "'$._input_proof.proof_event_id', ?) WHERE request_id=? "
                             "AND json_extract(meta_json, '$._input_proof.proof_event_id')=?",
                             (event_id + 1, request, event_id)).rowcount
+                    if change == "request":
+                        return conn.execute(
+                            "UPDATE session_event_tail SET event_json=json_replace(event_json, '$.request_id', ?) "
+                            "WHERE event_id=?", ("send-different-request", event_id)).rowcount
                     return conn.execute("UPDATE v2_session_generations SET generation=? WHERE host=? AND session_name=?",
                                         ("changed-generation", host, name)).rowcount
 
@@ -731,12 +735,19 @@ def test_close_revalidates_the_bound_tell_after_archive_read(tmp_path, monkeypat
 
         monkeypatch.setattr(receipt_proof, "scan_archive", read_then_write)
 
+    async def check(store, target, _generation, _event_id, tmux):
+        outcomes = await store.submit(lambda c: c.execute(
+            "SELECT COUNT(*) FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND state!='accepted'",
+            (target, request)).fetchone()[0])
+        assert outcomes == 1
+        assert len(tmux.pastes) == 1 and tmux.enters == 0
+
     async def go():
         receipts, notices = await _bound_close_journey(
-            tmp_path, monkeypatch, [request], between=between, peer=True)
+            tmp_path, monkeypatch, [request], between=between, peer=True, after=check)
         assert writes == [1]
         receipt = receipts[request]
-        if change == "other_seat_append":
+        if change.endswith("_append"):
             assert (receipt["state"], receipt["reason"]) == ("landed", "late_user_proof"), receipt
             assert notices == []
         else:

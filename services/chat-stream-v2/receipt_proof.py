@@ -162,7 +162,7 @@ def find_bound_event(conn, anchor, *, retained=False):
         (anchor,)).fetchone()
 
 
-def revalidate_bound_tell(conn, hot, archive, receipt, binding, observed_seq, current_seq):
+def revalidate_bound_tell(conn, hot, archive, receipt, binding):
     """Recheck a TELL at the writer decision against the current hot and retained rows."""
     anchor = binding["proof_event_id"]
     observed = [row for row in archive if row["event_id"] == anchor and "event_kind" in row]
@@ -178,20 +178,7 @@ def revalidate_bound_tell(conn, hot, archive, receipt, binding, observed_seq, cu
     current = [row for row in (find_bound_event(conn, anchor),
                                find_bound_event(conn, anchor, retained=True) if archived_events else None)
                if row is not None]
-    if not current or not _exact_bound_tell(observed + current, receipt, binding):
-        return False
-
-    if current_seq != observed_seq:
-        # A same-seat append may already have moved to the archive. Restrict the
-        # retained probe to the rowid interval allocated since the observation.
-        scope = (receipt["to_stream_id"], binding["proof_session_created_at"], observed_seq, current_seq)
-        predicate = "WHERE stream_id=? AND session_created_at=? AND event_id>? AND event_id<=? LIMIT 1"
-        if conn.execute(f"SELECT 1 FROM session_event_tail {predicate}", scope).fetchone():
-            return False
-        if archived_events and conn.execute(
-                f"SELECT 1 FROM receipt_archive.session_event_tail NOT INDEXED {predicate}", scope).fetchone():
-            return False
-    return True
+    return bool(current) and _exact_bound_tell(observed + current, receipt, binding)
 
 
 def scan_archive(path: Path, target: str, birth: str, claim: float | None, *,

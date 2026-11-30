@@ -7353,8 +7353,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     proof.immutable_identity(latest) != observed["signature"] or
                     not proof.pending(latest)):
                 return result
-            current_sequence = sequence(conn)
-            scan_users = (observed["scan_users"] and current_sequence == observed["sequence"]
+            scan_users = (observed["scan_users"] and sequence(conn) == observed["sequence"]
                           and not any(row.get("event_kind") == "TELL" for row in archive)
                           and peers(conn, latest, observed["birth"]) == 1)
             anchor = observed["anchor"]
@@ -7369,7 +7368,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return result
             binding = proof.bound_input_proof(latest, observed["birth"], original_generation) if anchor is not None else None
             valid = (binding is not None and binding == observed["binding"] and proof.revalidate_bound_tell(
-                conn, observed["hot_bound"], archive, latest, binding, observed["sequence"], current_sequence))
+                conn, observed["hot_bound"], archive, latest, binding))
             if not valid and scan_users:
                 valid, _reason = proof.decide(
                     observed["hot"] + archive, latest, observed["birth"], observed["claim"], _send_wire_digest)
