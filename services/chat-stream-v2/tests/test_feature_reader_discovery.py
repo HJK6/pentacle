@@ -7,9 +7,11 @@ import pytest
 from assets import Assets
 from main import assemble_server, assemble_sessions
 from store import FeatureReadTimeout
+from store_host_transfer import actor_context
 from test_awaiter_resolution import HOST, Ledger, _open_child
 from test_codex_capacity_retry import Harness as CapacityHarness
 from test_nudges import Harness as NudgeHarness
+from test_receipt_route_retention import append as seed_history
 from test_store_reader import db, rendezvous  # noqa: F401 (shared fixture)
 
 pytestmark = pytest.mark.asyncio
@@ -46,6 +48,7 @@ async def test_idle_scoped_jobs_visit_readers_without_writer_turns(db, monkeypat
     sid = child["stream_id"]
     await db.register_awaiter(sid, 9)
     await db.record_nudge(sid, "title", 1)
+    await seed_history(db)
     ledger = Ledger(db, sessions=sessions)
     calls = record(db, monkeypatch)
     for _ in range(3):
@@ -78,8 +81,11 @@ async def test_closed_awaiter_writer_reselects(db, monkeypatch, probe):
     assert calls == ["read_feature", "submit"]
     reopened = probe == "reopen"
     assert result["closed_without_report"] == int(not reopened)
-    durable = await db.get_awaiter_result(child["stream_id"], 9)
-    assert durable["outcome"] == ("pending" if reopened else "closed_without_report")
+    outcome = await db.submit(lambda conn: conn.execute(
+        "SELECT outcome FROM v2_awaiters WHERE stream_id=? AND session_generation=?",
+        (child["stream_id"], child["session_generation"]),
+    ).fetchone()[0])
+    assert outcome == ("pending" if reopened else "closed_without_report")
 
 
 @pytest.mark.parametrize("probe", ["ready", "timeout"])
@@ -113,6 +119,7 @@ async def test_capacity_idle_discovery_and_reader_deadline(tmp_path, monkeypatch
 @pytest.mark.parametrize("journey", ["steady", "reopen", "reader_error"])
 async def test_nudger_tail_uses_history_and_matches_live_birth(db, monkeypatch, journey):
     harness = NudgeHarness(db)
+    await seed_history(db)
     await harness.open("worker", pane_status="pane_alive", user_event_count=0)
     sid = f"{HOST}:worker"
     old = harness.sessions.get(sid)
@@ -175,6 +182,22 @@ async def test_asset_lineage_fails_closed_on_reader_deadline(db, tmp_path, monke
         assert reply["error_code"] == "asset_store_not_ready"
         assert calls == ["read_feature"]
     finally:
+        await assets.stop()
+
+
+async def test_actor_scoped_lineage_and_usage_stay_on_the_writer(db, monkeypatch):
+    sessions = assemble_sessions(db, local_host=HOST)
+    child = await _open_child(sessions)
+    sid, generation = child["stream_id"], child["session_generation"]
+    assets = Assets(sessions=sessions)
+    calls = record(db, monkeypatch)
+    token = actor_context.set((sid, generation))
+    try:
+        assert sid in await assets._chat_scope(child["parent_stream_id"])
+        assert (await db.usage_provenance_summary(sid, generation))["native_sessions"] == []
+        assert calls == ["submit", "submit"]
+    finally:
+        actor_context.reset(token)
         await assets.stop()
 
 

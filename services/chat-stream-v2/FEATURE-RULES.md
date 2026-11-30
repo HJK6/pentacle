@@ -21,8 +21,11 @@ the lock is taken, and the writer step under it keeps its own check. A feature's
 taken only by its tick, may be held: `QueuedSendNow.tick_lock` is one. A feature read only finds
 candidates; the locked writer step re-reads current state before it acts. A read that must agree
 with the lock it is taken under stays on the writer, is labelled `feature_write`, and is named
-here: `get_assistant_binding` under the assistant binding lock, and the error-alert rebind's
-notice reads, `notice_rows(writer=True)`, under the same lock.
+here: `get_assistant_binding` and the error-alert rebind's `notice_rows(writer=True)`
+under the assistant binding lock, `assistant_composite_activity_summary` under the
+activity lock, and question scope's `list_session_lineage` for voice validation under
+the assistant binding lock. Actor-scoped asset lists and usage inspect keep the
+lineage and provenance reads on the writer under the actor lock.
 A feature read callback is synchronous and returns fully materialised results, never a cursor
 or iterator. It manages no transaction and never waits on another read; a read submitted from
 inside the reader's callback, on its thread or bridged to an event loop, raises.

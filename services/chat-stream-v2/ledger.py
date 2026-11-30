@@ -2324,11 +2324,20 @@ class NudgeJob:
             if row.get("working") is not False:
                 continue
             if row.get("operator_activity_generation") != row.get("session_generation"):
-                restored = self.sessions.restore_genuine_activity(
-                    sid, await self.store.fetch_session_event_tail(sid, limit=500),
+                page = await self.store.fetch_session_event_page(
+                    sid, before_daemon_seq=None, limit=500, history=True,
+                    history_name="NudgeJob.event_tail",
                 )
-                if restored is not None:
-                    row = restored
+                live = self.sessions.get(sid)
+                if (live is None or live.get("created_at") != page.session_created_at
+                        or live.get("session_generation") != page.session_generation
+                        or row.get("created_at") != page.session_created_at
+                        or row.get("session_generation") != page.session_generation):
+                    continue
+                restored = self.sessions.restore_genuine_activity(sid, page)
+                if restored is None:
+                    continue
+                row = restored
             if not self._has_activity_floor(row, now=now):
                 continue
             if not await self._passes_user_turn_grace(row):

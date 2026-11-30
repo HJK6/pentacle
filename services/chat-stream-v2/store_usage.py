@@ -1,4 +1,4 @@
-"""Usage persistence extension of Store, executed only on its SQLite worker."""
+"""Usage persistence and provenance projections for Store."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,7 @@ import sqlite3
 import time
 from typing import Any
 
+from store_host_transfer import actor_context
 from usage_accounting import FIELDS, native_usage
 from usage_admission import (
     TERMINAL_REASONS, classify, epoch, generation_from_row, iso_ms, parse_clock,
@@ -147,7 +148,12 @@ class UsageStoreMixin:
                                                                      version=version))
 
     async def usage_provenance_summary(self, stream_id: str, generation: str) -> dict[str, Any]:
-        return await self.submit(lambda conn: provenance_summary_conn(conn, stream_id, generation))
+        def summary(conn):
+            return provenance_summary_conn(conn, stream_id, generation)
+
+        if actor_context.get() is not None:
+            return await self.submit(summary)
+        return await self.read_history(summary)
 
     async def record_usage(self, expected: dict[str, Any], records: list[dict[str, Any]], *,
                            native_session_id: str, collection_host: str,
