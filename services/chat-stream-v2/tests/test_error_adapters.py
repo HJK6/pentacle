@@ -302,12 +302,13 @@ async def test_A1_deferred_reap_exhaustion_awaits_sink(monkeypatch):
 async def test_A1_reconciler_dead_awaits_sink():
     from test_session_reconciler import _FakeTmux, _open_remote
     from reconciler import SessionReconciler, ReconcileConfig
+    from main import attach_reconciler_reactions
     class ZombieTmux(_FakeTmux):
         async def session_state(self, name): return 'gone'
     store, sessions, hosts, original = await _open_remote(ZombieTmux((0, 'v2-other\t99\n')))
     alerts, recorder = gated_alerts()
-    reconciler = SessionReconciler(sessions, hosts, presence=original.presence, alerts=alerts,
-                                   config=ReconcileConfig(threshold_checks=2))
+    reconciler = attach_reconciler_reactions(SessionReconciler(
+        sessions, hosts, presence=original.presence, alerts=alerts, config=ReconcileConfig(threshold_checks=2)))
     try:
         await reconciler.reconcile_once()
         assert recorder.calls == []
@@ -320,12 +321,13 @@ async def test_A1_reconciler_dead_awaits_sink():
 @pytest.mark.asyncio
 async def test_A1_pin_detector_awaits_sink():
     from event_push import EventPush
+    from main import attach_event_push_reactions
     from store import Store
     store = Store(':memory:'); store.start()
     alerts, recorder = gated_alerts()
     try:
         await store.put('event_push.target_sha', 'a'*40)
-        event_push = EventPush(store, AsyncMock(), alerts, recent_limit=20, daemon_sha='b'*40)
+        event_push = attach_event_push_reactions(EventPush(store, AsyncMock(), alerts, recent_limit=20, daemon_sha='b'*40))
         result, fact = await asserted_await(event_push._version_verdict('fixture-peer', 'c'*40), recorder, 'pin_drift')
         assert result['status'] == 'update_required'
         assert fact.episode_id.startswith('pin_drift:' + hashlib.sha256(b'fixture-peer').hexdigest()[:16] + ':')

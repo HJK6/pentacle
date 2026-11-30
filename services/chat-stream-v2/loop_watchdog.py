@@ -255,11 +255,15 @@ def validate_handoff(value: dict, instance: str) -> dict:
     return value
 
 
+async def _no_record(**_fields) -> None:
+    return None
+
+
 class LoopWatchdog:
     """One bounded publisher thread, loop pulse and serialized handoff consumer."""
-    def __init__(self, store, alerts, *, progress_path: Path | None = None,
+    def __init__(self, store, on_loop_stalled=_no_record, *, progress_path: Path | None = None,
                  instance_id: str | None = None):
-        self.store, self.alerts = store, alerts
+        self.store, self.on_loop_stalled = store, on_loop_stalled
         if bool(progress_path) != bool(instance_id) or (instance_id and not _ID.fullmatch(instance_id)):
             raise ValueError('invalid_monitor_configuration')
         self.path, self.instance_id = progress_path, instance_id or 'unbound'
@@ -278,9 +282,9 @@ class LoopWatchdog:
         self.binding_available = False
 
     @classmethod
-    def from_env(cls, store, alerts):
+    def from_env(cls, store, on_loop_stalled):
         path = os.environ.get('PENTACLE_DAEMON_PROGRESS_PATH')
-        return cls(store, alerts, progress_path=Path(path) if path else None,
+        return cls(store, on_loop_stalled, progress_path=Path(path) if path else None,
                    instance_id=os.environ.get('PENTACLE_DAEMON_INSTANCE_ID'))
 
     def start(self, loop) -> None:
@@ -371,8 +375,8 @@ class LoopWatchdog:
             with self.lock:
                 if self.ack[field] == row['episode_id'] or self.ack['terminal'] == row['episode_id']:
                     continue
-            result = await self.alerts.record('daemon_loop_stalled', episode_id=row['episode_id'],
-                                              condition=row['condition'], cause=row['cause'])
+            result = await self.on_loop_stalled(episode_id=row['episode_id'],
+                                                condition=row['condition'], cause=row['cause'])
             if result is None:
                 return  # unavailable durable sink; do not acknowledge lost work
             with self.lock:

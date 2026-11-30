@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import retention as r
+from main import assemble_retention
 from store import LINEAGE_CACHE_VERSION_DDL
 from test_retention import CREATED_AT, EVENT_SCHEMA_SQL, HOST, cfg, run_pass, seed, sid
 
@@ -251,7 +252,7 @@ def run_pass_between(db: Path, selection: tuple, action) -> r.PassResult:
         store.start()
         try:
             await store.submit(lambda conn: conn.set_trace_callback(trace))
-            return await r.RetentionJob(store, cfg()).run_pass()
+            return await assemble_retention(store, cfg()).run_pass()
         finally:
             store.stop()
     result = asyncio.run(go())

@@ -16,7 +16,6 @@ import logging
 import re
 import sys
 
-from error_adapters import ErrorFact
 from send_timing import send_counter
 
 log = logging.getLogger("chat_streamd_v2.store")
@@ -27,6 +26,7 @@ SLOW_LINE_S = 0.25
 ALERT_S = 2.0
 SUMMARY_INTERVAL_S = 3600.0
 TOP_N = 5
+UNGROUPED_TOP_N = 10
 WIRE_HISTORY_PAGE = "Store.fetch_wire_history_page"
 GROUPS = (
     ("lane_reads", ("_WorkLanesStoreMixin.get_work_lane", "_WorkLanesStoreMixin.work_lane_snapshot")),
@@ -43,6 +43,35 @@ GROUPS = (
     ("proof_reads", ("Store.fetch_session_event_tail_for_proof",)),
     ("routing_positions", ("RoutingIntegrity._advance_locked",)),
 )
+#: Reported apart from `groups`, so `feature_total` keeps its earlier sum.
+FEATURE_GROUPS = (
+    ("mirror_lookup", ("Store.assistant_mirror_event_for_source",)),
+    ("lane_lifecycle", ("_WorkLanesStoreMixin.reconcile_lane_lifecycle",)),
+    ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm")),
+    ("window_schedule", ("WindowSchedule.run_forever.locals.due", "WindowSchedule.materialise_due_recurring.locals.due")),
+    ("owed_items", ("OwedItems.tick",)),
+    ("external_work", ("_ExternalWorkStoreMixin._external_work_txn",)),
+    ("front_desk_digest", ("FrontDeskDigest.tick",)),
+    ("outbound_finisher", ("VoiceOperationsStoreMixin.outbound_rows",)),
+    ("voice_reconcile", ("VoiceOperationsStoreMixin.voice_list", "VoiceOperationsStoreMixin.voice_projected")),
+    ("capacity_retry", ("CapacityRetry.tick",)),
+    ("work_index_sweep", ("WorkIndexStoreMixin.reconcile_work_observations.locals.lambda",)),
+    ("nudge_states", ("Store.nudge_states",)),
+    ("usage_provenance", ("UsageStoreMixin.usage_provenance_summary",)),
+    ("session_lineage", ("Store.list_session_lineage",)),
+    ("composite_activity", ("_RoutingStoreMixin.assistant_composite_activity_summary",)),
+)
+_GROUPED = tuple(prefix for _, prefixes in GROUPS + FEATURE_GROUPS for prefix in prefixes)
+#: The chat core (see FEATURE-RULES.md). A call from any other module that matches
+#: no group counts in the hourly `feature_ungrouped` bucket.
+CORE_MODULES = frozenset((
+    "server comms tmux_transport boot_ready hosts machines store store_specs session_summary "
+    "submission_events receipt_proof tell_proof native_input_lookup retention message_envelopes "
+    "send_metadata send_timing blobs store_attachments attachment_locks chat_attachment_types "
+    "sessions spawnctl spawn_creation launch reconciler session_names prockill ingest event_push "
+    "chat_recovery ingest_checkpoint store_ingest_checkpoint claude_jsonl_norm codex_rollout_norm "
+    "cursor_stream_norm gemini_jsonl_norm provider_wrappers cursor_admission cursor_receipts "
+    "cursor_repl daemon_identity loop_watchdog shutdown_budget store_call_diag v2_runtime").split())
 NAME_MAX = 96
 UNNAMED = "unnamed"
 UNKNOWN = "unknown"
@@ -105,15 +134,20 @@ class StoreCallDiag:
 
     def __init__(self, *, today=_utc_day, summary_label="store_call_top", flush_send=True,
                  worker="writer", window_origin=None) -> None:
-        #: async callable(ErrorFact); the daemon binds `Alerts.error`.
-        self.alert = None
+        #: async callable(name, day), once per name and UTC day; main attaches it.
+        self.on_slow_call = None
         self.failures = 0
         self._today = today
         self._summary_label = summary_label
         self._flush_send = flush_send
         self.worker = worker
         self.expired = 0
-        self._queue_wait = 0.0
+        self._queue_wait = self._queue_max = 0.0
+        #: Most reads waiting at once in this window; set by the reader thread at dequeue.
+        self.queue_depth_max = 0
+        self._ungrouped = [0, 0.0]
+        #: Per-callable totals behind `_ungrouped`, reset with it each window.
+        self._ungrouped_names: dict[str, list] = {}
         self._window_origin: float | None = window_origin
         self._totals: dict[str, list] = {}
         #: Cumulative (calls, queue_s, execution_s) per operation, never reset.
@@ -139,6 +173,14 @@ class StoreCallDiag:
             queue_wait = max(0.0, started - queued)
             if self.worker != "writer":
                 self._queue_wait += queue_wait
+                self._queue_max = max(self._queue_max, queue_wait)
+            if (caller != UNKNOWN and caller.partition(".")[0] not in CORE_MODULES
+                    and not name.startswith(_GROUPED)):
+                self._ungrouped[0] += 1
+                self._ungrouped[1] += execution
+                named = self._ungrouped_names.setdefault(name, [0, 0.0])
+                named[0] += 1
+                named[1] += execution
             totals = self._totals.setdefault(name, [0, 0.0])
             totals[0] += 1
             totals[1] += execution
@@ -161,29 +203,39 @@ class StoreCallDiag:
 
     def _summarize(self, now: float) -> None:
         top = sorted(self._totals.items(), key=lambda item: item[1][1], reverse=True)[:TOP_N]
+        ungrouped_top = sorted(self._ungrouped_names.items(), key=lambda item: item[1][1], reverse=True)[:UNGROUPED_TOP_N]
         groups = {}
-        for group, prefixes in GROUPS:
+        for group, prefixes in GROUPS + FEATURE_GROUPS:
             matching = [totals for name, totals in self._totals.items() if name.startswith(prefixes)]
             groups[group] = {"calls": sum(t[0] for t in matching),
                              "execution_ms": round(sum(t[1] for t in matching) * 1000, 3)}
+        feature_groups = {group: groups.pop(group) for group, _ in FEATURE_GROUPS}
         log.info(self._summary_label + " %s", json.dumps(
             {"window_s": round(now - self._window_start, 3),
              "top": [{"name": name, "calls": calls, "execution_ms": round(total * 1000, 3)}
                      for name, (calls, total) in top],
              "groups": groups,
+             "feature_groups": feature_groups,
              "feature_total": {key: round(sum(value[key] for group, value in groups.items()
                                                if group not in {"history_pages", "wire_history_pages", "proof_reads"}), 3) for key in ("calls", "execution_ms")},
+             "feature_ungrouped": {"calls": self._ungrouped[0], "execution_ms": round(self._ungrouped[1] * 1000, 3)},
+             "feature_ungrouped_top": [{"name": name, "calls": calls, "execution_ms": round(total * 1000, 3)}
+                                       for name, (calls, total) in ungrouped_top],
              "all_calls": {"calls": sum(t[0] for t in self._totals.values()),
                            "execution_ms": round(sum(t[1] for t in self._totals.values()) * 1000, 3)},
              "instrumentation_failures": self.failures, "worker": self.worker, "expired": self.expired,
-             **({"queue_ms": round(self._queue_wait * 1000, 3)} if self.worker != "writer" else {})},
+             **({"queue_ms": round(self._queue_wait * 1000, 3), "queue_max_ms": round(self._queue_max * 1000, 3)}
+                if self.worker != "writer" else {}),
+             **({"queue_depth_max": self.queue_depth_max} if self.worker == "feature" else {})},
             separators=(",", ":")))
         self._totals, self._window_start = {}, self._window_boundary(now)
-        self.expired, self._queue_wait = 0, 0.0
+        self.expired, self._queue_wait, self._queue_max, self._ungrouped = 0, 0.0, 0.0, [0, 0.0]
+        self._ungrouped_names = {}
+        self.queue_depth_max = 0
 
     def _hand_off(self, name: str, loop) -> None:
         # Schedule only; the worker never waits on, re-enters or networks for the alert.
-        if self.alert is None:
+        if self.on_slow_call is None:
             return
         day = self._today()
         if day != self._alert_day:
@@ -204,7 +256,7 @@ class StoreCallDiag:
     async def _alert(self, name: str, day: str) -> None:
         alert_path.set(True)
         try:
-            await self.alert(ErrorFact("daemon_runtime.v1", "store_call_slow", f"{name}:{day}"))
+            await self.on_slow_call(name, day)
         except Exception:
             self.failures += 1
             log.warning("store_call_alert_failed name=%s", name)
