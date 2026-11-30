@@ -28,7 +28,7 @@ from claude_jsonl_norm import normalize_claude_jsonl_records  # noqa: E402
 from ingest import Ingest, _StreamIngest, _identity_key, _jsonl_event_identity  # noqa: E402
 from inventory import InventoryEmitter  # noqa: E402
 from sessions import Sessions  # noqa: E402
-from main import assemble_sessions
+from main import assemble_sessions, attach_ingest_reactions
 from store import Store  # noqa: E402
 
 
@@ -424,10 +424,10 @@ class _StubSessions:
 
 
 def _codex_ingest(store: Store, broadcast=None) -> "Ingest":
-    return Ingest(
+    return attach_ingest_reactions(Ingest(
         store, _StubSessions(), None, broadcast or (lambda _msg: asyncio.sleep(0)),
         local_host="h", recent_limit=500,
-    )
+    ))
 
 
 
