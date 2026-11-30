@@ -1,5 +1,6 @@
 """Scheduled admission and reporting through isolated command transports."""
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -312,13 +313,25 @@ def test_nightly_publishes_original_receipt_before_reconciling_work(tmp_path, mo
     assert saved['item'] == item and saved['scorecard_items'] == [item]
 
 
+def job_venv(home):
+    """A stub daily-main venv that ensure_venv reuses, because its stamp matches the checkout's requirements file."""
+    requirements = home / "services/chat-stream-v2/requirements.txt"
+    requirements.parent.mkdir(parents=True, exist_ok=True)
+    requirements.write_text("fixture\n")
+    venv = home / ".pentacle/daily-main/venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("")
+    (venv / ".requirements.sha256").write_text(hashlib.sha256(requirements.read_bytes()).hexdigest() + "\n")
+    return venv / "bin/python"
+
+
 @pytest.mark.parametrize("free_kib, expected_rc", [(62914560, 0), (62914559, 2)])
 def test_daily_launcher_checks_date_and_space_after_wait(tmp_path, free_kib, expected_rc):
     launcher = Path(nj.__file__).resolve().parents[1] / "deploy/daily-main/run-daily-main.sh"
-    python = tmp_path / "services/chat-stream-v2/.venv/bin/python"
-    python.parent.mkdir(parents=True)
+    python = job_venv(tmp_path)
     python.write_text("""#!/bin/sh
 case "$1" in
+  -) exit 0;;
   */nightly_journey.py) touch "$HOME/admitted";;
   */scheduled_admission.py) echo launched; echo 'source=fixture comparison=fixture profile=merge' > "$(dirname "$5")/launch";;
   *) exit 99;;
@@ -357,8 +370,7 @@ df() {
 @pytest.mark.parametrize("envelope, expected_rc", [(10832, 2), (10850, 0)])
 def test_daily_launcher_fits_full_gate_inside_supervisor(tmp_path, monkeypatch, envelope, expected_rc):
     launcher = Path(nj.__file__).resolve().parents[1] / "deploy/daily-main/run-daily-main.sh"
-    python = tmp_path / "services/chat-stream-v2/.venv/bin/python"
-    python.parent.mkdir(parents=True)
+    python = job_venv(tmp_path)
     python.symlink_to(sys.executable)
     repo = tmp_path / "fixture"
     gate = repo / "services/chat-stream-v2/tools/run_gate.py"
@@ -375,3 +387,51 @@ def test_daily_launcher_fits_full_gate_inside_supervisor(tmp_path, monkeypatch, 
     rc = sa.bounded(["zsh", str(launcher), "--execute", str(tmp_path)], envelope, tmp_path / "bound.json")
     assert rc == expected_rc
     assert (tmp_path / "started").exists() == (expected_rc == 0)
+
+
+@pytest.mark.parametrize("refusal", ["not_a_venv", "unreadable_requirements"])
+def test_daily_launcher_refuses_unsafe_job_venv(tmp_path, refusal):
+    launcher = Path(nj.__file__).resolve().parents[1] / "deploy/daily-main/run-daily-main.sh"
+    venv = job_venv(tmp_path).parents[1]
+    if refusal == "not_a_venv":
+        (venv / "pyvenv.cfg").unlink()
+    else:
+        (tmp_path / "services/chat-stream-v2/requirements.txt").unlink()
+    before = sorted(venv.rglob("*"))
+    config = tmp_path / "config.zsh"
+    config.write_text('CHECKOUT="$HOME"\nREPOSITORY=unused\n')
+    result = subprocess.run(["zsh", str(launcher)], text=True, capture_output=True, timeout=10,
+                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config), "BASE_PYTHON": "/usr/bin/false"})
+    assert result.returncode == 70, result.stderr
+    assert sorted(venv.rglob("*")) == before
+    assert "result=NOT_LAUNCHED reason=venv" in result.stdout
+
+
+@pytest.mark.parametrize("evidence, peer_rc, expected_rc, launch", [
+    ({"passed": True}, 0, 0, "source=abc123 comparison=abc123 profile=merge"),
+    ({"passed": False}, 1, 1, "source=abc123 comparison=abc123 profile=merge"),
+    ({"passed": False}, 0, 1, "source=abc123 comparison=abc123 profile=merge"),
+    (None, 73, 2, "reason=peer_busy"),
+    (None, 1, 2, "reason=peer_unavailable"),
+])
+def test_daily_launcher_classifies_peer_runner_by_returned_evidence(tmp_path, evidence, peer_rc, expected_rc, launch):
+    launcher = Path(nj.__file__).resolve().parents[1] / "deploy/daily-main/run-daily-main.sh"
+    python = job_venv(tmp_path)
+    python.symlink_to(sys.executable)
+    git = tmp_path / ".local/bin/git"
+    git.parent.mkdir(parents=True)
+    git.write_text('#!/bin/sh\ncase "$3" in rev-parse) echo abc123;; bundle) touch "$6";; esac\n')
+    peer = tmp_path / ".config/pentacle-stream/gate-peer"
+    peer.parent.mkdir(parents=True)
+    write = "" if evidence is None else f"echo {shlex.quote(json.dumps(evidence))} > \"$5/v2-merge-evidence.json\"\n"
+    peer.write_text(f'#!/bin/sh\n[ "$1 $2 $4" = "peer-1 merge abc123" ] && [ -e "$3" ] || exit 99\n{write}exit {peer_rc}\n')
+    for stub in (git, peer):
+        stub.chmod(0o755)
+    config = tmp_path / "config.zsh"
+    config.write_text('CHECKOUT="$HOME"\nREPOSITORY=unused\nRUNNER=peer-1\nGATE_PEER_TOOL_CHECKOUT="$HOME"\n')
+    run = tmp_path / "run"
+    run.mkdir()
+    result = subprocess.run(["zsh", str(launcher), "--execute", str(run)], text=True, capture_output=True, timeout=10,
+                            env={"HOME": str(tmp_path), "DAILY_MAIN_CONFIG": str(config)})
+    assert result.returncode == expected_rc, result.stderr
+    assert (run / "launch").read_text().strip() == launch

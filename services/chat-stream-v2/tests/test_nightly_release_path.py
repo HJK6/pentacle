@@ -1,5 +1,6 @@
 """Nightly uses the deployed release checks and only its standing window."""
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -55,21 +56,27 @@ def test_missing_window_never_sleeps(tmp_path):
 def test_wrapper_uses_deployed_checkout_and_existing_schedule():
     service = Path(__file__).resolve().parents[1]
     wrapper = (service / 'deploy/nightly-soak/run-nightly-soak.sh').read_text()
-    assert 'PY=$CHECKOUT/services/chat-stream-v2/.venv/bin/python' in wrapper
+    assert 'PY=$VENV/bin/python' in wrapper and '.venv' not in wrapper
     assert 'TOOLS=$CHECKOUT/services/chat-stream-v2/tools' in wrapper
     assert 'check-release' not in wrapper
     assert '--wait-within-window' in wrapper
     assert 'TOOLS_ROOT' not in wrapper and 'soak_gate.py' not in wrapper
     assert not (service / 'deploy/com.pentacle.spawn-fleet-smoke.plist').exists()
 
-@pytest.mark.parametrize('soak_result', ['passed', 'failed', 'timeout', 'missing_bound'])
-def test_soak_result_is_the_nightly_verdict(tmp_path, soak_result):
+def run_soak(tmp_path, soak_result, real_venv=True):
     import os
     import sys
 
     checkout = tmp_path / 'checkout'
-    python = checkout / 'services/chat-stream-v2/.venv/bin/python'
-    python.parent.mkdir(parents=True)
+    requirements = checkout / 'services/chat-stream-v2/requirements.txt'
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text('fixture\n')
+    venv = tmp_path / '.pentacle/nightly-soak/venv'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / ('pyvenv.cfg' if real_venv else 'not-a-venv')).write_text('')
+    stamp = hashlib.sha256(requirements.read_bytes()).hexdigest() if real_venv else 'stale'
+    (venv / '.requirements.sha256').write_text(stamp + '\n')
+    python = venv / 'bin/python'
     python.write_text(f'''#!{sys.executable}
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -79,6 +86,7 @@ if args[0].endswith('nightly_journey.py'):
     if args[1] == 'admit': print('ADMIT')
     sys.exit(0)
 if args[0].endswith('scheduled_admission.py'):
+    pathlib.Path(os.environ['HOME'], 'soak-cwd').write_text(os.getcwd())
     receipt = pathlib.Path(args[args.index('--receipt') + 1])
     scenario = os.environ['SOAK_CASE']
     if scenario != 'missing_bound':
@@ -89,6 +97,12 @@ if args[0].endswith('scheduled_admission.py'):
 sys.exit(99)
 ''')
     python.chmod(0o755)
+    git = tmp_path / '.local/bin/git'
+    git.parent.mkdir(parents=True)
+    git.write_text('#!/bin/sh\necho "$@" >> "$HOME/git.log"\n'
+                   'case "$3" in rev-parse) echo serving-sha;; remote) echo fixture-origin;; esac\n'
+                   '[ "$1" = clone ] && mkdir -p "$4/services/chat-stream-v2"\nexit 0\n')
+    git.chmod(0o755)
     config = tmp_path / 'config.zsh'
     config.write_text(f'CHECKOUT={checkout}\nMEMORY_ROOT={tmp_path}\n')
     window = tmp_path / '.pentacle/nightly-journey/window.json'
@@ -97,7 +111,13 @@ sys.exit(99)
     launcher = Path(__file__).resolve().parents[1] / 'deploy/nightly-soak/run-nightly-soak.sh'
     run = subprocess.run(['zsh', str(launcher)], capture_output=True, text=True, timeout=30,
                          env={**os.environ, 'HOME': str(tmp_path), 'NIGHTLY_SOAK_CONFIG': str(config),
-                              'SOAK_CASE': soak_result})
+                              'SOAK_CASE': soak_result, 'BASE_PYTHON': '/usr/bin/false'})
+    return run
+
+
+@pytest.mark.parametrize('soak_result', ['passed', 'failed', 'timeout', 'missing_bound'])
+def test_soak_result_is_the_nightly_verdict(tmp_path, soak_result):
+    run = run_soak(tmp_path, soak_result)
     assert run.returncode == (0 if soak_result == 'passed' else 1), run.stdout + run.stderr
     receipt_path, = (tmp_path / '.pentacle/soak').glob('*/evidence/receipt.json')
     record = json.loads(receipt_path.read_text())
@@ -107,3 +127,22 @@ sys.exit(99)
     assert record['soak']['duration_s'] == (None if soak_result == 'missing_bound' else 12.5)
     assert record['soak']['counts'] == (None if soak_result == 'missing_bound' else
         {'tests': 2, 'failures': 1, 'errors': 0, 'skipped': 0})
+
+
+def test_soak_runs_from_a_clone_at_the_serving_head(tmp_path):
+    run = run_soak(tmp_path, 'passed')
+    assert run.returncode == 0, run.stdout + run.stderr
+    log = (tmp_path / 'git.log').read_text().splitlines()
+    assert f"-C {tmp_path / 'checkout'} rev-parse HEAD" in log
+    clone = next(line.split()[-1] for line in log if line.startswith('clone --quiet fixture-origin '))
+    assert f'-C {clone} checkout --quiet --detach serving-sha' in log
+    assert Path((tmp_path / 'soak-cwd').read_text()) == Path(clone).resolve() / 'services/chat-stream-v2'
+    assert not Path(clone).exists()
+
+
+def test_soak_refuses_a_job_venv_that_is_not_a_venv(tmp_path):
+    run = run_soak(tmp_path, 'passed', real_venv=False)
+    venv = tmp_path / '.pentacle/nightly-soak/venv'
+    assert run.returncode == 70, run.stdout + run.stderr
+    assert sorted(p.name for p in venv.iterdir()) == ['.requirements.sha256', 'bin', 'not-a-venv']
+    assert not (tmp_path / 'soak-cwd').exists()
