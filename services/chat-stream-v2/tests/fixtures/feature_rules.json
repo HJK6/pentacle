@@ -11,7 +11,7 @@
   "advisor_sessions:AdvisorSessions.owns": "feature_write",
   "advisor_sessions:AdvisorSessions.status": "feature_write",
   "advisor_sessions:AdvisorSessions.thread": "feature_write",
-  "advisor_sessions:AdvisorSessions.tick": "feature_read_pending",
+  "advisor_sessions:AdvisorSessions.tick": "feature_write",
   "assistant_authority_restore:AuthorityRestore.create": "feature_write",
   "assistant_authority_restore:AuthorityRestore.current": "feature_write",
   "assistant_authority_restore:AuthorityRestore.initialize": "feature_write",

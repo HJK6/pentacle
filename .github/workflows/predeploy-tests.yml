@@ -144,8 +144,16 @@ jobs:
         npm test
     - name: Required CI controls
       run: |
-        python3 -m pip install PyYAML==6.0.3 pytest==9.0.3
+        python3 -m pip install PyYAML==6.0.3 pytest==9.0.3 jsonschema==4.26.0 websockets==17.0.1 pytest-xdist==3.8.0
         python3 scripts/test_ci_required_aggregate.py
+        python3 -m pytest -q \
+          scripts/test_admission_inputs.py \
+          scripts/test_admission_plugin.py \
+          scripts/test_select_tests.py \
+          scripts/test_select_tests_coverage.py \
+          test/e2e/test_own_assistant_bootstrap.py \
+          test/test_specs_parser.py \
+          test/test_voice_reply.py
     - name: Source integrity at gate end
       run: python3 services/chat-stream-v2/tools/source_integrity.py --root "${GITHUB_WORKSPACE}"
       if: ${{ always() }}

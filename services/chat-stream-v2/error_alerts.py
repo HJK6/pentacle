@@ -1415,12 +1415,24 @@ class ErrorAlerts:
         await self.notify._db.call(
             "prune_resolved", now=iso(now), settled_error_ids=settled
         )
-        retained = {
-            (r["error_context"]["principal"], r["error_context"]["operation_id"])
-            for r in await self._error_rows()
-            if r["error_context"]["family"] == VOICE
-        }
-        await self.store.voice_prune(retained, now)
+
+        async def retained_voice_keys():
+            return {
+                (r["error_context"]["principal"], r["error_context"]["operation_id"])
+                for r in await self._error_rows()
+                if r["error_context"]["family"] == VOICE
+            }
+
+        retained = await retained_voice_keys()
+        try:
+            would_change = await self.store.voice_prune(retained, now, probe=True)
+        except Exception as exc:
+            log.warning("subsystem=error_alerts action=voice_prune_probe_failed error=%s", type(exc).__name__)
+        else:
+            if would_change is False:
+                return
+        # The probe may have waited while Notify gained new retained facts.
+        await self.store.voice_prune(await retained_voice_keys(), now)
 
     @staticmethod
     def proof_at(row):

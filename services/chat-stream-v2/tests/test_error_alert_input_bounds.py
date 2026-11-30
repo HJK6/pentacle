@@ -90,6 +90,7 @@ async def test_prune_empty_facts_never_reads_unrelated_notice_history(tmp_path):
     try:
         await store.submit(lambda conn: conn.set_trace_callback(statements.append))
         await subject._prune(1800000000)
-        assert len(reads) == 1  # the prune's notice read ran where it is traced
+        assert reads == ["ErrorAlerts.notice_rows.<locals>.read",
+                         "VoiceOperationsStoreMixin.voice_prune.<locals>.op"]
         assert not any('v2_outbound_notices' in sql for sql in statements)
     finally: store.stop()
