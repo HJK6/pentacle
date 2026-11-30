@@ -1855,6 +1855,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # Shared with Sessions: ownership/binding writes cannot outrun a close
         # between its final authoritative admission and process termination.
         self.session_graph_lock = asyncio.Lock()
+        # A close's bound-send follow-up (S2 PR 3), run with no lock held.
+        self._after_close_tasks: set[asyncio.Task] = set()
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -4106,28 +4108,37 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         finally:
             self._retire_routing_integrity_lifecycle_lock(stream_id)
         if bound and expected_generation:
-            # Sends the close's sweep skipped because ingest bound their echo
-            # (S2 PR 3 repair 2): the existing `late_user_proof` transition runs
-            # for each, its guards and off-writer archive scan unchanged, then one
-            # short transaction sweeps what is still pending. A crash in between
-            # leaves them pending on a closed seat.
-            for request in bound:
-                try:
-                    await self.reconcile_send_receipt(stream_id, request, original_generation=expected_generation)
-                except Exception as exc:  # noqa: BLE001 - the recheck below still sweeps it
-                    log.warning("receipt_sweep_proof_failed stream=%s error=%s", stream_id, type(exc).__name__)
-
-            def sweep(conn: sqlite3.Connection) -> int:
-                try:
-                    return _sweep_after_proof_conn(conn, stream_id, expected_generation, bound)
-                except Exception:
-                    conn.rollback()
-                    raise
-            try:
-                await self.submit(sweep)
-            except Exception as exc:  # noqa: BLE001 - the close already committed
-                log.warning("sweep_failed stream=%s error=%s", stream_id, type(exc).__name__)
+            # Sends the close's sweep skipped because ingest bound their echo:
+            # callers hold the graph and lifecycle locks across this close, so
+            # the follow-up is one tracked task (S2 PR 3 repair 3).
+            task = asyncio.get_running_loop().create_task(
+                self._settle_bound_sends_after_close(stream_id, expected_generation, bound))
+            self._after_close_tasks.add(task)
+            task.add_done_callback(self._after_close_tasks.discard)
         return closed
+
+    async def _settle_bound_sends_after_close(self, target: str, generation: str, requests: list[str]) -> None:
+        """Run the existing `late_user_proof` transition for each bound send (its
+        guards and off-writer archive scan unchanged), then sweep what is still
+        pending in one short transaction (S2 PR 3 repairs 2-3). Runs as a tracked
+        task with no lock held; logs and drops its own errors. A crash or
+        shutdown in between leaves the sends pending on a closed seat."""
+        for request in requests:
+            try:
+                await self.reconcile_send_receipt(target, request, original_generation=generation)
+            except Exception as exc:  # noqa: BLE001 - the recheck below still sweeps it
+                log.warning("receipt_sweep_proof_failed stream=%s error=%s", target, type(exc).__name__)
+
+        def sweep(conn: sqlite3.Connection) -> int:
+            try:
+                return _sweep_after_proof_conn(conn, target, generation, requests)
+            except Exception:
+                conn.rollback()
+                raise
+        try:
+            await self.submit(sweep)
+        except Exception as exc:  # noqa: BLE001 - the close already committed
+            log.warning("sweep_failed stream=%s error=%s", target, type(exc).__name__)
 
     async def mark_reconciled_dead(
         self,

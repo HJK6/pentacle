@@ -464,11 +464,13 @@ def test_a_same_id_resubmit_after_a_same_name_reopen_pastes_once_into_the_new_se
     asyncio.run(go())
 
 
-async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None):
+async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None, during=None):
     """Sends of one text end `committed_pending_proof`, ingest binds one real
-    USER echo to them, a confirmed-death close follows; return each request's
-    receipt as `send.receipt.get` reads it, and the notices (file store: the
-    existing transition reads only a file-backed store)."""
+    USER echo to them, and `Sessions.close` (graph and lifecycle locks, as in
+    production) closes the seat with confirmed death. Once the close's tracked
+    follow-up task finishes, return each request's receipt as `send.receipt.get`
+    reads it, and the notices (file store: the existing transition reads only a
+    file-backed store). `during(sessions, close_task)` runs while the close does."""
     import comms as comms_module
     import test_send_semantics
     from test_send_semantics import FakeTmux, NAME as SEND_NAME, HOST as SEND_HOST, _new_comms
@@ -476,7 +478,13 @@ async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None)
     monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
     monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
     monkeypatch.setattr(test_send_semantics, "Store", lambda _path: Store(str(tmp_path / "sessions.db")))
-    tmux = FakeTmux(submit_on_paste=False)
+    class ClosableTmux(FakeTmux):
+        """A live pane until killed, for the real close path (as `_Tmux`)."""
+        has_session, session_state = _Tmux.has_session, _Tmux.session_state
+        pane_pid, pane_identity, kill_session = _Tmux.pane_pid, _Tmux.pane_identity, _Tmux.kill_session
+        live = True
+
+    tmux = ClosableTmux(submit_on_paste=False)
     comms, store, sessions = _new_comms(tmux, tmp_path)
     target = f"{SEND_HOST}:{SEND_NAME}"
     try:
@@ -498,9 +506,16 @@ async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None)
             assert json.loads(bound)["_input_proof"]["proof_event_id"]  # bound, still pending
         if between is not None:
             between(store, target)
-        await store.mark_closed(SEND_HOST, SEND_NAME, closed_at="2026-11-30T03:01:00Z",
-                                pane_status="pane_dead", close_kind="session_close",
-                                expected_generation=row["session_generation"], death_evidence="terminated")
+
+        async def terminate_pane(_name):
+            return "ok", "4242", {"reap_status": "reaped", "survivors": []}
+        monkeypatch.setattr(sessions, "_terminate_pane", terminate_pane)
+        close = asyncio.ensure_future(sessions.close(SEND_HOST, SEND_NAME, "fixture",
+                                                     expected_generation=row["session_generation"]))
+        if during is not None:
+            await during(sessions, close)
+        assert (await close)["failed"] is False
+        await asyncio.gather(*getattr(store, "_after_close_tasks", ()))
         server = assemble_server(store=store, sessions=sessions)
         receipts = {}
         for request in requests:
@@ -534,6 +549,35 @@ def test_one_echo_for_two_identical_sends_promotes_neither_and_sweeps_both(tmp_p
         assert all(_swept(receipt) for receipt in receipts.values()), receipts
         keys = sorted(n["dedupe_key"].rsplit(":", 1)[0] for n in notices)
         assert keys == [f"send_swept:{TARGET_SEND}:send-a", f"send_swept:{TARGET_SEND}:send-b"]
+
+    asyncio.run(go())
+
+
+def test_a_slow_proof_after_the_close_holds_no_lock(tmp_path, monkeypatch):
+    """Re-read R2: the existing transition (archive scan up to 3 s) runs in a
+    tracked task after the close returns, so a graph-lock user is not blocked."""
+    from store import Store as StoreClass
+
+    reconcile = StoreClass.reconcile_send_receipt
+
+    async def slow(self, *args, **kwargs):
+        await asyncio.sleep(0.5)  # a slow archive scan
+        return await reconcile(self, *args, **kwargs)
+    monkeypatch.setattr(StoreClass, "reconcile_send_receipt", slow)
+    waits = []
+
+    async def acquire(sessions, close):
+        await asyncio.sleep(0.1)
+        started = time.monotonic()
+        async with sessions._graph_lock:
+            waits.append(time.monotonic() - started)
+
+    async def go():
+        receipts, notices = await _bound_close_journey(tmp_path, monkeypatch, ["send-bound"], during=acquire)
+        assert waits and waits[0] < 0.2, waits
+        receipt = receipts["send-bound"]
+        assert receipt["delivery"] == "landed" and receipt["reason"] == "late_user_proof", receipt
+        assert notices == []
 
     asyncio.run(go())
 
