@@ -31,6 +31,10 @@ HOST_SECRET = "worker-one-host-secret"
 SAT_SHA = "a" * 40
 PANE = "4242"
 SID_A = "11111111-1111-4111-8111-111111111111"
+#: Named columns, so a later nullable column (S2 PR 3 `death_evidence`) is left NULL.
+HISTORY_INSERT = ("INSERT INTO v2_session_generation_history (host,session_name,generation,pane_pid,provider,"
+                  "created_at,precision,closed_at,native_session_id,source_file_identity_digest) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?)")
 
 
 class _Alerts:
@@ -488,10 +492,10 @@ def test_j_close_reopen_inside_uncertainty_is_never_credited(tmp_path, a_closed,
     async def body(rig: _Rig) -> None:
         def seed(conn):
             with conn:
-                conn.execute("INSERT INTO v2_session_generation_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                conn.execute(HISTORY_INSERT,
                              (HOST, "v2-j", "gen-a", PANE, "claude", day + "09:50:00.000Z", "ms",
                               day + a_closed + "Z", None, None))
-                conn.execute("INSERT INTO v2_session_generation_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                conn.execute(HISTORY_INSERT,
                              (HOST, "v2-j", "gen-b", PANE, "claude", day + b_created + "Z", "ms",
                               None, None, None))
         await rig.store.submit(seed)
@@ -825,7 +829,8 @@ def test_k_loss_ack_is_ordered_per_satellite_process(tmp_path):
 # --- (l) history retention at the real hook -----------------------------------------------
 
 def test_l_history_retention(tmp_path):
-    from retention import RetentionConfig, RetentionJob
+    from main import assemble_retention
+    from retention import RetentionConfig
     from usage_admission import iso_ms
 
     async def body(rig: _Rig) -> None:
@@ -836,11 +841,11 @@ def test_l_history_retention(tmp_path):
         def seed(conn):
             with conn:
                 for name, closed in rows:
-                    conn.execute("INSERT INTO v2_session_generation_history VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    conn.execute(HISTORY_INSERT,
                                  (HOST, name, "g", PANE, "claude", iso_ms(now - 60 * 86400), "ms",
                                   iso_ms(closed) if closed else None, None, None))
         await rig.store.submit(seed)
-        result = await RetentionJob(rig.store, RetentionConfig(archive_path=None)).run_pass()
+        result = await assemble_retention(rig.store, RetentionConfig(archive_path=None)).run_pass()
         assert result.history_pruned == 1
         assert sorted(r[0] for r in rig.q("SELECT session_name FROM v2_session_generation_history "
                                           "WHERE host=?", (HOST,))) == ["closed-29.9d", "closed-8d", "open-60d"]

@@ -71,6 +71,9 @@ async def main():
     pump = Ingest(store, sessions, None, broadcast, local_host="fixture", recent_limit=10000,
                   routing_integrity=routing, provenance=provenance,
                   config=IngestConfig(max_events_per_pass=4096))
+    if hasattr(pump, "hooks"):  # since D5 P9 assembly attaches the ingest reactions
+        from main import attach_ingest_reactions
+        attach_ingest_reactions(pump)
     calls = Counter()
     injected = []
     writes = []

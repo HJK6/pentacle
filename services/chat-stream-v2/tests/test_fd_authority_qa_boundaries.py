@@ -261,14 +261,15 @@ def test_fd_own_child_cannot_force_busy_target():
         assert env.tmux.killed == [], result
     scenario(run)
 
-def test_fd_own_child_audit_failure_refuses_before_effect():
+def test_fd_own_child_audit_failure_refuses_before_effect(monkeypatch):
     import sqlite3
+    import store_lifecycle_authority
     async def run(env):
         auth=await setup(env)
         await env.store.update_session(LHOST,'target',parent_stream_id=FD)
         await env.sessions.refresh()
         async def broken(*a,**k): raise sqlite3.OperationalError('synthetic audit failure')
-        env.store.lifecycle_authority_audit=broken
+        monkeypatch.setattr(store_lifecycle_authority,'append_audit',broken)
         with pytest.raises((sqlite3.OperationalError,Exception)):
             await env.server._on_close(close(auth))
         assert env.tmux.killed == []

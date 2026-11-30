@@ -10,10 +10,17 @@ and each failure prints `file:line · name · FEATURE-RULES.md#section`.
 Features read on the feature reader, `Store.read_feature`. Callers wait for it; it never
 answers busy and never falls back to the writer, so each read has one path. A read that has
 shown over 250 ms in `store_call_slow` lines passes `slow=True` and runs on the history reader.
+A feature read has a 5 s deadline from submit, which a caller may only shorten; on
+`FeatureReadTimeout` the caller does exactly what it does on a reader error.
 Under a host-transfer actor scope the read first checks the actor's authority on the same
 connection. Use `Store.submit` for every write and for reads that decide an effect inside a write
 transaction, require ordering with a write, or use connection-local state. User-facing advisory
 reads keep `Store.read`.
+Never await a feature read while holding a lock: read before the lock is taken, and the writer
+step under it keeps its own check. A read that must agree with the lock it is taken under stays
+on the writer, is labelled `feature_write`, and is named here: `get_assistant_binding` under the
+assistant binding lock, and the error-alert rebind's notice reads, `notice_rows(writer=True)`,
+under the same lock.
 A feature read callback is synchronous and returns fully materialised results, never a cursor
 or iterator. It manages no transaction and never waits on another read; a read submitted from
 inside the reader's callback, on its thread or bridged to an event loop, raises.
@@ -60,7 +67,7 @@ import, so modules in domain folders keep their flat import names.
 
 A pin changes only by a reviewed edit that shrinks it: delete a writer caller that no longer
 submits, relabel a `feature_read_pending` caller `feature_write` once its reads have moved and it
-still writes, delete an import pair that is gone, or lower a residual. Make the change in the tree, then run
+still writes or its remaining writer read is named under Reads, delete an import pair that is gone, or lower a residual. Make the change in the tree, then run
 `PYTHONPATH=services/chat-stream-v2 python services/chat-stream-v2/tests/test_feature_rules.py --regenerate`
 from the repository root and review the diff. It keeps each label and the token patterns. A diff
 that adds an entry, raises a residual or changes `CORE_MODULES` is a request to change these

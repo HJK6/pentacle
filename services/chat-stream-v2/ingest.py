@@ -48,11 +48,13 @@ from time import monotonic
 from typing import Any, Awaitable, Callable
 
 from claude_jsonl_norm import normalize_claude_jsonl_records
+from commit_wake import ProofWake
 from codex_rollout_norm import codex_is_guardian_review, codex_session_identity, normalize_codex_rollout_record
 from context_adapters import parse_codex_context_reading
 from message_envelopes import annotate_message_envelope
+from queue_map import QueueMap
+from receipt_proof import epoch
 from prockill import canonical_start, process_tree, process_record, pid_alive
-from error_adapters import ErrorFact
 from loop_watchdog import RequestTiming, request_timing
 from store import ENTRY_DROPPED
 from tell_proof import is_native_input_event
@@ -66,6 +68,12 @@ import ingest_checkpoint as checkpoint
 log = logging.getLogger("chat_streamd_v2.ingest")
 
 DEFAULT_INTERVAL_S = 0.5
+#: Send-hinted priority visits (S2 PR 2): revisit step, visits per loop turn,
+#: pending hints, and each visit's own event charge.
+HINT_STEP_S = 0.05
+HINT_VISITS_PER_TURN = 4
+HINT_CAP = 64
+HINT_EVENT_BUDGET = 50
 #: Per-pass work cap (loop rule 2): at most this many newly-appended events per
 #: pass. Rotating the starting stream prevents a replay from monopolizing
 #: successive passes; the remainder is picked up on its next rotation.
@@ -82,6 +90,26 @@ DEFAULT_BACKOFF_MAX_S = 30.0
 ENV_PREFIX = "PENTACLE_INGEST_"
 #: Writer operations named in one slow-pass line; `writer_total` still covers all.
 WRITER_OPS_LOGGED = 16
+
+
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class IngestHooks:
+    """Facts the pump just established; `main.attach_ingest_reactions` attaches
+    the reactions. Each runs at its stage with the pump's await and handling."""
+    #: (provider, consumed records, *, native_session_id, state): a capped pass
+    #: kept only this prefix of the span, so carried state realigns to it.
+    on_span_partly_consumed: Callable[..., None] = _ignore
+    on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # stream ids
+    #: (episode, reason) -> a truthy ref once the incident is recorded, else None.
+    on_identity_blocked: Callable[[str, str], Awaitable[Any]] = _ignore_async
 
 
 @dataclass
@@ -173,6 +201,14 @@ class _StreamIngest:
     idle_proof_inputs: tuple | None = None
     replay_boundary: int | None = None
     replay_complete: bool = False
+    #: End offset of the last `enqueue` handed to the queue map, per resume key,
+    #: so a capped span's re-read never hands one twice (S2 PR 2).
+    queue_offset: int = 0
+    queue_key: Any = None
+    #: Set when this lifecycle had no earlier intake (no checkpoint, no events):
+    #: its birth (epoch). The file can still be older, as a Claude resume's is,
+    #: so only a record stamped at or after it is new (S2 PR 2, N2 and R1).
+    first_bind_since: float | None = None
     replay_pending: bool = False
     resume_key: tuple | None = None
     resume_reason: str = "unbound"
@@ -268,16 +304,35 @@ def codex_source_pane_pid(value: Any) -> str | None:
 Broadcast = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+#: The fate of a row whose append did not report one: its mirror is looked up by source.
+MIRROR_UNKNOWN: Any = object()
+
+
+def mirror_fates_for(fates: list, sequences: list) -> list:
+    """One fate per sequence; an append that reported none leaves each unknown."""
+    return fates if len(fates) == len(sequences) else [MIRROR_UNKNOWN] * len(sequences)
+
+
 async def broadcast_assistant_mirror(
     store: Any, broadcast: Broadcast, source_event_id: int, *, sessions: Any = None,
-    failed: list[dict[str, Any]] | None = None,
+    failed: list[dict[str, Any]] | None = None, fate: Any = MIRROR_UNKNOWN,
 ) -> None:
     """Fan out the already-committed canonical projection of one source row.
 
+    The append's `fate` says what it wrote: None, no mirror and no read; an (event
+    id, composite) pair, that row fetched on the feature reader; unknown, a lookup
+    by source there. A known row that cannot be read raises, never "no mirror".
     The mirror row lands on the composite stream without touching the session
     registry, so it advances that stream's preview here. A batch caller folds a failed row into its report via `failed`.
     """
-    event = await store.assistant_mirror_event_for_source(source_event_id)
+    if fate is None:
+        return
+    if fate is MIRROR_UNKNOWN:
+        event = await store.assistant_mirror_event_for_source(source_event_id)
+    else:
+        event = await store.assistant_mirror_event(fate[0])
+        if event is None:
+            raise LookupError(f"committed mirror {fate[0]} is not readable")
     if event is not None:
         try:
             if sessions is not None:
@@ -294,12 +349,20 @@ async def broadcast_assistant_mirror(
 BROADCAST_FAILED = "chat.broadcast_failed"
 
 
-async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str, store: Any = None) -> None:
-    """Committed rows a replay never re-sends, plus (given `store`) their unsent mirrors: one ERROR per stream, one frame to refetch."""
-    mirrors, cancelled = [], None
+async def report_broadcast_failure(broadcast: Broadcast, events: list[dict[str, Any]], site: str, store: Any = None,
+                                   fates: list | None = None) -> None:
+    """Committed rows a replay never re-sends, plus (given `store`) their unsent mirrors: one ERROR per stream, one frame to refetch.
+
+    `fates`, one per event, name a mirror's composite without a read, so a reader
+    failure still closes it; an unknown fate is looked up by source."""
+    fates = [MIRROR_UNKNOWN] * len(events) if fates is None else fates
+    mirrors = [{"stream_id": fate[1], "daemon_seq": fate[0], "kind": "ASSIST_TEXT"}
+               for fate in fates if fate is not None and fate is not MIRROR_UNKNOWN]
+    cancelled = None
     try:
-        for event in events if store is not None else []:
-            mirrors.append(await store.assistant_mirror_event_for_source(int(event["daemon_seq"])))
+        for event, fate in zip(events, fates) if store is not None else []:
+            if fate is MIRROR_UNKNOWN:
+                mirrors.append(await store.assistant_mirror_event_for_source(int(event["daemon_seq"])))
     except Exception as exc:  # noqa: BLE001 - still close the source streams
         log.warning("mirror lookup failed after broadcast failure site=%s: %s", site, exc)
     except asyncio.CancelledError as exc:  # Send the close with the streams known so far, then re-raise.
@@ -327,6 +390,7 @@ async def append_ingested_event(
     _segments_prepared: bool = False,
     on_incomplete: Callable[[str], None] | None = None,
     commit_gaps_ms: list[float] | None = None,
+    proof_wake: ProofWake | None = None,
 ) -> int | None:
     """Append one event under its raw identity, stamping durable receipt metadata."""
     if (not _segments_prepared and hasattr(store, "prepare_native_input_events")
@@ -336,7 +400,8 @@ async def append_ingested_event(
         for segment in segments:
             seq = await append_ingested_event(store, broadcast, segment, recent_limit=recent_limit,
                 routing_integrity=routing_integrity, lifecycle=lifecycle, sessions=sessions,
-                _segments_prepared=True, on_incomplete=on_incomplete, commit_gaps_ms=commit_gaps_ms)
+                _segments_prepared=True, on_incomplete=on_incomplete, commit_gaps_ms=commit_gaps_ms,
+                proof_wake=proof_wake)
             if seq is not None:
                 last = seq
         return last
@@ -345,19 +410,24 @@ async def append_ingested_event(
     corrected = annotate_message_envelope(
         await store.stamp_event_with_send_receipt(payload),
     )
+    fates: list = []
     if lifecycle is None:
         seq = await store.append_session_event(
-            stream_id, corrected, identity=raw_identity, limit=recent_limit,
+            stream_id, corrected, identity=raw_identity, limit=recent_limit, mirror_fates=fates,
         )
+        fate = mirror_fates_for(fates, [seq])[0]
     else:
         sequences = await store.append_session_events_lifecycle_cas([
             {"stream_id": stream_id, "event": corrected, "identity": raw_identity, "lifecycle": lifecycle},
-        ], limit=recent_limit, commit_gaps_ms=commit_gaps_ms)
+        ], limit=recent_limit, commit_gaps_ms=commit_gaps_ms, mirror_fates=fates)
         if sequences is None or sequences[0] is ENTRY_DROPPED:
             if on_incomplete is not None:
                 on_incomplete("lifecycle_refused")
             return None
-        seq = sequences[0]
+        seq, fate = sequences[0], mirror_fates_for(fates, sequences)[0]
+    if seq is not None and proof_wake is not None:
+        # The commit returned: wake proof waiters before projection can fail.
+        proof_wake.signal(stream_id)
     if routing_integrity is not None:
         try:
             observation = await routing_integrity.observe_claude_event(corrected)
@@ -378,9 +448,9 @@ async def append_ingested_event(
                     expected_generation=lifecycle["generation"] if lifecycle else None,
                 )
             await broadcast({"type": "chat.event", "event": projected[0]})
-            await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions)
+            await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions, fate=fate)
         except Exception:
-            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store)
+            await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store, [fate])
             raise
     return seq
 
@@ -416,6 +486,7 @@ class Ingest:
         self.config = config or IngestConfig()
         self.routing_integrity = routing_integrity
         self.inventory_emitter = inventory_emitter
+        self.hooks = IngestHooks()
         self._streams: dict[str, _StreamIngest] = {}
         self._last_visited_sid: str | None = None
         self._previous_inventory: tuple[str, ...] = ()
@@ -436,6 +507,132 @@ class Ingest:
         self._pass_backoff_skips = 0
         self._pass_idle_skips = 0
         self._pass_proof_calls = 0
+        self.queue_map = QueueMap()
+        self.proof_wake = ProofWake()
+        self._hints: dict[tuple[str, str], float] = {}
+        self._hint_due: dict[tuple[str, str], float] = {}
+        self._hint_waiters: dict[tuple[str, str], int] = {}
+        self._hinted = asyncio.Event()
+
+    @staticmethod
+    def generation_of(row: dict[str, Any]) -> str:
+        return str(row.get("session_generation") or row.get("created_at") or "")
+
+    def hint(self, stream_id: str, generation: str, deadline: float) -> bool:
+        """Ask the ingest task for a priority visit of one stream until
+        `deadline` (monotonic). Records the hint only; the ingest task serves it
+        at its own loop boundary."""
+        key = (stream_id, generation)
+        if key not in self._hints and len(self._hints) >= HINT_CAP:
+            return False
+        self._hints[key] = max(self._hints.get(key, 0.0), deadline)
+        self._hint_due.setdefault(key, 0.0)
+        self._hint_waiters[key] = self._hint_waiters.get(key, 0) + 1
+        self._hinted.set()
+        return True
+
+    def unhint(self, stream_id: str, generation: str) -> None:
+        """A waiter returned: its hint goes when no other waiter holds it."""
+        key = (stream_id, generation)
+        if self._hint_waiters.get(key, 0) > 1:
+            self._hint_waiters[key] -= 1
+        else:
+            self._drop_hint(key)
+
+    def _drop_hint(self, key: tuple[str, str]) -> None:
+        self._hints.pop(key, None)
+        self._hint_due.pop(key, None)
+        self._hint_waiters.pop(key, None)
+
+    async def _wait_turn(self, delay: float) -> bool:
+        """Sleep `delay` (the pass cadence), ended early by a new hint or a due
+        hint step. True when the pass is due; False when hints are."""
+        self._hinted.clear()
+        step = delay
+        if self._hint_due:
+            step = min(delay, max(0.0, min(self._hint_due.values()) - monotonic()))
+        # One bounded await, so a cancel leaves no task behind; it propagates.
+        try:
+            async with asyncio.timeout(step):
+                await self._hinted.wait()
+        except TimeoutError:
+            return step == delay
+        return False
+
+    async def _serve_hints(self) -> None:
+        """Priority visits at a loop boundary: the whole per-stream path, its own
+        charge, never the round-robin cursor or the pass budget."""
+        now = monotonic()
+        served = 0
+        owner = asyncio.current_task()
+        for key in sorted(self._hint_due, key=self._hint_due.__getitem__):
+            if served >= HINT_VISITS_PER_TURN:
+                break
+            if key not in self._hint_due or self._hint_due[key] > now:
+                continue
+            sid, generation = key
+            row = self.sessions.get(sid)
+            if (now >= self._hints[key] or not isinstance(row, dict) or row.get("status") != "open"
+                    or str(row.get("host") or "") != self.local_host
+                    or str(row.get("provider") or "") == "composite"
+                    or self.generation_of(row) != generation):
+                self._drop_hint(key)
+                continue
+            served += 1
+            self._hint_due[key] = now + HINT_STEP_S
+            await self._visit_stream(row, HINT_EVENT_BUDGET, asyncio.get_running_loop().time(), owner)
+
+    async def _visit_stream(self, row, budget, now, owner):
+        """One supervised per-stream visit, shared by full passes and hints.
+        Returns (outcome, appended, wall_ms, timing)."""
+        cfg = self.config
+        sid = row["stream_id"]
+        st = self._streams.setdefault(sid, _StreamIngest())
+        visit_started = monotonic()
+        timing = _VisitTiming(owner=owner)
+        token = request_timing.set(timing)
+        outcome, n = "ingested", 0
+        try:
+            if now < st.next_attempt_monotonic:
+                outcome = "backoff"  # this stream is in its own backoff window
+            elif await self._skip_idle_stream(row, st):
+                outcome = "idle"
+            else:
+                n = await self._ingest_stream(row, st, budget)
+        except Exception as exc:  # noqa: BLE001 - one sick stream never kills the pump
+            outcome = "failed"
+            st.failures += 1
+            back = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** min(st.failures - 1, 1023)))
+            st.next_attempt_monotonic = now + back
+            log.warning("ingest stream failed sid=%s (%d): %s; backing off %.0fs",
+                        sid, st.failures, exc, back)
+        else:
+            if outcome == "ingested":
+                st.failures = 0
+        finally:
+            request_timing.reset(token)
+        return outcome, n, (monotonic() - visit_started) * 1000, timing
+
+    def _take_queue_records(self, sid, st, records, ends) -> None:
+        """Hand each newly read `enqueue` to the queue map before the span's
+        events append, so a waiter sees the queue before the queued echo.
+        Nothing is stored."""
+        if st.queue_key != st.resume_key:
+            st.queue_key, st.queue_offset = st.resume_key, 0
+        added = False
+        for record, end in zip(records, ends):
+            if end <= st.queue_offset:
+                continue  # already handed over on an earlier, capped read
+            st.queue_offset = end
+            if (record.get("type") == "queue-operation" and record.get("operation") == "enqueue"
+                    and isinstance(record.get("content"), str)):
+                stamp = epoch(record.get("timestamp"))  # none or unparseable: not live
+                live = st.replay_complete or (st.first_bind_since is not None and stamp is not None
+                                              and stamp >= st.first_bind_since)
+                self.queue_map.add(sid, record["content"], live=live)
+                added = True
+        if added:
+            self.proof_wake.signal(sid)
 
     def _hold_position(self, sid, st, reason):
         if not st.checkpoint_hold:
@@ -502,6 +699,8 @@ class Ingest:
             # (invalidated, or never saved); none means this is the lifecycle's first intake.
             prior = saved.get("prior_events") if isinstance(saved, dict) else None
             origin = " origin=" + {True: "lost_frontier", False: "first_bind"}.get(prior, "unknown")
+        st.first_bind_since = (epoch(str(row.get("created_at") or ""))
+                               if reason == "missing" and prior is False else None)
         log.info("ingest_position sid=%s reason=%s offset=%d%s", row["stream_id"], reason, st.offset, origin)
 
     async def _finish_position(self, row, st):
@@ -619,8 +818,8 @@ class Ingest:
         if before.get("_bound") != bound:
             before.clear()
             before["_bound"] = bound
-        native_provenance(provider, consumed, native_session_id=st.session_id or None,
-                          state=before, proof=True)
+        self.hooks.on_span_partly_consumed(provider, consumed, native_session_id=st.session_id or None,
+                                           state=before)
 
     # -- loop --------------------------------------------------------------
 
@@ -633,11 +832,15 @@ class Ingest:
         delay = cfg.interval_s if cfg.first_delay_s is None else cfg.first_delay_s
         failures = 0
         swept = False
+        next_pass = monotonic() + delay
         while True:
-            try:
-                await asyncio.sleep(delay)
-            except asyncio.CancelledError:
-                raise
+            # Hints are served here, between passes, by this one task. A turn
+            # with no hint is the old sleep(delay).
+            if not await self._wait_turn(delay):
+                await self._serve_hints()
+                delay = max(0.0, next_pass - monotonic())
+                if delay > 0:
+                    continue
             try:
                 await self.run_pass()
                 if not swept:
@@ -658,6 +861,7 @@ class Ingest:
                 failures += 1
                 delay = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** min(failures - 1, 1023)))
                 log.warning("ingest pass failed (%d): %s; retrying in %.0fs", failures, exc, delay)
+            next_pass = monotonic() + delay
 
     async def run_pass(self) -> int:
         """One bounded ingest pass. Returns the number of events newly appended.
@@ -686,6 +890,7 @@ class Ingest:
                 stale = self._streams.pop(sid, None)
                 if stale is not None:
                     _close_stream(stale)
+                self.queue_map.forget(sid)
 
         # Scheduling state uses identities, not indices into a mutable registry.
         # If the cursor disappeared, follow its previous cyclic successors to
@@ -719,31 +924,12 @@ class Ingest:
             # A backoff skip is a visit, not an ingest attempt. It must still
             # advance the frontier, as must zero inserts and handled failures.
             self._last_visited_sid = sid
-            st = self._streams.setdefault(sid, _StreamIngest())
-            visit_started = monotonic()
-            timing = _VisitTiming(owner=owner)
-            token = request_timing.set(timing)
-            try:
-                if now < st.next_attempt_monotonic:
-                    backoff_skips += 1
-                    continue  # this stream is in its own backoff window
-                if await self._skip_idle_stream(row, st):
-                    idle_skips += 1
-                    continue
-                n = await self._ingest_stream(row, st, budget)
-            except Exception as exc:  # noqa: BLE001 - one sick stream never kills the pump
-                st.failures += 1
-                back = min(cfg.backoff_max_s, cfg.backoff_base_s * (2 ** min(st.failures - 1, 1023)))
-                st.next_attempt_monotonic = now + back
-                log.warning("ingest stream failed sid=%s (%d): %s; backing off %.0fs",
-                            sid, st.failures, exc, back)
-            else:
-                st.failures = 0
-                budget -= n
-                appended += n
-            finally:
-                request_timing.reset(token)
-                visits.append((sid, (monotonic() - visit_started) * 1000, timing))
+            outcome, n, wall_ms, timing = await self._visit_stream(row, budget, now, owner)
+            backoff_skips += outcome == "backoff"
+            idle_skips += outcome == "idle"
+            budget -= n
+            appended += n
+            visits.append((sid, wall_ms, timing))
         finished = monotonic()
         pass_ms = (finished - pass_started) * 1000
         if pass_ms > 5000:
@@ -890,6 +1076,7 @@ class Ingest:
         if st.generation != generation:
             _close_stream(st)
             st.__dict__.update(_StreamIngest(generation=generation).__dict__)
+            self.queue_map.forget(sid)
         binding = row.get("observer_binding")
         if isinstance(binding, dict):
             if await self._provider_root(row, name) is None:
@@ -1269,9 +1456,10 @@ class Ingest:
                 return 0
             for entry in entries:
                 entry["lifecycle"] = lifecycle
+            fates: list = []
             try:
                 sequences = await self.store.append_session_events_lifecycle_cas(
-                    entries, limit=self.recent_limit, commit_gaps_ms=self._pass_commit_gaps_ms,
+                    entries, limit=self.recent_limit, commit_gaps_ms=self._pass_commit_gaps_ms, mirror_fates=fates,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed before broadcast
                 self._hold_position(sid, st, "append_binding_promotion")
@@ -1279,6 +1467,8 @@ class Ingest:
                 return 0
             if sequences is None:
                 return 0
+            if any(seq is not None and seq is not ENTRY_DROPPED for seq in sequences):
+                self.proof_wake.signal(sid)
             if any(seq is ENTRY_DROPPED for seq in sequences):
                 # This local batch is one stream, so a per-entry predicate miss
                 # the lines are re-read once a live pane rebinds the row.
@@ -1295,10 +1485,12 @@ class Ingest:
                 for entry, seq in zip(entries, sequences)
                 if seq is not None
             ]
+            fates = mirror_fates_for(fates, sequences)
+            inserted_fates = [fate for fate, seq in zip(fates, sequences) if seq is not None]
             projected_index, mirror_failed = 0, []
             try:
                 projected = await self.store.project_session_events(inserted)
-                for entry, seq in zip(entries, sequences):
+                for entry, seq, fate in zip(entries, sequences, fates):
                     if seq is not None:
                         self.sessions.apply_genuine_activity_event(
                             sid, projected[projected_index], expected_generation=lifecycle["generation"],
@@ -1308,17 +1500,16 @@ class Ingest:
                             "event": projected[projected_index],
                         })
                         await broadcast_assistant_mirror(self.store, self.broadcast, seq, sessions=self.sessions,
-                                                         failed=mirror_failed)
+                                                         failed=mirror_failed, fate=fate)
                         projected_index += 1
-                from store_capacity_retry import refresh_after_broadcast
-                await refresh_after_broadcast(self.store, self.sessions, sid)
+                await self.hooks.on_batch_broadcast([sid])
                 if any(seq is not None for seq in sequences) and self.inventory_emitter is not None:
                     await self.inventory_emitter.emit_if_changed()
             except Exception as exc:  # noqa: BLE001 - never claim the failed batch
                 self._hold_position(sid, st, "projection_publication")
                 log.warning("local Codex broadcast failed sid=%s: %s", sid, exc)
                 await report_broadcast_failure(self.broadcast, inserted[projected_index:] + mirror_failed, "codex_batch",
-                                               self.store)
+                                               self.store, inserted_fates[projected_index:] + [None] * len(mirror_failed))
                 return 0
             st.offset = consumed_to
             return sum(seq is not None for seq in sequences)
@@ -1341,6 +1532,7 @@ class Ingest:
             )
         else:
             events = normalize_claude_jsonl_records(records, host=host, session_name=name)
+            self._take_queue_records(sid, st, records, record_end_offsets)
         appended = 0
         capped = False
         for payload in events:
@@ -1362,6 +1554,7 @@ class Ingest:
                 sessions=self.sessions,
                 on_incomplete=lambda reason: self._hold_position(sid, st, reason),
                 commit_gaps_ms=self._pass_commit_gaps_ms,
+                proof_wake=self.proof_wake,
             )
             if seq is not None:
                 appended += 1
@@ -1640,8 +1833,7 @@ class Ingest:
                                "expected_binding_digest": digest, "stored_pid": binding.get("pane_pid"),
                                "observed_pid": row.get("pane_pid"), "stored_start": canonical_start(binding.get("pane_started_at")),
                                "observed_start": started, "reason": reason})
-            fact = ErrorFact("integrity", "ingest_identity_blocked", episode, stage=reason)
-            ref = await self.alerts.error(fact) if self.alerts is not None else None
+            ref = await self.hooks.on_identity_blocked(episode, reason)
             if ref:
                 st.identity_incident_id = episode
             else:

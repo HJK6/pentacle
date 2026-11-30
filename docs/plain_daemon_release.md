@@ -25,6 +25,11 @@ daemon requirements and helper identity. Helper changes require the helper route
 Dry-run fetches, but never checks out or restarts.
 The real run checks out the target and requires a new PID and matching welcome.
 If they do not appear, it restores the prior checkout and restarts the prior.
+With no running daemon PID, the run instead puts back the named commit: it must
+already be in the checkout, be an ancestor of it and keep the requirements. The
+run checks it out, starts the job (bootstrap when it is not loaded) and waits for
+the welcome; it writes no record. A forward target refuses: start the daemon,
+then release. Dry-run stops before the checkout.
 Each real run after preflight writes one JSON record with outcome, exit code,
 UTC preflight/stop/serving times, commits, PIDs, boot ID and probe verdict.
 If the record directory is unset or unwritable, the script prints a warning.

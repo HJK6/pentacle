@@ -6,6 +6,7 @@ import pytest
 
 from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from sessions import VerbError
+import store_lifecycle_authority
 from _shared.work_goals import derive_lane_id
 from test_lifecycle_authority import HOST, OPERATOR, Env, _refused, _until, scenario
 from test_work_lanes import seed_pending_goal
@@ -141,13 +142,13 @@ def test_fd_cannot_force_a_working_target():
 
 
 @pytest.mark.parametrize("failure", ["audit", "lanes", "binding"])
-def test_unavailable_authoritative_state_never_kills(failure):
+def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
     async def run(env):
         auth = await setup(env)
         async def broken(*args, **kwargs):
             raise sqlite3.OperationalError("synthetic unavailable read/write")
         if failure == "audit":
-            env.store.lifecycle_authority_audit = broken
+            monkeypatch.setattr(store_lifecycle_authority, "append_audit", broken)
         elif failure == "lanes":
             env.store.work_lane_rows = broken
         else:

@@ -399,3 +399,28 @@ def test_subject_killed_by_foreign_signal_is_attributed(tmp_path: Path) -> None:
     unit = data["tiers"][0]
     assert code == 1 and unit["passed"] is False and unit["subprocess_returncode"] == -signal.SIGKILL
     assert unit["termination"] == {"kind": "subject_signal", "signal": "SIGKILL"} and unit["timed_out"] is False
+
+
+@pytest.mark.parametrize("gate, content, window, refused", [
+    ("unit", "/runtime/checkout\n", "", True), ("merge", "/runtime/checkout\n", "", True), ("unit", "relative/checkout\n", "", True),
+    ("unit", "/runtime/checkout\n", "peer run", False), ("contract", "/runtime/checkout\n", "", False), ("unit", None, "", False),  # the last is hosted CI
+])
+def test_live_daemon_host_needs_a_window_for_unit_and_merge(tmp_path: Path, gate, content, window, refused) -> None:
+    # The config sits in the account home (the test-only override stands in for it), never in HOME,
+    # which gate wrappers replace with a scratch home.
+    account, home = tmp_path / "account", tmp_path / "home"
+    config = account / ".config/pentacle-stream/runtime-checkout"
+    config.parent.mkdir(parents=True)
+    home.mkdir()
+    if content is not None:
+        config.write_text(content, encoding="utf-8")
+    command, evidence, env = _prepare(tmp_path, PASSING, argv=[gate, "--timeout-seconds", "20"])
+    env.update(HOME=str(home), PENTACLE_TEST_ACCOUNT_HOME=str(account), PENTACLE_GATE_WINDOW=window)
+    proc = subprocess.run(command, env=env, capture_output=True, text=True, timeout=50)
+    data = json.loads((evidence / f"v2-{gate}-evidence.json").read_text(encoding="utf-8"))
+    if refused:
+        assert proc.returncode == 1 and [tier["reason"] for tier in data["tiers"]] == ["live_daemon_host_needs_window"]
+        assert "test rule" in proc.stderr and not (tmp_path / "base" / gate).exists()
+        assert content.startswith("/") or str(config) in proc.stderr, proc.stderr
+    else:
+        assert proc.returncode == 0 and data["passed"] and data["window"] == (window or None), proc.stdout + proc.stderr

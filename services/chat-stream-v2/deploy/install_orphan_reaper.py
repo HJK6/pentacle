@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Install (or uninstall) the orphan-reaper launchd job from the release checkout.
 
-Mirrors deploy.py's plist path: render `__PENTACLE_RELEASE_CHECKOUT__`, keep a
-rollback copy of any existing plist, write atomically, then bootout+bootstrap.
+Renders `__PENTACLE_RELEASE_CHECKOUT__` into the plist, keeps a
+rollback copy of any existing plist, writes atomically, then runs bootout+bootstrap.
 Separate from the daemon deploy so this lane touches zero daemon runtime.
 
   install (default `--act` production form; only after the operator confirmed a dry-run card):
