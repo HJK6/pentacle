@@ -626,12 +626,16 @@ class ErrorAlerts:
         return await db._run(read)
 
     async def notice_rows(self, *, notice_ids=None, notification_ids=(), pending=False,
-                          predecessor_ids=(), dependencies=True, snapshot=False):
+                          predecessor_ids=(), dependencies=True, snapshot=False, writer=False):
         """Indexed notice/proof inputs plus their explicit dependency closure.
 
         No-argument inventory remains for existing inspection consumers. Every
         reconciliation caller supplies selectors, including an empty ID list.
-        Fresh reads after writes avoid a stale pass-local cache.
+        Fresh reads after writes avoid a stale pass-local cache: each is its
+        own feature-reader job, issued once the writes before it are awaited,
+        so it sees their commits. A reader error fails the pass like any read.
+        ``writer=True`` keeps a read on the writer: the rebind reads under the
+        binding lock, which must agree with that lock.
         """
         def read(conn):
             select = ("SELECT n.*,t.reply AS proof_envelope FROM v2_outbound_notices n "
@@ -680,7 +684,10 @@ class ErrorAlerts:
         if snapshot:
             read.__qualname__ = "ErrorAlerts.advisory_snapshot"
             return await self.store.read(read)
-        return await self.store.submit(read)
+        if writer:
+            read.__qualname__ = "ErrorAlerts.notice_rows_binding_lock"
+            return await self.store.submit(read)
+        return await self.store.read_feature(read)
 
     async def reconcile(self, now=None):
         now = time.time() if now is None else now
@@ -732,9 +739,11 @@ class ErrorAlerts:
                     title="Voice operation needs review",
                     now=iso(now),
                 )
-            await self.store.voice_projected(
-                operation["principal"], operation["operation_id"], operation["revision"]
-            )
+            # The watermark only rises, so a read showing it at the revision is final.
+            if operation["projected_revision"] < operation["revision"]:
+                await self.store.voice_projected(
+                    operation["principal"], operation["operation_id"], operation["revision"]
+                )
             await self._reconcile_fact(row, now, snapshot)
         for row in await self._error_rows():
             if row["error_context"]["family"] != VOICE:
@@ -1232,7 +1241,9 @@ class ErrorAlerts:
             binding = await composite.binding()
             if not binding.get("stream_id") or not binding.get("generation"):
                 return
-            rows = await self.notice_rows(notice_ids=(), pending=True, dependencies=False)
+            # Rebind decides from fresh rows that agree with the binding lock
+            # it holds, so these reads stay on the writer (FEATURE-RULES.md).
+            rows = await self.notice_rows(notice_ids=(), pending=True, dependencies=False, writer=True)
             for old in rows:
                 m = metadata(old)
                 if (
@@ -1262,7 +1273,7 @@ class ErrorAlerts:
                         )
                         continue
                 if m.get("typed_digest"):
-                    history = await self.notice_rows(notice_ids=(), predecessor_ids=(old["notice_id"],)) if prior else []
+                    history = await self.notice_rows(notice_ids=(), predecessor_ids=(old["notice_id"],), writer=True) if prior else []
                     await self._rebind_digest(old, binding, prior, history, now)
                     continue
                 fact = await self.notify._db.call("error_get", m["notification_id"])
@@ -1271,7 +1282,7 @@ class ErrorAlerts:
                 ctx = fact["error_context"]
                 if ctx["condition"] in ("recovered", "cancelled") and not prior:
                     continue
-                history = await self.notice_rows(notice_ids=(), notification_ids=(m["notification_id"],)) if prior else []
+                history = await self.notice_rows(notice_ids=(), notification_ids=(m["notification_id"],), writer=True) if prior else []
                 if prior and any(
                     metadata(r).get("awareness")
                     and metadata(r).get("notification_id") == m["notification_id"]

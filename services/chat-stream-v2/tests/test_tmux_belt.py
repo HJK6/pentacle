@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+import sysconfig
 import tempfile
 import uuid
 
@@ -131,7 +133,12 @@ def test_check_allows_tmux_under_the_belt_or_with_a_socket_flag(binary_named_tmu
     script.write_text("#!/bin/sh\necho wrapper\n")
     script.chmod(0o755)
     wrapper = subprocess.run([str(script)], env={"PATH": os.defpath}, capture_output=True, text=True, timeout=5)
-    assert (under_belt.stdout, flagged.stdout, wrapper.stdout) == ("ls\n", "-L owned ls\n", "wrapper\n")
+    # Returning without TmuxBeltError is the allow proof. macOS 27 kills a copied system
+    # binary at launch (SIGKILL, no output), so compare output only where the copy ran.
+    for reply, expected in ((under_belt, "ls\n"), (flagged, "-L owned ls\n")):
+        if reply.returncode == 0:
+            assert reply.stdout == expected
+    assert wrapper.stdout == "wrapper\n"
 
 
 def test_env_builders_carry_the_belt(tmp_path, monkeypatch):
@@ -158,3 +165,69 @@ def test_resource_ledger_never_names_the_default_socket(monkeypatch):
     assert calls[0][1:3] == ["-S", belt_socket()] and not any(str(DEFAULT_DIR) in part for part in calls[0])
     monkeypatch.setattr(tmux_belt, "_belt", None)  # unarmed: nothing is listed, not the live server
     assert ledger._list_local_tmux_sessions() == set() and len(calls) == 1
+
+
+def _session(tmp_path, root, *, installed=True, python=sys.executable, content=None, args=("test_ok.py",), window=""):
+    """An inner pytest session with the belt plugin and, when installed, the host-local runtime config.
+
+    The config sits in the account home, which the test-only override stands in for. HOME is a
+    separate scratch home, as gate wrappers set it, so a reader of HOME finds nothing."""
+    config = tmp_path / "account/.config/pentacle-stream/runtime-checkout"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "home").mkdir(exist_ok=True)
+    if installed:
+        config.write_text(f"# host-local\n{tmp_path / 'runtime'}\n" if content is None else content)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "test_ok.py").write_text("def test_ok():\n    pass\n")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_") and key != "PENTACLE_GATE_WINDOW"}
+    env.update(HOME=str(tmp_path / "home"), PENTACLE_TEST_ACCOUNT_HOME=str(tmp_path / "account"), PYTHONPATH=str(REPO_ROOT / "services"))
+    if window:
+        env["PENTACLE_GATE_WINDOW"] = window
+    return subprocess.run([str(python), "-m", "pytest", "-p", "_shared.tmux_belt", "-p", "no:cacheprovider", "-q", *args],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("root", ["runtime", "runtime/services/chat-stream-v2/tests"])
+def test_session_in_the_runtime_checkout_is_refused_before_collection(tmp_path, root):
+    result = _session(tmp_path, tmp_path / root)
+    assert result.returncode == 4 and "test rule" in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr
+
+
+def test_session_with_the_runtime_venv_is_refused_before_collection(tmp_path):
+    venv = tmp_path / "runtime/.venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=60)
+    site = next((venv / "lib").glob("python*/site-packages"))
+    (site / "shared.pth").write_text(sysconfig.get_paths()["purelib"] + "\n")  # pytest from the shared venv
+    result = _session(tmp_path, tmp_path / "clone", python=venv / "bin/python")
+    assert result.returncode == 4 and "test rule" in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("root, installed", [("clone", True), ("runtime", False)])
+def test_clone_with_the_shared_venv_or_no_config_runs(tmp_path, root, installed):
+    result = _session(tmp_path, tmp_path / root, installed=installed)
+    assert result.returncode == 0 and "1 passed" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("args, window, refused", [
+    ((), "", True), (("-k", "ok"), "", True),  # no test path: the whole tier
+    ((), "peer run", False), (("-n", "2"), "peer run", False),  # a window; xdist workers inherit it and are exempt
+    (("-n", "2", "test_ok.py"), "", False),
+])
+def test_session_with_no_test_path_needs_a_window_on_a_live_daemon_host(tmp_path, args, window, refused):
+    result = _session(tmp_path, tmp_path / "clone", args=args, window=window)
+    if refused:
+        assert result.returncode == 4 and "no test path" in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr
+    else:
+        assert result.returncode == 0 and "passed" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("content", ["", "# only a comment\n", "relative/runtime\n", "~/runtime\n", b"\xff\n", None])
+def test_config_that_names_no_absolute_path_refuses_naming_the_file(tmp_path, content):
+    config = tmp_path / "account/.config/pentacle-stream/runtime-checkout"
+    if content is None:
+        config.mkdir(parents=True)  # unreadable as a file
+    elif isinstance(content, bytes):
+        config.parent.mkdir(parents=True)
+        config.write_bytes(content)
+    result = _session(tmp_path, tmp_path / "clone", installed=isinstance(content, str), content=content)
+    assert result.returncode == 4 and str(config) in result.stderr and "passed" not in result.stdout, result.stdout + result.stderr

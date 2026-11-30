@@ -8,6 +8,7 @@ import pytest
 import launch
 from account_runtime import AccountRuntime
 from sessions import VerbError
+from main import attach_spawnctl_reactions
 from spawnctl import SpawnCtl
 from store import Store
 from window_schedule import WindowSchedule
@@ -128,6 +129,7 @@ async def fixture(tmp_path):
     ctl = SpawnCtl(store, sessions, tmux=pane, specs=Catalog(),
         machine=launch.local_machine('localhost', cwd=str(tmp_path), codex_bin='/bin/echo'),
         submission_proof=NativeUserProof())
+    attach_spawnctl_reactions(ctl)
     runtime = AccountRuntime(store, sessions, policy={'enabled': True})
     runtime.attach(server, ctl, comms)
     await link_specs(store, SPEC)

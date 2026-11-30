@@ -19,6 +19,7 @@ from helpers.error_alert_clock import advance_error_alert_clock
 from error_adapters import ErrorFact, adapt
 from loop_watchdog import (LoopWatchdog, RequestTiming, StoreProgress, cause_at, episode_id,
                            read_json, request_timing, validate_handoff, validate_snapshot, write_json)
+from main import loop_stall_reaction
 from store import Store
 from test_error_alerts import subject  # noqa: F401
 
@@ -200,7 +201,7 @@ async def test_real_store_current_queue_and_request_owned_timings(tmp_path, monk
 async def test_publisher_lifecycle_and_bounded_healthy_repetitions(tmp_path):
     path = owned_path(tmp_path)
     s = Store(str(tmp_path / 'hot.db')); s.start()
-    w = LoopWatchdog(s, Alerts(), progress_path=path, instance_id='fixture-installation')
+    w = LoopWatchdog(s, loop_stall_reaction(Alerts()), progress_path=path, instance_id='fixture-installation')
     w.start(asyncio.get_running_loop())
     samples = []
     try:
@@ -248,7 +249,7 @@ async def test_publisher_lifecycle_and_bounded_healthy_repetitions(tmp_path):
     finally:
         await w.stop(); s.stop()
     assert w.thread is None and s._thread is None
-    newer = LoopWatchdog(s, Alerts(), progress_path=path, instance_id='fixture-installation')
+    newer = LoopWatchdog(s, loop_stall_reaction(Alerts()), progress_path=path, instance_id='fixture-installation')
     assert newer.boot_id != w.boot_id and newer.instance_id == w.instance_id
 
 
@@ -260,7 +261,7 @@ async def test_real_typed_handoff_mode_and_recovery_suppression(subject, tmp_pat
     s = subject
     alerts = Alerts(s.store); alerts.sink = s.service
     path = owned_path(tmp_path)
-    w = LoopWatchdog(s.store, alerts, progress_path=path, instance_id='fixture-installation')
+    w = LoopWatchdog(s.store, loop_stall_reaction(alerts), progress_path=path, instance_id='fixture-installation')
     doc = handoff(recovered=True)
     write_json(path.with_name(path.name+'.episodes.json'), doc)
     await asyncio.to_thread(w._exchange, w.snapshot())
@@ -274,7 +275,7 @@ async def test_real_typed_handoff_mode_and_recovery_suppression(subject, tmp_pat
     await asyncio.to_thread(w._exchange, w.snapshot())
     ack = read_json(path.with_name(path.name+'.ack.json'))
     assert ack['active'] == ack['terminal'] == doc['active']['episode_id']
-    restarted = LoopWatchdog(s.store, alerts, progress_path=path, instance_id='fixture-installation')
+    restarted = LoopWatchdog(s.store, loop_stall_reaction(alerts), progress_path=path, instance_id='fixture-installation')
     await asyncio.to_thread(restarted._exchange, restarted.snapshot())
     await restarted.consume_once()
     assert (await s.notify._db.call('error_rows'))[0]['firing_count'] == 2
@@ -286,7 +287,7 @@ async def test_real_typed_initial_attempt_then_one_recovery(subject, tmp_path, m
     monkeypatch.setenv('PENTACLE_ERROR_ALERTS_MODE', 'on')
     alerts = Alerts(s.store); alerts.sink = s.service
     path = owned_path(tmp_path)
-    w = LoopWatchdog(s.store, alerts, progress_path=path, instance_id='fixture-installation')
+    w = LoopWatchdog(s.store, loop_stall_reaction(alerts), progress_path=path, instance_id='fixture-installation')
     ep_path = path.with_name(path.name+'.episodes.json')
     write_json(ep_path, handoff())
     await asyncio.to_thread(w._exchange, w.snapshot()); await w.consume_once()
@@ -312,7 +313,7 @@ async def test_sink_failure_and_unacknowledged_state_not_replaced(tmp_path):
             return 'fixture-notification'
     s = Store(); alerts = Alerts(); alerts.sink = Sink()
     path = owned_path(tmp_path)
-    w = LoopWatchdog(s, alerts, progress_path=path, instance_id='fixture-installation')
+    w = LoopWatchdog(s, loop_stall_reaction(alerts), progress_path=path, instance_id='fixture-installation')
     ep_path = path.with_name(path.name+'.episodes.json')
     write_json(ep_path, handoff())
     await asyncio.to_thread(w._exchange, w.snapshot())
@@ -368,7 +369,7 @@ async def test_logging_failure_cannot_stop_publisher_or_retry(tmp_path, monkeypa
     def broken(*args, **kwargs): raise OSError('fixture diagnostic failure')
     monkeypatch.setattr(loop_watchdog.log, 'warning', broken)
     path = owned_path(tmp_path); s = Store()
-    w = LoopWatchdog(s, Alerts(), progress_path=path, instance_id='fixture-installation')
+    w = LoopWatchdog(s, loop_stall_reaction(Alerts()), progress_path=path, instance_id='fixture-installation')
     w.start(asyncio.get_running_loop())
     try:
         async with asyncio.timeout(3):

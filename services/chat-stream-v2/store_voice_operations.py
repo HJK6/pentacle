@@ -154,7 +154,8 @@ class VoiceOperationsStoreMixin:
         )
 
     async def voice_list(self):
-        return await self.submit(
+        """Every operation in any state: a terminal one can still need an alert or late proof."""
+        return await self.read_feature(
             lambda conn: [
                 decode(r)
                 for r in conn.execute(
@@ -411,10 +412,12 @@ class VoiceOperationsStoreMixin:
 
         return await self.submit(op)
 
-    async def outbound_rows(self):
-        """Mandate operations the finisher still owns; terminal rows are never scanned."""
-        return await self.submit(
-            lambda conn: [
+    async def outbound_rows(self, *, feature=False):
+        """Mandate operations the finisher still owns; terminal rows are never scanned.
+
+        `feature` reads them on the feature reader instead of the writer."""
+        def rows(conn):
+            return [
                 decode(r)
                 for r in conn.execute(
                     "SELECT * FROM voice_operations WHERE json_extract(data,'$.server_mandate') IS NOT NULL "
@@ -422,7 +425,7 @@ class VoiceOperationsStoreMixin:
                     "ORDER BY created_at,operation_id"
                 )
             ]
-        )
+        return await (self.read_feature(rows) if feature else self.submit(rows))
 
     async def voice_prune(self, retained, now_epoch):
         """Preserve every retained alert's source evidence, including overdue rows."""
@@ -461,8 +464,8 @@ class VoiceOperationsStoreMixin:
         def op(conn):
             with conn:
                 conn.execute(
-                    "UPDATE voice_operations SET projected_revision=MAX(projected_revision,?) WHERE principal=? AND operation_id=?",
-                    (revision, principal, operation_id),
+                    "UPDATE voice_operations SET projected_revision=? WHERE principal=? AND operation_id=? AND projected_revision<?",
+                    (revision, principal, operation_id, revision),
                 )
 
         return await self.submit(op)

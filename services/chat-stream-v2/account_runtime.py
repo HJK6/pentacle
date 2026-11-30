@@ -56,6 +56,44 @@ def mint_ingress(verb):
     return RECOVERY_INGRESS.set(_IngressDecision(verb,task))
 
 
+async def signal_spawn_refusal(spawnctl, exc, msg, host, name, role):
+    """At the selection owner, mark only when no replay, lane, QA, handoff
+    or pool decision is pending.
+
+    A request to which lane provisioning applies (_provisioning_applies)
+    still has its privileged provisioning decision ahead of it.
+    """
+    import qa_dispatch
+    runtime = getattr(spawnctl, "account_runtime", None)
+    if runtime is None or not runtime.refusal_eligible(exc):
+        return
+    if (msg.get("_account_admitted_replay") or msg.get("provision_only") or msg.get("handoff")
+            or pool_override_requested(msg) or qa_dispatch.classified(msg, spawnctl._refusal_qa_row(msg, role))):
+        return
+    if spawnctl._provisioning_form(msg, role):
+        if msg.get("resume_session_id") is not None:
+            return  # The retained row's assignment is resolved only in _spawn_impl.
+        try:
+            binding = await spawnctl._resolve_spec_binding(msg, host, name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return  # Unknown assignment: no signal; the refusal stands.
+        if spawnctl._provisioning_applies(msg, binding, role):
+            return
+    key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+    if key:
+        try:
+            if await spawnctl.store.spawn_record_for_key(host, key):
+                return  # A retained record is replay, never a fresh signal.
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return  # Unknown replay state: no signal; the refusal stands.
+    runtime.arm_ingress("spawn", f"{host}:{name}")
+    runtime.signal_refusal(exc, "spawn", f"{host}:{name}")
+
+
 def arm_ingress(verb,target):
     """Bind the decision to the external route's resolved destination, once."""
     decision=_owned_ingress(verb)

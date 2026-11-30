@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable
 
 from presence import PresenceObservation, RemotePresence
 from ledger import TERMINAL_REPORT_STATUSES
-from outbound_notices import NOTICE_KIND_RECONCILER, OutboundNoticeQueue
+from outbound_notices import OutboundNoticeQueue
 import prockill
 from session_names import is_agent_session_name
 from v2_runtime import env_number, iso_now
@@ -83,6 +83,19 @@ class ReconcileConfig:
         )
 
 
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class ReconcilerHooks:
+    """Facts a reconcile pass just established; `main.attach_reconciler_reactions`
+    attaches the reactions, each awaited at its stage."""
+    on_hosts_observed: Callable[[dict[str, list], dict[str, Any]], Awaitable[None]] = _ignore_async
+    on_session_confirmed_dead: Callable[[dict, dict, str], Awaitable[None]] = _ignore_async
+    on_survivors_remain: Callable[[str, list, bool], Awaitable[None]] = _ignore_async
+
+
 class SessionReconciler:
     """Bounded, episode-based row↔remote-presence reconciler."""
 
@@ -106,6 +119,7 @@ class SessionReconciler:
         self.presence = presence
         self.alerts = alerts
         self.notify = notify
+        self.hooks = ReconcilerHooks()
         self.comms = comms
         self.spawnctl = spawnctl
         self.outbound = outbound or OutboundNoticeQueue(self.store, comms)
@@ -176,9 +190,7 @@ class SessionReconciler:
             for peer in self.presence.hosts.peers:
                 selected_by_host.setdefault(str(peer), [])
             self._last_observations = await self.presence.observe_once(by_host=selected_by_host)
-            for observed_host, observed_rows in self._group_presence_rows(selected).items():
-                self.presence.apply_observation(observed_rows, self._last_observations[observed_host])
-            await self.presence.capture_previews()
+            await self.hooks.on_hosts_observed(self._group_presence_rows(selected), self._last_observations)
         else:
             selected_ids = set()
             self._last_observations = {}
@@ -599,64 +611,7 @@ class SessionReconciler:
                 )
 
     async def _surface(self, row: dict[str, Any], episode: dict[str, Any], reason: str) -> None:
-        episode_id = str(
-            episode.get("episode_id")
-            or f"reconciler:c1:{row['host']}:{row['session_name']}:{episode.get('episode_start_ts')}"
-        )
-        payload = {
-            "episode_id": episode_id,
-            "class": "row_open_session_dead",
-            "stream_id": f"{row['host']}:{row['session_name']}",
-            "host": row.get("host"),
-            "visibility": row.get("visibility"),
-            "suspected_cause": reason or "dead_pane",
-            "survivors": None,
-            "next_action": "inspect the peer and resume or respawn the session",
-        }
-        surface_allowed = (
-            str(row.get("visibility") or "default") == "default"
-            and not row.get("parent_stream_id")
-        )
-        if self.alerts is not None and surface_allowed:
-            await self.alerts.record("reconciler_session_dead", **payload)
-        if self.notify is not None and surface_allowed:
-            try:
-                await self.notify.notification({
-                    "type": "notification.create",
-                    "producer": "session_reconciler",
-                    "dedup_key": payload["episode_id"],
-                    "severity": "warning",
-                    "title": "Session pane is gone",
-                    "body": (
-                        f"{payload['stream_id']} on {payload['host']} was confirmed dead after "
-                        f"{self.cfg.threshold_checks} consecutive observations."
-                    ),
-                    "actions": [],
-                })
-            except Exception:  # noqa: BLE001 - surfacing never blocks cleanup
-                log.exception("reconciler notification failed stream=%s", payload["stream_id"])
-        if not surface_allowed and row.get("parent_stream_id"):
-            if await self._has_authorized_terminal_report(row):
-                log.info("reconciler child terminal report owns close stream=%s", payload["stream_id"])
-                return
-            notice_id = str(payload["episode_id"])
-            try:
-                await self.outbound.enqueue(
-                    kind=NOTICE_KIND_RECONCILER,
-                    dedupe_key=f"reconciler:{notice_id}",
-                    recipient_stream_id=str(row["parent_stream_id"]),
-                    tell_id=notice_id,
-                    body=(
-                        f"Child session {payload['stream_id']} was confirmed dead by the reconciler; "
-                        "inspect or respawn it."
-                    ),
-                    source_stream_id=str(payload["stream_id"]),
-                    episode_id=notice_id,
-                    metadata={"class": payload["class"], "reason": reason},
-                )
-                await self.outbound.deliver_now(notice_id)
-            except Exception:  # noqa: BLE001 - the durable row is the retry boundary
-                log.exception("reconciler parent notice queue failed stream=%s", payload["stream_id"])
+        await self.hooks.on_session_confirmed_dead(row, episode, reason)
 
     # -- closed survivor reconciliation -----------------------------------
 
@@ -1112,51 +1067,7 @@ class SessionReconciler:
                 counters["session_reap_survivors"] += 1
 
     async def _surface_survivors(self, sid: str, survivors: list[dict[str, Any]], *, exhausted: bool) -> None:
-        row = await self.store.fetch_session(*sid.split(":", 1)) if ":" in sid else None
-        if not row:
-            return
-        if row.get("parent_stream_id"):
-            notice_id = f"reconciler:c2:{sid}"
-            try:
-                await self.outbound.enqueue(
-                    kind=NOTICE_KIND_RECONCILER,
-                    dedupe_key=f"reconciler:{notice_id}",
-                    recipient_stream_id=str(row["parent_stream_id"]),
-                    tell_id=notice_id,
-                    body=f"Child session {sid} still has survivor processes after close.",
-                    source_stream_id=sid,
-                    episode_id=notice_id,
-                    metadata={"class": "row_closed_tree_alive", "exhausted": exhausted},
-                )
-                await self.outbound.deliver_now(notice_id)
-            except Exception:  # noqa: BLE001 - the durable row is the retry boundary
-                log.exception("reconciler parent survivor notice queue failed stream=%s", sid)
-            return
-        if str(row.get("visibility") or "default") != "default":
-            return
-        payload = {
-            "episode_id": f"reconciler:c2:{sid}",
-            "class": "row_closed_tree_alive",
-            "stream_id": sid,
-            "host": row.get("host"),
-            "visibility": row.get("visibility"),
-            "suspected_cause": "closed_session_survivors",
-            "survivors": survivors,
-            "next_action": "inspect the session-reap ledger and survivor processes",
-        }
-        if self.alerts is not None:
-            self.alerts.emit("reconciler_session_survivors", **payload)
-        if self.notify is not None and exhausted:
-            try:
-                await self.notify.notification({
-                    "type": "notification.create", "producer": "session_reconciler",
-                    "dedup_key": payload["episode_id"], "severity": "warning",
-                    "title": "Closed session still has survivor processes",
-                    "body": f"{sid} still has survivor processes after bounded reap attempts.",
-                    "actions": [],
-                })
-            except Exception:  # noqa: BLE001
-                log.exception("reconciler survivor notification failed stream=%s", sid)
+        await self.hooks.on_survivors_remain(sid, survivors, exhausted)
 
     async def _closed_tree_alive_count(self) -> int:
         return await self.store.count_closed_tree_alive(

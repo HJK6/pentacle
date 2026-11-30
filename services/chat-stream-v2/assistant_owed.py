@@ -20,6 +20,17 @@ DDL = '''CREATE TABLE IF NOT EXISTS v2_assistant_owed (
  closed_at TEXT, closed_kind TEXT, closed_ref TEXT, closed_reason TEXT, due_notice_at TEXT)'''
 
 
+# Delivered owed_due notices whose item still lacks its marker, and open items due without one.
+UNMARKED=""" (
+    SELECT source_stream_id, episode_id, min(delivered_at) AS first_delivery
+    FROM v2_outbound_notices
+    WHERE source_stream_id=? AND kind='owed_due' AND delivered_at IS NOT NULL
+    GROUP BY source_stream_id, episode_id
+) AS d
+WHERE o.owed_id=d.episode_id AND o.stream_id=d.source_stream_id AND o.due_notice_at IS NULL"""
+DUE="SELECT * FROM v2_assistant_owed WHERE stream_id=? AND state='open' AND due_at<=? AND due_notice_at IS NULL ORDER BY due_at LIMIT 100"
+
+
 def initialize(conn):
     conn.execute(DDL)
     conn.execute('CREATE INDEX IF NOT EXISTS idx_assistant_owed_open ON v2_assistant_owed(stream_id,state,due_at)')
@@ -233,25 +244,15 @@ class OwedItems:
     async def tick(self):
         from store_routing import _insert_outbound_notice_conn
         from outbound_notices import ensure_notice_marker
-        stream=self.composite.config.stream_id
+        stream=self.composite.config.stream_id;now=stamp()
         def op(conn):
             conn.execute('BEGIN IMMEDIATE')
             try:
                 # Outbox completion is durable before its callback; recover that crash gap.
-                conn.execute("""
-                    UPDATE v2_assistant_owed AS o SET due_notice_at=d.first_delivery
-                    FROM (
-                        SELECT source_stream_id, episode_id, min(delivered_at) AS first_delivery
-                        FROM v2_outbound_notices
-                        WHERE source_stream_id=? AND kind='owed_due' AND delivered_at IS NOT NULL
-                        GROUP BY source_stream_id, episode_id
-                    ) AS d
-                    WHERE o.owed_id=d.episode_id AND o.stream_id=d.source_stream_id
-                      AND o.due_notice_at IS NULL
-                """, (stream,))
+                conn.execute('UPDATE v2_assistant_owed AS o SET due_notice_at=d.first_delivery FROM'+UNMARKED,(stream,))
                 binding=self.binding(conn);target=binding.get('stream_id');generation=binding.get('generation')
                 if target and generation:
-                    rows=conn.execute("SELECT * FROM v2_assistant_owed WHERE stream_id=? AND state='open' AND due_at<=? AND due_notice_at IS NULL ORDER BY due_at LIMIT 100",(stream,stamp())).fetchall()
+                    rows=conn.execute(DUE,(stream,stamp())).fetchall()
                     for row in rows:
                         nid=f"owed_due:{row['owed_id']}:{target}:{generation}"
                         body=f"Owed item due: {row['owed_id']}\n{row['label']}\nDue: {row['due_at']}\nSource: {row['source_id']}"
@@ -260,6 +261,14 @@ class OwedItems:
                             episode_id=row['owed_id'],metadata={'owed_id':row['owed_id'],'generation':generation})
                 conn.commit()
             except BaseException:conn.rollback();raise
+        # The writer runs unless the reader finds neither a marker to repair nor a due row.
+        def probe(conn):
+            binding=self.binding(conn)
+            return bool(conn.execute('SELECT 1 FROM v2_assistant_owed AS o,'+UNMARKED+' LIMIT 1',(stream,)).fetchone()
+                or binding.get('stream_id') and binding.get('generation') and conn.execute(DUE,(stream,now)).fetchone())
+        try:
+            if not await self.store.read_feature(probe):return
+        except Exception:pass  # unknown: the writer decides
         await self.store.submit(op)
     async def guard(self,row):
         from outbound_notices import NoticeDecision

@@ -19,7 +19,7 @@ from outbound_notices import (
 )
 from reconciler import SessionReconciler
 from sessions import Sessions
-from main import assemble_sessions
+from main import assemble_sessions, attach_reconciler_reactions
 from store import Store
 from submission_events import EventProof, EventWatermark, PROOF_FAST_WAIT_S
 
@@ -725,12 +725,12 @@ def test_reconciler_parent_notice_retries_on_transient_transport_failure() -> No
             sessions = assemble_sessions(store, local_host="hosta")
             comms = _RecordingComms(failures=1)
             queue = OutboundNoticeQueue(store, comms, config=_config())
-            reconciler = SessionReconciler(
+            reconciler = attach_reconciler_reactions(SessionReconciler(
                 sessions,
                 None,
                 comms=comms,
                 outbound=queue,
-            )
+            ))
             await reconciler._surface(
                 {
                     "host": "hosta",

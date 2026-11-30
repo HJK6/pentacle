@@ -9,6 +9,7 @@ kind, one ``lane_update`` publication into the composite timeline, in the same
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -999,8 +1000,21 @@ class _WorkLanesStoreMixin:
 
         Runs after the work index is reconciled and before the inventory frame is
         built. Every transition is certain: an uncertain lane is never completed
-        or reopened in either direction.
+        or reopened in either direction. The feature reader first asks whether any
+        lane would change, with presence frozen for this pass; only a certain no
+        skips the writer, and a reader failure runs it.
         """
+        config, reader = getattr(self, "external_work_config", None), getattr(self, "lane_presence_reader", None)
+        try:
+            presence = _presence_snapshot(reader and (lambda: copy.deepcopy(reader())),
+                                          getattr(self, "lane_capture_age_reader", None))
+            due = None if presence is False else await self.read_feature(
+                lambda conn: _lifecycle_would_change_conn(conn, config, presence))
+        except Exception:  # noqa: BLE001 - unknown: the writer pass decides
+            due = None
+        if due is False:
+            return {"completed": [], "settled": [], "reopened": [], "resumed": []}
+
         def _op(conn):
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1106,15 +1120,41 @@ def _activity_packets_conn(conn, config):
         return {"label": "", "packets": []}, False
 
 
+def _presence_snapshot(reader, capture_age_reader=None):
+    """Observed rows by stream, the clock and the capture age limit, or False when unavailable."""
+    try:
+        from presence import PresenceConfig
+        from reconciler import ReconcileConfig
+        observed = reader() if reader else None
+        if not isinstance(observed, (list, tuple)):
+            raise ValueError("activity presence unavailable")
+        rows = {}
+        for row in observed:
+            if not isinstance(row, dict) or not isinstance(row.get("stream_id"), str):
+                raise ValueError("invalid activity presence")
+            identity = row["stream_id"]
+            if identity in rows:
+                raise ValueError("duplicate activity presence")
+            rows[identity] = row
+        if capture_age_reader is not None:
+            max_age = capture_age_reader(observed)
+        else:
+            max_age = PresenceConfig.from_env().capture_rotation_age_s(
+                len(observed), ReconcileConfig.from_env().interval_s)
+        return rows, time.time(), max_age
+    except _ACTIVITY_READ_ERRORS:
+        return False
+
+
 class _LaneActivitySnapshot:
     """Read each source once in the caller's current Store transaction."""
 
-    def __init__(self, conn, reader, capture_age_reader=None):
+    def __init__(self, conn, reader, capture_age_reader=None, presence=None):
         self.conn = conn
         self.reader = reader
         self.capture_age_reader = capture_age_reader
         self.assignments = None
-        self.presence = None
+        self.presence = presence
 
     def _assignments(self):
         from store_specs import effective_assignment
@@ -1135,28 +1175,8 @@ class _LaneActivitySnapshot:
 
     def _presence(self):
         if self.presence is None:
-            try:
-                from presence import PresenceConfig
-                from reconciler import ReconcileConfig
-                observed = self.reader() if self.reader else None
-                if not isinstance(observed, (list, tuple)):
-                    raise ValueError("activity presence unavailable")
-                rows = {}
-                for row in observed:
-                    if not isinstance(row, dict) or not isinstance(row.get("stream_id"), str):
-                        raise ValueError("invalid activity presence")
-                    identity = row["stream_id"]
-                    if identity in rows:
-                        raise ValueError("duplicate activity presence")
-                    rows[identity] = row
-                if self.capture_age_reader is not None:
-                    max_age = self.capture_age_reader(observed)
-                else:
-                    max_age = PresenceConfig.from_env().capture_rotation_age_s(
-                        len(observed), ReconcileConfig.from_env().interval_s)
-                self.presence = rows, time.time(), max_age
-            except _ACTIVITY_READ_ERRORS:
-                self.presence = False  # Do not retry a failed reader for another lane in this snapshot.
+            # False is kept: a failed reader is not retried for another lane in this snapshot.
+            self.presence = _presence_snapshot(self.reader, self.capture_age_reader)
         if self.presence is False:
             raise ValueError("activity presence unavailable")
         return self.presence
@@ -1861,6 +1881,42 @@ def _lifecycle_lane_rows_conn(conn, external_config=None) -> list[dict[str, Any]
     return lanes
 
 
+def _lifecycle_change(lane: dict[str, Any], activity: _LaneActivitySnapshot) -> str | None:
+    """The transition this lane is due: complete, resume, settle, reopen or None.
+
+    The writer pass and the reader's would-change question both decide here; the
+    writer alone rechecks member conflicts, allocates and repairs hues."""
+    # Spec F's reversible archive mark is skipped by settling and reopening.
+    if lane.get("archived_at"):
+        return None
+    status = lane_work_status(lane.get("_goals") or {}, lane.get("_members") or [],
+                              bool(lane.get("_work_index_available")))
+    state = lane["work_state"]
+    if state in OPEN_WORK_STATES:
+        if status == "finished":
+            return "complete"
+        if state == "paused" and not lane.get("parked_at"):
+            specs, _, unavailable = activity.work(lane)
+            if not unavailable and specs:
+                return "resume"
+    elif state == "done":
+        if lane.get("work_state_reason") != "goals_done":
+            # Hand-closed: settle once it certainly has no unfinished work.
+            if status == "finished":
+                return "settle"
+        elif status == "unfinished":
+            # Settled: reopen the moment it certainly has unfinished work.
+            return "reopen"
+    return None
+
+
+def _lifecycle_would_change_conn(conn, external_config, presence) -> bool:
+    """Read-only: does any lane have a transition due? Stops at the first."""
+    lanes = _lifecycle_lane_rows_conn(conn, external_config)
+    activity = _LaneActivitySnapshot(conn, None, presence=presence)
+    return any(_lifecycle_change(lane, activity) for lane in lanes)
+
+
 def _reconcile_lane_lifecycle_conn(conn, external_config=None, activity_reader=None, capture_age_reader=None) -> dict[str, Any]:
     stamp = _now()
     completed: list[str] = []
@@ -1874,40 +1930,26 @@ def _reconcile_lane_lifecycle_conn(conn, external_config=None, activity_reader=N
         return {"completed": completed, "settled": settled, "reopened": reopened, "resumed": resumed}
     activity = _LaneActivitySnapshot(conn, activity_reader, capture_age_reader)
     for lane in lanes:
-        # Spec F's reversible archive mark is skipped by settling and reopening.
-        if lane.get("archived_at"):
-            continue
-        status = lane_work_status(lane.get("_goals") or {}, lane.get("_members") or [],
-                                  bool(lane.get("_work_index_available")))
-        state = lane["work_state"]
-        if state in OPEN_WORK_STATES:
-            if status == "finished":
-                _complete_lane_conn(conn, lane, stamp)
-                completed.append(lane["lane_id"])
-            elif state == "paused" and not lane.get("parked_at"):
-                specs, _, unavailable = activity.work(lane)
-                if unavailable or not specs:
-                    continue
-                version = int(lane["version"]) + 1
-                cur = conn.execute("UPDATE v2_assistant_composite_lanes SET work_state='active', work_state_reason='work_started', version=?, updated_at=? WHERE lane_id=? AND version=?",
-                                   (version, stamp, lane["lane_id"], lane["version"]))
-                if cur.rowcount != 1:
-                    raise ValueError("assistant_lane_version_conflict")
-                event_id = f"lifecycle:resume:{lane['lane_id']}:{version}"
-                _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
-                              actor=DAEMON_ACTOR, generation=None, prior="paused", nxt="active", expected=None,
-                              payload={"to": "active", "auto": "work_started"}, stamp=stamp)
-                resumed.append(lane["lane_id"])
-        elif state == "done":
-            if lane.get("work_state_reason") != "goals_done":
-                # Hand-closed: settle once it certainly has no unfinished work.
-                if status == "finished":
-                    _settle_lane_conn(conn, lane, stamp)
-                    settled.append(lane["lane_id"])
-            elif status == "unfinished":
-                # Settled: reopen the moment it certainly has unfinished work.
-                if _reopen_lane_conn(conn, lane, stamp):
-                    reopened.append(lane["lane_id"])
+        change = _lifecycle_change(lane, activity)
+        if change == "complete":
+            _complete_lane_conn(conn, lane, stamp)
+            completed.append(lane["lane_id"])
+        elif change == "resume":
+            version = int(lane["version"]) + 1
+            cur = conn.execute("UPDATE v2_assistant_composite_lanes SET work_state='active', work_state_reason='work_started', version=?, updated_at=? WHERE lane_id=? AND version=?",
+                               (version, stamp, lane["lane_id"], lane["version"]))
+            if cur.rowcount != 1:
+                raise ValueError("assistant_lane_version_conflict")
+            event_id = f"lifecycle:resume:{lane['lane_id']}:{version}"
+            _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
+                          actor=DAEMON_ACTOR, generation=None, prior="paused", nxt="active", expected=None,
+                          payload={"to": "active", "auto": "work_started"}, stamp=stamp)
+            resumed.append(lane["lane_id"])
+        elif change == "settle":
+            _settle_lane_conn(conn, lane, stamp)
+            settled.append(lane["lane_id"])
+        elif change == "reopen" and _reopen_lane_conn(conn, lane, stamp):
+            reopened.append(lane["lane_id"])
     return {"completed": completed, "settled": settled, "reopened": reopened, "resumed": resumed}
 
 

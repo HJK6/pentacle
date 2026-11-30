@@ -182,7 +182,7 @@ class OutboundFinisher:
     async def reconcile_pass(self, now=None):
         """Each alert pass: re-kick active rows, resolve orphaned submissions."""
         now = self._clock() if now is None else now
-        for row in await self.store.outbound_rows():
+        for row in await self.store.outbound_rows(feature=True):
             state = row["data"].get("state")
             if state in ACTIVE:
                 self.kick(row["principal"], row["operation_id"])

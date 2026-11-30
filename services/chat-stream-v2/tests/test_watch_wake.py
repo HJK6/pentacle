@@ -7,7 +7,7 @@ import time
 import pytest
 
 from server import Server
-from main import assemble_server
+from main import assemble_server, attach_reconciler_reactions
 from sessions import Sessions
 from main import assemble_sessions
 from store import Store
@@ -193,7 +193,7 @@ def test_terminal_notice_survives_child_recovery(tmp_path, terminal_status, opt_
             child = await store.fetch_session("alpha", "worker")
             # The first delivery is deferred; use the real ledger/reconciler producer.
             if terminal_status == "death":
-                await SessionReconciler(sessions, None, outbound=ledger.outbound)._surface(
+                await attach_reconciler_reactions(SessionReconciler(sessions, None, outbound=ledger.outbound))._surface(
                     child, {"episode_id": "death"}, "tmux_absent")
             else:
                 await ledger.ingest({**_provenance_report("terminal"), "status": terminal_status,
@@ -301,7 +301,7 @@ def test_accepted_reports_coalesce_and_progress_rearms_blocker(tmp_path, termina
             assert late["consumed"] == {}  # the generation's terminal fact predates registration
             assert await store.submit(lambda c: c.execute("SELECT COUNT(*) FROM v2_watch_facts WHERE kind='end'").fetchone()[0]) == 1
             await sessions.mark_closed("alpha", "worker", reason="D2 reported close contract")
-            await SessionReconciler(sessions, None, outbound=ledger.outbound)._surface(
+            await attach_reconciler_reactions(SessionReconciler(sessions, None, outbound=ledger.outbound))._surface(
                 await store.fetch_session("alpha", "worker"), {"episode_id": "death"}, "tmux_absent")
             rows = await store.submit(lambda c: [dict(r) for r in c.execute("SELECT * FROM v2_outbound_notices")])
             # error-1 + error-2 (blocker notices) + the first end report + the

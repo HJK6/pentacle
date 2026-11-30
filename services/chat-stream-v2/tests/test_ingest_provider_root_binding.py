@@ -7,7 +7,7 @@ import pytest
 import ingest as module
 from ingest import Ingest,_StreamIngest,_close_stream
 from sessions import Sessions
-from main import assemble_sessions
+from main import assemble_sessions,attach_ingest_reactions
 from store import Store
 
 BIRTH="Wed Sep 9 11:00:00 2026"
@@ -68,7 +68,7 @@ class Harness:
             **({"account_binding": account_binding} if account_binding is not None else {}))
         assert await self.store.release_stream_id_fenced("h","v2-root","spawn")
     def ingest(self):
-        return Ingest(self.store,self.sessions,self,lambda frame:asyncio.sleep(0),local_host="h",recent_limit=500)
+        return attach_ingest_reactions(Ingest(self.store,self.sessions,self,lambda frame:asyncio.sleep(0),local_host="h",recent_limit=500))
     async def run(self,ingest,state):
         return await ingest._ingest_stream(self.sessions.get("h:v2-root"),state,500)
 
