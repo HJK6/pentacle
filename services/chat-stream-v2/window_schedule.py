@@ -2076,7 +2076,8 @@ class WindowSchedule:
                 (horizon, RECURRING_DUE_LIMIT),
             ).fetchall()]
 
-        rules = await self.store.submit(due)
+        # Each selected rule is only a hint: _materialise_tx re-reads and re-checks it in its transaction.
+        rules = await self.store.read_feature(due)
         parent = await self._assistant_parent() if any(mode == "assistant" for _, mode in rules) else None
         failed = 0
         for recurring_id, _mode in rules:
@@ -2106,7 +2107,8 @@ class WindowSchedule:
                     "SELECT schedule_id FROM v2_schedules WHERE state IN ('pending','retry_pending') "
                     "AND fires_at_utc<=? ORDER BY fires_at_utc,schedule_id LIMIT 8", (now,)
                 ).fetchall()]
-            for schedule_id in await self.store.submit(due):
+            # Each selected id is only a hint: _fire_schedule re-checks its state in its transaction.
+            for schedule_id in await self.store.read_feature(due):
                 try:
                     await self._fire_schedule(schedule_id)
                 except VerbError:

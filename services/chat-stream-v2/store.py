@@ -5698,11 +5698,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return await self.submit(_op)
 
     async def consent_expire(self, registry: Any, protected_role='assistant') -> list[dict[str, Any]]:
-        def _op(conn):
-            if not conn.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM v2_consent_offers WHERE state='pending') "
+        def due(conn):
+            return conn.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM v2_consent_offers WHERE state='pending') "
                                 "OR EXISTS (SELECT 1 FROM v2_consent_intents WHERE state='pending') "
                                 "OR EXISTS (SELECT 1 FROM v2_consent_challenges WHERE state='pending' AND expires_at<=?)",
-                                (time.time(),)).fetchone():
+                                (time.time(),)).fetchone() is not None
+
+        def _op(conn):
+            if not due(conn):
                 return []
             try:
                 from _shared import operator_auth
@@ -5739,12 +5742,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             except BaseException:
                 conn.rollback()
                 raise
+        if not await self._consent_due(due):
+            return []
         return await self.submit(_op)
 
     async def consent_push_due(self, registry, protected_role):
+        def due(conn):
+            return conn.execute("SELECT 1 FROM v2_consent_push_jobs WHERE state IN ('pending','retry','receipt') "
+                                "AND next_at<=? LIMIT 1", (time.time(),)).fetchone() is not None
+
         def _op(conn):
-            if not conn.execute("SELECT 1 FROM v2_consent_push_jobs WHERE state IN ('pending','retry','receipt') "
-                                "AND next_at<=? LIMIT 1", (time.time(),)).fetchone():
+            if not due(conn):
                 return []
             from _shared import operator_auth
             import store_consent_push as push
@@ -5753,7 +5761,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             jobs = push.due(conn, credentials, time.time(), protected_role)
             conn.commit()
             return jobs
+        if not await self._consent_due(due):
+            return []
         return await self.submit(_op)
+
+    async def _consent_due(self, due) -> bool:
+        """A consent timer's own probe on the feature reader: only a clear no skips its writer turn.
+
+        Any reader error counts as yes; the writer transaction then asks the same probe again."""
+        try:
+            return bool(await self.read_feature(due))
+        except Exception:
+            return True
 
     async def consent_push_finish(self, job, outcome):
         def _op(conn):
