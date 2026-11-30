@@ -5954,12 +5954,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return records
         return await self.submit(_op)
 
+    @staticmethod
+    def consent_expire_probe(conn) -> bool:
+        """Whether `consent_expire` has work: its writer step asks this first, and its loop asks it
+        on the feature reader before taking a writer turn."""
+        return conn.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM v2_consent_offers WHERE state='pending') "
+                            "OR EXISTS (SELECT 1 FROM v2_consent_intents WHERE state='pending') "
+                            "OR EXISTS (SELECT 1 FROM v2_consent_challenges WHERE state='pending' AND expires_at<=?)",
+                            (time.time(),)).fetchone() is not None
+
     async def consent_expire(self, registry: Any, protected_role='assistant') -> list[dict[str, Any]]:
         def _op(conn):
-            if not conn.execute("SELECT 1 WHERE EXISTS (SELECT 1 FROM v2_consent_offers WHERE state='pending') "
-                                "OR EXISTS (SELECT 1 FROM v2_consent_intents WHERE state='pending') "
-                                "OR EXISTS (SELECT 1 FROM v2_consent_challenges WHERE state='pending' AND expires_at<=?)",
-                                (time.time(),)).fetchone():
+            if not self.consent_expire_probe(conn):
                 return []
             try:
                 from _shared import operator_auth
@@ -5998,10 +6004,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 raise
         return await self.submit(_op)
 
+    @staticmethod
+    def consent_push_due_probe(conn) -> bool:
+        """Whether `consent_push_due` has work, asked as `consent_expire_probe` is."""
+        return conn.execute("SELECT 1 FROM v2_consent_push_jobs WHERE state IN ('pending','retry','receipt') "
+                            "AND next_at<=? LIMIT 1", (time.time(),)).fetchone() is not None
+
     async def consent_push_due(self, registry, protected_role):
         def _op(conn):
-            if not conn.execute("SELECT 1 FROM v2_consent_push_jobs WHERE state IN ('pending','retry','receipt') "
-                                "AND next_at<=? LIMIT 1", (time.time(),)).fetchone():
+            if not self.consent_push_due_probe(conn):
                 return []
             from _shared import operator_auth
             import store_consent_push as push
