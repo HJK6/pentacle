@@ -625,7 +625,6 @@
    "ingest.py": 6,
    "reconciler.py": 10,
    "retention.py": 4,
-   "spawnctl.py": 8,
    "store.py": 1
   }
  }

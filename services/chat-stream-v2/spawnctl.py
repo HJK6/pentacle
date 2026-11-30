@@ -52,6 +52,7 @@ import store_lifecycle_authority as lifecycle_authority
 
 import asyncio
 from contextlib import nullcontext
+from dataclasses import dataclass
 import tmux_transport
 import spawn_creation
 import hashlib
@@ -362,6 +363,24 @@ class _SpecBinding(dict):
     small_read = None
 
 
+def _ignore(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@dataclass
+class SpawnCtlHooks:
+    """Facts spawn control just recorded; `main.attach_spawnctl_reactions` attaches
+    the reactions. Each runs at its stage with the caller's await and handling."""
+    on_spawn_refused: Callable[..., Awaitable[None]] = _ignore_async  # (exc, msg, host, name, role)
+    on_token_staged: Callable[..., None] = _ignore  # (stream_id=, operation=)
+    on_native_delivery_failed: Callable[..., Awaitable[None]] = _ignore_async
+    on_authority_carried: Callable[..., Awaitable[None]] = _ignore_async  # (moved, successor, scheduled)
+
+
 class SpawnCtl:
     """spawn / await_spawn + receipt-confirmed brief delivery."""
 
@@ -405,6 +424,7 @@ class SpawnCtl:
         #: specs subsystem.
         self.specs = specs
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
+        self.hooks = SpawnCtlHooks()
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
         # sharing a key on this controller.
@@ -839,43 +859,6 @@ class SpawnCtl:
         among the classified keys (pinned by a test).
         """
         return {**tmux_transport.open_fields(msg), "role": role}
-
-    async def _signal_spawn_refusal(self, exc, msg, host, name, role):
-        """At the selection owner, mark only when no replay, lane, QA, handoff
-        or pool decision is pending.
-
-        A request to which lane provisioning applies (_provisioning_applies)
-        still has its privileged provisioning decision ahead of it.
-        """
-        runtime = getattr(self, "account_runtime", None)
-        if runtime is None or not runtime.refusal_eligible(exc):
-            return
-        from account_runtime import pool_override_requested
-        if (msg.get("_account_admitted_replay") or msg.get("provision_only") or msg.get("handoff")
-                or pool_override_requested(msg) or qa_dispatch.classified(msg, self._refusal_qa_row(msg, role))):
-            return
-        if self._provisioning_form(msg, role):
-            if msg.get("resume_session_id") is not None:
-                return  # The retained row's assignment is resolved only in _spawn_impl.
-            try:
-                binding = await self._resolve_spec_binding(msg, host, name)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return  # Unknown assignment: no signal; the refusal stands.
-            if self._provisioning_applies(msg, binding, role):
-                return
-        key = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
-        if key:
-            try:
-                if await self.store.spawn_record_for_key(host, key):
-                    return  # A retained record is replay, never a fresh signal.
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return  # Unknown replay state: no signal; the refusal stands.
-        runtime.arm_ingress("spawn", f"{host}:{name}")
-        runtime.signal_refusal(exc, "spawn", f"{host}:{name}")
 
     def _provisioning_form(self, msg, role):
         """The request form ``_lane_admission`` provisions: a promptless,
@@ -1396,10 +1379,7 @@ class SpawnCtl:
             await stager(plan.stream_token_file, plan.stream_token.encode("utf-8"))
         except Exception as exc:  # never expose transport/token/command bytes
             raise VerbError("token_stage_failed", "private stream token could not be staged") from exc
-        self.token_telemetry.record_issuance(
-            stream_id=f"{host}:{name}",
-            operation=f"spawn:{provider}",
-        )
+        self.hooks.on_token_staged(stream_id=f"{host}:{name}", operation=f"spawn:{provider}")
 
     @staticmethod
     def _envelope_command(command: str, machine: "launch.LocalMachine | None") -> str:
@@ -1782,28 +1762,11 @@ class SpawnCtl:
 
     async def _notice_native_delivery_failure(self, host, name, request_id, parent_id, code, pane):
         from boot_ready import codex_trust_dialog_visible
-        from message_envelopes import build_notice_body
         classification = ("reset_interstitial" if codex_reset_interstitial_visible(pane)
                           else "trust_dialog" if codex_trust_dialog_visible(pane) else "silent")
         log.warning("native_initial_prompt_delivery_failed stream=%s key=%s failure_code=%s pane=%s",
                     f"{host}:{name}", request_id, code, classification)
-        if not parent_id or ":" not in parent_id:
-            return
-        notice_id = "spawn-delivery-failed:" + hashlib.sha256(
-            json.dumps([host, name, request_id]).encode()).hexdigest()
-        try:
-            parent = await self.store.fetch_session(*self.sessions.split(parent_id))
-            await self.store.enqueue_outbound_notice(
-                notice_id=notice_id, tell_id=notice_id, kind="spawn_delivery_failed", dedupe_key=notice_id,
-                recipient_stream_id=parent_id, source_stream_id=f"{host}:{name}",
-                body=build_notice_body(notice_id,
-                    f"Native spawn delivery failed for {host}:{name}; key={request_id}; "
-                    f"failure_code={code}; pane_classification={classification}. "
-                    "Inspect the existing spawn handle before recovery; do not spawn a duplicate."),
-                metadata={"failure_code": code, "pane_classification": classification,
-                          "parent_generation": (parent or {}).get("session_generation")})
-        except Exception:
-            log.exception("native failure parent notice persistence failed stream=%s", f"{host}:{name}")
+        await self.hooks.on_native_delivery_failed(host, name, request_id, parent_id, code, classification)
 
     # -- spawn -------------------------------------------------------------
 
@@ -3970,7 +3933,7 @@ class SpawnCtl:
                 account_binding = await account_runtime.choose_launch(host=host, provider=provider, model=model,
                     effort=effort, message=msg)
             except AccountError as exc:
-                await self._signal_spawn_refusal(exc, msg, host, name, resolved.get("role", msg.get("role")))
+                await self.hooks.on_spawn_refused(exc, msg, host, name, resolved.get("role", msg.get("role")))
                 raise VerbError(str(exc), str(exc), **exc.context) from None
         if account_binding is not None and handoff and not self._prompt_requested(msg):
             raise VerbError("account_handoff_checkpoint_required", "Prepare the conversation checkpoint before the requested handoff")
@@ -4272,12 +4235,8 @@ class SpawnCtl:
                             moved = await self.store.lifecycle_authority_carry_on_handoff(
                                 handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
                                 str(successor.get("session_generation") or ""), policy.role)
-                            if moved and notify is not None:
-                                await notify.notification({"type": "notification.create", "producer": "lifecycle.continuity",
-                                    "title": "Lifecycle manager continued",
-                                    "body": f"Lifecycle manager continued to {successor_stream_id} ({'scheduled' if scheduled else 'live'})",
-                                    "severity": "info", "actions": [],
-                                    "dedup_key": f"lifecycle-carry:{moved['revision']}"})
+                            if moved:
+                                await self.hooks.on_authority_carried(moved, successor_stream_id, scheduled)
         except Exception as exc:
             if getattr(exc, "code", "") == "stale_owner_generation":
                 raise

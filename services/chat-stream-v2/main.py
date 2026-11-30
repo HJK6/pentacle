@@ -403,6 +403,31 @@ def assemble_blobs(*args, **kwargs) -> BlobStore:
     return blobs
 
 
+def attach_spawnctl_reactions(spawnctl: SpawnCtl) -> None:
+    """Reactions to facts spawn control recorded, read late so `run()` may
+    attach the account runtime and notify after construction."""
+    from account_runtime import signal_spawn_refusal
+    from outbound_notices import native_delivery_failure_notice
+    from spawnctl import SpawnCtlHooks
+
+    async def authority_carried(moved: dict, successor_stream_id: str, scheduled: bool) -> None:
+        notify = getattr(spawnctl, "consent_notify", None)
+        if notify is not None:
+            await notify.notification({"type": "notification.create", "producer": "lifecycle.continuity",
+                "title": "Lifecycle manager continued",
+                "body": f"Lifecycle manager continued to {successor_stream_id} ({'scheduled' if scheduled else 'live'})",
+                "severity": "info", "actions": [],
+                "dedup_key": f"lifecycle-carry:{moved['revision']}"})
+
+    spawnctl.hooks = SpawnCtlHooks(
+        on_spawn_refused=lambda *refusal: signal_spawn_refusal(spawnctl, *refusal),
+        on_token_staged=lambda **fields: spawnctl.token_telemetry.record_issuance(**fields),
+        on_native_delivery_failed=lambda *failure: native_delivery_failure_notice(
+            spawnctl.store, spawnctl.sessions, *failure),
+        on_authority_carried=authority_carried,
+    )
+
+
 def assemble_server(**kwargs) -> Server:
     """The one construction path for Server, shared by `run()` and tests.
     A bare `Server(...)` has no telemetry fallback, lane rulings, host
@@ -511,6 +536,7 @@ async def run(args: argparse.Namespace) -> int:
         owner_instance_id=lifecycle.instance_id,
         submission_proof=submission_proof,
     )
+    attach_spawnctl_reactions(spawnctl)
     comms = Comms(
         store, sessions, spawnctl, hosts=hosts, blob_store=blobs,
         submission_proof=submission_proof,
