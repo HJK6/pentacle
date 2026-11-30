@@ -1395,6 +1395,11 @@ async def run(args: argparse.Namespace) -> int:
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
         attach_ingest_reactions(ingest)
+        # S2 PR 2: send and tell proof waiters read the queue map, hint the
+        # ingest task and wake on its commit signal.
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        comms.submission_proof.proof_wake = ingest.proof_wake
+        ingest.queue_map.on_unclaimed = comms.promote_queued_send
         tasks.append(asyncio.create_task(ingest.run_forever(), name="ingest"))
         log.info("ingest: every %.1fs, cap %d events/pass", icfg.interval_s, icfg.max_events_per_pass)
 

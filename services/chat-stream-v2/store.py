@@ -7120,6 +7120,45 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(finish)
 
+    async def promote_send_receipt_queued(self, to_stream_id: str, request_id: str) -> dict[str, Any] | None:
+        """A late Claude `enqueue` for a still-pending send: append one
+        evidence-only landed + provider_queued row (S2 PR 2). Never delivers.
+        Only a `[send:]` header names the receipt; a no-header enqueue promotes
+        nothing."""
+        import receipt_proof as proof
+
+        target = str(to_stream_id or "").strip()
+        request = str(request_id or "").strip()
+        if not target or not request:
+            return None
+
+        def _op(conn):
+            rows = history_query(conn,
+                "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
+                "WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
+                (target, request)).fetchall()
+            if not rows:
+                return None
+            latest = rows[-1]
+            prior, conflict = proof.proved_pending_precedence(rows)
+            if (latest["state"] != "accepted" or latest["delivery"] not in proof.PENDING_DELIVERIES
+                    or latest["reason"] == "front_desk_held" or prior is not None or conflict
+                    or len({r["receipt_id"] for r in rows}) != 1):
+                return None
+            inserted = _insert_send_receipt_row(
+                conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
+                state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
+                display_text=latest["display_text"], content_kind=latest["content_kind"],
+                attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
+                reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
+                from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
+                actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+            row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
+                               (inserted["receipt_rowid"],)).fetchone()
+            return _project_send_receipt_row(conn, row)
+
+        return await self.submit(_op)
+
     async def claim_or_coalesce_send(
         self,
         *,
@@ -7616,8 +7655,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 proof = retained_proof(conn, payload)
                 if proof is None:
                     continue
+                # The echo can arrive after the send already landed (S2 PR 2
+                # proves a queued send from its enqueue first): bind the
+                # occurrence onto that landed row, never back to the anchor's
+                # pending state.
+                latest = history_query(conn,
+                    "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                    "ORDER BY rowid DESC LIMIT 1", (row["to_stream_id"], row["request_id"]),
+                    receipt_stream=row["to_stream_id"]).fetchone()
+                if (latest is not None and latest["receipt_id"] == row["receipt_id"]
+                        and latest["state"] == "landed" and latest["submission_confirmed"]):
+                    row = latest
                 meta = json.loads(row["meta_json"])
-                meta["_input_proof"].update(proof)
+                meta.setdefault("_input_proof", {}).update(proof)
                 _insert_send_receipt_row(conn, to_stream_id=row["to_stream_id"], request_id=row["request_id"],
                     receipt_id=row["receipt_id"], state=row["state"], optimistic_id=row["optimistic_id"],
                     wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],
