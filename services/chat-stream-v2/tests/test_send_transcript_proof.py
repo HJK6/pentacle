@@ -33,8 +33,8 @@ def enqueue(content: str) -> dict:
             "timestamp": "2026-11-29T08:00:00Z", "content": content}
 
 
-def bare_ingest(sessions=None) -> Ingest:
-    return Ingest(None, sessions, None, None, local_host=HOST, recent_limit=1,
+def bare_ingest(sessions=None, host: str = HOST) -> Ingest:
+    return Ingest(None, sessions, None, None, local_host=host, recent_limit=1,
                   config=IngestConfig(first_delay_s=0, interval_s=0.05))
 
 
@@ -442,6 +442,92 @@ def test_with_no_ingest_a_local_claude_send_keeps_the_pane_proof(tmp_path, mid_t
             result = await comms.send(_send(comms, f"send-no-ingest-{mid_turn}", "local work"))
             assert result["delivery"] == "landed" and result["submission_confirmed"] is True, result
             assert result.get("provider_queued", False) is mid_turn
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+# -- the transcript path's counts, under a real ingest (repair 5) ---------------
+
+def _counted_world(tmp_path):
+    """The round-trip journey (`test_send_round_trips`) on a local Claude seat
+    read by an ingest. The seat's user record lands from another task during
+    the paste, as ingest appends it, so only the send's own submits count."""
+    from claude_jsonl_norm import strip_peer_delivery_envelope
+    from test_send_round_trips import world
+
+    async def build():
+        tmux = SilentTmux()
+        store, server, worker = await world(tmp_path, tmux)
+        comms = server.comms
+        ingest = bare_ingest(comms.sessions, host="host-a")
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        paste = tmux.paste
+
+        async def paste_and_record(name, text):
+            await paste(name, text)
+            stream_id = worker["stream_id"]
+            event = {"kind": "USER", "stream_id": stream_id, "provider": "claude", "uuid": "echo-" + name,
+                     "text": strip_peer_delivery_envelope(text), "timestamp": "2026-11-30T02:00:00Z"}
+            await asyncio.ensure_future(store.append_session_event(stream_id, event, identity="echo-" + name,
+                                                                   limit=500))
+        tmux.paste = paste_and_record
+        return tmux, store, server, worker
+    return build
+
+
+def test_a_plain_transcript_send_makes_the_counted_round_trips_and_no_capture(tmp_path, caplog):
+    import json
+    import logging
+    from test_send_round_trips import PLAIN, counted_send
+
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.store")
+
+    async def go():
+        tmux, store, server, worker = await _counted_world(tmp_path)()
+        try:
+            reply, names = await counted_send(store, server, worker)
+            assert reply["type"] == "send.result" and reply["submission_confirmed"] is True, reply
+            # The base path's count plus the one event-tail read that is the proof.
+            assert len(names) == PLAIN + 1, "\n".join(names)
+            assert names.count("Store.fetch_session_event_tail_for_proof.locals.snapshot") == 1
+            # Load, paste and Enter in one paste call: no pane capture at all.
+            assert tmux.captures == 0 and len(tmux.pastes) == 1
+        finally:
+            store.stop()
+    asyncio.run(go())
+    (finish,) = [json.loads(r.message.split(" ", 1)[1]) for r in caplog.records
+                 if r.name == "chat_streamd_v2.store" and r.message.startswith("send_attempt ")]
+    assert finish["outcome"] == "landed" and finish["proof_polls"] == 1
+
+
+def test_an_operator_transcript_send_adds_the_one_tail_read(tmp_path):
+    import store_call_diag
+    from test_account_pool_control import OPERATOR
+    from test_send_round_trips import OPERATOR_COMMS
+
+    async def go():
+        tmux, store, server, worker = await _counted_world(tmp_path)()
+        try:
+            names: list[str] = []
+            original, owner = store.submit, []
+
+            async def submit(fn, **options):
+                if owner and asyncio.current_task() is owner[0]:
+                    names.append(store_call_diag.call_name(fn))
+                return await original(fn, **options)
+            store.submit = submit
+
+            async def send():
+                owner.append(asyncio.current_task())
+                return await server.comms.send({"stream_id": worker["stream_id"], "message": "operator work",
+                                                "request_id": "operator-one", "_auth_context": OPERATOR})
+            reply = await asyncio.ensure_future(send())
+            store.submit = original
+            assert reply["submission_confirmed"] is True, reply
+            assert len(names) == OPERATOR_COMMS + 1, "\n".join(names)
+            assert names.count("Store.fetch_session_event_tail_for_proof.locals.snapshot") == 1
+            assert tmux.captures == 0
         finally:
             store.stop()
     asyncio.run(go())
