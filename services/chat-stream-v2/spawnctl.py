@@ -68,7 +68,6 @@ from boot_ready import (
     CODEX_RESET_BLOCKED,
     READY_PREDICATES,
     SUBMIT_PREDICATES,
-    approval_prompt_visible,
     codex_reset_interstitial_visible,
     codex_tui_readiness,
 )
@@ -1460,7 +1459,7 @@ class SpawnCtl:
 
     async def _await_provider_ready(
         self, name: str, provider: str, tmux: "tmux_transport.Tmux",
-        *, absolute_deadline: float | None = None, guard_approval: bool = False,
+        *, absolute_deadline: float | None = None,
     ) -> "BootReadyOutcome":
         """Poll readiness against one absolute deadline."""
         predicate = READY_PREDICATES[provider]
@@ -1482,8 +1481,6 @@ class SpawnCtl:
                     raise
                 # A capture timeout is transport ambiguity, not a dead pane.
             now = time.monotonic()
-            if guard_approval and approval_prompt_visible(pane_text):
-                return _outcome(False, reason=tmux_transport.PROVIDER_PROMPT_WAITING)
             if provider == "codex" and pane_text:
                 if codex_tui_readiness(pane_text) == CODEX_RESET_BLOCKED:
                     return _outcome(False, reason=CODEX_RESET_BLOCKED)
@@ -1745,7 +1742,6 @@ class SpawnCtl:
                         # Mark before input: ambiguity never authorizes a second Enter.
                         self._native_trust_entered.add(stream_id)
                         log.warning("native trust_dialog recovery stream=%s action=single_enter", stream_id)
-                        tmux_transport.a14b_observed(False, pane, "trust_enter", provider="codex", path="trust")
                         await tmux.send_enter(name)
                 except Exception:
                     log.debug("native proof pane recovery unavailable stream=%s", stream_id, exc_info=True)
@@ -2800,7 +2796,6 @@ class SpawnCtl:
                         raise
                     if (
                         full_brief and created[0]
-                        and getattr(exc, "code", None) != tmux_transport.PROVIDER_PROMPT_WAITING
                         and await self._admitted_live_pane(
                             host, name, tmux, expected_generation=spawn_generation,
                         )
@@ -2881,9 +2876,6 @@ class SpawnCtl:
                 if isinstance(exc, SpecInputsUnavailable):
                     exc = VerbError("spec_source_changed", "source lifecycle or spec binding changed")
                 reason = getattr(exc, "code", None) or "spawn_failed"
-                prompt_refused = reason == tmux_transport.PROVIDER_PROMPT_WAITING
-                if prompt_refused:
-                    exc = tmux_transport.approval_prompt_refusal(f"{host}:{name}", "spawn", exc.extra["phase"])
                 if await self.store.spawn_cancelled(host, name, request_id):
                     keep_reservation = intent_recorded
                     if not created[0] and not creation_uncertain[0]:
@@ -3091,7 +3083,7 @@ class SpawnCtl:
                 # skip recording the outcome (SessionReconciler re-collects a stray pane).
                 row = None
                 pane_gone = False
-                if created[0] and not prompt_refused:
+                if created[0]:
                     rolled_back = await self._rollback_kill(
                         host, name, tmux, expected_generation=spawn_generation,
                     )
@@ -3112,7 +3104,7 @@ class SpawnCtl:
                     # marks a row closed over a live remote pane (the
                     # `row_closed_tree_alive` cascade the close ladder forbids).
                     pane_gone = await tmux.session_state(name) == "gone"
-                elif not prompt_refused and admission is not None and admission.done():
+                elif admission is not None and admission.done():
                     row = await self.store.fetch_session(host, name)
                 # Key the FAILED outcome (DATA-only) so a same-key retry finds this
                 # terminal failure after the reservation is released and replays it
@@ -3692,9 +3684,6 @@ class SpawnCtl:
         if brief:
             before = await tmux.capture(name)  # anchor the receipt (QA #15)
             stream_id = f"{host}:{name}"
-            if tmux_transport.a14b_observed(approval_prompt_visible(before), before, "before_paste",
-                                            provider=provider, path="spawn", attempt_id=request_id):
-                raise VerbError(tmux_transport.PROVIDER_PROMPT_WAITING, phase="not_started")
             watermark = None
             # Watermark-to-paste is the one window a shutdown drain must not cut:
             # once the intent carries the pre-paste watermark, adoption may never
@@ -4659,7 +4648,8 @@ class SpawnCtl:
         queued_outcome = await self.store.get_spawn_outcome(host, name)
         if (queued_outcome and queued_outcome.get("request_id") == request_id
                 and (queued_outcome.get("delivery_receipt") or {}).get("failure_code")
-                == tmux_transport.PROVIDER_PROMPT_WAITING):
+                # Outcomes recorded before S2 removed the approval-prompt refusal.
+                == "provider_prompt_waiting"):
             await self.store.release_stream_id_fenced(host, name, request_id)
             return "released"
         if str((queued_outcome or {}).get("state") or "") == "queued":
@@ -5044,9 +5034,6 @@ class SpawnCtl:
             return "deferred"
         if isinstance(receipt, dict) and state == "delivered" and receipt.get("delivery_failed_at"):
             receipt = {**receipt, "delivered_late_at": iso_now()}
-        if evidence == tmux_transport.PROVIDER_PROMPT_WAITING:
-            receipt = {**(receipt or {}), "state": "failed", "delivery_status": "failed",
-                       "failure_code": evidence, "failure_reason": reason}
         if isinstance(receipt, dict) and state == "delivered":
             receipt = {
                 **receipt,
@@ -5520,11 +5507,7 @@ class SpawnCtl:
         stream_id = f"{host}:{name}"
         ready = await self._await_provider_ready(
             name, provider, tmux, absolute_deadline=time.monotonic() + ADOPTION_BOOT_DEADLINE_S,
-            guard_approval=True,
         )
-        if ready.reason == tmux_transport.PROVIDER_PROMPT_WAITING:
-            refusal = tmux_transport.approval_prompt_refusal(stream_id, "spawn", "not_started")
-            return ("failed", refusal.code, str(refusal)), receipt
         if not ready.ready:
             if not await tmux.has_session(name):
                 return ("failed", "pane_died_during_boot", "adopted pane died before its brief was delivered"), receipt
@@ -5549,16 +5532,7 @@ class SpawnCtl:
         input_runtime=getattr(self,"account_runtime",None)
         async with (input_runtime.input_guard(await self.store.fetch_session(host,name) or {},phase="admitted_spawn")
                     if input_runtime is not None else nullcontext()):
-            # Adoption's frame stays inside the readiness wait; Enter's frame is observed.
-            tmux_transport.a14b_observed(False, None, "before_paste", provider=provider, path="spawn",
-                                         attempt_id=str(resume.get("request_id") or "") or None)
-            try:
-                await tmux.paste(name, brief)
-            except VerbError as exc:
-                if exc.code != tmux_transport.PROVIDER_PROMPT_WAITING:
-                    raise
-                refusal = tmux_transport.approval_prompt_refusal(stream_id, "spawn", exc.extra["phase"])
-                return ("failed", refusal.code, str(refusal)), receipt
+            await tmux.paste(name, brief)
         log.info("adoption pasted the never-delivered brief once for %s", stream_id)
         return None, receipt
 
