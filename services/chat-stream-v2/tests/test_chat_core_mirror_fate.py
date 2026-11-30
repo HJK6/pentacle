@@ -98,6 +98,13 @@ def test_a_mirrored_row_is_fetched_once_on_the_reader_after_its_source_frame():
         try:
             recorder, (frames, broadcast) = Recorder(store), _frames()
             seq = await _append_root(store, broadcast, "A proactive milestone", "mirrored-1")
+            # Base's writer trips for this event, less only its lookup by source: one unchanged append.
+            assert [name for name in recorder.writer if "mirror_fate_agreement" not in name] == [
+                "Store.fetch_open_session_lifecycle.<locals>._op",
+                "Store.append_session_events_lifecycle_cas.<locals>._op",
+                "Store._reconcile_ingested_tell.<locals>.bind_send_occurrence",
+                "Store.project_session_events.<locals>.<lambda>",
+            ]
             assert recorder.mirror_reads(recorder.writer) == []
             assert recorder.mirror_reads(recorder.reader) == ["Store.assistant_mirror_event.<locals>._op"]
             [source, mirror] = _chat(frames)

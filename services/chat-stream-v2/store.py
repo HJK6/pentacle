@@ -2740,10 +2740,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 source_event=source_event, source_event_id=source_event_id,
                 recorded_at=recorded_at,
             )
-            if projected is not None and fate is not None:
-                log.warning("assistant mirror projected for two bindings source_event_id=%s kept=%s also=%s",
-                            source_event_id, fate, projected, extra={"subsystem": "assistant_mirror"})
-            elif projected is not None:
+            if fate is None:
                 fate = projected
         return fate
 
@@ -6912,7 +6909,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 raise
 
         inserted, committed_at, fates = await self.submit(_op)
-        if mirror_fates is not None and inserted is not None:
+        if mirror_fates is not None:
             mirror_fates.extend(fates.get(index) for index in range(len(inserted)))
         # Count committed sequences before post-commit proof reconciliation.
         timing = request_timing.get()
