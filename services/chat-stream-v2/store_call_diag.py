@@ -145,6 +145,9 @@ class StoreCallDiag:
         self._queue_wait = self._queue_max = 0.0
         #: Most reads waiting at once in this window; set by the reader thread at dequeue.
         self.queue_depth_max = 0
+        #: Feature-read timeouts since start, [queued, running]; callers add under the Store's reader lock.
+        self.timeouts = [0, 0]
+        self.timeouts_reported = (0, 0)
         self._ungrouped = [0, 0.0]
         #: Per-callable totals behind `_ungrouped`, reset with it each window.
         self._ungrouped_names: dict[str, list] = {}
@@ -210,6 +213,8 @@ class StoreCallDiag:
             groups[group] = {"calls": sum(t[0] for t in matching),
                              "execution_ms": round(sum(t[1] for t in matching) * 1000, 3)}
         feature_groups = {group: groups.pop(group) for group, _ in FEATURE_GROUPS}
+        timeouts = tuple(self.timeouts)
+        queued, running = (total - reported for total, reported in zip(timeouts, self.timeouts_reported))
         log.info(self._summary_label + " %s", json.dumps(
             {"window_s": round(now - self._window_start, 3),
              "top": [{"name": name, "calls": calls, "execution_ms": round(total * 1000, 3)}
@@ -226,12 +231,15 @@ class StoreCallDiag:
              "instrumentation_failures": self.failures, "worker": self.worker, "expired": self.expired,
              **({"queue_ms": round(self._queue_wait * 1000, 3), "queue_max_ms": round(self._queue_max * 1000, 3)}
                 if self.worker != "writer" else {}),
-             **({"queue_depth_max": self.queue_depth_max} if self.worker == "feature" else {})},
+             **({"queue_depth_max": self.queue_depth_max} if self.worker == "feature" else {}),
+             **({"timeouts": {"queued": queued, "running": running}}
+                if self.worker in ("feature", "history") else {})},
             separators=(",", ":")))
         self._totals, self._window_start = {}, self._window_boundary(now)
         self.expired, self._queue_wait, self._queue_max, self._ungrouped = 0, 0.0, 0.0, [0, 0.0]
         self._ungrouped_names = {}
         self.queue_depth_max = 0
+        self.timeouts_reported = timeouts
 
     def _hand_off(self, name: str, loop) -> None:
         # Schedule only; the worker never waits on, re-enters or networks for the alert.
