@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -220,21 +221,22 @@ def main():
         parser.error("positive envelope and command required")
     if not args.soak_sockets:
         return bounded(command, args.envelope_s, args.receipt)
-    with tempfile.TemporaryDirectory(prefix="pts-", dir="/tmp") as root:
-        os.environ.update(PENTACLE_SOAK_SOCKET_ROOT=root, PENTACLE_TMUX_BELT=root, TMUX_TMPDIR=root, PENTACLE_FORCE_LIVE_DAEMON="1")
-        os.environ.pop("TMUX", None)
-        try:
-            return bounded(command, args.envelope_s, args.receipt)
-        finally:
-            cleanup_failed = False
-            for path in list(Path(root).rglob("*")):
-                if not path.is_symlink() and path.is_socket():
-                    try:
-                        subprocess.run(["tmux", "-N", "-S", str(path), "kill-server"], check=True, timeout=5)
-                    except (OSError, subprocess.SubprocessError):
-                        cleanup_failed = True
-            if cleanup_failed:
-                parser.exit(70, "owned soak socket cleanup failed\n")
+    root = tempfile.mkdtemp(prefix="pts-", dir="/tmp")
+    os.environ.update(PENTACLE_SOAK_SOCKET_ROOT=root, PENTACLE_TMUX_BELT=root, TMUX_TMPDIR=root, PENTACLE_FORCE_LIVE_DAEMON="1")
+    os.environ.pop("TMUX", None)
+    try:
+        return bounded(command, args.envelope_s, args.receipt)
+    finally:
+        cleanup_failed = False
+        for path in list(Path(root).rglob("*")):
+            if not path.is_symlink() and path.is_socket():
+                try:
+                    subprocess.run(["tmux", "-N", "-S", str(path), "kill-server"], check=True, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    cleanup_failed = True
+        if cleanup_failed:
+            parser.exit(70, f"owned soak socket cleanup failed; retained {root}\n")
+        shutil.rmtree(root)
 
 
 if __name__ == "__main__":

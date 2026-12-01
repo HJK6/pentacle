@@ -182,7 +182,9 @@ def main(argv=None):
                 raise ValueError(result.stderr.decode(errors="replace").strip() or "missing file verdict")
             if args.path.split("/")[:4] == ["services", "chat-stream-v2", "tests", "soak"]:
                 suite = ET.fromstring(junit).find("testsuite")
-                if suite is None or not int(suite.get("tests", "0")) or int(suite.get("skipped", "0")):
+                counts = {key: int(suite.get(key, 0)) for key in ("tests", "errors", "failures", "skipped")} if suite is not None else {}
+                if (not counts or not counts["tests"] or (counts["tests"] <= counts["errors"] and not counts["failures"]) or counts["skipped"]
+                        or (not result.returncode and (counts["errors"] or counts["failures"]))):
                     raise ValueError("incomplete soak verdict")
         if result.returncode:
             print(args.tier + " FAIL: " + result.stderr.decode(errors="replace"), file=sys.stderr)
