@@ -3,9 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from datetime import datetime, timezone
 
-from agent_orch.reliability_work import work_state
+from agent_orch.reliability_selection import effective_tests
 
 
 def test_fresh_child_reads_list_without_synthetic_decision(tmp_path):
@@ -36,8 +35,7 @@ def test_fresh_child_reads_list_without_synthetic_decision(tmp_path):
                                 capture_output=True, text=True, env=os.environ.copy(), timeout=10)
         assert result.returncode == 0, result.stderr
     run()
-    current = work_state(work, datetime.now(timezone.utc))
-    assert current['open_tests'] == [test] and not current['quarantine_gaps']
+    assert effective_tests(checkout) == {test}
     assert json.loads(register.read_text())['records'] == []
     assert not (tmp_path / 'packet').exists()
     item = memory / 'work/backlog/repo__old/summary.md'
@@ -47,10 +45,8 @@ def test_fresh_child_reads_list_without_synthetic_decision(tmp_path):
     register.write_text(json.dumps({'records': [prior], 'pending': [], 'complete_through': '2099-01-01T00:00:00Z'}))
     inventory.write_text(json.dumps({'version': 2, 'nonblocking_tests': []}))
     run()
-    current = work_state(work, datetime.now(timezone.utc))
-    assert current['open_tests'] == [] and not current['quarantine_gaps']
+    assert effective_tests(checkout) == set()
     assert json.loads(register.read_text())['records'] == [prior]
-    assert current['open_decisions'] == [test] and current['rows'][0]['item'] == 'repo__old'
 
 
 def test_fresh_child_recurrence_uses_only_post_restoration_occurrences(tmp_path):
@@ -87,7 +83,7 @@ test = "daemon::tests/test_example.py::test_case"
 def log(kind, value):
     with (root / "transport.jsonl").open("a") as out:
         out.write(json.dumps([kind, value]) + "\\n")
-s.hosted_score = lambda *args: ({}, json.loads((root / "rows.json").read_text()))
+s.hosted_score = lambda *args: json.loads((root / "rows.json").read_text())
 def enrich(rows, hosted):
     return rows, {(r["id"], "unit", "tests", "raw"): {"test": test.removeprefix("daemon::"), "phase": "call"} for r in rows}, []
 s.enrich_rows = enrich

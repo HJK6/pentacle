@@ -22,7 +22,7 @@ def sweep(sources, *, ledger_path, state_path, adapter, now=None, restorations=N
     work = sources['work']
     register = read(work['register'])
     existing = {record.get('test') for record in register.get('records', []) if record.get('test')}
-    _, rows = hosted_score(hosted, now)
+    rows = hosted_score(hosted, now)
     rows, raw_bindings, notes = enrich_rows(rows, hosted)
     binding = reviewed_bindings(rows, raw_bindings, hosted.get('signatures', []))
     non_code_keys = {(str(row.get('id')), cause.get('job'), cause.get('step'), cause.get('test'))

@@ -92,9 +92,6 @@ class ProductionAdapter:
         self._notify('flaky-test-quarantine-alert:' + hashlib.sha256(key.encode()).hexdigest(),
                      'Flaky test quarantine needs attention', message)
 
-    def scorecard_alert(self, key, message):
-        self._notify(key, 'Scorecard work needs front desk triage', message, producer='release-scorecard')
-
     def verify_restoration(self, test, restoration):
         valid = bool(self.restoration_verifier and self.restoration_verifier(test, restoration))
         if valid:
