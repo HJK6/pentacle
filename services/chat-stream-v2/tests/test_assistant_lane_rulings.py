@@ -1444,6 +1444,126 @@ def test_covered_request_stays_pending_past_deadline_and_accepts_late_approval()
     asyncio.run(go())
 
 
+@pytest.mark.parametrize(("settlement", "provider"), [
+    ("before_enqueue", "codex"), ("after_enqueue", "codex"),
+    ("after_enqueue", "shell"), ("pending", "codex"),
+])
+def test_overdue_notice_delivery_requires_pending_ruling(tmp_path, monkeypatch, settlement, provider):
+    from front_desk_ingress_replay import DESK, HOST, harness
+
+    async def go():
+        async with harness(tmp_path) as h:
+            dispatch, store, queue = h["dispatch"], h["store"], h["queue"]
+            rulings = h["server"].lane_rulings
+            held = await dispatch({
+                "type": "spawn", "host": HOST, "session_name": "overdue-lane",
+                "role": "lead", "request_id": "overdue", "idempotency_key": "overdue",
+                "spec_id": "spec_fixture__ingress", "objective": "Synthetic approved lane",
+            }, "desk")
+            assert held["type"] == "spawn.pending_ruling"
+            rid = held["ruling_request_id"]
+            await rulings.stop()
+            await store.submit(lambda conn: conn.execute(
+                "UPDATE v2_assistant_lane_rulings SET deadline=0 WHERE ruling_request_id=?", (rid,)))
+
+            async def deny():
+                result = await dispatch({
+                    "type": "assistant.ruling", "request_id": "deny", "ruling_request_id": rid,
+                    "ruling": "deny", "reason": "Synthetic denial",
+                }, "advisor")
+                assert result["state"] == "denied"
+
+            if settlement == "before_enqueue":
+                enqueue_request = rulings._enqueue_notice
+
+                async def enqueue_then_deny(row):
+                    await enqueue_request(row)
+                    await deny()
+
+                monkeypatch.setattr(rulings, "_enqueue_notice", enqueue_then_deny)
+            await rulings.tick(periodic=True)
+            if settlement == "after_enqueue":
+                await deny()
+
+            overdue_id = f"assistant-lane-ruling-overdue:{rid}"
+            overdue_rows = await store.submit(lambda conn: conn.execute(
+                "SELECT count(*) FROM v2_outbound_notices WHERE notice_id=? OR notice_id LIKE ?",
+                (overdue_id, f"assistant-lane-ruling:{rid}:overdue:%")).fetchone()[0])
+            assert overdue_rows == (0 if settlement == "before_enqueue" else 2)
+            if provider == "shell":
+                await store.update_session(HOST, "v2-test", provider=provider)
+                await h["sessions"].refresh()
+                assert h["sessions"].get(DESK)["provider"] == "shell"
+            assert await queue.deliver_now(overdue_id) is (settlement == "pending")
+            if settlement == "after_enqueue":
+                overdue = await store.submit(lambda conn: conn.execute(
+                    "SELECT terminal_at, delivered_at FROM v2_outbound_notices WHERE notice_id=?",
+                    (overdue_id,)).fetchone())
+                assert overdue["terminal_at"] and overdue["delivered_at"] is None
+            if settlement == "pending":
+                assert "request still pending" in h["provider"].pastes[0]
+            else:
+                assert await store.get_tell_delivery(overdue_id) is None
+                if provider == "shell":
+                    await store.update_session(HOST, "v2-test", provider="codex")
+                    await h["sessions"].refresh()
+                assert await queue.deliver_now(f"assistant-lane-ruling-result:{rid}")
+                assert '"state":"denied"' in h["provider"].pastes[0]
+            assert len(h["provider"].pastes) == 1
+            assert sum(event["kind"] == "USER" for event in await store.fetch_session_event_tail(DESK, limit=10)) == 1
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("role", ["requester", "authority"])
+def test_overdue_notice_eligibility_requires_current_custody_and_seat_generation(role):
+    from assistant_lane_rulings import overdue_recipient_is_current_conn
+
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        try:
+            root, _, server, _ = await _rulings_rig(store)
+            rulings = server.lane_rulings
+            held = await server._on_spawn(_spawn_msg(root, "overdue-custody"))
+            rid = held["ruling_request_id"]
+            await rulings.stop()
+            original = await rulings._fetch(rid)
+            source, source_generation = original[f"{role}_stream_id"], original[f"{role}_generation"]
+            target = "fixture-target:successor"
+            seat = await store.open_session("fixture-target", "successor", provider="codex")
+            target_generation = seat["session_generation"]
+            await store.submit(lambda conn: conn.execute(
+                "UPDATE v2_assistant_lane_rulings SET deadline=0 WHERE ruling_request_id=?", (rid,)))
+
+            async def eligible(stream_id, generation):
+                return await store.submit(lambda conn: overdue_recipient_is_current_conn(
+                    conn, rid, role, stream_id, generation,
+                ))
+
+            assert await eligible(source, source_generation)
+
+            def record_fixture_transfer(conn):
+                with conn:
+                    conn.execute("INSERT INTO v2_host_transfers VALUES (?,?,?,?,?,?,?,?)",
+                                 ("fixture-transfer", "fixture-chat:assistant", "fixture-input",
+                                  "fixture-dispatch", "fixture-digest", "committed", 0, "{}"))
+                    conn.execute("INSERT INTO v2_host_transfer_seats "
+                                 "(command_id,source,source_generation,target,target_generation,ready) "
+                                 "VALUES (?,?,?,?,?,1)",
+                                 ("fixture-transfer", source, source_generation, target, target_generation))
+
+            await store.submit(record_fixture_transfer)
+            assert not await eligible(source, source_generation)
+            assert await eligible(target, target_generation)
+            await store.submit(lambda conn: conn.execute(
+                "UPDATE v2_session_generations SET generation='reopened' WHERE host=? AND session_name=?",
+                ("fixture-target", "successor")))
+            assert not await eligible(target, target_generation)
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 def test_covered_column_is_added_to_an_existing_database_once(tmp_path):
     import sqlite3
     from assistant_lane_rulings import RULING_REQUESTS_DDL
