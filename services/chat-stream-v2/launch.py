@@ -806,6 +806,11 @@ def build_launch(
         # The target shell expands only allowlisted names, then execs a clean
         # non-login shell. API/WIF/cloud/token/endpoint overrides cannot leak in.
         passthrough = " ".join(f'{key}="${{{key}-}}"' for key in sorted(ENV_ALLOWLIST - {"PENTACLE_AUTH_CLAUDE_BIN"}))
+        if provider == "claude" and session_generation:
+            # Trust seeding needs the target user's base home before it switches
+            # to the generation-owned seat home. Preserve only this path value
+            # across the account wrapper's otherwise clean environment.
+            passthrough = (passthrough + " " if passthrough else "") + 'HOME="${HOME-}"'
         home_key = "CODEX_HOME" if provider == "codex" else "CLAUDE_CONFIG_DIR"
         wrapper = (" PENTACLE_AUTH_CLAUDE_BIN=" + shlex.quote(account_binding.observer_executable)
                    if provider == "claude" and getattr(account_binding, "observer_executable", "") else "")
