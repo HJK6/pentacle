@@ -70,16 +70,17 @@ class Journey:
                 spec=fm.RECOVERY_TOPIC if qualified else None)
         fd.seed("daff", role=fm.DAFF_ROLE)
         fd.seed("peer", prompt=False)
+        # Seed through the configured recovery authority while seedholder is bound.
+        fd.seed("binding-seeder", spec=fm.RECOVERY_TOPIC, prompt=False)
         if rebinder:
-            # A top-level seat the configured-spec exception lets rebind itself:
-            # the stand-in for an operator moving the assistant elsewhere.
+            # An unbound recovery seat stands in for an operator moving the assistant.
             fd.seed("other", role=fm.FD_ROLE, spec=fm.RECOVERY_TOPIC)
         if enabled:
             cell.daemon.extra_env[RESTORE_FLAG] = "1"
         cell.daemon.extra_env.update(env or {})
         fd.configure_composites("seedholder", "daff")
-        moved = fd.rebind("seedholder", "fd", fd.generation("fd"), int(fd.binding().get("revision") or 0),
-                          f"seed-durable-{uuid.uuid4().hex[:6]}")
+        moved = fd.rebind("binding-seeder", "fd", fd.generation("fd"),
+                          int(fd.binding().get("revision") or 0), f"seed-durable-{uuid.uuid4().hex[:6]}")
         self.before = fd.binding()
         if moved["rc"] != 0 or self.before.get("source") != "durable" or self.before.get("stream_id") != fm.sid("fd"):
             raise RuntimeError(f"harness: durable seed binding failed: {moved['json']}")
@@ -534,8 +535,8 @@ def test_operator_rebind_after_the_bind_is_an_ordinary_rebind(tmp_path, evidence
                           "PENTACLE_TEST_RESTORE_PAUSE_FILE": str(gate)})
         bound = j.wait_episode("bound", timeout=300)
         restore_binding = j.fd.binding()
-        # The restored front desk, now the bound owner, hands the assistant to N.
-        moved = j.fd.rebind("fd", "other", j.fd.generation("other"),
+        # Move the assistant after restore through the unbound recovery seat.
+        moved = j.fd.rebind("other", "other", j.fd.generation("other"),
                             int(restore_binding.get("revision") or 0), f"operator-move-{uuid.uuid4().hex[:6]}")
         text = f"queued input {uuid.uuid4().hex[:6]}"
         j.fd.composite_input(text)

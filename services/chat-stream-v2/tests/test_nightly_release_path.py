@@ -83,7 +83,11 @@ args = sys.argv[1:]
 if args[0] == '-':
     os.execv(sys.executable, [sys.executable, *args])
 if args[0].endswith('nightly_journey.py'):
-    if args[1] == 'admit': print('ADMIT')
+    if args[1] == 'admit':
+        print('ADMIT')
+    else:
+        with pathlib.Path(os.environ['HOME'], 'reports.jsonl').open('a') as output:
+            print(json.dumps(args[1:]), file=output)
     sys.exit(0)
 if args[0].endswith('scheduled_admission.py'):
     pathlib.Path(os.environ['HOME'], 'soak-cwd').write_text(os.getcwd())
@@ -92,7 +96,10 @@ if args[0].endswith('scheduled_admission.py'):
     if scenario != 'missing_bound':
         receipt.write_text(json.dumps({{'terminated_at_bound': scenario == 'timeout', 'elapsed_s': 12.5}}))
     if scenario != 'missing_bound':
-        (receipt.parent / 'soak.xml').write_text('<testsuites><testsuite tests="2" failures="1" errors="0" skipped="0"/></testsuites>')
+        failed = int(scenario == 'failed')
+        errors = 2 if scenario == 'setup_error' else 0
+        (receipt.parent / 'soak.xml').write_text(
+            f'<testsuites><testsuite tests="2" failures="{{failed}}" errors="{{errors}}" skipped="0"/></testsuites>')
     sys.exit(0 if scenario == 'passed' else 1)
 sys.exit(99)
 ''')
@@ -101,7 +108,8 @@ sys.exit(99)
     git.parent.mkdir(parents=True)
     git.write_text('#!/bin/sh\necho "$@" >> "$HOME/git.log"\n'
                    'case "$3" in rev-parse) echo serving-sha;; remote) echo fixture-origin;; esac\n'
-                   '[ "$1" = clone ] && mkdir -p "$4/services/chat-stream-v2"\nexit 0\n')
+                   '[ "$1" = clone ] && mkdir -p "$4/services/chat-stream-v2"\n'
+                   '[ "$3" = checkout ] && [ "$SOAK_CASE" = checkout_failed ] && exit 1\nexit 0\n')
     git.chmod(0o755)
     config = tmp_path / 'config.zsh'
     config.write_text(f'CHECKOUT={checkout}\nMEMORY_ROOT={tmp_path}\n')
@@ -115,18 +123,23 @@ sys.exit(99)
     return run
 
 
-@pytest.mark.parametrize('soak_result', ['passed', 'failed', 'timeout', 'missing_bound'])
+@pytest.mark.parametrize('soak_result', ['passed', 'failed', 'timeout', 'missing_bound', 'setup_error'])
 def test_soak_result_is_the_nightly_verdict(tmp_path, soak_result):
     run = run_soak(tmp_path, soak_result)
     assert run.returncode == (0 if soak_result == 'passed' else 1), run.stdout + run.stderr
     receipt_path, = (tmp_path / '.pentacle/soak').glob('*/evidence/receipt.json')
     record = json.loads(receipt_path.read_text())
-    assert (record['result'], record['primary_error']) == {'passed': ('PASS', ''), 'timeout': ('BLOCKED', 'terminated_at_bound')}.get(
-        soak_result, ('FAIL', 'soak failed'))
-    assert record['soak']['result'] == ('failed' if soak_result == 'missing_bound' else soak_result)
+    no_verdict = soak_result in ('missing_bound', 'setup_error')
+    expected = {'passed': ('PASS', ''), 'timeout': ('BLOCKED', 'terminated_at_bound')}
+    assert (record['result'], record['primary_error']) == expected.get(
+        soak_result, ('BLOCKED', 'no soak verdict') if no_verdict else ('FAIL', 'soak failed'))
+    assert record['soak']['result'] == ('no_verdict' if no_verdict else soak_result)
     assert record['soak']['duration_s'] == (None if soak_result == 'missing_bound' else 12.5)
     assert record['soak']['counts'] == (None if soak_result == 'missing_bound' else
-        {'tests': 2, 'failures': 1, 'errors': 0, 'skipped': 0})
+        {'tests': 2, 'failures': int(soak_result == 'failed'),
+         'errors': 2 if soak_result == 'setup_error' else 0, 'skipped': 0})
+    assert (tmp_path / 'reports.jsonl').read_text().count('\n') == 1
+    assert run.stdout.count('nightly-soak end ') == 1
 
 
 def test_soak_runs_from_a_clone_at_the_serving_head(tmp_path):
@@ -146,3 +159,50 @@ def test_soak_refuses_a_job_venv_that_is_not_a_venv(tmp_path):
     assert run.returncode == 70, run.stdout + run.stderr
     assert sorted(p.name for p in venv.iterdir()) == ['.requirements.sha256', 'bin', 'not-a-venv']
     assert not (tmp_path / 'soak-cwd').exists()
+
+
+
+def test_admitted_checkout_failure_reports_one_outcome(tmp_path):
+    run = run_soak(tmp_path, 'checkout_failed')
+    assert run.returncode == 70
+    [report] = (tmp_path / 'reports.jsonl').read_text().splitlines()
+    args = json.loads(report)
+    assert args[args.index('--result') + 1] == 'BLOCKED'
+    assert args[args.index('--primary-error') + 1] == 'no soak verdict'
+    assert run.stdout.count('nightly-soak end ') == 1
+    assert not (tmp_path / 'soak-cwd').exists()
+
+
+def test_owned_soak_socket_shutdown_failure_retains_recovery_root(tmp_path, monkeypatch):
+    import socket
+    import sys
+
+    root = tmp_path / 'owned'
+    root.mkdir()
+    monkeypatch.chdir(root)
+    path = root / 'owned.sock'
+    marker = root / 'recover'
+    marker.write_text('retained')
+    monkeypatch.setattr(sa.tempfile, 'mkdtemp', lambda **_: str(root))
+    monkeypatch.setattr(sa, 'bounded', lambda *_: 0)
+    monkeypatch.setattr(sys, 'argv', ['scheduled_admission', '--envelope-s', '1', '--receipt',
+                                     str(tmp_path / 'receipt'), '--soak-sockets', '--', 'fake'])
+    for name in ('PENTACLE_SOAK_SOCKET_ROOT', 'PENTACLE_TMUX_BELT', 'TMUX_TMPDIR',
+                 'PENTACLE_FORCE_LIVE_DAEMON', 'TMUX'):
+        # main() writes directly to os.environ. Record even initially absent keys.
+        monkeypatch.setenv(name, '')
+        monkeypatch.delenv(name)
+    attempted = []
+
+    def fail(argv, **_):
+        attempted.append(argv)
+        raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.setattr(sa.subprocess, 'run', fail)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(path.name)
+        with pytest.raises(SystemExit) as failure:
+            sa.main()
+        assert failure.value.code == 70
+        assert attempted == [['tmux', '-N', '-S', str(path), 'kill-server']]
+        assert path.is_socket() and marker.read_text() == 'retained'

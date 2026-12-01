@@ -2,6 +2,14 @@
 # The existing nightly slot soaks the deployed release, never a frozen copy.
 emulate -L zsh
 setopt pipe_fail no_unset
+finish() {
+  [[ -z ${WORK-} || ${soak_rc:-0} == 70 ]] || rm -rf -- "$WORK"
+  [[ -n ${result-} ]] && return
+  print "=== nightly-soak end $(date -u +%FT%TZ) result=BLOCKED evidence=${RUN:-unavailable}"
+  [[ -n ${RUN-} && -f $RUN/evidence/receipt.json ]] &&
+    (cd "$MEMORY_ROOT" && $PY $TOOLS/nightly_journey.py report --job nightly-soak --date "${START%%T*}" --result BLOCKED --evidence "$RUN/evidence" --primary-error "no soak verdict")
+}
+trap finish EXIT
 CONFIG=${NIGHTLY_SOAK_CONFIG:-$HOME/.pentacle/nightly-soak/config.zsh}
 source "$CONFIG" || exit 70
 : ${CHECKOUT:?local config must set CHECKOUT to the deployed runtime checkout}
@@ -39,6 +47,7 @@ Path(receipt).write_text(json.dumps(record))
 PY
 (( $? == 0 )) || exit 70
 if (( admission_rc != 0 )); then
+  result=BLOCKED
   print "=== nightly-soak BLOCKED $(date -u +%FT%TZ) reason=$decision evidence=$RUN/evidence"
   cd "$MEMORY_ROOT" || exit 70
   $PY $TOOLS/nightly_journey.py report --job nightly-soak --date "${START%%T*}" --result BLOCKED --evidence "$RUN/evidence" --primary-error "$decision"
@@ -59,17 +68,17 @@ PYBOUND
 )
 # The soak tests run from a fresh clone at the serving commit, never inside the runtime checkout.
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/nightly-soak.XXXXXXXX") || exit 70
-trap 'rm -rf -- "$WORK"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 130' INT; trap 'exit 143' TERM
 SERVING=$(git -C "$CHECKOUT" rev-parse HEAD) || exit 70
 git clone --quiet "$(git -C "$CHECKOUT" remote get-url origin)" "$WORK/checkout" &&
   git -C "$WORK/checkout" checkout --quiet --detach "$SERVING" || exit 70
 cd "$WORK/checkout/services/chat-stream-v2" || exit 70
-PYTHONDONTWRITEBYTECODE=1 PENTACLE_FORCE_LIVE_DAEMON=1 $PY $TOOLS/scheduled_admission.py --envelope-s "$soak_bound" --receipt "$RUN/evidence/soak-bound.json" -- \
+PYTHONDONTWRITEBYTECODE=1 $PY $TOOLS/scheduled_admission.py --envelope-s "$soak_bound" --soak-sockets --receipt "$RUN/evidence/soak-bound.json" -- \
   $PY -m pytest tests/soak -m '' -p no:cacheprovider -q --junitxml="$RUN/evidence/soak.xml" > "$RUN/evidence/soak.log" 2>&1
 soak_rc=$?
 # Keep evidence for the newest 14 occurrences, using the existing retention policy.
 old=($ROOT/2*(N/On))
-for dir in ${old[15,-1]}; do rm -rf -- $dir; done
+if (( soak_rc != 70 )); then for dir in ${old[15,-1]}; do rm -rf -- $dir; done; fi
 $PY - "$RUN/evidence" "$soak_rc" <<'PY'
 import json, sys
 from pathlib import Path
@@ -90,6 +99,10 @@ record['soak'] = {'result': 'timeout' if soak_bound.get('terminated_at_bound') e
 # The soak run is the nightly verdict; its bound ending it is BLOCKED, not FAIL.
 if record['soak']['result'] == 'timeout':
     record.update(result='BLOCKED', primary_error='terminated_at_bound')
+elif (not counts or not counts['tests'] or (counts['tests'] <= counts['errors'] and not counts['failures']) or counts['skipped'] or soak_rc not in (0, 1)
+      or (soak_rc == 0 and (counts['errors'] or counts['failures']))):
+    record['soak']['result'] = 'no_verdict'
+    record.update(result='BLOCKED', primary_error='no soak verdict')
 else:
     record.update(result='PASS' if soak_rc == 0 else 'FAIL', primary_error='' if soak_rc == 0 else 'soak failed')
 (root / 'receipt.json').write_text(json.dumps(record, indent=2) + '\n')
