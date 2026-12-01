@@ -1596,6 +1596,8 @@ class Comms:
         *, before_paste=None, recovery_verb=None,
     ) -> tuple[bool, int, str, bool, EventProof, EventWatermark, str | None]:
         """Deliver ``body`` and return proof, attempts, provider, and active-draft evidence."""
+        from outbound_notices import ASSISTANT_AUTHORITY_REQUEST_TOKEN
+
         target = str(route["final_target"])
         if self.capacity_retry is not None and msg.get("_capacity_retry_token") is not self.capacity_retry.token:
             await self.capacity_retry.cancel_input(target)
@@ -1603,25 +1605,41 @@ class Comms:
         row = self.sessions.get(target) or await self.store.fetch_session(host, name)
         provider = str((row or {}).get("provider") or "")
         advisor_rule = msg.get("_advisor_rule_dispatch") is True
-        if msg.get("_notification_answer_generation") and provider not in SUBMIT_PREDICATES:
+        proof_provider = provider in SUBMIT_PREDICATES
+        if msg.get("_notification_answer_generation") and not proof_provider:
             raise VerbError("bad_request", "answer delivery requires a supported USER-proof provider")
-        if advisor_rule and provider not in SUBMIT_PREDICATES:
+        if advisor_rule and not proof_provider:
             raise VerbError("advisor_rule_advisor_unverified", "advisor delivery requires USER-event proof")
         tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
+        overdue = None
+        if msg.get("_assistant_authority_request_token") is ASSISTANT_AUTHORITY_REQUEST_TOKEN:
+            overdue = msg.get("_assistant_lane_ruling_overdue")
+
         async def prepare(watermark):
             if msg.get("_notification_answer_generation"):
                 await self._prepare_answer_input(msg, route, body, watermark)
-            else:
-                if msg.get("_assistant_authority_request_generation") or msg.get("_guidelines_token"):
-                    await self._validate_assistant_request_target(msg, route)
-                if before_paste is not None:
-                    await before_paste(watermark)
+                return
+            if overdue:
+                from assistant_lane_rulings import overdue_recipient_is_current_conn
+
+                rid, role = overdue
+                generation = msg["_assistant_authority_request_generation"]
+                current = await self.store.submit(lambda conn: overdue_recipient_is_current_conn(
+                    conn, rid, role, target, generation,
+                ))
+                if not current:
+                    raise VerbError("assistant_ruling_overdue_stale", "overdue ruling notice is no longer current")
+            elif proof_provider and (msg.get("_assistant_authority_request_generation") or msg.get("_guidelines_token")):
+                await self._validate_assistant_request_target(msg, route)
+            if proof_provider and before_paste is not None:
+                await before_paste(watermark)
         token=_POOL_INPUT_MESSAGE.set(msg)
         try:
             confirmed, attempts, active_draft, proof, watermark, refusal_phase = await self._inject_body(
                 tmux, name, body, provider, bool(msg.get("urgent")), target,
                 durable_proof=msg.get("_durable_notice_proof") is True or advisor_rule,
-                before_paste=prepare, preserve_newlines=advisor_rule, recovery_verb=recovery_verb,
+                before_paste=prepare if proof_provider or overdue else None,
+                preserve_newlines=advisor_rule, recovery_verb=recovery_verb,
             )
         finally: _POOL_INPUT_MESSAGE.reset(token)
         return confirmed, attempts, provider, active_draft, proof, watermark, refusal_phase
@@ -1708,7 +1726,7 @@ class Comms:
             proof = EventProof("proven" if confirmed else "pending", stream_id, watermark.daemon_seq)
             return confirmed, 1, False, proof, watermark, None
         async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
-            if proof_provider and before_paste is not None:
+            if before_paste is not None:
                 await before_paste(watermark)
             if preserve_newlines:
                 if urgent:

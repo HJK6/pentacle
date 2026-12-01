@@ -50,6 +50,7 @@ TRACKING_INPUT_TOKEN = object()
 _URGENT_KINDS = frozenset({"wake_urgent", "screen_lease_revoked"})
 
 _TERMINAL_CODES = frozenset({
+    "assistant_ruling_overdue_stale",
     "pool_at_cap", "pool_blocked", "pool_usage_unknown",
     "pool_notice_stale",
     "bad_request",
@@ -442,6 +443,14 @@ class OutboundNoticeQueue:
                     message["_assistant_lane_ruling"] = True
                 if kind == NOTICE_KIND_ASSISTANT_LANE_RULING:
                     message["_assistant_lane_ruling_request_id"] = metadata["ruling_request_id"]
+                elif kind == NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT and (rid := metadata.get("ruling_request_id")):
+                    # Existing overdue rows share the result kind with terminal ruling notices.
+                    requester_notice = f"assistant-lane-ruling-overdue:{rid}"
+                    notice_id = str(row["notice_id"])
+                    if notice_id == requester_notice or notice_id.startswith(requester_notice + ":"):
+                        message["_assistant_lane_ruling_overdue"] = (rid, "requester")
+                    elif notice_id.startswith(f"assistant-lane-ruling:{rid}:overdue:"):
+                        message["_assistant_lane_ruling_overdue"] = (rid, "authority")
             deliver_notice = getattr(self.comms, "deliver_outbound_notice", None)
             if callable(deliver_notice):
                 reply = await deliver_notice(

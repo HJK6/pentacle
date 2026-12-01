@@ -92,6 +92,29 @@ _AUTHORITY_LOSS_KEY = "assistant.authority.loss_notice"
 log = logging.getLogger("chat_streamd_v2.assistant_lane_rulings")
 
 
+def _pending_overdue_conn(conn: sqlite3.Connection, rid: str, now: float) -> dict[str, Any] | None:
+    return effective_ruling(conn, conn.execute(
+        "SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=? "
+        "AND state='pending' AND covered=1 AND deadline<=?", (rid, now),
+    ).fetchone())
+
+
+def overdue_recipient_is_current_conn(
+    conn: sqlite3.Connection, rid: str, role: str, stream_id: str, generation: str,
+) -> bool:
+    from advisor_sessions import owns_conn
+
+    row = _pending_overdue_conn(conn, rid, time.time())
+    if row is None or role not in {"requester", "authority"}:
+        return False
+    if (row[f"{role}_stream_id"], row[f"{role}_generation"]) != (stream_id, generation):
+        return False
+    if role == "authority" and owns_conn(conn, row):
+        return False
+    seat = _seat_conn(conn, stream_id)
+    return bool(seat and seat["status"] == "open" and seat["session_generation"] == generation)
+
+
 def _compact_outcome(outcome: Any) -> dict[str, Any] | None:
     """Keep release facts in the notice; full detail stays on the ruling row."""
     if not isinstance(outcome, dict):
@@ -1331,6 +1354,35 @@ class AssistantLaneRulings:
                                  "ruling_request_id": rid},
         )
 
+    async def _enqueue_overdue_notices(self, rid: str, now: float) -> None:
+        from advisor_sessions import owns_conn
+
+        def enqueue(conn: sqlite3.Connection) -> None:
+            with conn:
+                row = _pending_overdue_conn(conn, rid, now)
+                if row is None:
+                    return
+                body = "ruling overdue, request still pending; nothing was started\n" + json.loads(
+                    row["intent_json"])["_ruling_packet"]
+                requester_notice = f"assistant-lane-ruling-overdue:{rid}"
+                if row["action"] == "question":
+                    requester_notice += f":{row['requester_generation']}"
+                session_owned = owns_conn(conn, row)
+                for recipient, generation, notice_id in (
+                    (row["authority_stream_id"], row["authority_generation"],
+                     f"assistant-lane-ruling:{rid}:overdue:{row['authority_generation']}"),
+                    (row["requester_stream_id"], row["requester_generation"], requester_notice),
+                ):
+                    if recipient and generation and not (session_owned and recipient == row["authority_stream_id"]):
+                        coalesce_notice_conn(conn, dict(
+                            notice_id=notice_id, kind="assistant_lane_ruling_result", dedupe_key=notice_id,
+                            recipient_stream_id=recipient, tell_id=notice_id,
+                            source_stream_id=row["requester_stream_id"], body=body,
+                            metadata={"authority_generation": generation, "ruling_request_id": rid},
+                        ), None)
+
+        await self.store.submit(enqueue)
+
     @staticmethod
     def packet(request: dict[str, Any]) -> str:
         intent = json.loads(request["intent_json"])
@@ -2024,24 +2076,10 @@ class AssistantLaneRulings:
         )])
         for row in rows:
             if row["state"] == "pending":
-                session_owned = await self.advisor_sessions.owns(row)
                 if row.get("covered"):
                     await self._enqueue_notice(row)
                     if row["deadline"] <= now:
-                        rid = row["ruling_request_id"]
-                        message = "ruling overdue, request still pending; nothing was started"
-                        for recipient, generation, notice_id in (
-                            (row["authority_stream_id"], row["authority_generation"],
-                             f"assistant-lane-ruling:{rid}:overdue:{row['authority_generation']}"),
-                            (row["requester_stream_id"], row["requester_generation"],
-                             f"assistant-lane-ruling-overdue:{rid}:{row['requester_generation']}" if row["action"] == "question" else f"assistant-lane-ruling-overdue:{rid}")):
-                            if recipient and generation and not (session_owned and recipient == row["authority_stream_id"]):
-                                await self.store.enqueue_outbound_notice(notice_id=notice_id,
-                                    kind="assistant_lane_ruling_result", dedupe_key=notice_id,
-                                    recipient_stream_id=recipient, tell_id=notice_id,
-                                    source_stream_id=row["requester_stream_id"],
-                                    body=message + "\n" + json.loads(row["intent_json"])["_ruling_packet"],
-                                    metadata={"authority_generation": generation, "ruling_request_id": rid})
+                        await self._enqueue_overdue_notices(row["ruling_request_id"], now)
                 elif row["deadline"] <= now:
                     await self._expire(row["ruling_request_id"], "deadline")
                 else:
