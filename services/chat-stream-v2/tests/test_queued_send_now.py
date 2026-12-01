@@ -1,26 +1,33 @@
-"""Queued control uses real durable Store, native normalization and Comms dedupe."""
+"""Queued control uses the durable Store and ordinary Comms delivery."""
 import asyncio
-import copy
 import hashlib
 import json
+from datetime import datetime, timezone
 import shutil
 import tempfile
 from unittest.mock import patch
 
 import pytest
-from queued_send_now import QueuedSendNow, PINS, native_turn_signal, route_for, claude_queue_composer_empty
+from claude_jsonl_norm import normalize_claude_jsonl_record
+from queued_send_now import QueuedSendNow, PINS, claude_queue_composer_empty
 from sessions import VerbError
-from test_codex_capacity_retry import Harness, SID, normalized
+from test_codex_capacity_retry import Harness, SID
 
 GEN = 'test-generation'
+RETIRED_CODEX_PIN = {
+    'version': 'codex-cli 0.160.0',
+    'executable_sha256': '112fae7a5a1223e673c8a1791d32338f37df8b527ff1159bb8adac6c4dbf1b4b',
+    'executable': '/fixture-only',
+}
+
 async def qualified_source(_row):
-    return {'active_turn_id': 'native-turn', 'source_session_id': 'native-capacity-fixture', 'file_id': [1, 2], 'watermark': 1}
+    return {'pane_identity': ['8123', 'fixture-start']}
 
 AUTH = {'operator_authenticated': True, 'operator_principal': 'operator:fixture'}
 
 
-@pytest.mark.parametrize('provider',['claude','codex'])
-def test_real_operator_send_now_retains_cap_exemption_through_native_control_and_continue(provider):
+def test_real_operator_send_now_retains_cap_exemption_through_native_control():
+    provider = 'claude'
     async def run():
         from dataclasses import replace
         from account_runtime import AccountRuntime
@@ -44,16 +51,11 @@ def test_real_operator_send_now_retains_cap_exemption_through_native_control_and
             with patch('queued_send_now.claude_composer_empty',return_value=True):
                 await h.controller.send(message(_auth_context=auth))
             assert h.tmux.keys
-            if provider=='codex':
-                await signal(h,'turn_aborted');await intake(h)
-                h.tmux.screen='OpenAI Codex\n› \n  gpt-6-test high'
-                await settle(h)
-                assert h.tmux.pastes==['continue']
         finally: await finish(h)
     asyncio.run(run())
 
 
-async def setup(path=None, provider='codex',account=None):
+async def setup(path=None, provider='claude', account=None):
     # The runnable scan uses the feature reader, which needs a file-backed Store.
     tmpdir = tempfile.mkdtemp(prefix='queued-send-now-') if path is None else None
     h = Harness(path or tmpdir + '/sessions.db')
@@ -74,7 +76,6 @@ async def setup(path=None, provider='codex',account=None):
         state='accepted', wire_text='selected input', display_text='selected input', attachments=[],
         delivery='landed', submission_confirmed=False, optimistic_id='optimistic', reason='provider_queued',
         actor_stream_id='operator:fixture', actor_trusted=True)
-    await signal(h, 'task_started')
     await h.controller.bind_receipt_locked(SID, GEN, 'selected', 'receipt')
     return h
 
@@ -86,27 +87,16 @@ def message(**changes):
         '_auth_context': AUTH, **changes}
 
 
-async def signal(h, state, *, turn='native-turn', reason='interrupted'):
+async def intake(h):
     h.index += 1
-    e = normalized({'type': state, 'turn_id': turn, 'reason': reason}, h.now)
-    e['raw']['ordinal'] = h.index
-    await h.append(e)
-    return e
-
-
-async def intake(h, request='selected'):
-    h.index += 1
-    e = normalized({'type': 'message', 'id': 'intake-'+str(h.index), 'role': 'user',
-        'content': [{'type': 'input_text', 'text': 'selected input' if request == 'selected' else 'continue'}]}, h.now, record_type='response_item')
-    e['request_id'] = request
-    await h.append(e)
-
-
-async def settle(h):
-    await h.controller.tick()
-    if h.controller.jobs:
-        await asyncio.gather(*list(h.controller.jobs.values()))
-    await h.controller.tick()
+    event = normalize_claude_jsonl_record({
+        'type': 'user',
+        'uuid': f'fixture-intake-{h.index}',
+        'timestamp': datetime.fromtimestamp(h.now, timezone.utc).isoformat(),
+        'message': {'role': 'user', 'content': 'selected input'},
+    }, host='fixture', session_name='v2-capacity')[0]
+    event['request_id'] = 'selected'
+    await h.append(event)
 
 
 async def finish(h):
@@ -116,10 +106,9 @@ async def finish(h):
         shutil.rmtree(h.tmpdir, ignore_errors=True)
 
 
-@pytest.mark.parametrize('provider,keys', [('claude', ('C-x', 'C-s')), ('codex', ('Escape',))])
-def test_once_only_keys_repeated_click_and_no_original_repaste(provider, keys):
+def test_once_only_keys_repeated_click_and_no_original_repaste():
     async def run():
-        h = await setup(provider=provider)
+        h = await setup()
         try:
             with patch('queued_send_now.claude_composer_empty', return_value=True):
                 first = await h.controller.send(message())
@@ -127,7 +116,7 @@ def test_once_only_keys_repeated_click_and_no_original_repaste(provider, keys):
                     h.now += 61
                     result = await h.controller.send(message(request_id='retry-'+str(n)))
                     assert result['coalesced']
-            assert h.tmux.keys == [('send-keys', '-t', '=v2-capacity:', *keys)]
+            assert h.tmux.keys == [('send-keys', '-t', '=v2-capacity:', 'C-x', 'C-s')]
             assert h.tmux.pastes == []
             assert first['landed'] is False
             assert ('interrupted' in first) == (provider != 'claude')
@@ -148,7 +137,7 @@ def test_already_consumed_receipt_never_interrupts_even_if_ui_proof_delayed():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('invalid', ['actor', 'generation', 'identity', 'unqualified', 'no-queue', 'no-turn'])
+@pytest.mark.parametrize('invalid', ['actor', 'generation', 'identity', 'unqualified', 'no-queue'])
 def test_denial_and_uncertain_native_ownership_never_dispatch(invalid):
     async def run():
         h = await setup()
@@ -158,8 +147,7 @@ def test_denial_and_uncertain_native_ownership_never_dispatch(invalid):
             if invalid == 'generation': msg['expected_session_generation'] = 'old'
             if invalid == 'identity': msg['queued_send_now'] = {'original_request_id': 'selected', 'optimistic_id': 'other'}
             if invalid == 'unqualified': h.controller.verify_executable = lambda row: asyncio.sleep(0, result=False)
-            if invalid == 'no-queue': h.tmux.screen = 'OpenAI Codex\n› \n gpt-6-test high'
-            if invalid == 'no-turn': await signal(h, 'task_complete')
+            if invalid == 'no-queue': h.tmux.screen = 'Claude Code\n❯ \n'
             with pytest.raises(VerbError): await h.controller.send(msg)
             assert h.tmux.keys == [] and h.tmux.pastes == []
         finally:
@@ -167,94 +155,12 @@ def test_denial_and_uncertain_native_ownership_never_dispatch(invalid):
     asyncio.run(run())
 
 
-def test_codex_exact_abort_then_native_intake_then_continue_uses_real_send_dedupe(tmp_path):
-    async def run():
-        (tmp_path/'negative').mkdir()
-        (tmp_path/'positive').mkdir()
-        h = await setup(str(tmp_path/'negative'/'sessions.db'))
-        try:
-            await h.controller.send(message())
-            await signal(h, 'turn_aborted', turn='wrong')
-            await settle(h); assert h.tmux.pastes == []
-            await signal(h, 'turn_aborted', reason='other')
-            await settle(h); assert h.tmux.pastes == []
-            # Distinct stable native identity for the causal abort after the controls.
-            # The wrong-reason event above occupies the same native turn slot;
-            # use a new valid turn/operation for independent positive acceptance.
-        finally:
-            await finish(h)
-        h = await setup(str(tmp_path/'positive'/'sessions.db'))
-        try:
-            await h.controller.send(message())
-            abort = await signal(h, 'turn_aborted')
-            await settle(h); assert h.tmux.pastes == []
-            await intake(h)
-            h.tmux.screen = 'OpenAI Codex\n› \n  gpt-6-test high'
-            await settle(h)
-            assert h.tmux.pastes == ['continue']
-            records = await h.store.submit(lambda c: [json.loads(r[0]) for r in c.execute("SELECT v FROM kv WHERE k LIKE 'queued-send-now.operation.%'")])
-            op = records[0]
-            assert op['state'] == 'continue_pending_proof'
-            # Simulate lost continuation ACK and a daemon restart. Exact-ID
-            # replay traverses real Comms and never emits a second native input.
-            await h.controller.close()
-            h.controller = QueuedSendNow(h.store, h.sessions, h.comms, h.tmux,
-                source_snapshot=qualified_source, owner='owner-2', verify_executable=lambda row: asyncio.sleep(0, result=True))
-            h.controller.request_tick = lambda: None
-            h.comms.queued_send_now = h.controller
-            await h.controller._record(op['key'], update={'state': 'continue_claimed'})
-            h.now += 61
-            await settle(h)
-            assert h.tmux.pastes == ['continue']
-            await intake(h, op['continue_request_id'])
-            await settle(h)
-            saved, _ = await h.controller._record(op['key'])
-            assert saved['state'] == 'completed'
-            await h.append(abort); await settle(h)
-            assert h.tmux.pastes == ['continue']
-            assert len(h.tmux.keys) == 1
-        finally:
-            await finish(h)
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('uncertain_key', [False, True])
-def test_stop_or_generation_replacement_cancels_before_continuation(uncertain_key):
-    async def run():
-        for replace in (False, True):
-            h = await setup()
-            try:
-                await h.controller.send(message())
-                if uncertain_key:
-                    key = h.controller.operation_key(SID, GEN, 'selected')
-                    await h.controller._record(key, update={'state': 'indeterminate', 'reason': 'key_dispatch_uncertain'})
-                await signal(h, 'turn_aborted'); await intake(h)
-                if replace: await h.store.update_session('fixture', 'v2-capacity', status='closed')
-                else:
-                    async with h.sessions._lifecycle_lock('fixture', 'v2-capacity'), h.comms._pane_input_lock(SID):
-                        await h.controller.cancel_locked(SID, GEN)
-                await settle(h)
-                assert h.tmux.pastes == []
-            finally:
-                await finish(h)
-    asyncio.run(run())
-
-
-def test_normalized_signal_is_typed_and_user_text_never_arms_resume():
-    e = normalized({'type': 'turn_aborted', 'turn_id': 'turn', 'reason': 'interrupted'}, 1)
-    e['daemon_seq'] = 1
-    assert native_turn_signal(e)['turn_id'] == 'turn'
-    assert e['text'] == ''
-    for change in [{'kind': 'USER'}, {'provider': 'claude'}, {'raw': {'subtype': 'provider-turn-control'}}]:
-        assert native_turn_signal({**e, **change}) is None
-
-
 def test_receipt_from_previous_generation_cannot_control_reused_same_second_name():
     async def run():
         h = await setup()
         try:
             old = await h.store.fetch_session('fixture', 'v2-capacity')
-            await h.store.open_session('fixture', 'v2-capacity', provider='codex',
+            await h.store.open_session('fixture', 'v2-capacity', provider='claude',
                 pane_pid='8123', pane_status='pane_alive', bootstrap_state='ready',
                 session_generation='replacement', created_at=old['created_at'], account_binding=old['account_binding'])
             await h.sessions.refresh()
@@ -281,24 +187,7 @@ def test_native_dim_queue_placeholder_is_not_typed_identical_text():
     assert not claude_queue_composer_empty('❯\nunknown native footer')
 
 
-def test_shutdown_and_delayed_pre_dispatch_native_abort_cannot_resume():
-    async def run():
-        h = await setup()
-        try:
-            await h.controller.send(message())
-            e = normalized({'type': 'turn_aborted', 'turn_id': 'native-turn', 'reason': 'interrupted'}, h.now)
-            e['raw']['ordinal'] = 0  # older source record delivered late
-            await h.append(e); await intake(h)
-            await settle(h); assert h.tmux.pastes == []
-            await h.controller.close()
-            await h.controller.tick()
-            assert h.tmux.pastes == []
-        finally:
-            await finish(h)
-    asyncio.run(run())
-
-
-def test_native_intake_ahead_of_ingest_never_dispatches_a_late_escape():
+def test_native_intake_ahead_of_ingest_never_dispatches_a_late_shortcut():
     async def run():
         h = await setup()
         try:
@@ -314,133 +203,21 @@ def test_native_intake_ahead_of_ingest_never_dispatches_a_late_escape():
     asyncio.run(run())
 
 
-def test_uncertain_key_crash_reconciles_native_abort_without_repeating_the_key():
+def test_codex_generation_close_cannot_enter_during_queued_input():
     async def run():
-        h = await setup()
-        try:
-            original = h.tmux.run
-            async def lost_ack(*args, **kwargs):
-                await original(*args, **kwargs)
-                raise RuntimeError('synthetic uncertainty after possible key')
-            h.tmux.run = lost_ack
-            with pytest.raises(RuntimeError): await h.controller.send(message())
-            assert len(h.tmux.keys) == 1
-            reply = await h.controller.send(message())
-            assert reply['error_code'] == 'queued_send_now_indeterminate'
-            await h.controller.close()
-            h.controller = QueuedSendNow(h.store, h.sessions, h.comms, h.tmux,
-                source_snapshot=qualified_source, owner='after-crash', verify_executable=lambda row: asyncio.sleep(0, result=True))
-            h.controller.request_tick = lambda: None
-            h.comms.queued_send_now = h.controller
-            await settle(h); assert h.tmux.pastes == []
-            await signal(h, 'turn_aborted'); await intake(h)
-            h.tmux.run = original
-            h.tmux.screen = 'OpenAI Codex\n› \n  gpt-6-test high'
-            await settle(h); await settle(h)
-            assert h.tmux.pastes == ['continue']
-            assert len(h.tmux.keys) == 1
-        finally:
-            await finish(h)
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('recovery', ['retry', 'restart', 'stop'])
-def test_transient_continue_validation_retries_same_id_only_on_bounded_cadence(recovery):
-    async def run():
-        h = await setup()
-        try:
-            h.controller.clock = lambda: h.now
-            await h.controller.send(message())
-            await signal(h, 'turn_aborted'); await intake(h)
-            h.tmux.screen = 'OpenAI Codex\n› \n  gpt-6-test high'
-            calls = 0
-            async def transient(row):
-                nonlocal calls
-                calls += 1
-                return None if calls == 1 else await qualified_source(row)
-            h.controller.source_snapshot = transient
-            await settle(h)
-            key = h.controller.operation_key(SID, GEN, 'selected')
-            operation, _ = await h.controller._record(key)
-            request = operation['continue_request_id']
-            assert operation['state'] == 'continue_retry_wait'
-            assert h.tmux.pastes == []
-            for _ in range(3): await settle(h)
-            assert calls == 1  # events cannot turn a transient refusal into a tight loop
-            if recovery == 'stop':
-                async with h.sessions._lifecycle_lock('fixture', 'v2-capacity'), h.comms._pane_input_lock(SID):
-                    await h.controller.cancel_locked(SID, GEN)
-                h.now += 61; await settle(h)
-                operation, _ = await h.controller._record(key)
-                assert operation['state'] == 'cancelled' and h.tmux.pastes == []
-                return
-            if recovery == 'restart':
-                await h.controller.close()
-                h.controller = QueuedSendNow(h.store, h.sessions, h.comms, h.tmux,
-                    source_snapshot=qualified_source, owner='retry-restart', clock=lambda: h.now,
-                    verify_executable=lambda row: asyncio.sleep(0, result=True))
-                h.controller.request_tick = lambda: None
-                h.comms.queued_send_now = h.controller
-            h.now += 61
-            await settle(h)
-            operation, _ = await h.controller._record(key)
-            assert operation['continue_request_id'] == request
-            assert operation['state'] == 'continue_pending_proof'
-            assert h.tmux.pastes == ['continue']
-            assert len(h.tmux.keys) == 1
-            await settle(h)
-            assert h.tmux.pastes == ['continue']
-        finally:
-            await finish(h)
-    asyncio.run(run())
-
-
-def test_terminal_continuation_uncertainty_is_logged(caplog):
-    async def run():
-        h = await setup()
-        try:
-            await h.controller.send(message())
-            await signal(h, 'turn_aborted'); await intake(h)
-            async def refused(_msg):
-                return {'delivery': 'not_landed', 'reason': 'unsafe_native_state'}
-            h.comms.send = refused
-            await settle(h)
-            operation, _ = await h.controller._record(h.controller.operation_key(SID, GEN, 'selected'))
-            assert operation['state'] == 'indeterminate'
-            assert operation['reason'] == 'continue_not_landed'
-            assert 'continuation indeterminate' in caplog.text
-            assert 'unsafe_native_state' in caplog.text
-            assert h.tmux.pastes == []
-        finally:
-            await finish(h)
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('mode', ['binding', 'continuation'])
-def test_codex_generation_close_cannot_enter_during_queued_input(mode):
-    async def run():
-        h = await setup()
+        h = await setup(provider='codex', account=RETIRED_CODEX_PIN)
         at_paste, release_paste, close_attempted, close_entered = (asyncio.Event() for _ in range(4))
         send_task = close_task = None
         try:
-            if mode == 'continuation':
-                await h.controller.send(message())
-                await signal(h, 'turn_aborted'); await intake(h)
-                h.tmux.screen = 'OpenAI Codex\n› \n  gpt-6-test high'
-            else:
-                h.tmux.screen = 'OpenAI Codex\n• Messages to be submitted after next tool call\n  new queued operator\n› \n  gpt-6-test high'
+            h.tmux.screen = 'OpenAI Codex\n• Messages to be submitted after next tool call\n  new queued operator\n› \n  gpt-6-test high'
             paste = h.tmux.paste
             async def blocked_paste(name, text):
                 at_paste.set()
                 await release_paste.wait()
                 return await paste(name, text)
             h.tmux.paste = blocked_paste
-            if mode == 'continuation':
-                await h.controller.tick()
-                send_task = next(iter(h.controller.jobs.values()))
-            else:
-                send_task = asyncio.create_task(h.comms.send({'host': 'fixture', 'session_name': 'v2-capacity',
-                    'text': 'new queued operator', 'request_id': 'binding-send', '_auth_context': AUTH}))
+            send_task = asyncio.create_task(h.comms.send({'host': 'fixture', 'session_name': 'v2-capacity',
+                'text': 'new queued operator', 'request_id': 'binding-send', '_auth_context': AUTH}))
             await asyncio.wait_for(at_paste.wait(), 2)
             async def close_generation():
                 close_attempted.set()
@@ -459,4 +236,42 @@ def test_codex_generation_close_cannot_enter_during_queued_input(mode):
             release_paste.set()
             await asyncio.gather(*(t for t in [send_task, close_task] if t is not None), return_exceptions=True)
             await finish(h)
+    asyncio.run(run())
+
+
+def test_retired_codex_control_leaves_ordinary_queued_delivery_intact(tmp_path):
+    async def run():
+        h = await setup(str(tmp_path / 'sessions.db'), provider='codex', account=RETIRED_CODEX_PIN)
+        try:
+            key = h.controller.operation_key(SID, GEN, 'selected')
+            finished_key = h.controller.operation_key(SID, GEN, 'finished')
+            finished = {'state': 'completed', 'route': 'codex-continue', 'reason': 'confirmed'}
+            await h.controller._record(finished_key, create=finished)
+            before = await h.store.get_send_receipt(SID, 'selected')
+            with pytest.raises(VerbError) as rejected:
+                await h.controller.send(message())
+            assert rejected.value.code == 'queued_send_now_unsupported'
+            await h.controller.tick()
+            operation, _ = await h.controller._record(key)
+            assert operation['state'] == 'cancelled'
+            assert (await h.controller._record(finished_key))[0] == finished
+            assert await h.store.get_send_receipt(SID, 'selected') == before
+
+            body = 'ordinary queued input'
+            h.tmux.screen = (
+                'OpenAI Codex\n• Messages to be submitted after next tool call\n'
+                f'  {body}\n› \n  gpt-6-test high'
+            )
+            result = await h.comms.send({
+                'host': 'fixture', 'session_name': 'v2-capacity',
+                'text': body, 'request_id': 'ordinary-codex-send', '_auth_context': AUTH,
+            })
+            assert result['delivery'] == 'landed' and result['provider_queued']
+            assert h.tmux.pastes == [body]
+            assert h.tmux.keys == []
+            new_key = h.controller.operation_key(SID, GEN, 'ordinary-codex-send')
+            assert (await h.controller._record(new_key))[0] is None
+        finally:
+            await finish(h)
+
     asyncio.run(run())

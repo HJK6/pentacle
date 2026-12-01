@@ -10,7 +10,6 @@ import inspect
 from pathlib import Path
 
 from claude_jsonl_norm import normalize_claude_jsonl_records
-from codex_rollout_norm import normalize_codex_rollout_records
 from store import _send_wire_digest
 
 
@@ -72,34 +71,6 @@ def probe(expected):
             root = Path(account["transcript_root"]).resolve()
             paths = [p for p in root.glob(f"*/{native}.jsonl")
                      if not p.is_symlink() and p.resolve().is_relative_to(root)]
-        elif provider == "codex":
-            native = anchor.get("native_session_id") or anchor.get("session_id")
-            parents = [line.split() for line in command("ps", "-eo", "pid=,ppid=").splitlines()]
-            pids = {pid}
-            for _ in range(32):
-                grown = pids | {v[0] for v in parents if len(v) == 2 and v[1] in pids}
-                if len(grown) > 256:
-                    return {"ok": False, "reason": "ambiguous_process_tree"}
-                if grown == pids:
-                    break
-                pids = grown
-            else:
-                return {"ok": False, "reason": "ambiguous_process_tree"}
-            files = command("lsof", "-n", "-p", ",".join(sorted(pids)), "-Fpfan")
-            paths, access = set(), None
-            from pathlib import Path
-            root = Path(account["transcript_root"]).resolve()
-            for line in files.splitlines():
-                if line.startswith("f"):
-                    access = None
-                elif line.startswith("a"):
-                    access = line[1:]
-                elif (line.startswith("n") and access in {"w", "u"}
-                      and line.endswith(".jsonl")):
-                    path = Path(line[1:])
-                    if not path.is_symlink() and path.resolve().is_relative_to(root):
-                        paths.add(path)
-            paths = list(paths)
         else:
             return {"ok": False, "reason": "provider_unknown"}
         if len(paths) != 1 or not native:
@@ -122,10 +93,6 @@ def probe(expected):
             head = source.readline(1 << 20)
             if not head.endswith(b"\n"):
                 return {"ok": False, "reason": "native_header_unbounded"}
-            header = json.loads(head)
-            if provider == "codex" and (header.get("type") != "session_meta"
-                    or (header.get("payload") or {}).get("id") != native):
-                return {"ok": False, "reason": "native_session_changed"}
             end = info.st_size
             start = max(0, end - (1 << 20))
             source.seek(start)
@@ -143,20 +110,6 @@ def probe(expected):
             if any(r.get("sessionId") not in (None, native) for r in records):
                 return {"ok": False, "reason": "native_session_changed"}
             events = normalize_claude_jsonl_records(records, host=row["host"], session_name=row["session_name"])
-        else:
-            ordinals = [r.get("ordinal") for r in records]
-            if (not ordinals or any(type(n) is not int or n < 0 for n in ordinals)
-                    or any(a >= b for a, b in zip(ordinals, ordinals[1:]))):
-                return {"ok": False, "reason": "native_ordinal_unproven"}
-            controls = [r["payload"] for r in records if r.get("type") == "event_msg"
-                        and (r.get("payload") or {}).get("type") in {"task_started", "task_complete", "turn_aborted"}]
-            if not controls:
-                return {"ok": False, "reason": "native_turn_unproven"}
-            last = controls[-1]
-            result.update(watermark=ordinals[-1],
-                          active_turn_id=last.get("turn_id") if last["type"] == "task_started" else None)
-            events = normalize_codex_rollout_records(records, host=row["host"],
-                        session_name=row["session_name"], session_id=native)
 
         def incomplete(value):
             if isinstance(value, dict):
@@ -189,19 +142,15 @@ def probe(expected):
         return {"ok": False, "reason": "native_proof_unavailable"}
 
 
-def program(provider):
+def program():
     """Same self-contained Python-command transport as codex_capacity_probe."""
     from store import _send_wire_digest, _RECEIPT_ANSI_RE
     modules = ["provider_wrappers", "message_envelopes", "claude_jsonl_norm"]
-    if provider == "codex":
-        modules.append("codex_rollout_norm")
     source = "import json,sys,types,hashlib,re\n"
     for name in modules:
         code = Path(__file__).with_name(name + ".py").read_text()
         source += f"m=types.ModuleType({name!r});sys.modules[{name!r}]=m;exec({code!r},m.__dict__)\n"
     source += "from claude_jsonl_norm import normalize_claude_jsonl_records\n"
-    if provider == "codex":
-        source += "from codex_rollout_norm import normalize_codex_rollout_records\n"
     source += f"_RECEIPT_ANSI_RE=re.compile({_RECEIPT_ANSI_RE.pattern!r}, {_RECEIPT_ANSI_RE.flags})\n"
     source += inspect.getsource(_send_wire_digest) + "\n" + inspect.getsource(probe)
     return source + "\nprint(json.dumps(probe(json.loads(sys.argv[1]))))\n"

@@ -8,7 +8,7 @@ import pytest
 
 from queued_send_now import PREFIX
 from store import FeatureReadTimeout
-from test_queued_send_now import GEN, SID, finish, intake, message, setup, signal
+from test_queued_send_now import GEN, SID, finish, intake, setup
 
 HELD = {}
 
@@ -61,12 +61,12 @@ async def rows(h):
 
 
 async def armed(h):
-    """A codex Send now waiting on its interrupt, with the abort and the intake ingested."""
-    await h.controller.send(message())
-    await signal(h, 'turn_aborted')
+    """A Claude shortcut whose acknowledgement was lost before native intake."""
+    key = h.controller.operation_key(SID, GEN, 'selected')
+    await h.controller._record(key, update={'state': 'indeterminate', 'route': 'claude-native',
+                                            'reason': 'key_dispatch_uncertain'})
     await intake(h)
-    h.tmux.screen = 'OpenAI Codex\n› \n  gpt-6-test high'
-    return h.controller.operation_key(SID, GEN, 'selected')
+    return key
 
 
 def test_wakes_with_nothing_runnable_make_no_writer_submit(tmp_path):
@@ -81,7 +81,7 @@ def test_wakes_with_nothing_runnable_make_no_writer_submit(tmp_path):
                     if len(log['reads']) + log['writer'].count('pending') == n:
                         break
                     await asyncio.sleep(0.01)
-            assert log['writer'] == []
+            assert log['writer'] == ['retire_codex']
             assert log['reads'] == ['pending'] * 5
         finally:
             await finish(h)
@@ -93,13 +93,13 @@ def test_wakes_with_nothing_runnable_make_no_writer_submit(tmp_path):
 def test_a_send_committed_while_the_scan_is_in_flight_is_seen_by_the_next_tick(tmp_path, path):
     async def run():
         h = await setup(str(tmp_path / 'sessions.db'))
-        if path == 'commit_wake':
-            del h.controller.request_tick  # send() wakes the observer as in production
+        del h.controller.request_tick
         sent = asyncio.Event()
 
         async def send_now():
             # The chat path runs in its own task and takes the seat fences, never tick_lock.
-            await asyncio.create_task(h.controller.send(message()))
+            await asyncio.create_task(armed(h))
+            h.controller.request_tick()
             sent.set()
 
         log = record_store(h, in_flight=send_now)
@@ -117,7 +117,7 @@ def test_a_send_committed_while_the_scan_is_in_flight_is_seen_by_the_next_tick(t
                         break
                     await asyncio.sleep(0.01)
             assert log['reads'][:2] == ['pending', 'pending']
-            assert [(op['key'], op['state']) for op in log['results'][1]] == [(key, 'wait_interrupt')]
+            assert [(op['key'], op['state']) for op in log['results'][1]] == [(key, 'indeterminate')]
             assert 'pending' not in log['writer']
         finally:
             await finish(h)
@@ -132,25 +132,22 @@ def test_a_stale_candidate_is_refused_by_the_locked_writer_reread(tmp_path, stal
         try:
             key = await armed(h)
             current, _ = await h.controller._record(key)
-            candidate = {**current, 'state': 'continue_claimed', 'continue_request_id': 'send-now-continue-stale'}
+            candidate = dict(current)
             if stale == 'completed':
                 await h.controller._record(key, update={'state': 'completed'})
             elif stale == 'claim_in_flight':
                 await h.controller._record(key, update={'state': 'dispatch_claimed', 'owner': h.controller.owner})
             else:
-                await h.controller._record(key, update={'state': 'continue_claimed', 'continue_request_id': 'send-now-continue-stale'})
                 old = await h.store.fetch_session('fixture', 'v2-capacity')
-                await h.store.open_session('fixture', 'v2-capacity', provider='codex', pane_pid='8123',
+                await h.store.open_session('fixture', 'v2-capacity', provider='claude', pane_pid='8123',
                     pane_status='pane_alive', bootstrap_state='ready', session_generation='replacement',
                     created_at=old['created_at'], account_binding=old['account_binding'])
                 await h.sessions.refresh()
             keys = list(h.tmux.keys)
             log = record_store(h, answer=lambda fn: [candidate])
             await h.controller.tick()
-            if h.controller.jobs:
-                await asyncio.gather(*list(h.controller.jobs.values()))
             assert log['reads'] == ['pending']
-            assert h.tmux.pastes == [] and h.tmux.keys == keys and h.controller.jobs == {}
+            assert h.tmux.pastes == [] and h.tmux.keys == keys
             saved, _ = await h.controller._record(key)
             assert saved['state'] == {'completed': 'completed', 'claim_in_flight': 'dispatch_claimed',
                                       'generation_moved': 'cancelled'}[stale]
@@ -179,19 +176,17 @@ def test_a_runnable_job_makes_the_same_writer_transaction_and_rows(tmp_path):
                 if mode == 'writer':
                     # The scan as it ran before the move, on the writer.
                     h.store.read_feature = h.store.submit
-                # The job task first runs after tick returns, so this is the tick's own step.
                 await h.controller.tick()
                 step = list(log['writer'])
-                await asyncio.gather(*list(h.controller.jobs.values()))
                 outcomes.append((step, h.tmux.pastes, [(k, {f: v for f, v in json.loads(v).items() if f != 'created_at'})
                                                        for k, v in await rows(h)]))
             finally:
                 await finish(h)
         (step, pastes, saved), (base_step, base_pastes, base_saved) = outcomes
-        assert step == RUNNABLE_WRITER_STEP
-        assert base_step == ['pending', *RUNNABLE_WRITER_STEP]
-        assert pastes == base_pastes == ['continue']
-        assert saved == base_saved and saved[0][1]['state'] == 'continue_pending_proof'
+        assert step == ['retire_codex', *RUNNABLE_WRITER_STEP]
+        assert base_step == ['retire_codex', 'pending', *RUNNABLE_WRITER_STEP]
+        assert pastes == base_pastes == []
+        assert saved == base_saved and saved[0][1]['state'] == 'completed'
 
     asyncio.run(run())
 
@@ -209,13 +204,12 @@ def test_a_reader_failure_fails_the_tick_moves_no_job_and_retries(tmp_path, erro
                 await h.controller.tick()
             assert log['reads'] == ['pending'] and log['writer'] == []
             assert h.controller.may_have_work and h.controller.next_scan_at == h.now
-            assert await rows(h) == before and h.tmux.pastes == [] and h.controller.jobs == {}
+            assert await rows(h) == before and h.tmux.pastes == []
             log = record_store(h)
             await h.controller.tick()  # the retry, at the same clock
-            await asyncio.gather(*list(h.controller.jobs.values()))
             assert log['reads'] == ['pending']
             saved, _ = await h.controller._record(key)
-            assert saved['state'] == 'continue_pending_proof' and h.tmux.pastes == ['continue']
+            assert saved['state'] == 'completed' and h.tmux.pastes == []
         finally:
             await finish(h)
 
@@ -231,9 +225,6 @@ def test_no_chat_lock_is_held_when_the_scan_is_awaited(tmp_path, monkeypatch):
         log = record_store(h)
         try:
             key = await armed(h)
-            await h.controller.tick()
-            await asyncio.gather(*list(h.controller.jobs.values()))
-            await intake(h, (await h.controller._record(key))[0]['continue_request_id'])
             del h.controller.request_tick
             h.controller.start()
             h.controller.commit_wake.wake()
@@ -242,7 +233,7 @@ def test_no_chat_lock_is_held_when_the_scan_is_awaited(tmp_path, monkeypatch):
                     break
                 await asyncio.sleep(0.01)
             assert (await h.controller._record(key))[0]['state'] == 'completed'
-            assert len(log['reads']) >= 2 and all(log['tick_lock']) and 'pending' not in log['writer']
+            assert log['reads'] and all(log['tick_lock']) and 'pending' not in log['writer']
             # The recorder sees a chat lock: the same scan under the seat lifecycle lock is refused.
             h.controller.may_have_work = True
             async with h.sessions._lifecycle_lock('fixture', 'v2-capacity'):

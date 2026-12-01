@@ -1,7 +1,6 @@
-"""Receipt-bound operator Send now; native shortcut or one interrupted-turn resume.
+"""Receipt-bound operator Send now through the Claude native shortcut.
 
-Control state uses the existing durable kv store. Original send receipts are
-immutable, and continuation input uses Comms' permanent request-ID dedupe.
+Control state uses the existing durable kv store. Original send receipts are immutable.
 """
 from __future__ import annotations
 
@@ -9,7 +8,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 import uuid
@@ -24,11 +22,9 @@ from store import QUEUED_SEND_NOW_RUNNABLE
 log = logging.getLogger("chat_streamd_v2.queued_send_now")
 
 PREFIX = "queued-send-now.operation."
-CONTINUE_RETRY_DELAY_S = 5.0
 IDLE_SCAN_INTERVAL_S = 30.0
 PINS = {
     "claude": ("2.1.312 (Claude Code)", "6b5ec691195e551b02c41df9f7d723f4ea61eaa03c2df90acefe3736f1aeb620"),
-    "codex": ("codex-cli 0.160.0", "112fae7a5a1223e673c8a1791d32338f37df8b527ff1159bb8adac6c4dbf1b4b"),
 }
 TERMINAL = {"completed", "cancelled", "indeterminate"}
 
@@ -36,6 +32,8 @@ TERMINAL = {"completed", "cancelled", "indeterminate"}
 def route_for(row, local_host, peers=None):
     binding = row.get("account_binding") or {}
     provider = row.get("provider")
+    if provider != "claude":
+        return None
     remote = row.get("host") != local_host
     if remote:
         machine = (peers or {}).get(row.get("host"))
@@ -51,26 +49,7 @@ def route_for(row, local_host, peers=None):
             or (remote and (binding.get("host") != row.get("host")
                             or binding.get("provider") != provider))):
         return None
-    return {"claude": "claude-native", "codex": "codex-continue"}.get(provider)
-
-
-def native_turn_signal(event):
-    raw = event.get("raw") or {}
-    terminal_error = (event.get("kind") == "ERROR" and raw.get("subtype") == "provider-turn-error"
-        and raw.get("codex_payload_type") == "task_complete")
-    state = "task_complete" if terminal_error else raw.get("native_turn_state")
-    control = event.get("kind") == "SYSTEM" and raw.get("subtype") == "provider-turn-control"
-    if (not (control or terminal_error) or event.get("provider") != "codex"
-            or raw.get("source") != "structured" or raw.get("transport") != "codex-rollout"
-            or raw.get("codex_record_type") != "event_msg"
-            or raw.get("codex_payload_type") != state
-            or state not in {"task_started", "task_complete", "turn_aborted"}
-            or not raw.get("turn_id") or not raw.get("source_session_identity")):
-        return None
-    return {"state": state, "turn_id": raw["turn_id"],
-            "source_session_id": raw["source_session_identity"],
-            "reason": raw.get("interrupt_reason"), "event_id": event["daemon_seq"],
-            "source_ordinal": raw.get("ordinal")}
+    return "claude-native"
 
 
 def claude_queue_composer_empty(styled_pane):
@@ -145,7 +124,6 @@ class QueuedSendNow:
         self.clock = clock or time.time
         self.verify_executable = verify_executable or self._verify_executable
         self.source_snapshot = source_snapshot or self._source_snapshot
-        self.jobs = {}
         self.reconcile_task = None
         # The reconciler already owns boot and idle recovery for this feature.
         self.commit_wake = CommitWake(boot=False)
@@ -172,7 +150,7 @@ class QueuedSendNow:
         expected = {key: row.get(key) for key in fields}
         try:
             rc, output = await self.comms.hosts.run_command(row["host"], "python3", "-c",
-                program(row["provider"]), json.dumps(expected), timeout=12.0)
+                program(), json.dumps(expected), timeout=12.0)
             if rc or len(output) > 262144:
                 return None
             result = json.loads(output)
@@ -195,65 +173,12 @@ class QueuedSendNow:
     async def _source_snapshot(self, row):
         if row["host"] != self.sessions.local_host:
             return await self._remote_snapshot(row)
-        # Reuse the installed ingress proof: exact pane PID/start/executable,
-        # and for Codex its unique writable launch-bound native descriptor.
-        from ingest import Ingest, _open_writable_transcripts
+        from ingest import Ingest
         async def discard(_frame): pass
-        async def observe():
-            observer = Ingest(self.store, self.sessions, self.tmux, discard,
-                local_host=self.sessions.local_host, recent_limit=500)
-            root = await observer._provider_root(row, row["session_name"])
-            if root is None: return None
-            if row["provider"] != "codex": return {"pane_identity": list(root)}
-            transcript = (row.get("observer_binding") or {}).get("transcript") or {}
-            paths = await _open_writable_transcripts(root[0], row.get("account_binding"))
-            if (len(paths) != 1 or paths[0][0] != transcript.get("path")
-                    or list(paths[0][1]) != transcript.get("file_id")):
-                return None
-            def read_prefix():
-                fd = os.open(paths[0][0], os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(fd, "rb") as source:
-                    info = os.fstat(source.fileno())
-                    if (info.st_dev, info.st_ino) != paths[0][1]: return None
-                    header = json.loads(source.readline(1 << 20))
-                    if (header.get("type") != "session_meta" or
-                            (header.get("payload") or {}).get("id") != transcript.get("session_id")):
-                        return None
-                    end = info.st_size
-                    start = max(0, end - (1 << 20))
-                    source.seek(start)
-                    if start: source.readline()  # discard one partial boundary record
-                    data = source.read(end - source.tell())
-                    if not data.endswith(b"\n"): return None
-                    records = [json.loads(line) for line in data.splitlines() if line.strip()]
-                    ordinals = [r.get("ordinal") for r in records]
-                    if (not ordinals or any(type(n) is not int or n < 0 for n in ordinals)
-                            or any(a >= b for a, b in zip(ordinals, ordinals[1:]))): return None
-                    controls = [r["payload"] for r in records if r.get("type") == "event_msg"
-                        and (r.get("payload") or {}).get("type") in {"task_started", "task_complete", "turn_aborted"}]
-                    if not controls: return None
-                    from codex_rollout_norm import normalize_codex_rollout_record
-                    from store import _send_wire_digest
-                    def incomplete(value):
-                        if isinstance(value, dict):
-                            retained = value.get("retained_source")
-                            return (isinstance(retained, dict) and retained.get("complete") is False) or any(incomplete(v) for v in value.values())
-                        return isinstance(value, list) and any(incomplete(v) for v in value)
-                    candidates = []
-                    for record in records:
-                        for event in normalize_codex_rollout_record(record, host=row["host"],
-                                session_name=row["session_name"], session_id=transcript["session_id"]):
-                            if event["kind"] in {"USER", "TELL"}:
-                                candidates.append({"wire_digest": None if incomplete(record) else _send_wire_digest(event["text"]),
-                                    "timestamp": record.get("timestamp")})
-                    last = controls[-1]
-                    return {"input_candidates": candidates, "source_session_id": transcript["session_id"], "file_id": list(paths[0][1]),
-                        "watermark": ordinals[-1],
-                        "active_turn_id": last.get("turn_id") if last["type"] == "task_started" else None}
-            try: return await asyncio.to_thread(read_prefix)
-            except (OSError, ValueError, TypeError, KeyError): return None
-        try: return await asyncio.wait_for(observe(), timeout=4.0)
-        except (asyncio.TimeoutError, OSError): return None
+        observer = Ingest(self.store, self.sessions, self.tmux, discard,
+            local_host=self.sessions.local_host, recent_limit=500)
+        root = await observer._provider_root(row, row["session_name"])
+        return {"pane_identity": list(root)} if root is not None else None
 
     async def _record(self, key, create=None, *, expected=None, update=None):
         def operation(conn):
@@ -288,14 +213,6 @@ class QueuedSendNow:
     def _intake(events, original_request_id):
         return next((e for e in events if e.get("kind") in {"USER", "TELL"}
                      and e.get("client_origin") is not True and e.get("request_id") == original_request_id), None)
-
-    @staticmethod
-    def _active_turn(events):
-        signals = [signal for event in events if (signal := native_turn_signal(event))]
-        terminal = {(s["source_session_id"], s["turn_id"]) for s in signals if s["state"] != "task_started"}
-        active = {(s["source_session_id"], s["turn_id"]): s for s in signals
-                  if s["state"] == "task_started" and (s["source_session_id"], s["turn_id"]) not in terminal}
-        return next(iter(active.values())) if len(active) == 1 else None
 
     @staticmethod
     def _reply(msg, operation=None, *, reason=None):
@@ -368,15 +285,14 @@ class QueuedSendNow:
             if not str(receipt.get("reason") or "").endswith("provider_queued"):
                 raise VerbError("queued_send_now_pending", "Selected native intake is not confirmed")
             pane = await tmux.capture(name)
-            composer_empty = route != "claude-native" or claude_composer_empty(pane)
-            if route == "claude-native" and not composer_empty:
+            composer_empty = claude_composer_empty(pane)
+            if not composer_empty:
                 rc, styled = await tmux.run("capture-pane", "-p", "-e", "-t", f"={name}:")
                 composer_empty = rc == 0 and claude_queue_composer_empty(styled)
                 pane = re.sub(r"\x1b\[[0-9;]*m", "", styled) if rc == 0 else ""
             if (not prompt_in_native_queue(pane, receipt.get("display_text") or "", row["provider"])
                     or not composer_empty):
                 raise VerbError("queued_send_now_pending", "Native queue ownership or empty draft is not confirmed")
-            active = self._active_turn(events) if route == "codex-continue" else None
             source = await self.source_snapshot(row)
             if not source:
                 raise VerbError("queued_send_now_source_unproven", "Native pane identity is not confirmed")
@@ -386,24 +302,15 @@ class QueuedSendNow:
             # normal authoritative reconciliation resolves it.
             if possible_native_intake(receipt, source.get("input_candidates", [])):
                 raise VerbError("queued_send_now_pending", "Native intake is ahead of reconciliation")
-            if route == "codex-continue" and (not active or active["turn_id"] != source.get("active_turn_id")
-                    or active["source_session_id"] != source.get("source_session_id")):
-                raise VerbError("queued_send_now_turn_unproven", "Active native turn is not confirmed")
             operation = {"key": key, "stream_id": sid, "generation": generation,
                          "original_request_id": request, "optimistic_id": optimistic,
                          "receipt_id": receipt["receipt_id"], "route": route, "owner": self.owner,
                          "provider": row["provider"], "executable_sha256": row["account_binding"]["executable_sha256"],
-                         "native_turn_id": (active or {}).get("turn_id"),
-                         "source_session_id": (active or {}).get("source_session_id"),
                          "source_file_id": source.get("file_id"), "source_watermark": source.get("watermark"),
                          "native_executable_sha256": source.get("native_executable_sha256"),
                          "native_executable_file_id": source.get("native_executable_file_id"),
                          "watermark": max((e["daemon_seq"] for e in events), default=0),
                          "state": "dispatch_claimed", "created_at": time.time()}
-            from account_pool_control import operator
-            if operator(auth):
-                operation['operator_provenance']={k:auth.get(k) for k in (
-                    'operator_authenticated','operator_principal','credential_id','operator_authority_source')}
             operation, claimed = await self._record(key, expected={"queued"}, update=operation)
             if not claimed:
                 return self._reply(msg, operation, reason="operation_replay")
@@ -414,7 +321,7 @@ class QueuedSendNow:
                                    update={"state": "cancelled", "reason": "binding_changed"})
                 raise VerbError("stale_session_generation", "Selected source binding changed")
             try:
-                keys = ("C-x", "C-s") if route == "claude-native" else ("Escape",)
+                keys = ("C-x", "C-s")
                 if account_runtime is not None:
                     try:
                         async with account_runtime.input_guard(row,message={'_auth_context':auth,'request_id':request},claim=True):
@@ -433,7 +340,7 @@ class QueuedSendNow:
             except BaseException:
                 await self._record(key, expected={"dispatch_claimed"}, update={"state": "indeterminate", "reason": "key_dispatch_uncertain"})
                 raise
-            operation, _ = await self._record(key, expected={"dispatch_claimed"}, update={"state": "completed" if route == "claude-native" else "wait_interrupt"})
+            operation, _ = await self._record(key, expected={"dispatch_claimed"}, update={"state": "completed"})
             self.request_tick()
             return self._reply(msg, operation)
 
@@ -446,49 +353,6 @@ class QueuedSendNow:
                         value.update(state="cancelled", reason="explicit_stop")
                         conn.execute("UPDATE kv SET v=? WHERE k=?", (json.dumps(value), row[0]))
         await self.store.submit(operation)
-
-    async def validate_continue_locked(self, key, sid, generation, request_id):
-        operation, _ = await self._record(key)
-        host, name = self.sessions.split(sid)
-        row = await self.store.fetch_session(host, name) or {}
-        qualified = route_for(row, self.sessions.local_host,
-            getattr(getattr(self.comms, "hosts", None), "peers", None)) == "codex-continue" and await self.verify_executable(row)
-        source = await self.source_snapshot(row) if qualified else None
-        source_matches = bool(source and operation and source.get("source_session_id") == operation.get("source_session_id")
-            and source.get("file_id") == operation.get("source_file_id"))
-        return bool(qualified and source_matches and row.get("status") == "open" and row.get("session_generation") == generation
-                    and operation and operation["state"] == "continue_claimed"
-                    and operation["stream_id"] == sid and operation["generation"] == generation
-                    and operation.get("continue_request_id") == request_id)
-
-    async def _continue(self, operation):
-        key, sid = operation["key"], operation["stream_id"]
-        host, name = self.sessions.split(sid)
-        try:
-            result = await self.comms.send({"host": host, "session_name": name,
-                "text": "continue", "request_id": operation["continue_request_id"],
-                "_queued_send_now_operation": key,
-                "_auth_context": {"service_authenticated": True, "service_actor": "daemon:send-now",
-                                  **(operation.get('operator_provenance') or {})}})
-            if result.get("delivery") != "not_landed":
-                update = {"state": "continue_pending_proof", "reason": None}
-            elif result.get("reason") == "queued_continue_cancelled":
-                # Comms refused before native input. Preserve the durable ID and
-                # retry validation on the bounded cadence, never on every event.
-                update = {"state": "continue_retry_wait", "reason": "continue_validation_pending",
-                          "next_retry_at": self.clock() + CONTINUE_RETRY_DELAY_S}
-            else:
-                update = {"state": "indeterminate", "reason": "continue_not_landed"}
-            _saved, changed = await self._record(key, expected={"continue_claimed"}, update=update)
-            if changed and update["state"] == "indeterminate":
-                log.error("queued Send now continuation indeterminate stream=%s operation=%s reason=%s",
-                          sid, key, result.get("reason") or "unknown")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # A claimed/possibly transmitted send remains reconciliable by the
-            # exact same request ID; never rotate it or replay the original.
-            return
 
     def request_tick(self):
         """Coalesce native-event notifications; never block the ingest pump."""
@@ -521,6 +385,23 @@ class QueuedSendNow:
         if not self.may_have_work and now < self.next_scan_at:
             return
 
+        if not self.next_scan_at:
+            def retire_codex(conn):
+                with conn:
+                    conn.execute("""
+                        UPDATE kv SET v=json_set(v,'$.state','cancelled','$.reason','codex_send_now_retired')
+                         WHERE k GLOB 'queued-send-now.operation.*' AND CASE WHEN json_valid(v) THEN
+                           json_extract(v,'$.state') NOT IN ('completed','cancelled')
+                           AND (json_extract(v,'$.route')='codex-continue' OR EXISTS (
+                               SELECT 1 FROM v2_session_generation_history g
+                                WHERE g.host=substr(json_extract(v,'$.stream_id'),1,instr(json_extract(v,'$.stream_id'),':')-1)
+                                  AND g.session_name=substr(json_extract(v,'$.stream_id'),instr(json_extract(v,'$.stream_id'),':')+1)
+                                  AND g.generation=json_extract(v,'$.generation') AND g.provider='codex'
+                           )) END
+                    """)
+            await self.store.submit(retire_codex)
+            self.next_scan_at = now
+
         def pending(conn):
             return [json.loads(row[0]) for row in conn.execute(f"SELECT v FROM kv WHERE {QUEUED_SEND_NOW_RUNNABLE}")]
 
@@ -533,19 +414,13 @@ class QueuedSendNow:
             self.may_have_work = True
             raise
         self.next_scan_at = now + IDLE_SCAN_INTERVAL_S
-        for operation in waiting:
-            if operation["state"] == "continue_retry_wait":
-                self.next_scan_at = min(self.next_scan_at, operation["next_retry_at"])
-            else:
-                self.may_have_work = True
+        self.may_have_work |= bool(waiting)
         start = self.scan_offset % len(waiting) if waiting else 0
         selected = (waiting[start:] + waiting[:start])[:8]
         self.scan_offset = start + len(selected)
         for operation in selected:
             if self.closed: return
             key, sid = operation["key"], operation["stream_id"]
-            if key in self.jobs:
-                continue
             host, name = self.sessions.split(sid)
             async with self.sessions._lifecycle_lock(host, name), self.comms._pane_input_lock(sid):
                 current, _ = await self._record(key)
@@ -558,47 +433,12 @@ class QueuedSendNow:
                 if current["state"] == "dispatch_claimed":
                     if current["owner"] == self.owner: continue
                     current, _ = await self._record(key, update={"state": "indeterminate", "reason": "key_dispatch_crash"})
-                events = await self._events(sid)
-                if current["state"] == "indeterminate" and current["route"] == "claude-native":
-                    if self._intake(events, current["original_request_id"]):
+                if current["state"] == "indeterminate":
+                    if self._intake(await self._events(sid), current["original_request_id"]):
                         await self._record(key, expected={"indeterminate"}, update={"state": "completed", "reason": "native_intake_observed"})
-                    continue
-                if current["state"] in {"wait_interrupt", "indeterminate"}:
-                    abort = next((signal for event in events if (signal := native_turn_signal(event))
-                        and signal["state"] == "turn_aborted" and signal["reason"] == "interrupted"
-                        and signal["turn_id"] == current["native_turn_id"]
-                        and signal["source_session_id"] == current["source_session_id"]
-                        and signal["event_id"] > current["watermark"]
-                        and type(signal["source_ordinal"]) is int
-                        and type(current.get("source_watermark")) is int
-                        and signal["source_ordinal"] > current["source_watermark"]), None)
-                    if not abort or not self._intake(events, current["original_request_id"]):
-                        continue
-                    request_id = "send-now-continue-" + hashlib.sha256(json.dumps([key, abort["event_id"]]).encode()).hexdigest()
-                    current, _ = await self._record(key, expected={"wait_interrupt", "indeterminate"}, update={"state": "continue_claimed", "continue_request_id": request_id, "interrupt_event_id": abort["event_id"]})
-                if current["state"] == "continue_retry_wait":
-                    if self.clock() < current["next_retry_at"]:
-                        continue
-                    current, _ = await self._record(key, expected={"continue_retry_wait"},
-                        update={"state": "continue_claimed", "reason": None})
-                if current["state"] == "continue_pending_proof":
-                    if self._intake(events, current["continue_request_id"]):
-                        await self._record(key, expected={"continue_pending_proof"}, update={"state": "completed"})
-                    continue
-                if current["state"] == "continue_claimed":
-                    task = asyncio.create_task(self._continue(current))
-                    self.jobs[key] = task
-                    def finished(_task, key=key):
-                        self.jobs.pop(key, None)
-                        # Retry an uncertain send only on a later native notification
-                        # or the existing bounded reconciliation cadence.
-                    task.add_done_callback(finished)
 
     async def close(self):
         self.closed = True
-        tasks = list(self.jobs.values())
         if self.reconcile_task is not None:
-            tasks.append(self.reconcile_task)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            self.reconcile_task.cancel()
+            await asyncio.gather(self.reconcile_task, return_exceptions=True)
