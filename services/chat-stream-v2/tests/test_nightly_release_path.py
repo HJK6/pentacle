@@ -122,8 +122,8 @@ def test_soak_result_is_the_nightly_verdict(tmp_path, soak_result):
     receipt_path, = (tmp_path / '.pentacle/soak').glob('*/evidence/receipt.json')
     record = json.loads(receipt_path.read_text())
     assert (record['result'], record['primary_error']) == {'passed': ('PASS', ''), 'timeout': ('BLOCKED', 'terminated_at_bound')}.get(
-        soak_result, ('FAIL', 'soak failed'))
-    assert record['soak']['result'] == ('failed' if soak_result == 'missing_bound' else soak_result)
+        soak_result, ('BLOCKED', 'no soak verdict') if soak_result == 'missing_bound' else ('FAIL', 'soak failed'))
+    assert record['soak']['result'] == ('no_verdict' if soak_result == 'missing_bound' else soak_result)
     assert record['soak']['duration_s'] == (None if soak_result == 'missing_bound' else 12.5)
     assert record['soak']['counts'] == (None if soak_result == 'missing_bound' else
         {'tests': 2, 'failures': 1, 'errors': 0, 'skipped': 0})

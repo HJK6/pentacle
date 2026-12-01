@@ -12,6 +12,7 @@ import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import time as clock
 
 RESERVE_S = 600
@@ -211,12 +212,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--envelope-s", type=int, required=True)
     parser.add_argument("--receipt", required=True)
+    parser.add_argument("--soak-sockets", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if args.envelope_s <= 0 or not command:
         parser.error("positive envelope and command required")
-    return bounded(command, args.envelope_s, args.receipt)
+    if not args.soak_sockets:
+        return bounded(command, args.envelope_s, args.receipt)
+    with tempfile.TemporaryDirectory(prefix="pts-", dir="/tmp") as root:
+        os.environ.update(PENTACLE_SOAK_SOCKET_ROOT=root, PENTACLE_TMUX_BELT=root, TMUX_TMPDIR=root, PENTACLE_FORCE_LIVE_DAEMON="1")
+        os.environ.pop("TMUX", None)
+        try:
+            return bounded(command, args.envelope_s, args.receipt)
+        finally:
+            cleanup_failed = False
+            for path in list(Path(root).rglob("*")):
+                if not path.is_symlink() and path.is_socket():
+                    try:
+                        subprocess.run(["tmux", "-N", "-S", str(path), "kill-server"], check=True, timeout=5)
+                    except (OSError, subprocess.SubprocessError):
+                        cleanup_failed = True
+            if cleanup_failed:
+                parser.exit(70, "owned soak socket cleanup failed\n")
 
 
 if __name__ == "__main__":

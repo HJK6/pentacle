@@ -64,7 +64,7 @@ SERVING=$(git -C "$CHECKOUT" rev-parse HEAD) || exit 70
 git clone --quiet "$(git -C "$CHECKOUT" remote get-url origin)" "$WORK/checkout" &&
   git -C "$WORK/checkout" checkout --quiet --detach "$SERVING" || exit 70
 cd "$WORK/checkout/services/chat-stream-v2" || exit 70
-PYTHONDONTWRITEBYTECODE=1 PENTACLE_FORCE_LIVE_DAEMON=1 $PY $TOOLS/scheduled_admission.py --envelope-s "$soak_bound" --receipt "$RUN/evidence/soak-bound.json" -- \
+PYTHONDONTWRITEBYTECODE=1 $PY $TOOLS/scheduled_admission.py --envelope-s "$soak_bound" --soak-sockets --receipt "$RUN/evidence/soak-bound.json" -- \
   $PY -m pytest tests/soak -m '' -p no:cacheprovider -q --junitxml="$RUN/evidence/soak.xml" > "$RUN/evidence/soak.log" 2>&1
 soak_rc=$?
 # Keep evidence for the newest 14 occurrences, using the existing retention policy.
@@ -90,6 +90,9 @@ record['soak'] = {'result': 'timeout' if soak_bound.get('terminated_at_bound') e
 # The soak run is the nightly verdict; its bound ending it is BLOCKED, not FAIL.
 if record['soak']['result'] == 'timeout':
     record.update(result='BLOCKED', primary_error='terminated_at_bound')
+elif not counts or not counts['tests'] or counts['skipped'] or soak_rc not in (0, 1):
+    record['soak']['result'] = 'no_verdict'
+    record.update(result='BLOCKED', primary_error='no soak verdict')
 else:
     record.update(result='PASS' if soak_rc == 0 else 'FAIL', primary_error='' if soak_rc == 0 else 'soak failed')
 (root / 'receipt.json').write_text(json.dumps(record, indent=2) + '\n')

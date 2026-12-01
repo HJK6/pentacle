@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SERVICE = Path(__file__).resolve().parents[1]
@@ -86,15 +87,23 @@ try:
                "--evidence-dir", str(scratch / "evidence"), "--basetemp", str(scratch / "tmp/gate")]
         if tier == "file":
             path = (repo / selected).resolve()
-            if not path.is_file() or not path.is_relative_to((repo / "services/chat-stream-v2/tests").resolve()):
+            suite = (repo / "services/chat-stream-v2/tests/soak").resolve()
+            full_soak = selected == str(suite.relative_to(repo.resolve())) and path == suite and path.is_dir()
+            if not path.is_relative_to(suite.parent) or not (path.is_file() or full_soak):
                 raise ValueError("invalid test path")
             if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=git_env).strip() != commit.encode():
                 raise ValueError("checkout commit mismatch")
             cmd = [str(Path(venv) / "bin/python"), "-m", "pytest", str(path), "-q", "-p", "no:cacheprovider",
                    "--junitxml", str(scratch / "evidence/file-junit.xml")]
+            limit = 15000 if full_soak else 2400
+            if path.is_relative_to(suite):
+                cmd = [cmd[0], str(runner.with_name("scheduled_admission.py")), "--soak-sockets",
+                       "--envelope-s", str(limit), "--receipt", str(scratch / "evidence/soak-bound.json"),
+                       "--", *cmd, "-m", ""]
+                limit += 60  # Let the bounded runner finish socket cleanup before the outer timeout.
         result = subprocess.run(cmd, cwd=repo / "services/chat-stream-v2" if tier == "file" else repo,
                                 env=closed_env(scratch, Path(venv), tier, tool_bin), capture_output=True,
-                                timeout=900 if tier == "file" else None, umask=0o022)  # same as run_gate.py
+                                timeout=limit if tier == "file" else None, umask=0o022)  # same as run_gate.py
         (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
             for path in (scratch / "evidence").iterdir():
@@ -151,7 +160,7 @@ def main(argv=None):
                               str(args.workers), os.urandom(16).hex(), str(floor), args.path or "", args.tool_bin or ""])
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
                                 input=Path(args.bundle).read_bytes(), capture_output=True,
-                                timeout={"contract": 600, "unit": 18600, "file": 1500, "merge": 11400}[args.tier])
+                                timeout={"contract": 600, "unit": 18600, "file": 15600 if args.path == "services/chat-stream-v2/tests/soak" else 2700, "merge": 11400}[args.tier])
         evidence = {}
         if result.stdout:
             args.evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -167,17 +176,24 @@ def main(argv=None):
                             data = data.replace(name.encode(), b"[redacted]")
                         evidence[item.name] = data
                         (args.evidence_dir / item.name).write_bytes(data)
+        if args.tier == "file" and result.returncode != 73:
+            junit = evidence.get("file-junit.xml")
+            if result.returncode not in (0, 1) or not junit:
+                raise ValueError(result.stderr.decode(errors="replace").strip() or "missing file verdict")
+            if args.path.split("/")[:4] == ["services", "chat-stream-v2", "tests", "soak"]:
+                suite = ET.fromstring(junit).find("testsuite")
+                if suite is None or not int(suite.get("tests", "0")) or int(suite.get("skipped", "0")):
+                    raise ValueError("incomplete soak verdict")
         if result.returncode:
             print(args.tier + " FAIL: " + result.stderr.decode(errors="replace"), file=sys.stderr)
             return result.returncode
-        if args.tier == "file" and not evidence.get("file-junit.xml"):
-            raise ValueError("missing or empty file-junit.xml")
         if args.tier != "file" and json.loads(evidence["v2-" + args.tier + "-evidence.json"])["sha"] != args.commit:
             raise ValueError("runner evidence commit mismatch")
         print(args.tier + " PASS")
         return 0
-    except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError, tarfile.TarError) as exc:
-        print("peer failure: " + str(exc), file=sys.stderr)
+    except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError, tarfile.TarError, ET.ParseError) as exc:
+        outcome = "file NO VERDICT: " if args.tier == "file" else "peer failure: "
+        print(outcome + (type(exc).__name__ if isinstance(exc, subprocess.TimeoutExpired) else str(exc)), file=sys.stderr)
         return 1
 
 
