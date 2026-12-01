@@ -85,4 +85,6 @@ An external `--allowlist /tmp/reviewed-fixtures.json` may extend the public fixt
 
 Usage updates include `limits_health` alongside `limits`. A changed health record emits an update even when the last valid values remain the same; a healthy probe clears the error through the same path. Invalid state files retain the preceding valid frame and health. The web renderer displays the retained values and escaped provider error according to the [limits contract](desktop_config.md).
 
-An ordinary deploy refuses when the provider-CLI code identity (`deploy.coordinated_runtime.code_identity_at`) differs between prior and target SHA; compute it before drafting a deploy and use `--coordinated-plan`/`--prepare-only` then `--coordinated-receipt` when it changed.
+An ordinary deploy refuses when the provider-CLI code identity differs between
+prior and target SHA. Use [the helper release](plain_daemon_release.md)
+for a release that changes this identity.

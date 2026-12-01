@@ -190,9 +190,8 @@ An optional TLS start failure leaves the plain listener available.
 ## Ordinary deployment qualification provenance (version 1)
 
 Stamps written by the removed release controller can carry `ordinary_provenance`,
-and [`restoration.py`](../restoration.py) still reads and writes it. It records that a
-release inherited coordinated ancestry, without confusing a receipt whose target
-equals the new target with a direct coordinated activation.
+which records inherited coordinated ancestry and distinguishes it from a direct
+coordinated activation.
 
 The exact record fields are `version` (integer `1`), `kind`
 (`ordinary_inherited`), `sha`, `prior_sha`, `receipt`, `receipt_sha256` and

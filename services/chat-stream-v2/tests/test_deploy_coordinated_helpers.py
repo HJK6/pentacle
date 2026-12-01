@@ -1,4 +1,4 @@
-"""Coordinated deployment contract; private stand-ins, no production endpoints."""
+"""Release helper contract; private stand-ins, no production endpoints."""
 import asyncio
 import importlib.util
 from pathlib import Path
@@ -63,44 +63,6 @@ def test_managed_helper_root_is_stable_after_a_coordinated_release(tmp_path):
     with pytest.raises(c.Invalid): helper_release_root(root / "malformed" / "app" / HELPER)
 
 
-@pytest.mark.parametrize('kind', ['exit', 'timeout'])
-def test_helper_child_refusal_keeps_bounded_redacted_diagnostics(monkeypatch, kind):
-    from deploy.coordinated_runtime import Runtime
-    runtime = object.__new__(Runtime)
-    secret = 'CanarySecretValue123456789012345'
-    stdout = 'x' * 5000 + '\n{"outcome":"account_busy"}\n'
-    stderr = ('Authorization: Bearer short-secret\npassword=short-password\ntoken=short-token\n'
-              'api_key: "' + secret + '"\n' + secret + '\nhttps://person:short-pass@example.invalid\n'
-              '\x1bTraceback: lock unavailable\n')
-    failure = (subprocess.CalledProcessError(1, ['ssh', '--private-token=' + secret], output=stdout, stderr=stderr)
-               if kind == 'exit' else subprocess.TimeoutExpired(['ssh', secret], 210, output=stdout.encode(), stderr=stderr.encode()))
-    def fail(*args, **kwargs):
-        raise failure
-    monkeypatch.setattr(runtime, '_helper_proof', fail)
-    with pytest.raises(c.Invalid) as caught:
-        runtime.helper_proof({}, {}, 'identity', {}, 'sha')
-    detail = str(caught.value)
-    assert 'ssh' in detail and 'account_busy' in detail and 'lock unavailable' in detail
-    assert kind == 'timeout' and '210' in detail or kind == 'exit' and 'rc=1' in detail
-    assert len(detail) < 2600
-    assert all(value not in detail for value in [secret, 'short-secret', 'short-password', 'short-token', 'short-pass', '--private-token'])
-    assert '\x1b' not in detail
-
-
-def test_helper_child_refusal_uses_actual_local_subprocess(monkeypatch):
-    from deploy.coordinated_runtime import Runtime, load_installer
-    runtime = object.__new__(Runtime)
-    runtime.installer = load_installer(Path(__file__).resolve().parents[3])
-    helper = {'target': {'name': 'fixture', 'ssh': '', 'root': '/unused', 'local': True}}
-    def child(*args, **kwargs):
-        return runtime.remote_json(helper, [sys.executable, '-c',
-            'import sys; print(\'{"outcome":"account_busy"}\'); print("lock unavailable",file=sys.stderr); sys.exit(1)'])
-    monkeypatch.setattr(runtime, '_helper_proof', child)
-    with pytest.raises(c.Invalid, match='account_busy') as caught:
-        runtime.helper_proof({}, {}, '', {}, '')
-    assert 'lock unavailable' in str(caught.value) and '"argv0": "sh"' in str(caught.value)
-
-
 @pytest.mark.parametrize('returncode,output', [(1,'{"outcome":"account_host_failed"}'),
     (255,'{"outcome":"account_busy"}'), (1,'{"outcome":"account_busy","extra":true}'), (1,'not-json')])
 def test_helper_nonbusy_child_failures_never_wait(monkeypatch, returncode, output):
@@ -111,9 +73,9 @@ def test_helper_nonbusy_child_failures_never_wait(monkeypatch, returncode, outpu
         calls.append(1)
         raise subprocess.CalledProcessError(returncode, ['ssh'], output=output, stderr='')
     runtime.installer = SimpleNamespace(Target=lambda **kwargs:None, _remote=remote)
-    monkeypatch.setattr(runtime, '_helper_proof', lambda *args, **kwargs: runtime.remote_json({'target':{}},
-        ['python','provider_account_host.py','verify-artifact']))
-    with pytest.raises(c.Invalid): runtime.helper_proof({}, {}, '', {}, '')
+    helper = {'target': {}}
+    proof = ['python', 'provider_account_host.py', 'verify-artifact']
+    with pytest.raises(subprocess.CalledProcessError): runtime.remote_json(helper, proof)
     assert len(calls) == 1
 
 
@@ -131,10 +93,10 @@ def test_failure_after_busy_is_not_retried(monkeypatch, failure):
         raise subprocess.CalledProcessError(255, ['ssh'], output='', stderr='connection closed')
     runtime.installer = SimpleNamespace(Target=lambda **kwargs:SimpleNamespace(name='fixture'), _remote=remote)
     monkeypatch.setattr(module, 'HELPER_BUSY_BACKOFF_SECONDS', .001)
-    monkeypatch.setattr(runtime, '_helper_proof', lambda *args, **kwargs: runtime.remote_json({'target':{}},
-        ['python','provider_account_host.py','verify-artifact']))
-    with pytest.raises(c.Invalid, match='connection'):
-        runtime.helper_proof({}, {}, '', {}, '')
+    helper = {'target': {}}
+    proof = ['python', 'provider_account_host.py', 'verify-artifact']
+    with pytest.raises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        runtime.remote_json(helper, proof)
     assert len(calls) == 2
     assert runtime.helper_wait_events[-1]['last_outcome'] == ('child_timeout' if failure == 'timeout' else 'child_failed')
 
@@ -150,20 +112,20 @@ def test_busy_deadline_is_shared_and_exhaustion_records_waits(monkeypatch):
     runtime.helper_wait_observer = observed.append
     monkeypatch.setattr(module, 'HELPER_BUSY_DEADLINE_SECONDS', .08)
     monkeypatch.setattr(module, 'HELPER_BUSY_BACKOFF_SECONDS', .01)
-    monkeypatch.setattr(runtime, '_helper_proof', lambda *args, **kwargs: runtime.remote_json({'target':{}},
-        ['python','provider_account_host.py','verify-artifact']))
-    with pytest.raises(c.Invalid, match='account_busy') as caught:
-        runtime.helper_proof({}, {}, '', {}, '')
+    helper = {'target': {}}
+    proof = ['python', 'provider_account_host.py', 'verify-artifact']
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        runtime.remote_json(helper, proof)
     waits = runtime.helper_wait_events
     assert observed == waits
     assert len(waits) >= 2 and waits[-1]['elapsed_seconds'] >= .08
     assert waits[-1]['last_outcome'] == 'account_busy'
     assert waits[-1]['attempt_count'] == len(calls)
-    assert 'attempt_count' in str(caught.value)
+    assert caught.value.helper_wait == waits[-1]
     before = len(calls)
     # A later proof does not get another deadline or sleep budget.
-    with pytest.raises(c.Invalid, match='account_busy'):
-        runtime.helper_proof({}, {}, '', {}, '')
+    with pytest.raises(subprocess.CalledProcessError):
+        runtime.remote_json(helper, proof)
     assert len(calls) == before + 1
 
 
@@ -178,9 +140,9 @@ def test_busy_then_ok_returns_the_proof(monkeypatch):
         return '{"outcome":"ok"}'
     runtime.installer = SimpleNamespace(Target=lambda **kwargs:SimpleNamespace(name='fixture'), _remote=remote)
     monkeypatch.setattr(module, 'HELPER_BUSY_BACKOFF_SECONDS', .001)
-    monkeypatch.setattr(runtime, '_helper_proof', lambda *args, **kwargs: runtime.remote_json({'target':{}},
-        ['python','provider_account_host.py','verify-artifact']))
-    assert runtime.helper_proof({}, {}, '', {}, '') == {'outcome': 'ok'}
+    helper = {'target': {}}
+    proof = ['python', 'provider_account_host.py', 'verify-artifact']
+    assert runtime.remote_json(helper, proof) == {'outcome': 'ok'}
     assert len(calls) == 3
     assert [row['last_outcome'] for row in runtime.helper_wait_events] == ['account_busy', 'account_busy', 'ok']
     assert runtime.helper_wait_events[-1]['attempt_count'] == 3
@@ -194,6 +156,7 @@ def test_busy_outside_artifact_command_is_not_retried(monkeypatch):
         calls.append(1)
         raise subprocess.CalledProcessError(1, ['sh'], output='{"outcome":"account_busy"}', stderr='')
     runtime.installer = SimpleNamespace(Target=lambda **kwargs:None, _remote=remote)
-    monkeypatch.setattr(runtime, '_helper_proof', lambda *args, **kwargs: runtime.remote_json({'target':{}}, ['python','-c','closure']))
-    with pytest.raises(c.Invalid): runtime.helper_proof({}, {}, '', {}, '')
+    helper = {'target': {}}
+    proof = ['python', '-c', 'closure']
+    with pytest.raises(subprocess.CalledProcessError): runtime.remote_json(helper, proof)
     assert calls == [1]
