@@ -47,7 +47,7 @@ from statistics import median
 from time import monotonic
 from typing import Any, Awaitable, Callable
 
-from claude_jsonl_norm import normalize_claude_jsonl_records
+from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
 from commit_wake import ProofWake
 from codex_rollout_norm import codex_is_guardian_review, codex_session_identity, normalize_codex_rollout_record
 from context_adapters import parse_codex_context_reading
@@ -425,6 +425,11 @@ async def append_ingested_event(
                 on_incomplete("lifecycle_refused")
             return None
         seq, fate = sequences[0], mirror_fates_for(fates, sequences)[0]
+    local_claude = (seq is not None and lifecycle is not None and sessions is not None
+                    and corrected.get("provider") == "claude"
+                    and (corrected.get("raw") or {}).get("transport") == "claude-jsonl")
+    if local_claude and corrected.get("kind") == "USER":
+        sessions.observe_working_input(stream_id, lifecycle["generation"], corrected)
     if seq is not None and proof_wake is not None:
         # The commit returned: wake proof waiters before projection can fail.
         proof_wake.signal(stream_id)
@@ -448,6 +453,13 @@ async def append_ingested_event(
                     expected_generation=lifecycle["generation"] if lifecycle else None,
                 )
             await broadcast({"type": "chat.event", "event": projected[0]})
+            if local_claude:
+                raw = corrected["raw"]
+                if not raw.get("is_sidechain"):
+                    terminal = (corrected.get("kind") == "ASSIST_TEXT" and raw.get("claude_block_type") != "thinking"
+                                and raw.get("stop_reason") in {"end_turn", "max_tokens", "stop_sequence"})
+                    sessions.advance_working_reply(stream_id, lifecycle["generation"], raw.get("source_session_identity"),
+                                                   raw.get("parent_uuid"), raw.get("jsonl_record_uuid"), terminal=terminal)
             await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions, fate=fate)
         except Exception:
             await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store, [fate])
@@ -612,6 +624,18 @@ class Ingest:
         finally:
             request_timing.reset(token)
         return outcome, n, (monotonic() - visit_started) * 1000, timing
+
+    def _claude_events(self, records, host, name, generation):
+        groups = normalize_claude_jsonl_records_grouped(records, host=host, session_name=name)
+        for record, events in zip(records, groups):
+            # An attachment can link a reply to its input without emitting a
+            # chat event. Process that link in order, across read/budget cuts.
+            if not events and not record.get("isSidechain"):
+                self.sessions.advance_working_reply(
+                    f"{host}:{name}", generation, record.get("sessionId") or record.get("session_id"),
+                    record.get("parentUuid"), record.get("uuid"),
+                )
+            yield from events
 
     def _take_queue_records(self, sid, st, records, ends) -> None:
         """Hand each newly read `enqueue` to the queue map before the span's
@@ -1531,7 +1555,7 @@ class Ingest:
                 default_session_id=st.session_id,
             )
         else:
-            events = normalize_claude_jsonl_records(records, host=host, session_name=name)
+            events = self._claude_events(records, host, name, lifecycle["generation"])
             self._take_queue_records(sid, st, records, record_end_offsets)
         appended = 0
         capped = False

@@ -7,13 +7,17 @@ import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from inventory import InventoryEmitter
 from mirror import _extract_live_state, _extract_preview_line, _provider_from_session_name
 from session_names import is_agent_session_name, is_surfaceable_session
 from working_state import WorkingStateTracker
 from v2_runtime import env_number
+
+if TYPE_CHECKING:
+    from sessions import WorkingReply
+
 
 log = logging.getLogger("chat_streamd_v2.presence")
 
@@ -128,6 +132,7 @@ class _RemoteCaptureState:
     working: bool = False
     working_label: str = ""
     last_working_ms: int = 0
+    working_reply: WorkingReply | None = None
     background_label: str = ""
     last_activity: str = ""
     observer_source: str = "reconciler-fallback"
@@ -362,6 +367,7 @@ class RemotePresence:
             state = self._capture_state.get(key)
             if state is not None:
                 state.capture_liveness = "transport_unknown"
+                state.working_reply = None
             overlay = {**overlay, "capture_generation": None,
                        "capture_liveness": "transport_unknown"}
         after = self.sessions.apply_live(sid, **overlay)
@@ -807,6 +813,7 @@ class RemotePresence:
                 self.sessions.get(sid) or {}, key, state, pane=pane, preview=preview, live=live,
             )
         state.working = False
+        state.working_reply = None
         state.working_label = ""
         state.last_working_ms = 0
         state.background_label = ""
@@ -814,9 +821,9 @@ class RemotePresence:
 
     def _hot_working_targets(self, now: float) -> list[tuple[str, dict[str, Any]]]:
         """Rows with an in-flight turn: genuine activity within the active window
-        (the universal ``genuine_activity_at`` signal, advanced by BOTH local
-        ingest and remote event-push for claude and codex), or a capture that
-        last read working (so a turn's end transition is not missed), plus one
+        (local ingest or remote event-push), a local Claude submission whose
+        native input committed ahead of activity projection, or a capture
+        that last read working. Include one
         priming capture per never-observed live generation after boot. Offline
         hosts and dead panes are skipped so the fast cadence stays cheap."""
         ttl = self.cfg.working_active_ttl_s
@@ -838,6 +845,9 @@ class RemotePresence:
             ga = row.get("genuine_activity_at")
             if isinstance(ga, (int, float)) and not isinstance(ga, bool):
                 recent = (now - float(ga)) <= ttl
+            reply = self.sessions.pending_working_reply(key)
+            if reply is not None and 0 <= now - reply.input_at <= ttl:
+                recent = True
             # Bootstrap each live generation through the existing checked
             # capture owner once, even if no new transcript event arrives.
             # An attempted capture records liveness (including failure), so
@@ -906,18 +916,27 @@ class RemotePresence:
     ) -> int:
         sid = key[0]
         now_ms = self._now_ms()
+        same_submitted_turn = False
         if pane is not None and live is not None and preview is not None:
             working = bool(live.get("working"))
             working_label = str(live.get("working_label") or "")
+            reply = self.sessions.pending_working_reply(key)
+            same_submitted_turn = state.working and reply is not None and reply is state.working_reply
             if working:
                 state.last_working_ms = now_ms
-            elif state.working and now_ms - state.last_working_ms < self.cfg.working_clear_grace_ms:
-                # Hold the last spinner briefly so a single missed frame mid-turn
-                # does not flap the indicator off; a real turn end clears once the
-                # grace since the last observed spinner elapses. Time-based (not a
-                # pass count) so the reconcile sweep cannot strand it for minutes.
-                working = True
-                working_label = state.working_label
+                if reply is not None and 0 <= time.time() - reply.input_at <= self.cfg.working_active_ttl_s:
+                    state.working_reply = reply
+            elif state.working:
+                # Bridge an ordinary missed spinner briefly. A spinner observed
+                # for a submitted turn can also bridge delayed reply publication.
+                gap = now_ms - state.last_working_ms
+                awaiting = reply is not None and reply is state.working_reply
+                working = (gap < self.cfg.working_clear_grace_ms
+                           or awaiting and gap < self.tracker.watchdog_silence_ms)
+                if working:
+                    working_label = state.working_label
+                else:
+                    state.working_reply = None
             content_hash = hash(pane)
             if not state.last_activity or state.content_hash != content_hash:
                 state.last_activity = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -945,11 +964,11 @@ class RemotePresence:
                 "kind": "WORKING",
                 "raw": {
                     "working": state.working,
-                    "working_label": state.working_label,
+                    "working_label": state.working_label if live and live.get("working") else "",
                     "state": "working" if state.working else "idle",
                 },
             },
-            now_ms,
+            now_ms, preserve_start=same_submitted_turn,
         )
         overlay = {
             "capture_generation": key[1] if state.capture_liveness == "idle" else None,

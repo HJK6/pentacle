@@ -962,3 +962,180 @@ def test_a_queued_echo_after_landed_keeps_the_receipt_landed(tmp_path):
         finally:
             store.stop()
     asyncio.run(go())
+
+
+@pytest.mark.parametrize(("delay_user_projection", "outcome"), [
+    (False, "reply"), (True, "reply"), (False, "replacement"), (False, "capture_failure"), (False, "lost_reply"),
+])
+def test_working_timer_through_delayed_claude_reply(tmp_path, monkeypatch, delay_user_projection, outcome):
+    import json
+    from datetime import datetime, timezone
+
+    from _shared import operator_auth
+    from main import assemble_server
+    from test_loopback_privileged_rpc import rpc
+    from presence import RemotePresence
+    from test_remote_presence import _FakeHosts
+
+    async def go():
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        ingest = bare_ingest(sessions)
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        frames = []
+        timeline = []
+        capture_ok = True
+
+        async def checked(name, **kwargs):
+            return capture_ok, await tmux.capture(name)
+
+        tmux.capture_checked = checked
+
+        async def broadcast(frame):
+            frames.append(frame)
+            timeline.append({"after_ms": now_ms - start_ms, "frame": frame})
+
+        presence = RemotePresence(sessions, _FakeHosts(HOST, {HOST: tmux}, {HOST: True}), broadcast=broadcast)
+        start_ms = now_ms = int(time.time() * 1000)
+        monkeypatch.setattr(presence, "_now_ms", lambda: now_ms)
+        release_projection = asyncio.Event()
+        project = store.project_session_events
+
+        async def controlled_projection(events, *args, **kwargs):
+            if delay_user_projection and any(e.get("kind") == "USER" for e in events):
+                await release_projection.wait()
+            return await project(events, *args, **kwargs)
+
+        monkeypatch.setattr(store, "project_session_events", controlled_projection)
+        server = assemble_server(host="127.0.0.1", port=0, dot_tls_port=0, store=store,
+                                 local_host=HOST, sessions=sessions, comms=comms)
+        server.operator_credential_registry = operator_auth.OperatorCredentialRegistry(tmp_path / "operators.json")
+        user_task = None
+        try:
+            _, envelope = server.operator_credential_registry.issue("pentacle")
+            await server.bind()
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready", pane_pid="123")
+            lifecycle = await store.fetch_open_session_lifecycle(STREAM, pane_pid="123")
+            assert lifecycle is not None
+
+            async def admit(kind, uuid, parent, message, **fields):
+                record = {"type": kind, "uuid": uuid, "parentUuid": parent, "sessionId": "timer-native",
+                          "timestamp": datetime.now(timezone.utc).isoformat(), "message": message, **fields}
+                for event in ingest._claude_events([record], HOST, NAME, lifecycle["generation"]):
+                    await append_ingested_event(store, broadcast, event, recent_limit=64,
+                                                lifecycle=lifecycle, sessions=sessions, proof_wake=comms.proof_wake)
+
+            def on_paste(text):
+                nonlocal user_task
+                user_task = asyncio.create_task(admit("user", "timer-user", None, {"content": text}))
+
+            tmux.on_paste = on_paste
+            await presence.refresh_active_working()
+            result = await rpc(server, "send", credential=operator_auth.decode_envelope(envelope),
+                               stream_id=STREAM, message="Show the delayed reply")
+            assert result["delivery"] == "landed" and not result.get("provider_queued"), result
+            if not delay_user_projection:
+                await user_task
+            tmux.screen = "Claude Code\n✽ Galloping… (1s · thinking)\n"
+            await presence.refresh_active_working()
+            assert sessions.get(STREAM)["working"], "landed turn missed its first busy capture"
+            now_ms += 3000
+            tmux.screen = "Claude Code\n✽ Galloping… (4s · thinking)\n"
+            await presence.refresh_active_working()
+            assert presence.tracker.get(STREAM, now_ms)["elapsed_ms"] >= 4000
+            tmux.screen = "Claude Code\n❯\n"
+            now_ms += 3000
+            await presence.refresh_active_working()
+            assert sessions.get(STREAM)["working"], "timer cleared before the matching reply"
+            assert presence.tracker.get(STREAM, now_ms)["elapsed_ms"] >= 7000
+            release_projection.set()
+            await user_task
+            await admit("assistant", "other-final", "unrelated-input", {
+                "content": [{"type": "text", "text": "Unrelated reply"}], "stop_reason": "end_turn"})
+            now_ms += 1000
+            await presence.refresh_active_working()
+            assert sessions.get(STREAM)["working"]
+            if outcome == "lost_reply":
+                now_ms += presence.tracker.watchdog_silence_ms
+                await presence.refresh_active_working()
+                assert not sessions.get(STREAM)["working"]
+                return
+            if outcome == "capture_failure":
+                capture_ok = False
+                await presence.refresh_active_working()
+                assert sessions.get(STREAM)["capture_liveness"] == "transport_unknown"
+                assert not sessions.get(STREAM)["working"]
+                return
+            if outcome == "replacement":
+                replacement = await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready", pane_pid="456")
+                assert replacement["session_generation"] != lifecycle["generation"]
+                await presence.refresh_active_working()
+                assert not sessions.get(STREAM)["working"]
+                assert presence.tracker.get(STREAM, now_ms)["tokens_phase"] == "idle"
+                # A predecessor reply still in ingest fails the durable lifecycle comparison.
+                await admit("assistant", "stale-final", "timer-user", {
+                    "content": [{"type": "text", "text": "Stale reply"}], "stop_reason": "end_turn"})
+                assert not any(f.get("event", {}).get("text") == "Stale reply" for f in frames)
+                return
+            if delay_user_projection:
+                # The provider may repaint an old spinner label after an idle gap.
+                tmux.screen = "Claude Code\n✽ Galloping… (4s · thinking)\n"
+                await presence.refresh_active_working()
+                assert presence.tracker.get(STREAM, now_ms)["elapsed_ms"] >= 8000
+                tmux.screen = "Claude Code\n❯\n"
+                now_ms += 3000
+            await admit("attachment", "timer-queued", "timer-user", {}, attachment={
+                "type": "queued_command", "origin": {"kind": "human"}, "prompt": "Later input"})
+            await admit("attachment", "timer-silent", "timer-queued", {},
+                        attachment={"type": "file"})
+            await admit("assistant", "timer-final", "timer-silent", {
+                "content": [{"type": "text", "text": "Delayed reply"}], "stop_reason": "end_turn"})
+            assert any(f.get("event", {}).get("text") == "Delayed reply" for f in frames)
+            now_ms += 1000
+            await presence.refresh_active_working()
+            assert not sessions.get(STREAM)["working"]
+            assert presence.tracker.get(STREAM, now_ms)["tokens_phase"] == "idle"
+            (tmp_path / "timer-frames.json").write_text(json.dumps({
+                "stream_id": STREAM, "generation": lifecycle["generation"],
+                "start_ms": start_ms, "send_result": result, "timeline": timeline,
+            }, ensure_ascii=False))
+        finally:
+            release_projection.set()
+            if user_task is not None:
+                await user_task
+            await server.close()
+            store.stop()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_queue_or_failed_send_does_not_select_a_primed_pane(tmp_path, queued):
+    from presence import RemotePresence
+    from test_remote_presence import _FakeHosts
+
+    async def go():
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        ingest = bare_ingest(sessions)
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        presence = RemotePresence(sessions, _FakeHosts(HOST, {HOST: tmux}, {HOST: True}))
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+            await presence.refresh_active_working()
+            if queued:
+                tmux.on_paste = lambda text: ingest.queue_map.add(STREAM, text)
+            else:
+                tmux.fail_phase = "not_started"
+            result = await comms.send(_send(comms, "send-working-negative", "Queued or failed"))
+            if queued:
+                assert result["provider_queued"] and result["delivery"] == "landed"
+            else:
+                assert result["delivery"] == "not_landed"
+            tmux.screen = "Claude Code\n✽ Galloping… (1s · thinking)\n"
+            await presence.refresh_active_working()
+            assert not sessions.get(STREAM)["working"]
+        finally:
+            store.stop()
+
+    asyncio.run(go())
