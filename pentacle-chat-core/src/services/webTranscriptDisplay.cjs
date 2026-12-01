@@ -89,7 +89,8 @@ function parseAssistantBlocks(text, showTurnDuration) {
       i = fence.next;
     } else {
       const line = lines[i++];
-      if (line === '') flush();
+      // The final empty split entry preserves the terminal LF in an edit body.
+      if (line === '' && i < lines.length) flush();
       else chunk.push(line);
     }
   }
