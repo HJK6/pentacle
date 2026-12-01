@@ -1022,14 +1022,16 @@ class RemotePresence:
             self._silent_turn_tracker.drop(sid, generation)
             return "unknown"
         try:
-            events = await reader(sid, limit=EVENT_TAIL_LIMIT, generation=generation)
+            # Read one extra row so the reducer can tell a complete 512-row
+            # history from a truncated tail and require an in-tail boundary.
+            events = await reader(sid, limit=EVENT_TAIL_LIMIT + 1, generation=generation)
         except Exception:  # noqa: BLE001 - missing ingest proof breaks silence continuity
             self._silent_turn_tracker.drop(sid, generation)
             return "unknown"
         if getattr(events, "session_generation", generation) != generation:
             self._silent_turn_tracker.drop(sid, generation)
             return "unknown"
-        evidence = pending_turn(events, limit=EVENT_TAIL_LIMIT)
+        evidence = pending_turn(events, limit=EVENT_TAIL_LIMIT, provider=provider)
         pane_tail = "\n".join(str(line).casefold() for line in pane.splitlines()[-32:])
         approval_wait = any(marker in pane_tail for marker in (
             "permission required", "do you want to allow", "allow once", "allow always",
@@ -1065,7 +1067,7 @@ class RemotePresence:
                 and not observation.notice_enqueued and self.outbound is not None):
             observation.notice_enqueued = await enqueue_stall_notice(
                 self.outbound, self.sessions, row, generation,
-                observation.input_id, observation.progress_id,
+                observation.input_id, observation.progress_id, hosts=self.hosts,
             )
         return status
 
