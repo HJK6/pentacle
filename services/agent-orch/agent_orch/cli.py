@@ -5778,7 +5778,11 @@ def build_parser() -> argparse.ArgumentParser:
     thread_parser.add_argument("--timeout", type=float, default=30.0)
     thread_parser.set_defaults(func=thread)
     spawn_parser.add_argument("--objective", help="One-line objective; derived from the brief when omitted and truncated to 120 code points")
-    spawn_parser.add_argument("--visibility", choices=["default", "nested", "hidden"])
+    spawn_parser.add_argument(
+        "--visibility", choices=["default", "nested", "hidden"],
+        help="For an operator standby chat, use default from the current front desk with a roster "
+             "objective and no initial prompt or role. See the agent-orch README standby chat recipe.",
+    )
     spawn_parser.add_argument("--parent")
     spawn_parser.add_argument("--handoff", action="store_true")
     spawn_parser.add_argument("--handoff-from", help="Front desk: use this source stream with --handoff --account.")

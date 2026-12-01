@@ -593,6 +593,20 @@ Agents self-title with `agent-orch title "<succinct durable goal>"` once they un
 
 Use explicit `--visibility default` for a conversation the operator requested, including when parented to another agent; inspect the effective visibility before reporting it available. Omitted fresh parented work is hidden for every role, including Nexus and QA. Fresh parentless spawns (including `--top-level`) retain `default`. Omitted handoff and native Claude resume inherit the predecessor's stored visibility. Explicit `default`, `nested`, and `hidden` override ordinary inheritance; genuine configured FD and protected Daff seats remain hidden. Visibility changes no lifecycle or rebind authority.
 
+### Open an operator standby chat
+
+From the authenticated front desk, run this once per requested chat. Substitute the requested account and model, and choose a key specific to the operator request and chat position.
+
+```sh
+agent-orch spawn --provider codex --account example --model gpt-6.2-astra --effort high --visibility default --objective 'Stand by for operator input' --idempotency-key request-example-chat-1
+```
+
+Let the CLI infer the current front desk as parent. The objective labels the chat in the roster. Omit initial prompts, prompt files, roles, specs and lanes so the operator supplies the first message. A role can supply its own initial prompt through a baseline.
+
+With an advisor configured, `spawn.pending_ruling` (exit 1) gives a ruling ID and a candidate `stream_id`. Save both and let normal review finish. Reuse the same key for a retry. For a second chat, use a new key such as `request-example-chat-2`.
+
+After approval, run `agent-orch inspect "$stream_id" --json` with the exact stream ID from the receipt. Report the chat available only when its session is open, its bootstrap state is ready, its visibility is `default` and its account, provider, model and effort match the request. If the request is refused, the ruling expires or is denied, or inspection is inconclusive, report that status to the operator.
+
 ## Handoff
 
 `agent-orch spawn --handoff` creates a new top-level successor. The CLI sends `handoff:true`, discovers the caller's stream id as `handoff_from_stream_id`, omits `parent_stream_id`, and preserves omitted visibility so the daemon inherits stored presentation. Immediate and delayed handoffs follow the same rule. Cached legacy requests with a stored explicit `default` retain it; same-key replay retains the admitted successor and receipt. `--handoff` is incompatible with `--parent`.

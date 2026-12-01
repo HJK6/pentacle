@@ -2361,6 +2361,152 @@ async def approve_admission(server, pending, advisor):
 
 
 @pytest.mark.asyncio
+async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(admission_env, tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import shlex
+    import sys
+    from pathlib import Path
+
+    import test_spawn_wip_cap
+    from account_runtime import AccountRuntime
+    from comms import Comms
+    from launch import local_machine
+    from provider_cli_fixtures import seed_pin
+    from store import STREAM_TOKEN_HASH_VERSION, effective_assignment
+    from test_account_pool_control import OPERATOR
+    from test_account_rotation import NOW, binding
+    from test_provider_cli_pin import artifact_executor
+
+    class StandbyPanes(test_spawn_wip_cap.CountingTmux):
+        def __init__(self):
+            super().__init__()
+            self.panes = {}
+            self.nonces = {}
+            self.staged = {}
+
+        async def stage_text(self, path, data):
+            self.staged[path] = data
+
+        async def pretrust_codex_cwd(self, cwd, **kwargs):
+            assert cwd == str(tmp_path)
+
+        async def new_session(self, name, command, cwd=None, env=None):
+            await super().new_session(name, command, cwd=cwd, env=env)
+            self.panes[name] = []
+            self.nonces[name] = env["PENTACLE_SPAWN_NONCE"]
+
+        async def run(self, *args, **kwargs):
+            if args[0] == "show-environment":
+                name = args[2].removeprefix("=").removesuffix(":")
+                return 0, f"PENTACLE_SPAWN_NONCE={self.nonces[name]}\n"
+            return await super().run(*args, **kwargs)
+
+        async def capture(self, name):
+            history = "".join(f"› {text}\n• Acknowledged.\n" for text in self.panes[name])
+            return f"OpenAI Codex (v0.160.0)\nmodel: gpt-6.2-astra high\n{history}› \n  ? for shortcuts"
+
+        async def paste(self, name, text):
+            self.panes[name].append(text)
+
+    monkeypatch.setattr(test_spawn_wip_cap, "CountingTmux", StandbyPanes)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server, ctl, tmux, fd, advisor, _, _ = await admission_rig(admission_env, linked=False)
+    host, fd_name = fd[0].split(":")
+    store = admission_env.store
+    token = "fixture-front-desk-token"
+    await store.grant_stream_token(host, fd_name, hashlib.sha256(token.encode()).hexdigest(),
+                                   STREAM_TOKEN_HASH_VERSION)
+    # Keep real launch resolution and account admission. Only the host and provider are fixtures.
+    ctl.machine = local_machine(host, cwd=str(tmp_path), codex_bin="/fixture/codex")
+    monkeypatch.setattr(ctl, "_resolve_launch", SpawnCtl._resolve_launch.__get__(ctl))
+    server.comms = Comms(store, server.sessions, ctl, attachment_root=tmp_path / "attachments")
+    accounts = AccountRuntime(store, server.sessions, policy={"enabled": True}, clock=lambda: NOW)
+    accounts.attach(server, ctl, server.comms)
+    def register_accounts(ledger):
+        ledger.register(binding("primary", host=host))
+        ledger.register(binding("example", host=host))
+        ledger.set_default(host=host, provider="codex", alias="primary")
+
+    await accounts.run(register_accounts)
+    await seed_pin(accounts)
+    await artifact_executor(accounts)
+
+    cli_dir = Path(__file__).resolve().parents[2] / "agent-orch"
+    recipe = (cli_dir / "README.md").read_text().split("### Open an operator standby chat", 1)[1]
+    executable, *args = shlex.split(recipe.split("```sh\n", 1)[1].split("```", 1)[0])
+    assert executable == "agent-orch"
+    server.binds, server.port = ["127.0.0.1"], 0
+    port = await server.bind()
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTHONPATH": str(cli_dir),
+        "AGENT_ORCH_WS_URL": f"ws://127.0.0.1:{port}", "AGENT_ORCH_TOKEN": "",
+        "AGENT_ORCH_HOST_ID": host, "AGENT_ORCH_STREAM_ID": fd[0], "AGENT_ORCH_STREAM_TOKEN": token,
+        "AGENT_ORCH_MEMORY_REPO": str(admission_env.root), "AGENT_ORCH_RUNTIME_DIR": str(tmp_path / "cli"),
+    }
+
+    async def cli(*argv, expected_exit=0):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "agent_orch.cli", *argv, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), 20)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert proc.returncode == expected_exit, (stdout, stderr)
+        return json.loads(stdout)
+
+    try:
+        first = await cli(*args, expected_exit=1)
+        retry = await cli(*args, expected_exit=1)
+        second_args = args.copy()
+        second_args[args.index("--idempotency-key") + 1] = "request-example-chat-2"
+        second = await cli(*second_args, expected_exit=1)
+        assert first["type"] == retry["type"] == second["type"] == "spawn.pending_ruling"
+        for field in ("ruling_request_id", "stream_id"):
+            assert first[field] == retry[field] != second[field]
+        assert tmux.created == 0
+
+        for count, pending in enumerate((first, second), 1):
+            stream_id = pending["stream_id"]
+            ruling = await server.lane_rulings._fetch(pending["ruling_request_id"])
+            intent = json.loads(ruling["intent_json"])
+            assert intent["assignment_exempt"] == "promptless"
+            assert intent["objective"] == "Stand by for operator input"
+            assert not ctl._prompt_requested(intent)
+            approved = await approve_admission(server, pending, advisor)
+            assert approved["state"] == "done", approved
+            async with asyncio.timeout(15):
+                while True:
+                    inspected = await cli("inspect", stream_id, "--json")
+                    session = inspected["session"]
+                    if session["bootstrap_state"] != "starting":
+                        break
+                    await asyncio.sleep(0.05)
+            assert inspected["stream_id"] == stream_id
+            assert (session["status"], session["bootstrap_state"], session["visibility"]) == ("open", "ready", "default")
+            assert (session["provider"], session["effective_model"], session["effective_effort"]) == (
+                "codex", "gpt-6.2-astra", "high")
+            assert session["account_binding"]["alias"] == "example"
+            assert session["parent_stream_id"] == fd[0] and session["role"] is None
+            assert effective_assignment(session) is None
+            assert tmux.created == count
+        assert not any(tmux.panes.values())
+        message = "Hello from the operator"
+        reply = await server._on_send({"stream_id": first["stream_id"], "message": message,
+                                       "request_id": "first-operator-input", "_auth_context": OPERATOR})
+        assert reply["submission_confirmed"] is True, reply
+        assert tmux.panes[first["stream_id"].split(":")[1]] == [message]
+        assert not tmux.panes[second["stream_id"].split(":")[1]]
+    finally:
+        await server.lane_rulings.stop()
+        await server.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exemption", ["planner", "promptless"])
 async def test_admission_exemption_survives_held_retry_and_release(admission_env, exemption):
     from test_work_lane_assignment import agent, HOST

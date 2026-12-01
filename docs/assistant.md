@@ -502,6 +502,8 @@ These are the conventions we use to keep an assistant-run workspace calm and pro
 
 ### Conversation visibility at admission
 
+When the operator asks for an empty chat to use later, follow the [front-desk standby chat recipe](../services/agent-orch/README.md#open-an-operator-standby-chat).
+
 Commission a conversation the operator requested with explicit `--visibility default`, including when its parent is another agent. Commission managed work with `--visibility hidden` and its existing completion policy. Omitted fresh parented work is hidden for every role, including Nexus and QA; fresh top-level creation remains visible. Omitted handoff and native Claude resume inherit stored predecessor visibility; an explicit `default`, `hidden` or `nested` overrides ordinary inheritance. Genuine FD and protected Daff seats remain hidden. Launch instructions and the first durable open use the same effective value. Visibility does not grant lifecycle, prompt or rebind authority.
 
 Inspect the returned stream and its effective visibility before reporting a conversation available. Same-key replay retains the admitted stream, initial presentation decision and delivery receipt; it does not reinterpret a changed predecessor. Legacy cached requests and schedules with explicit `default` retain that choice.
