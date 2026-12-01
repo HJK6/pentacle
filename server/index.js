@@ -29,6 +29,7 @@ const { createWsBridge } = require('./ws_bridge');
 const { freezeWebDist, webHealthIdentity } = require('./web_build_id');
 const { serveFeaturedScore } = require('./melody');
 const { createPrivateDashboardRoute } = require('./private_dashboards');
+const { createForeclosureDashboardReader } = require('./foreclosure_dashboard');
 const { createDesignRoutes } = require('./designs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
 const { parseForgeRoute } = require('../lib/forge_routes.cjs');
@@ -553,8 +554,14 @@ async function main(argv = process.argv.slice(2)) {
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = freezeWebDist(WEB_DIST);
   let bridge;
+  // --operator-login requires identity auth with exactly one allowlisted login.
+  const foreclosureReader = args.operatorLogin ? createForeclosureDashboardReader(CONFIG) : null;
+  const readForeclosure = foreclosureReader && ((sender, batch) =>
+    bridge?.isAuthorizedSender(sender) === true && batch == null
+      ? foreclosureReader() : { ok: false });
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
     authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
+    readForeclosure,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
     startMicServer: createMicStarter(CONFIG),
     micRequest: createMicRequest(CONFIG),
