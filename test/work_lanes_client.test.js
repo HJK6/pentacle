@@ -29,6 +29,27 @@ test('closed-history read sends the lane generation to the daemon', async () => 
   assert.equal('generation' in sent[1], false);
 });
 
+test('raw history read returns the wire generation and event without merging the UI cache', async () => {
+  const client = new clientSingleton.constructor();
+  const reply = {
+    type: 'request_stream_events.ok', stream_id: 'fixture-host:v2-lead0003',
+    session_generation: 'gen-lead-0003', events: [{ daemon_seq: 43, kind: 'ASSIST_TEXT' }], complete: true,
+  };
+  const calls = [];
+  client.sendCommand = async (...args) => { calls.push(args); return reply; };
+  client._mergeStreamEvents = () => { throw new Error('raw history must not merge into the UI cache'); };
+
+  const result = await client.requestStreamEventsRaw({
+    streamId: 'fixture-host:v2-lead0003', generation: 'gen-lead-0003', limit: 1, beforeDaemonSeq: 44,
+  });
+
+  assert.strictEqual(result, reply);
+  assert.deepEqual(calls, [[{
+    type: 'request_stream_events', stream_id: 'fixture-host:v2-lead0003', generation: 'gen-lead-0003',
+    limit: 1, before_daemon_seq: 44,
+  }, 'request_stream_events', { rawResponse: true }]]);
+});
+
 test('work_lanes.inventory pushes and the snapshot work_lanes field reach the renderer unchanged', async (t) => {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise((resolve) => server.once('listening', resolve));
