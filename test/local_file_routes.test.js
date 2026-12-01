@@ -43,13 +43,13 @@ async function withRoute(t, { text, replies, authorize = () => true, openReader 
   await run({ base, calls, route });
 }
 
-function urlFor({ stream = STREAM, generation = GENERATION, seq = SEQUENCE, link = 0, mode } = {}) {
-  const query = new URLSearchParams({ stream_id: stream, generation, seq: String(seq), link: String(link) });
+function urlFor({ stream = STREAM, generation = GENERATION, seq = SEQUENCE, target = '/missing.csv', mode } = {}) {
+  const query = new URLSearchParams({ stream_id: stream, generation, seq: String(seq), target });
   if (mode) query.set('mode', mode);
   return `${ROUTE}?${query}`;
 }
 
-test('route reads the exact displayed event and opens its selected link with no browser path or host', async t => {
+test('route reads the exact displayed event and opens its matched anchor with no browser host', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-local-route-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const first = path.join(root, 'first.csv');
@@ -59,7 +59,7 @@ test('route reads the exact displayed event and opens its selected link with no 
   const text = `Open [first](${first}) and [second](<${second}>).`;
 
   await withRoute(t, { text }, async ({ base, calls }) => {
-    const preview = await fetch(base + urlFor({ link: 1 }));
+    const preview = await fetch(base + urlFor({ target: second }));
     assert.equal(preview.status, 200);
     const html = await preview.text();
     assert.match(html, /source_locator/);
@@ -69,7 +69,7 @@ test('route reads the exact displayed event and opens its selected link with no 
     assert.deepEqual(calls[0], { streamId: STREAM, generation: GENERATION, limit: 1,
       beforeDaemonSeq: SEQUENCE + 1, chunkLimit: 1 });
 
-    const download = await fetch(base + urlFor({ link: 1, mode: 'download' }));
+    const download = await fetch(base + urlFor({ target: second, mode: 'download' }));
     assert.equal(download.status, 200);
     assert.match(download.headers.get('content-disposition'), /attachment/);
     assert.match(download.headers.get('content-type'), /application\/octet-stream/);
@@ -87,6 +87,11 @@ test('unauthorized, arbitrary path and host parameters stop before history reads
   });
   await withRoute(t, { text: 'Open [file](/tmp/private.csv)' }, async ({ base, calls }) => {
     const response = await fetch(base + urlFor() + '&path=%2Ftmp%2Fprivate.csv&host=fixture');
+    assert.equal(response.status, 400);
+    assert.equal(calls.length, 0);
+  });
+  await withRoute(t, { text: 'Open [file](/tmp/private.csv)' }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor({ target: '/tmp/private.csv' }) + '&target=%2Ftmp%2Fsecond.csv');
     assert.equal(response.status, 400);
     assert.equal(calls.length, 0);
   });
@@ -116,7 +121,7 @@ test('existing history fallback is attempted only after an unknown generation an
   fs.writeFileSync(filename, 'header\nvalue\n');
   const unknown = Object.assign(new Error('Unknown transcript generation'), { error_code: 'unknown_session' });
   await withRoute(t, { text: `Open [file](${filename})`, replies: [unknown, historyReply(`Open [file](${filename})`)] }, async ({ base, calls }) => {
-    const response = await fetch(base + urlFor());
+    const response = await fetch(base + urlFor({ target: filename }));
     assert.equal(response.status, 200);
     assert.equal(calls.length, 2);
     assert.equal(calls[0].generation, GENERATION);
@@ -140,7 +145,7 @@ test('two large downloads stay independent and cancel closes only the canceled f
     return reader;
   };
   await withRoute(t, { text: `[large](${filename})`, openReader }, async ({ base, route }) => {
-    const url = base + urlFor({ mode: 'download' });
+    const url = base + urlFor({ target: filename, mode: 'download' });
     const [canceledResponse, completeResponse] = await Promise.all([fetch(url), fetch(url)]);
     assert.equal(canceledResponse.status, 200);
     assert.equal(completeResponse.status, 200);
@@ -166,64 +171,108 @@ test('two large downloads stay independent and cancel closes only the canceled f
   });
 });
 
-test('event read selects exact stream, sequence, author kind and local-file link ordinal', async () => {
+test('event read selects exact stream, sequence, author kind and matched local-file anchor', async () => {
   const calls = [];
   const chatStreamClient = { requestStreamEventsRaw: async request => {
     calls.push(request);
     return historyReply('Try [first](/tmp/a.csv) and [second](/tmp/b.csv).');
   } };
   const result = await readDisplayedEvent(chatStreamClient, {
-    streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE, link: 1,
+    streamId: STREAM, generation: GENERATION, seq: SEQUENCE, target: '/tmp/b.csv',
   });
   assert.equal(result.filePath, '/tmp/b.csv');
   assert.equal(calls[0].beforeDaemonSeq, SEQUENCE + 1);
 });
 
-test('a heading link before a pipe row keeps the renderer ordinal', async () => {
+test('a heading link before a pipe row remains a matched anchor', async () => {
   const text = '# [heading](/tmp/a|b.csv) | text\n|---|---|---|\n[after](/tmp/after.csv)';
   const chatStreamClient = { requestStreamEventsRaw: async () => historyReply(text) };
-  const base = { streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE };
-  const first = await readDisplayedEvent(chatStreamClient, { ...base, link: 0 });
-  const second = await readDisplayedEvent(chatStreamClient, { ...base, link: 1 });
+  const base = { streamId: STREAM, generation: GENERATION, seq: SEQUENCE };
+  const first = await readDisplayedEvent(chatStreamClient, { ...base, target: '/tmp/a|b.csv' });
+  const second = await readDisplayedEvent(chatStreamClient, { ...base, target: '/tmp/after.csv' });
   assert.equal(first.filePath, '/tmp/a|b.csv');
   assert.equal(second.filePath, '/tmp/after.csv');
 });
 
-test('a list link before a pipe row keeps the renderer ordinal', async () => {
+test('a list link before a pipe row remains a matched anchor', async () => {
   const text = '- [item](/tmp/a|b.csv) | text\n|---|---|---|\n[after](/tmp/after.csv)';
   const chatStreamClient = { requestStreamEventsRaw: async () => historyReply(text) };
-  const base = { streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE };
-  const first = await readDisplayedEvent(chatStreamClient, { ...base, link: 0 });
-  const second = await readDisplayedEvent(chatStreamClient, { ...base, link: 1 });
+  const base = { streamId: STREAM, generation: GENERATION, seq: SEQUENCE };
+  const first = await readDisplayedEvent(chatStreamClient, { ...base, target: '/tmp/a|b.csv' });
+  const second = await readDisplayedEvent(chatStreamClient, { ...base, target: '/tmp/after.csv' });
   assert.equal(first.filePath, '/tmp/a|b.csv');
   assert.equal(second.filePath, '/tmp/after.csv');
 });
 
-test('TELL peer links follow heading and list precedence before table parsing', async () => {
+test('TELL peer links match heading, list, and table anchors', async () => {
   const peerBody = '# [heading](/tmp/a|b.csv) | text\n|---|---|---|\n- [item](/tmp/c|d.csv) | text\n|---|---|---|\n[after](/tmp/after.csv)';
   const chatStreamClient = { requestStreamEventsRaw: async () => ({
     type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
-    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'not the visible peer payload', raw: { peer_payload: peerBody } }],
+    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'not the visible peer payload', raw: {
+      peer_payload: peerBody, sender: 'fixture:v2-peer0001', input_provenance: {
+        kind: 'peer', verified: true, sender: 'fixture:v2-peer0001', generation: 'peer-generation-1',
+      },
+    } }],
   }) };
-  const base = { streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE };
-  const first = await readDisplayedEvent(chatStreamClient, { ...base, link: 0 });
-  const second = await readDisplayedEvent(chatStreamClient, { ...base, link: 1 });
-  const third = await readDisplayedEvent(chatStreamClient, { ...base, link: 2 });
+  const base = { streamId: STREAM, generation: GENERATION, seq: SEQUENCE };
+  const first = await readDisplayedEvent(chatStreamClient, { ...base, target: '/tmp/a|b.csv' });
+  const second = await readDisplayedEvent(chatStreamClient, { ...base, target: '/tmp/c|d.csv' });
+  const third = await readDisplayedEvent(chatStreamClient, { ...base, target: '/tmp/after.csv' });
   assert.equal(first.filePath, '/tmp/a|b.csv');
   assert.equal(second.filePath, '/tmp/c|d.csv');
   assert.equal(third.filePath, '/tmp/after.csv');
 });
 
-test('TELL link ordinals use the peer payload rendered by the transcript', async () => {
+test('TELL host comes from verified sender provenance and body uses the rendered peer payload', async () => {
   const chatStreamClient = { requestStreamEventsRaw: async () => ({
     type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
-    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'Hidden [outer](/tmp/outer.csv)',
-      raw: { peer_payload: 'Visible [peer](/tmp/peer.csv)' } }],
+    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'Hidden [outer](/tmp/outer.csv)', raw: {
+      sender: 'source-host:v2-peer0001', peer_payload: 'Visible [peer](/tmp/peer.csv)',
+      input_provenance: { kind: 'peer', verified: true, sender: 'source-host:v2-peer0001', generation: 'peer-generation-1' },
+    } }],
   }) };
   const result = await readDisplayedEvent(chatStreamClient, {
-    streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE, link: 0,
+    streamId: STREAM, generation: GENERATION, seq: SEQUENCE, target: '/tmp/peer.csv',
   });
   assert.equal(result.filePath, '/tmp/peer.csv');
+  assert.equal(result.hostId, 'source-host');
+});
+
+test('TELL rows without matching verified peer provenance cannot select a file host', async () => {
+  const chatStreamClient = { requestStreamEventsRaw: async () => ({
+    type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
+    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'Visible [file](/tmp/peer.csv)', raw: {
+      sender: 'source-host:v2-peer0001', peer_payload: 'Visible [file](/tmp/peer.csv)',
+      input_provenance: { kind: 'peer', verified: false, sender: 'source-host:v2-peer0001', generation: 'peer-generation-1' },
+    } }],
+  }) };
+  await assert.rejects(readDisplayedEvent(chatStreamClient, {
+    streamId: STREAM, generation: GENERATION, seq: SEQUENCE, target: '/tmp/peer.csv',
+  }), error => error.status === 404);
+});
+
+test('a path present only as non-link text invokes no reader', async t => {
+  let readerCalls = 0;
+  await withRoute(t, { text: 'Open /tmp/private.csv when ready.', openReader: async () => {
+    readerCalls++;
+    throw new Error('reader should not be called');
+  } }, async ({ base }) => {
+    const response = await fetch(base + urlFor({ target: '/tmp/private.csv' }));
+    assert.equal(response.status, 404);
+    assert.equal(readerCalls, 0);
+  });
+});
+
+test('asterisk filenames match the visible parser anchor, not a prior parsed label', async () => {
+  const text = '*[earlier](/tmp/a*b.csv)* [intended](/tmp/intended.csv)';
+  const chatStreamClient = { requestStreamEventsRaw: async () => historyReply(text) };
+  const result = await readDisplayedEvent(chatStreamClient, {
+    streamId: STREAM, generation: GENERATION, seq: SEQUENCE, target: '/tmp/intended.csv',
+  });
+  assert.equal(result.filePath, '/tmp/intended.csv');
+  await assert.rejects(readDisplayedEvent(chatStreamClient, {
+    streamId: STREAM, generation: GENERATION, seq: SEQUENCE, target: '/tmp/a*b.csv',
+  }), error => error.status === 404);
 });
 
 test('CSV parser preserves RFC quoting and rejects malformed quote placement', () => {

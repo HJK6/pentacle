@@ -137,16 +137,85 @@ test('visible TELL file link identity round-trips through raw history', async ()
     assert.equal(route.searchParams.get('stream_id'), streamId);
     assert.equal(route.searchParams.get('generation'), generation);
     assert.equal(route.searchParams.get('seq'), String(sequence));
-    assert.equal(route.searchParams.get('link'), '0');
+    assert.equal(route.searchParams.get('target'), '/tmp/peer.csv');
 
     const opened = await readDisplayedEvent({ requestStreamEventsRaw: async () => ({
       type: 'request_stream_events.ok', stream_id: streamId, session_generation: generation,
       events: [{ daemon_seq: sequence, kind: 'TELL', text: 'Hidden [outer](/tmp/outer.csv)',
-        raw: { sender: 'peer:v2-a1', peer_payload: peerBody } }],
+        raw: { sender: 'peer:v2-a1', peer_payload: peerBody, input_provenance: {
+          kind: 'peer', verified: true, sender: 'peer:v2-a1', generation: 'peer-generation-1',
+        } } }],
     }) }, {
-      streamId, hostId: 'hostc', generation, seq: sequence, link: Number(route.searchParams.get('link')),
+      streamId, generation, seq: sequence, target: String(route.searchParams.get('target')),
     });
     assert.equal(opened.filePath, '/tmp/peer.csv');
+    assert.equal(opened.hostId, 'peer');
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+    dom.window.close();
+  }
+});
+
+test('ASSIST_TEXT and TELL routes select only visible pipe-table and asterisk anchors', async () => {
+  const streamId = STREAM;
+  const generation = 'anchor-generation-1';
+  const sequence = 46;
+  const body = [
+    '| [split](/tmp/a|b.csv) | [table](/tmp/table.csv) |',
+    '|---|---|---|',
+    '*[earlier](/tmp/a*b.csv)* [intended](/tmp/intended.csv)',
+  ].join('\n');
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
+  try {
+    const assistant = controllerWithEvents([
+      makeEvent({ daemon_seq: sequence, kind: 'ASSIST_TEXT', text: body }),
+    ], { session_generation: generation });
+    const assistantDetail = assistant.selectSessionDetail(streamId) as never;
+
+    const peerStream = 'source-host:v2-peer0001';
+    const tellItem = {
+      id: 'tell-46', timestampLabel: '', label: peerStream, tone: 'agent', provider: 'codex', source: 'peer',
+      text: body, kind: 'TELL', isUser: false, eventCase: 'peer-agent-message', displayRule: 'bubble:agent',
+      daemonSeq: sequence,
+      disclosure: { mode: 'collapsed-preview', previewText: body, previewTail: '', expandable: true, expandedText: body },
+    } as never;
+    const tellDetail = {
+      streamId, sessionGeneration: generation, title: '', hostTitle: '', providerLabel: '',
+      status: 'idle', statusLabel: 'idle', transcriptItems: [tellItem],
+    } as never;
+    const cases = [
+      { kind: 'ASSIST_TEXT', detail: assistantDetail, event: { kind: 'ASSIST_TEXT', text: body }, hostId: 'hostc' },
+      { kind: 'TELL', detail: tellDetail, event: { kind: 'TELL', text: 'hidden', raw: {
+        sender: peerStream, peer_payload: body,
+        input_provenance: { kind: 'peer', verified: true, sender: peerStream, generation: 'peer-generation-1' },
+      } }, hostId: 'source-host' },
+    ];
+
+    for (const item of cases) {
+      const container = dom.window.document.getElementById('c')!;
+      container.innerHTML = renderTranscriptTimelineHtml(item.detail, CHROME);
+      const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+      const targets = anchors.map(anchor => new URL(anchor.href).searchParams.get('target'));
+      assert.deepEqual(targets, ['/tmp/table.csv', '/tmp/intended.csv'], `${item.kind} DOM anchor set`);
+      const history = { requestStreamEventsRaw: async () => ({
+        type: 'request_stream_events.ok', stream_id: streamId, session_generation: generation,
+        events: [{ daemon_seq: sequence, ...item.event }],
+      }) };
+      for (const target of targets) {
+        const opened = await readDisplayedEvent(history, { streamId, generation, seq: sequence, target: String(target) });
+        assert.equal(opened.filePath, target);
+        assert.equal(opened.hostId, item.hostId);
+      }
+      await assert.rejects(readDisplayedEvent(history, {
+        streamId, generation, seq: sequence, target: '/tmp/a*b.csv',
+      }), error => error.status === 404);
+      await assert.rejects(readDisplayedEvent(history, {
+        streamId, generation, seq: sequence, target: '/tmp/a|b.csv',
+      }), error => error.status === 404);
+    }
   } finally {
     if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
     else delete (globalThis as Record<string, unknown>).window;
@@ -503,7 +572,7 @@ test('G1b: caption-less agent image still renders the assistant media bubble', (
   );
 });
 
-test('HTTPS local-file links carry only the displayed row identity and link ordinal', () => {
+test('HTTPS local-file links carry the displayed row identity and complete target', () => {
   const dom = new JSDOM('', { url: 'https://pentacle.example/' });
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
@@ -517,21 +586,26 @@ test('HTTPS local-file links carry only the displayed row identity and link ordi
     container.innerHTML = html;
     const links = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
     assert.equal(links.length, 3);
-    assert.equal(links[0].getAttribute('href'), '/api/chat/local-file?stream_id=hostc%3Acodex-hostc-1&generation=generation-77&seq=77&link=0');
-    assert.equal(links[1].getAttribute('href'), '/api/chat/local-file?stream_id=hostc%3Acodex-hostc-1&generation=generation-77&seq=77&link=1');
-    assert.equal(links[2].getAttribute('href'), '/api/chat/local-file?stream_id=hostc%3Acodex-hostc-1&generation=generation-77&seq=77&link=2');
+    assert.deepEqual(links.map(anchor => new URL(anchor.href).searchParams.get('target')),
+      ['C:/Users/operator/review.xlsx', '/tmp/a%20review.csv', '/tmp/second.csv']);
+    assert.ok(links.every(anchor => {
+      const route = new URL(anchor.href);
+      return route.searchParams.get('stream_id') === 'hostc:codex-hostc-1'
+        && route.searchParams.get('generation') === 'generation-77'
+        && route.searchParams.get('seq') === '77';
+    }));
     assert.equal(container.querySelector('a[href="https://example.test/"]')?.textContent, 'site');
     assert.match(container.textContent || '', /drive/);
     assert.equal(container.querySelector('a[href^="C:"]'), null);
-    assert.doesNotMatch(links[0].getAttribute('href') || '', /tmp|path=|host=/);
+    assert.doesNotMatch(links[0].getAttribute('href') || '', /path=|host=|link=/);
 
     const peerStream = 'peer-a:codex-peer-a-1';
     const peer = controllerWithEvents([
       makeEvent({ stream_id: peerStream, daemon_seq: 88, kind: 'ASSIST_TEXT', text: '[drive](C:/Users/operator/review.xlsx)' }),
     ], { stream_id: peerStream, host: 'peer-a', session_generation: 'generation-88' });
     container.innerHTML = renderTranscriptTimelineHtml(peer.selectSessionDetail(peerStream) as never, CHROME);
-    assert.equal(container.querySelector('a.is-local-file')?.getAttribute('href'),
-      '/api/chat/local-file?stream_id=peer-a%3Acodex-peer-a-1&generation=generation-88&seq=88&link=0');
+    const peerAnchor = container.querySelector('a.is-local-file') as HTMLAnchorElement | null;
+    assert.equal(new URL(peerAnchor!.href).searchParams.get('target'), 'C:/Users/operator/review.xlsx');
   } finally {
     if (prior) Object.defineProperty(globalThis, 'window', prior);
     else delete (globalThis as { window?: unknown }).window;

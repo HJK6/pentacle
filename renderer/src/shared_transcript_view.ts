@@ -37,7 +37,7 @@ import type {
   MdInline,
   ChatAttachment,
 } from 'pentacle-chat-core';
-import { buildDesignPath, formatAssistantActivity, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { buildDesignPath, formatAssistantActivity, parseAssistantTranscriptMarkdown, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
 import { resolveLinkedFilePath } from '../../lib/local_file_links.cjs';
 import { validVoiceMetadata } from './voice_metadata';
 
@@ -69,13 +69,16 @@ type LocalFileLinkContext = {
   streamId: string;
   generation: string;
   daemonSeq: number;
-  ordinal: number;
 };
 
-function localFileRouteHref(context: LocalFileLinkContext, ordinal: number): string {
-  const query = `stream_id=${encodeURIComponent(context.streamId)}&generation=${encodeURIComponent(context.generation)}`
-    + `&seq=${context.daemonSeq}&link=${ordinal}`;
-  return `/api/chat/local-file?${query}`;
+function localFileRouteHref(context: LocalFileLinkContext, target: string): string {
+  const query = new URLSearchParams({
+    stream_id: context.streamId,
+    generation: context.generation,
+    seq: String(context.daemonSeq),
+    target,
+  });
+  return `/api/chat/local-file?${query.toString()}`;
 }
 
 function webLocalFileContext(item: PentacleTranscriptItem, options: TranscriptRenderOptions): LocalFileLinkContext | null {
@@ -86,8 +89,7 @@ function webLocalFileContext(item: PentacleTranscriptItem, options: TranscriptRe
   const daemonSeq = item.daemonSeq;
   if (!streamId.includes(':')) return null;
   return { streamId, generation,
-    daemonSeq: Number.isSafeInteger(daemonSeq) && Number(daemonSeq) > 0 ? Number(daemonSeq) : 0,
-    ordinal: 0 };
+    daemonSeq: Number.isSafeInteger(daemonSeq) && Number(daemonSeq) > 0 ? Number(daemonSeq) : 0 };
 }
 
 export type ResolvedQuestionRecord = {
@@ -273,12 +275,11 @@ function renderMarkdownInlineHtml(
               : label;
           }
           if (filePath !== null && filePath !== undefined && localFiles) {
-            const ordinal = localFiles.ordinal++;
             const label = renderMarkdownInlineHtml(node.children, localFiles, linkifyExternal);
             if (!localFiles.streamId || !localFiles.generation || !localFiles.daemonSeq) {
               return `<span class="slot-chat-md-link is-file-unavailable" aria-disabled="true" title="File origin is unavailable">${label}</span>`;
             }
-            return `<a class="slot-chat-md-link is-local-file" href="${escapeHtml(localFileRouteHref(localFiles, ordinal))}" target="_blank" rel="noopener noreferrer" data-file-link-ordinal="${ordinal}">${label}</a>`;
+            return `<a class="slot-chat-md-link is-local-file" href="${escapeHtml(localFileRouteHref(localFiles, node.href))}" target="_blank" rel="noopener noreferrer">${label}</a>`;
           }
           if (!linkifyExternal) return escapeHtml(markdownInlineSourceText([node]));
           return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children, localFiles, linkifyExternal)}</a>`;
@@ -376,6 +377,8 @@ function renderChatBody(
   if (commandMatch) {
     return `<div class="slot-chat-line">Ran ${escapeHtml(commandMatch[1])}</div>`;
   }
+  const assistantMarkdownBlocks = parseAssistantTranscriptMarkdown(raw);
+  let assistantMarkdownIndex = 0;
   const lines = raw.split('\n');
   const rendered: string[] = [];
   let inList = false;
@@ -394,7 +397,10 @@ function renderChatBody(
     if (!prose.length) return;
     const chunk = prose.join('\n').replace(/^\n+/, '').replace(/\n+$/, '');
     prose = [];
-    if (chunk.trim()) rendered.push(renderMarkdownBlocksHtml(parseMarkdown(chunk), localFiles));
+    if (chunk.trim()) {
+      const blocks = assistantMarkdownBlocks[assistantMarkdownIndex++] || parseMarkdown(chunk);
+      rendered.push(renderMarkdownBlocksHtml(blocks, localFiles));
+    }
   };
 
   for (const line of lines) {

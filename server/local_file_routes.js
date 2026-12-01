@@ -3,7 +3,11 @@
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { Transform } = require('node:stream');
-const { extractRenderedAssistantFileLinks, extractRenderedPeerFileLinks } = require('../lib/local_file_links.cjs');
+const {
+  resolveLinkedFilePath,
+  extractRenderedAssistantFileAnchorTargets,
+  extractRenderedPeerFileAnchorTargets,
+} = require('../lib/local_file_links.cjs');
 const { FileReadError, openHostFileReader } = require('./local_file_reader');
 
 const ROUTE = '/api/chat/local-file';
@@ -45,7 +49,7 @@ function fileNameHeader(name) {
 function parseRequest(req) {
   if (req.method !== 'GET') throw new RouteError(405, 'Only GET is supported.');
   const url = new URL(req.url, 'http://localhost');
-  const allowed = new Set(['stream_id', 'generation', 'seq', 'link', 'mode']);
+  const allowed = new Set(['stream_id', 'generation', 'seq', 'target', 'mode']);
   for (const key of url.searchParams.keys()) {
     if (!allowed.has(key)) throw new RouteError(400, 'The file link is invalid.');
   }
@@ -57,19 +61,41 @@ function parseRequest(req) {
   const streamId = get('stream_id');
   const generation = get('generation');
   const seqText = get('seq');
-  const linkText = get('link');
+  const target = get('target');
   const mode = get('mode') || 'preview';
   const colon = streamId.indexOf(':');
   const seq = Number(seqText);
-  const link = Number(linkText);
   if (colon <= 0 || colon === streamId.length - 1 || /[\s\\/\0]/.test(streamId)
       || !/^[A-Za-z0-9._-]{1,160}$/.test(generation)
       || !/^\d{1,16}$/.test(seqText) || !Number.isSafeInteger(seq) || seq <= 0
-      || !/^\d{1,5}$/.test(linkText) || !Number.isSafeInteger(link) || link < 0
+      || !target || target.length > 8192 || /[\0\r\n]/.test(target)
       || !['preview', 'download'].includes(mode)) {
     throw new RouteError(400, 'The file link is invalid.');
   }
-  return { streamId, hostId: streamId.slice(0, colon), generation, seq, link, mode };
+  return { streamId, generation, seq, target, mode };
+}
+
+function trustedHostFromStreamId(streamId) {
+  if (typeof streamId !== 'string') return null;
+  const colon = streamId.indexOf(':');
+  if (colon <= 0 || colon === streamId.length - 1 || /[\s\\/\0]/.test(streamId)) return null;
+  const hostId = streamId.slice(0, colon);
+  return /^[A-Za-z0-9._-]{1,128}$/.test(hostId) ? hostId : null;
+}
+
+function displayedAuthorHost(event, kind, reply, identity) {
+  if (kind !== 'TELL') {
+    const sourceStreamId = event.stream_id === undefined ? reply.stream_id : event.stream_id;
+    if (sourceStreamId !== identity.streamId || reply.stream_id !== identity.streamId) return null;
+    return trustedHostFromStreamId(sourceStreamId);
+  }
+  const raw = event.raw && typeof event.raw === 'object' ? event.raw : {};
+  const origin = raw.input_provenance;
+  if (!origin || typeof origin !== 'object' || origin.kind !== 'peer' || origin.verified !== true
+      || typeof origin.sender !== 'string' || !origin.sender
+      || typeof origin.generation !== 'string' || !origin.generation
+      || raw.sender !== origin.sender) return null;
+  return trustedHostFromStreamId(origin.sender);
 }
 
 function unknownGeneration(error) {
@@ -105,13 +131,16 @@ async function readDisplayedEvent(chatStreamClient, identity) {
       || typeof event.text !== 'string') {
     throw new RouteError(404, 'This message is unavailable.');
   }
+  const hostId = displayedAuthorHost(event, kind, reply, identity);
+  if (!hostId) throw new RouteError(404, 'This file origin is unavailable.');
   const renderedText = kind === 'TELL' ? String(event.raw?.peer_payload || event.text) : event.text;
-  const links = kind === 'TELL'
-    ? extractRenderedPeerFileLinks(renderedText)
-    : extractRenderedAssistantFileLinks(renderedText);
-  const filePath = links[identity.link];
+  const targets = kind === 'TELL'
+    ? extractRenderedPeerFileAnchorTargets(renderedText)
+    : extractRenderedAssistantFileAnchorTargets(renderedText);
+  if (!targets.includes(identity.target)) throw new RouteError(404, 'This file link is unavailable.');
+  const filePath = resolveLinkedFilePath(identity.target);
   if (typeof filePath !== 'string') throw new RouteError(404, 'This file link is unavailable.');
-  return { event, filePath };
+  return { event, hostId, filePath };
 }
 
 function parseCsv(buffer) {
@@ -203,8 +232,14 @@ function runXlsxPreview(buffer, { spawnProcess = spawn, signal } = {}) {
 }
 
 function renderDownloadHref(identity) {
-  return `${ROUTE}?stream_id=${encodeURIComponent(identity.streamId)}&generation=${encodeURIComponent(identity.generation)}`
-    + `&seq=${identity.seq}&link=${identity.link}&mode=download`;
+  const query = new URLSearchParams({
+    stream_id: identity.streamId,
+    generation: identity.generation,
+    seq: String(identity.seq),
+    target: identity.target,
+    mode: 'download',
+  });
+  return `${ROUTE}?${query.toString()}`;
 }
 
 function renderRetryHref(identity) {
@@ -216,7 +251,7 @@ function renderPage(identity, fileName, content, notice = '') {
   const validIdentity = identity && typeof identity.streamId === 'string' && identity.streamId.includes(':')
     && typeof identity.generation === 'string' && identity.generation.length > 0
     && Number.isSafeInteger(identity.seq) && identity.seq > 0
-    && Number.isSafeInteger(identity.link) && identity.link >= 0;
+    && typeof identity.target === 'string' && identity.target.length > 0;
   const download = validIdentity ? `<a class="download" href="${escapeHtml(renderDownloadHref(identity))}" download>Download original</a>` : '';
   const retry = validIdentity && notice
     ? `<a class="download" href="${escapeHtml(renderRetryHref(identity))}">Retry</a>` : '';
@@ -366,13 +401,13 @@ function createLocalFileRoute({ CONFIG, chatStreamClient, authorize = () => fals
   let activeReaders = 0;
   async function handleRequest(req, res) {
     for (const [key, value] of Object.entries(PRIVATE_HEADERS)) res.setHeader(key, value);
-    if (!authorize(req)) { sendHtml(res, 401, renderPage({ streamId: '', generation: '', seq: 0, link: 0 }, 'File unavailable', '', 'Authentication is required.')); return true; }
+    if (!authorize(req)) { sendHtml(res, 401, renderPage({ streamId: '', generation: '', seq: 0, target: '' }, 'File unavailable', '', 'Authentication is required.')); return true; }
     let identity;
     try { identity = parseRequest(req); }
     catch (error) {
       res.setHeader('allow', 'GET');
       sendHtml(res, error instanceof RouteError ? error.status : 400,
-        renderPage({ streamId: '', generation: '', seq: 0, link: 0 }, 'File unavailable', '', error.message || 'The file link is invalid.'));
+        renderPage({ streamId: '', generation: '', seq: 0, target: '' }, 'File unavailable', '', error.message || 'The file link is invalid.'));
       return true;
     }
     if (activeReaders >= maxReaders) {
@@ -385,8 +420,8 @@ function createLocalFileRoute({ CONFIG, chatStreamClient, authorize = () => fals
     res.once('close', cancelIfClosed);
     let reader;
     try {
-      const { filePath } = await readDisplayedEvent(chatStreamClient, identity);
-      reader = await openReader(CONFIG, identity.hostId, filePath, { spawnProcess, signal: aborter.signal });
+      const { filePath, hostId } = await readDisplayedEvent(chatStreamClient, identity);
+      reader = await openReader(CONFIG, hostId, filePath, { spawnProcess, signal: aborter.signal });
       if (identity.mode === 'download') {
         await sendDownload(req, res, reader, aborter);
         return true;

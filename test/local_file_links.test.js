@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { resolveLinkedFilePath, extractRenderedAssistantFileLinks } = require('../lib/local_file_links.cjs');
+const { resolveLinkedFilePath, extractRenderedAssistantFileAnchorTargets } = require('../lib/local_file_links.cjs');
 
 test('local file destinations decode path data while preserving existing Web routes and links', () => {
   assert.equal(resolveLinkedFilePath('/Volumes/T7/review%20data/report.xlsx'),
@@ -18,7 +18,7 @@ test('local file destinations decode path data while preserving existing Web rou
   assert.equal(resolveLinkedFilePath('//server/share/report.xlsx'), null);
 });
 
-test('file link ordinals follow rendered assistant prose and skip code and non-prose rows', () => {
+test('assistant file targets come from rendered Markdown anchors and skip code and suppressed rows', () => {
   const text = [
     'Open [one](/tmp/one.xlsx) and [two](</tmp/a review.csv>).',
     '',
@@ -28,23 +28,32 @@ test('file link ordinals follow rendered assistant prose and skip code and non-p
     '[fenced](/tmp/fenced.xlsx)',
     '```',
     '',
-    'Ran cat [hidden](/tmp/command.xlsx)',
+    'Messages to be submitted after next tool call [queued](/tmp/queued.xlsx)',
     '',
     'Visible [three](/tmp/three.xlsx)',
   ].join('\n');
-  assert.deepEqual(extractRenderedAssistantFileLinks(text), [
-    '/tmp/one.xlsx', '/tmp/a review.csv', '/tmp/three.xlsx',
+  assert.deepEqual(extractRenderedAssistantFileAnchorTargets(text), [
+    '/tmp/one.xlsx', '/tmp/a%20review.csv', '/tmp/three.xlsx',
   ]);
 });
 
 test('native drive paths map to the source host WSL drive mount', () => {
-  assert.deepEqual(extractRenderedAssistantFileLinks('[drive](C:/Users/a%20b/source.xlsx)'),
-    ['/mnt/c/Users/a b/source.xlsx']);
-  assert.deepEqual(extractRenderedAssistantFileLinks('[drive](D:\\Users\\a\\source.xlsx)'),
-    ['/mnt/d/Users/a/source.xlsx']);
+  assert.deepEqual(extractRenderedAssistantFileAnchorTargets('[drive](C:/Users/a%20b/source.xlsx)'),
+    ['C:/Users/a%20b/source.xlsx']);
+  assert.deepEqual(extractRenderedAssistantFileAnchorTargets('[drive](D:\\Users\\a\\source.xlsx)'),
+    ['D:\\Users\\a\\source.xlsx']);
 });
 
-test('table link ordinals follow the links the Markdown renderer actually creates', () => {
+test('table targets follow the links the Markdown renderer actually creates', () => {
   const text = '| [split](/tmp/a|b.csv) | [visible](/tmp/visible.csv) |\n|---|---|---|';
-  assert.deepEqual(extractRenderedAssistantFileLinks(text), ['/tmp/visible.csv']);
+  assert.deepEqual(extractRenderedAssistantFileAnchorTargets(text), ['/tmp/visible.csv']);
+});
+
+test('emphasis containing an asterisk filename yields only the visible Markdown anchor target', () => {
+  const text = '*[earlier](/tmp/a*b.csv)* [intended](/tmp/intended.csv)';
+  assert.deepEqual(extractRenderedAssistantFileAnchorTargets(text), ['/tmp/intended.csv']);
+});
+
+test('a path mentioned only as ordinary prose is not a local-file anchor', () => {
+  assert.deepEqual(extractRenderedAssistantFileAnchorTargets('Open /tmp/private.csv when ready.'), []);
 });

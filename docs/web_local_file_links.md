@@ -7,12 +7,13 @@ attachments keep their existing behavior.
 
 ## Event identity and access
 
-The browser sends only the stream ID, session generation, daemon event sequence,
-link ordinal and preview or download mode. It does not send a file path or host.
-The server uses the authenticated chat client to read that exact event through
-the existing chat-history operation, then resolves the selected link from the
-event text and the configured execution-host map. A caller cannot replace the
-event's path or choose a different host in query parameters.
+The browser sends the stream ID, session generation, daemon event sequence, the
+complete target from the displayed link, and preview or download mode. It does
+not send a host or an unmatched path. The server uses the authenticated chat
+client to read that exact event through the existing chat-history operation,
+then matches the target against local-file anchors produced by the same
+`parseMarkdown` transcript logic as the renderer. A path mentioned only in
+prose, code, or another event cannot select a file.
 
 The existing Web authentication runs before the route. The route also applies
 the same viewer, login or loopback check used by the host. It does not add a
@@ -21,10 +22,13 @@ the identified message, the listed file can be opened. This keeps the read
 behavior aligned with the history already served to Web.
 
 POSIX absolute paths and mounted Windows drive paths are resolved on the host
-identified by the event's stream. Drive paths map to `/mnt/<drive>/...` for
-source hosts that expose those mounts. Pentacle's own routes, fragments, network
-shares and external URLs are not treated as files. `:line` references prefer a
-literal filename with that suffix, then fall back to the underlying file.
+identified by the server-verified source stream. Native assistant rows use the
+host from the returned event stream; a peer `TELL` uses the verified sender in
+the same history read's input provenance. Drive paths map to
+`/mnt/<drive>/...` for source hosts that expose those mounts. Pentacle's own
+routes, fragments, network shares and external URLs are not treated as files.
+`:line` references prefer a literal filename with that suffix, then fall back
+to the underlying file.
 
 ## Preview and download
 

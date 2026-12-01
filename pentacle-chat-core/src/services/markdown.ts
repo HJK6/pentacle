@@ -59,6 +59,8 @@ const UL_RE = /^[-*+]\s+(.*)$/;
 const OL_RE = /^\d+[.)]\s+(.*)$/;
 const TABLE_DELIMITER_RE = /^\s*:?-{1,}:?\s*$/;
 const WINDOWS_PATH_RE = /^[a-z]:[\\/]/i;
+const TRANSCRIPT_TREE_CHARS = /[─│┌┐└┘├┤┬┴┼━┃┏┓┗┛┣┫┳┻╋]/;
+const TRANSCRIPT_NOISE_LABEL = /^(Explored|Ran|Viewed Image|Edited|Read|Search|Searched|Updated|Monitor|Waited for background terminal)$/i;
 
 // Only these URL schemes (plus scheme-relative/relative/anchor) are allowed on
 // a link href; anything else (notably `javascript:`/`data:`) degrades to text.
@@ -339,5 +341,57 @@ export function parseMarkdown(input: string): MdBlock[] {
     blocks.push({ type: 'paragraph', children });
   }
 
+  return blocks;
+}
+
+/**
+ * Parse only the Markdown chunks that renderChatBody presents as assistant
+ * prose. The Web renderer and server-side link verifier share these exact
+ * blocks so a route can authorize only anchors the transcript can render.
+ */
+export function parseAssistantTranscriptMarkdown(input: string): MdBlock[][] {
+  const raw = String(input ?? '');
+  if (TRANSCRIPT_TREE_CHARS.test(raw)
+      && !/^(Explored|Ran|Viewed Image|Edited|Read|Search|Searched|Updated|Monitor|Waited for background terminal)\n/i.test(raw)) return [];
+  if (/^Ran ([^\n]+)(?:\n|$)/.test(raw)) return [];
+
+  const blocks: MdBlock[][] = [];
+  const lines = raw.split('\n');
+  let inList = false;
+  let prose: string[] = [];
+  const flushProse = (): void => {
+    if (!prose.length) return;
+    const chunk = prose.join('\n').replace(/^\n+/, '').replace(/\n+$/, '');
+    prose = [];
+    if (chunk.trim()) blocks.push(parseMarkdown(chunk));
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (inList) inList = false;
+      else prose.push('');
+      continue;
+    }
+    if (/^[•⎿]?\s*Working \([^)]*\).*\/ps to view.*\/stop to close/i.test(trimmed)) continue;
+    if (/^[•⎿]?\s*Waiting for background terminal \([^)]*\).*\/ps to view.*\/stop to close/i.test(trimmed)) continue;
+    if (/^Messages to be submitted after next tool call/i.test(trimmed)
+        || /^[↳→]\s*/.test(trimmed)
+        || /^[─━═-]{6,}$/.test(trimmed)
+        || /worked for \d+/i.test(trimmed)
+        || TRANSCRIPT_NOISE_LABEL.test(trimmed)) {
+      flushProse();
+      inList = false;
+      continue;
+    }
+    if (/^[└├│]/.test(trimmed)) {
+      flushProse();
+      inList = true;
+      continue;
+    }
+    prose.push(line);
+  }
+
+  flushProse();
   return blocks;
 }
