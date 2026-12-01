@@ -53,8 +53,8 @@ test('copies the current full stream ID and shows success only after clipboard c
 test('a rejected or refused clipboard write shows retryable failure, then success on retry', async () => {
   let result = Promise.reject(new Error('permission denied'));
   const writes = [];
-  const h = harness({ getStreamId: () => 'thoth:v2-B', writeText: value => { writes.push(value); return result; } });
-  h.control.setStreamId('thoth:v2-B');
+  const h = harness({ getStreamId: () => 'node-b:v2-B', writeText: value => { writes.push(value); return result; } });
+  h.control.setStreamId('node-b:v2-B');
 
   assert.equal(await h.control.copy(), false);
   assert.equal(h.control.element.classList.contains('is-copy-failed'), true);
@@ -64,7 +64,7 @@ test('a rejected or refused clipboard write shows retryable failure, then succes
 
   result = Promise.resolve(undefined);
   assert.equal(await h.control.copy(), true);
-  assert.deepEqual(writes, ['thoth:v2-B', 'thoth:v2-B']);
+  assert.deepEqual(writes, ['node-b:v2-B', 'node-b:v2-B']);
   assert.equal(h.control.element.getAttribute('aria-label'), 'Agent ID copied');
 });
 
