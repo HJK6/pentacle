@@ -11,6 +11,10 @@
   --text:#edf1ef;--dim:#a2aca7;--faint:#69736e;--icon:#838d88;
   /* accent (from the logo) and attention; --ink is text set on either */
   --accent:#4ee6ac;--accent-hi:#7bf0c2;--accent-soft:rgba(78,230,172,.11);--accent-glow:rgba(78,230,172,.3);--accent-line:rgba(78,230,172,.4);--amber:#ffd84d;--amber-soft:rgba(255,216,77,.11);--amber-line:rgba(255,216,77,.42);--ink:#05130d;
+  /* Foreclosure keeps the original pipeline palette. */
+  --foreclosure-canvas:#0c1310;--foreclosure-surface:#121e18;--foreclosure-line:#254432;
+  --foreclosure-text:#e2eee5;--foreclosure-dim:#a2b8a9;--foreclosure-confirmed:#56d364;
+  --foreclosure-warning:#eac358;--foreclosure-error:#f47067;
   /* terminal, shadows */
   --term-bg:#050706;--term-text:#c3cbc7;--term-strong:#edf1ef;--shade:rgba(0,0,0,.35);--shade-pop:rgba(0,0,0,.6);
   /* type: body, titles, small labels, code */
@@ -24,6 +28,9 @@ html[data-theme=light],.sw-light{
   --hover:rgba(16,28,22,.05);--press:rgba(16,28,22,.09);--line:rgba(16,28,22,.1);--line-strong:rgba(16,28,22,.26);--edge:rgba(16,28,22,.08);
   --text:#141816;--dim:#4d5852;--faint:#6f7a74;--icon:#5f6a64;
   --accent:#0b8a5d;--accent-hi:#09774f;--accent-soft:rgba(11,138,93,.1);--accent-glow:rgba(11,138,93,.3);--accent-line:rgba(11,138,93,.45);--amber:#a66d00;--amber-soft:rgba(166,109,0,.11);--amber-line:rgba(166,109,0,.45);--ink:#ffffff;
+  --foreclosure-canvas:#f4f8f5;--foreclosure-surface:#fff;--foreclosure-line:#cfdfd4;
+  --foreclosure-text:#16271d;--foreclosure-dim:#4b6556;--foreclosure-confirmed:#11794a;
+  --foreclosure-warning:#885b05;--foreclosure-error:#b33329;
   --term-bg:#141816;--term-text:#c3cbc7;--term-strong:#f2f5f3;--shade:rgba(20,30,25,.1);--shade-pop:rgba(20,30,25,.2);
   --logo-blend:normal}
 html[data-theme=cosmic],.sw-cosmic{
@@ -768,14 +775,12 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .version-notice:not([hidden]){flex:none;padding:10px 16px;background:var(--amber);color:var(--ink);text-align:center;font:600 14px var(--font)}
 
 .card.foreclosure-dashboard{
-  --board-bg:#0c1310;--bg2:#121e18;--border:#254432;
-  --fg:#e2eee5;--fg-dim:#a2b8a9;--green:#56d364;--blue:#56d364;--yellow:#eac358;--red:#f47067;
+  --bg2:var(--foreclosure-surface);--border:var(--foreclosure-line);
+  --fg:var(--foreclosure-text);--fg-dim:var(--foreclosure-dim);
+  --green:var(--foreclosure-confirmed);--blue:var(--foreclosure-confirmed);
+  --yellow:var(--foreclosure-warning);--red:var(--foreclosure-error);
   min-width:312px;min-height:0;overflow:hidden;display:flex;flex-direction:column;
-  background:var(--board-bg);color:var(--fg);container-type:inline-size;
-}
-html[data-theme=light] .card.foreclosure-dashboard{
-  --board-bg:#f4f8f5;--bg2:#fff;--border:#cfdfd4;--fg:#16271d;--fg-dim:#4b6556;
-  --green:#11794a;--blue:#11794a;--yellow:#885b05;--red:#b33329;
+  background:var(--foreclosure-canvas);color:var(--fg);container-type:inline-size;
 }
 .foreclosure-head{display:flex;align-items:center;gap:4px;padding:12px max(16px,3%);border-bottom:1px solid var(--border)}
 .foreclosure-head h1{font-size:18px;letter-spacing:.02em;margin:0 auto 0 0}
@@ -789,8 +794,8 @@ html[data-theme=light] .card.foreclosure-dashboard{
   border:1px solid var(--border);border-radius:999px;color:var(--fg);
   font-size:12px;padding:5px 9px;white-space:nowrap
 }
-.foreclosure-content .pipeline-status:is([data-status=awaiting_propertyradar],[data-status=blocked]){color:var(--yellow);border-color:currentColor}
-.foreclosure-content .pipeline-status:is([data-status=success],[data-status=verified],[data-status=scraping],[data-status=qualifying]){color:var(--green);border-color:currentColor}
+.foreclosure-content .pipeline-status:is([data-status=awaiting_propertyradar],[data-status=blocked]){color:var(--foreclosure-warning);border-color:currentColor}
+.foreclosure-content .pipeline-status:is([data-status=success],[data-status=verified],[data-status=scraping],[data-status=qualifying]){color:var(--foreclosure-confirmed);border-color:currentColor}
 .foreclosure-flow .pipeline-flow{
   display:grid;align-items:stretch;grid-template-columns:repeat(4,minmax(0,1fr) 20px) minmax(0,1fr);gap:8px;
   padding:12px 4px 16px;overflow:visible
@@ -799,9 +804,9 @@ html[data-theme=light] .card.foreclosure-dashboard{
   color:var(--fg);font:inherit;cursor:pointer;min-width:0;max-width:none;min-height:114px;
   padding:16px 8px 14px;display:grid;align-content:center;justify-items:center;gap:4px
 }
-.foreclosure-flow .pipeline-stage:focus-visible,.foreclosure-details summary:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
-.foreclosure-flow .pipeline-stage:is(:hover,:focus-visible){background:color-mix(in srgb,var(--bg2) 91%,var(--green))}
-.foreclosure-flow .pipeline-stage.waiting .pipeline-stage-pulse{--stage-color:var(--yellow)}
+.foreclosure-flow .pipeline-stage:focus-visible,.foreclosure-details summary:focus-visible{outline:2px solid var(--foreclosure-confirmed);outline-offset:3px}
+.foreclosure-flow .pipeline-stage:is(:hover,:focus-visible){background:color-mix(in srgb,var(--bg2) 91%,var(--foreclosure-confirmed))}
+.foreclosure-flow .pipeline-stage.waiting .pipeline-stage-pulse{--stage-color:var(--foreclosure-warning)}
 .foreclosure-flow .stage-label{color:var(--fg);font-weight:700;overflow-wrap:anywhere}
 .foreclosure-flow .stage-secondary{margin:0;font-variant-numeric:tabular-nums}
 .foreclosure-flow .pipeline-flow .pipeline-arrow{align-self:center;width:auto;padding:0;font-size:20px}
@@ -810,7 +815,7 @@ html[data-theme=light] .card.foreclosure-dashboard{
 .foreclosure-coverage span{color:var(--fg-dim);font-variant-numeric:tabular-nums}
 .foreclosure-coverage progress{display:block;appearance:none;width:100%;height:5px;margin-top:10px;border:0;border-radius:4px;overflow:hidden}
 .foreclosure-coverage progress::-webkit-progress-bar{background:var(--border)}
-.foreclosure-coverage progress::-webkit-progress-value{background:var(--green);transition:width .3s ease}
+.foreclosure-coverage progress::-webkit-progress-value{background:var(--foreclosure-confirmed);transition:width .3s ease}
 .foreclosure-body dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));gap:9px 14px;margin:0}
 .foreclosure-body dt{color:var(--fg-dim);font-size:12px}
 .foreclosure-body dd{margin:3px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
