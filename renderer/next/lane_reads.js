@@ -92,7 +92,8 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
 
   function currentReply(entry) {
     const current = laneFor(entry.laneId);
-    return entry.reply && entry.detailRevision === laneRevision(current) ? entry.reply : null;
+    return entry.reply && entry.detailRevision === laneRevision(current)
+      && (entry.reply.lane.version == null || entry.reply.lane.version === current?.version) ? entry.reply : null;
   }
 
   function stateFor(entry) {
@@ -148,6 +149,8 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       entry.reply = null;
       entry.detailRevision = null;
     }
+    entry.deferred = false;
+    entry.hiddenRevisionChanged = false;
     entry.status = 'failed';
     entry.error = errorMessage(error);
     entry.settledAt = now();
@@ -168,14 +171,28 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     emit();
   }
 
-  function restart(entry, { countRevision = true, preserveReply = true, resetRestarts = false, error } = {}) {
-    if (countRevision && entry.revisionRestarts >= 1) {
-      fail(entry, error || protocolError('Lane detail changed more than once while reading'));
+  function waitForInventory(entry, revision, version, reply = null) {
+    clearWaiting(entry);
+    const waiting = { revision, version, reply };
+    entry.waitingReply = waiting;
+    entry.waitingTimer = setTimeout(() => {
+      if (entry.waitingReply === waiting) fail(entry, protocolError('Lane detail did not match inventory'));
+    }, INVENTORY_WAIT_MS);
+    entry.waitingTimer.unref?.();
+  }
+
+  function restart(entry, target = null) {
+    if (entry.revisionRestarts >= 1) {
+      fail(entry, protocolError('Lane detail changed more than once while reading'));
       return;
     }
-    if (countRevision) entry.revisionRestarts += 1;
-    if (resetRestarts) entry.revisionRestarts = 0;
-    start(entry, { preserveReply, resetRestarts: false });
+    entry.revisionRestarts += 1;
+    if (target && (target.detail_revision !== entry.revision || (target.lane.version ?? null) !== entry.version)) {
+      // The bridge can still serve page one from its old inventory cache.
+      waitForInventory(entry, target.detail_revision, target.lane.version ?? null);
+      return;
+    }
+    start(entry, { preserveReply: !!currentReply(entry), resetRestarts: false });
   }
 
   function validateReply(reply, laneId) {
@@ -301,7 +318,6 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     const memberIds = new Set();
     const cursors = new Set();
     let after;
-    let expectedRevision = null;
     let expectedTotal = null;
     let conditional = !entry.deltaUnsupported;
     let recovering = false;
@@ -335,13 +351,12 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       if (!after && conditional && typeof reply?.cursor !== 'string') entry.deltaUnsupported = true;
       const revision = validateReply(reply, entry.laneId);
       if (recovering && reply.type !== 'work_lanes.show.ok') throw protocolError();
-      if (expectedRevision !== null && revision !== expectedRevision) {
-        const moved = new Error('Lane detail revision changed between pages');
-        moved.revisionChange = true;
-        throw moved;
-      }
       const page = validatePage(reply, entry.laneId, entry.kind === 'goal' ? entry.goalId : null);
-      if (expectedRevision === null) expectedRevision = revision;
+      const first = pages[0] || reply;
+      if (first.detail_revision !== revision || (first.lane.version ?? null) !== (reply.lane.version ?? null)) {
+        restart(entry, reply);
+        return CANCELLED;
+      }
       if (expectedTotal !== null && page.total !== expectedTotal) throw protocolError();
       if (expectedTotal === null) expectedTotal = page.total;
 
@@ -358,7 +373,6 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
         const members = pages.flatMap(item => item.members);
         const summaryMembers = pages.flatMap(item => item.projection.members);
         if (members.length !== expectedTotal || memberIds.size !== expectedTotal) throw protocolError();
-        const first = pages[0];
         const allIds = members.map(member => member.spec_id);
         const explicitPositions = Object.assign({}, ...pages.map(item => item.explicit_member_positions || {}));
         return {
@@ -390,28 +404,18 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       if (reply === CANCELLED || token !== entry.token) return;
       const revision = reply.detail_revision;
       const currentRevision = laneRevision(entry.lane);
-      if (revision === currentRevision) {
+      if (revision === currentRevision && (reply.lane.version == null || reply.lane.version === entry.version)) {
         hold(entry, reply, revision);
-      } else if (currentRevision !== entry.startedRevision) {
-        restart(entry, { countRevision: true, preserveReply: false });
+      } else if (entry.revisionRestarts || currentRevision !== entry.startedRevision) {
+        restart(entry);
       } else {
         // A hash has no ordering. Keep the checked reply hidden until a frame
         // for its exact revision arrives or another frame supersedes it.
-        clearWaiting(entry);
-        const waiting = { reply, revision, version: reply.lane?.version ?? null };
-        entry.waitingReply = waiting;
-        entry.waitingTimer = setTimeout(() => {
-          if (entry.waitingReply === waiting) fail(entry, protocolError('Lane detail did not match inventory'));
-        }, INVENTORY_WAIT_MS);
-        entry.waitingTimer.unref?.();
-        entry.status = 'loading';
-        entry.error = null;
-        emit();
+        waitForInventory(entry, revision, reply.lane.version ?? null, reply);
       }
     } catch (error) {
       if (token !== entry.token) return;
-      if (error?.revisionChange) restart(entry, { countRevision: true, preserveReply: currentReply(entry) !== null, error });
-      else fail(entry, error);
+      fail(entry, error);
     }
   }
 
@@ -503,8 +507,10 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       entry.fingerprint = nextFingerprint;
       if (!changed) continue;
 
-      if (hidden()) {
-        if (oldRevision !== nextRevision || oldVersion !== nextVersion) {
+      const waiting = entry.waitingReply;
+      const identityChanged = oldRevision !== nextRevision || oldVersion !== nextVersion;
+      if (hidden() && (entry.status !== 'loading' || waiting?.reply)) {
+        if (identityChanged) {
           entry.hiddenRevisionChanged = true;
           if (entry.status === 'loading' && !entry.deferred) {
             entry.token += 1;
@@ -514,22 +520,14 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
         continue;
       }
 
-      if (entry.waitingReply) {
-        if (entry.waitingReply.revision === nextRevision) {
-          if (entry.waitingReply.version === nextVersion) hold(entry, entry.waitingReply.reply, entry.waitingReply.revision);
-          else restart(entry, { preserveReply: false });
-          continue;
-        }
-        if (oldRevision === nextRevision && oldVersion === nextVersion) continue;
-        restart(entry, {
-          preserveReply: entry.detailRevision === nextRevision,
-        });
-        continue;
-      }
-
       if (entry.status === 'loading') {
-        if (oldRevision === nextRevision && oldVersion === nextVersion) continue;
-        restart(entry, { preserveReply: false });
+        if (!identityChanged || (entry.deferred && !entry.revisionRestarts)) continue;
+        if (waiting && waiting.revision === nextRevision && waiting.version === nextVersion) {
+          if (waiting.reply) hold(entry, waiting.reply, nextRevision);
+          else start(entry, { resetRestarts: false });
+        } else {
+          restart(entry);
+        }
       } else {
         const revisionChanged = oldRevision !== nextRevision;
         if (revisionChanged) {
@@ -593,7 +591,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       if (!entry.active || !laneFor(entry.laneId)) continue;
       if (entry.deferred || (entry.status !== 'loading'
         && (entry.hiddenRevisionChanged || now() - entry.settledAt > SETTLED_REFRESH_MS))) {
-        start(entry, { preserveReply: currentReply(entry) !== null });
+        start(entry, { preserveReply: currentReply(entry) !== null, resetRestarts: !entry.deferred });
       }
       entry.hiddenRevisionChanged = false;
     }
