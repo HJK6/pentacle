@@ -292,7 +292,9 @@ def _guard_open_members_conn(conn, lane, operation, payload, confirmation, actor
     """
     members = None
     try:
-        if operation == "set_members" and lane["work_state"] != "done":
+        if operation == "set_members" and lane["work_state"] != "done" and set(payload) == {"append_member"}:
+            members, _ = validate_members([payload["append_member"]], None)
+        elif operation == "set_members" and lane["work_state"] != "done":
             if set(payload) - {"members", "no_spec_reason", "reason"} or "members" not in payload:
                 return
             snapshot = effective_membership_ids_conn(conn)
@@ -810,7 +812,7 @@ class _WorkLanesStoreMixin:
         self, *, stream_id: str, request_id: str, operation: str, lane_id: str | None,
         expected_lane_version: int | None, payload: dict[str, Any], actor_stream_id: str,
         actor_generation: str, binding_name: str, env_binding: dict[str, str] | None,
-        confirmation: dict[str, Any] | None = None,
+        confirmation: dict[str, Any] | None = None, resolved_append: str | None = None,
     ) -> dict[str, Any]:
         if operation not in PRODUCT_OPERATIONS or not request_id or not isinstance(payload, dict):
             raise ValueError("work_lane_operation_invalid")
@@ -829,7 +831,7 @@ class _WorkLanesStoreMixin:
                                      lane_id=lane_id, expected=expected_lane_version, payload=payload,
                                      actor=actor_stream_id, generation=actor_generation,
                                      binding_name=binding_name, env_binding=env_binding,
-                                     confirmation=confirmation, digest=digest, fault=fault,
+                                     confirmation=confirmation, digest=digest, fault=fault, resolved_append=resolved_append,
                                      activity_reader=getattr(self, "lane_presence_reader", None),
                                      capture_age_reader=getattr(self, "lane_capture_age_reader", None),
                                      external_config=getattr(self, "external_work_config", None))
@@ -1285,8 +1287,33 @@ def _lane_work_status_conn(conn, lane_id: str) -> str:
                             bool(row.get("_work_index_available")))
 
 
+def _replace_members_conn(conn, lane, payload):
+    if set(payload) - {"members", "no_spec_reason", "reason"} or "members" not in payload:
+        raise ValueError("work_lane_payload_invalid")
+    snapshot = effective_membership_ids_conn(conn)
+    prior_members = effective_member_ids(conn, lane, snapshot)
+    derived = {identity for identity, target in snapshot["assigned"].items() if target == lane["lane_id"]}
+    members, reason = validate_members(payload["members"], payload.get("no_spec_reason"), derived=bool(derived))
+    if (not derived <= set(members) or any(snapshot["assigned"].get(identity, lane["lane_id"]) != lane["lane_id"]
+                                          for identity in members)):
+        raise ValueError("work_lane_members_source_epic_required: change the source epic to move goal-derived work")
+    legacy = [identity for identity in members if identity not in derived]
+    removal_reason = _text(payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_payload_invalid")
+    in_use = _assigned_seats_conn(conn, [identity for identity in prior_members if identity not in members])
+    if members == prior_members and reason == lane.get("no_spec_reason"):
+        raise ValueError("work_lane_members_unchanged")
+    event_payload = {"members": members, "no_spec_reason": reason}
+    if in_use:
+        # Removing a live assignment is explicit, never silent (A7).
+        if not removal_reason:
+            raise WorkLaneMemberInUse(in_use)
+        event_payload.update(reason=removal_reason, assigned_seats=in_use)
+    return legacy, event_payload, members != prior_members
+
+
 def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, payload, actor, generation,
-                binding_name, env_binding, confirmation, digest, fault, activity_reader=None, capture_age_reader=None, external_config=None) -> dict[str, Any]:
+                binding_name, env_binding, confirmation, digest, fault, resolved_append=None,
+                activity_reader=None, capture_age_reader=None, external_config=None) -> dict[str, Any]:
     from store_assistant_binding import _binding_conn
     binding = _binding_conn(conn, env_binding or {}, name=binding_name, include_target=False)
     if (not actor or not generation or binding.get("stream_id") != actor
@@ -1461,34 +1488,28 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if "icon" in payload:
                 changes["icon"] = validate_icon(payload["icon"])
         elif operation == "set_members":
-            if set(payload) - {"members", "no_spec_reason", "reason"} or "members" not in payload:
-                raise ValueError("work_lane_payload_invalid")
-            snapshot = effective_membership_ids_conn(conn)
-            prior_members = effective_member_ids(conn, lane, snapshot)
-            derived = {identity for identity, target in snapshot["assigned"].items() if target == lane["lane_id"]}
-            members, reason = validate_members(payload["members"], payload.get("no_spec_reason"), derived=bool(derived))
-            if (not derived <= set(members) or any(snapshot["assigned"].get(identity, lane["lane_id"]) != lane["lane_id"]
-                                                  for identity in members)):
-                raise ValueError("work_lane_members_source_epic_required: change the source epic to move goal-derived work")
-            legacy = [identity for identity in members if identity not in derived]
-            removal_reason = _text(payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_payload_invalid")
-            in_use = _assigned_seats_conn(conn, [identity for identity in prior_members if identity not in members])
-            if members == prior_members and reason == lane.get("no_spec_reason"):
-                raise ValueError("work_lane_members_unchanged")
-            changes.update(members_json=_canonical(legacy), no_spec_reason=reason)
-            if members != prior_members:
-                # Membership is a new completion condition even if both sets
-                # are terminal. Clear atomically with the committed replacement;
-                # request replay/unchanged refusal returns before this point.
+            if "append_member" in payload:
+                if set(payload) != {"append_member"}:
+                    raise ValueError("work_lane_payload_invalid")
+                target = payload["append_member"]
+                validate_members([target], None)
+                snapshot = effective_membership_ids_conn(conn)
+                if target in effective_member_ids(conn, lane, snapshot):
+                    raise ValueError("work_lane_members_unchanged")
+                if snapshot["assigned"].get(target, lane_id) != lane_id:
+                    raise ValueError("work_lane_members_source_epic_required: change the source epic to move goal-derived work")
+                if target != resolved_append:
+                    raise ValueError("work_lane_member_unresolved")
+                legacy = [*member_ids(lane), target]
+                event_payload = {"no_spec_reason": None}
+                membership_changed = True
+            else:
+                legacy, event_payload, membership_changed = _replace_members_conn(conn, lane, payload)
+            changes.update(members_json=_canonical(legacy), no_spec_reason=event_payload["no_spec_reason"])
+            if membership_changed:
                 conn.execute("UPDATE v2_work_lane_episodes SET cleared_at=? "
                              "WHERE lane_id=? AND kind='completed' AND cleared_at IS NULL",
                              (stamp, lane["lane_id"]))
-            event_payload = {"members": members, "no_spec_reason": reason}
-            if in_use:
-                # Removing a live assignment is explicit, never silent (A7).
-                if not removal_reason:
-                    raise WorkLaneMemberInUse(in_use)
-                event_payload.update(reason=removal_reason, assigned_seats=in_use)
         elif operation == "set_owner":
             if set(payload) - {"to", "reason", "operator_confirmation"} or payload.get("to") not in OWNER_KINDS:
                 raise ValueError("work_lane_payload_invalid")
@@ -1532,6 +1553,8 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         if cur.rowcount != 1:
             raise ValueError("assistant_lane_version_conflict")
         lane = lane_row_conn(conn, lane["lane_id"])
+        if operation == "set_members" and "append_member" in payload:
+            event_payload["members"] = lane["members"]
     if operation == "adopt" or (operation == "set_state" and
             (prior_state == "done") != (lane["work_state"] == "done")):
         if operation == "adopt" or lane["work_state"] != "done":

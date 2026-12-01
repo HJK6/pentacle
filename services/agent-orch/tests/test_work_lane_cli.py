@@ -285,7 +285,9 @@ def test_add_member_preserves_concurrent_members_and_bounds_retry(monkeypatch, c
     def reply(payload):
         nonlocal version, members, attempts
         if payload["type"] == "work_lanes.show":
-            return {"type": "work_lanes.show.ok", "lane": {"version": version, "members": members.copy()}}
+            assert "members_after" not in payload
+            return {"type": "work_lanes.show.ok", "lane": {"version": version},
+                    "members_total": 40, "members_next": "next-page"}
         attempts += 1
         assert payload["operation"] == "work_lane.set_members"
         assert payload["expected_lane_version"] == version
@@ -293,7 +295,7 @@ def test_add_member_preserves_concurrent_members_and_bounds_retry(monkeypatch, c
             version += 1
             members.append(f"spec_demo__concurrent_{attempts}")
             return {"type": "assistant.operation.error", "error_code": "assistant_lane_version_conflict"}
-        assert payload["payload"] == {"members": [*members, "spec_demo__new"]}
+        assert payload["payload"] == {"append_member": "spec_demo__new"}
         version += 1
         members.append("spec_demo__new")
         return {"type": "assistant.operation.ok", "lane": {"version": version, "members": members}}
@@ -323,7 +325,7 @@ def test_add_member_repeat_uses_unique_members_and_stable_request(monkeypatch, c
     def reply(payload):
         if payload["type"] == "work_lanes.show":
             return {"type": "work_lanes.show.ok", "lane": {"version": 8, "members": ["spec_demo__new"]}}
-        assert payload["payload"]["members"] == ["spec_demo__new"]
+        assert payload["payload"] == {"append_member": "spec_demo__new"}
         return {"type": "assistant.operation.error", "error_code": "work_lane_members_unchanged"}
     sent = _wire(monkeypatch, reply)
     for _ in range(2):

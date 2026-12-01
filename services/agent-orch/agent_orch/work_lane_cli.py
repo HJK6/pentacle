@@ -321,21 +321,14 @@ def cmd_add_member(args: argparse.Namespace) -> int:
             shown = _call(args, {"type": "work_lanes.show", "lane_id": args.lane_id})
             if shown.get("type") != "work_lanes.show.ok":
                 return _finish(shown)
-            shown = _complete_members(args, {"type": "work_lanes.show", "lane_id": args.lane_id}, shown)
-            if shown.get("type") != "work_lanes.show.ok":
-                return _finish(shown)
-            lane = shown["lane"]
-            version = lane["version"]
-            members = list(lane["members"])
-            if args.spec_id not in members:
-                members.append(args.spec_id)
+            version = shown["lane"]["version"]
             request_id = args.request_id or "add-member:" + hashlib.sha256(
                 json.dumps([args.lane_id, args.spec_id, version], separators=(",", ":")).encode()).hexdigest()
             response = _call(args, {
                 "type": "assistant.operation", "request_id": request_id,
                 "composite_stream_id": args.composite_stream_id, "dispatch_id": "none",
                 "operation": "work_lane.set_members", "lane_id": args.lane_id,
-                "expected_lane_version": version, "payload": {"members": members},
+                "expected_lane_version": version, "payload": {"append_member": args.spec_id},
             })
             if attempt == 0 and response.get("error_code") == "assistant_lane_version_conflict":
                 continue

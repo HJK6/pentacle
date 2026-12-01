@@ -5469,12 +5469,23 @@ class Server:
                 # Let the store handle stale CAS and replay before catalog checks.
                 if (shown and shown["lane"]["version"] == msg.get("expected_lane_version")
                         and isinstance(msg.get("payload"), dict)):
-                    from work_lane_members import validate_members
+                    from work_lane_members import SPEC_ID_RE, validate_members
                     payload = msg["payload"]
-                    members, _ = validate_members(payload.get("members"), payload.get("no_spec_reason"),
-                                                  derived=any(member.get("goal_id") for member in shown["members"]))
                     existing = set(shown["lane"]["members"])
                     specs = self.work_lanes.specs if self.work_lanes is not None else None
+                    if "append_member" in payload:
+                        resolved = None
+                        target = payload["append_member"]
+                        if (set(payload) == {"append_member"} and isinstance(target, str)
+                                and SPEC_ID_RE.fullmatch(target) and target not in existing and specs is not None
+                                and await asyncio.to_thread(specs.resolution_for, target) == "resolved"):
+                            resolved = target
+                        # Pass only the daemon's resolution. The writer validates the
+                        # original intent after authority, replay and CAS checks.
+                        return await composite.operation(msg, actor_stream_id=str(auth.get("stream_id") or "") or None,
+                                                         resolved_append=resolved)
+                    members, _ = validate_members(payload.get("members"), payload.get("no_spec_reason"),
+                                                  derived=any(member.get("goal_id") for member in shown["members"]))
                     for identity in members:
                         if identity not in existing and (
                                 specs is None or await asyncio.to_thread(specs.resolution_for, identity) != "resolved"):

@@ -253,13 +253,21 @@ unresolved IDs with `work_lane_member_unresolved`; existing members are not
 rechecked, so a missing historical member can remain while another is added.
 
 For one addition, use `agent-orch work-lane add-member <lane_id> <spec_id>
-[--request-id ID]`. It reads the ordered members and version, appends the spec
-only if absent, and sends the existing `set_members` operation. It accumulates
-all source-revision pages first so a preview cannot discard off-page members. One version
-conflict triggers a fresh read and one retry, preserving concurrent additions.
-Other refusals pass through, including `work_lane_members_unchanged` on a repeat.
-The default request ID hashes the lane ID, spec ID and version read; an explicit
-request ID is reused across the bounded retry.
+[--request-id ID]`. It reads the lane version and sends `work_lane.set_members`
+with the exclusive payload `{"append_member":"spec_demo__bridge"}`. The daemon
+checks current effective membership in the write transaction and appends the new
+ID after the last stored explicit member. Existing positions and goal assignments
+are preserved. A repeat returns `work_lane_members_unchanged` and retains the
+lane version, event history and completion episode. A successful addition clears
+the empty-lane explanation and records the effective members in the usual event.
+One version conflict triggers a fresh read and one retry. The default request ID
+hashes the lane ID, spec ID and observed version. A caller-supplied ID survives
+the retry.
+
+Deploy the accepting daemon before upgrading active CLI installations. An older
+daemon refuses the additive payload, and the CLI returns the error without a
+replacement write. During rollback, restore the CLI before the daemon.
+
 New adoption supplies members or a reason; legacy lanes retain their lifecycle
 behavior. `adopt --preview --epic <id>` expands catalog members once, filters
 to specs and deduplicates. The FD edits and confirms the list. Qualified lead
