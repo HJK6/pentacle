@@ -189,7 +189,9 @@ def test_owned_soak_socket_shutdown_failure_retains_recovery_root(tmp_path, monk
                                      str(tmp_path / 'receipt'), '--soak-sockets', '--', 'fake'])
     for name in ('PENTACLE_SOAK_SOCKET_ROOT', 'PENTACLE_TMUX_BELT', 'TMUX_TMPDIR',
                  'PENTACLE_FORCE_LIVE_DAEMON', 'TMUX'):
-        monkeypatch.delenv(name, raising=False)
+        # main() writes directly to os.environ. Record even initially absent keys.
+        monkeypatch.setenv(name, '')
+        monkeypatch.delenv(name)
     attempted = []
 
     def fail(argv, **_):
