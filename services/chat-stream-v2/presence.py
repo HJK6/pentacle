@@ -12,9 +12,9 @@ from typing import Any, Awaitable, Callable
 from inventory import InventoryEmitter
 from mirror import _extract_live_state, _extract_preview_line, _provider_from_session_name
 from session_names import is_agent_session_name, is_surfaceable_session
-from silent_turn import EVENT_TAIL_LIMIT, MAX_CAPTURE_GAP_S, SilentTurnTracker, pending_turn
+from silent_turn import EVENT_TAIL_LIMIT, SilentTurnTracker, pending_turn
 from working_state import WorkingStateTracker
-from v2_runtime import env_number
+from v2_runtime import MAX_CAPTURE_GAP_S, env_number
 
 log = logging.getLogger("chat_streamd_v2.presence")
 

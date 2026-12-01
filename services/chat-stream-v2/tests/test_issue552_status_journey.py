@@ -222,7 +222,7 @@ def test_issue552_authenticated_status_journey(
                 "admitted_seq": admitted["daemon_seq"], "origin": provenance["kind"],
             }))
 
-            clock = [time.monotonic()]
+            clock = [int(time.monotonic()) + 1]
             monkeypatch.setattr("ingest.monotonic", lambda: clock[0])
 
             def make_presence():

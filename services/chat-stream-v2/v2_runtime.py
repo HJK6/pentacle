@@ -9,6 +9,9 @@ from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
 
+# Maximum gap between consecutive reader or pane observations.
+MAX_CAPTURE_GAP_S = 120.0
+
 T = TypeVar("T")
 log = logging.getLogger("chat_streamd_v2.runtime")
 

@@ -56,14 +56,13 @@ from queue_map import QueueMap
 from receipt_proof import epoch
 from prockill import canonical_start, process_tree, process_record, pid_alive
 from loop_watchdog import RequestTiming, request_timing
-from silent_turn import MAX_CAPTURE_GAP_S
 from store import ENTRY_DROPPED
 from tell_proof import is_native_input_event
 from tmux_transport import TRANSCRIPT_DIRS, _exec
 from provider_accounts import transcript_allowed
 from usage_accounting import native_provenance
 from usage_provenance import MAX_ITEMS as PROVENANCE_MAX_ITEMS, PAYLOAD_VERSION as PROVENANCE_VERSION
-from v2_runtime import env_number
+from v2_runtime import MAX_CAPTURE_GAP_S, env_number
 import ingest_checkpoint as checkpoint
 
 log = logging.getLogger("chat_streamd_v2.ingest")

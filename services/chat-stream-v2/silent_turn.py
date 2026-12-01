@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from v2_runtime import MAX_CAPTURE_GAP_S
+
 
 STALL_AFTER_S = 600.0
-MAX_CAPTURE_GAP_S = 120.0
 EVENT_TAIL_LIMIT = 512
 
 
