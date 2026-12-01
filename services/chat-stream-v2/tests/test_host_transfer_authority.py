@@ -659,6 +659,7 @@ def test_overdue_successor_reminder_preserves_requester_notice(tmp_path, request
         async with fixture(tmp_path, authority=True) as (store, server, composite, gateway, _, _):
             row, _, _, _ = await claim_bundle(store, server, gateway, composite)
             rulings = server.lane_rulings
+            rulings.sla_s = 0
             requester_generation = row["sources"][OLD]["session_generation"]
             request = await rulings._create(
                 action="session_close", key="pending-overdue-close", intent={"reason": "Synthetic close"},
@@ -703,9 +704,9 @@ def test_overdue_successor_reminder_preserves_requester_notice(tmp_path, request
             async def enqueue_overdue():
                 if requester_state == "conflict":
                     with pytest.raises(ValueError, match="outbound_notice_conflict"):
-                        await rulings._enqueue_overdue_notices(rid, request["deadline"])
+                        await rulings.tick(periodic=True)
                 else:
-                    await rulings._enqueue_overdue_notices(rid, request["deadline"])
+                    await rulings.tick(periodic=True)
 
             await enqueue_overdue()
             successor = await notice(authority_id)

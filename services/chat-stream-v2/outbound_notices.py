@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 import logging
 import os
 import time
@@ -447,10 +448,17 @@ class OutboundNoticeQueue:
                     # Existing overdue rows share the result kind with terminal ruling notices.
                     requester_notice = f"assistant-lane-ruling-overdue:{rid}"
                     notice_id = str(row["notice_id"])
+                    role = None
                     if notice_id == requester_notice or notice_id.startswith(requester_notice + ":"):
-                        message["_assistant_lane_ruling_overdue"] = (rid, "requester")
+                        role = "requester"
                     elif notice_id.startswith(f"assistant-lane-ruling:{rid}:overdue:"):
-                        message["_assistant_lane_ruling_overdue"] = (rid, "authority")
+                        role = "authority"
+                    if role:
+                        from assistant_lane_rulings import overdue_recipient_is_current_conn
+
+                        message["_assistant_lane_ruling_overdue_check"] = partial(
+                            overdue_recipient_is_current_conn, rid=rid, role=role,
+                        )
             deliver_notice = getattr(self.comms, "deliver_outbound_notice", None)
             if callable(deliver_notice):
                 reply = await deliver_notice(

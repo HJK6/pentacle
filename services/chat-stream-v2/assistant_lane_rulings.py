@@ -1375,38 +1375,33 @@ class AssistantLaneRulings:
                                  "ruling_request_id": rid},
         )
 
-    async def _enqueue_overdue_notices(self, rid: str, now: float) -> None:
+    def _enqueue_overdue_notice_conn(self, conn: sqlite3.Connection, rid: str, now: float, role: str) -> None:
         from advisor_sessions import owns_conn
 
-        def enqueue(conn: sqlite3.Connection, role: str) -> None:
-            with conn:
-                row = _pending_overdue_conn(conn, rid, now)
-                if row is None:
-                    return
-                recipient, generation = row[f"{role}_stream_id"], row[f"{role}_generation"]
-                if not recipient or not generation or (recipient == row["authority_stream_id"] and owns_conn(conn, row)):
-                    return
-                source_stream_id = row["requester_stream_id"]
-                if role == "authority":
-                    notice_id = f"assistant-lane-ruling:{rid}:overdue:{generation}"
-                else:
-                    notice_id = f"assistant-lane-ruling-overdue:{rid}"
-                    if row["action"] == "question":
-                        notice_id += f":{generation}"
-                    elif (replay := _overdue_requester_replay_conn(conn, row, notice_id)) is not None:
-                        recipient, generation, source_stream_id = replay
-                body = "ruling overdue, request still pending; nothing was started\n" + json.loads(
-                    row["intent_json"])["_ruling_packet"]
-                coalesce_notice_conn(conn, dict(
-                    notice_id=notice_id, kind="assistant_lane_ruling_result", dedupe_key=notice_id,
-                    recipient_stream_id=recipient, tell_id=notice_id,
-                    source_stream_id=source_stream_id, body=body,
-                    metadata={"authority_generation": generation, "ruling_request_id": rid},
-                ), None)
-
-        # A requester identity conflict must not roll back the authority reminder.
-        await self.store.submit(lambda conn: enqueue(conn, "authority"))
-        await self.store.submit(lambda conn: enqueue(conn, "requester"))
+        with conn:
+            row = _pending_overdue_conn(conn, rid, now)
+            if row is None:
+                return
+            recipient, generation = row[f"{role}_stream_id"], row[f"{role}_generation"]
+            if not recipient or not generation or (recipient == row["authority_stream_id"] and owns_conn(conn, row)):
+                return
+            source_stream_id = row["requester_stream_id"]
+            if role == "authority":
+                notice_id = f"assistant-lane-ruling:{rid}:overdue:{generation}"
+            else:
+                notice_id = f"assistant-lane-ruling-overdue:{rid}"
+                if row["action"] == "question":
+                    notice_id += f":{generation}"
+                elif (replay := _overdue_requester_replay_conn(conn, row, notice_id)) is not None:
+                    recipient, generation, source_stream_id = replay
+            body = "ruling overdue, request still pending; nothing was started\n" + json.loads(
+                row["intent_json"])["_ruling_packet"]
+            coalesce_notice_conn(conn, dict(
+                notice_id=notice_id, kind="assistant_lane_ruling_result", dedupe_key=notice_id,
+                recipient_stream_id=recipient, tell_id=notice_id,
+                source_stream_id=source_stream_id, body=body,
+                metadata={"authority_generation": generation, "ruling_request_id": rid},
+            ), None)
 
     @staticmethod
     def packet(request: dict[str, Any]) -> str:
@@ -2104,7 +2099,10 @@ class AssistantLaneRulings:
                 if row.get("covered"):
                     await self._enqueue_notice(row)
                     if row["deadline"] <= now:
-                        await self._enqueue_overdue_notices(row["ruling_request_id"], now)
+                        rid = row["ruling_request_id"]
+                        # A requester conflict must leave the authority reminder committed.
+                        await self.store.submit(lambda conn: self._enqueue_overdue_notice_conn(conn, rid, now, "authority"))
+                        await self.store.submit(lambda conn: self._enqueue_overdue_notice_conn(conn, rid, now, "requester"))
                 elif row["deadline"] <= now:
                     await self._expire(row["ruling_request_id"], "deadline")
                 else:
