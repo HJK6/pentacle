@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -20,6 +21,13 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger("chat_streamd_v2.presence")
+
+# Linux tmux also reports server absence as a missing socket. The diagnostic
+# describes the target host's socket.
+_TMUX_MISSING_SOCKET = re.compile(
+    r"^error connecting to /[^\r\n]+ \(no such file or directory\)\r?$",
+    re.MULTILINE,
+)
 
 
 @dataclass
@@ -439,7 +447,7 @@ class RemotePresence:
             if any(signature in lowered for signature in (
                 "no server running",
                 "failed to connect to server",
-            )):
+            )) or _TMUX_MISSING_SOCKET.search(lowered):
                 return PresenceObservation(
                     host, "host_online_tmux_absent", known=known_order or tuple(sorted(known)),
                     reason="tmux_server_absent",
@@ -493,6 +501,10 @@ class RemotePresence:
             sid = str(r["stream_id"])
             sname = str(r.get("session_name") or "")
             key = self._preview_key(r)
+            current = self.sessions.get(sid)
+            # The pane listing awaited transport after selecting this row.
+            if current is None or self._preview_key(current) != key:
+                continue
             if sname in alive:
                 overlay: dict[str, Any] = {
                     "online": True, "pane_status": "pane_alive",
