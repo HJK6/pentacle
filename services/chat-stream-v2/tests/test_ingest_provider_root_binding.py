@@ -117,6 +117,39 @@ def test_codex_parallel_primary_and_guardian_binds_interactive_rollout(tmp_path,
     asyncio.run(run())
 
 
+def test_codex_parallel_primary_and_spawned_worker_binds_interactive_rollout(tmp_path,monkeypatch):
+    async def run():
+        store=Store(":memory:");store.start();state=_StreamIngest()
+        try:
+            primary=tmp_path/".codex"/"sessions"/"primary.jsonl"
+            worker=primary.with_name("worker.jsonl")
+            write_log(primary,identity="primary",turn="operator",source="cli",model="gpt-6-sol")
+            write_log(worker,identity="worker",turn="sidechain",
+                      source={"subagent":{"thread_spawn":{"parent_thread_id":"primary","depth":1,
+                                                             "agent_path":"/root/helper"}}},
+                      model="gpt-6-sol")
+            h=Harness(store,monkeypatch,primary);await h.open()
+            await store.update_session("h","v2-root",bootstrap_state="starting")
+            await h.sessions.refresh()
+            h.descriptors=[(PID,"12","w",primary),(PID,"13","w",worker)]
+
+            assert await h.run(h.ingest(),state)==1
+            row=await store.fetch_session("h","v2-root")
+            assert row["observer_binding"]["transcript"]["path"]==str(primary)
+            assert row["observer_binding"]["transcript"]["session_id"]=="primary"
+            tail=await store.fetch_session_event_tail("h:v2-root",limit=500)
+            assert [event["kind"] for event in tail]==["USER"]
+            assert "Operator goal operator" in tail[0]["text"]
+            assert all("sidechain" not in json.dumps(event) for event in tail)
+            projected=next(row for row in h.sessions.list_open() if row["stream_id"]=="h:v2-root")
+            assert projected["bootstrap_state"]=="started"
+        finally:
+            _close_stream(state)
+            assert state.fd is None
+            store.stop()
+    asyncio.run(run())
+
+
 def test_codex_parallel_two_interactive_rollouts_remain_ambiguous(tmp_path,monkeypatch):
     async def run():
         store=Store(":memory:");store.start();state=_StreamIngest()
