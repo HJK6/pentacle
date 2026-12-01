@@ -135,6 +135,7 @@ function isolated(run, { width = 1440, restoreNextAfterNavigation = false } = {}
   return async ctx => {
     await wait(ctx, `location.origin === ${JSON.stringify(new URL(ctx.url).origin)} && document.readyState === 'complete'`, 'initial web origin loaded');
     const baseline = await saveFixtureBaseline(ctx);
+    let scenarioError;
     try {
       await command(ctx, { reset: true, settings: { enabled: true } });
       await enter(ctx, width);
@@ -142,10 +143,19 @@ function isolated(run, { width = 1440, restoreNextAfterNavigation = false } = {}
       await enter(ctx, width);
       await wait(ctx, "localStorage.getItem('pentacle.next.chat.seen') !== null", 'initial seen marks');
       await run(ctx);
-    } finally {
-      try { await command(ctx, { reset: true }); }
-      finally { await restoreFixtureBaseline(ctx, baseline, restoreNextAfterNavigation); }
+    } catch (error) {
+      scenarioError = error;
     }
+    const cleanupErrors = [];
+    try { await command(ctx, { reset: true }); } catch (error) { cleanupErrors.push(error); }
+    try { await restoreFixtureBaseline(ctx, baseline, restoreNextAfterNavigation); } catch (error) { cleanupErrors.push(error); }
+    if (scenarioError && cleanupErrors.length) {
+      const detail = cleanupErrors.map(error => error && error.message).join('; ');
+      throw new AggregateError([scenarioError, ...cleanupErrors], `scenario failed: ${scenarioError.message}; cleanup failed: ${detail}`);
+    }
+    if (scenarioError) throw scenarioError;
+    if (cleanupErrors.length === 1) throw cleanupErrors[0];
+    if (cleanupErrors.length) throw new AggregateError(cleanupErrors, `cleanup failed: ${cleanupErrors.map(error => error && error.message).join('; ')}`);
   };
 }
 
@@ -253,6 +263,82 @@ const headerTools = isolated(async ctx => {
   await command(ctx, { settings: { rows: { [C]: { role: 'web-gate-chat-tools-protected' } } } });
   await select(ctx, A); await select(ctx, B);
   const hb = (seat, label) => `${card(seat)} .card-head [aria-label="${label}"]`;
+  const menuOpen = async () => {
+    if (!await ctx.session.eval(shown(menu))) await ctx.session.click(rail);
+    await wait(ctx, shown(menu), 'chat list open for duplicate titles');
+  };
+  await menuOpen();
+  await rename(ctx, A, 'Shared title', 'Enter');
+  await waitCall(ctx, r => r.verb === 'rename' && r.session_name === A && r.display_name === 'Shared title');
+  await menuOpen();
+  await rename(ctx, B, 'Shared title', 'Enter');
+  await waitCall(ctx, r => r.verb === 'rename' && r.session_name === B && r.display_name === 'Shared title');
+  ctx.report.ok('two distinct pane rows may have the same displayed title', await ctx.session.eval(
+    `${text(title('chat'))}==='Shared title' && ${text(title('chat2'))}==='Shared title'`));
+  const copyButton = seat => `${card(seat)} .next-copy-agent-id`;
+  const positioned = seat => `(() => { const c=${query(copyButton(seat))}, t=${query(title(seat))}; if (!c || !t) return false;
+    const a=c.getBoundingClientRect(), b=t.getBoundingClientRect(); return c.nextElementSibling===t && !c.hidden && a.width>0 && a.right<=b.left+1; })()`;
+  ctx.report.ok('copy controls sit immediately left of both pane titles', await ctx.session.eval(positioned('chat'))
+    && await ctx.session.eval(positioned('chat2')));
+  const trustedClick = async selector => {
+    const point = await ctx.session.eval(`(() => { const r=${query(selector)}?.getBoundingClientRect();
+      return r && r.width>0 && r.height>0 ? {x:r.left+r.width/2,y:r.top+r.height/2} : null; })()`);
+    if (!point) throw new Error(`cannot click missing or hidden control: ${selector}`);
+    await ctx.session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+    await ctx.session.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 });
+    await ctx.session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', buttons: 0, clickCount: 1 });
+  };
+  const pasteToScratch = async () => {
+    const selector = '#copy-id-paste-scratch';
+    await ctx.session.eval(`(() => {
+      const field = document.createElement('textarea');
+      field.id = 'copy-id-paste-scratch';
+      field.setAttribute('aria-label', 'Unsent clipboard verification field');
+      field.style.cssText = 'position:fixed;right:8px;bottom:8px;width:280px;height:48px;z-index:2147483647';
+      document.body.append(field);
+      field.focus();
+      return true;
+    })()`);
+    try {
+      const modifier = await ctx.session.eval("navigator.platform.includes('Mac') ? 4 : 2");
+      const key = { key: 'v', code: 'KeyV', windowsVirtualKeyCode: 86, modifiers: modifier };
+      await ctx.session.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key, commands: ['Paste'] });
+      await ctx.session.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+      await wait(ctx, `${query(selector)}?.value.length > 0`, 'clipboard pastes into the unsent scratch field', 5000);
+      return await ctx.session.eval(`${query(selector)}.value`);
+    } finally {
+      await ctx.session.eval(`${query(selector)}?.remove(); true`);
+    }
+  };
+  const verifyClipboard = async (seat, expected, keyboard = false) => {
+    const selector = copyButton(seat);
+    if (keyboard) {
+      await ctx.session.eval(`(() => { const button=${query(selector)}; window.__copyIdKeyboardEvents=[];
+        for (const type of ['keydown','keyup','click']) button.addEventListener(type,event=>window.__copyIdKeyboardEvents.push({type,key:event.key,active:document.activeElement===button}),true);
+        button.focus(); return true; })()`);
+      ctx.report.ok(`${seat} copy control receives keyboard focus`, await ctx.session.eval(`${query(selector)}===document.activeElement`));
+      await ctx.session.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+      await ctx.session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+      ctx.report.ok(`${seat} Space activates the native copy button`, await ctx.session.eval('window.__copyIdKeyboardEvents.some(event=>event.type===\'click\')'));
+    } else {
+      await trustedClick(selector);
+    }
+    await wait(ctx, `${query(selector)}?.getAttribute('aria-label')==='Agent ID copied'`, `${seat} clipboard write confirmed`, 10000);
+    const value = await pasteToScratch();
+    ctx.report.ok(`${seat} clipboard contains the full selected stream ID`, value === expected, value);
+  };
+  await verifyClipboard('chat', `local:${A}`);
+  await verifyClipboard('chat2', `local:${B}`, true);
+  await ctx.session.eval(`window.__copyIdOtherThread=${query(card('chat2')+' .thread-inner')}; window.__copyIdOtherFirst=window.__copyIdOtherThread.firstChild; true`);
+  await select(ctx, C, title('chat'));
+  await wait(ctx, `${query(card('chat')+' .thread-inner')}.dataset.streamId==='local:${C}'`, 'first pane now displays the newly selected stream');
+  const preservedTranscript = await ctx.session.eval(`window.__copyIdOtherThread===${query(card('chat2')+' .thread-inner')}
+    && window.__copyIdOtherFirst===window.__copyIdOtherThread.firstChild && window.__copyIdOtherThread.dataset.streamId==='local:${B}'`);
+  ctx.report.ok('switching the first pane leaves the other transcript mounted', preservedTranscript);
+  await verifyClipboard('chat', `local:${C}`);
+  await select(ctx, A, title('chat'));
+  await wait(ctx, `${query(card('chat')+' .thread-inner')}.dataset.streamId==='local:${A}'`, 'first pane restores the original stream');
+  await verifyClipboard('chat', `local:${A}`);
   ctx.report.ok('open chat header shows Rename and Delete beside full screen and close',
     await ctx.session.eval(`${shown(hb('chat', 'Rename'))} && ${shown(hb('chat', 'Delete'))} && ${shown(hb('chat', 'Full screen'))} && ${shown(hb('chat', 'Close'))}`));
   const fits = seat => `(() => { const h=${query(card(seat) + ' .card-head')}, c=${query(card(seat))}.getBoundingClientRect();
@@ -278,6 +364,7 @@ const headerTools = isolated(async ctx => {
   await ctx.session.eval(`(() => { const el=${query(edit)}; el.value='Header renamed';
     el.dispatchEvent(new KeyboardEvent('keydown',{ key:'Enter', bubbles:true, cancelable:true })); return true; })()`);
   await wait(ctx, `${text(title('chat'))}==='Header renamed'`, 'header rename visible');
+  await verifyClipboard('chat', `local:${A}`);
   await waitCall(ctx, r => r.verb === 'rename' && r.session_name === A && r.display_name === 'Header renamed');
   await ctx.session.click(rail);
   await wait(ctx, `${text(row(A))}==='Header renamed'`, 'header rename reaches the list');
@@ -298,6 +385,12 @@ const headerTools = isolated(async ctx => {
   await select(ctx, C, title('chat2'));
   await wait(ctx, `${query(card('chat2') + ' .thread-inner')}.dataset.streamId==='local:${C}'`, 'protected chat open');
   ctx.report.ok('protected chat header has no Rename or Delete', await ctx.session.eval(`!${shown(hb('chat2', 'Rename'))} && !${shown(hb('chat2', 'Delete'))}`));
+  if (await ctx.session.eval(`${query('[data-pane=assistant]')}.hidden`)) await ctx.session.click('.rail .brand');
+  ctx.report.ok('Assistant composite opened', await ctx.session.eval(`!${query('[data-pane=assistant]')}.hidden`),
+    await ctx.session.eval(`({hidden:${query('[data-pane=assistant]')}.hidden, width:innerWidth, title:${query('.assistant-title')}.textContent, copyHidden:${query('.assistant-head .next-copy-agent-id')}.hidden})`));
+  ctx.report.ok('occupied assistant header exposes its copy control immediately before the title', await ctx.session.eval(
+    `${shown('.assistant-head .next-copy-agent-id')} && ${query('.assistant-head .next-copy-agent-id')}.nextElementSibling===${query('.assistant-head .assistant-title')}`));
+  await verifyClipboard('assistant', 'local:web-gate-assistant');
   await ctx.session.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   await select(ctx, B);
   await wait(ctx, `[...document.querySelectorAll('.chat-card:not([hidden]) .thread-inner')].some(el => el.dataset.streamId==='local:${B}')`, 'phone chat open');

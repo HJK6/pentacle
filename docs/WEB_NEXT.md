@@ -75,11 +75,14 @@ other card swaps the two sessions without moving their seats. The rail still
 opens chats with its existing placement rules. Both lists show working and
 unread state and reveal Rename and Delete on hover or keyboard focus. An open
 chat's header also shows Rename and Delete, beside Status, Terminal, full screen
-and close. Rename edits the title in place. It saves on Enter or blur, and
-Escape cancels. Delete asks in the row or the header before closing the actual
-session, and the configured assistant cannot be renamed or deleted. Full screen
-and Leave full screen have different icons: arrows pointing out, and arrows
-pointing in.
+and close. Each occupied chat or Assistant header has a **Copy agent ID**
+button immediately before its title. It copies that pane's exact stream ID;
+success follows a confirmed clipboard write, while a failed write can be
+retried. The button stays available in chat, status and terminal views.
+Rename edits the title in place. It saves on Enter or blur, and Escape cancels.
+Delete asks in the row or the header before closing the actual session, and the
+configured assistant cannot be renamed or deleted. Full screen and Leave full
+screen have different icons: arrows pointing out, and arrows pointing in.
 
 A chat closed anywhere else (another client, the agent itself, or the daemon)
 leaves the screen too. Its card closes when the daemon's open inventory marks the
