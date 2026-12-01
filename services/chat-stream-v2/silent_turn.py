@@ -70,7 +70,7 @@ def _progress(event: dict[str, Any]) -> bool:
     }
 
 
-def _codex_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvidence:
+def _codex_pending(rows: list[dict], session: str) -> TurnEvidence:
     # A matching native terminal fences a finished prefix, including an
     # overlapping input whose ownership could not be resolved at the time.
     start = 0
@@ -79,16 +79,10 @@ def _codex_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvide
         turn = _turn_id(event)
         if _raw(event).get("native_turn_state") == "task_started" and turn:
             open_turns.add(turn)
-        elif _terminal(event) and turn:
-            if open_turns and turn not in open_turns:
-                continue
-            open_turns.discard(turn)
+        elif _terminal(event) and turn in open_turns:
+            open_turns.remove(turn)
             if not open_turns:
                 start = index + 1
-
-    # An older unfinished turn can be just outside the retained page.
-    if truncated and not start:
-        return TurnEvidence("unknown")
 
     input_id = turn_id = progress = ""
     origin = ""
@@ -118,10 +112,9 @@ def _codex_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvide
     return TurnEvidence("idle")
 
 
-def _claude_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvidence:
+def _claude_pending(rows: list[dict], session: str) -> TurnEvidence:
     chain: set[str] = set()
     input_id = progress = ""
-    boundary = not truncated
     for event in rows:
         raw = _raw(event)
         if raw.get("is_sidechain") is True:
@@ -142,13 +135,10 @@ def _claude_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvid
                     or not isinstance(parent, str) or parent not in chain):
                 return TurnEvidence("unknown")
             if _terminal(event):
-                boundary = True
                 chain.clear()
             else:
                 chain.add(_claude_uuid(event))
                 progress = seq
-    if not boundary:
-        return TurnEvidence("unknown")
     if chain:
         return TurnEvidence("pending", input_id, "", progress, session)
     return TurnEvidence("idle")
@@ -160,10 +150,9 @@ def pending_turn(
 ) -> TurnEvidence:
     """Find one admitted, ordered unfinished turn on one native session chain."""
     rows = list(events)
-    if limit <= 0:
+    # Even a genuine terminal on a suffix only accounts for its own turn.
+    if limit <= 0 or len(rows) > limit:
         return TurnEvidence("unknown")
-    truncated = len(rows) > limit
-    rows = rows[-limit:]
     if not rows:
         return TurnEvidence("idle")
     previous = 0
@@ -189,8 +178,8 @@ def pending_turn(
             return TurnEvidence("unknown")
         session = native
     if provider == "codex":
-        return _codex_pending(rows, truncated, session)
-    return _claude_pending(rows, truncated, session)
+        return _codex_pending(rows, session)
+    return _claude_pending(rows, session)
 
 
 @dataclass

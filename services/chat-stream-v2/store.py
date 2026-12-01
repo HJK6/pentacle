@@ -8154,6 +8154,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         generation: str | None = None,
         after_daemon_seq: int | None = None,
         history: bool = False,
+        require_decodable: bool = False,
         history_name: str = store_call_diag.WIRE_HISTORY_PAGE,
     ) -> list[dict[str, Any]]:
         """Fetch one newest-first cursor page, returned oldest-first.
@@ -8172,7 +8173,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """
         read = self._session_event_page_reader(
             stream_id, before_daemon_seq=before_daemon_seq, limit=limit,
-            generation=generation, after_daemon_seq=after_daemon_seq,
+            generation=generation, after_daemon_seq=after_daemon_seq, require_decodable=require_decodable,
         )
         if read is None and not (history and limit <= 0):
             return []
@@ -8220,6 +8221,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         limit: int,
         generation: str | None,
         after_daemon_seq: int | None,
+        require_decodable: bool = False,
     ) -> Callable[[sqlite3.Connection], list[dict[str, Any]] | None] | None:
         if not stream_id or limit <= 0:
             return None
@@ -8273,6 +8275,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     # value here as on its live broadcast (append_session_event).
                     event["daemon_seq"] = int(row["event_id"])
                     newest_first.append(event)
+            if require_decodable and len(newest_first) != len(rows):
+                raise ValueError("incomplete session event page")
             return newest_first
 
         return read

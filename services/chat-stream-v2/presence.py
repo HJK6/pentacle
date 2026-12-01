@@ -1029,8 +1029,10 @@ class RemotePresence:
             return "unknown"
         try:
             # Read one extra row so the reducer can tell a complete 512-row
-            # history from a truncated tail and require an in-tail boundary.
-            events = await reader(sid, before_daemon_seq=None, limit=EVENT_TAIL_LIMIT + 1, history=True)
+            # history from a truncated tail. Either missing or unreadable rows
+            # can hide an older unfinished turn.
+            events = await reader(sid, before_daemon_seq=None, limit=EVENT_TAIL_LIMIT + 1,
+                                  history=True, require_decodable=True)
         except Exception:  # noqa: BLE001 - missing ingest proof breaks silence continuity
             self._silent_turn_tracker.drop(sid, generation)
             return "unknown"

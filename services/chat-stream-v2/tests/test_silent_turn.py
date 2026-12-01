@@ -146,15 +146,14 @@ def test_quiet_clock_starts_at_first_spinner_free_capture_and_resets_on_gaps_pro
 
 
 @pytest.mark.parametrize("start_first", [True, False])
-def test_recovers_later_bound_turn_after_overlap_in_truncated_history(start_first):
+def test_recovers_later_bound_turn_after_completed_overlap_in_full_history(start_first):
     def start(index, turn):
         return event(index, "SYSTEM", native_turn_state="task_started", turn_id=turn)
 
     def end(index, turn):
         return event(index, "SYSTEM", native_turn_state="task_complete", turn_id=turn)
 
-    rows = [event(i, "SYSTEM") for i in range(1, 601)]
-    rows.extend([start(601, "a"), event(602, "USER"), event(603, "USER"), end(604, "a")])
+    rows = [start(601, "a"), event(602, "USER"), event(603, "USER"), end(604, "a")]
     if start_first:
         rows.extend([start(605, "b"), event(606, "USER")])
     else:
@@ -165,7 +164,7 @@ def test_recovers_later_bound_turn_after_overlap_in_truncated_history(start_firs
     assert pending_turn(rows + [end(607, "b")]).state == "idle"
 
 @pytest.mark.parametrize("finished", [False, True])
-def test_capped_mid_turn_history_needs_a_terminal_before_a_later_pair(finished):
+def test_truncated_mid_turn_history_cannot_prove_uniqueness(finished):
     rows = [event(1, "SYSTEM", native_turn_state="task_started", turn_id="a"), event(2, "USER")]
     rows.extend(event(i, "ASSIST_TEXT") for i in range(3, 514))
     if finished:
@@ -175,14 +174,14 @@ def test_capped_mid_turn_history_needs_a_terminal_before_a_later_pair(finished):
     expected = "pending" if finished else "unknown"
     assert pending_turn(rows, limit=len(rows)).state == expected
     evidence = pending_turn(rows[-513:])
-    assert evidence.state == expected
+    assert evidence.state == "unknown"
     tracker = SilentTurnTracker()
     for second in (0, 120, 240, 360, 480, 599, 600):
         status = tracker.observe("host:child", "generation", evidence, second, spinner=False, suppressed=False)
-    assert status == ("stalled" if finished else "unknown")
+    assert status == "unknown"
 
 
-def test_capped_claude_history_recovers_after_a_matched_main_chain_terminal():
+def test_capped_claude_history_stays_unknown_after_a_matched_main_chain_terminal():
     def main(seq, kind, **raw):
         return event(seq, kind, provider="claude", uuid=str(seq), is_sidechain=False, **raw)
 
@@ -190,4 +189,5 @@ def test_capped_claude_history_recovers_after_a_matched_main_chain_terminal():
     rows += [main(514, "USER"), main(515, "ASSIST_TEXT", parent_uuid="514")]
     assert pending_turn(rows[-513:]).state == "unknown"
     rows += [main(516, "ASSIST_TEXT", parent_uuid="515", stop_reason="end_turn"), main(517, "USER")]
-    assert pending_turn(rows[-513:]).state == "pending"
+    assert pending_turn(rows[-513:]).state == "unknown"
+    assert pending_turn(rows, limit=len(rows)).state == "pending"

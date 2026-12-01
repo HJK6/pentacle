@@ -678,7 +678,10 @@ A child shows `Stalled` in the session list, `agent-orch inspect --json` and cha
 requires a fresh pane capture and a caught-up transcript reader for the same
 session generation. A gap over 120 seconds or a daemon restart starts a new
 observation interval. Output clears the status. Background work, approval
-prompts and ambiguous turn history suspend stall detection.
+prompts and ambiguous turn history suspend stall detection. When the generation
+has more than 512 history rows, status is `unknown`: the omitted prefix may
+contain another unfinished turn. A long-running session can therefore miss a
+genuine stall.
 
 ### Interrupted spawn adoption
 
