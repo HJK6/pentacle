@@ -745,7 +745,8 @@ class Sessions:
         record = raw.get("jsonl_record_uuid")
         transcript = raw.get("source_session_identity")
         epoch = genuine_activity_epoch(event)
-        if not record or not transcript or epoch is None or raw.get("subtype") == "queued-command":
+        if (not record or not transcript or epoch is None or raw.get("returned_to_prompt")
+                or raw.get("subtype") == "queued-command"):
             return
         with self._inventory_context():
             row = self._inv.get(sid) or {}
@@ -757,19 +758,17 @@ class Sessions:
             elif (prior := self._working_replies.get(sid)) and prior.transcript == transcript:
                 self._working_replies.pop(sid)
 
-    def observe_published_reply(self, sid: str, generation: str, event: dict[str, Any]) -> None:
-        """Only a published terminal on the submitted native chain ends the hold."""
-        raw = event.get("raw") or {}
+    def advance_working_reply(self, sid: str, generation: str, transcript: str | None, parent: str | None,
+                              record: str | None, *, terminal: bool = False) -> None:
+        """Follow the submitted native chain. Its published terminal ends the hold."""
         with self._inventory_context():
             turn = self._working_replies.get(sid)
-            if (turn is None or turn.generation != generation or raw.get("is_sidechain")
-                    or raw.get("source_session_identity") != turn.transcript
-                    or turn.record not in (raw.get("parent_uuid"), raw.get("jsonl_record_uuid"))):
+            if (turn is None or turn.generation != generation or turn.transcript != transcript
+                    or not record or turn.record not in (parent, record)):
                 return
-            if (event.get("kind") == "ASSIST_TEXT" and raw.get("claude_block_type") != "thinking"
-                    and raw.get("stop_reason") in {"end_turn", "max_tokens", "stop_sequence"}):
+            if terminal:
                 self._working_replies.pop(sid)
-            elif record := raw.get("jsonl_record_uuid"):
+            else:
                 turn.record = record
 
     def pending_working_reply(self, key: tuple[str, str]) -> WorkingReply | None:

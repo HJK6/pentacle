@@ -916,10 +916,12 @@ class RemotePresence:
     ) -> int:
         sid = key[0]
         now_ms = self._now_ms()
+        same_submitted_turn = False
         if pane is not None and live is not None and preview is not None:
             working = bool(live.get("working"))
             working_label = str(live.get("working_label") or "")
             reply = self.sessions.pending_working_reply(key)
+            same_submitted_turn = state.working and reply is not None and reply is state.working_reply
             if working:
                 state.last_working_ms = now_ms
                 if reply is not None and 0 <= time.time() - reply.input_at <= self.cfg.working_active_ttl_s:
@@ -966,7 +968,7 @@ class RemotePresence:
                     "state": "working" if state.working else "idle",
                 },
             },
-            now_ms,
+            now_ms, preserve_start=same_submitted_turn,
         )
         overlay = {
             "capture_generation": key[1] if state.capture_liveness == "idle" else None,

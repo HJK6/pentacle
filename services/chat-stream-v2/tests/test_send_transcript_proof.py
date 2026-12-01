@@ -965,14 +965,13 @@ def test_a_queued_echo_after_landed_keeps_the_receipt_landed(tmp_path):
 
 
 @pytest.mark.parametrize(("delay_user_projection", "outcome"), [
-    (False, "reply"), (True, "reply"), (False, "replacement"), (False, "capture_failure"),
+    (False, "reply"), (True, "reply"), (False, "replacement"), (False, "capture_failure"), (False, "lost_reply"),
 ])
 def test_working_timer_through_delayed_claude_reply(tmp_path, monkeypatch, delay_user_projection, outcome):
     import json
     from datetime import datetime, timezone
 
     from _shared import operator_auth
-    from claude_jsonl_norm import normalize_claude_jsonl_record
     from main import assemble_server
     from test_loopback_privileged_rpc import rpc
     from presence import RemotePresence
@@ -1019,10 +1018,10 @@ def test_working_timer_through_delayed_claude_reply(tmp_path, monkeypatch, delay
             lifecycle = await store.fetch_open_session_lifecycle(STREAM, pane_pid="123")
             assert lifecycle is not None
 
-            async def admit(kind, uuid, parent, message):
+            async def admit(kind, uuid, parent, message, **fields):
                 record = {"type": kind, "uuid": uuid, "parentUuid": parent, "sessionId": "timer-native",
-                          "timestamp": datetime.now(timezone.utc).isoformat(), "message": message}
-                for event in normalize_claude_jsonl_record(record, host=HOST, session_name=NAME):
+                          "timestamp": datetime.now(timezone.utc).isoformat(), "message": message, **fields}
+                for event in ingest._claude_events([record], HOST, NAME, lifecycle["generation"]):
                     await append_ingested_event(store, broadcast, event, recent_limit=64,
                                                 lifecycle=lifecycle, sessions=sessions, proof_wake=comms.proof_wake)
 
@@ -1056,6 +1055,11 @@ def test_working_timer_through_delayed_claude_reply(tmp_path, monkeypatch, delay
             now_ms += 1000
             await presence.refresh_active_working()
             assert sessions.get(STREAM)["working"]
+            if outcome == "lost_reply":
+                now_ms += presence.tracker.watchdog_silence_ms
+                await presence.refresh_active_working()
+                assert not sessions.get(STREAM)["working"]
+                return
             if outcome == "capture_failure":
                 capture_ok = False
                 await presence.refresh_active_working()
@@ -1073,7 +1077,18 @@ def test_working_timer_through_delayed_claude_reply(tmp_path, monkeypatch, delay
                     "content": [{"type": "text", "text": "Stale reply"}], "stop_reason": "end_turn"})
                 assert not any(f.get("event", {}).get("text") == "Stale reply" for f in frames)
                 return
-            await admit("assistant", "timer-final", "timer-user", {
+            if delay_user_projection:
+                # The provider may repaint an old spinner label after an idle gap.
+                tmux.screen = "Claude Code\n✽ Galloping… (4s · thinking)\n"
+                await presence.refresh_active_working()
+                assert presence.tracker.get(STREAM, now_ms)["elapsed_ms"] >= 8000
+                tmux.screen = "Claude Code\n❯\n"
+                now_ms += 3000
+            await admit("attachment", "timer-queued", "timer-user", {}, attachment={
+                "type": "queued_command", "origin": {"kind": "human"}, "prompt": "Later input"})
+            await admit("attachment", "timer-silent", "timer-queued", {},
+                        attachment={"type": "file"})
+            await admit("assistant", "timer-final", "timer-silent", {
                 "content": [{"type": "text", "text": "Delayed reply"}], "stop_reason": "end_turn"})
             assert any(f.get("event", {}).get("text") == "Delayed reply" for f in frames)
             now_ms += 1000
