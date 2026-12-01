@@ -554,3 +554,83 @@ def test_reparent_rechecks_the_principal_under_the_graph_lock():
         await _refused(task, "authority_holder_required")
         assert (await env.store.fetch_session(HOST, "kid"))["parent_stream_id"] == HOST + ":other"
     scenario(run)
+
+
+def test_manual_delete_transfers_children_and_delivers_one_notice():
+    from outbound_notices import OutboundNoticeQueue
+    from test_outbound_notices import _RecordingComms
+
+    async def run(env):
+        await setup(env)
+        parent = HOST + ":target"
+        await env.open("child", parent_stream_id=parent)
+        await env.store.open_session("peer", "child", parent_stream_id=parent)
+        await env.open("grandchild", parent_stream_id=HOST + ":child")
+        await env.server._on_close(close(OPERATOR, operator_confirm=True))
+        assert env.tmux.killed == ["target"]
+        assert {row["stream_id"] for row in await env.store.children_of(FD)} == {HOST + ":child", "peer:child"}
+        assert (await env.store.fetch_session(HOST, "grandchild"))["parent_stream_id"] == HOST + ":child"
+        assert next(row for row in env.sessions.list_open() if row["stream_id"] == HOST + ":child")["parent_stream_id"] == FD
+        await env.server._on_close(close(OPERATOR, operator_confirm=True))
+        transport = _RecordingComms()
+        queue = OutboundNoticeQueue(env.store, transport)
+        assert await queue.drain_once(kinds={"operator_close_children"}) == 1
+        assert await queue.drain_once(kinds={"operator_close_children"}) == 0
+        (message, _), = transport.calls
+        assert message["stream_id"] == FD
+        assert message["_notification_answer_generation"] == await env.gen("front-desk")
+        for text in (parent, HOST + ":child", "peer:child", "ask the operator"):
+            assert text in message["message"]
+        pair = await env.store.submit(lambda conn: conn.execute(
+            "SELECT parent, parent_generation FROM v2_watch_pairs WHERE child=?", (HOST + ":child",)).fetchone())
+        assert tuple(pair) == (FD, await env.gen("front-desk"))
+    scenario(run)
+
+
+@pytest.mark.parametrize("case", ["no_confirmation", "missing_desk", "pending_spawn", "descendant_desk", "failed_close"])
+def test_refused_manual_delete_keeps_graph_and_outbox(case, monkeypatch):
+    async def run(env):
+        await setup(env)
+        parent = HOST + ":target"
+        await env.open("child", parent_stream_id=parent)
+        if case == "missing_desk":
+            env.sessions.assistant.front_desk = None
+        if case == "pending_spawn":
+            await env.store.reserve_stream_id(HOST, "pending", ttl_s=60, request_id="pending")
+            await env.store.record_spawn_intent(HOST, "pending",
+                {"open_fields": {"parent_stream_id": parent}}, request_id="pending")
+        if case == "descendant_desk":
+            await env.store.update_session(HOST, "front-desk", parent_stream_id=HOST + ":child")
+        if case == "failed_close":
+            async def fail_termination(_):
+                return "failed", "", {"reap_status": "unknown", "reason": "instance_authority_unproven"}
+            monkeypatch.setattr(env.sessions, "_terminate_pane", fail_termination)
+            result = await env.server._on_close(close(OPERATOR, operator_confirm=True))
+            assert result["type"] == "close.failed"
+        else:
+            with pytest.raises(VerbError) as refusal:
+                await env.server._on_close(close(OPERATOR, operator_confirm=case != "no_confirmation"))
+            assert refusal.value.code == ("reparent_cycle" if case == "descendant_desk" else "close_live_children")
+        assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == parent
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+        assert await env.store.list_outbound_notice_ids(kinds={"operator_close_children"}, limit=10, now=0, force=True) == []
+        assert env.tmux.killed == []
+    scenario(run)
+
+
+def test_manual_delete_rolls_back_custody_if_notice_cannot_be_saved():
+    async def run(env):
+        await setup(env)
+        parent = HOST + ":target"
+        await env.open("child", parent_stream_id=parent)
+        await env.store.submit(lambda conn: conn.execute(
+            "CREATE TRIGGER reject_notice BEFORE INSERT ON v2_outbound_notices "
+            "WHEN NEW.kind='operator_close_children' BEGIN SELECT RAISE(ABORT, 'notice failed'); END"))
+        with pytest.raises(sqlite3.IntegrityError, match="notice failed"):
+            await env.server._on_close(close(OPERATOR, operator_confirm=True))
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+        assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == parent
+        await env.store.submit(lambda conn: conn.execute("DROP TRIGGER reject_notice"))
+        assert (await env.server._on_close(close(OPERATOR, operator_confirm=True)))["type"] == "close.ok"
+        assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == FD
+    scenario(run)

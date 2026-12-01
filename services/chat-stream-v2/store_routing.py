@@ -318,7 +318,7 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
             return "defer"
     elif not front_desk:
         return None
-    if not (tracking or row["kind"] in {"report", "assistant_lane_ruling_result"}
+    if not (tracking or row["kind"] in {"report", "assistant_lane_ruling_result", "operator_close_children"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
     if not tracking and (row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk)
