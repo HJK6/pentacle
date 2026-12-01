@@ -6,7 +6,7 @@ An approved intent still passes through the ordinary spawn/close path.
 
 from __future__ import annotations
 
-from store_host_transfer import effective_ruling
+from store_host_transfer import effective_ruling, successor
 import asyncio
 from datetime import datetime, timezone
 from contextlib import nullcontext
@@ -97,6 +97,27 @@ def _pending_overdue_conn(conn: sqlite3.Connection, rid: str, now: float) -> dic
         "SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=? "
         "AND state='pending' AND covered=1 AND deadline<=?", (rid, now),
     ).fetchone())
+
+
+def _overdue_requester_replay_conn(
+    conn: sqlite3.Connection, row: dict[str, Any], notice_id: str,
+) -> tuple[str, str, str | None] | None:
+    current = row["requester_stream_id"], row["requester_generation"]
+    original = row["_original_custody"].get("requester")
+    if original is None or current == (original["stream_id"], original["generation"]):
+        return None
+    prior = conn.execute(
+        "SELECT recipient_stream_id, source_stream_id, metadata, delivered_at, terminal_at "
+        "FROM v2_outbound_notices WHERE notice_id=?", (notice_id,),
+    ).fetchone()
+    if prior is None or not (generation := json.loads(prior["metadata"]).get("authority_generation")):
+        return None
+    recorded = prior["recipient_stream_id"], generation
+    # Transfer carries pending notices. Completed rows retain their original route.
+    effective = successor(conn, *recorded) if prior["delivered_at"] or prior["terminal_at"] else recorded
+    if effective == current:
+        return prior["recipient_stream_id"], generation, prior["source_stream_id"]
+    return None
 
 
 def overdue_recipient_is_current_conn(
@@ -1357,31 +1378,35 @@ class AssistantLaneRulings:
     async def _enqueue_overdue_notices(self, rid: str, now: float) -> None:
         from advisor_sessions import owns_conn
 
-        def enqueue(conn: sqlite3.Connection) -> None:
+        def enqueue(conn: sqlite3.Connection, role: str) -> None:
             with conn:
                 row = _pending_overdue_conn(conn, rid, now)
                 if row is None:
                     return
+                recipient, generation = row[f"{role}_stream_id"], row[f"{role}_generation"]
+                if not recipient or not generation or (recipient == row["authority_stream_id"] and owns_conn(conn, row)):
+                    return
+                source_stream_id = row["requester_stream_id"]
+                if role == "authority":
+                    notice_id = f"assistant-lane-ruling:{rid}:overdue:{generation}"
+                else:
+                    notice_id = f"assistant-lane-ruling-overdue:{rid}"
+                    if row["action"] == "question":
+                        notice_id += f":{generation}"
+                    elif (replay := _overdue_requester_replay_conn(conn, row, notice_id)) is not None:
+                        recipient, generation, source_stream_id = replay
                 body = "ruling overdue, request still pending; nothing was started\n" + json.loads(
                     row["intent_json"])["_ruling_packet"]
-                requester_notice = f"assistant-lane-ruling-overdue:{rid}"
-                if row["action"] == "question":
-                    requester_notice += f":{row['requester_generation']}"
-                session_owned = owns_conn(conn, row)
-                for recipient, generation, notice_id in (
-                    (row["authority_stream_id"], row["authority_generation"],
-                     f"assistant-lane-ruling:{rid}:overdue:{row['authority_generation']}"),
-                    (row["requester_stream_id"], row["requester_generation"], requester_notice),
-                ):
-                    if recipient and generation and not (session_owned and recipient == row["authority_stream_id"]):
-                        coalesce_notice_conn(conn, dict(
-                            notice_id=notice_id, kind="assistant_lane_ruling_result", dedupe_key=notice_id,
-                            recipient_stream_id=recipient, tell_id=notice_id,
-                            source_stream_id=row["requester_stream_id"], body=body,
-                            metadata={"authority_generation": generation, "ruling_request_id": rid},
-                        ), None)
+                coalesce_notice_conn(conn, dict(
+                    notice_id=notice_id, kind="assistant_lane_ruling_result", dedupe_key=notice_id,
+                    recipient_stream_id=recipient, tell_id=notice_id,
+                    source_stream_id=source_stream_id, body=body,
+                    metadata={"authority_generation": generation, "ruling_request_id": rid},
+                ), None)
 
-        await self.store.submit(enqueue)
+        # A requester identity conflict must not roll back the authority reminder.
+        await self.store.submit(lambda conn: enqueue(conn, "authority"))
+        await self.store.submit(lambda conn: enqueue(conn, "requester"))
 
     @staticmethod
     def packet(request: dict[str, Any]) -> str:
