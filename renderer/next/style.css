@@ -328,7 +328,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   .next-app>.stage{position:relative;gap:var(--fluid-gap,12px);padding-right:12px;min-height:0}
   .stage>.card{min-width:312px;margin-left:0}
   .stage>.lanes-card{min-width:344px}
-  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.forge-card,.stage>.melody-card{position:relative}
+  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.forge-card,.stage>.melody-card,.stage>.foreclosure-dashboard{position:relative}
   .stage>.grip{position:absolute;width:12px;top:12px;bottom:12px;margin:0}
   .stage>.fluid-lifted,.stage>.fluid-landing{z-index:4;pointer-events:none}
   .stage>.fluid-lifted{box-shadow:0 12px 40px var(--shade-pop)}
@@ -766,3 +766,18 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .forge-sheet-actions button:hover{color:var(--accent)}
 .next-shell{display:flex;flex-direction:column}.next-shell>.next-app{height:auto;flex:1;min-height:0}
 .version-notice:not([hidden]){flex:none;padding:10px 16px;background:var(--amber);color:var(--ink);text-align:center;font:600 14px var(--font)}
+
+.card.foreclosure-dashboard{min-width:312px;overflow:hidden;display:flex;flex-direction:column}
+.foreclosure-head{display:flex;align-items:center;gap:4px;padding:8px 12px;border-bottom:1px solid var(--edge);min-width:0}
+.foreclosure-head h1{font-size:var(--text-md,1rem);margin:0 auto 0 0}
+.foreclosure-body{overflow:auto;min-height:0;padding:0 14px 14px}
+.foreclosure-body h2{font-size:1rem;margin:16px 0 8px}
+.foreclosure-body p:empty{display:none}
+.foreclosure-body dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:8px 14px;margin:0}
+.foreclosure-body dt{color:var(--muted)}
+.foreclosure-body dd{margin:2px 0 0;overflow-wrap:anywhere}
+.foreclosure-body section>div{overflow-x:auto}
+.foreclosure-body table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+.foreclosure-body :is(th,td){text-align:left;padding:6px 8px;border-bottom:1px solid var(--edge)}
+.foreclosure-body td{white-space:nowrap}
+@media(max-width:599px){.card.foreclosure-dashboard{min-width:0}}
