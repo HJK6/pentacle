@@ -388,7 +388,7 @@ class Sessions:
         pending = await self._pending_child_spawns(parent_stream_id)
         if manual_delete and children and not pending:
             from store_lifecycle_authority import configured, front_desk_principal
-            desk = await self.store.submit(lambda conn: front_desk_principal(conn, configured(conn)))
+            desk = await self.store.read_feature(lambda conn: front_desk_principal(conn, configured(conn)))
             if desk:
                 # Graph writes and binding changes share the caller's graph lock.
                 cursor = desk["stream_id"]
