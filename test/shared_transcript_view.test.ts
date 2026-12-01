@@ -449,6 +449,42 @@ test('G1b: caption-less agent image still renders the assistant media bubble', (
   );
 });
 
+test('HTTPS local-file links carry only the displayed row identity and link ordinal', () => {
+  const dom = new JSDOM('', { url: 'https://pentacle.example/' });
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
+  try {
+    const controller = controllerWithEvents([
+      makeEvent({ daemon_seq: 77, kind: 'ASSIST_TEXT',
+        text: 'Open [drive](C:/Users/operator/review.xlsx), [first](</tmp/a review.csv>), [second](/tmp/second.csv), and [site](https://example.test/).' }),
+    ], { session_generation: 'generation-77' });
+    const html = renderTranscriptTimelineHtml(controller.selectSessionDetail(STREAM) as never, CHROME);
+    const container = dom.window.document.createElement('div');
+    container.innerHTML = html;
+    const links = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+    assert.equal(links.length, 3);
+    assert.equal(links[0].getAttribute('href'), '/api/chat/local-file?stream_id=hostc%3Acodex-hostc-1&generation=generation-77&seq=77&link=0');
+    assert.equal(links[1].getAttribute('href'), '/api/chat/local-file?stream_id=hostc%3Acodex-hostc-1&generation=generation-77&seq=77&link=1');
+    assert.equal(links[2].getAttribute('href'), '/api/chat/local-file?stream_id=hostc%3Acodex-hostc-1&generation=generation-77&seq=77&link=2');
+    assert.equal(container.querySelector('a[href="https://example.test/"]')?.textContent, 'site');
+    assert.match(container.textContent || '', /drive/);
+    assert.equal(container.querySelector('a[href^="C:"]'), null);
+    assert.doesNotMatch(links[0].getAttribute('href') || '', /tmp|path=|host=/);
+
+    const peerStream = 'peer-a:codex-peer-a-1';
+    const peer = controllerWithEvents([
+      makeEvent({ stream_id: peerStream, daemon_seq: 88, kind: 'ASSIST_TEXT', text: '[drive](C:/Users/operator/review.xlsx)' }),
+    ], { stream_id: peerStream, host: 'peer-a', session_generation: 'generation-88' });
+    container.innerHTML = renderTranscriptTimelineHtml(peer.selectSessionDetail(peerStream) as never, CHROME);
+    assert.equal(container.querySelector('a.is-local-file')?.getAttribute('href'),
+      '/api/chat/local-file?stream_id=peer-a%3Acodex-peer-a-1&generation=generation-88&seq=88&link=0');
+  } finally {
+    if (prior) Object.defineProperty(globalThis, 'window', prior);
+    else delete (globalThis as { window?: unknown }).window;
+    dom.window.close();
+  }
+});
+
 test('unsupported historical attachment metadata never becomes an image', () => {
   const html = renderTranscriptItemHtml(assistantItem({
     text: 'legacy attachment',

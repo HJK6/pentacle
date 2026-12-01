@@ -1,0 +1,187 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const { createLocalFileRoute, ROUTE, parseCsv, readDisplayedEvent } = require('../server/local_file_routes');
+const { openHostFileReader } = require('../server/local_file_reader');
+
+const STREAM = 'fixture:v2-chat0001';
+const GENERATION = 'fixture-generation-1';
+const SEQUENCE = 45;
+
+function historyReply(text, overrides = {}) {
+  return {
+    type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
+    events: [{ daemon_seq: SEQUENCE, kind: 'ASSIST_TEXT', text }], ...overrides,
+  };
+}
+
+async function withRoute(t, { text, replies, authorize = () => true, openReader } = {}, run) {
+  const calls = [];
+  const chatStreamClient = { requestStreamEventsRaw: async request => {
+    calls.push(request);
+    const next = replies?.[calls.length - 1];
+    if (next instanceof Error) throw next;
+    if (next) return next;
+    return historyReply(text || 'Open [file](/missing.csv)');
+  } };
+  const route = createLocalFileRoute({ CONFIG: { chatStream: { localHost: 'fixture' } }, chatStreamClient, authorize, openReader });
+  const server = http.createServer((req, res) => {
+    const urlPath = new URL(req.url, 'http://localhost').pathname;
+    if (!route.handle(req, res, urlPath)) res.writeHead(404).end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => {
+    server.closeAllConnections();
+    server.close(resolve);
+  }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  await run({ base, calls, route });
+}
+
+function urlFor({ stream = STREAM, generation = GENERATION, seq = SEQUENCE, link = 0, mode } = {}) {
+  const query = new URLSearchParams({ stream_id: stream, generation, seq: String(seq), link: String(link) });
+  if (mode) query.set('mode', mode);
+  return `${ROUTE}?${query}`;
+}
+
+test('route reads the exact displayed event and opens its selected link with no browser path or host', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-local-route-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const first = path.join(root, 'first.csv');
+  const second = path.join(root, 'second.csv');
+  fs.writeFileSync(first, 'wrong,value\nno,1\n');
+  fs.writeFileSync(second, 'case,source_locator\n"A, 1",https://example.test/source\n');
+  const text = `Open [first](${first}) and [second](<${second}>).`;
+
+  await withRoute(t, { text }, async ({ base, calls }) => {
+    const preview = await fetch(base + urlFor({ link: 1 }));
+    assert.equal(preview.status, 200);
+    const html = await preview.text();
+    assert.match(html, /source_locator/);
+    assert.match(html, /A, 1/);
+    assert.match(html, /Download original/);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], { streamId: STREAM, generation: GENERATION, limit: 1,
+      beforeDaemonSeq: SEQUENCE + 1, chunkLimit: 1 });
+
+    const download = await fetch(base + urlFor({ link: 1, mode: 'download' }));
+    assert.equal(download.status, 200);
+    assert.match(download.headers.get('content-disposition'), /attachment/);
+    assert.match(download.headers.get('content-type'), /application\/octet-stream/);
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), fs.readFileSync(second));
+    assert.equal(calls.length, 2);
+  });
+});
+
+test('unauthorized, arbitrary path and host parameters stop before history reads', async t => {
+  await withRoute(t, { text: 'Open [file](/tmp/private.csv)', authorize: () => false }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor());
+    assert.equal(response.status, 401);
+    assert.doesNotMatch(await response.text(), /href="\/api\/chat\/local-file\?/);
+    assert.equal(calls.length, 0);
+  });
+  await withRoute(t, { text: 'Open [file](/tmp/private.csv)' }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor() + '&path=%2Ftmp%2Fprivate.csv&host=fixture');
+    assert.equal(response.status, 400);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test('stale sequence and generation mismatches never open a file', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-stale-route-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const filename = path.join(root, 'file.csv');
+  fs.writeFileSync(filename, 'h\nv\n');
+  await withRoute(t, { text: `Open [file](${filename})` }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor({ seq: SEQUENCE + 1 }));
+    assert.equal(response.status, 404);
+    assert.equal(calls.length, 1);
+  });
+  await withRoute(t, { text: `Open [file](${filename})`, replies: [historyReply(`Open [file](${filename})`, { session_generation: 'different-generation' })] }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor());
+    assert.equal(response.status, 404);
+    assert.equal(calls.length, 1);
+  });
+});
+
+test('existing history fallback is attempted only after an unknown generation and must return the displayed lifecycle', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-history-fallback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const filename = path.join(root, 'file.csv');
+  fs.writeFileSync(filename, 'header\nvalue\n');
+  const unknown = Object.assign(new Error('Unknown transcript generation'), { error_code: 'unknown_session' });
+  await withRoute(t, { text: `Open [file](${filename})`, replies: [unknown, historyReply(`Open [file](${filename})`)] }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor());
+    assert.equal(response.status, 200);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].generation, GENERATION);
+    assert.equal(calls[1].generation, undefined);
+  });
+});
+
+test('two large downloads stay independent and cancel closes only the canceled file reader', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-cancel-route-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const filename = path.join(root, 'large.bin');
+  const size = 32 * 1024 * 1024;
+  const fd = fs.openSync(filename, 'w');
+  fs.ftruncateSync(fd, size);
+  fs.closeSync(fd);
+  let closeCount = 0;
+  const openReader = async (...args) => {
+    const reader = await openHostFileReader(...args);
+    const close = reader.close;
+    reader.close = async () => { closeCount++; await close(); };
+    return reader;
+  };
+  await withRoute(t, { text: `[large](${filename})`, openReader }, async ({ base, route }) => {
+    const url = base + urlFor({ mode: 'download' });
+    const [canceledResponse, completeResponse] = await Promise.all([fetch(url), fetch(url)]);
+    assert.equal(canceledResponse.status, 200);
+    assert.equal(completeResponse.status, 200);
+    assert.equal(route.activeReaders, 2);
+
+    const canceledReader = canceledResponse.body.getReader();
+    const first = await canceledReader.read();
+    assert.ok(first.value?.byteLength > 0);
+    await canceledReader.cancel();
+
+    const completeReader = completeResponse.body.getReader();
+    let received = 0;
+    while (true) {
+      const item = await completeReader.read();
+      if (item.done) break;
+      received += item.value.byteLength;
+    }
+    assert.equal(received, size);
+    const deadline = Date.now() + 2000;
+    while (route.activeReaders > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(route.activeReaders, 0);
+    assert.ok(closeCount >= 2);
+  });
+});
+
+test('event read selects exact stream, sequence, author kind and local-file link ordinal', async () => {
+  const calls = [];
+  const chatStreamClient = { requestStreamEventsRaw: async request => {
+    calls.push(request);
+    return historyReply('Try [first](/tmp/a.csv) and [second](/tmp/b.csv).');
+  } };
+  const result = await readDisplayedEvent(chatStreamClient, {
+    streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE, link: 1,
+  });
+  assert.equal(result.filePath, '/tmp/b.csv');
+  assert.equal(calls[0].beforeDaemonSeq, SEQUENCE + 1);
+});
+
+test('CSV parser preserves RFC quoting and rejects malformed quote placement', () => {
+  const parsed = parseCsv(Buffer.from('name,note\r\n"A, 1","line one\nline two"\r\n'));
+  assert.deepEqual(parsed, { ok: true, headers: ['name', 'note'], rows: [['A, 1', 'line one\nline two']], truncated: false });
+  assert.deepEqual(parseCsv(Buffer.from('a"b,c\n')), { ok: false, reason: 'malformed' });
+  assert.deepEqual(parseCsv(Buffer.from('"a"x,b\n')), { ok: false, reason: 'malformed' });
+});

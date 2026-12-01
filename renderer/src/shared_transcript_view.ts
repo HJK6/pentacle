@@ -38,6 +38,7 @@ import type {
   ChatAttachment,
 } from 'pentacle-chat-core';
 import { buildDesignPath, formatAssistantActivity, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { resolveLinkedFilePath } from '../../lib/local_file_links.cjs';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -55,6 +56,7 @@ export type ViewChrome = {
 export type TranscriptRenderOptions = {
   showTurnDuration?: boolean;
   streamId?: string;
+  sessionGeneration?: string | null;
   allowReplies?: boolean;
   showDashboardLinks?: boolean;
   pictureCards?: boolean;
@@ -62,6 +64,31 @@ export type TranscriptRenderOptions = {
   allowFailedDiscard?: boolean;
   resolvedQuestions?: readonly ResolvedQuestionRecord[];
 };
+
+type LocalFileLinkContext = {
+  streamId: string;
+  generation: string;
+  daemonSeq: number;
+  ordinal: number;
+};
+
+function localFileRouteHref(context: LocalFileLinkContext, ordinal: number): string {
+  const query = `stream_id=${encodeURIComponent(context.streamId)}&generation=${encodeURIComponent(context.generation)}`
+    + `&seq=${context.daemonSeq}&link=${ordinal}`;
+  return `/api/chat/local-file?${query}`;
+}
+
+function webLocalFileContext(item: PentacleTranscriptItem, options: TranscriptRenderOptions): LocalFileLinkContext | null {
+  if (typeof window === 'undefined' || !/^https?:$/.test(window.location.protocol)
+      || item.isUser || !['ASSIST', 'ASSIST_TEXT', 'TELL'].includes(String(item.kind).toUpperCase())) return null;
+  const streamId = String(options.streamId || '');
+  const generation = String(options.sessionGeneration || '');
+  const daemonSeq = item.daemonSeq;
+  if (!streamId.includes(':')) return null;
+  return { streamId, generation,
+    daemonSeq: Number.isSafeInteger(daemonSeq) && Number(daemonSeq) > 0 ? Number(daemonSeq) : 0,
+    ordinal: 0 };
+}
 
 export type ResolvedQuestionRecord = {
   notification_id?: string;
@@ -206,20 +233,37 @@ function parseAssistantBlocks(text: string): AssistantBlock[] {
 // substrings and never HTML, so this is the single escape boundary that keeps a
 // `<script>` payload inert. Link hrefs are already safe-scheme filtered by the
 // parser; we still escape the attribute value.
-function renderMarkdownInlineHtml(nodes: MdInline[]): string {
+function renderMarkdownInlineHtml(nodes: MdInline[], localFiles: LocalFileLinkContext | null = null): string {
   return nodes
     .map((node) => {
       switch (node.type) {
         case 'text':
           return escapeHtml(node.value);
         case 'strong':
-          return `<strong>${renderMarkdownInlineHtml(node.children)}</strong>`;
+          return `<strong>${renderMarkdownInlineHtml(node.children, localFiles)}</strong>`;
         case 'em':
-          return `<em>${renderMarkdownInlineHtml(node.children)}</em>`;
+          return `<em>${renderMarkdownInlineHtml(node.children, localFiles)}</em>`;
         case 'code':
           return `<code class="slot-chat-md-icode">${escapeHtml(node.value)}</code>`;
-        case 'link':
-          return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children)}</a>`;
+        case 'link': {
+          const drivePath = /^[a-z]:[\\/]/i.test(node.href);
+          const filePath = localFiles && resolveLinkedFilePath(node.href);
+          if (drivePath && !filePath) {
+            const label = renderMarkdownInlineHtml(node.children, localFiles);
+            return localFiles
+              ? `<span class="slot-chat-md-link is-file-unavailable" aria-disabled="true" title="File origin is unavailable">${label}</span>`
+              : label;
+          }
+          if (filePath !== null && filePath !== undefined && localFiles) {
+            const ordinal = localFiles.ordinal++;
+            const label = renderMarkdownInlineHtml(node.children, localFiles);
+            if (!localFiles.streamId || !localFiles.generation || !localFiles.daemonSeq) {
+              return `<span class="slot-chat-md-link is-file-unavailable" aria-disabled="true" title="File origin is unavailable">${label}</span>`;
+            }
+            return `<a class="slot-chat-md-link is-local-file" href="${escapeHtml(localFileRouteHref(localFiles, ordinal))}" target="_blank" rel="noopener noreferrer" data-file-link-ordinal="${ordinal}">${label}</a>`;
+          }
+          return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children, localFiles)}</a>`;
+        }
         case 'break':
           return '<br>';
         default:
@@ -233,12 +277,12 @@ function renderMarkdownInlineHtml(nodes: MdInline[]): string {
 // Paragraphs reuse `.slot-chat-line` so prose looks identical to the pre-
 // markdown renderer; headings/lists/code/hr get dedicated `.slot-chat-md-*`
 // classes styled in renderer/styles.css.
-function renderMarkdownBlocksHtml(blocks: MdBlock[]): string {
+function renderMarkdownBlocksHtml(blocks: MdBlock[], localFiles: LocalFileLinkContext | null = null): string {
   return blocks
     .map((block) => {
       switch (block.type) {
         case 'heading':
-          return `<div class="slot-chat-md-heading slot-chat-md-h${block.level}">${renderMarkdownInlineHtml(block.children)}</div>`;
+          return `<div class="slot-chat-md-heading slot-chat-md-h${block.level}">${renderMarkdownInlineHtml(block.children, localFiles)}</div>`;
         case 'paragraph':
           // The reference treats leading milestone words as metadata, while
           // the rest of the paragraph keeps the normal escaped markdown path.
@@ -247,15 +291,15 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[]): string {
           if (match && first?.type === 'text') {
             const status = match[1].toUpperCase();
             const children: MdInline[] = [{ ...first, value: first.value.slice(match[0].length) }, ...block.children.slice(1)];
-            return `<div class="slot-chat-line"><span class="slot-chat-v3-status is-${status.toLowerCase()}">${status}</span>${renderMarkdownInlineHtml(children)}</div>`;
+            return `<div class="slot-chat-line"><span class="slot-chat-v3-status is-${status.toLowerCase()}">${status}</span>${renderMarkdownInlineHtml(children, localFiles)}</div>`;
           }
-          return `<div class="slot-chat-line">${renderMarkdownInlineHtml(block.children)}</div>`;
+          return `<div class="slot-chat-line">${renderMarkdownInlineHtml(block.children, localFiles)}</div>`;
         case 'code_block':
           return `<pre class="slot-chat-md-code"${block.lang ? ` data-lang="${escapeHtml(block.lang)}"` : ''}>${renderCopyButton(block.text, 'Copy code block', 'slot-chat-code-copy')}<code>${escapeHtml(block.text)}</code></pre>`;
         case 'list': {
           const tag = block.ordered ? 'ol' : 'ul';
           const items = block.items
-            .map((item) => `<li>${renderMarkdownInlineHtml(item)}</li>`)
+            .map((item) => `<li>${renderMarkdownInlineHtml(item, localFiles)}</li>`)
             .join('');
           return `<${tag} class="slot-chat-md-list">${items}</${tag}>`;
         }
@@ -265,11 +309,11 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[]): string {
             return align ? ` style="text-align:${align}"` : '';
           };
           const header = block.header
-            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell)}</th>`)
+            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell, localFiles)}</th>`)
             .join('');
           // A cell showing 18 characters or fewer is short: a layout may keep it on one line.
           const cellHtml = (cell: string, idx: number) => {
-            const inner = renderMarkdownInlineHtml(cell);
+            const inner = renderMarkdownInlineHtml(cell, localFiles);
             const shown = inner.replace(/<[^>]*>/g, '').replace(/&[#\w]+;/g, '_').trim();
             return `<td${shown.length <= 18 ? ' class="is-short"' : ''}${alignStyle(idx)}>${inner}</td>`;
           };
@@ -298,7 +342,11 @@ function shouldShowTurnDuration(options: TranscriptRenderOptions = {}): boolean 
   return options.showTurnDuration === true;
 }
 
-function renderChatBody(text: string, options: TranscriptRenderOptions = {}): string {
+function renderChatBody(
+  text: string,
+  options: TranscriptRenderOptions = {},
+  localFiles: LocalFileLinkContext | null = null,
+): string {
   const raw = String(text || '');
   if (/[─│┌┐└┘├┤┬┴┼━┃┏┓┗┛┣┫┳┻╋]/.test(raw) && !/^(Explored|Ran|Viewed Image|Edited|Read|Search|Searched|Updated|Monitor|Waited for background terminal)\n/i.test(raw)) return renderCodeBody(raw);
   const commandMatch = raw.match(/^Ran ([^\n]+)(?:\n|$)/);
@@ -323,7 +371,7 @@ function renderChatBody(text: string, options: TranscriptRenderOptions = {}): st
     if (!prose.length) return;
     const chunk = prose.join('\n').replace(/^\n+/, '').replace(/\n+$/, '');
     prose = [];
-    if (chunk.trim()) rendered.push(renderMarkdownBlocksHtml(parseMarkdown(chunk)));
+    if (chunk.trim()) rendered.push(renderMarkdownBlocksHtml(parseMarkdown(chunk), localFiles));
   };
 
   for (const line of lines) {
@@ -638,6 +686,7 @@ function renderTranscriptItemBodyHtml(
     renderAttachmentsHtml((item as PentacleTranscriptItem & { attachments?: RenderAttachment[] }).attachments,
       options.pictureCards ? item.id : undefined);
   const blocks = parseAssistantBlocks(item.text);
+  const localFiles = webLocalFileContext(item, options);
   return `<article class="slot-chat-row" data-copy-kind="message"><div class="slot-chat-assistant-card">
     ${blocks.map((block, index) => {
       if (block.type === 'edit') {
@@ -646,7 +695,7 @@ function renderTranscriptItemBodyHtml(
       if (block.type === 'command') {
         return `<div class="slot-chat-command-card" style="--machine:${escapeHtml(chrome.accent)};--machine-surface:${escapeHtml(chrome.surface)};--machine-border:${escapeHtml(chrome.border)};"><b>${escapeHtml(block.command)}</b>${block.output ? `<pre>${escapeHtml(block.output)}</pre>` : ''}</div>`;
       }
-      return renderChatBody(block.text, options);
+      return renderChatBody(block.text, options, localFiles);
     }).join('')}${assistantAttachments}
   </div>${renderCopyButton(item.text, 'Copy message', 'slot-chat-message-copy')}</article>`;
 }
@@ -746,6 +795,7 @@ export function renderTranscriptTimelineHtml(
   options: TranscriptRenderOptions = {},
 ): string {
   options = { ...options, streamId: detail?.streamId || options.streamId,
+    sessionGeneration: detail?.sessionGeneration ?? options.sessionGeneration,
     allowQueuedSendNow: detail?.sessionKind !== 'assistant_composite' && options.allowQueuedSendNow !== false };
   const items = withResolvedQuestionAnswers(detail?.transcriptItems || [], options.resolvedQuestions);
   if (!items.length) return '';
