@@ -6,7 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { readViewport, clearAndSettle } = require('./viewport_settle');
 
-const A = 'web-gate-1', B = 'web-gate-survivor', C = 'web-gate-empty', D = 'web-gate-seam', ASSISTANT = 'web-gate-assistant';
+const A = 'web-gate-1', B = 'web-gate-survivor', C = 'web-gate-empty', ASSISTANT = 'web-gate-assistant';
 const rail = '.chats-button';
 const menu = '.popover:not([hidden])';
 const card = seat => `[data-pane=${seat}]`;
@@ -330,12 +330,12 @@ const headerTools = isolated(async ctx => {
   await verifyClipboard('chat', `local:${A}`);
   await verifyClipboard('chat2', `local:${B}`, true);
   await ctx.session.eval(`window.__copyIdOtherThread=${query(card('chat2')+' .thread-inner')}; window.__copyIdOtherFirst=window.__copyIdOtherThread.firstChild; true`);
-  await select(ctx, D, title('chat'));
-  await wait(ctx, `${query(card('chat')+' .thread-inner')}.dataset.streamId==='local:${D}'`, 'first pane now displays the newly selected stream');
+  await select(ctx, C, title('chat'));
+  await wait(ctx, `${query(card('chat')+' .thread-inner')}.dataset.streamId==='local:${C}'`, 'first pane now displays the newly selected stream');
   const preservedTranscript = await ctx.session.eval(`window.__copyIdOtherThread===${query(card('chat2')+' .thread-inner')}
     && window.__copyIdOtherFirst===window.__copyIdOtherThread.firstChild && window.__copyIdOtherThread.dataset.streamId==='local:${B}'`);
   ctx.report.ok('switching the first pane leaves the other transcript mounted', preservedTranscript);
-  await verifyClipboard('chat', `local:${D}`);
+  await verifyClipboard('chat', `local:${C}`);
   await select(ctx, A, title('chat'));
   await wait(ctx, `${query(card('chat')+' .thread-inner')}.dataset.streamId==='local:${A}'`, 'first pane restores the original stream');
   await verifyClipboard('chat', `local:${A}`);
