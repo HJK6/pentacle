@@ -5,6 +5,8 @@ import time
 
 import pytest
 
+import qualification_admission
+
 from account_store import AccountStore
 from account_repin_state import EFFECT, causes, generation_intents, resolved
 from deploy.coordinated import Invalid
@@ -101,3 +103,25 @@ def test_snapshot_allows_expired_hold(history):
     ledger.conn.execute("INSERT INTO v2_spawn_admission_hold VALUES (?,?,?,?)", ("host-a", time.time() - 1, "expired", 1))
     ledger.conn.commit()
     assert runtime.account_snapshot(ledger.policy, database)["pin"] == release_pair()
+
+
+@pytest.mark.parametrize(("phase", "included", "blocked"), [
+    ("rollback", False, False),
+    ("rollback", True, True),
+    ("testing", False, True),
+])
+def test_snapshot_only_accepts_an_owned_rollback_hold_outside_scope(history, phase, included, blocked):
+    runtime, ledger, database, _, _ = history
+    host, seal = "host-a", "a" * 64
+    hold = {"host": host, "held_until": qualification_admission.HOLD_UNTIL,
+            "reason": qualification_admission.HOLD_PREFIX + seal, "set_at": 1}
+    with ledger.conn:
+        ledger.conn.execute("INSERT INTO v2_spawn_admission_hold VALUES (?, ?, ?, ?)", tuple(hold.values()))
+        ledger.conn.execute("INSERT INTO kv VALUES (?, ?)", (qualification_admission.RECORD,
+                            json.dumps({"hold": hold, "seal": seal, "phase": phase})))
+    scope = {"included_hosts": [host if included else "host-b"]}
+    if blocked:
+        with pytest.raises(Invalid, match="active provider maintenance"):
+            runtime.account_snapshot(ledger.policy, database, scope=scope)
+    else:
+        assert runtime.account_snapshot(ledger.policy, database, scope=scope)["pin"] == release_pair()

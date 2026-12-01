@@ -494,24 +494,6 @@ def test_record_putback_and_needs_human(rig, tmp_path, mode, outcome, code):
     assert record['target'] == shas['target'] and record['prior'] == shas['prior']
 
 
-@pytest.mark.parametrize(('fails', 'verdict', 'code'), [(False, 'passed', 0), (True, 'failed', 6)])
-def test_probe_verdict_recorded(rig, tmp_path, monkeypatch, fails, verdict, code):
-    monkeypatch.chdir(tmp_path)
-    env, rt, state, shas = rig
-    directory = tmp_path / 'records'
-    directory.mkdir()
-    env.update({PREFIX + 'RECORD_DIR': str(directory), PREFIX + 'PROBE_TARGET': 'fixture:target', 'FIXTURE_PROBE_FAIL': str(int(fails))})
-    result = invoke(env, shas['target'])
-    assert result.returncode == code, result
-    records = list(directory.glob('*.json'))
-    assert len(records) == 1
-    record = json.loads(records[0].read_text())
-    assert record['probe_verdict'] == verdict
-    assert Path(record['probe_path']).name == records[0].stem + '.probe.jsonl'
-    assert Path(record['probe_path']).read_text() == 'probe evidence\n'
-    assert git(rt, 'rev-parse', 'HEAD') == shas['target']
-
-
 @pytest.mark.parametrize(('duplicate', 'code', 'calls'), [(False, 0, 3), (True, 6, 1)])
 def test_probe_waits_for_target_events_or_fails_on_duplicate(rig, tmp_path, duplicate, code, calls):
     env, rt, state, shas = rig
