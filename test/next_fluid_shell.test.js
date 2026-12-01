@@ -968,3 +968,75 @@ test('real bridge mismatch reaches open and late tabs and clears after compatibl
     client._connect();
   }
 });
+
+test('occupied regular and assistant chat headers have a copy-ID control before the title', async t => {
+  const s = openShell(t);
+  await flush();
+  s.choose('a');
+
+  const regular = s.$('[data-pane=chat] .card-head');
+  const assistant = s.$('[data-pane=assistant] .assistant-head');
+  const regularCopy = regular.querySelector('[aria-label="Copy agent ID"]');
+  const assistantCopy = assistant.querySelector('[aria-label="Copy agent ID"]');
+  assert.ok(regularCopy, 'occupied regular chat header exposes copy');
+  assert.ok(assistantCopy, 'occupied assistant header exposes copy');
+  assert.equal(regularCopy.nextElementSibling?.classList.contains('next-chat-title'), true,
+    'copy is immediately before the regular title');
+  assert.equal(assistantCopy.nextElementSibling, assistant.querySelector('.assistant-title'),
+    'copy is immediately before the assistant title');
+});
+
+test('the copy controls use each pane current row and leave title switching intact', async t => {
+  const writes = [];
+  const s = openShell(t, 1440, null, false, window => {
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async value => { writes.push(value); } },
+    });
+  });
+  await flush();
+  s.choose('a');
+
+  const regular = s.$('[data-pane=chat] .next-copy-agent-id');
+  const assistant = s.$('[data-pane=assistant] .next-copy-agent-id');
+  assert.equal(regular.tagName, 'BUTTON');
+  assert.equal(regular.hidden, false);
+  assert.equal(assistant.hidden, false);
+  regular.click();
+  assistant.click();
+  await flush();
+  assert.deepEqual(writes, ['fixture:a', 'fixture:assistant']);
+  assert.equal(regular.getAttribute('aria-label'), 'Agent ID copied');
+  assert.equal(assistant.getAttribute('aria-label'), 'Agent ID copied');
+
+  const title = s.$('[data-pane=chat] .next-chat-title');
+  title.click();
+  assert.equal(title.getAttribute('aria-expanded'), 'true', 'the title still opens its chat switcher');
+});
+
+test('a chat keeps its copy control in status and terminal views', async t => {
+  const writes = [];
+  const s = openShell(t, 1440, null, false, window => {
+    Object.defineProperty(window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async value => { writes.push(value); } },
+    });
+  });
+  await flush();
+  s.choose('a');
+
+  const copy = s.$('[data-pane=chat] .next-copy-agent-id');
+  assert.equal(copy.hidden, false);
+  s.$('[data-pane=chat] [aria-label=Status]').click();
+  assert.equal(s.$('[data-pane=chat] .status').hidden, false);
+  assert.equal(copy.hidden, false, 'status keeps the occupied header action available');
+  copy.click(); await flush();
+  assert.equal(writes.at(-1), 'fixture:a');
+
+  s.$('[data-pane=chat] [aria-label=Terminal]').click();
+  await flush(); await flush();
+  assert.equal(s.$('[data-pane=chat] .terminal').hidden, false);
+  assert.equal(copy.hidden, false, 'terminal keeps the occupied header action available');
+  copy.click(); await flush();
+  assert.deepEqual(writes, ['fixture:a', 'fixture:a']);
+});

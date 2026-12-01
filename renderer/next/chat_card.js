@@ -6,6 +6,7 @@ const { statusRollup, nextMode } = require('./status_card');
 const { createTerminalView, disposeTerminalView } = require('../terminal_view');
 const { createTerminalPaste } = require('../terminal_paste');
 const { mountWorkingRow, modelAndEffort } = require('./chat_status');
+const { mountCopyAgentIdButton } = require('./copy_agent_id');
 const NEW_CHAT = '__new__';
 
 // One card owns its DOM, recorder, form generation and PTY slot. The shared
@@ -21,11 +22,14 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   const head = node('header', 'card-head', card);
   head.dataset.grab = key;
   const heading = node('div', 'card-title', head);
+  const titleLine = node('div', 'next-chat-title-line', heading);
+  const copyId = mountCopyAgentIdButton({ button, getStreamId: () => session()?.stream_id || '',
+    writeText: value => env.navigator.clipboard.writeText(value) });
   const title = button('Switch chat', '', 'next-chat-title');
   const titleName = node('span', '', title);
   const chevron = node('i', 'next-title-chevron', title);
   chevron.setAttribute('aria-hidden', 'true');
-  heading.append(title);
+  titleLine.append(copyId.element, title);
   title.setAttribute('aria-expanded', 'false');
   title.setAttribute('aria-controls', 'next-workspace-popover');
   const model = node('div', 'next-chat-model', heading);
@@ -138,6 +142,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
 
   function render() {
     const s = selected && selected !== NEW_CHAT ? session() : null;
+    copyId.setStreamId(s?.stream_id || '');
     if (mode !== 'new' && s) {
       titleName.textContent = getSessionName(s);
       title.setAttribute('aria-label', getSessionName(s));

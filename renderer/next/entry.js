@@ -23,6 +23,7 @@ const { createImageAttachments } = require('./image_attachments');
 const { parseDesignRoute } = require('../../lib/design_routes.cjs');
 const { mountComposer } = require('./composer');
 const { mountChatCard, NEW_CHAT } = require('./chat_card');
+const { mountCopyAgentIdButton } = require('./copy_agent_id');
 const { mountStageLayout } = require('./stage_layout');
 const { mountLimitsView } = require('./limits_view');
 const { createUpdateCheck } = require('./update_notice');
@@ -149,7 +150,11 @@ const assistant = node('section', 'pane', stage);
 assistant.dataset.pane = 'assistant';
 const assistantHead = node('header', 'assistant-head', assistant);
 assistantHead.dataset.grab = 'assistant';
-const assistantTitle = node('span', '', assistantHead);
+const assistantTitleGroup = node('div', 'assistant-title-group', assistantHead);
+const assistantCopyId = mountCopyAgentIdButton({ button, getStreamId: () => assistantSession()?.stream_id || '',
+  writeText: value => window.navigator.clipboard.writeText(value) });
+const assistantTitle = node('span', 'assistant-title', assistantTitleGroup);
+assistantTitleGroup.append(assistantCopyId.element, assistantTitle);
 const keepButton = button('Keep Assistant on screen', icons.full, 'icon-button assistant-keep');
 keepButton.hidden = true;
 assistantHead.append(keepButton);
@@ -681,6 +686,7 @@ function focusOnScreen() {
 }
 function render() {
   const a = assistantSession();
+  assistantCopyId.setStreamId(a?.stream_id || '');
   focusOnScreen();
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
   const assistantName = a?.assistant_display_name || a?.display_name || a?.title || 'Assistant'; brand.setAttribute('aria-label', assistantName); brand.title = assistantName;
