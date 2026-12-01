@@ -11,9 +11,9 @@ The browser sends the stream ID, session generation, daemon event sequence, the
 complete target from the displayed link, and preview or download mode. It does
 not send a host or an unmatched path. The server uses the authenticated chat
 client to read that exact event through the existing chat-history operation,
-then matches the target against local-file anchors produced by the same
-`parseMarkdown` transcript logic as the renderer. A path mentioned only in
-prose, code, or another event cannot select a file.
+then matches the target against the file actions on the same display nodes
+that the timeline renders. Compact operator answers have no file actions.
+Fenced examples stay literal across blank lines.
 
 The existing Web authentication runs before the route. The route also applies
 the same viewer, login or loopback check used by the host. It does not add a
@@ -34,8 +34,9 @@ to the underlying file.
 
 Downloads stream bytes from the producing host using a local file descriptor or
 the configured non-interactive host transport. Reads require a regular file and
-are bounded by backpressure and a limit on concurrent readers. A canceled client
-closes its local reader or remote process. Downloads are attachments with
+are bounded by backpressure and a limit on concurrent readers. If the client
+disconnects during the history read, the route skips opening the file. A later
+disconnect closes the acquired local reader or remote process. Downloads are attachments with
 `nosniff` and private, no-store cache headers.
 
 CSV preview accepts UTF-8 input up to 4 MiB and shows up to 400 records, 80

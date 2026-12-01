@@ -6,6 +6,7 @@ const { Transform } = require('node:stream');
 const {
   buildWebTranscriptDisplayBody,
 } = require('../lib/local_file_links.cjs');
+const { laneUpdateFromEvent } = require('../pentacle-chat-core/src/services/workLanes.ts');
 const { FileReadError, openHostFileReader } = require('./local_file_reader');
 
 const ROUTE = '/api/chat/local-file';
@@ -140,6 +141,8 @@ async function readDisplayedEvent(chatStreamClient, identity) {
   const display = buildWebTranscriptDisplayBody({
     kind,
     text: String(interpreted.text || '').trim(),
+    eventCase: interpreted.caseId,
+    laneUpdate: laneUpdateFromEvent(event),
     displayRule: interpreted.displayRule,
     tone: interpreted.tone,
     isUser: interpreted.tone === 'user',
@@ -363,7 +366,7 @@ function readStreamBuffer(stream, size, maxBytes, signal) {
   });
 }
 
-function sendDownload(req, res, reader, signal) {
+function sendDownload(res, reader) {
   return new Promise((resolve, reject) => {
     let ended = false;
     let sent = 0;
@@ -387,8 +390,7 @@ function sendDownload(req, res, reader, signal) {
     const onClose = () => {
       if (!res.writableFinished) {
         bounded.destroy();
-        signal?.abort();
-        void reader.close().then(() => finish(resolve), () => finish(resolve));
+        finish(resolve);
       }
     };
     const onStreamError = () => {
@@ -429,22 +431,22 @@ function createLocalFileRoute({ CONFIG, chatStreamClient, authorize = () => fals
     let reader;
     try {
       const { filePath, hostId } = await readDisplayedEvent(chatStreamClient, identity);
+      if (aborter.signal.aborted || res.destroyed) return true;
       reader = await openReader(CONFIG, hostId, filePath, { spawnProcess, signal: aborter.signal });
+      if (aborter.signal.aborted || res.destroyed) return true;
       if (identity.mode === 'download') {
-        await sendDownload(req, res, reader, aborter);
+        await sendDownload(res, reader);
         return true;
       }
       const ext = path.extname(reader.basename).toLowerCase();
       const max = ext === '.csv' ? MAX_CSV_PREVIEW_BYTES : ext === '.xlsx' ? MAX_XLSX_PREVIEW_BYTES : 0;
       if (!max) {
         const name = reader.basename;
-        await reader.close(); reader = null;
         sendHtml(res, 200, renderPage(identity, name, '', 'Preview is not available for this file. Download the original.'));
         return true;
       }
       if (reader.size > max) {
         const name = reader.basename;
-        await reader.close(); reader = null;
         const label = ext === '.csv' ? 'This CSV is too large to preview.' : 'This workbook is too large to preview.';
         sendHtml(res, 200, renderPage(identity, name, '', `${label} Download the original.`));
         return true;
@@ -452,7 +454,6 @@ function createLocalFileRoute({ CONFIG, chatStreamClient, authorize = () => fals
       const name = reader.basename;
       const buffer = await readStreamBuffer(reader.stream, reader.size, max, aborter.signal);
       if (!buffer) {
-        await reader.close(); reader = null;
         sendHtml(res, 200, renderPage(identity, name, '', 'Preview limit exceeded. Download the original.'));
         return true;
       }
@@ -469,8 +470,11 @@ function createLocalFileRoute({ CONFIG, chatStreamClient, authorize = () => fals
       return true;
     } finally {
       res.off('close', cancelIfClosed);
-      if (reader) await reader.close();
-      activeReaders--;
+      try {
+        if (reader) await reader.close();
+      } finally {
+        activeReaders--;
+      }
     }
   }
   function handle(req, res, urlPath) {

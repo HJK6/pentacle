@@ -42,6 +42,8 @@ export type WebTranscriptDisplayInput = {
   text: string;
   displayRule: string;
   tone: string;
+  eventCase?: string;
+  laneUpdate?: unknown;
   isUser?: boolean;
   hidden?: boolean;
   disclosureText?: string;
@@ -52,7 +54,7 @@ export type WebTranscriptDisplayBody =
   | { presentation: 'assistant-card'; blocks: WebTranscriptAssistantBlock[]; localFileActions: WebTranscriptLocalFileAction[]; hasUnavailableFile: boolean }
   | { presentation: 'peer-markdown'; text: string; blocks: WebTranscriptBlock[]; localFileActions: WebTranscriptLocalFileAction[]; hasUnavailableFile: boolean }
   | { presentation: 'peer-code'; text: string; blocks: WebTranscriptBlock[]; localFileActions: WebTranscriptLocalFileAction[]; hasUnavailableFile: boolean }
-  | { presentation: 'none'; blocks: []; localFileActions: []; hasUnavailableFile: false };
+  | { presentation: 'answer' | 'none'; blocks: []; localFileActions: []; hasUnavailableFile: false };
 
 export function buildWebTranscriptDisplayBody(input: WebTranscriptDisplayInput): WebTranscriptDisplayBody;
 export function resolveLinkedFilePath(destination: string): string | null;

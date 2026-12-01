@@ -33,7 +33,7 @@ import type {
   PentacleSessionDetail,
   PentacleSendState,
   PentacleTranscriptItem,
-  WebTranscriptAssistantBlock,
+  WebTranscriptDisplayBody,
   WebTranscriptBlock,
   WebTranscriptInline,
   WebTranscriptTextPart,
@@ -417,33 +417,31 @@ function disclosureKey(item: PentacleTranscriptItem, options: TranscriptRenderOp
   return escapeHtml(JSON.stringify([options.streamId || '', item.id, block]));
 }
 
+function displayForItem(item: PentacleTranscriptItem, options: TranscriptRenderOptions): WebTranscriptDisplayBody {
+  return buildWebTranscriptDisplayBody({
+    ...item,
+    disclosureText: item.disclosure?.expandedText,
+    showTurnDuration: shouldShowTurnDuration(options),
+  });
+}
+
 function renderPeerMarkdownBody(
   item: PentacleTranscriptItem,
   options: TranscriptRenderOptions,
-  body: string,
+  display: WebTranscriptDisplayBody,
 ): string | null {
-  if (String(item.kind || '').toUpperCase() !== 'TELL') return null;
+  if (display.presentation !== 'peer-markdown') return null;
   const localFiles = webLocalFileContext(item, options);
   if (!localFiles) return null;
-  const display = buildWebTranscriptDisplayBody({
-    kind: item.kind,
-    text: item.text,
-    displayRule: item.displayRule,
-    tone: item.tone,
-    isUser: item.isUser,
-    disclosureText: body,
-    showTurnDuration: shouldShowTurnDuration(options),
-  });
-  if (display.presentation !== 'peer-markdown') return null;
   const rendered = renderMarkdownBlocksHtml(display.blocks, localFiles, false);
   return `<div class="slot-chat-peer-markdown">${rendered}</div>`;
 }
 
-function renderDisclosure(item: PentacleTranscriptItem, options: TranscriptRenderOptions, label: string, expandedLabel: string): string {
+function renderDisclosure(item: PentacleTranscriptItem, options: TranscriptRenderOptions, display: WebTranscriptDisplayBody, label: string, expandedLabel: string): string {
   const disclosure = item.disclosure;
   const preview = disclosure?.previewText || item.text;
   const body = disclosure?.expandedText ?? item.text;
-  const peerBody = renderPeerMarkdownBody(item, options, body);
+  const peerBody = renderPeerMarkdownBody(item, options, display);
   const heading = `<span class="slot-chat-disclosure-label">${escapeHtml(label)}</span><span class="slot-chat-disclosure-preview">${escapeHtml(preview)}</span>${disclosure?.previewTail ? `<span class="slot-chat-disclosure-tail">${escapeHtml(disclosure.previewTail)}</span>` : ''}`;
   return disclosure?.expandable
     ? `<details class="slot-chat-disclosure" data-disclosure-key="${disclosureKey(item, options)}"><summary aria-label="${escapeHtml(expandedLabel)}">${heading}</summary>${peerBody || renderCodeBody(body)}</details>`
@@ -529,10 +527,10 @@ function renderDesignLink(item: PentacleTranscriptItem): string {
 
 function renderTranscriptItemBodyHtml(
   item: PentacleTranscriptItem,
-  chrome: ViewChrome = DEFAULT_CHROME,
-  options: TranscriptRenderOptions = {},
+  chrome: ViewChrome,
+  options: TranscriptRenderOptions,
+  display: WebTranscriptDisplayBody,
 ): string {
-  if (!item) return '';
   const rule = String(item.displayRule || '');
 
   // hidden:* / draft:composer never render. The shared selector already drops
@@ -584,10 +582,10 @@ function renderTranscriptItemBodyHtml(
   }
   if (item.laneUpdate) return renderLaneUpdateCard(item.laneUpdate);
   if (rule === 'bubble:agent' || item.tone === 'agent') {
-    return `<article class="slot-chat-row is-agent" aria-label="${escapeHtml(`Subagent${item.label ? ` · ${item.label}` : ''}`)}">${renderDisclosure(item, options, `Subagent${item.label ? ` · ${item.label}` : ''}`, `Show full ${item.label || 'subagent'} output`)}</article>`;
+    return `<article class="slot-chat-row is-agent" aria-label="${escapeHtml(`Subagent${item.label ? ` · ${item.label}` : ''}`)}">${renderDisclosure(item, options, display, `Subagent${item.label ? ` · ${item.label}` : ''}`, `Show full ${item.label || 'subagent'} output`)}</article>`;
   }
   if (item.tone === 'tool' && item.disclosure?.mode === 'collapsed-preview') {
-    return `<article class="slot-chat-row is-tool" aria-label="Tool result">${renderDisclosure(item, options, 'Tool result', 'Show full tool result')}</article>`;
+    return `<article class="slot-chat-row is-tool" aria-label="Tool result">${renderDisclosure(item, options, display, 'Tool result', 'Show full tool result')}</article>`;
   }
   if (rule === 'activity:code-block') return `<article class="slot-chat-row" aria-label="Code block">${renderCodeBody(item.text)}</article>`;
   if (rule === 'activity:tool-batch') return `<article class="slot-chat-row" aria-label="Tool activity"><div class="slot-chat-activity"><span class="slot-chat-activity-dot"></span><span>${escapeHtml(item.text)}</span></div></article>`;
@@ -611,14 +609,6 @@ function renderTranscriptItemBodyHtml(
   const assistantAttachments = (options.showDashboardLinks && renderDesignLink(item)) ||
     renderAttachmentsHtml((item as PentacleTranscriptItem & { attachments?: RenderAttachment[] }).attachments,
       options.pictureCards ? item.id : undefined);
-  const display = buildWebTranscriptDisplayBody({
-    kind: item.kind,
-    text: item.text,
-    displayRule: item.displayRule,
-    tone: item.tone,
-    isUser: item.isUser,
-    showTurnDuration: shouldShowTurnDuration(options),
-  });
   const blocks = display.presentation === 'assistant-card' ? display.blocks : [];
   const localFiles = webLocalFileContext(item, options);
   return `<article class="slot-chat-row" data-copy-kind="message"><div class="slot-chat-assistant-card">
@@ -638,9 +628,13 @@ export function renderTranscriptItemHtml(
   item: PentacleTranscriptItem,
   chrome: ViewChrome = DEFAULT_CHROME,
   options: TranscriptRenderOptions = {},
+  display?: WebTranscriptDisplayBody,
 ): string {
-  let html = renderTranscriptItemBodyHtml(item, chrome, options);
-  if (!item || !html) return '';
+  if (!item) return '';
+  const body = display ?? displayForItem(item, options);
+  if (body.presentation === 'answer') return renderAnswers([item], options);
+  let html = renderTranscriptItemBodyHtml(item, chrome, options, body);
+  if (!html) return '';
   // Assistant messages carry no Reply control: the assistant infers
   // conversational references, and pending questions keep their own cards.
   if (options.allowReplies && item.messageId && !item.pending && item.displayRule === 'bubble:user') {
@@ -650,12 +644,10 @@ export function renderTranscriptItemHtml(
   return html.replace(/^(<(?:article|div)\b[^>]*)(>)/, (_match, open, close) => `${open} data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}"${item.timestamp ? ` title="${escapeHtml(item.timestamp)}"` : ''}${close}`);
 }
 
-function isAnswer(item: PentacleTranscriptItem): boolean {
-  return item.eventCase === 'agent-question-answer' || /^Operator answered:/i.test(item.text || '');
-}
+type DisplayedRow = { item: PentacleTranscriptItem; display: WebTranscriptDisplayBody };
 
-function isSubagent(item: PentacleTranscriptItem): boolean {
-  return item.displayRule === 'bubble:agent' || item.tone === 'agent';
+function isPeerRow(row: DisplayedRow): boolean {
+  return row.display.presentation === 'peer-code' || row.display.presentation === 'peer-markdown';
 }
 
 function statusFromText(text: string): string {
@@ -667,13 +659,13 @@ function exactTime(item: PentacleTranscriptItem): string {
   return Number.isFinite(time) ? new Date(time).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : (item.timestampLabel || '');
 }
 
-function renderSubagent(item: PentacleTranscriptItem, options: TranscriptRenderOptions): string {
+function renderSubagent({ item, display }: DisplayedRow, options: TranscriptRenderOptions): string {
   const status = statusFromText(item.text || '');
   const firstLine = (item.disclosure?.previewText || item.text || '').split('\n')[0].trim();
   const id = /v2-[a-z0-9]+/i.exec(item.label || item.text || '')?.[0] || item.label || 'Subagent';
   const key = escapeHtml(JSON.stringify([options.streamId || '', item.id, 'subagent']));
   const body = item.disclosure?.expandedText ?? item.text;
-  const peerBody = renderPeerMarkdownBody(item, options, body);
+  const peerBody = renderPeerMarkdownBody(item, options, display);
   return `<details class="slot-chat-v3-subagent" data-disclosure-key="${key}" data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}">
     <summary title="${escapeHtml(item.timestamp || '')}" aria-label="Show full subagent update ${escapeHtml(id)}">
       <span class="slot-chat-v3-dot is-${escapeHtml(status.toLowerCase() || 'neutral')}"></span>
@@ -685,8 +677,9 @@ function renderSubagent(item: PentacleTranscriptItem, options: TranscriptRenderO
   </details>`;
 }
 
-function renderSubagents(items: PentacleTranscriptItem[], options: TranscriptRenderOptions): string {
-  if (items.length === 1) return renderSubagent(items[0], options);
+function renderSubagents(rows: DisplayedRow[], options: TranscriptRenderOptions): string {
+  if (rows.length === 1) return renderSubagent(rows[0], options);
+  const items = rows.map(row => row.item);
   const blockers = items.filter(item => statusFromText(item.text || '') === 'BLOCKER').length;
   const last = items[items.length - 1];
   const key = escapeHtml(JSON.stringify([options.streamId || '', items[0].id, 'subagent-group']));
@@ -695,7 +688,7 @@ function renderSubagents(items: PentacleTranscriptItem[], options: TranscriptRen
       <span class="slot-chat-v3-group-dots" aria-hidden="true">${items.slice(0, 3).map(item => `<i class="slot-chat-v3-dot is-${escapeHtml(statusFromText(item.text || '').toLowerCase() || 'neutral')}"></i>`).join('')}</span>
       <span>${items.length} subagent updates</span>${blockers ? `<span class="slot-chat-v3-blocker-count">${blockers} blocker${blockers === 1 ? '' : 's'}</span>` : ''}
       <time>${escapeHtml(exactTime(last))}</time><span class="slot-chat-v3-chevron" aria-hidden="true">›</span>
-    </summary><div class="slot-chat-v3-subagent-group-body">${items.map(item => renderSubagent(item, options)).join('')}</div>
+    </summary><div class="slot-chat-v3-subagent-group-body">${rows.map(row => renderSubagent(row, options)).join('')}</div>
   </details>`;
 }
 
@@ -735,38 +728,40 @@ export function renderTranscriptTimelineHtml(
     allowQueuedSendNow: detail?.sessionKind !== 'assistant_composite' && options.allowQueuedSendNow !== false };
   const items = withResolvedQuestionAnswers(detail?.transcriptItems || [], options.resolvedQuestions);
   if (!items.length) return '';
+  const rows = items.map(item => ({ item, display: displayForItem(item, options) }));
   const output: string[] = [];
   const assistantTurn: string[] = [];
   const flushTurn = () => {
     if (assistantTurn.length) output.push(`<div class="slot-chat-v3-turn">${assistantTurn.splice(0).join('')}</div>`);
   };
   let lastTime = Number.NaN;
-  for (let index = 0; index < items.length; index++) {
-    const item = items[index];
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index];
+    const { item, display } = row;
     const time = Date.parse(item.timestamp || '');
     if (Number.isFinite(time) && Number.isFinite(lastTime) && time - lastTime >= 5 * 60 * 1000) {
       flushTurn();
       output.push(`<div class="slot-chat-timestamp" role="separator" title="${escapeHtml(item.timestamp)}">${escapeHtml(exactTime(item))}</div>`);
     }
-    if (isAnswer(item)) {
+    if (display.presentation === 'answer') {
       flushTurn();
       const group = [item];
-      while (index + 1 < items.length && isAnswer(items[index + 1])) group.push(items[++index]);
+      while (rows[index + 1]?.display.presentation === 'answer') group.push(rows[++index].item);
       output.push(renderAnswers(group, options));
       lastTime = Date.parse(group[group.length - 1].timestamp || '');
       continue;
     }
     if (item.isUser) {
       flushTurn();
-      output.push(renderTranscriptItemHtml(item, chrome, options));
-    } else if (isSubagent(item)) {
-      const group = [item];
-      while (index + 1 < items.length && isSubagent(items[index + 1])) group.push(items[++index]);
+      output.push(renderTranscriptItemHtml(item, chrome, options, display));
+    } else if (isPeerRow(row)) {
+      const group = [row];
+      while (index + 1 < rows.length && isPeerRow(rows[index + 1])) group.push(rows[++index]);
       assistantTurn.push(renderSubagents(group, options));
-      lastTime = Date.parse(group[group.length - 1].timestamp || '');
+      lastTime = Date.parse(group[group.length - 1].item.timestamp || '');
       continue;
     } else {
-      const html = renderTranscriptItemHtml(item, chrome, options);
+      const html = renderTranscriptItemHtml(item, chrome, options, display);
       if (html) assistantTurn.push(html);
     }
     if (Number.isFinite(time)) lastTime = time;

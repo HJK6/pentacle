@@ -3,7 +3,7 @@
 // Pure transcript-body projection shared by the Web renderer and the Node
 // local-file route. It returns the same card and Markdown nodes the renderer
 // paints; only parser-created local-file nodes carry a route destination.
-const { parseMarkdown } = require('./markdown.ts');
+const { parseMarkdown, readMarkdownFence } = require('./markdown.ts');
 
 const INTERNAL_PATHS = [
   /^\/(?:api|designs?|design-media|forge|models|dashboards|assets|next|legacy)(?:\/|$)/i,
@@ -55,43 +55,57 @@ function summarizeCommandOutput(output) {
   return `${visible}\n+${hiddenCount} more line${hiddenCount === 1 ? '' : 's'}`;
 }
 
-function parseAssistantBlocks(text) {
-  return String(text || '')
-    .split(/\n{2,}/)
-    .map(chunk => chunk.trimStart())
-    .filter(chunk => chunk.trim().length > 0)
-    .map(chunk => {
-      const lines = chunk.split('\n');
-      const first = lines[0] || '';
-      const rest = lines.slice(1).join('\n');
-      if (/^(Edited|Created|Added|Updated|Deleted) /.test(first)) {
-        const action = first.split(' ')[0];
-        const match = first.match(/^\w+\s+(.+?)\s+\((.+)\)$/);
-        return {
-          type: 'edit', action, title: match?.[1] || first.replace(/^\w+\s+/, ''),
-          meta: match?.[2] || '', body: rest,
-        };
-      }
-      if (first.startsWith('Ran ')) {
-        return {
-          type: 'command', command: first.replace(/^Ran\s+/, ''),
-          output: summarizeCommandOutput(rest.replace(/^└\s*/gm, '').trim()),
-        };
-      }
-      return { type: 'text', text: chunk.trim() };
-    });
+function parseAssistantBlocks(text, showTurnDuration) {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const blocks = [];
+  let chunk = [];
+  const flush = () => {
+    if (!chunk.length) return;
+    const raw = chunk.map(line => typeof line === 'string' ? line : line.source).join('\n').trimStart();
+    if (!raw) { chunk = []; return; }
+    const [first, ...rest] = raw.split('\n');
+    if (/^(Edited|Created|Added|Updated|Deleted) /.test(first)) {
+      const match = first.match(/^\w+\s+(.+?)\s+\((.+)\)$/);
+      blocks.push({
+        type: 'edit', action: first.split(' ')[0], title: match?.[1] || first.replace(/^\w+\s+/, ''),
+        meta: match?.[2] || '', body: rest.join('\n'),
+      });
+    } else if (first.startsWith('Ran ')) {
+      blocks.push({
+        type: 'command', command: first.replace(/^Ran\s+/, ''),
+        output: summarizeCommandOutput(rest.join('\n').replace(/^└\s*/gm, '').trim()),
+      });
+    } else {
+      blocks.push({ type: 'text', text: raw.trim(), parts: parseAssistantTextParts(chunk, raw.trim(), showTurnDuration) });
+    }
+    chunk = [];
+  };
+  // Only lines outside a Markdown fence participate in card splitting and
+  // transcript annotation handling. Cards that escape their bodies keep the source.
+  for (let i = 0; i < lines.length;) {
+    const fence = readMarkdownFence(lines, i);
+    if (fence) {
+      chunk.push({ source: lines.slice(i, fence.next).join('\n'), block: fence.block });
+      i = fence.next;
+    } else {
+      const line = lines[i++];
+      if (line === '') flush();
+      else chunk.push(line);
+    }
+  }
+  flush();
+  return blocks;
 }
 
-function parseAssistantTextParts(text, showTurnDuration) {
-  const raw = String(text || '');
-  if (TREE_CHARS.test(raw) && !/^(Explored|Ran|Viewed Image|Edited|Read|Search|Searched|Updated|Monitor|Waited for background terminal)\n/i.test(raw)) {
+function parseAssistantTextParts(lines, raw, showTurnDuration) {
+  if (lines.some(line => typeof line === 'string' && TREE_CHARS.test(line))
+      && !/^(Explored|Ran|Viewed Image|Edited|Read|Search|Searched|Updated|Monitor|Waited for background terminal)\n/i.test(raw)) {
     return [{ type: 'code', text: raw }];
   }
   const commandMatch = raw.match(/^Ran ([^\n]+)(?:\n|$)/);
   if (commandMatch) return [{ type: 'command-line', text: `Ran ${commandMatch[1]}` }];
 
   const parts = [];
-  const lines = raw.split('\n');
   let prose = [];
   let logList = null;
   const closeList = () => { logList = null; };
@@ -103,6 +117,12 @@ function parseAssistantTextParts(text, showTurnDuration) {
   };
 
   for (const line of lines) {
+    if (typeof line !== 'string') {
+      flushProse();
+      closeList();
+      parts.push({ type: 'markdown', blocks: [line.block] });
+      continue;
+    }
     const trimmed = line.trim();
     if (!trimmed) {
       if (logList) closeList();
@@ -202,12 +222,18 @@ function buildWebTranscriptDisplayBody(input = {}) {
   const actions = [];
   const flags = { hasUnavailableFile: false };
 
-  if (input.hidden === true || input.isUser === true) {
-    return { presentation: 'none', blocks: [], localFileActions: actions, hasUnavailableFile: false };
+  const empty = { blocks: [], localFileActions: actions, hasUnavailableFile: false };
+  if (input.hidden) return { presentation: 'none', ...empty };
+  if (input.eventCase === 'agent-question-answer' || /^Operator answered:/i.test(text)) {
+    return { presentation: 'answer', ...empty };
   }
+  if (input.isUser) return { presentation: 'none', ...empty };
 
-  if (kind === 'TELL' && displayRule === 'bubble:agent' && tone === 'agent') {
+  if (displayRule === 'bubble:agent' || tone === 'agent') {
     const body = input.disclosureText == null ? text : String(input.disclosureText);
+    if (kind !== 'TELL' || displayRule !== 'bubble:agent' || tone !== 'agent') {
+      return { presentation: 'peer-code', text: body, ...empty };
+    }
     const blocks = decorateBlocks(parseMarkdown(body), false, actions, flags);
     return {
       presentation: actions.length || flags.hasUnavailableFile ? 'peer-markdown' : 'peer-code',
@@ -215,11 +241,11 @@ function buildWebTranscriptDisplayBody(input = {}) {
     };
   }
 
-  if ((!kind || kind === 'ASSIST' || kind === 'ASSIST_TEXT')
-      && displayRule === 'bubble:assistant' && (!tone || tone === 'assistant')) {
-    const blocks = parseAssistantBlocks(text).map(block => {
-      if (block.type !== 'text') return block;
-      const parts = parseAssistantTextParts(block.text, input.showTurnDuration === true).map(part => (
+  if (!input.laneUpdate && displayRule === 'bubble:assistant' && (!tone || tone === 'assistant')) {
+    const fileAuthor = kind === 'ASSIST' || kind === 'ASSIST_TEXT';
+    const blocks = parseAssistantBlocks(text, input.showTurnDuration === true).map(block => {
+      if (!fileAuthor || block.type !== 'text') return block;
+      const parts = block.parts.map(part => (
         part.type === 'markdown'
           ? { ...part, blocks: decorateBlocks(part.blocks, true, actions, flags) }
           : part
@@ -232,7 +258,7 @@ function buildWebTranscriptDisplayBody(input = {}) {
     };
   }
 
-  return { presentation: 'none', blocks: [], localFileActions: actions, hasUnavailableFile: false };
+  return { presentation: 'none', ...empty };
 }
 
 function extractRenderedAssistantFileAnchorTargets(text) {

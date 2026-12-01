@@ -15,6 +15,7 @@ import { createServer } from 'node:http';
 import { basename } from 'node:path';
 import { Readable } from 'node:stream';
 import { JSDOM } from 'jsdom';
+import { buildWebTranscriptDisplayBody } from 'pentacle-chat-core';
 import answerWire from '../pentacle-chat-core/tests/fixtures/trusted_notification_answer_wire.json';
 import { createLocalFileRoute, readDisplayedEvent, ROUTE } from '../server/local_file_routes.js';
 
@@ -444,6 +445,99 @@ test('standalone asterisk filename opens as its literal displayed target for ass
         assert.deepEqual(readerCalls, [{ hostId: kind === 'TELL' ? 'source-host' : 'hostc', filePath: filename }]);
       });
     }
+  });
+});
+
+test('compact operator answer shares the empty timeline action set with the file route', async t => {
+  const generation = 'answer-generation';
+  const target = '/fixture/report.csv';
+  const event = makeEvent({ kind: 'ASSIST_TEXT', text: `Operator answered: [report](${target})` });
+  const dom = new JSDOM('<main></main>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    const container = dom.window.document.querySelector('main')!;
+    renderEventListToDom([event], generation, container);
+    assert.ok(container.querySelector('.slot-chat-v3-answers'));
+    assert.equal(container.querySelectorAll('a.is-local-file').length, 0);
+    const display = buildWebTranscriptDisplayBody({
+      kind: 'ASSIST_TEXT', text: String(event.text), displayRule: 'bubble:assistant', tone: 'assistant',
+    });
+    assert.deepEqual(display.localFileActions, [], 'the projected answer has the same actions as the DOM');
+    await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+      const response = await fetch(directFileRouteUrl(base, target, generation, 1));
+      assert.equal(response.status, 404);
+      assert.deepEqual(readerCalls, []);
+    });
+  });
+});
+
+test('peer grouping respects the compact answer presentation of each typed TELL payload', async () => {
+  const generation = 'mixed-peer-generation';
+  const sender = 'source-host:v2-peer0001';
+  const events = ['First [report](/fixture/one.csv)', 'Operator answered: yes', 'Last [report](/fixture/two.csv)']
+    .map((payload, index) => makeEvent({ daemon_seq: index + 1, kind: 'TELL', text: 'Outer envelope', raw: {
+      sender, peer_payload: payload, input_provenance: { kind: 'peer', verified: true, sender, generation },
+    } }));
+  const dom = new JSDOM('<main></main>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    const container = dom.window.document.querySelector('main')!;
+    renderEventListToDom(events, generation, container);
+    assert.equal(container.querySelectorAll('.slot-chat-v3-subagent').length, 2);
+    assert.equal(container.querySelectorAll('.slot-chat-v3-answers').length, 1);
+    assert.deepEqual(Array.from(container.querySelectorAll<HTMLAnchorElement>('a.is-local-file'),
+      link => targetFromLocalFileAnchor(link, link.href)), ['/fixture/one.csv', '/fixture/two.csv']);
+  });
+});
+
+test('fenced assistant examples survive blank lines and only prose opens original bytes', async t => {
+  const generation = 'fence-generation';
+  const target = '/fixture/report.csv';
+  const sample = '/fixture/example.csv';
+  const fence = ['```md', 'one', '', 'Read', `[example](${sample})`, '```'];
+  const event = makeEvent({ kind: 'ASSIST_TEXT', raw: { source: 'structured' }, text: ['Example', '', ...fence, '', `Open [report](${target})`].join('\n') });
+  const dom = new JSDOM('<main></main>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    const container = dom.window.document.querySelector('main')!;
+    renderEventListToDom([event], generation, container);
+    const links = Array.from(container.querySelectorAll<HTMLAnchorElement>('a.is-local-file'));
+    assert.deepEqual(links.map(link => targetFromLocalFileAnchor(link, link.href)), [target]);
+    assert.equal(container.querySelector('pre code')?.textContent, fence.slice(1, -1).join('\n'));
+    await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+      const unavailable = await fetch(directFileRouteUrl(base, sample, generation, 1));
+      assert.equal(unavailable.status, 404);
+      assert.deepEqual(readerCalls, []);
+      const link = new URL(links[0].href);
+      const preview = await fetch(base + link.pathname + link.search);
+      assert.equal(preview.status, 200);
+      const previewDom = new JSDOM(await preview.text(), { url: base });
+      try {
+        assert.match(previewDom.window.document.querySelector('table')?.textContent || '', /distinct-fixture/);
+        const download = await fetch(previewDom.window.document.querySelector<HTMLAnchorElement>('a[download]')!.href);
+        assert.equal(download.status, 200);
+        assert.deepEqual(Buffer.from(await download.arrayBuffer()), Buffer.from(`host,path,value\nhostc,${target},distinct-fixture\n`));
+        assert.deepEqual(readerCalls, Array.from({ length: 2 }, () => ({ hostId: 'hostc', filePath: target })));
+      } finally {
+        previewDom.window.close();
+      }
+    });
+  });
+});
+
+test('OTHER fallback keeps ordinary HTTPS navigation without a file reader action', async t => {
+  const generation = 'other-generation';
+  const target = '/fixture/report.csv';
+  const href = 'https://example.test/report';
+  const event = makeEvent({ kind: 'OTHER', text: `Use [site](${href}) or [report](${target})` });
+  const dom = new JSDOM('<main></main>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    const container = dom.window.document.querySelector('main')!;
+    renderEventListToDom([event], generation, container);
+    assert.equal(container.querySelector<HTMLAnchorElement>('a')?.href, href);
+    assert.equal(container.querySelectorAll('a.is-local-file').length, 0);
+    await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+      const response = await fetch(directFileRouteUrl(base, target, generation, 1));
+      assert.equal(response.status, 404);
+      assert.deepEqual(readerCalls, []);
+    });
   });
 });
 

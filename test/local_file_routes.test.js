@@ -21,17 +21,19 @@ function historyReply(text, overrides = {}) {
   };
 }
 
-async function withRoute(t, { text, replies, authorize = () => true, openReader } = {}, run) {
+async function withRoute(t, { text, replies, authorize = () => true, openReader, onResponseClose } = {}, run) {
   const calls = [];
   const chatStreamClient = { requestStreamEventsRaw: async request => {
     calls.push(request);
     const next = replies?.[calls.length - 1];
+    if (typeof next === 'function') return next();
     if (next instanceof Error) throw next;
     if (next) return next;
     return historyReply(text || 'Open [file](/missing.csv)');
   } };
   const route = createLocalFileRoute({ CONFIG: { chatStream: { localHost: 'fixture' } }, chatStreamClient, authorize, openReader });
   const server = http.createServer((req, res) => {
+    if (onResponseClose) res.once('close', onResponseClose);
     const urlPath = new URL(req.url, 'http://localhost').pathname;
     if (!route.handle(req, res, urlPath)) res.writeHead(404).end();
   });
@@ -168,6 +170,49 @@ test('retry preserves the displayed event and exact target tuple', async t => {
   });
 });
 
+for (const pending of ['history', 'reader acquisition']) {
+  test(`disconnect during ${pending} releases the slot and closes only an acquired reader`, { timeout: 5000 }, async t => {
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const text = 'Open [report](/fixture/report.csv)';
+    let opened = 0, consumed = 0, released = 0;
+    const history = async () => {
+      if (pending !== 'history') return historyReply(text);
+      entered.resolve();
+      return resume.promise;
+    };
+    const openReader = async () => {
+      opened++;
+      if (pending === 'reader acquisition') {
+        entered.resolve();
+        await resume.promise;
+      }
+      const bytes = Buffer.from('a,b\n1,2');
+      const stream = Readable.from((function* () { consumed++; yield bytes; })());
+      return { size: bytes.length, basename: 'report.csv', stream, close: async () => { released++; stream.destroy(); } };
+    };
+    await withRoute(t, { replies: [history], openReader, onResponseClose: closed.resolve }, async ({ base, route }) => {
+      const controller = new AbortController();
+      const request = fetch(base + urlFor({ target: '/fixture/report.csv' }), { signal: controller.signal });
+      try {
+        await entered.promise;
+        controller.abort();
+        await assert.rejects(request, { name: 'AbortError' });
+        await closed.promise;
+        assert.equal(route.activeReaders, 1);
+      } finally {
+        controller.abort();
+        resume.resolve(historyReply(text));
+      }
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual({ opened, consumed, released, slots: route.activeReaders }, pending === 'history'
+        ? { opened: 0, consumed: 0, released: 0, slots: 0 }
+        : { opened: 1, consumed: 0, released: 1, slots: 0 });
+    });
+  });
+}
+
 test('two large downloads stay independent and cancel closes only the canceled file reader', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pentacle-cancel-route-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -206,7 +251,7 @@ test('two large downloads stay independent and cancel closes only the canceled f
     const deadline = Date.now() + 2000;
     while (route.activeReaders > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(route.activeReaders, 0);
-    assert.ok(closeCount >= 2);
+    assert.equal(closeCount, 2);
   });
 });
 
