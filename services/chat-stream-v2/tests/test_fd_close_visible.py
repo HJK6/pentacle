@@ -634,3 +634,33 @@ def test_manual_delete_rolls_back_custody_if_notice_cannot_be_saved():
         assert (await env.server._on_close(close(OPERATOR, operator_confirm=True)))["type"] == "close.ok"
         assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == FD
     scenario(run)
+
+
+def test_manual_delete_preserves_watches_with_owner_local_request_ids():
+    async def run(env):
+        await setup(env)
+        watches = []
+        for owner, child in [("target", "child"), ("front-desk", "existing")]:
+            sid = HOST + ":" + owner
+            generation = await env.gen(owner)
+            await env.open(child, parent_stream_id=sid, no_watch=True)
+            payload = {"request_id": "progress", "child_stream_id": HOST + ":" + child, "triggers": ["blocker"]}
+            watch = await env.store.register_watch_wake("watch", sid, generation, payload)
+            old = await env.store.register_watch_wake("watch", sid, generation, {**payload, "request_id": "old"})
+            await env.store.cancel_watch_wake("watch", sid, generation, old["id"], request_id="stop")
+            watches.append((watch["id"], payload, old["id"]))
+
+        assert (await env.server._on_close(close(OPERATOR, operator_confirm=True)))["type"] == "close.ok"
+        generation = await env.gen("front-desk")
+        inherited = {w["id"]: w for w in await env.store.list_watch_wake("watch", FD, generation)}
+        assert len(inherited) == 4
+        assert inherited[watches[1][0]]["request_id"] == "progress"
+        for watch_id, payload, old_id in watches:
+            replay = {**payload, "request_id": inherited[watch_id]["request_id"]}
+            assert (await env.store.register_watch_wake("watch", FD, generation, replay))["id"] == watch_id
+            assert inherited[old_id]["state"] == "cancelled"
+            await env.store.cancel_watch_wake("watch", FD, generation, watch_id, request_id="stop-" + watch_id)
+        assert (await env.store.cancel_watch_wake("watch", FD, generation, watches[1][2],
+                                                  request_id="stop"))["id"] == watches[1][2]
+        assert len(await env.store.list_outbound_notice_ids(kinds={"operator_close_children"})) == 1
+    scenario(run)

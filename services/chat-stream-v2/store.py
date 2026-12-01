@@ -4024,15 +4024,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Commit ownership, watches and the FD notice with the parent close."""
         from outbound_notices import ensure_notice_marker
         from store_routing import _insert_outbound_notice_conn
-        from store_watch_wake import move_watch_custody_conn
+        from store_watch_wake import move_watch_custody_conn, prepare_inherited_watch_requests
 
         desk = transfer["desk"]
         target = desk["stream_id"]
         children = transfer["children"]
         for child in children:
             stream = child["stream_id"]
-            move_watch_custody_conn(conn, source, generation, target, desk["session_generation"],
-                                    child=(stream, child["session_generation"]))
+            identity = (stream, child["session_generation"])
+            prepare_inherited_watch_requests(conn, source, generation, target, desk["session_generation"], identity)
+            move_watch_custody_conn(conn, source, generation, target, desk["session_generation"], child=identity)
             moved = conn.execute(
                 "UPDATE sessions SET parent_stream_id=? WHERE host=? AND session_name=? "
                 "AND status='open' AND parent_stream_id=? AND EXISTS (SELECT 1 FROM v2_session_generations g "
