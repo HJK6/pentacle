@@ -673,7 +673,7 @@ daemon instance. Reuse the existing spawn handle for recovery.
 
 ### Silent later turns
 
-A child shows `Stalled` in the session list, inspect output and chat after
+A child shows `Stalled` in the session list, `agent-orch inspect --json` and chat after
 600 seconds of observed silence on one admitted, unfinished turn. Each sample
 requires a fresh pane capture and a caught-up transcript reader for the same
 session generation. A gap over 120 seconds or a daemon restart starts a new

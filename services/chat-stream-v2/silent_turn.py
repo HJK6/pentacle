@@ -86,6 +86,10 @@ def _codex_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvide
             if not open_turns:
                 start = index + 1
 
+    # An older unfinished turn can be just outside the retained page.
+    if truncated and not start:
+        return TurnEvidence("unknown")
+
     input_id = turn_id = progress = ""
     origin = ""
     for event in rows[start:]:
@@ -109,7 +113,7 @@ def _codex_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvide
         return TurnEvidence("idle")
     if input_id and turn_id:
         return TurnEvidence("pending", input_id, turn_id, progress, session)
-    if input_id or turn_id or (truncated and not start):
+    if input_id or turn_id:
         return TurnEvidence("unknown")
     return TurnEvidence("idle")
 
@@ -130,7 +134,6 @@ def _claude_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvid
             if (origin != "admitted" or chain or not _claude_uuid(event)
                     or raw.get("is_sidechain") is not False):
                 return TurnEvidence("unknown")
-            boundary = True
             chain.add(_claude_uuid(event))
             input_id = progress = seq
         elif chain and (_progress(event) or _terminal(event)):
@@ -139,13 +142,16 @@ def _claude_pending(rows: list[dict], truncated: bool, session: str) -> TurnEvid
                     or not isinstance(parent, str) or parent not in chain):
                 return TurnEvidence("unknown")
             if _terminal(event):
+                boundary = True
                 chain.clear()
             else:
                 chain.add(_claude_uuid(event))
                 progress = seq
+    if not boundary:
+        return TurnEvidence("unknown")
     if chain:
         return TurnEvidence("pending", input_id, "", progress, session)
-    return TurnEvidence("idle" if boundary else "unknown")
+    return TurnEvidence("idle")
 
 
 def pending_turn(

@@ -102,7 +102,8 @@ def test_bounded_event_tail_accepts_a_proven_boundary_and_rejects_truncation_wit
         event(i, "ASSIST_TEXT") for i in range(4, 514)
     ]
     assert len(truncated) == 513
-    assert pending_turn(truncated, limit=512).state == "pending"
+    # Even an admitted USER at the edge cannot prove an older turn finished.
+    assert pending_turn(truncated, limit=512).state == "unknown"
     no_boundary = [event(i, "ASSIST_TEXT") for i in range(1, 514)]
     assert pending_turn(no_boundary, limit=512).state == "unknown"
 
@@ -162,3 +163,31 @@ def test_recovers_later_bound_turn_after_overlap_in_truncated_history(start_firs
     assert (evidence.state, evidence.turn_id, evidence.progress_id) == ("pending", "b", "606")
     assert pending_turn(rows + [end(607, "foreign")]).state == "unknown"
     assert pending_turn(rows + [end(607, "b")]).state == "idle"
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_capped_mid_turn_history_needs_a_terminal_before_a_later_pair(finished):
+    rows = [event(1, "SYSTEM", native_turn_state="task_started", turn_id="a"), event(2, "USER")]
+    rows.extend(event(i, "ASSIST_TEXT") for i in range(3, 514))
+    if finished:
+        rows.append(event(514, "SYSTEM", native_turn_state="task_complete", turn_id="a"))
+    rows.extend([event(515, "SYSTEM", native_turn_state="task_started", turn_id="b"), event(516, "USER")])
+
+    expected = "pending" if finished else "unknown"
+    assert pending_turn(rows, limit=len(rows)).state == expected
+    evidence = pending_turn(rows[-513:])
+    assert evidence.state == expected
+    tracker = SilentTurnTracker()
+    for second in (0, 120, 240, 360, 480, 599, 600):
+        status = tracker.observe("host:child", "generation", evidence, second, spinner=False, suppressed=False)
+    assert status == ("stalled" if finished else "unknown")
+
+
+def test_capped_claude_history_recovers_after_a_matched_main_chain_terminal():
+    def main(seq, kind, **raw):
+        return event(seq, kind, provider="claude", uuid=str(seq), is_sidechain=False, **raw)
+
+    rows = [main(i, "ASSIST_TEXT", parent_uuid=str(i - 1)) for i in range(1, 514)]
+    rows += [main(514, "USER"), main(515, "ASSIST_TEXT", parent_uuid="514")]
+    assert pending_turn(rows[-513:]).state == "unknown"
+    rows += [main(516, "ASSIST_TEXT", parent_uuid="515", stop_reason="end_turn"), main(517, "USER")]
+    assert pending_turn(rows[-513:]).state == "pending"
