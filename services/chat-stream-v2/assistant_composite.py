@@ -1942,7 +1942,8 @@ class AssistantComposite:
             "closed_owed_ids": stored.get("closed_owed_ids", []),
         }
 
-    async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
+    async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None,
+                        resolved_append: str | None = None) -> dict[str, Any]:
         if not self.enabled:
             raise ValueError("assistant_composite_disabled")
         actor_generation = await self._authenticated_generation(msg, actor_stream_id)
@@ -1954,7 +1955,7 @@ class AssistantComposite:
             raise ValueError("assistant_operation_payload_invalid")
         operation = str(msg.get("operation") or "")
         if operation.startswith("work_lane."):
-            return await self._work_lane_operation(msg, actor_stream_id, actor_generation)
+            return await self._work_lane_operation(msg, actor_stream_id, actor_generation, resolved_append)
         operation_id = _optional_id(msg.get("request_id"))
         lane_id = _optional_id(msg.get("lane_id"))
         payload = msg.get("payload")
@@ -2162,7 +2163,7 @@ class AssistantComposite:
         return found
 
     async def _work_lane_operation(self, msg: dict[str, Any], actor_stream_id: str | None,
-                                   actor_generation: str) -> dict[str, Any]:
+                                   actor_generation: str, resolved_append: str | None) -> dict[str, Any]:
         """Product lane operations (spec D2): FD-only, no dispatch, CAS + idempotent."""
         operation = str(msg.get("operation") or "")[len("work_lane."):]
         request_id = _optional_id(msg.get("request_id"))
@@ -2186,6 +2187,7 @@ class AssistantComposite:
             lane_id=lane_id, expected_lane_version=expected if operation != "adopt" else None,
             payload=payload, actor_stream_id=str(actor_stream_id or ""), actor_generation=actor_generation,
             binding_name=self.config.name, env_binding=self._env_binding(), confirmation=confirmation,
+            resolved_append=resolved_append,
         )
         published = result.pop("publication", None)
         if not result.get("duplicate"):

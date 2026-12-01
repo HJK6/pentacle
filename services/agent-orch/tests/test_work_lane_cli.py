@@ -285,7 +285,9 @@ def test_add_member_preserves_concurrent_members_and_bounds_retry(monkeypatch, c
     def reply(payload):
         nonlocal version, members, attempts
         if payload["type"] == "work_lanes.show":
-            return {"type": "work_lanes.show.ok", "lane": {"version": version, "members": members.copy()}}
+            assert "members_after" not in payload
+            return {"type": "work_lanes.show.ok", "lane": {"version": version},
+                    "members_total": 40, "members_next": "next-page"}
         attempts += 1
         assert payload["operation"] == "work_lane.set_members"
         assert payload["expected_lane_version"] == version
@@ -293,7 +295,7 @@ def test_add_member_preserves_concurrent_members_and_bounds_retry(monkeypatch, c
             version += 1
             members.append(f"spec_demo__concurrent_{attempts}")
             return {"type": "assistant.operation.error", "error_code": "assistant_lane_version_conflict"}
-        assert payload["payload"] == {"members": [*members, "spec_demo__new"]}
+        assert payload["payload"] == {"append_member": "spec_demo__new"}
         version += 1
         members.append("spec_demo__new")
         return {"type": "assistant.operation.ok", "lane": {"version": version, "members": members}}
@@ -323,12 +325,14 @@ def test_add_member_repeat_uses_unique_members_and_stable_request(monkeypatch, c
     def reply(payload):
         if payload["type"] == "work_lanes.show":
             return {"type": "work_lanes.show.ok", "lane": {"version": 8, "members": ["spec_demo__new"]}}
-        assert payload["payload"]["members"] == ["spec_demo__new"]
         return {"type": "assistant.operation.error", "error_code": "work_lane_members_unchanged"}
     sent = _wire(monkeypatch, reply)
     for _ in range(2):
         assert _run(["work-lane", "add-member", "wl-1", "spec_demo__new"]) == 1
-    assert sent[1]["request_id"] == sent[3]["request_id"]
+        assert json.loads(capsys.readouterr().out)["error_code"] == "work_lane_members_unchanged"
+    writes = [msg for msg in sent if msg["type"] == "assistant.operation"]
+    assert [msg["payload"] for msg in writes] == [{"append_member": "spec_demo__new"}] * 2
+    assert writes[0]["request_id"] == writes[1]["request_id"]
 
 
 def test_add_member_show_failure_never_writes(monkeypatch):
