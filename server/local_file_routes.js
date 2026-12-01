@@ -4,9 +4,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { Transform } = require('node:stream');
 const {
-  resolveLinkedFilePath,
-  extractRenderedAssistantFileAnchorTargets,
-  extractRenderedPeerFileAnchorTargets,
+  buildWebTranscriptDisplayBody,
 } = require('../lib/local_file_links.cjs');
 const { FileReadError, openHostFileReader } = require('./local_file_reader');
 
@@ -18,6 +16,7 @@ const MAX_CSV_COLUMNS = 80;
 const MAX_CSV_CELLS = 20000;
 const MAX_XLSX_PREVIEW_OUTPUT = 2 * 1024 * 1024;
 const XLSX_PREVIEW_SCRIPT = path.join(__dirname, '..', 'scripts', 'local_file_preview.py');
+let eventInterpreterPromise;
 const PRIVATE_HEADERS = {
   'cache-control': 'private, no-store',
   'x-content-type-options': 'nosniff',
@@ -133,14 +132,23 @@ async function readDisplayedEvent(chatStreamClient, identity) {
   }
   const hostId = displayedAuthorHost(event, kind, reply, identity);
   if (!hostId) throw new RouteError(404, 'This file origin is unavailable.');
-  const renderedText = kind === 'TELL' ? String(event.raw?.peer_payload || event.text) : event.text;
-  const targets = kind === 'TELL'
-    ? extractRenderedPeerFileAnchorTargets(renderedText)
-    : extractRenderedAssistantFileAnchorTargets(renderedText);
-  if (!targets.includes(identity.target)) throw new RouteError(404, 'This file link is unavailable.');
-  const filePath = resolveLinkedFilePath(identity.target);
-  if (typeof filePath !== 'string') throw new RouteError(404, 'This file link is unavailable.');
-  return { event, hostId, filePath };
+  if (!eventInterpreterPromise) {
+    eventInterpreterPromise = import('../pentacle-chat-core/src/services/pentacleEventInterpreter.ts');
+  }
+  const { interpretPentacleEvent } = await eventInterpreterPromise;
+  const interpreted = interpretPentacleEvent(event);
+  const display = buildWebTranscriptDisplayBody({
+    kind,
+    text: String(interpreted.text || '').trim(),
+    displayRule: interpreted.displayRule,
+    tone: interpreted.tone,
+    isUser: interpreted.tone === 'user',
+    hidden: interpreted.hidden,
+    disclosureText: interpreted.disclosure?.expandedText,
+  });
+  const matched = display.localFileActions.find(action => action.href === identity.target);
+  if (!matched) throw new RouteError(404, 'This file link is unavailable.');
+  return { event, hostId, filePath: matched.destination };
 }
 
 function parseCsv(buffer) {

@@ -11,9 +11,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { basename } from 'node:path';
+import { Readable } from 'node:stream';
 import { JSDOM } from 'jsdom';
 import answerWire from '../pentacle-chat-core/tests/fixtures/trusted_notification_answer_wire.json';
-import { readDisplayedEvent } from '../server/local_file_routes.js';
+import { createLocalFileRoute, readDisplayedEvent, ROUTE } from '../server/local_file_routes.js';
 
 import { ChatStoreController } from '../renderer/src/chat_store_controller';
 import {
@@ -79,6 +82,83 @@ function controllerWithEvents(events: Record<string, unknown>[], sessionOver: Re
   controller.applyFrame({ type: 'snapshot', events: [], sessions: [makeSession(sessionOver)], drafts: {} });
   for (const ev of events) controller.applyFrame({ type: 'chat.event', event: ev });
   return controller;
+}
+
+async function withDisplayedLocalFileRoute(
+  t: import('node:test').TestContext,
+  eventOrEvents: Record<string, unknown> | Record<string, unknown>[],
+  generation: string,
+  run: (context: { base: string; readerCalls: { hostId: string; filePath: string }[] }) => Promise<void>,
+) {
+  const events = Array.isArray(eventOrEvents) ? eventOrEvents : [eventOrEvents];
+  const readerCalls: { hostId: string; filePath: string }[] = [];
+  const route = createLocalFileRoute({
+    CONFIG: { chatStream: { localHost: 'hostc' } },
+    authorize: () => true,
+    chatStreamClient: {
+      requestStreamEventsRaw: async () => ({
+        type: 'request_stream_events.ok', stream_id: STREAM, session_generation: generation,
+        events,
+      }),
+    },
+    openReader: async (_config: unknown, hostId: string, filePath: string) => {
+      readerCalls.push({ hostId, filePath });
+      const bytes = Buffer.from(`host,path,value\n${hostId},${filePath},distinct-fixture\n`);
+      return {
+        basename: basename(filePath),
+        size: bytes.length,
+        stream: Readable.from([bytes]),
+        close: async () => {},
+      };
+    },
+  });
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    if (!route.handle(req, res, pathname)) res.writeHead(404).end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  await run({ base: `http://127.0.0.1:${address.port}`, readerCalls });
+}
+
+function targetFromLocalFileAnchor(anchor: HTMLAnchorElement, baseUrl: string): string {
+  return new URL(anchor.getAttribute('href') || '', baseUrl).searchParams.get('target') || '';
+}
+
+function directFileRouteUrl(base: string, target: string, generation: string, seq: number): string {
+  const query = new URLSearchParams({ stream_id: STREAM, generation, seq: String(seq), target });
+  return `${base}${ROUTE}?${query.toString()}`;
+}
+
+async function renderAssistantEventToDom(text: string, generation: string, sequence: number, container: HTMLElement) {
+  const event = makeEvent({ daemon_seq: sequence, kind: 'ASSIST_TEXT', text });
+  renderEventListToDom([event], generation, container);
+  return event;
+}
+
+function renderEventListToDom(events: Record<string, unknown>[], generation: string, container: HTMLElement) {
+  const controller = controllerWithEvents(events, {
+    session_generation: generation,
+    last_kind: String(events[events.length - 1]?.kind || 'ASSIST'),
+    last_text: String(events[events.length - 1]?.text || ''),
+  });
+  renderStreamTranscript(STREAM, container, { store: controller as never, chrome: CHROME });
+}
+
+async function withBrowserWindow<T>(dom: JSDOM, run: () => Promise<T> | T): Promise<T> {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
+  try { return await run(); }
+  finally {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+    dom.window.close();
+  }
 }
 
 test('bubble:user renders an escaped user bubble (XSS payload neutralized)', () => {
@@ -162,7 +242,13 @@ test('ASSIST_TEXT and TELL routes select only visible pipe-table and asterisk an
   const generation = 'anchor-generation-1';
   const sequence = 46;
   const body = [
+    '# [heading](/tmp/heading|path.csv) | heading text',
+    '|---|---|---|',
+    '- [item](/tmp/list|path.csv) | list text',
+    '|---|---|---|',
     '| [split](/tmp/a|b.csv) | [table](/tmp/table.csv) |',
+    '|---|---|---|',
+    '| [body](/tmp/body.csv) | [row link](/tmp/row.csv) | [third](/tmp/third.csv) |',
     '|---|---|---|',
     '*[earlier](/tmp/a*b.csv)* [intended](/tmp/intended.csv)',
   ].join('\n');
@@ -199,7 +285,9 @@ test('ASSIST_TEXT and TELL routes select only visible pipe-table and asterisk an
       container.innerHTML = renderTranscriptTimelineHtml(item.detail, CHROME);
       const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
       const targets = anchors.map(anchor => new URL(anchor.href).searchParams.get('target'));
-      assert.deepEqual(targets, ['/tmp/table.csv', '/tmp/intended.csv'], `${item.kind} DOM anchor set`);
+      assert.deepEqual(targets, [
+        '/tmp/heading|path.csv', '/tmp/list|path.csv', '/tmp/table.csv', '/tmp/body.csv', '/tmp/row.csv', '/tmp/third.csv', '/tmp/intended.csv',
+      ], `${item.kind} DOM anchor set`);
       const history = { requestStreamEventsRaw: async () => ({
         type: 'request_stream_events.ok', stream_id: streamId, session_generation: generation,
         events: [{ daemon_seq: sequence, ...item.event }],
@@ -221,6 +309,268 @@ test('ASSIST_TEXT and TELL routes select only visible pipe-table and asterisk an
     else delete (globalThis as Record<string, unknown>).window;
     dom.window.close();
   }
+});
+
+test('ASSIST and ASSIST_TEXT exact displayed hrefs open matching destinations only', async t => {
+  const generation = 'assistant-prose-generation';
+  const text = 'Open [same](/tmp/first.csv) and [same](/tmp/second.csv), plus [spaced](</tmp/a review.csv>). Plain /tmp/prose-only.csv.';
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    for (const [index, kind] of ['ASSIST', 'ASSIST_TEXT'].entries()) {
+      const sequence = 60 + index;
+      const event = makeEvent({ daemon_seq: sequence, kind, text });
+      await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+        const container = dom.window.document.getElementById('c')!;
+        renderEventListToDom([event], generation, container);
+        const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+        assert.deepEqual(anchors.map(anchor => targetFromLocalFileAnchor(anchor, dom.window.location.href)), [
+          '/tmp/first.csv', '/tmp/second.csv', '/tmp/a%20review.csv',
+        ], `${kind} rendered set`);
+
+        for (const anchor of anchors) {
+          const link = new URL(anchor.href);
+          const response = await fetch(`${base}${link.pathname}${link.search}`);
+          assert.equal(response.status, 200);
+          const target = link.searchParams.get('target')!;
+          const expectedPath = target === '/tmp/a%20review.csv' ? '/tmp/a review.csv' : target;
+          assert.match(await response.text(), new RegExp(expectedPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+        }
+        assert.deepEqual(readerCalls, [
+          { hostId: 'hostc', filePath: '/tmp/first.csv' },
+          { hostId: 'hostc', filePath: '/tmp/second.csv' },
+          { hostId: 'hostc', filePath: '/tmp/a review.csv' },
+        ]);
+
+        const absentBefore = readerCalls.length;
+        const proseOnly = await fetch(directFileRouteUrl(base, '/tmp/prose-only.csv', generation, sequence));
+        assert.equal(proseOnly.status, 404);
+        const equivalentSpelling = await fetch(directFileRouteUrl(base, '/tmp/a review.csv', generation, sequence));
+        assert.equal(equivalentSpelling.status, 404, 'same resolved path with a byte-different target is not the displayed href');
+        assert.equal(readerCalls.length, absentBefore, 'unmatched targets stop before the reader');
+      });
+    }
+  });
+});
+
+test('grouped TELL rows use each expanded peer payload and verified producer for the same path', async t => {
+  const generation = 'grouped-tell-generation';
+  const filename = '/tmp/same.csv';
+  const firstSender = 'host-a:v2-peer0001';
+  const secondSender = 'host-b:v2-peer0002';
+  const first = makeEvent({ daemon_seq: 70, kind: 'TELL', text: 'Envelope [outer](/tmp/outer-only.csv) is not the display body.', raw: {
+    sender: firstSender, peer_payload: `Visible [first](${filename})`, input_provenance: {
+      kind: 'peer', verified: true, sender: firstSender, generation: 'peer-generation-a',
+    },
+  } });
+  const second = makeEvent({ daemon_seq: 71, kind: 'TELL', text: `[fallback](${filename})`, raw: {
+    sender: secondSender, input_provenance: {
+      kind: 'peer', verified: true, sender: secondSender, generation: 'peer-generation-b',
+    },
+  } });
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    await withDisplayedLocalFileRoute(t, [first, second], generation, async ({ base, readerCalls }) => {
+      const container = dom.window.document.getElementById('c')!;
+      renderEventListToDom([first, second], generation, container);
+      const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+      assert.deepEqual(anchors.map(anchor => targetFromLocalFileAnchor(anchor, dom.window.location.href)), [filename, filename]);
+
+      for (const [index, anchor] of anchors.entries()) {
+        const link = new URL(anchor.href);
+        assert.equal(link.searchParams.get('seq'), String(70 + index));
+        const response = await fetch(`${base}${link.pathname}${link.search}`);
+        assert.equal(response.status, 200);
+        assert.match(await response.text(), index === 0 ? /host-a/ : /host-b/);
+      }
+      const beforeOuterProbe = readerCalls.length;
+      const outerOnly = await fetch(directFileRouteUrl(base, '/tmp/outer-only.csv', generation, 70));
+      assert.equal(outerOnly.status, 404, 'TELL envelope links are not shown in the expanded peer payload');
+      assert.equal(readerCalls.length, beforeOuterProbe);
+      assert.deepEqual(readerCalls, [
+        { hostId: 'host-a', filePath: filename },
+        { hostId: 'host-b', filePath: filename },
+      ]);
+    });
+  });
+});
+
+test('literal is-local-file text in a TELL is not a file action', async t => {
+  const generation = 'tell-literal-generation';
+  const sequence = 72;
+  const body = 'The class string is-local-file is just text.\n\nAn external [reference](https://example.test/file.csv) stays inert.';
+  const sender = 'source-host:v2-peer0003';
+  const event = makeEvent({ daemon_seq: sequence, kind: 'TELL', text: 'outer envelope', raw: {
+    sender, peer_payload: body, input_provenance: {
+      kind: 'peer', verified: true, sender, generation: 'peer-generation-c',
+    },
+  } });
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+      const container = dom.window.document.getElementById('c')!;
+      renderEventListToDom([event], generation, container);
+      assert.equal(container.querySelectorAll('a.is-local-file').length, 0);
+      assert.equal(container.querySelector('.slot-chat-peer-markdown'), null);
+      assert.equal(container.querySelector('a[href*="example.test"]'), null);
+
+      const absent = await fetch(directFileRouteUrl(base, '/tmp/unlinked.csv', generation, sequence));
+      assert.equal(absent.status, 404);
+      assert.deepEqual(readerCalls, []);
+    });
+  });
+});
+
+test('standalone asterisk filename opens as its literal displayed target for assistant and TELL', async t => {
+  const generation = 'asterisk-standalone-generation';
+  const filename = '/tmp/a*b.csv';
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    for (const [index, kind] of ['ASSIST_TEXT', 'TELL'].entries()) {
+      const sequence = 73 + index;
+      const sender = 'source-host:v2-peer0004';
+      const body = `[standalone](${filename})`;
+      const event = makeEvent({ daemon_seq: sequence, kind, text: kind === 'TELL' ? 'envelope fallback' : body,
+        ...(kind === 'TELL' ? { raw: { sender, peer_payload: body, input_provenance: {
+          kind: 'peer', verified: true, sender, generation: 'peer-generation-d',
+        } } } : {}) });
+      await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+        const container = dom.window.document.getElementById('c')!;
+        renderEventListToDom([event], generation, container);
+        const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+        assert.deepEqual(anchors.map(anchor => targetFromLocalFileAnchor(anchor, dom.window.location.href)), [filename]);
+        const link = new URL(anchors[0].href);
+        const response = await fetch(`${base}${link.pathname}${link.search}`);
+        assert.equal(response.status, 200);
+        assert.deepEqual(readerCalls, [{ hostId: kind === 'TELL' ? 'source-host' : 'hostc', filePath: filename }]);
+      });
+    }
+  });
+});
+
+test('a command card keeps the visible report anchor openable and its escaped output inert', async t => {
+  const generation = 'card-generation-command';
+  const sequence = 47;
+  const reportTarget = '/tmp/synthetic-report.csv';
+  const outputTarget = '/tmp/synthetic-output.csv';
+  const text = `Ran demo\n[output](${outputTarget})\n\nOpen [report](${reportTarget})`;
+  const event = makeEvent({ daemon_seq: sequence, kind: 'ASSIST_TEXT', text });
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
+  try {
+    await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+      const container = dom.window.document.getElementById('c')!;
+      await renderAssistantEventToDom(text, generation, sequence, container);
+      const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+      assert.deepEqual(anchors.map(anchor => targetFromLocalFileAnchor(anchor, dom.window.location.href)), [reportTarget]);
+
+      const hiddenOutput = await fetch(directFileRouteUrl(base, outputTarget, generation, sequence));
+      assert.equal(hiddenOutput.status, 404, 'command output is escaped text and must not invoke the reader');
+      assert.equal(readerCalls.length, 0);
+
+      const reportUrl = new URL(anchors[0].getAttribute('href')!, dom.window.location.href);
+      const report = await fetch(`${base}${reportUrl.pathname}${reportUrl.search}`);
+      assert.equal(report.status, 200, 'the file action actually displayed after the command card remains openable');
+      assert.match(await report.text(), /synthetic-report\.csv/);
+      assert.deepEqual(readerCalls, [{ hostId: 'hostc', filePath: reportTarget }]);
+    });
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+    dom.window.close();
+  }
+});
+
+test('an edit card leaves its escaped details inert while keeping the visible report openable', async t => {
+  const generation = 'card-generation-edit';
+  const sequence = 48;
+  const reportTarget = '/tmp/synthetic-report.csv';
+  const detailTarget = '/tmp/synthetic-detail.csv';
+  const text = `Created report\n[detail](${detailTarget})\n\nOpen [report](${reportTarget})`;
+  const event = makeEvent({ daemon_seq: sequence, kind: 'ASSIST_TEXT', text });
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
+  try {
+    await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+      const container = dom.window.document.getElementById('c')!;
+      await renderAssistantEventToDom(text, generation, sequence, container);
+      const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+      assert.deepEqual(anchors.map(anchor => targetFromLocalFileAnchor(anchor, dom.window.location.href)), [reportTarget]);
+
+      const reportUrl = new URL(anchors[0].getAttribute('href')!, dom.window.location.href);
+      const report = await fetch(`${base}${reportUrl.pathname}${reportUrl.search}`);
+      assert.equal(report.status, 200);
+      assert.match(await report.text(), /synthetic-report\.csv/);
+      assert.deepEqual(readerCalls, [{ hostId: 'hostc', filePath: reportTarget }]);
+
+      const hiddenDetail = await fetch(directFileRouteUrl(base, detailTarget, generation, sequence));
+      assert.equal(hiddenDetail.status, 404, 'expanded edit details use code rendering and must not invoke the reader');
+      assert.deepEqual(readerCalls, [{ hostId: 'hostc', filePath: reportTarget }]);
+    });
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+    dom.window.close();
+  }
+});
+
+test('command and edit cards keep only report Markdown from their text blocks openable', async t => {
+  const cases = [
+    {
+      name: 'report before command',
+      text: 'Open [report](/tmp/report.csv)\n\nRan demo\n[output](/tmp/output.csv)',
+      visible: ['/tmp/report.csv'], absent: ['/tmp/output.csv'],
+    },
+    {
+      name: 'command alone',
+      text: 'Ran demo\n[output](/tmp/output.csv)',
+      visible: [], absent: ['/tmp/output.csv'],
+    },
+    {
+      name: 'report before edit',
+      text: 'Open [report](/tmp/report.csv)\n\nCreated report\n[detail](/tmp/detail.csv)',
+      visible: ['/tmp/report.csv'], absent: ['/tmp/detail.csv'],
+    },
+    {
+      name: 'edit alone',
+      text: 'Created report\n[detail](/tmp/detail.csv)',
+      visible: [], absent: ['/tmp/detail.csv'],
+    },
+    {
+      name: 'report between command and edit',
+      text: 'Ran demo\n[output](/tmp/output.csv)\n\nOpen [report](/tmp/report.csv)\n\nCreated report\n[detail](/tmp/detail.csv)',
+      visible: ['/tmp/report.csv'], absent: ['/tmp/output.csv', '/tmp/detail.csv'],
+    },
+    {
+      name: 'edit title metadata and body',
+      text: 'Created [title](/tmp/title.csv) (meta [metadata](/tmp/meta.csv))\n[body](/tmp/body.csv)\n\nOpen [report](/tmp/report.csv)',
+      visible: ['/tmp/report.csv'], absent: ['/tmp/title.csv', '/tmp/meta.csv', '/tmp/body.csv'],
+    },
+  ];
+  const generation = 'card-order-generation';
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  await withBrowserWindow(dom, async () => {
+    for (const [index, scenario] of cases.entries()) {
+      const sequence = 80 + index;
+      const event = makeEvent({ daemon_seq: sequence, kind: 'ASSIST_TEXT', text: scenario.text });
+      await withDisplayedLocalFileRoute(t, event, generation, async ({ base, readerCalls }) => {
+        const container = dom.window.document.getElementById('c')!;
+        renderEventListToDom([event], generation, container);
+        const anchors = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
+        assert.deepEqual(anchors.map(anchor => targetFromLocalFileAnchor(anchor, dom.window.location.href)), scenario.visible, scenario.name);
+        for (const anchor of anchors) {
+          const link = new URL(anchor.href);
+          assert.equal((await fetch(`${base}${link.pathname}${link.search}`)).status, 200, scenario.name);
+        }
+        const readCount = readerCalls.length;
+        for (const target of scenario.absent) {
+          assert.equal((await fetch(directFileRouteUrl(base, target, generation, sequence))).status, 404, `${scenario.name}: ${target}`);
+        }
+        assert.equal(readerCalls.length, readCount, `${scenario.name}: absent card target did not invoke the reader`);
+      });
+    }
+  });
 });
 
 // ── B1 (chat_send_turn_lifecycle_batch2): user bubble send-state affordance ──

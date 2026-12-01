@@ -6,8 +6,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const { Readable } = require('node:stream');
 const { createLocalFileRoute, ROUTE, parseCsv, readDisplayedEvent } = require('../server/local_file_routes');
-const { openHostFileReader } = require('../server/local_file_reader');
+const { FileReadError, openHostFileReader } = require('../server/local_file_reader');
 
 const STREAM = 'fixture:v2-chat0001';
 const GENERATION = 'fixture-generation-1';
@@ -102,16 +103,20 @@ test('stale sequence and generation mismatches never open a file', async t => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const filename = path.join(root, 'file.csv');
   fs.writeFileSync(filename, 'h\nv\n');
-  await withRoute(t, { text: `Open [file](${filename})` }, async ({ base, calls }) => {
-    const response = await fetch(base + urlFor({ seq: SEQUENCE + 1 }));
+  let readerCalls = 0;
+  const openReader = async () => { readerCalls++; throw new Error('identity mismatch must not reach the reader'); };
+  await withRoute(t, { text: `Open [file](${filename})`, openReader }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor({ seq: SEQUENCE + 1, target: filename }));
     assert.equal(response.status, 404);
     assert.equal(calls.length, 1);
   });
-  await withRoute(t, { text: `Open [file](${filename})`, replies: [historyReply(`Open [file](${filename})`, { session_generation: 'different-generation' })] }, async ({ base, calls }) => {
-    const response = await fetch(base + urlFor());
+  await withRoute(t, { text: `Open [file](${filename})`, openReader,
+    replies: [historyReply(`Open [file](${filename})`, { session_generation: 'different-generation' })] }, async ({ base, calls }) => {
+    const response = await fetch(base + urlFor({ target: filename }));
     assert.equal(response.status, 404);
     assert.equal(calls.length, 1);
   });
+  assert.equal(readerCalls, 0, 'matching target does not bypass stale sequence or generation identity checks');
 });
 
 test('existing history fallback is attempted only after an unknown generation and must return the displayed lifecycle', async t => {
@@ -126,6 +131,40 @@ test('existing history fallback is attempted only after an unknown generation an
     assert.equal(calls.length, 2);
     assert.equal(calls[0].generation, GENERATION);
     assert.equal(calls[1].generation, undefined);
+  });
+});
+
+test('retry preserves the displayed event and exact target tuple', async t => {
+  const target = '/tmp/retry.csv';
+  const readerCalls = [];
+  let attempt = 0;
+  const openReader = async (_config, hostId, filePath) => {
+    readerCalls.push({ hostId, filePath });
+    attempt++;
+    if (attempt === 1) throw new FileReadError('not_found');
+    const bytes = Buffer.from('host,value\nfixture,retried\n');
+    return { basename: 'retry.csv', size: bytes.length, stream: Readable.from([bytes]), close: async () => {} };
+  };
+  await withRoute(t, { text: `Open [file](${target})`, openReader }, async ({ base, calls }) => {
+    const first = await fetch(base + urlFor({ target }));
+    assert.equal(first.status, 404);
+    const html = await first.text();
+    const retryHref = /<a class="download" href="([^"]+)">Retry<\/a>/.exec(html)?.[1];
+    assert.ok(retryHref, 'transient file failure offers Retry');
+    const retryUrl = new URL(String(retryHref).replace(/&amp;/g, '&'), base);
+    assert.equal(retryUrl.searchParams.get('stream_id'), STREAM);
+    assert.equal(retryUrl.searchParams.get('generation'), GENERATION);
+    assert.equal(retryUrl.searchParams.get('seq'), String(SEQUENCE));
+    assert.equal(retryUrl.searchParams.get('target'), target);
+
+    const retry = await fetch(base + retryUrl.pathname + retryUrl.search);
+    assert.equal(retry.status, 200);
+    assert.match(await retry.text(), /retried/);
+    assert.equal(calls.length, 2, 'retry repeats the authoritative history read');
+    assert.deepEqual(readerCalls, [
+      { hostId: 'fixture', filePath: target },
+      { hostId: 'fixture', filePath: target },
+    ]);
   });
 });
 
@@ -239,16 +278,56 @@ test('TELL host comes from verified sender provenance and body uses the rendered
 });
 
 test('TELL rows without matching verified peer provenance cannot select a file host', async () => {
-  const chatStreamClient = { requestStreamEventsRaw: async () => ({
+  const sender = 'source-host:v2-peer0001';
+  const makeClient = raw => ({ requestStreamEventsRaw: async () => ({
     type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
-    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'Visible [file](/tmp/peer.csv)', raw: {
-      sender: 'source-host:v2-peer0001', peer_payload: 'Visible [file](/tmp/peer.csv)',
-      input_provenance: { kind: 'peer', verified: false, sender: 'source-host:v2-peer0001', generation: 'peer-generation-1' },
-    } }],
-  }) };
-  await assert.rejects(readDisplayedEvent(chatStreamClient, {
-    streamId: STREAM, generation: GENERATION, seq: SEQUENCE, target: '/tmp/peer.csv',
-  }), error => error.status === 404);
+    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'Visible [file](/tmp/peer.csv)', raw }],
+  }) });
+  const invalid = [
+    { name: 'missing provenance', raw: { sender, peer_payload: 'Visible [file](/tmp/peer.csv)' } },
+    { name: 'unverified provenance', raw: { sender, peer_payload: 'Visible [file](/tmp/peer.csv)',
+      input_provenance: { kind: 'peer', verified: false, sender, generation: 'peer-generation-1' } } },
+    { name: 'sender mismatch', raw: { sender, peer_payload: 'Visible [file](/tmp/peer.csv)',
+      input_provenance: { kind: 'peer', verified: true, sender: 'other-host:v2-peer0001', generation: 'peer-generation-1' } } },
+    { name: 'missing source generation', raw: { sender, peer_payload: 'Visible [file](/tmp/peer.csv)',
+      input_provenance: { kind: 'peer', verified: true, sender, generation: '' } } },
+  ];
+  for (const item of invalid) {
+    await assert.rejects(readDisplayedEvent(makeClient(item.raw), {
+      streamId: STREAM, generation: GENERATION, seq: SEQUENCE, target: '/tmp/peer.csv',
+    }), error => error.status === 404, item.name);
+  }
+});
+
+test('a hidden assistant event with a matching raw link is not a displayed file action', async t => {
+  const target = '/tmp/hidden.csv';
+  const event = { stream_id: STREAM, daemon_seq: SEQUENCE, kind: 'ASSIST',
+    text: `Working (2m) /ps to view /stop to close [file](${target})` };
+  let readerCalls = 0;
+  const reply = { type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION, events: [event] };
+  await withRoute(t, { text: event.text, replies: [reply], openReader: async () => {
+    readerCalls++;
+    throw new Error('hidden rows must not reach the reader');
+  } }, async ({ base }) => {
+    const response = await fetch(base + urlFor({ target }));
+    assert.equal(response.status, 404);
+    assert.equal(readerCalls, 0);
+  });
+});
+
+test('a USER prose row cannot use the assistant Markdown link route', async t => {
+  const target = '/tmp/user.csv';
+  const event = { stream_id: STREAM, daemon_seq: SEQUENCE, kind: 'USER', text: `Open [file](${target})` };
+  let readerCalls = 0;
+  const reply = { type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION, events: [event] };
+  await withRoute(t, { text: event.text, replies: [reply], openReader: async () => {
+    readerCalls++;
+    throw new Error('USER prose must not reach the reader');
+  } }, async ({ base }) => {
+    const response = await fetch(base + urlFor({ target }));
+    assert.equal(response.status, 404);
+    assert.equal(readerCalls, 0);
+  });
 });
 
 test('a path present only as non-link text invokes no reader', async t => {
