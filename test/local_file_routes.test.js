@@ -179,6 +179,18 @@ test('event read selects exact stream, sequence, author kind and local-file link
   assert.equal(calls[0].beforeDaemonSeq, SEQUENCE + 1);
 });
 
+test('TELL link ordinals use the peer payload rendered by the transcript', async () => {
+  const chatStreamClient = { requestStreamEventsRaw: async () => ({
+    type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
+    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'Hidden [outer](/tmp/outer.csv)',
+      raw: { peer_payload: 'Visible [peer](/tmp/peer.csv)' } }],
+  }) };
+  const result = await readDisplayedEvent(chatStreamClient, {
+    streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE, link: 0,
+  });
+  assert.equal(result.filePath, '/tmp/peer.csv');
+});
+
 test('CSV parser preserves RFC quoting and rejects malformed quote placement', () => {
   const parsed = parseCsv(Buffer.from('name,note\r\n"A, 1","line one\nline two"\r\n'));
   assert.deepEqual(parsed, { ok: true, headers: ['name', 'note'], rows: [['A, 1', 'line one\nline two']], truncated: false });

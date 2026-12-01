@@ -43,3 +43,8 @@ test('native drive paths map to the source host WSL drive mount', () => {
   assert.deepEqual(extractRenderedAssistantFileLinks('[drive](D:\\Users\\a\\source.xlsx)'),
     ['/mnt/d/Users/a/source.xlsx']);
 });
+
+test('table link ordinals follow the links the Markdown renderer actually creates', () => {
+  const text = '| [split](/tmp/a|b.csv) | [visible](/tmp/visible.csv) |\n|---|---|---|';
+  assert.deepEqual(extractRenderedAssistantFileLinks(text), ['/tmp/visible.csv']);
+});

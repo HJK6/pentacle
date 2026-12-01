@@ -99,12 +99,14 @@ async function readDisplayedEvent(chatStreamClient, identity) {
     throw new RouteError(404, 'This chat history is unavailable.');
   }
   const event = reply.events.find(item => Number(item?.daemon_seq) === identity.seq);
+  const kind = String(event?.kind || '').toUpperCase();
   if (!event || (event.stream_id !== undefined && event.stream_id !== identity.streamId)
-      || !['ASSIST', 'ASSIST_TEXT', 'TELL'].includes(String(event.kind || '').toUpperCase())
+      || !['ASSIST', 'ASSIST_TEXT', 'TELL'].includes(kind)
       || typeof event.text !== 'string') {
     throw new RouteError(404, 'This message is unavailable.');
   }
-  const links = extractRenderedAssistantFileLinks(event.text);
+  const renderedText = kind === 'TELL' ? String(event.raw?.peer_payload || event.text) : event.text;
+  const links = extractRenderedAssistantFileLinks(renderedText);
   const filePath = links[identity.link];
   if (typeof filePath !== 'string') throw new RouteError(404, 'This file link is unavailable.');
   return { event, filePath };
