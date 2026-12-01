@@ -205,9 +205,8 @@ foreclosureFull.onclick = toggleDashboardFullScreen;
 const foreclosureClose = button('Close foreclosure dashboard', icons.close, 'icon-button');
 foreclosureClose.onclick = closeDashboard;
 foreclosureHead.append(foreclosureFull, foreclosureClose);
-const foreclosureViewer = createForeclosureViewer(
-  node('div', 'foreclosure-body', foreclosureCard), () => cc.getPipelineStats(),
-);
+const foreclosureBody = node('div', 'foreclosure-body', foreclosureCard);
+let foreclosureViewer;
 let forgeViewer;
 let forgeOpen = false;
 let lastForgeTarget = null;
@@ -743,8 +742,10 @@ function syncLayout(admitted = null) {
   const foreclosureVisible = visible.cards.includes('dash') && state.layout.dash === 'foreclosure';
   if (foreclosureVisible === foreclosureCard.hidden) {
     foreclosureCard.hidden = !foreclosureVisible;
-    if (foreclosureVisible) foreclosureViewer.show();
-    else foreclosureViewer.hide();
+    if (foreclosureVisible) {
+      foreclosureViewer ??= createForeclosureViewer(foreclosureBody, () => cc.getPipelineStats());
+      foreclosureViewer.show();
+    } else foreclosureViewer?.hide();
   }
   const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible || foreclosureVisible;
   forgeViewer?.setFullScreen(state.layout.solo === 'dash');
@@ -758,6 +759,7 @@ function syncLayout(admitted = null) {
     melodyFull.setAttribute('aria-label', fullLabel);
     melodyFull.title = fullLabel;
   }
+  foreclosureFull.hidden = innerWidth < layout.PHONE_WIDTH;
   foreclosureFull.setAttribute('aria-label', fullLabel);
   foreclosureFull.title = fullLabel;
   full.setAttribute('aria-label', fullLabel);
@@ -870,6 +872,7 @@ function openForge(target = lastForgeTarget) {
 function openForeclosure() {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'foreclosure', innerWidth);
+  if (state.layout.solo !== 'dash') state.layout = layout.toggleFullScreen(state.layout, 'dash', innerWidth);
   syncLayout();
 }
 
