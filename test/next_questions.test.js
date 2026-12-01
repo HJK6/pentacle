@@ -284,7 +284,107 @@ test('lane and goal headings open the spec, and the same projection feeds lane, 
   const specMount = document.createElement('div'); document.body.appendChild(specMount);
   questions.mountCards(specMount, { level: 'spec', specId: 'spec-a' });
   assert.equal(specMount.querySelector('.next-question-card').dataset.questionId, 'question-a');
-  assert.equal(document.querySelectorAll('.next-question-skip,.next-question-voice').length, 0);
+  assert.ok(specMount.querySelector('.next-question-skip'));
+  assert.equal(document.querySelectorAll('.next-question-voice').length, 0);
+  questions.dispose();
+  dom.window.close();
+});
+
+test('skip resolves through the durable answer path with the reserved text for choice and free-text questions', async () => {
+  for (const fixture of [
+    {
+      question: { ...notification('question-skip-choice').question },
+      expected: { custom_text: 'Skipped by operator', submit: true },
+    },
+    {
+      notificationOverrides: { actions: [] },
+      question: { ...notification('question-skip-text').question, response_mode: 'free_text', options: [] },
+      expected: { text: 'Skipped by operator', submit: true },
+    },
+  ]) {
+    const id = fixture.question.question_id;
+    const q = notification(id, {
+      ...fixture.notificationOverrides,
+      question: { ...fixture.question, question_id: id },
+    });
+    const calls = [];
+    const { document, dom } = docWithMounts();
+    const questions = createQuestions({
+      document,
+      notifications: [q],
+      cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; } },
+      receiptMs: 50,
+    });
+    questions.mountList(document.getElementById('list'));
+    document.querySelector('.next-question-skip').click();
+    await flush();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0][2], fixture.expected);
+    assert.equal(document.querySelector('.next-question-sent-answer').textContent, 'Skipped by operator');
+    questions.dispose();
+    dom.window.close();
+  }
+});
+
+test('a selected option syncs its comment across mounts and sends it with the same answer', async () => {
+  const calls = [];
+  const q = openItem();
+  const { document, dom } = docWithMounts();
+  const questions = createQuestions({
+    document,
+    inventory: inventory([lane('lane-a', [member('spec-a', null)])]),
+    notifications: [q],
+    cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; } },
+    receiptMs: 50,
+  });
+  questions.mountList(document.getElementById('list'));
+  questions.mountCards(document.getElementById('lane'), { level: 'spec', specId: 'spec-a' });
+  const list = document.getElementById('list');
+  const card = document.getElementById('lane');
+  const listNote = list.querySelector('.next-question-note');
+  const cardNote = card.querySelector('.next-question-note');
+  assert.equal(listNote.hidden, true);
+  assert.equal(cardNote.hidden, true);
+  list.querySelector('.next-question-option').click();
+  assert.equal(listNote.hidden, false);
+  assert.equal(cardNote.hidden, false);
+  listNote.value = 'Keep this because it preserves the current state.';
+  listNote.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  assert.equal(cardNote.value, 'Keep this because it preserves the current state.');
+  cardNote.value = 'Keep it; the current state is correct.';
+  cardNote.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  assert.equal(listNote.value, 'Keep it; the current state is correct.');
+  list.querySelector('.next-question-send').click();
+  await flush();
+  assert.deepEqual(calls[0][2], {
+    selections: ['keep'],
+    note: 'Keep it; the current state is correct.',
+    submit: true,
+  });
+  questions.dispose();
+  dom.window.close();
+});
+
+test('a question refresh preserves focus, caret, and comment text', () => {
+  const q = notification('question-comment-focus');
+  const { document, dom } = docWithMounts();
+  const questions = createQuestions({ document, notifications: [q] });
+  questions.mountList(document.getElementById('list'));
+  document.querySelector('.next-question-option').click();
+  const original = document.querySelector('.next-question-note');
+  original.value = 'Keep the first part';
+  original.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  original.focus();
+  original.setSelectionRange(5, 5);
+
+  questions.update({ notifications: [notification('question-comment-focus', { body: 'Refreshed question' })] });
+
+  const refreshed = document.querySelector('.next-question-note');
+  assert.notEqual(refreshed, original);
+  assert.equal(refreshed.value, 'Keep the first part');
+  assert.equal(document.activeElement, refreshed);
+  assert.equal(refreshed.selectionStart, 5);
+  assert.equal(refreshed.selectionEnd, 5);
   questions.dispose();
   dom.window.close();
 });

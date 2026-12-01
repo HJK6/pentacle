@@ -994,6 +994,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     if (destroyed) return null;
     const oldKey = routeKey(ui.route);
     if (currentBody) scrollPositions.set(oldKey, currentBody.scrollTop || 0);
+    const questionFocus = typeof questions?.captureFocus === 'function' ? questions.captureFocus() : null;
     const { inventory, questionSnapshot, current } = snapshot();
     const expanded = ui.expandedSections;
     const model = buildLanesViewModel({ inventory, reads, questions: questionSnapshot, route: ui.route, now: typeof now === 'function' ? now() : now, expanded, current });
@@ -1006,6 +1007,7 @@ function mountLanesCard(root, { getState = () => ({}), reads = {}, questions = {
     currentBody = drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount });
     requiredRead(model);
     queueVisibleGoalReads();
+    if (typeof questions?.restoreFocus === 'function') questions.restoreFocus(questionFocus);
     return model;
   }
 

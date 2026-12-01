@@ -283,6 +283,7 @@ function latestAnsweredRecord(records) {
 
 function createQuestions(options = {}) {
   const doc = options.document || (typeof document !== 'undefined' ? document : null);
+  const skipText = text(options.skipText || doc?.defaultView?.PentacleChatCore?.QUESTION_SKIP_TEXT) || 'Skipped by operator';
   const cc = options.cc || {};
   const laneReads = options.laneReads || null;
   const stateById = new Map();
@@ -309,7 +310,7 @@ function createQuestions(options = {}) {
   function stateFor(id) {
     let current = stateById.get(id);
     if (!current) {
-      current = { draft: { mode: null, values: [], text: '' }, phase: 'open', receiptText: '', retryMessage: '', timer: null, notification: null };
+      current = { draft: { mode: null, values: [], text: '', note: '' }, phase: 'open', receiptText: '', retryMessage: '', timer: null, notification: null };
       stateById.set(id, current);
     }
     return current;
@@ -342,6 +343,11 @@ function createQuestions(options = {}) {
       if (own.value !== draft.text) own.value = draft.text;
       own.classList.toggle('is-active', draft.mode === 'text' && !!draft.text.trim());
       own.classList.toggle('is-dimmed', draft.mode === 'pick' && !!draft.text.trim());
+    }
+    const note = form.querySelector('.next-question-note');
+    if (note) {
+      if (note.value !== draft.note) note.value = draft.note;
+      note.hidden = draft.mode !== 'pick';
     }
     const send = form.querySelector('.next-question-send');
     if (send) {
@@ -512,6 +518,18 @@ function createQuestions(options = {}) {
       form.appendChild(group);
     }
 
+    const note = doc.createElement('textarea');
+    note.className = 'next-question-note';
+    note.rows = 2;
+    note.placeholder = 'Add a comment';
+    note.setAttribute('aria-label', 'Optional comment');
+    note.hidden = stateFor(item.id).draft.mode !== 'pick';
+    note.addEventListener('input', () => {
+      stateFor(item.id).draft.note = note.value;
+      syncForms(item.id);
+    });
+    form.appendChild(note);
+
     if (model.free_text === true) {
       const own = doc.createElement('textarea');
       own.className = 'next-question-own';
@@ -539,6 +557,21 @@ function createQuestions(options = {}) {
 
     const actions = doc.createElement('div');
     actions.className = 'next-question-actions';
+    const skipButton = doc.createElement('button');
+    skipButton.type = 'button';
+    skipButton.className = 'next-question-skip';
+    skipButton.textContent = 'Skip';
+    skipButton.setAttribute('aria-label', 'Skip question');
+    skipButton.addEventListener('click', () => {
+      const draft = stateFor(item.id).draft;
+      draft.mode = 'skip';
+      draft.values = [];
+      draft.text = '';
+      draft.note = '';
+      syncForms(item.id);
+      void send(item);
+    });
+    actions.appendChild(skipButton);
     const sendButton = doc.createElement('button');
     sendButton.type = 'button';
     sendButton.className = 'next-question-send';
@@ -552,6 +585,7 @@ function createQuestions(options = {}) {
   }
 
   function hasAnswer(model, draft) {
+    if (draft.mode === 'skip') return true;
     if (draft.mode === 'text') return !!draft.text.trim() && model.free_text === true;
     if (draft.mode === 'pick') return draft.values.length > 0;
     return false;
@@ -559,17 +593,27 @@ function createQuestions(options = {}) {
 
   function answerPayload(item) {
     const draft = stateFor(item.id).draft;
+    if (draft.mode === 'skip') {
+      return item.model.response_mode === 'free_text'
+        ? { text: skipText, submit: true }
+        : { custom_text: skipText, submit: true };
+    }
     if (draft.mode === 'text' && draft.text.trim()) {
       return item.model.response_mode === 'free_text'
         ? { text: draft.text.trim(), submit: true }
         : { custom_text: draft.text.trim(), submit: true };
     }
-    if (draft.mode === 'pick' && draft.values.length) return { selections: draft.values.map(String), submit: true };
+    if (draft.mode === 'pick' && draft.values.length) {
+      const payload = { selections: draft.values.map(String), submit: true };
+      if (draft.note.trim()) payload.note = draft.note;
+      return payload;
+    }
     return null;
   }
 
   function answerLabel(item) {
     const draft = stateFor(item.id).draft;
+    if (draft.mode === 'skip') return skipText;
     if (draft.mode === 'text') return draft.text.trim();
     if (draft.mode !== 'pick') return '';
     const labels = draft.values.map((value) => {
@@ -949,6 +993,7 @@ function createQuestions(options = {}) {
   }
 
   function renderAll() {
+    const focus = captureEditableFocus();
     for (const [container, mount] of [...mounts]) {
       if (container.isConnected === false && container.ownerDocument?.documentElement?.contains(container) === false) {
         releaseMountForms(mount);
@@ -956,6 +1001,63 @@ function createQuestions(options = {}) {
         continue;
       }
       renderMount(mount);
+    }
+    restoreEditableFocus(focus);
+  }
+
+  function captureEditableFocus() {
+    const active = doc?.activeElement;
+    if (!active?.classList) return null;
+    const className = active.classList.contains('next-question-note')
+      ? 'next-question-note'
+      : active.classList.contains('next-question-own') ? 'next-question-own' : '';
+    if (!className) return null;
+    const form = active.closest('.next-question-form');
+    const container = [...mounts.keys()].find((candidate) => candidate.contains(active));
+    if (!form || !container) return null;
+    const mount = mounts.get(container);
+    if (!mount) return null;
+    return {
+      container,
+      mountKind: mount.kind,
+      mountScope: mount.kind === 'cards' ? scopeKey(mount.context) : '',
+      questionId: form.dataset.questionId || '',
+      className,
+      value: active.value,
+      selectionStart: active.selectionStart,
+      selectionEnd: active.selectionEnd,
+      selectionDirection: active.selectionDirection,
+    };
+  }
+
+  function restoreEditableFocus(focus) {
+    if (!focus?.container || !focus.questionId) return;
+    let container = focus.container;
+    if (!mounts.has(container) || container.isConnected === false) {
+      container = [...mounts].find(([, mount]) => mount.kind === focus.mountKind
+        && (mount.kind !== 'cards' || scopeKey(mount.context) === focus.mountScope))?.[0] || null;
+    }
+    if (!container) return;
+    const form = [...container.querySelectorAll('.next-question-form')]
+      .find((candidate) => candidate.dataset.questionId === focus.questionId);
+    const target = form?.querySelector(`.${focus.className}`);
+    if (!target || target.disabled || target.hidden || typeof target.focus !== 'function') return;
+    const draft = stateFor(focus.questionId).draft;
+    if (typeof focus.value === 'string') {
+      if (focus.className === 'next-question-note') draft.note = focus.value;
+      else {
+        draft.text = focus.value;
+        if (draft.text.trim()) draft.mode = 'text';
+        else if (draft.mode === 'text') draft.mode = null;
+      }
+      syncForms(focus.questionId);
+    }
+    if (typeof focus.value === 'string' && target.value !== focus.value) target.value = focus.value;
+    target.focus({ preventScroll: true });
+    if (typeof target.setSelectionRange === 'function'
+      && Number.isFinite(focus.selectionStart)
+      && Number.isFinite(focus.selectionEnd)) {
+      target.setSelectionRange(focus.selectionStart, focus.selectionEnd, focus.selectionDirection);
     }
   }
 
@@ -1022,7 +1124,11 @@ function createQuestions(options = {}) {
   }
   refresh();
 
-  return { update, getSnapshot, mountList, mountCards, mountYouSaid, retryForQuestion, subscribe, dispose };
+  return {
+    update, getSnapshot, mountList, mountCards, mountYouSaid, retryForQuestion, subscribe, dispose,
+    captureFocus: captureEditableFocus,
+    restoreFocus: restoreEditableFocus,
+  };
 }
 
 module.exports = {

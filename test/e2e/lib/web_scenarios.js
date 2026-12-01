@@ -700,6 +700,7 @@ const SCENARIOS = [
   ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],
   ['next-questions-list', require('./next_lanes_scenarios').nextQuestionsList],
   ['next-question-answer', require('./next_lanes_scenarios').nextQuestionAnswer],
+  ['next-question-focus', require('./next_lanes_scenarios').nextQuestionFocus],
   ['next-question-uncertain', require('./next_lanes_scenarios').nextQuestionUncertain],
   ['next-lane-links', require('./next_lanes_e6_scenario').nextLaneLinks],
   ['next-lanes-phone', require('./next_lanes_phone_scenario').nextLanesPhone],
