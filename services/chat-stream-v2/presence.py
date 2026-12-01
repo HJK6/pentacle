@@ -12,8 +12,9 @@ from typing import Any, Awaitable, Callable
 from inventory import InventoryEmitter
 from mirror import _extract_live_state, _extract_preview_line, _provider_from_session_name
 from session_names import is_agent_session_name, is_surfaceable_session
+from silent_turn import EVENT_TAIL_LIMIT, SilentTurnTracker, pending_turn
 from working_state import WorkingStateTracker
-from v2_runtime import env_number
+from v2_runtime import MAX_CAPTURE_GAP_S, env_number
 
 log = logging.getLogger("chat_streamd_v2.presence")
 
@@ -149,6 +150,9 @@ class RemotePresence:
         broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         tracker: WorkingStateTracker | None = None,
         inventory_emitter: InventoryEmitter | None = None,
+        ingest: Any = None,
+        silent_turn_tracker: SilentTurnTracker | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.sessions = sessions
         self.hosts = hosts
@@ -156,6 +160,9 @@ class RemotePresence:
         self.broadcast = broadcast or _noop_broadcast
         self.inventory_emitter = inventory_emitter or InventoryEmitter(sessions, self.broadcast)
         self.tracker = tracker or WorkingStateTracker()
+        self.ingest = ingest
+        self._silent_turn_tracker = silent_turn_tracker or SilentTurnTracker()
+        self._monotonic = monotonic
         #: Rotating start index so the per-pass cap never starves the tail rows.
         self._offset = 0
         #: The last host observations are consumed by the durable reconciler.
@@ -359,6 +366,9 @@ class RemotePresence:
             key = self._preview_key(before)
             self._capture_epochs[key] = self._capture_epochs.get(key, 0) + 1
             self._preview_cache.pop(key, None)
+            self._silent_turn_tracker.drop(sid, key[1])
+            if before.get("turn_status") in {"stalled", "observing", "working"}:
+                overlay = {**overlay, "turn_status": "unknown"}
             state = self._capture_state.get(key)
             if state is not None:
                 state.capture_liveness = "transport_unknown"
@@ -798,6 +808,7 @@ class RemotePresence:
                 existing.working_label = ""
                 existing.last_working_ms = 0
                 existing.background_label = ""
+            self._silent_turn_tracker.drop(sid, key[1])
             return 0
         state = self._capture_state.setdefault(key, _RemoteCaptureState())
         state.capture_liveness = liveness
@@ -843,7 +854,8 @@ class RemotePresence:
             # An attempted capture records liveness (including failure), so
             # idle/failed generations do not become a new polling workload.
             unobserved = state is None or not state.capture_liveness
-            if unobserved or recent or (state is not None and state.working):
+            if (unobserved or recent or (state is not None and state.working)
+                    or row.get("turn_status") in {"observing", "stalled"}):
                 targets.append((host, row))
         return targets
 
@@ -931,6 +943,17 @@ class RemotePresence:
             state.background_label = " · ".join(background) if isinstance(background, list) else ""
             state.observer_source = "reconciler-fallback"
 
+        turn_overlay = {}
+        if live is not None or state.capture_liveness != "idle":
+            turn_status = await self._observe_silent_turn(row, pane, live, state, key)
+            turn_overlay["turn_status"] = turn_status
+            current = self.sessions.get(sid) or {}
+            if (self._preview_key(current) != key or current.get("status", "open") != "open"
+                    or current.get("pane_status") == "pane_dead" or current.get("online") is False
+                    or (live is not None and live.get("_capture_epoch", 0) != self._capture_epochs.get(key, 0))):
+                self._silent_turn_tracker.drop(sid, key[1])
+                return 0
+
         prior_generation = self._tracker_generation.get(sid)
         if prior_generation is not None and prior_generation != key:
             self.tracker.drop_stream(sid)
@@ -961,6 +984,7 @@ class RemotePresence:
             "background_label": state.background_label,
             "last_activity": state.last_activity,
             "observer_source": state.observer_source,
+            **turn_overlay,
         }
         if state.capture_liveness:
             overlay["capture_liveness"] = state.capture_liveness
@@ -980,6 +1004,63 @@ class RemotePresence:
         if payload is not None:
             await self._emit_working_state(payload, observer_source=state.observer_source)
         return applied
+
+    async def _observe_silent_turn(
+        self,
+        row: dict[str, Any],
+        pane: str | None,
+        live: dict[str, object] | None,
+        capture: _RemoteCaptureState,
+        key: tuple[str, str],
+    ) -> str | None:
+        sid, generation = key
+        provider = str(row.get("provider") or "").lower()
+        if provider not in {"claude", "codex"} or row.get("bootstrap_state") != "ready":
+            self._silent_turn_tracker.drop(sid, generation)
+            return None
+        if pane is None or live is None or capture.capture_liveness != "idle":
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        store = getattr(self.sessions, "store", None)
+        reader = getattr(store, "fetch_session_event_page", None)
+        reader_identity = self.ingest.caught_up_reader(row, max_age=MAX_CAPTURE_GAP_S) if self.ingest else None
+        if not callable(reader) or not generation or reader_identity is None:
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        try:
+            # Read one extra row so the reducer can tell a complete 512-row
+            # history from a truncated tail. Either missing or unreadable rows
+            # can hide an older unfinished turn.
+            events = await reader(sid, before_daemon_seq=None, limit=EVENT_TAIL_LIMIT + 1,
+                                  history=True, require_decodable=True)
+        except Exception:  # noqa: BLE001 - missing ingest proof breaks silence continuity
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        current = self.sessions.get(sid) or {}
+        if (getattr(events, "session_generation", None) != generation
+                or self.ingest is None
+                or self.ingest.caught_up_reader(current, max_age=MAX_CAPTURE_GAP_S) != reader_identity):
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        evidence = pending_turn(events, limit=EVENT_TAIL_LIMIT, provider=provider)
+        if evidence.state == "pending" and evidence.native_session_id != reader_identity[0]:
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        pane_tail = "\n".join(str(line).casefold() for line in pane.splitlines()[-32:])
+        approval_wait = any(marker in pane_tail for marker in (
+            "permission required", "do you want to allow", "allow once", "allow always",
+            "approve this action", "waiting for approval",
+        ))
+        spinner = bool(capture.working)
+        suppressed = bool(
+            capture.background_label or row.get("background_busy")
+            or row.get("pending") or row.get("question")
+            or live.get("pending") or live.get("question") or approval_wait
+        )
+        return self._silent_turn_tracker.observe(
+            sid, generation, evidence, self._monotonic(),
+            spinner=spinner, suppressed=suppressed, reader=reader_identity,
+        )
 
     async def _emit_tracker_heartbeats(self) -> None:
         for payload in self.tracker.heartbeat(self._now_ms()):
@@ -1031,6 +1112,7 @@ class RemotePresence:
             | set(self._last_seen)
             | self._death_emitted
         )
+        self._silent_turn_tracker.retain(active_keys)
         for key in keys:
             active_key = active_keys.get(key[0])
             if active_key == key:

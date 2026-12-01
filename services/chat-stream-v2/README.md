@@ -671,6 +671,17 @@ is fenced to the parent generation. Late proof retains `failure_code` and
 `late_first_user_event`; `adopted_after_restart` requires evidence of a different
 daemon instance. Reuse the existing spawn handle for recovery.
 
+### Silent later turns
+
+A child shows `Stalled` in the session list, `agent-orch inspect --json` and chat after
+600 seconds of observed silence on one admitted, unfinished turn. Each sample
+requires a fresh pane capture and a caught-up transcript reader for the same
+session generation. A gap over 120 seconds or a daemon restart starts a new
+observation interval. Output clears the status. Background work, approval
+prompts and ambiguous turn history suspend stall detection. When the generation
+has more than 512 history rows, status is `unknown`: the omitted prefix may
+contain another unfinished turn. A long-running session can therefore miss a
+genuine stall.
 
 ### Interrupted spawn adoption
 

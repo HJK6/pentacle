@@ -367,7 +367,7 @@ function paintWorking() {
   brand.classList.toggle('assistant-working', !!working(a));
   const tick = (s, draw) => {
     draw(working(s), clock.elapsed(s, draftFor(s), s ? store.getTurnState?.(s.stream_id) : undefined,
-      s ? store.getWorkingElapsedMs?.(s.stream_id, now) : null, now));
+      s ? store.getWorkingElapsedMs?.(s.stream_id, now) : null, now), s?.turn_status);
   };
   // Only times on screen are counted; a row out of view is cleared, and brought up to date when it returns.
   if (!assistant.hidden) tick(a, showAssistantWorking);

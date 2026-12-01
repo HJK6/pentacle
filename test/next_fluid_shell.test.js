@@ -519,6 +519,22 @@ test('U2: session, draft, and phase each work independently but the composite tr
   s.update(); assert.equal(s.$('[data-pane=assistant] .next-working-time').textContent, '', 'no composite fallback');
 });
 
+test('a stalled later turn is visible in chat status and clears on resumed work', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  const child = s.rows[1];
+  const status = () => s.$('[data-pane=chat] .next-working');
+  child.turn_status = 'stalled'; s.update();
+  assert.equal(status().hidden, false);
+  assert.equal(status().children[1].textContent, 'Stalled');
+  assert.equal(status().children[2].textContent, '', 'stalled status hides the running duration');
+  child.turn_status = null; child.working = true; s.update();
+  assert.equal(status().hidden, false);
+  assert.equal(status().children[1].textContent, 'Working', 'new work replaces the stalled label');
+  child.working = false; s.update();
+  assert.equal(status().hidden, true, 'idle recovery hides the status row');
+});
+
 test('U3: the rail counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
   const s = openShell(t);
   const [assistant, a, b, c] = s.rows;

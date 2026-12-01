@@ -1431,6 +1431,8 @@ async def run(args: argparse.Namespace) -> int:
                         inventory_emitter=inventory_emitter,
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
+        if presence is not None:
+            presence.ingest = ingest
         attach_ingest_reactions(ingest)
         # S2 PR 2: send and tell proof waiters read the queue map, hint the
         # ingest task and wake on its commit signal.

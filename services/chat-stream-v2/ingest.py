@@ -62,7 +62,7 @@ from tmux_transport import TRANSCRIPT_DIRS, _exec
 from provider_accounts import transcript_allowed
 from usage_accounting import native_provenance
 from usage_provenance import MAX_ITEMS as PROVENANCE_MAX_ITEMS, PAYLOAD_VERSION as PROVENANCE_VERSION
-from v2_runtime import env_number
+from v2_runtime import MAX_CAPTURE_GAP_S, env_number
 import ingest_checkpoint as checkpoint
 
 log = logging.getLogger("chat_streamd_v2.ingest")
@@ -168,6 +168,14 @@ class _IdentityGrace:
     attempts: int = 0
 
 
+@dataclass(frozen=True)
+class _ReaderSample:
+    observed_at: float
+    continuity: object
+    identity: tuple
+    binding: tuple
+
+
 @dataclass
 class _StreamIngest:
     """Per-stream supervised tail state — the unit B13 isolates so one sick
@@ -197,6 +205,8 @@ class _StreamIngest:
     identity_grace: _IdentityGrace | None = None
     # Coalesce entry/late refusals; eligibility advances only at attempt completion.
     identity_refusal: tuple[dict, dict] | None = None
+    reader_epoch: object = field(default_factory=object)
+    at_eof: bool = False
     idle_proof_at: float | None = None
     idle_proof_inputs: tuple | None = None
     replay_boundary: int | None = None
@@ -488,6 +498,7 @@ class Ingest:
         self.inventory_emitter = inventory_emitter
         self.hooks = IngestHooks()
         self._streams: dict[str, _StreamIngest] = {}
+        self._reader_samples: dict[str, _ReaderSample] = {}
         self._last_visited_sid: str | None = None
         self._previous_inventory: tuple[str, ...] = ()
         self._started_monotonic = monotonic() if started_monotonic is None else started_monotonic
@@ -592,13 +603,16 @@ class Ingest:
         timing = _VisitTiming(owner=owner)
         token = request_timing.set(timing)
         outcome, n = "ingested", 0
+        complete = False
         try:
             if now < st.next_attempt_monotonic:
                 outcome = "backoff"  # this stream is in its own backoff window
             elif await self._skip_idle_stream(row, st):
                 outcome = "idle"
             else:
+                st.at_eof = False
                 n = await self._ingest_stream(row, st, budget)
+            complete = True
         except Exception as exc:  # noqa: BLE001 - one sick stream never kills the pump
             outcome = "failed"
             st.failures += 1
@@ -610,6 +624,19 @@ class Ingest:
             if outcome == "ingested":
                 st.failures = 0
         finally:
+            if (complete and (outcome == "idle" or (outcome == "ingested" and st.at_eof))
+                    and st.idle_proof_inputs and st.fd is not None and st.replay_complete
+                    and not st.identity_grace and not st.identity_incident_id and st.session_id):
+                stamp = monotonic()
+                identity = (st.session_id, st.path, st.file_id, st.reader_epoch)
+                previous = self._reader_samples.get(sid)
+                continuous = (previous is not None and previous.identity == identity
+                              and previous.binding == st.idle_proof_inputs
+                              and 0 <= stamp - previous.observed_at <= MAX_CAPTURE_GAP_S)
+                continuity = previous.continuity if continuous else object()
+                self._reader_samples[sid] = _ReaderSample(stamp, continuity, identity, st.idle_proof_inputs)
+            else:
+                self._reader_samples.pop(sid, None)
             request_timing.reset(token)
         return outcome, n, (monotonic() - visit_started) * 1000, timing
 
@@ -887,6 +914,7 @@ class Ingest:
         # O(open) registry, never a filesystem scan).
         for sid in list(self._streams):
             if sid not in open_ids:
+                self._reader_samples.pop(sid, None)
                 stale = self._streams.pop(sid, None)
                 if stale is not None:
                     _close_stream(stale)
@@ -1011,6 +1039,18 @@ class Ingest:
                 or not st.path or st.fd is None or st.file_id is None):
             return False
         return await asyncio.to_thread(_idle_file_unchanged, st.path, st.fd, st.file_id, st.offset)
+
+    def caught_up_reader(self, row: dict[str, Any], *, max_age: float) -> tuple | None:
+        """Identity of a recently verified EOF, revoked on failure or rebind."""
+        sid = row.get("stream_id")
+        sample = self._reader_samples.get(sid)
+        st = self._streams.get(sid)
+        if (sample is None or st is None or st.fd is None
+                or sample.identity != (st.session_id, st.path, st.file_id, st.reader_epoch)
+                or not 0 <= monotonic() - sample.observed_at <= max_age
+                or sample.binding != self._idle_proof_inputs(row)):
+            return None
+        return st.session_id, sample.continuity
 
     async def _ingest_stream(self, row: dict[str, Any], st: _StreamIngest, budget: int) -> int:
         st.identity_refusal = None
@@ -1261,8 +1301,12 @@ class Ingest:
                     st.offset = 0
                     st.file_id = None
                     return 0
+            if st.idle_proof_at is not None and isinstance(binding, dict):
+                st.at_eof = True
             return 0
 
+        # The old EOF sample stopped being current as soon as growth was observed.
+        self._reader_samples.pop(sid, None)
         read = await asyncio.to_thread(
             _read_line_span, st.path, st.fd, st.offset, size,
             self.config.max_read_bytes, MAX_LINE_READ_BYTES,
@@ -1944,6 +1988,8 @@ def _exists(path: str) -> bool:
 
 
 def _close_stream(st: _StreamIngest) -> None:
+    st.reader_epoch = object()
+    st.at_eof = False
     if st.fd is None:
         return
     try:
