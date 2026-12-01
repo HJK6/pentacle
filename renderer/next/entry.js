@@ -13,6 +13,7 @@ const { WebglAddon } = require('@xterm/addon-webgl');
 const layout = require('./layout');
 const pictures = require('./picture');
 const { createMelodyViewer } = require('./melody_viewer');
+const { createForeclosureViewer } = require('./foreclosure_viewer');
 const { createDesignViewer } = require('./design_viewer');
 const { buildForgePath, initialForgeRoute, replaceForgeAddress } = require('./forge_location');
 const { createForgeViewer } = require('./forge_viewer');
@@ -190,6 +191,22 @@ const forgeCard = node('section', 'card forge-card', stage);
 forgeCard.setAttribute('aria-label', 'Forge');
 forgeCard.dataset.pane = 'dash';
 forgeCard.hidden = true;
+const foreclosureAvailable = config.dashboards?.foreclosureAvailable === true;
+const foreclosureCard = node('section', 'card foreclosure-dashboard', stage);
+foreclosureCard.setAttribute('aria-label', 'Foreclosure Pipeline');
+foreclosureCard.dataset.pane = 'dash';
+foreclosureCard.hidden = true;
+const foreclosureHead = node('header', 'foreclosure-head', foreclosureCard);
+foreclosureHead.dataset.grab = 'dash';
+const foreclosureTitle = node('h1', '', foreclosureHead);
+foreclosureTitle.textContent = 'Foreclosure Pipeline';
+const foreclosureFull = button('Full screen', icons.full, 'icon-button');
+foreclosureFull.onclick = toggleDashboardFullScreen;
+const foreclosureClose = button('Close foreclosure dashboard', icons.close, 'icon-button');
+foreclosureClose.onclick = closeDashboard;
+foreclosureHead.append(foreclosureFull, foreclosureClose);
+const foreclosureBody = node('div', 'foreclosure-body', foreclosureCard);
+let foreclosureViewer;
 let forgeViewer;
 let forgeOpen = false;
 let lastForgeTarget = null;
@@ -602,9 +619,9 @@ function renderPopover() {
   if (state.popover === 'limits' && limitsControl) { limitsControl.update({ limits: store.getLimits(), hosts: state.hosts }); return; }
   popover.replaceChildren();
   if (state.popover === 'dashboards') {
-    const actions = { Design: openDesign, Forge: openForge, Melody: openMelody };
+    const actions = { Design: openDesign, Forge: openForge, Foreclosure: openForeclosure, Melody: openMelody };
     const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
-    for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null)) {
+    for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null, { foreclosure: foreclosureAvailable })) {
       const row = button(name, name, 'dashboard-choice');
       row.setAttribute('aria-pressed', String(active));
       row.onclick = () => {
@@ -722,7 +739,15 @@ function syncLayout(admitted = null) {
   }
   const forgeSelected = state.layout.dash?.startsWith('forge:');
   forgeCard.hidden = !visible.cards.includes('dash') || !forgeSelected;
-  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible;
+  const foreclosureVisible = visible.cards.includes('dash') && state.layout.dash === 'foreclosure';
+  if (foreclosureVisible === foreclosureCard.hidden) {
+    foreclosureCard.hidden = !foreclosureVisible;
+    if (foreclosureVisible) {
+      foreclosureViewer ??= createForeclosureViewer(foreclosureBody, () => cc.getPipelineStats());
+      foreclosureViewer.show();
+    } else foreclosureViewer?.hide();
+  }
+  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible || foreclosureVisible;
   forgeViewer?.setFullScreen(state.layout.solo === 'dash');
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
@@ -734,6 +759,9 @@ function syncLayout(admitted = null) {
     melodyFull.setAttribute('aria-label', fullLabel);
     melodyFull.title = fullLabel;
   }
+  foreclosureFull.hidden = innerWidth < layout.PHONE_WIDTH;
+  foreclosureFull.setAttribute('aria-label', fullLabel);
+  foreclosureFull.title = fullLabel;
   full.setAttribute('aria-label', fullLabel);
   full.title = fullLabel;
   pictureFull.hidden = innerWidth < layout.PHONE_WIDTH;
@@ -841,6 +869,13 @@ function openForge(target = lastForgeTarget) {
   void forgeViewer.open(target);
 }
 
+function openForeclosure() {
+  closePopover();
+  state.layout = layout.show(state.layout, 'dash', 'foreclosure', innerWidth);
+  if (state.layout.solo !== 'dash') state.layout = layout.toggleFullScreen(state.layout, 'dash', innerWidth);
+  syncLayout();
+}
+
 function openMelody() {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'melody', innerWidth);
@@ -855,7 +890,7 @@ function closeDashboard() {
 
 const stageLayout = mountStageLayout({
   stage, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : designCard, lanes: lanesCard }),
+    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : !foreclosureCard.hidden ? foreclosureCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -1002,7 +1037,7 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, forgeCard, melodyCard]) {
+for (const dashboard of [designCard, forgeCard, melodyCard, foreclosureCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
