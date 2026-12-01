@@ -2479,7 +2479,8 @@ class SpawnCtl:
             else ""
         )
         restore_generation = assistant_restore.service_session_generation(msg)
-        launch_generation = restore_generation or uuid.uuid4().hex
+        codex_resume_generation = self._codex_resume_generations.get(asyncio.current_task())
+        launch_generation = codex_resume_generation or restore_generation or uuid.uuid4().hex
         launch_msg = {
             **msg,
             "visibility": effective_visibility,
