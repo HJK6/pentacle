@@ -180,6 +180,94 @@ def test_reboot_shaped_absent_tmux_closes_row_after_consecutive_evidence() -> No
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("result", "offline_names"),
+    [
+        pytest.param(
+            (1, "error connecting to /tmp/tmux-1000/default (No such file or directory)"),
+            {"v2-ghost", "v2-second", "v2-third"},
+            id="missing-server-socket",
+        ),
+        pytest.param((0, "v2-second\t124\nv2-third\t125\n"), {"v2-ghost"}, id="missing-pane"),
+        pytest.param(
+            (1, "error connecting to /tmp/tmux-1000/default (Permission denied)"),
+            set(),
+            id="permission-error",
+        ),
+        pytest.param((255, "ssh: connection reset by peer"), set(), id="ssh-error"),
+    ],
+)
+def test_first_observation_updates_normal_inventory(result, offline_names) -> None:
+    async def run() -> None:
+        tmux = _FakeTmux((0, "v2-ghost\t123\nv2-second\t124\nv2-third\t125\n"))
+        store, sessions, _hosts, reconciler = await _open_remote(tmux)
+        try:
+            for name in ("v2-second", "v2-third"):
+                await store.open_session("hostb", name, pane_status="pane_alive")
+            await sessions.refresh()
+            server = assemble_server(store=store, sessions=sessions, local_host="hosta")
+
+            await reconciler.reconcile_once()
+            before = (await server._dispatch(json.dumps({"type": "list_sessions"})))[0]
+            assert before["type"] == "list_sessions.ok"
+            assert len(before["active"]) == 3
+            assert all(row["online"] is True for row in before["active"])
+
+            tmux.result = result
+            counters = await reconciler.reconcile_once()
+            assert counters["closed"] == 0
+            after = (await server._dispatch(json.dumps({"type": "list_sessions"})))[0]
+            assert after["type"] == "list_sessions.ok"
+            assert len(after["active"]) == 3
+            for row in after["active"]:
+                offline = row["session_name"] in offline_names
+                assert row["online"] is (not offline), row["session_name"]
+                assert row["pane_status"] == ("pane_dead" if offline else "pane_alive")
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_pane_loss_observation_cannot_cross_inventory_generation(monkeypatch) -> None:
+    async def run() -> None:
+        tmux = _FakeTmux((0, "v2-ghost\t123\n"))
+        store, sessions, _hosts, reconciler = await _open_remote(tmux)
+        try:
+            await reconciler.reconcile_once()
+            before = sessions.get("hostb:v2-ghost")
+            assert before["online"] is True
+            original_run = tmux.run
+            tmux.result = (1, "no server running on socket")
+
+            async def replace_during_observation(*args, **kwargs):
+                result = await original_run(*args, **kwargs)
+                # Reopen the same stream after this inventory request starts.
+                await store.open_session(
+                    "hostb", "v2-ghost", session_generation="replacement-generation",
+                    pane_pid="456", pane_status="pane_alive",
+                )
+                await sessions.refresh()
+                sessions.apply_live("hostb:v2-ghost", online=True)
+                return result
+
+            monkeypatch.setattr(tmux, "run", replace_during_observation)
+            counters = await reconciler.reconcile_once()
+            assert counters["closed"] == 0
+            server = assemble_server(store=store, sessions=sessions, local_host="hosta")
+            inventory = (await server._dispatch(json.dumps({"type": "list_sessions"})))[0]
+            assert inventory["type"] == "list_sessions.ok"
+            row, = inventory["active"]
+            assert row["session_generation"] == "replacement-generation"
+            assert row["session_generation"] != before["session_generation"]
+            assert row["online"] is True
+            assert row["pane_status"] == "pane_alive"
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
 def test_composite_projection_is_excluded_from_presence_reap_while_ordinary_dead_pane_closes() -> None:
     """A synthetic chat has no tmux pane but preserves its stable event history."""
 
