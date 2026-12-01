@@ -136,33 +136,18 @@ def report(args):
     errors = []
     checks = record.get("checks") or {}
     failed_checks = {name for name, check in checks.items() if check.get("outcome") != "passed"}
-    # The scorecard links this occurrence to the existing delivery incident.
-    # Keep the normal publisher for infrastructure or independent failures.
     delivery = checks.get("client_delivery", {})
     delivery_incident = delivery.get("classification") == "delivery_failure"
     cause_target = delivery.get("cause_target") if delivery_incident else None
     delivery_only = delivery_incident and failed_checks == {"client_delivery"}
-    writer_config = getattr(args, "scorecard_writer", None) if args.job == "nightly-soak" else None
-    writer_handled = bool(record.get("scorecard_items"))
-    if writer_config and args.result != "PASS" and not writer_handled:
-        # Expose the bound source result before attempting its work write. A
-        # timed-out or interrupted command leaves the same receipt for replay.
-        atomic(path, record)
-        try:
-            completed = subprocess.run(
-                ["agent-orch", "reliability", "reconcile", "--config", writer_config, "--surface", "nightly"],
-                capture_output=True, text=True, timeout=60, check=False)
-            result = json.loads(completed.stdout)
-            links = result.get("links", {}).get(str(path), [])
-            if links:
-                record["item"] = links[0]
-                record["scorecard_items"] = links
-            writer_handled = str(path) in result.get("handled_sources", [])
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+    # A pre-cut receipt may have been handled by the scorecard without a
+    # nightly item or critical notice. Preserve its disposition on retry.
+    already_handled = record.get("scorecard_items") or (
+        record.get("report_delivery", {}).get("landed") and record.get("reporting_errors") == []
+    )
     if args.result == "FAIL" and record["item"] == "none" and delivery_only:
         record["item"] = cause_target or "none"
-    if args.result == "FAIL" and record["item"] == "none" and not delivery_only and not writer_config:
+    if args.result == "FAIL" and record["item"] == "none" and not delivery_only and not already_handled:
         stem = f"pentacle__nightly_{job_name(args.job)}_{signature(args.job, args.row, args.primary_error)}"
         topic = stem.removeprefix("pentacle__")
         try:
@@ -186,7 +171,7 @@ def report(args):
         deliver_report(record, path, rpc)
     except Exception as exc:
         errors.append(f"report: {exc}")
-    if args.result != "PASS" and not writer_handled:
+    if args.result != "PASS" and not already_handled:
         try:
             if "notification" not in record:
                 message = f"{args.primary_error} {path} {record['item']}"
@@ -257,8 +242,6 @@ def main(argv=None):
             sub.add_argument("--primary-error", default="")
             sub.add_argument("--row", default="full")
             sub.add_argument("--date")
-            sub.add_argument("--scorecard-writer", default=os.environ.get("PENTACLE_RELIABILITY_WRITER_CONFIG"),
-                             help="Private installed work-reconciliation configuration")
             sub.add_argument("--notifications-db", default=str(Path.home() / ".local/share/pentacle-stream/notifications.db"))
             sub.add_argument("--notices-db", default=str(Path.home() / ".local/share/pentacle-stream/sessions.db"))
             sub.add_argument("--notice-wait-s", type=float, default=30)

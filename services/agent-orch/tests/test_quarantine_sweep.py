@@ -54,7 +54,7 @@ def test_replay_retains_one_first_attempt_until_second_and_notifies_on_activatio
     sources = {'hosted': {'repository': 'org/repo'},
                'work': {'register': str(register), 'selector_checkout': str(tmp_path)}}
     current_rows, selected = [row(1)], set()
-    monkeypatch.setattr(quarantine_sweep, 'hosted_score', lambda *_: ({}, list(current_rows)))
+    monkeypatch.setattr(quarantine_sweep, 'hosted_score', lambda *_: list(current_rows))
     monkeypatch.setattr(quarantine_sweep, 'effective_tests', lambda _: set(selected))
     def bind(rows, *args, **kwargs):
         return (rows, {(r['id'], 'unit', 'tests', RAW): {'test': NODE, 'phase': 'setup'} for r in rows}, [])
