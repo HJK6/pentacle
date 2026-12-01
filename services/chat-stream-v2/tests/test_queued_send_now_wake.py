@@ -31,10 +31,10 @@ def test_idle_ticks_skip_store_after_first_tick(monkeypatch, tmp_path):
         submitted = track_scans(h, monkeypatch)
         try:
             await h.controller.tick()
-            assert submitted == ['retire_codex', 'pending']
+            assert submitted == ['operation', 'pending']
             h.now += 1
             await h.controller.tick()
-            assert submitted == ['retire_codex', 'pending']
+            assert submitted == ['operation', 'pending']
         finally:
             await finish(h)
 

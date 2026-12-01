@@ -32,8 +32,6 @@ TERMINAL = {"completed", "cancelled", "indeterminate"}
 def route_for(row, local_host, peers=None):
     binding = row.get("account_binding") or {}
     provider = row.get("provider")
-    if provider != "claude":
-        return None
     remote = row.get("host") != local_host
     if remote:
         machine = (peers or {}).get(row.get("host"))
@@ -44,7 +42,7 @@ def route_for(row, local_host, peers=None):
         pin = pins.get(provider)
     else:
         pin = PINS.get(provider)
-    if (not isinstance(binding, dict) or pin is None
+    if (not isinstance(binding, dict) or provider != "claude" or pin is None
             or (binding.get("version"), binding.get("executable_sha256")) != pin
             or (remote and (binding.get("host") != row.get("host")
                             or binding.get("provider") != provider))):
@@ -347,6 +345,19 @@ class QueuedSendNow:
     async def cancel_locked(self, sid, generation):
         def operation(conn):
             with conn:
+                if sid is None:
+                    conn.execute("""
+                        UPDATE kv SET v=json_set(v,'$.state','cancelled','$.reason','codex_send_now_retired')
+                         WHERE k GLOB 'queued-send-now.operation.*' AND CASE WHEN json_valid(v) THEN
+                           json_extract(v,'$.state') NOT IN ('completed','cancelled')
+                           AND (json_extract(v,'$.route')='codex-continue' OR json_extract(v,'$.provider')='codex' OR EXISTS (
+                               SELECT 1 FROM v2_session_generation_history g
+                                WHERE g.host=substr(json_extract(v,'$.stream_id'),1,instr(json_extract(v,'$.stream_id'),':')-1)
+                                  AND g.session_name=substr(json_extract(v,'$.stream_id'),instr(json_extract(v,'$.stream_id'),':')+1)
+                                  AND g.generation=json_extract(v,'$.generation') AND g.provider='codex'
+                           )) END
+                    """)
+                    return
                 for row in conn.execute("SELECT k,v FROM kv WHERE k GLOB ?", (PREFIX + "*",)).fetchall():
                     value = json.loads(row[1])
                     if value["stream_id"] == sid and value["generation"] == generation and value["state"] not in {"completed", "cancelled"}:
@@ -386,20 +397,7 @@ class QueuedSendNow:
             return
 
         if not self.next_scan_at:
-            def retire_codex(conn):
-                with conn:
-                    conn.execute("""
-                        UPDATE kv SET v=json_set(v,'$.state','cancelled','$.reason','codex_send_now_retired')
-                         WHERE k GLOB 'queued-send-now.operation.*' AND CASE WHEN json_valid(v) THEN
-                           json_extract(v,'$.state') NOT IN ('completed','cancelled')
-                           AND (json_extract(v,'$.route')='codex-continue' OR EXISTS (
-                               SELECT 1 FROM v2_session_generation_history g
-                                WHERE g.host=substr(json_extract(v,'$.stream_id'),1,instr(json_extract(v,'$.stream_id'),':')-1)
-                                  AND g.session_name=substr(json_extract(v,'$.stream_id'),instr(json_extract(v,'$.stream_id'),':')+1)
-                                  AND g.generation=json_extract(v,'$.generation') AND g.provider='codex'
-                           )) END
-                    """)
-            await self.store.submit(retire_codex)
+            await self.cancel_locked(None, None)
             self.next_scan_at = now
 
         def pending(conn):
@@ -414,7 +412,11 @@ class QueuedSendNow:
             self.may_have_work = True
             raise
         self.next_scan_at = now + IDLE_SCAN_INTERVAL_S
-        self.may_have_work |= bool(waiting)
+        for operation in waiting:
+            if operation["state"] == "continue_retry_wait":
+                self.next_scan_at = min(self.next_scan_at, operation["next_retry_at"])
+            else:
+                self.may_have_work = True
         start = self.scan_offset % len(waiting) if waiting else 0
         selected = (waiting[start:] + waiting[:start])[:8]
         self.scan_offset = start + len(selected)

@@ -81,7 +81,7 @@ def test_wakes_with_nothing_runnable_make_no_writer_submit(tmp_path):
                     if len(log['reads']) + log['writer'].count('pending') == n:
                         break
                     await asyncio.sleep(0.01)
-            assert log['writer'] == ['retire_codex']
+            assert log['writer'] == ['operation']
             assert log['reads'] == ['pending'] * 5
         finally:
             await finish(h)
@@ -183,8 +183,8 @@ def test_a_runnable_job_makes_the_same_writer_transaction_and_rows(tmp_path):
             finally:
                 await finish(h)
         (step, pastes, saved), (base_step, base_pastes, base_saved) = outcomes
-        assert step == ['retire_codex', *RUNNABLE_WRITER_STEP]
-        assert base_step == ['retire_codex', 'pending', *RUNNABLE_WRITER_STEP]
+        assert step == ['operation', *RUNNABLE_WRITER_STEP]
+        assert base_step == ['operation', 'pending', *RUNNABLE_WRITER_STEP]
         assert pastes == base_pastes == []
         assert saved == base_saved and saved[0][1]['state'] == 'completed'
 
