@@ -399,6 +399,24 @@ def _print_response(response: dict[str, object]) -> None:
         print(str(response.get("recovery")), file=sys.stderr)
 
 
+def _public_session_reply(response: dict[str, object]) -> dict[str, object]:
+    """Drop credential metadata from CLI write acknowledgements."""
+    public = dict(response)
+    public.pop("pool_id", None)
+    session = response.get("session")
+    if isinstance(session, dict):
+        private_fields = {"token_hash", "token_hash_version", "jsonl_path", "observer_binding", "account_binding"}
+        public_session = {key: value for key, value in session.items() if key not in private_fields}
+        usage = public_session.get("usage")
+        if isinstance(usage, dict):
+            public_session["usage"] = {key: value for key, value in usage.items() if key != "account_binding"}
+        override = public_session.get("pool_override")
+        if isinstance(override, dict):
+            public_session["pool_override"] = {key: value for key, value in override.items() if key != "pool_id"}
+        public["session"] = public_session
+    return public
+
+
 def _spawn_ack_schemas() -> dict[str, object]:
     return {
         "inbox_v1": {
@@ -1266,7 +1284,7 @@ def spawn(args: argparse.Namespace) -> int:
             _print_response(response)
             print(f"agent-orch spawn: {message}", file=sys.stderr)
             return exit_code
-        _print_response(response)
+        _print_response(_public_session_reply(response))
         return 0 if response.get("type") == "spawn.ok" and response.get("ok") is not False else 1
     try:
         if handoff:
@@ -1531,7 +1549,7 @@ def spawn(args: argparse.Namespace) -> int:
             role_source=role_source,
             loaded_baseline=loaded_baseline,
         )
-    _print_response(response)
+    _print_response(_public_session_reply(response))
     if response.get("error_code") == "replayed_stream_dead":
         print(
             f"agent-orch spawn: seat {response.get('stream_id')} for this spawn key is dead "
@@ -3474,7 +3492,7 @@ def role_set(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"agent-orch role set: connection dropped after request may have been sent: {exc}", file=sys.stderr)
         return 65
-    print(json.dumps(response, separators=(",", ":")))
+    print(json.dumps(_public_session_reply(response), separators=(",", ":")))
     return 0 if response.get("type") == "role.set.ok" else 1
 
 
@@ -3563,7 +3581,7 @@ def status(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch status: {message}", file=sys.stderr)
         return exit_code
-    _print_response(response)
+    _print_response(_public_session_reply(response))
     return 0 if response.get("type") == "status_card.ok" else 1
 
 
@@ -3845,7 +3863,7 @@ def close(args: argparse.Namespace) -> int:
     if _close_intent_saved(response):
         print(_CLOSE_SAVED_NOTICE)
         return 0
-    _print_response(response)
+    _print_response(_public_session_reply(response))
     return 0 if response.get("type") in {"close.ok", "close.already_closed"} else 1
 
 
@@ -5330,7 +5348,7 @@ def visibility_set(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch visibility set: {message}", file=sys.stderr)
         return exit_code
-    print(json.dumps(response, separators=(",", ":")))
+    print(json.dumps(_public_session_reply(response), separators=(",", ":")))
     return 0 if response.get("type") == "set_visibility.ok" else 1
 
 
@@ -5358,7 +5376,7 @@ def spec_update(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch spec {args.spec_command}: {message}", file=sys.stderr)
         return exit_code
-    print(json.dumps(response, separators=(",", ":")))
+    print(json.dumps(_public_session_reply(response), separators=(",", ":")))
     return 0 if response.get("type") == "session.spec_update.ok" else 1
 
 
