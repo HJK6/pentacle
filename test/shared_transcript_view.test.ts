@@ -13,6 +13,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import answerWire from '../pentacle-chat-core/tests/fixtures/trusted_notification_answer_wire.json';
+import { readDisplayedEvent } from '../server/local_file_routes.js';
 
 import { ChatStoreController } from '../renderer/src/chat_store_controller';
 import {
@@ -98,6 +99,59 @@ test('bubble:user renders an escaped user bubble (XSS payload neutralized)', () 
   assert.ok(container.innerHTML.includes('onerror=alert(1)'), 'attribute text preserved as escaped text');
   // textContent round-trips the original payload (proves it is TEXT, not DOM).
   assert.equal((bubble as Element).textContent, xss, 'bubble text content equals the original payload verbatim');
+});
+
+test('visible TELL file link identity round-trips through raw history', async () => {
+  const streamId = STREAM;
+  const generation = 'tell-generation-1';
+  const sequence = 45;
+  const peerBody = [
+    'Visible [peer](/tmp/peer.csv) and [external](https://example.test) plus `[inline](/tmp/inline.csv)`',
+    '',
+    '```md',
+    '[fenced](/tmp/fenced.csv)',
+    '```',
+  ].join('\n');
+  const item = {
+    id: 'tell-45', timestampLabel: '', label: 'peer:v2-a1', tone: 'agent', provider: 'codex', source: 'peer',
+    text: peerBody, kind: 'TELL', isUser: false, eventCase: 'peer-agent-message', displayRule: 'bubble:agent',
+    daemonSeq: sequence,
+    disclosure: { mode: 'collapsed-preview', previewText: peerBody, previewTail: '', expandable: true, expandedText: peerBody },
+  } as never;
+  const detail = {
+    streamId, sessionGeneration: generation, title: '', hostTitle: '', providerLabel: '',
+    status: 'idle', statusLabel: 'idle', transcriptItems: [item],
+  } as never;
+  const dom = new JSDOM('<!doctype html><html><body><div id="c"></div></body></html>', { url: 'https://pentacle.test/' });
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
+  try {
+    const container = dom.window.document.getElementById('c')!;
+    container.innerHTML = renderTranscriptTimelineHtml(detail, CHROME);
+    const anchor = container.querySelector<HTMLAnchorElement>('a.is-local-file');
+    assert.ok(anchor, 'expanded peer disclosure exposes its local-file action');
+    assert.equal(anchor.textContent, 'peer');
+    assert.equal(container.querySelectorAll('a.is-local-file').length, 1, 'inline code and fenced code stay inert');
+    assert.equal(container.querySelector('a[href*="example.test"]'), null, 'external disclosure links stay inert');
+    const route = new URL(anchor.getAttribute('href')!, dom.window.location.href);
+    assert.equal(route.searchParams.get('stream_id'), streamId);
+    assert.equal(route.searchParams.get('generation'), generation);
+    assert.equal(route.searchParams.get('seq'), String(sequence));
+    assert.equal(route.searchParams.get('link'), '0');
+
+    const opened = await readDisplayedEvent({ requestStreamEventsRaw: async () => ({
+      type: 'request_stream_events.ok', stream_id: streamId, session_generation: generation,
+      events: [{ daemon_seq: sequence, kind: 'TELL', text: 'Hidden [outer](/tmp/outer.csv)',
+        raw: { sender: 'peer:v2-a1', peer_payload: peerBody } }],
+    }) }, {
+      streamId, hostId: 'hostc', generation, seq: sequence, link: Number(route.searchParams.get('link')),
+    });
+    assert.equal(opened.filePath, '/tmp/peer.csv');
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else delete (globalThis as Record<string, unknown>).window;
+    dom.window.close();
+  }
 });
 
 // ── B1 (chat_send_turn_lifecycle_batch2): user bubble send-state affordance ──

@@ -233,36 +233,55 @@ function parseAssistantBlocks(text: string): AssistantBlock[] {
 // substrings and never HTML, so this is the single escape boundary that keeps a
 // `<script>` payload inert. Link hrefs are already safe-scheme filtered by the
 // parser; we still escape the attribute value.
-function renderMarkdownInlineHtml(nodes: MdInline[], localFiles: LocalFileLinkContext | null = null): string {
+function markdownInlineSourceText(nodes: MdInline[]): string {
+  return nodes.map((node) => {
+    switch (node.type) {
+      case 'text': return node.value;
+      case 'code': return `\`${node.value}\``;
+      case 'strong': return `**${markdownInlineSourceText(node.children)}**`;
+      case 'em': return `*${markdownInlineSourceText(node.children)}*`;
+      case 'link': return `[${markdownInlineSourceText(node.children)}](${node.href})`;
+      case 'break': return '\n';
+      default: return '';
+    }
+  }).join('');
+}
+
+function renderMarkdownInlineHtml(
+  nodes: MdInline[],
+  localFiles: LocalFileLinkContext | null = null,
+  linkifyExternal = true,
+): string {
   return nodes
     .map((node) => {
       switch (node.type) {
         case 'text':
           return escapeHtml(node.value);
         case 'strong':
-          return `<strong>${renderMarkdownInlineHtml(node.children, localFiles)}</strong>`;
+          return `<strong>${renderMarkdownInlineHtml(node.children, localFiles, linkifyExternal)}</strong>`;
         case 'em':
-          return `<em>${renderMarkdownInlineHtml(node.children, localFiles)}</em>`;
+          return `<em>${renderMarkdownInlineHtml(node.children, localFiles, linkifyExternal)}</em>`;
         case 'code':
           return `<code class="slot-chat-md-icode">${escapeHtml(node.value)}</code>`;
         case 'link': {
           const drivePath = /^[a-z]:[\\/]/i.test(node.href);
           const filePath = localFiles && resolveLinkedFilePath(node.href);
           if (drivePath && !filePath) {
-            const label = renderMarkdownInlineHtml(node.children, localFiles);
+            const label = renderMarkdownInlineHtml(node.children, localFiles, linkifyExternal);
             return localFiles
               ? `<span class="slot-chat-md-link is-file-unavailable" aria-disabled="true" title="File origin is unavailable">${label}</span>`
               : label;
           }
           if (filePath !== null && filePath !== undefined && localFiles) {
             const ordinal = localFiles.ordinal++;
-            const label = renderMarkdownInlineHtml(node.children, localFiles);
+            const label = renderMarkdownInlineHtml(node.children, localFiles, linkifyExternal);
             if (!localFiles.streamId || !localFiles.generation || !localFiles.daemonSeq) {
               return `<span class="slot-chat-md-link is-file-unavailable" aria-disabled="true" title="File origin is unavailable">${label}</span>`;
             }
             return `<a class="slot-chat-md-link is-local-file" href="${escapeHtml(localFileRouteHref(localFiles, ordinal))}" target="_blank" rel="noopener noreferrer" data-file-link-ordinal="${ordinal}">${label}</a>`;
           }
-          return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children, localFiles)}</a>`;
+          if (!linkifyExternal) return escapeHtml(markdownInlineSourceText([node]));
+          return `<a class="slot-chat-md-link" href="${escapeHtml(node.href)}" target="_blank" rel="noopener noreferrer">${renderMarkdownInlineHtml(node.children, localFiles, linkifyExternal)}</a>`;
         }
         case 'break':
           return '<br>';
@@ -277,12 +296,16 @@ function renderMarkdownInlineHtml(nodes: MdInline[], localFiles: LocalFileLinkCo
 // Paragraphs reuse `.slot-chat-line` so prose looks identical to the pre-
 // markdown renderer; headings/lists/code/hr get dedicated `.slot-chat-md-*`
 // classes styled in renderer/styles.css.
-function renderMarkdownBlocksHtml(blocks: MdBlock[], localFiles: LocalFileLinkContext | null = null): string {
+function renderMarkdownBlocksHtml(
+  blocks: MdBlock[],
+  localFiles: LocalFileLinkContext | null = null,
+  linkifyExternal = true,
+): string {
   return blocks
     .map((block) => {
       switch (block.type) {
         case 'heading':
-          return `<div class="slot-chat-md-heading slot-chat-md-h${block.level}">${renderMarkdownInlineHtml(block.children, localFiles)}</div>`;
+          return `<div class="slot-chat-md-heading slot-chat-md-h${block.level}">${renderMarkdownInlineHtml(block.children, localFiles, linkifyExternal)}</div>`;
         case 'paragraph':
           // The reference treats leading milestone words as metadata, while
           // the rest of the paragraph keeps the normal escaped markdown path.
@@ -291,15 +314,15 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[], localFiles: LocalFileLinkCo
           if (match && first?.type === 'text') {
             const status = match[1].toUpperCase();
             const children: MdInline[] = [{ ...first, value: first.value.slice(match[0].length) }, ...block.children.slice(1)];
-            return `<div class="slot-chat-line"><span class="slot-chat-v3-status is-${status.toLowerCase()}">${status}</span>${renderMarkdownInlineHtml(children, localFiles)}</div>`;
+            return `<div class="slot-chat-line"><span class="slot-chat-v3-status is-${status.toLowerCase()}">${status}</span>${renderMarkdownInlineHtml(children, localFiles, linkifyExternal)}</div>`;
           }
-          return `<div class="slot-chat-line">${renderMarkdownInlineHtml(block.children, localFiles)}</div>`;
+          return `<div class="slot-chat-line">${renderMarkdownInlineHtml(block.children, localFiles, linkifyExternal)}</div>`;
         case 'code_block':
           return `<pre class="slot-chat-md-code"${block.lang ? ` data-lang="${escapeHtml(block.lang)}"` : ''}>${renderCopyButton(block.text, 'Copy code block', 'slot-chat-code-copy')}<code>${escapeHtml(block.text)}</code></pre>`;
         case 'list': {
           const tag = block.ordered ? 'ol' : 'ul';
           const items = block.items
-            .map((item) => `<li>${renderMarkdownInlineHtml(item, localFiles)}</li>`)
+            .map((item) => `<li>${renderMarkdownInlineHtml(item, localFiles, linkifyExternal)}</li>`)
             .join('');
           return `<${tag} class="slot-chat-md-list">${items}</${tag}>`;
         }
@@ -309,11 +332,11 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[], localFiles: LocalFileLinkCo
             return align ? ` style="text-align:${align}"` : '';
           };
           const header = block.header
-            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell, localFiles)}</th>`)
+            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell, localFiles, linkifyExternal)}</th>`)
             .join('');
           // A cell showing 18 characters or fewer is short: a layout may keep it on one line.
           const cellHtml = (cell: string, idx: number) => {
-            const inner = renderMarkdownInlineHtml(cell, localFiles);
+            const inner = renderMarkdownInlineHtml(cell, localFiles, linkifyExternal);
             const shown = inner.replace(/<[^>]*>/g, '').replace(/&[#\w]+;/g, '_').trim();
             return `<td${shown.length <= 18 ? ' class="is-short"' : ''}${alignStyle(idx)}>${inner}</td>`;
           };
@@ -516,14 +539,30 @@ function disclosureKey(item: PentacleTranscriptItem, options: TranscriptRenderOp
   return escapeHtml(JSON.stringify([options.streamId || '', item.id, block]));
 }
 
+function renderPeerMarkdownBody(
+  item: PentacleTranscriptItem,
+  options: TranscriptRenderOptions,
+  body: string,
+): string | null {
+  if (String(item.kind || '').toUpperCase() !== 'TELL') return null;
+  const localFiles = webLocalFileContext(item, options);
+  if (!localFiles) return null;
+  const rendered = renderMarkdownBlocksHtml(parseMarkdown(body), localFiles, false);
+  if (!rendered.includes('is-local-file') && !rendered.includes('is-file-unavailable')) return null;
+  return `<div class="slot-chat-peer-markdown">${rendered}</div>`;
+}
+
 function renderDisclosure(item: PentacleTranscriptItem, options: TranscriptRenderOptions, label: string, expandedLabel: string): string {
   const disclosure = item.disclosure;
   const preview = disclosure?.previewText || item.text;
   const body = disclosure?.expandedText ?? item.text;
+  const peerBody = renderPeerMarkdownBody(item, options, body);
   const heading = `<span class="slot-chat-disclosure-label">${escapeHtml(label)}</span><span class="slot-chat-disclosure-preview">${escapeHtml(preview)}</span>${disclosure?.previewTail ? `<span class="slot-chat-disclosure-tail">${escapeHtml(disclosure.previewTail)}</span>` : ''}`;
   return disclosure?.expandable
-    ? `<details class="slot-chat-disclosure" data-disclosure-key="${disclosureKey(item, options)}"><summary aria-label="${escapeHtml(expandedLabel)}">${heading}</summary>${renderCodeBody(body)}</details>`
-    : `<div class="slot-chat-disclosure">${heading}${renderCopyButton(body, 'Copy message', 'slot-chat-message-copy')}</div>`;
+    ? `<details class="slot-chat-disclosure" data-disclosure-key="${disclosureKey(item, options)}"><summary aria-label="${escapeHtml(expandedLabel)}">${heading}</summary>${peerBody || renderCodeBody(body)}</details>`
+    : peerBody
+      ? `<div class="slot-chat-disclosure"><span class="slot-chat-disclosure-label">${escapeHtml(label)}</span>${peerBody}${renderCopyButton(body, 'Copy message', 'slot-chat-message-copy')}</div>`
+      : `<div class="slot-chat-disclosure">${heading}${renderCopyButton(body, 'Copy message', 'slot-chat-message-copy')}</div>`;
 }
 
 function groupMembers(el: HTMLElement): string[] {
@@ -738,6 +777,8 @@ function renderSubagent(item: PentacleTranscriptItem, options: TranscriptRenderO
   const firstLine = (item.disclosure?.previewText || item.text || '').split('\n')[0].trim();
   const id = /v2-[a-z0-9]+/i.exec(item.label || item.text || '')?.[0] || item.label || 'Subagent';
   const key = escapeHtml(JSON.stringify([options.streamId || '', item.id, 'subagent']));
+  const body = item.disclosure?.expandedText ?? item.text;
+  const peerBody = renderPeerMarkdownBody(item, options, body);
   return `<details class="slot-chat-v3-subagent" data-disclosure-key="${key}" data-transcript-key="${escapeHtml(JSON.stringify([options.streamId || '', item.id]))}">
     <summary title="${escapeHtml(item.timestamp || '')}" aria-label="Show full subagent update ${escapeHtml(id)}">
       <span class="slot-chat-v3-dot is-${escapeHtml(status.toLowerCase() || 'neutral')}"></span>
@@ -745,7 +786,7 @@ function renderSubagent(item: PentacleTranscriptItem, options: TranscriptRenderO
       ${status ? `<span class="slot-chat-v3-agent-status is-${status.toLowerCase()}">${status}</span>` : ''}
       <span class="slot-chat-v3-agent-summary">${escapeHtml(firstLine)}</span>
       <time>${escapeHtml(exactTime(item))}</time><span class="slot-chat-v3-chevron" aria-hidden="true">›</span>
-    </summary><div class="slot-chat-v3-subagent-body"><pre>${escapeHtml(item.disclosure?.expandedText ?? item.text)}</pre>${renderCopyButton(item.disclosure?.expandedText ?? item.text, 'Copy message', 'slot-chat-message-copy')}</div>
+    </summary><div class="slot-chat-v3-subagent-body">${peerBody || `<pre>${escapeHtml(body)}</pre>`}${renderCopyButton(body, 'Copy message', 'slot-chat-message-copy')}</div>
   </details>`;
 }
 

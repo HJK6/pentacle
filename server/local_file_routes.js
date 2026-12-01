@@ -3,7 +3,7 @@
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { Transform } = require('node:stream');
-const { extractRenderedAssistantFileLinks } = require('../lib/local_file_links.cjs');
+const { extractRenderedAssistantFileLinks, extractRenderedPeerFileLinks } = require('../lib/local_file_links.cjs');
 const { FileReadError, openHostFileReader } = require('./local_file_reader');
 
 const ROUTE = '/api/chat/local-file';
@@ -106,7 +106,9 @@ async function readDisplayedEvent(chatStreamClient, identity) {
     throw new RouteError(404, 'This message is unavailable.');
   }
   const renderedText = kind === 'TELL' ? String(event.raw?.peer_payload || event.text) : event.text;
-  const links = extractRenderedAssistantFileLinks(renderedText);
+  const links = kind === 'TELL'
+    ? extractRenderedPeerFileLinks(renderedText)
+    : extractRenderedAssistantFileLinks(renderedText);
   const filePath = links[identity.link];
   if (typeof filePath !== 'string') throw new RouteError(404, 'This file link is unavailable.');
   return { event, filePath };

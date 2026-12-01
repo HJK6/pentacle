@@ -179,6 +179,41 @@ test('event read selects exact stream, sequence, author kind and local-file link
   assert.equal(calls[0].beforeDaemonSeq, SEQUENCE + 1);
 });
 
+test('a heading link before a pipe row keeps the renderer ordinal', async () => {
+  const text = '# [heading](/tmp/a|b.csv) | text\n|---|---|---|\n[after](/tmp/after.csv)';
+  const chatStreamClient = { requestStreamEventsRaw: async () => historyReply(text) };
+  const base = { streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE };
+  const first = await readDisplayedEvent(chatStreamClient, { ...base, link: 0 });
+  const second = await readDisplayedEvent(chatStreamClient, { ...base, link: 1 });
+  assert.equal(first.filePath, '/tmp/a|b.csv');
+  assert.equal(second.filePath, '/tmp/after.csv');
+});
+
+test('a list link before a pipe row keeps the renderer ordinal', async () => {
+  const text = '- [item](/tmp/a|b.csv) | text\n|---|---|---|\n[after](/tmp/after.csv)';
+  const chatStreamClient = { requestStreamEventsRaw: async () => historyReply(text) };
+  const base = { streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE };
+  const first = await readDisplayedEvent(chatStreamClient, { ...base, link: 0 });
+  const second = await readDisplayedEvent(chatStreamClient, { ...base, link: 1 });
+  assert.equal(first.filePath, '/tmp/a|b.csv');
+  assert.equal(second.filePath, '/tmp/after.csv');
+});
+
+test('TELL peer links follow heading and list precedence before table parsing', async () => {
+  const peerBody = '# [heading](/tmp/a|b.csv) | text\n|---|---|---|\n- [item](/tmp/c|d.csv) | text\n|---|---|---|\n[after](/tmp/after.csv)';
+  const chatStreamClient = { requestStreamEventsRaw: async () => ({
+    type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
+    events: [{ daemon_seq: SEQUENCE, kind: 'TELL', text: 'not the visible peer payload', raw: { peer_payload: peerBody } }],
+  }) };
+  const base = { streamId: STREAM, hostId: 'fixture', generation: GENERATION, seq: SEQUENCE };
+  const first = await readDisplayedEvent(chatStreamClient, { ...base, link: 0 });
+  const second = await readDisplayedEvent(chatStreamClient, { ...base, link: 1 });
+  const third = await readDisplayedEvent(chatStreamClient, { ...base, link: 2 });
+  assert.equal(first.filePath, '/tmp/a|b.csv');
+  assert.equal(second.filePath, '/tmp/c|d.csv');
+  assert.equal(third.filePath, '/tmp/after.csv');
+});
+
 test('TELL link ordinals use the peer payload rendered by the transcript', async () => {
   const chatStreamClient = { requestStreamEventsRaw: async () => ({
     type: 'request_stream_events.ok', stream_id: STREAM, session_generation: GENERATION,
