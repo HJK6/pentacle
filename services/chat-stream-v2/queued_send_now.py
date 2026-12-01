@@ -173,10 +173,14 @@ class QueuedSendNow:
             return await self._remote_snapshot(row)
         from ingest import Ingest
         async def discard(_frame): pass
-        observer = Ingest(self.store, self.sessions, self.tmux, discard,
-            local_host=self.sessions.local_host, recent_limit=500)
-        root = await observer._provider_root(row, row["session_name"])
-        return {"pane_identity": list(root)} if root is not None else None
+        async def observe():
+            observer = Ingest(self.store, self.sessions, self.tmux, discard,
+                local_host=self.sessions.local_host, recent_limit=500)
+            root = await observer._provider_root(row, row["session_name"])
+            if root is None: return None
+            return {"pane_identity": list(root)}
+        try: return await asyncio.wait_for(observe(), timeout=4.0)
+        except (asyncio.TimeoutError, OSError): return None
 
     async def _record(self, key, create=None, *, expected=None, update=None):
         def operation(conn):

@@ -275,3 +275,33 @@ def test_retired_codex_control_leaves_ordinary_queued_delivery_intact(tmp_path):
             await finish(h)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("fault", ["timeout", "oserror"])
+def test_local_claude_source_failure_never_dispatches(fault, monkeypatch):
+    from ingest import Ingest
+
+    async def run():
+        h = await setup()
+        try:
+            async def no_current_root(*_args):
+                if fault == "oserror":
+                    raise OSError("unavailable pane identity")
+                await asyncio.sleep(4.25)
+                return (8123, "fixture-start")
+
+            monkeypatch.setattr(Ingest, "_provider_root", no_current_root)
+            h.controller.source_snapshot = h.controller._source_snapshot
+            with pytest.raises(VerbError) as refused:
+                await asyncio.wait_for(h.controller.send(message()), timeout=6)
+            assert refused.value.code == "queued_send_now_source_unproven"
+            key = h.controller.operation_key(SID, GEN, "selected")
+            saved, _ = await h.controller._record(key)
+            assert saved["state"] == "queued"
+            assert h.tmux.keys == h.tmux.pastes == []
+            assert not h.sessions._lifecycle_lock("fixture", "v2-capacity").locked()
+            assert not h.comms._pane_input_lock(SID).locked()
+        finally:
+            await finish(h)
+
+    asyncio.run(run())

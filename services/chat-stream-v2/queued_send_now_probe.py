@@ -93,6 +93,7 @@ def probe(expected):
             head = source.readline(1 << 20)
             if not head.endswith(b"\n"):
                 return {"ok": False, "reason": "native_header_unbounded"}
+            json.loads(head)
             end = info.st_size
             start = max(0, end - (1 << 20))
             source.seek(start)
