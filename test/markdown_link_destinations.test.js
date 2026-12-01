@@ -26,7 +26,7 @@ test('shared markdown parser supports Codex file destinations and keeps code ine
     '[angle](</Volumes/T7/review data/report.xlsx>)',
     '[escaped](/tmp/review\\ data/a\\(b\\).csv)',
     '[encoded](/tmp/name%23revision%3F.csv)',
-    '[drive](C:/Users/operator/Review%20Data.xlsx)',
+    '[drive](C:/examples/Review%20Data.xlsx)',
     '[external](https://example.test/guide)',
     '`[inline code](/tmp/inline.xlsx)`',
     '```md',
@@ -37,7 +37,7 @@ test('shared markdown parser supports Codex file destinations and keeps code ine
     '/Volumes/T7/review%20data/report.xlsx',
     '/tmp/review%20data/a(b).csv',
     '/tmp/name%23revision%3F.csv',
-    'C:/Users/operator/Review%20Data.xlsx',
+    'C:/examples/Review%20Data.xlsx',
     'https://example.test/guide',
   ]);
 });

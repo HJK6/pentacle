@@ -1023,7 +1023,7 @@ test('HTTPS local-file links carry the displayed row identity and complete targe
   try {
     const controller = controllerWithEvents([
       makeEvent({ daemon_seq: 77, kind: 'ASSIST_TEXT',
-        text: 'Open [drive](C:/Users/operator/review.xlsx), [first](</tmp/a review.csv>), [second](/tmp/second.csv), and [site](https://example.test/).' }),
+        text: 'Open [drive](C:/examples/review.xlsx), [first](</tmp/a review.csv>), [second](/tmp/second.csv), and [site](https://example.test/).' }),
     ], { session_generation: 'generation-77' });
     const html = renderTranscriptTimelineHtml(controller.selectSessionDetail(STREAM) as never, CHROME);
     const container = dom.window.document.createElement('div');
@@ -1031,7 +1031,7 @@ test('HTTPS local-file links carry the displayed row identity and complete targe
     const links = Array.from(container.querySelectorAll('a.is-local-file')) as HTMLAnchorElement[];
     assert.equal(links.length, 3);
     assert.deepEqual(links.map(anchor => new URL(anchor.href).searchParams.get('target')),
-      ['C:/Users/operator/review.xlsx', '/tmp/a%20review.csv', '/tmp/second.csv']);
+      ['C:/examples/review.xlsx', '/tmp/a%20review.csv', '/tmp/second.csv']);
     assert.ok(links.every(anchor => {
       const route = new URL(anchor.href);
       return route.searchParams.get('stream_id') === 'hostc:codex-hostc-1'
@@ -1045,11 +1045,11 @@ test('HTTPS local-file links carry the displayed row identity and complete targe
 
     const peerStream = 'peer-a:codex-peer-a-1';
     const peer = controllerWithEvents([
-      makeEvent({ stream_id: peerStream, daemon_seq: 88, kind: 'ASSIST_TEXT', text: '[drive](C:/Users/operator/review.xlsx)' }),
+      makeEvent({ stream_id: peerStream, daemon_seq: 88, kind: 'ASSIST_TEXT', text: '[drive](C:/examples/review.xlsx)' }),
     ], { stream_id: peerStream, host: 'peer-a', session_generation: 'generation-88' });
     container.innerHTML = renderTranscriptTimelineHtml(peer.selectSessionDetail(peerStream) as never, CHROME);
     const peerAnchor = container.querySelector('a.is-local-file') as HTMLAnchorElement | null;
-    assert.equal(new URL(peerAnchor!.href).searchParams.get('target'), 'C:/Users/operator/review.xlsx');
+    assert.equal(new URL(peerAnchor!.href).searchParams.get('target'), 'C:/examples/review.xlsx');
   } finally {
     if (prior) Object.defineProperty(globalThis, 'window', prior);
     else delete (globalThis as { window?: unknown }).window;

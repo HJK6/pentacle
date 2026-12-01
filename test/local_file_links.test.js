@@ -10,7 +10,7 @@ test('local file destinations decode path data while preserving existing Web rou
   assert.equal(resolveLinkedFilePath('/tmp/name%23revision%3F.csv'), '/tmp/name#revision?.csv');
   assert.equal(resolveLinkedFilePath('C%3A/Users/operator/Review%20Data.xlsx'),
     '/mnt/c/Users/operator/Review Data.xlsx');
-  assert.equal(resolveLinkedFilePath('C:/Users/operator/Review.xlsx'), '/mnt/c/Users/operator/Review.xlsx');
+  assert.equal(resolveLinkedFilePath('C:/examples/Review.xlsx'), '/mnt/c/examples/Review.xlsx');
   assert.equal(resolveLinkedFilePath('https://example.test/report.xlsx'), null);
   assert.equal(resolveLinkedFilePath('#worksheet'), null);
   assert.equal(resolveLinkedFilePath('/api/health'), null);
@@ -40,8 +40,8 @@ test('assistant file targets come from rendered Markdown anchors and skip code a
 test('native drive paths map to the source host WSL drive mount', () => {
   assert.deepEqual(extractRenderedAssistantFileAnchorTargets('[drive](C:/Users/a%20b/source.xlsx)'),
     ['C:/Users/a%20b/source.xlsx']);
-  assert.deepEqual(extractRenderedAssistantFileAnchorTargets('[drive](D:\\Users\\a\\source.xlsx)'),
-    ['D:\\Users\\a\\source.xlsx']);
+  assert.deepEqual(extractRenderedAssistantFileAnchorTargets('[drive](D:\\examples\\source.xlsx)'),
+    ['D:\\examples\\source.xlsx']);
 });
 
 test('table targets follow the links the Markdown renderer actually creates', () => {
