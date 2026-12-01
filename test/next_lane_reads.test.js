@@ -496,7 +496,7 @@ test('bad cursors, duplicate IDs, and count mismatches fail visibly; Retry can r
 
 // The bridge can serve its cached first page until inventory advances, while
 // an uncached continuation already sees the daemon's new membership.
-for (const change of ['reorder', 'replace']) {
+for (const change of ['reorder', 'replace', 'legacy replacement']) {
   for (const inventoryFirst of [false, true]) {
     test(`paged ${change} recovers once with inventory ${inventoryFirst ? 'before' : 'after'} the continuation`, async () => {
       const ids = Array.from({ length: 33 }, (_, i) => `spec_fixture__n${String(i).padStart(2, '0')}`);
@@ -512,7 +512,7 @@ for (const change of ['reorder', 'replace']) {
         const pageIds = after ? sorted.slice(32) : sorted.slice(0, 32);
         const result = reply({ revision: version === 1 ? REV_A : revision, members: pageIds.map(member),
           next: after ? null : sorted[31], total: 33, goalId });
-        result.lane.version = version;
+        if (change !== 'legacy replacement') result.lane.version = version;
         result.explicit_member_positions = Object.fromEntries(pageIds.map(id => [id, stored.indexOf(id)]));
         return result;
       }
@@ -545,7 +545,7 @@ for (const change of ['reorder', 'replace']) {
       assert.deepEqual(await joined, state);
       assert.equal(state.status, 'held');
       assert.equal(state.detailRevision, revision);
-      assert.equal(state.reply.lane.version, 2);
+      assert.equal(state.reply.lane.version, change === 'legacy replacement' ? undefined : 2);
       assert.deepEqual(state.reply.members.map(row => row.spec_id), [...order].sort());
       const positions = Object.fromEntries(order.map((id, i) => [id, i]));
       assert.deepEqual(state.reply.explicit_member_positions, positions);

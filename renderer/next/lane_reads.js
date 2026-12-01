@@ -16,6 +16,11 @@ function laneRevision(lane) {
   return typeof lane?.detail_revision === 'string' ? lane.detail_revision : null;
 }
 
+function matchesInventory(lane, revision, version) {
+  // Legacy detail pages identify their snapshot by revision alone.
+  return laneRevision(lane) === revision && (version == null || lane?.version === version);
+}
+
 function laneFingerprint(lane) {
   try { return JSON.stringify(lane); } catch { return null; }
 }
@@ -92,8 +97,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
 
   function currentReply(entry) {
     const current = laneFor(entry.laneId);
-    return entry.reply && entry.detailRevision === laneRevision(current)
-      && (entry.reply.lane.version == null || entry.reply.lane.version === current?.version) ? entry.reply : null;
+    return entry.reply && matchesInventory(current, entry.detailRevision, entry.reply.lane.version) ? entry.reply : null;
   }
 
   function stateFor(entry) {
@@ -187,7 +191,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       return;
     }
     entry.revisionRestarts += 1;
-    if (target && (target.detail_revision !== entry.revision || (target.lane.version ?? null) !== entry.version)) {
+    if (target && !matchesInventory(entry.lane, target.detail_revision, target.lane.version)) {
       // The bridge can still serve page one from its old inventory cache.
       waitForInventory(entry, target.detail_revision, target.lane.version ?? null);
       return;
@@ -404,7 +408,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       if (reply === CANCELLED || token !== entry.token) return;
       const revision = reply.detail_revision;
       const currentRevision = laneRevision(entry.lane);
-      if (revision === currentRevision && (reply.lane.version == null || reply.lane.version === entry.version)) {
+      if (matchesInventory(entry.lane, revision, reply.lane.version)) {
         hold(entry, reply, revision);
       } else if (entry.revisionRestarts || currentRevision !== entry.startedRevision) {
         restart(entry);
@@ -522,7 +526,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
 
       if (entry.status === 'loading') {
         if (!identityChanged || (entry.deferred && !entry.revisionRestarts)) continue;
-        if (waiting && waiting.revision === nextRevision && waiting.version === nextVersion) {
+        if (waiting && matchesInventory(nextLane, waiting.revision, waiting.version)) {
           if (waiting.reply) hold(entry, waiting.reply, nextRevision);
           else start(entry, { resetRestarts: false });
         } else {
