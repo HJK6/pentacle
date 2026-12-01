@@ -2794,8 +2794,9 @@ class Server:
                 await self.store.require_current_actor(*actor)
                 actor_reset = host_transfer.actor_context.set(actor)
             # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
+            # await_spawn can park at boot or on a read without blocking the actor's sends.
             if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
-                                                        'event.push'}:
+                                                        'event.push','await_spawn'}:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -2814,6 +2815,11 @@ class Server:
                     )
                 else:
                     reply = await handler(dispatch_msg)
+                if actor_reset is not None and verb == "await_spawn":
+                    # The unlocked read may outlive the caller's authority.
+                    await self.store.require_current_actor(*actor)
+                    if self._rejected_rpc(websocket, verb):
+                        return [self._auth_error_frame(verb, request_id, "authentication_required")]
         except (VerbError, StatusCardError, host_transfer.TransferError) as exc:  # expected business failures
             reply = {"type": f"{verb}.error", "error_code": exc.code, "error": str(exc),
                      **getattr(exc, "extra", {})}
