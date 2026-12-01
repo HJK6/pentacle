@@ -2478,9 +2478,12 @@ class SpawnCtl:
             if full_brief and not str(msg.get("command") or "").strip()
             else ""
         )
+        restore_generation = assistant_restore.service_session_generation(msg)
+        launch_generation = restore_generation or uuid.uuid4().hex
         launch_msg = {
             **msg,
             "visibility": effective_visibility,
+            "_session_generation": launch_generation,
             **({"_native_initial_prompt_path": native_prompt_path} if native_prompt_path else {}),
             **({"_resume_jsonl_path": resume_jsonl_path} if resume_jsonl_path else {}),
             **({"_resume_cwd": resume_cwd} if resume_cwd else {}),
@@ -2625,10 +2628,7 @@ class SpawnCtl:
         # (the live-row VANISH class: a stray close landing on a live successor).
         # The daemon's own assistant restore names the generation of the seat
         # it resumes, so it can later recognise that exact seat as its own.
-        restore_generation = assistant_restore.service_session_generation(msg)
-        if restore_generation:
-            open_flds["session_generation"] = restore_generation
-        open_flds.setdefault("session_generation", uuid.uuid4().hex)
+        open_flds["session_generation"] = launch_generation
         open_flds.setdefault("bootstrap_state", "starting")
         spawn_generation = str(open_flds["session_generation"])
         created: list[bool] = [False]
@@ -3951,6 +3951,45 @@ class SpawnCtl:
             if machine is None:
                 raise VerbError("spawn_launch_unavailable",
                                 "no local machine profile configured for tuple-path spawn")
+            launch_generation = str(msg.get("_session_generation") or "").strip()
+            launch_cwd = str(msg.get("cwd") or "") or None
+            allow_external_cwd = False
+            if provider == "claude" and launch_generation and launch_cwd:
+                if not machine.resolve_cwd_locally:
+                    raise VerbError(
+                        "claude_cwd_unsupported",
+                        "Issue #552: the target host cannot verify this explicit Claude cwd.",
+                    )
+                requested = Path(launch_cwd).expanduser()
+                if not requested.is_absolute():
+                    raise VerbError(
+                        "claude_cwd_unsupported",
+                        "Issue #552: Claude cwd must name an absolute physical directory.",
+                    )
+                try:
+                    physical = requested.resolve(strict=True)
+                except OSError:
+                    raise VerbError(
+                        "claude_cwd_unsupported",
+                        "Issue #552: the requested Claude cwd is unavailable.",
+                    ) from None
+                if requested.absolute() != physical or not physical.is_dir():
+                    raise VerbError(
+                        "claude_cwd_unsupported",
+                        "Issue #552: Claude cwd must be a stable physical directory, not a symlink.",
+                    )
+                root = Path(machine.cwd).resolve()
+                try:
+                    physical.relative_to(root)
+                except ValueError:
+                    auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+                    if auth.get("operator_authenticated") is not True:
+                        raise VerbError(
+                            "claude_cwd_ungranted",
+                            "Issue #552: this Claude cwd is outside the configured workspace and has no operator grant.",
+                        ) from None
+                    allow_external_cwd = True
+                launch_cwd = str(physical)
             try:
                 import functools
                 build_plan = functools.partial(launch.build_launch,
@@ -3970,10 +4009,10 @@ class SpawnCtl:
                     resume_cwd=(
                         str(msg.get("_resume_cwd") or "") or None
                     ),
-                    cwd=(
-                        str(msg.get("cwd") or "") or None
-                    ),
+                    cwd=launch_cwd,
                     account_binding=account_binding,
+                    session_generation=launch_generation if provider == "claude" else None,
+                    allow_external_cwd=allow_external_cwd,
                 )
                 plan = await asyncio.to_thread(build_plan) if provider == "cursor" else build_plan()
             except ValueError as exc:

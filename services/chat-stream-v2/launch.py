@@ -639,6 +639,119 @@ def cursor_python_executable() -> str:
     return os.path.realpath(sys.executable)
 
 
+_CLAUDE_TRUST_SEED_SCRIPT = r'''import json, os, stat, tempfile
+from pathlib import Path
+
+home = Path(os.environ["PENTACLE_CLAUDE_TRUST_HOME"]).absolute()
+cwd = os.environ["PENTACLE_CLAUDE_TRUST_CWD"]
+uid = os.getuid()
+user_home = Path(os.environ["HOME"]).resolve(strict=True)
+try:
+    relative = home.relative_to(user_home)
+except ValueError:
+    raise SystemExit("claude_trust_home_outside_user_home")
+current = user_home
+parts = relative.parts
+for index, part in enumerate(parts):
+    current = current / part
+    try:
+        current.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = current.lstat()
+    private = index >= len(parts) - 2
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
+            or stat.S_ISLNK(info.st_mode)
+            or (private and stat.S_IMODE(info.st_mode) != 0o700)):
+        raise SystemExit("claude_trust_home_insecure")
+expected_device = os.environ.get("PENTACLE_CLAUDE_TRUST_DEVICE")
+expected_inode = os.environ.get("PENTACLE_CLAUDE_TRUST_INODE")
+if expected_device is not None and expected_inode is not None:
+    info = os.stat(cwd)
+    if (info.st_dev, info.st_ino) != (int(expected_device), int(expected_inode)):
+        raise SystemExit("claude_cwd_changed")
+state = home / ".claude.json"
+try:
+    info = state.lstat()
+except FileNotFoundError:
+    data = {}
+else:
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise SystemExit("claude_trust_state_insecure")
+    try:
+        data = json.loads(state.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise SystemExit("claude_trust_state_invalid") from None
+    if not isinstance(data, dict):
+        raise SystemExit("claude_trust_state_invalid")
+projects = data.setdefault("projects", {})
+if not isinstance(projects, dict):
+    raise SystemExit("claude_trust_projects_invalid")
+project = projects.setdefault(cwd, {})
+if not isinstance(project, dict):
+    raise SystemExit("claude_trust_project_invalid")
+project["hasTrustDialogAccepted"] = True
+payload = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+fd, temporary = tempfile.mkstemp(prefix=".claude.json.", dir=home)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as output:
+        output.write(payload)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, state)
+    try:
+        directory_fd = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        pass
+finally:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+'''
+
+
+def _claude_trust_seed_wrapper(
+    command: str, *, machine: LocalMachine, tmux_session: str,
+    session_generation: str, cwd: str,
+) -> str:
+    """Seed one generation-owned native project trust record before exec."""
+    selected_cwd = os.path.realpath(cwd) if machine.resolve_cwd_locally else cwd
+    device = inode = None
+    if machine.resolve_cwd_locally:
+        try:
+            info = os.stat(selected_cwd)
+        except OSError as exc:
+            raise ValueError("claude_cwd_unavailable") from exc
+        if not os.path.isdir(selected_cwd):
+            raise ValueError("claude_cwd_not_directory")
+        device, inode = info.st_dev, info.st_ino
+    key = hashlib.sha256(
+        f"{machine.name}\0{tmux_session}\0{session_generation}".encode("utf-8")
+    ).hexdigest()[:32]
+    seed = (
+        "cd " + shlex.quote(selected_cwd) + " && "
+        "actual_cwd=$(pwd -P) && "
+        "[ \"$actual_cwd\" = " + shlex.quote(selected_cwd) + " ] && "
+        f"seat_home=\"$HOME/.local/share/pentacle/claude-seat-state/{key}\" && "
+        "PENTACLE_CLAUDE_TRUST_HOME=\"$seat_home\" "
+        "PENTACLE_CLAUDE_TRUST_CWD=\"$actual_cwd\" "
+        + (f"PENTACLE_CLAUDE_TRUST_DEVICE={shlex.quote(str(device))} "
+           f"PENTACLE_CLAUDE_TRUST_INODE={shlex.quote(str(inode))} " if device is not None else "")
+        + "python3 -c " + shlex.quote(_CLAUDE_TRUST_SEED_SCRIPT) + " && "
+        "claude_config_dir=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\" && "
+        "export HOME=\"$seat_home\" CLAUDE_CONFIG_DIR=\"$claude_config_dir\" && "
+        f"{command}"
+    )
+    return seed
+
+
 def build_launch(
     machine: LocalMachine,
     *,
@@ -653,6 +766,8 @@ def build_launch(
     resume_cwd: str | None = None,
     cwd: str | None = None,
     account_binding: Any = None,
+    session_generation: str | None = None,
+    allow_external_cwd: bool = False,
 ) -> LaunchPlan:
     """Turn a RESOLVED (provider, model, effort) tuple into the exact launch v1
     emits. `launch_model`/`launch_effort` are None for a profile-default spawn
@@ -680,7 +795,8 @@ def build_launch(
         plan = build_launch(selected_machine, provider=provider, tmux_session=tmux_session,
             launch_model=launch_model, launch_effort=launch_effort, operator_facing=operator_facing,
             initial_prompt_file=initial_prompt_file, resume_session_id=resume_session_id,
-            resume_jsonl_path=resume_jsonl_path, resume_cwd=resume_cwd, cwd=cwd)
+            resume_jsonl_path=resume_jsonl_path, resume_cwd=resume_cwd, cwd=cwd,
+            session_generation=session_generation, allow_external_cwd=allow_external_cwd)
         if provider == "claude":
             # Keep the curated common settings and instructions; project/local
             # authentication helpers cannot override the selected subscription.
@@ -703,10 +819,13 @@ def build_launch(
         session_id = resume_session_id or str(uuid.uuid4())
         if cwd and not resume_cwd and not machine.resolve_cwd_locally:
             cwd = None
-        elif cwd and not resume_cwd and not Path(cwd).resolve().is_relative_to(Path(machine.cwd).resolve()):
+        elif (cwd and not resume_cwd and not allow_external_cwd
+              and not Path(cwd).resolve().is_relative_to(Path(machine.cwd).resolve())):
             logging.getLogger(__name__).warning("Ignoring Claude cwd %s: folder trust is not established", cwd)
             cwd = None
         effective_cwd = resume_cwd or cwd or machine.cwd
+        if machine.resolve_cwd_locally:
+            effective_cwd = os.path.realpath(effective_cwd)
         command = _claude_command(
             machine, tmux_session, session_id, stream_token_file,
             launch_model=launch_model, launch_effort=launch_effort,
@@ -719,13 +838,19 @@ def build_launch(
             if resume_session_id is not None and resume_jsonl_path
             else jsonl_path_for(machine, effective_cwd, session_id)
         )
-        return LaunchPlan(
+        plan = LaunchPlan(
             command=command,
             session_id=session_id,
             jsonl_path=jsonl_path,
             stream_token=stream_token,
             stream_token_file=stream_token_file,
         )
+        if session_generation:
+            plan = replace(plan, command=_claude_trust_seed_wrapper(
+                plan.command, machine=machine, tmux_session=tmux_session,
+                session_generation=session_generation, cwd=effective_cwd,
+            ))
+        return plan
     if provider == "codex":
         command = _codex_command(
             machine, tmux_session, stream_token_file,

@@ -305,7 +305,7 @@ DOT_ALLOWED_VERBS = DOT_BASE_ALLOWED_VERBS | DOT_READ_VERBS
 #: internals, agents, assistant_activity, ...) are never included.
 DOT_METADATA_FIELDS = frozenset({
     "stream_id", "host", "session_name", "role", "role_source", "phase",
-    "spec_id", "spec_ids", "working", "turn_state",
+    "spec_id", "spec_ids", "working", "turn_status", "turn_state",
     "turn_state_since", "parent_stream_id", "handoff_from_stream_id",
     "online", "pending", "visibility", "provider", "model", "effort",
     "effective_model", "effective_effort", "last_event_at", "last_kind",
@@ -3648,6 +3648,7 @@ class Server:
             "qualified_spec_ids", "spec_binding_provenance", "assigned_spec_id", "spec_resolution",
             "visibility", "self_close_on_completion", "online", "pending",
             "working", "working_label", "background_busy", "background_label", "busy",
+            "turn_status",
             "busy_reasons", "parent_stream_id", "handoff_from_stream_id",
             "opened_by_host_id", "status_card", "usage", "context_tokens",
             "model_context_window", "context_updated_at", "context_level", "model",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -12,6 +13,9 @@ from typing import Any, Awaitable, Callable
 from inventory import InventoryEmitter
 from mirror import _extract_live_state, _extract_preview_line, _provider_from_session_name
 from session_names import is_agent_session_name, is_surfaceable_session
+from silent_turn import (
+    EVENT_TAIL_LIMIT, SilentTurnTracker, enqueue_stall_notice, notice_identity, pending_turn,
+)
 from working_state import WorkingStateTracker
 from v2_runtime import env_number
 
@@ -149,6 +153,9 @@ class RemotePresence:
         broadcast: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         tracker: WorkingStateTracker | None = None,
         inventory_emitter: InventoryEmitter | None = None,
+        outbound: Any = None,
+        silent_turn_tracker: SilentTurnTracker | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.sessions = sessions
         self.hosts = hosts
@@ -156,6 +163,10 @@ class RemotePresence:
         self.broadcast = broadcast or _noop_broadcast
         self.inventory_emitter = inventory_emitter or InventoryEmitter(sessions, self.broadcast)
         self.tracker = tracker or WorkingStateTracker()
+        self.outbound = outbound
+        self._silent_turn_tracker = silent_turn_tracker or SilentTurnTracker()
+        self._monotonic = monotonic
+        self._restored_stalls_checked: set[tuple[str, str]] = set()
         #: Rotating start index so the per-pass cap never starves the tail rows.
         self._offset = 0
         #: The last host observations are consumed by the durable reconciler.
@@ -341,7 +352,11 @@ class RemotePresence:
                     continue
                 _applied, updated = self._apply_overlay(sid, {
                     "capture_generation": None, "capture_liveness": "transport_unknown",
+                    **({"turn_status": "unknown"} if current.get("turn_status") in {
+                        "working", "observing", "stalled",
+                    } else {}),
                 })
+                self._silent_turn_tracker.drop(sid, key[1])
                 changed += updated
         return changed
 
@@ -798,6 +813,7 @@ class RemotePresence:
                 existing.working_label = ""
                 existing.last_working_ms = 0
                 existing.background_label = ""
+            self._silent_turn_tracker.drop(sid, key[1])
             return 0
         state = self._capture_state.setdefault(key, _RemoteCaptureState())
         state.capture_liveness = liveness
@@ -931,6 +947,8 @@ class RemotePresence:
             state.background_label = " · ".join(background) if isinstance(background, list) else ""
             state.observer_source = "reconciler-fallback"
 
+        turn_status = await self._observe_silent_turn(row, pane, live, state, key)
+
         prior_generation = self._tracker_generation.get(sid)
         if prior_generation is not None and prior_generation != key:
             self.tracker.drop_stream(sid)
@@ -961,6 +979,7 @@ class RemotePresence:
             "background_label": state.background_label,
             "last_activity": state.last_activity,
             "observer_source": state.observer_source,
+            "turn_status": turn_status,
         }
         if state.capture_liveness:
             overlay["capture_liveness"] = state.capture_liveness
@@ -980,6 +999,75 @@ class RemotePresence:
         if payload is not None:
             await self._emit_working_state(payload, observer_source=state.observer_source)
         return applied
+
+    async def _observe_silent_turn(
+        self,
+        row: dict[str, Any],
+        pane: str | None,
+        live: dict[str, object] | None,
+        capture: _RemoteCaptureState,
+        key: tuple[str, str],
+    ) -> str | None:
+        sid, generation = key
+        provider = str(row.get("provider") or "").lower()
+        if provider not in {"claude", "codex"} or row.get("bootstrap_state") != "ready":
+            self._silent_turn_tracker.drop(sid, generation)
+            return None
+        if pane is None or live is None or capture.capture_liveness != "idle":
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        store = getattr(self.sessions, "store", None)
+        reader = getattr(store, "fetch_session_event_tail", None)
+        if not callable(reader) or not generation:
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        try:
+            events = await reader(sid, limit=EVENT_TAIL_LIMIT, generation=generation)
+        except Exception:  # noqa: BLE001 - missing ingest proof breaks silence continuity
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        if getattr(events, "session_generation", generation) != generation:
+            self._silent_turn_tracker.drop(sid, generation)
+            return "unknown"
+        evidence = pending_turn(events, limit=EVENT_TAIL_LIMIT)
+        pane_tail = "\n".join(str(line).casefold() for line in pane.splitlines()[-32:])
+        approval_wait = any(marker in pane_tail for marker in (
+            "permission required", "do you want to allow", "allow once", "allow always",
+            "approve this action", "waiting for approval",
+        ))
+        spinner = bool(capture.working)
+        suppressed = bool(
+            capture.background_label or row.get("background_busy")
+            or row.get("pending") or row.get("question")
+            or live.get("pending") or live.get("question") or approval_wait
+        )
+        status, observation = self._silent_turn_tracker.observe(
+            sid, generation, evidence, self._monotonic(),
+            spinner=spinner, suppressed=suppressed,
+        )
+        if evidence.state == "pending" and key not in self._restored_stalls_checked:
+            self._restored_stalls_checked.add(key)
+            lookup = getattr(getattr(self.outbound, "store", None), "outbound_notice_for_dedupe", None)
+            if callable(lookup):
+                try:
+                    prior = await lookup(notice_identity(sid, generation, evidence.input_id))
+                    metadata = (prior or {}).get("metadata") or "{}"
+                    metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+                    if (observation is not None and not spinner and not suppressed
+                            and isinstance(metadata, dict)
+                            and metadata.get("progress_id") == evidence.progress_id):
+                        observation.stalled = True
+                        observation.notice_enqueued = True
+                        status = "stalled"
+                except Exception:  # noqa: BLE001 - a missing restoration read starts a fresh grace
+                    pass
+        if (status == "stalled" and observation is not None
+                and not observation.notice_enqueued and self.outbound is not None):
+            observation.notice_enqueued = await enqueue_stall_notice(
+                self.outbound, self.sessions, row, generation,
+                observation.input_id, observation.progress_id,
+            )
+        return status
 
     async def _emit_tracker_heartbeats(self) -> None:
         for payload in self.tracker.heartbeat(self._now_ms()):
@@ -1031,6 +1119,10 @@ class RemotePresence:
             | set(self._last_seen)
             | self._death_emitted
         )
+        self._silent_turn_tracker.retain(active_keys)
+        self._restored_stalls_checked = {
+            key for key in self._restored_stalls_checked if active_keys.get(key[0]) == key
+        }
         for key in keys:
             active_key = active_keys.get(key[0])
             if active_key == key:

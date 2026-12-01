@@ -671,6 +671,25 @@ is fenced to the parent generation. Late proof retains `failure_code` and
 `late_first_user_event`; `adopted_after_restart` requires evidence of a different
 daemon instance. Reuse the existing spawn handle for recovery.
 
+### Claude folder trust and silent turns
+
+A new Claude session generation receives a private seat home and an atomic
+`.claude.json` project-trust entry for its exact physical cwd. The selected
+account's `CLAUDE_CONFIG_DIR` is preserved. An explicit cwd must be an absolute,
+stable directory; paths outside the configured workspace require operator
+authorization, and remote paths that cannot be physically verified are refused.
+The inert launcher fixture verifies per-seat isolation and leaves shared account
+settings unchanged; native interactive Claude acceptance remains unproved.
+
+Presence marks a uniquely pending Claude/Codex turn `Stalled` after 600 seconds
+of fresh spinner-free captures without new output. A capture gap over 120 seconds,
+ambiguous event history, background work, approval wait, or missing ingest proof
+breaks the observation and reports unknown. The transition queues one durable
+notice per child generation and input, pinned to the original parent's generation
+and pane. Delivery checks that same parent immediately before input, so a
+replacement pane does not receive an old notice. The mock-seat journey verifies
+the timer, durable notice, restart readback and replacement-parent fence.
+
 
 ### Interrupted spawn adoption
 

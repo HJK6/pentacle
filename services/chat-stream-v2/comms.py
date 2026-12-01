@@ -1634,6 +1634,18 @@ class Comms:
             raise VerbError("answer_proof_unavailable", "cannot establish a pre-input USER watermark")
         tell_id = str(msg["tell_id"])
         target = str(route["final_target"])
+        expected_pane_pid = str(msg.get("_notification_answer_pane_pid") or "")
+        if expected_pane_pid:
+            host, name = self.sessions.split(target)
+            durable = await self.store.fetch_session(host, name)
+            current = self.sessions.get(target) or {}
+            if (durable is None or durable.get("status") != "open"
+                    or durable.get("session_generation") != msg["_notification_answer_generation"]
+                    or current.get("session_generation") != msg["_notification_answer_generation"]
+                    or str(current.get("pane_pid") or "") != expected_pane_pid
+                    or current.get("pane_status") != "pane_alive"
+                    or current.get("online") is False):
+                raise VerbError("silent_turn_parent_changed", "original parent pane changed before notice input")
         if self.capacity_retry is not None and msg.get("_capacity_retry_token") is self.capacity_retry.token:
             await self.capacity_retry.before_input(msg, route, watermark)
         if target != str(route["original_target"]):
