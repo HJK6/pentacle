@@ -411,11 +411,6 @@ class OutboundNoticeQueue:
                 message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "spawn_delivery_failed" and metadata.get("parent_generation"):
                 message["_notification_answer_generation"] = metadata["parent_generation"]
-            if kind == "silent_turn_stalled" and metadata.get("parent_generation"):
-                message["_notification_answer_generation"] = metadata["parent_generation"]
-                message["_notification_answer_pane_pid"] = metadata.get("parent_pane_pid")
-                message["_notification_answer_pane_id"] = metadata.get("parent_pane_id")
-                message["_notification_answer_pane_mismatch"] = metadata.get("parent_pane_mismatch") is True
             if kind == "error_alert":
                 # Reuse the existing generation-fenced, pre-input proof path.
                 message["_notification_answer_generation"] = metadata["root_generation"]

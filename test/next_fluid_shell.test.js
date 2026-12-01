@@ -519,7 +519,7 @@ test('U2: session, draft, and phase each work independently but the composite tr
   s.update(); assert.equal(s.$('[data-pane=assistant] .next-working-time').textContent, '', 'no composite fallback');
 });
 
-test('U3: a stalled later turn is visible in chat status and clears on resumed work', async t => {
+test('a stalled later turn is visible in chat status and clears on resumed work', async t => {
   const s = openShell(t);
   await flush(); s.choose('a');
   const child = s.rows[1];
@@ -535,7 +535,7 @@ test('U3: a stalled later turn is visible in chat status and clears on resumed w
   assert.equal(status().hidden, true, 'idle recovery hides the status row');
 });
 
-test('U4: the rail counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
+test('U3: the rail counts newly unread chats offstage and does not mark a hidden or solo-covered card seen', async t => {
   const s = openShell(t);
   const [assistant, a, b, c] = s.rows;
   c.last_kind = 'ASSIST'; c.last_text = 'First boot';
@@ -560,7 +560,7 @@ test('U4: the rail counts newly unread chats offstage and does not mark a hidden
   assert.equal(s.$('.brand').classList.contains('assistant-unread'), false);
 });
 
-test('U5: effective model and effort appear on a chat card but not in the new form', async t => {
+test('U4: effective model and effort appear on a chat card but not in the new form', async t => {
   const s = openShell(t);
   const [, a, b] = s.rows;
   Object.assign(a,{model:'claude-sonnet-5',effort:'low',effective_model:'claude-opus-5-5',effective_effort:'high'});
@@ -575,7 +575,7 @@ test('U5: effective model and effort appear on a chat card but not in the new fo
   assert.equal(s.$('.chat-card:has(.new-chat-host:not([hidden])) .next-chat-model').hidden, true);
 });
 
-test('U6: send decoration rechecks the capability even when transcript HTML itself did not change', async t => {
+test('U5: send decoration rechecks the capability even when transcript HTML itself did not change', async t => {
   const s = openShell(t);
   await flush(); s.choose('a');
   s.sendState('sending', false);

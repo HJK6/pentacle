@@ -349,3 +349,23 @@ async def test_skip_preserves_failure_and_replay_bookkeeping(tmp_path, monkeypat
         assert s.state.__dict__ == before
         assert not s.reader._replay_backlog()
         assert not s.proofs
+
+
+@pytest.mark.asyncio
+async def test_caught_up_observation_requires_recent_eof_and_the_same_live_binding(tmp_path, monkeypatch):
+    async with ready(tmp_path, monkeypatch) as s:
+        row = s.h.sessions.get(SID)
+        await s.reader.run_pass()
+        observed = s.reader.caught_up_reader(row, max_age=120)
+        assert observed is not None
+        assert s.reader.caught_up_reader({**row, "session_generation": "other"}, max_age=120) is None
+        assert s.reader.caught_up_reader({**row, "observer_binding": None}, max_age=120) is None
+        s.clock.now += 120
+        assert s.reader.caught_up_reader(row, max_age=120) == observed
+        s.clock.now += 1
+        assert s.reader.caught_up_reader(row, max_age=120) is None
+        await s.reader.run_pass()
+        renewed = s.reader.caught_up_reader(row, max_age=120)
+        assert renewed is not None and renewed != observed
+        _close_stream(s.state)
+        assert s.reader.caught_up_reader(row, max_age=120) is None

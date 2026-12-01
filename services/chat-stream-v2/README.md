@@ -673,26 +673,12 @@ daemon instance. Reuse the existing spawn handle for recovery.
 
 ### Silent later turns
 
-Presence marks a uniquely attributed, unfinished Claude/Codex turn `Stalled`
-after 600 seconds of fresh spinner-free captures without new output. A capture
-gap over 120 seconds, ambiguous event history, background work, approval wait,
-or missing ingest proof breaks the observation and reports unknown. The
-transition queues one durable notice per child generation and input, pinned to
-the original parent's generation and live pane. Delivery rechecks that parent
-before recording possible input and targets the verified pane for paste and
-Enter.
-
-This change does not seed Claude project trust. The [named provider account
-contract](../../docs/provider_accounts.md#named-provider-accounts)
-requires OS `HOME` to remain unchanged while using the selected account's
-`CLAUDE_CONFIG_DIR` and native Keychain. The official Claude settings
-documentation [describes per-project trust in `~/.claude.json`](https://code.claude.com/docs/en/settings)
-but does not document a per-seat project-state override that preserves that
-account contract.
-Per-seat trust remains a tracked follow-up until a supported path is documented
-and testable. Native interactive Claude acceptance and a real-seat silent-turn
-stall remain unproved.
-
+A child shows `Stalled` in the session list, inspect output and chat after
+600 seconds of observed silence on one admitted, unfinished turn. Each sample
+requires a fresh pane capture and a caught-up transcript reader for the same
+session generation. A gap over 120 seconds or a daemon restart starts a new
+observation interval. Output clears the status. Background work, approval
+prompts and ambiguous turn history suspend stall detection.
 
 ### Interrupted spawn adoption
 

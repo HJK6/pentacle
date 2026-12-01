@@ -349,8 +349,7 @@ function paintWorking() {
   const now = Date.now();
   brand.classList.toggle('assistant-working', !!working(a));
   const tick = (s, draw) => {
-    const stalled = s?.turn_status === 'stalled';
-    draw(working(s) || stalled, clock.elapsed(s, draftFor(s), s ? store.getTurnState?.(s.stream_id) : undefined,
+    draw(working(s), clock.elapsed(s, draftFor(s), s ? store.getTurnState?.(s.stream_id) : undefined,
       s ? store.getWorkingElapsedMs?.(s.stream_id, now) : null, now), s?.turn_status);
   };
   // Only times on screen are counted; a row out of view is cleared, and brought up to date when it returns.

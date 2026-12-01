@@ -2478,13 +2478,9 @@ class SpawnCtl:
             if full_brief and not str(msg.get("command") or "").strip()
             else ""
         )
-        restore_generation = assistant_restore.service_session_generation(msg)
-        codex_resume_generation = self._codex_resume_generations.get(asyncio.current_task())
-        launch_generation = codex_resume_generation or restore_generation or uuid.uuid4().hex
         launch_msg = {
             **msg,
             "visibility": effective_visibility,
-            "_session_generation": launch_generation,
             **({"_native_initial_prompt_path": native_prompt_path} if native_prompt_path else {}),
             **({"_resume_jsonl_path": resume_jsonl_path} if resume_jsonl_path else {}),
             **({"_resume_cwd": resume_cwd} if resume_cwd else {}),
@@ -2629,7 +2625,10 @@ class SpawnCtl:
         # (the live-row VANISH class: a stray close landing on a live successor).
         # The daemon's own assistant restore names the generation of the seat
         # it resumes, so it can later recognise that exact seat as its own.
-        open_flds["session_generation"] = launch_generation
+        restore_generation = assistant_restore.service_session_generation(msg)
+        if restore_generation:
+            open_flds["session_generation"] = restore_generation
+        open_flds.setdefault("session_generation", uuid.uuid4().hex)
         open_flds.setdefault("bootstrap_state", "starting")
         spawn_generation = str(open_flds["session_generation"])
         created: list[bool] = [False]

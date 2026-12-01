@@ -1622,7 +1622,6 @@ class Comms:
                 tmux, name, body, provider, bool(msg.get("urgent")), target,
                 durable_proof=msg.get("_durable_notice_proof") is True or advisor_rule,
                 before_paste=prepare, preserve_newlines=advisor_rule, recovery_verb=recovery_verb,
-                pane_target=(str(msg.get("_notification_answer_pane_id") or "") or None),
             )
         finally: _POOL_INPUT_MESSAGE.reset(token)
         return confirmed, attempts, provider, active_draft, proof, watermark, refusal_phase
@@ -1635,32 +1634,6 @@ class Comms:
             raise VerbError("answer_proof_unavailable", "cannot establish a pre-input USER watermark")
         tell_id = str(msg["tell_id"])
         target = str(route["final_target"])
-        expected_pane_pid = str(msg.get("_notification_answer_pane_pid") or "")
-        expected_pane_id = str(msg.get("_notification_answer_pane_id") or "")
-        if msg.get("_notification_answer_pane_mismatch") is True:
-            raise VerbError("silent_turn_parent_changed", "original parent pane changed before notice input")
-        if expected_pane_pid:
-            host, name = self.sessions.split(target)
-            durable = await self.store.fetch_session(host, name)
-            current = self.sessions.get(target) or {}
-            if (durable is None or durable.get("status") != "open"
-                    or durable.get("session_generation") != msg["_notification_answer_generation"]
-                    or current.get("session_generation") != msg["_notification_answer_generation"]
-                    or str(current.get("pane_pid") or "") != expected_pane_pid
-                    or current.get("pane_status") != "pane_alive"
-                    or current.get("online") is False):
-                raise VerbError("silent_turn_parent_changed", "original parent pane changed before notice input")
-            if not (expected_pane_id.startswith("%") and expected_pane_id[1:].isascii()
-                    and expected_pane_id[1:].isdigit()):
-                raise VerbError("silent_turn_parent_changed", "original parent pane identity is unproven")
-            tmux = self.hosts.tmux_for(host) if self.hosts is not None else self.spawnctl.tmux
-            identity = await tmux.pane_identity(
-                name, expected_pid=expected_pane_pid, expected_pane_id=expected_pane_id,
-            )
-            if (identity is None or identity.get("session_name") != name
-                    or str(identity.get("pane_pid") or "") != expected_pane_pid
-                    or identity.get("pane_id") != expected_pane_id):
-                raise VerbError("silent_turn_parent_changed", "original parent pane changed before notice input")
         if self.capacity_retry is not None and msg.get("_capacity_retry_token") is self.capacity_retry.token:
             await self.capacity_retry.before_input(msg, route, watermark)
         if target != str(route["original_target"]):
@@ -1687,7 +1660,7 @@ class Comms:
     async def _inject_body(
         self, tmux: Any, name: str, body: str, provider: str, urgent: bool, stream_id: str,
         *, durable_proof: bool = False, before_paste: Any = None, preserve_newlines: bool = False,
-        recovery_verb: str | None = None, pane_target: str | None = None,
+            recovery_verb: str | None = None,
     ) -> tuple[bool, int, bool, EventProof, EventWatermark, str | None]:
         """Paste once; the paste's own Enter is the only submission."""
         # B6: `urgent` is SENDER-chosen — one Escape, then the message. The
@@ -1721,11 +1694,9 @@ class Comms:
                 if preserve_newlines:
                     if urgent:
                         await tmux.run("send-keys", "-t", f"={name}:", "Escape")
-                    kwargs = {"pane_target": pane_target} if pane_target else {}
-                    await tmux.paste(name, body, preserve_newlines=True, on_enter=on_enter, **kwargs)
+                    await tmux.paste(name, body, preserve_newlines=True, on_enter=on_enter)
                 else:
-                    kwargs = {"pane_target": pane_target} if pane_target else {}
-                    await tmux.paste(name, body, on_enter=on_enter, **kwargs)
+                    await tmux.paste(name, body, on_enter=on_enter)
 
             confirmed, _pasted, _queued = await self._transcript_submit(
                 stream_id, body, started, paste,
@@ -1742,11 +1713,9 @@ class Comms:
             if preserve_newlines:
                 if urgent:
                     await tmux.run("send-keys", "-t", f"={name}:", "Escape")
-                kwargs = {"pane_target": pane_target} if pane_target else {}
-                await tmux.paste(name, body, preserve_newlines=True, **kwargs)
+                await tmux.paste(name, body, preserve_newlines=True)
             else:
-                kwargs = {"pane_target": pane_target} if pane_target else {}
-                await tmux.paste(name, body, **kwargs)
+                await tmux.paste(name, body)
         if not proof_provider:
             confirmed = await self.spawnctl._await_marker(
                 name, receipt_needle(body), RECEIPT_TIMEOUT_S, since=before, tmux=tmux,

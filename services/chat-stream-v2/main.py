@@ -698,8 +698,6 @@ async def run(args: argparse.Namespace) -> int:
         comms,
         config=OutboundNoticeConfig.from_env(),
     )
-    from silent_turn import register_stall_notice
-    register_stall_notice(outbound, sessions)
     binds = list(args.bind) or [args.host]
     server = assemble_server(
         host=binds[0], port=args.port, store=store, sessions=sessions,
@@ -1084,7 +1082,7 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_remote_presence:
         presence = RemotePresence(
             sessions, hosts, config=presence_config, broadcast=server.broadcast,
-            inventory_emitter=inventory_emitter, outbound=outbound,
+            inventory_emitter=inventory_emitter,
         )
         server.working_state_trackers.append(presence.tracker)
     # Host and session liveness share one projection: every breaker flip emits
@@ -1433,6 +1431,8 @@ async def run(args: argparse.Namespace) -> int:
                         inventory_emitter=inventory_emitter,
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
+        if presence is not None:
+            presence.ingest = ingest
         attach_ingest_reactions(ingest)
         # S2 PR 2: send and tell proof waiters read the queue map, hint the
         # ingest task and wake on its commit signal.

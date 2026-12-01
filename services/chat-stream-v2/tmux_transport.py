@@ -385,10 +385,7 @@ class Tmux:
         rc, out = await self.run("list-panes", "-t", _target(name), "-F", "#{pane_pid}")
         return out.strip().splitlines()[0] if rc == 0 and out.strip() else ""
 
-    async def pane_identity(
-        self, name: str, *, expected_pid: str | None = None,
-        expected_pane_id: str | None = None,
-    ) -> dict[str, str] | None:
+    async def pane_identity(self, name: str) -> dict[str, str] | None:
         """Read the pane binding used for process-instance reaping proofs."""
         rc, out = await self.run(
             "list-panes", "-t", _target(name),
@@ -398,19 +395,10 @@ class Tmux:
         if not records or any(
             len(fields) != 5 or not all(fields) or fields[4] != name
             or not fields[0].isascii() or not fields[0].isdigit() or int(fields[0]) <= 0
-            or not fields[1].startswith("%") or not fields[1][1:].isascii() or not fields[1][1:].isdigit()
             for fields in records
         ):
             return None
-        matches = [fields for fields in records
-                   if (expected_pid is None or fields[0] == str(expected_pid))
-                   and (expected_pane_id is None or fields[1] == str(expected_pane_id))]
-        if expected_pid is not None or expected_pane_id is not None:
-            if len(matches) != 1:
-                return None
-            fields = matches[0]
-        else:
-            fields = records[0]
+        fields = records[0]
         return {
             "pane_pid": fields[0], "pane_id": fields[1], "tty": fields[2],
             "tmux_socket": fields[3], "session_name": fields[4],
@@ -457,9 +445,9 @@ class Tmux:
         """Kill one already-resolved tmux pane, never a reused session name."""
         await self.run("kill-pane", "-t", pane_id)
 
-    async def _cancel_copy_mode(self, name: str, *, pane_target: str | None = None) -> bool:
+    async def _cancel_copy_mode(self, name: str) -> bool:
         """Leave tmux copy-mode before a write can be consumed as a mode key."""
-        target = pane_target or _target(name)
+        target = _target(name)
         rc, out = await self.run(
             "display-message", "-p", "-t", target, "#{pane_in_mode} #{pane_mode}",
         )
@@ -483,10 +471,10 @@ class Tmux:
         log.warning("pane_mode_cancelled stream=%s mode=%s", name, mode)
         return False
 
-    async def input_mode_clear(self, name: str, *, pane_target: str | None = None) -> bool:
+    async def input_mode_clear(self, name: str) -> bool:
         """Fail closed when the pane is in a tmux mode or cannot be inspected."""
         rc, out = await self.run(
-            "display-message", "-p", "-t", pane_target or _target(name), "#{pane_in_mode} #{pane_mode}",
+            "display-message", "-p", "-t", _target(name), "#{pane_in_mode} #{pane_mode}",
         )
         return rc == 0 and out.strip().split(maxsplit=1)[:1] == ["0"]
 
@@ -496,8 +484,7 @@ class Tmux:
 
     async def paste(self, name: str, text: str, *, reject_mode: bool = False,
                     preserve_newlines: bool = False,
-                    on_enter: Callable[[float], None] | None = None,
-                    pane_target: str | None = None) -> str | None:
+                    on_enter: Callable[[float], None] | None = None) -> str | None:
         """Human-equivalent injection (ledger req 1): ONE atomic bracketed
         paste of the whole message, then Enter.
         No chunking or stray control sequences. tmux 3.4 does not treat `-` as a
@@ -505,19 +492,15 @@ class Tmux:
         remote file and load that path instead. If supplied, `on_enter` receives
         the monotonic timestamp of successful Enter before paste-file cleanup."""
         assert_injectable(text)  # the one chokepoint every injection passes
-        if pane_target is not None and not (
-            pane_target.startswith("%") and pane_target[1:].isascii() and pane_target[1:].isdigit()
-        ):
-            raise VerbError("pane_identity_invalid", "exact pane target is invalid", phase="not_started")
         if reject_mode:
-            if not await self.input_mode_clear(name, pane_target=pane_target):
+            if not await self.input_mode_clear(name):
                 raise VerbError(
                     "pane_mode_active", "pane mode blocks compaction input",
                     phase="not_started",
                 )
             pane_in_mode = False
         else:
-            pane_in_mode = await self._cancel_copy_mode(name, pane_target=pane_target)
+            pane_in_mode = await self._cancel_copy_mode(name)
         buf = f"v2-{uuid.uuid4().hex[:8]}"
         data = text.encode("utf-8")
         paste_path = _remote_paste_path() if self.ssh_target is not None else None
@@ -534,8 +517,7 @@ class Tmux:
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "load-buffer failed", phase=phase)
             phase = "body_maybe_pasted"
-            target = pane_target or _target(name)
-            command = ("paste-buffer", "-b", buf, "-t", target, "-d", "-p")
+            command = ("paste-buffer", "-b", buf, "-t", _target(name), "-d", "-p")
             if preserve_newlines:
                 command += ("-r",)
             rc, out = await self.run(*command)
@@ -545,7 +527,7 @@ class Tmux:
             # that a provider TUI finished folding the bracketed paste into its
             # composer. Give that transition one normal poll tick before Enter.
             await asyncio.sleep(POLL_INTERVAL_S)
-            if reject_mode and not await self.input_mode_clear(name, pane_target=pane_target):
+            if reject_mode and not await self.input_mode_clear(name):
                 # The body may already be in the composer. Do not cancel tmux
                 # mode or send Enter; the caller must retain pending_input.
                 raise VerbError(
@@ -553,7 +535,7 @@ class Tmux:
                     phase=phase,
                 )
             phase = "enter_failed"
-            rc, out = await self.run("send-keys", "-t", target, "Enter")
+            rc, out = await self.run("send-keys", "-t", _target(name), "Enter")
             if rc != 0:
                 raise VerbError("paste_failed", out.strip() or "send-keys Enter failed", phase=phase)
             if on_enter is not None:
