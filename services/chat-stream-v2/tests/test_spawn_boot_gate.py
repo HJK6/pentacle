@@ -13,10 +13,17 @@ non-negotiable).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from pathlib import Path
+
+import pytest
 
 from server import Server  # noqa: E402
 from main import assemble_server
+from store import STREAM_TOKEN_HASH_VERSION
+from test_agent_requested_compact import LocalPeer
+from test_send_semantics import FakeTmux, HOST, NAME, _new_comms, _open
 
 
 class StubSpawn:
@@ -84,3 +91,75 @@ def test_await_spawn_waits_for_the_gate() -> None:
         assert frames[0]["type"] == "await_spawn.ok"
 
     asyncio.run(_go())
+
+
+@pytest.mark.parametrize("invalidation", ["none", "generation", "socket"])
+def test_authenticated_await_spawn_does_not_block_send(tmp_path, monkeypatch, invalidation):
+    async def run():
+        transport = FakeTmux()
+        comms, store, sessions = _new_comms(transport, tmp_path)
+        target = f"{HOST}:{NAME}"
+        sender = f"{HOST}:v2-sender"
+        token = "synthetic-await-spawn-sender-token"
+        peer = LocalPeer()
+        try:
+            await _open(comms, sessions)
+            original = await sessions.open(HOST, "v2-sender", provider="codex")
+            assert await store.grant_stream_token(
+                HOST, "v2-sender", hashlib.sha256(token.encode()).hexdigest(), STREAM_TOKEN_HASH_VERSION
+            ) == "ok"
+            assert await store.set_spawn_outcome(HOST, NAME, "delivered", request_id="previous-spawn",
+                                                 delivery_evidence="confirmed")
+            server = assemble_server(store=store, sessions=sessions, spawnctl=comms.spawnctl, comms=comms)
+            lookup_started, release_lookup = asyncio.Event(), asyncio.Event()
+            lookup = store.get_spawn_outcome_by_request_id
+
+            async def held_lookup(request_id):
+                outcome = await lookup(request_id)
+                lookup_started.set()
+                await release_lookup.wait()
+                return outcome
+
+            monkeypatch.setattr(store, "get_spawn_outcome_by_request_id", held_lookup)
+
+            async def rpc(verb, request_id, **fields):
+                [reply] = await server._dispatch(json.dumps({
+                    "type": verb, "request_id": request_id, "from_stream_id": sender,
+                    "stream_token": token, **fields,
+                }), websocket=peer)
+                return reply
+
+            parked = asyncio.create_task(rpc("await_spawn", "await-one", spawn_request_id="previous-spawn"))
+            try:
+                await asyncio.wait_for(lookup_started.wait(), 2)
+                send = {"stream_id": target, "text": "ordinary peer input"}
+                first = await asyncio.wait_for(rpc("send", "same-send", **send), 2)
+                assert first["type"] == "send.result" and first["submission_confirmed"] is True
+                assert first["to_stream_id"] == target
+                replay = await asyncio.wait_for(rpc("send", "same-send", **send), 2)
+                assert replay["coalesced"] is True
+                assert transport.pastes == [f"[from {sender}] [send:same-send]\nordinary peer input"]
+                assert not parked.done()
+
+                if invalidation == "generation":
+                    reopened = await sessions.open(HOST, "v2-sender", provider="codex")
+                    assert reopened["session_generation"] != original["session_generation"]
+                elif invalidation == "socket":
+                    rejected = await rpc("hello", "reject-socket", auth_v2={})
+                    assert rejected["error_code"] == "operator_auth_invalid"
+            finally:
+                release_lookup.set()
+                result = await asyncio.wait_for(parked, 2)
+
+            assert result["request_id"] == "await-one"
+            if invalidation == "none":
+                assert result["type"] == "await_spawn.ok" and result["state"] == "ready"
+                assert result["stream_id"] == target and result["delivery_evidence"] == "confirmed"
+            else:
+                expected = "actor_generation_changed" if invalidation == "generation" else "authentication_required"
+                assert result["type"] == "await_spawn.error" and result["error_code"] == expected
+                assert {"state", "stream_id", "session", "delivery_evidence"}.isdisjoint(result)
+        finally:
+            store.stop()
+
+    asyncio.run(run())
