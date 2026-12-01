@@ -972,58 +972,6 @@ print(json.dumps(dict(profile,identity=provider_cli_artifact.code_identity(),pyt
             atomic_bytes(receipt["preimages"]["plist"]["path"], Path(receipt["post_plist"]["path"]).read_bytes(),
                          mode=receipt["preimages"]["plist"]["mode"])
 
-    def validate_recovery(self, receipt, journal):
-        self.validate_common(receipt, forward=False)
-        if self.d._dirty_entries(self.repo, self.runner):
-            raise Invalid("unrelated release source changes block recovery")
-        now = self.current(receipt)
-        if journal["phase"] == "committed":
-            if now != journal.get("postimage"):
-                raise Invalid("post-commit drift/stale receipt; prepare a new coordinated transaction")
-        elif now["sha"] not in {receipt["intent"]["prior_sha"], receipt["intent"]["target_sha"]}:
-            raise Invalid("unrelated source blocks recovery")
-        for key, value in now["files"].items():
-            allowed = {receipt["preimages"][key]["sha256"]}
-            if key == "policy": allowed.add(receipt["post_policy"]["sha256"])
-            if key == "plist": allowed.add(receipt["post_plist"]["sha256"])
-            if key == 'schedule' and 'post_schedule' in receipt:
-                allowed.add(receipt['post_schedule']['sha256'])
-            if key == "stamp":
-                # Our activation stamp is the only additional admitted stamp.
-                stamp = self.d._read_stamp(self.repo, self.service)
-                if stamp.get("coordinated_receipt") == receipt["receipt_path"] and stamp.get("receipt_sha256") == receipt["receipt_sha256"]:
-                    allowed.add(value)
-            if value not in allowed:
-                raise Invalid("unrelated policy/plist/schedule/stamp drift blocks recovery")
-        auth = self.recovery_authorization
-        if "prior_scope" in receipt:
-            expected = self.check_first_qualification_authorization()["expected_live"]
-            state = self.d._launchd_state(self.service.launchd_label, self.runner)
-            if (not state.answered or state.pid != expected["pid"] or now["sha"] != expected["sha"]
-                    or (state.pid is not None and self.live_identity(now["sha"]) != expected)):
-                raise Invalid("first qualification recovery process differs from FD approval")
-            hold, admission = self.qualification_admission(receipt)
-            if ([hold, admission] not in (receipt["qualification_admission_before"], [None, None])
-                    and not (first_qualification.owned_hold(hold, admission)
-                             and admission["seal"] == receipt["receipt_sha256"])):
-                raise Invalid("unrelated bootstrap host admission state blocks recovery")
-            prior = receipt["source"]["prior"]
-            for helper in prior["helpers"].values():
-                if self.helper_proof(helper, receipt["accounts"], prior["code_identity"], prior["manifest"], prior["sha"]) != helper["proof"]:
-                    raise Invalid("staged prior helper proof drift before recovery")
-        if auth is not None:
-            live = auth["expected_live"]
-            state = self.d._launchd_state(self.service.launchd_label, self.runner)
-            if (not state.answered or state.pid != live["pid"] or now["sha"] != live["sha"]
-                    or self.d._process_start(state.pid, self.runner) != live["birth"]):
-                raise Invalid("expected live daemon identity drift")
-        if auth is not None or "prior_scope" in receipt:
-            # Reproduce the sealed prior proofs before any recovery stop.
-            prior = receipt["source"]["prior"]
-            for helper in prior["original_helpers"].values():
-                if self.helper_proof(helper, receipt["accounts"], prior["code_identity"], prior["manifest"], prior["sha"], verify_release=False) != helper["proof"]:
-                    raise Invalid("original helper proof drift before stop")
-
     def validate_restored(self, receipt, journal):
         self.validate_common(receipt, forward=False)
         if self.current(receipt) != journal.get("restored"):
