@@ -4369,8 +4369,9 @@ class Server:
                 "role_source": role_source_for(session, (stored or {}).get("role_source")),
             }
         close_audit = await self.store.latest_close_audit(stream_id)
+        include_provenance = msg.get("include_usage_provenance") is True
         usage_provenance = None
-        if hasattr(self.store, "usage_provenance_summary"):
+        if include_provenance and hasattr(self.store, "usage_provenance_summary"):
             try:
                 usage_provenance = await self.store.usage_provenance_summary(
                     stream_id, str(session.get("session_generation") or ""),
@@ -4390,7 +4391,7 @@ class Server:
                 self.authority_restore and self.assistant_composite and
                 stream_id == self.assistant_composite.config.direct_primary_stream_id) else None,
             "deferred_reap": await self.store.get_deferred_reap(stream_id),
-            "usage_provenance": usage_provenance,
+            **({"usage_provenance": usage_provenance} if include_provenance else {}),
             **({"assistant_guidelines": await self.guidelines.inspect(stream_id)}
                if getattr(getattr(self, "guidelines", None), "enabled", False) else {}),
         }

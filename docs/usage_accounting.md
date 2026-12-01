@@ -338,7 +338,7 @@ version-1 file once, so responses replay and proof rows insert. The ledger host'
 ingest and backfill call the sink in process and always send version 2.
 
 Records whose transcript is gone stay without provenance; nothing is filled
-from the current login. `agent-orch inspect <stream> --json` returns
+from the current login. `agent-orch inspect <stream> --usage-provenance --json` returns
 `usage_provenance`: `account_id`, `account_source`, `conflict`,
 `provenance_coverage` (`records`, `with_provenance`: a Claude record with a
 provenance row, a Codex cumulative record whose session has a response row) and

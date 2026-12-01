@@ -229,7 +229,11 @@ async def test_usage_inspect_reads_without_writer(daemon_db, monkeypatch, paired
         return result
 
     monkeypatch.setattr(daemon_db, "usage_provenance_summary", inspect_usage)
-    reply = await server._on_inspect_stream({"stream_id": sid, "event_tail": 0})
+    request = {"stream_id": sid, "event_tail": 0}
+    default = await server._on_inspect_stream(request)
+    assert visits == []
+    assert "usage_provenance" not in default
+    reply = await server._on_inspect_stream({**request, "include_usage_provenance": True})
     assert reply["usage_provenance"] == expected
     assert visits == (["read_history"] if paired else ["read_feature"])
 
@@ -329,7 +333,8 @@ async def test_inspect_remains_available_on_usage_reader_failure(db, monkeypatch
         raise FeatureReadTimeout("fixture deadline")
 
     monkeypatch.setattr(db, "read_history" if paired else "read_feature", failed_summary)
-    reply = await server._on_inspect_stream({"stream_id": child["stream_id"], "event_tail": 0})
+    reply = await server._on_inspect_stream(
+        {"stream_id": child["stream_id"], "event_tail": 0, "include_usage_provenance": True})
     assert reply["type"] == "inspect_stream.ok"
     assert reply["usage_provenance"] is None
 
