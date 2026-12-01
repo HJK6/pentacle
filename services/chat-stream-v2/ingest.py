@@ -425,6 +425,11 @@ async def append_ingested_event(
                 on_incomplete("lifecycle_refused")
             return None
         seq, fate = sequences[0], mirror_fates_for(fates, sequences)[0]
+    local_claude = (seq is not None and lifecycle is not None and sessions is not None
+                    and corrected.get("provider") == "claude"
+                    and (corrected.get("raw") or {}).get("transport") == "claude-jsonl")
+    if local_claude and corrected.get("kind") == "USER":
+        sessions.observe_working_input(stream_id, lifecycle["generation"], corrected)
     if seq is not None and proof_wake is not None:
         # The commit returned: wake proof waiters before projection can fail.
         proof_wake.signal(stream_id)
@@ -448,6 +453,8 @@ async def append_ingested_event(
                     expected_generation=lifecycle["generation"] if lifecycle else None,
                 )
             await broadcast({"type": "chat.event", "event": projected[0]})
+            if local_claude and corrected.get("kind") != "USER":
+                sessions.observe_published_reply(stream_id, lifecycle["generation"], projected[0])
             await broadcast_assistant_mirror(store, broadcast, seq, sessions=sessions, fate=fate)
         except Exception:
             await report_broadcast_failure(broadcast, [{**corrected, "daemon_seq": seq}], "ingest", store, [fate])
