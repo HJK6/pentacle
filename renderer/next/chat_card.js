@@ -31,16 +31,18 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   const model = node('div', 'next-chat-model', heading);
   model.hidden = true;
   title.onclick = () => onSwitch(key);
+  const copyButton = button('Copy chat ID', icons.copy, 'icon-button next-chat-copy-id');
   const statusButton = button('Status', icons.status, 'icon-button');
   const terminalButton = button('Terminal', icons.terminal, 'icon-button');
   const renameButton = button('Rename', icons.rename, 'icon-button');
   const deleteButton = button('Delete', icons.trash, 'icon-button');
   const fullButton = button('Full screen', icons.full, 'icon-button fullscreen');
   const closeButton = button('Close', icons.close, 'icon-button');
+  head.prepend(copyButton);
   head.append(statusButton, terminalButton, renameButton, deleteButton, fullButton, closeButton);
   // Rename and Delete follow the chat list: Enter or blur saves, Escape cancels,
   // and Delete asks in place before closing the session.
-  const controls = [statusButton, terminalButton, renameButton, deleteButton, fullButton, closeButton];
+  const controls = [copyButton, statusButton, terminalButton, renameButton, deleteButton, fullButton, closeButton];
   let editing = null, asking = null, wasSolo = false, wasCovered = false;
 
   const body = node('div', 'thread', card);
@@ -227,6 +229,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   function renderMode() {
     const form = mode === 'new';
     const edit = editable();
+    copyButton.hidden = form || !selected;
     terminalButton.hidden = form;
     fullButton.hidden = closeButton.hidden = false;
     renameButton.hidden = deleteButton.hidden = !edit;
@@ -349,6 +352,21 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   statusButton.onclick = () => setMode('status');
   terminalButton.onclick = () => setMode('terminal');
   renameButton.onclick = startRename;
+  // Copies the full host:session id for pasting to another agent, and says so briefly.
+  let copiedTimer = 0;
+  copyButton.onclick = async () => {
+    const id = selected;
+    if (!id || id === NEW_CHAT) return;
+    let note = 'Copied';
+    try { await cc.writeClipboard(id); } catch { note = 'Copy failed'; }
+    env.clearTimeout(copiedTimer);
+    copyButton.textContent = note;
+    copyButton.classList.add('is-copied');
+    copiedTimer = env.setTimeout(() => {
+      copyButton.innerHTML = icons.copy;
+      copyButton.classList.remove('is-copied');
+    }, 1200);
+  };
   deleteButton.onclick = startDelete;
   // Escape answers an open Delete question before the page uses it (for example to leave full screen).
   card.addEventListener('keydown', event => {

@@ -634,7 +634,7 @@ test('an open chat renames and deletes from its header with the list rules and c
   const head = pane => s.$(`[data-pane=${pane}] .card-head`);
   const key = (el, key) => el.dispatchEvent(new s.window.KeyboardEvent('keydown',{key,bubbles:true}));
   const labels = pane => [...head(pane).querySelectorAll(':scope > button:not([hidden])')].map(b => b.getAttribute('aria-label'));
-  assert.deepEqual(labels('chat'), ['Status', 'Terminal', 'Rename', 'Delete', 'Full screen', 'Close'], 'Rename and Delete sit beside status, terminal, full screen and close');
+  assert.deepEqual(labels('chat'), ['Copy chat ID', 'Status', 'Terminal', 'Rename', 'Delete', 'Full screen', 'Close'], 'Rename and Delete sit beside status, terminal, full screen and close');
   const startRename = () => { head('chat').querySelector('[aria-label=Rename]').click(); return head('chat').querySelector('.next-chat-edit'); };
   let input = startRename();
   assert.equal(input.value, 'a'); assert.equal(s.window.document.activeElement, input);
@@ -653,7 +653,7 @@ test('an open chat renames and deletes from its header with the list rules and c
   head('chat').querySelector('.next-chat-cancel').click();
   assert.equal(s.calls.filter(c => c[0] === 'close').length, 0, 'Cancel closes nothing');
   assert.equal(head('chat').querySelector('.next-chat-question'), null);
-  assert.deepEqual(labels('chat'), ['Status', 'Terminal', 'Rename', 'Delete', 'Full screen', 'Close'], 'Cancel restores every header control');
+  assert.deepEqual(labels('chat'), ['Copy chat ID', 'Status', 'Terminal', 'Rename', 'Delete', 'Full screen', 'Close'], 'Cancel restores every header control');
   assert.equal(s.window.document.activeElement, head('chat').querySelector('[aria-label=Delete]'), 'Cancel returns focus to Delete');
   head('chat').querySelector('[aria-label=Delete]').click();
   head('chat').querySelector('.next-chat-confirm').click(); await flush();
@@ -759,6 +759,40 @@ test('a card that switches to the new-chat form hides Rename and Delete', async 
   s.$('[data-pane=chat] .next-chat-title').click(); s.$('.popover .next-chat-new').click();
   assert.ok(s.$('[data-pane=chat] .new-chat-host') && !s.$('[data-pane=chat] .new-chat-host').hidden, 'the same card shows the new-chat form');
   assert.ok(!shown('Rename') && !shown('Delete'), 'the new-chat form offers neither');
+});
+
+test('each open chat header copies that chat\'s stream id and says Copied', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a'); s.choose('b');
+  const copied = [];
+  s.window.cc.writeClipboard = async text => { copied.push(text); };
+  const control = pane => s.$(`[data-pane=${pane}] .card-head .next-chat-copy-id`);
+  assert.equal(control('chat').getAttribute('aria-label'), 'Copy chat ID');
+  assert.equal(control('chat').previousElementSibling, null, 'the control leads the header, left of the title');
+  control('chat').click(); control('chat2').click();
+  await flush();
+  assert.deepEqual(copied, ['fixture:a', 'fixture:b'], 'each header copies its own full host:session id');
+  assert.equal(control('chat').textContent, 'Copied');
+  assert.ok(control('chat').classList.contains('is-copied'));
+  await new Promise(resolve => setTimeout(resolve, 1300));
+  assert.equal(control('chat').textContent, '', 'the feedback is brief and the icon returns');
+  assert.ok(control('chat').querySelector('svg'));
+  s.window.cc.writeClipboard = async () => { throw new Error('denied'); };
+  control('chat').click(); await flush();
+  assert.equal(control('chat').textContent, 'Copy failed', 'a refused write is reported, not shown as Copied');
+});
+
+test('the copy control stays off the new-chat form and returns after a cancelled Delete', async t => {
+  const s = openShell(t);
+  await flush(); s.choose('a');
+  const control = () => s.$('[data-pane=chat] .card-head .next-chat-copy-id');
+  assert.equal(control().hidden, false);
+  s.$('[data-pane=chat] .card-head [aria-label=Delete]').click();
+  assert.equal(control().hidden, true, 'a Delete question replaces the controls');
+  s.$('[data-pane=chat] .next-chat-cancel').click();
+  assert.equal(control().hidden, false, 'Cancel restores it');
+  s.$('[data-pane=chat] .next-chat-title').click(); s.$('.popover .next-chat-new').click();
+  assert.equal(control().hidden, true, 'the new-chat form has no id to copy');
 });
 
 test('a Delete question does not outlive full screen or coverage, and Escape answers it', async t => {

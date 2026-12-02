@@ -398,6 +398,7 @@ html[data-rail] .next-app>.popover.chat-switch{right:auto;bottom:auto;left:var(-
 .card-head .next-chat-cancel,.card-head .next-chat-confirm{padding:5px 9px;border-radius:9px;color:var(--dim)}
 .card-head .next-chat-cancel:hover,.card-head .next-chat-confirm:hover{background:var(--hover);color:var(--text)}
 .card-head .next-chat-confirm{color:var(--accent)}
+.card-head .next-chat-copy-id.is-copied{width:auto;padding:0 8px;font-size:12px;white-space:nowrap;color:var(--accent)}
 .rail-button.chats-button[data-count]::after{background:var(--accent)}
 .rail-button.update-button{color:var(--accent)}
 .brand.assistant-unread::after{content:'';position:absolute;top:2px;right:2px;width:9px;height:9px;margin:0}
