@@ -4395,18 +4395,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         actor, request = ((attribution or {}).get(key) for key in ("closed_by", "request_id"))
         if not actor or not request:
             return None
+        audit = await self.latest_close_audit(stream_id, replay_key=(actor, request))
+        return json.loads(audit["result_json"]) if audit else None
 
-        def read(conn):
-            row = conn.execute("SELECT result_json FROM v2_close_audit WHERE stream_id=? AND closed_by=? "
-                               "AND request_id=? AND result_json IS NOT NULL ORDER BY created_at,rowid LIMIT 1",
-                               (stream_id, actor, request)).fetchone()
-            return json.loads(row[0]) if row else None
-
-        return await self.submit(read)
-
-    async def latest_close_audit(self, stream_id: str) -> dict[str, Any] | None:
-        """The most recent close-attribution row for a stream, or None."""
+    async def latest_close_audit(
+        self, stream_id: str, *, replay_key: tuple[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Latest close attribution, or the first successful audit for a replay key."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            if replay_key is not None:
+                row = conn.execute("SELECT result_json FROM v2_close_audit WHERE stream_id=? AND closed_by=? "
+                                   "AND request_id=? AND result_json IS NOT NULL ORDER BY created_at,rowid LIMIT 1",
+                                   (stream_id, *replay_key)).fetchone()
+                return {"result_json": row[0]} if row else None
             row = conn.execute(
                 f"SELECT {_CLOSE_AUDIT_COLUMNS} FROM v2_close_audit "
                 "WHERE stream_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",

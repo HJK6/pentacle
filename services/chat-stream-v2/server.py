@@ -6558,15 +6558,17 @@ class Server:
 
     async def _manager_audit(self, action: str, msg: dict[str, Any], auth: dict[str, Any],
                              target: str, generation: str | None, *, result: str,
-                             refusal_code: str | None = None, actor_kind: str | None = None) -> None:
+                             refusal_code: str | None = None, actor_kind: str | None = None,
+                             require_managed: bool = False) -> str | None:
         """Audit a lifecycle action under the policy revision current at write time.
 
         Only the server-verified seat identity is recorded, never wire claims.
         """
         actor_kind = actor_kind or self.sessions.assistant.manager_kind
         revision = (await self.store.lifecycle_authority_current())["revision"]
-        await lifecycle_authority.append_audit(
+        return await lifecycle_authority.append_audit(
             self.store,
+            require_managed=require_managed,
             action=f"manager_{action}", actor_kind=actor_kind,
             actor_identity=str(auth.get("stream_id") or "") or None,
             actor_generation=auth.get("session_generation"), target_stream_id=target,
@@ -6603,12 +6605,6 @@ class Server:
             code = await self.sessions.assistant.manager_fences(
                 target, generation, msg, children=children, pending_spawns=pending,
                 allow_unavailable=action == "close")
-            if code is None and desk_close:
-                from work_attendance import managed_seat_conn
-
-                if not await self.store.submit(lambda conn: managed_seat_conn(
-                        conn, sid, generation, auth["stream_id"])):
-                    code = "close_not_managed"
         if code is not None:
             await self._manager_audit(action, msg, auth, sid, generation, result="refused", refusal_code=code)
             raise VerbError(code, f"manager {action} refused: {code}")
@@ -6620,13 +6616,17 @@ class Server:
         await self._manager_lifecycle_fences("close", msg, host, name, row, auth, expected_generation)
         if (row or {}).get("status") == "closed":
             return
-        if busy_override and (row or {}).get("parent_stream_id") != auth.get("stream_id"):
-            await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation,
-                                      result="refused", refusal_code="close_unauthorized")
-            raise VerbError("close_unauthorized", "FD busy override requires its own child")
+        code = "close_unauthorized" if busy_override and row.get("parent_stream_id") != auth.get("stream_id") else None
         # Durable attribution precedes the effect: an audit failure refuses the close.
-        await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation, result="admitted")
-        if self.sessions.assistant.front_desk_mode and (row or {}).get("status") == "open":
+        desk_close = self.sessions.assistant.front_desk_mode
+        code = await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation,
+                                         result="refused" if code else "admitted", refusal_code=code,
+                                         require_managed=desk_close)
+        if code == "close_unauthorized":
+            raise VerbError(code, "FD busy override requires its own child")
+        if code:
+            raise VerbError(code, f"manager close refused: {code}")
+        if desk_close:
             await self.store.front_desk_disposition_custody(f"{host}:{name}", expected_generation)
 
     async def _on_assistant_lifecycle(self, msg: dict[str, Any]) -> dict[str, Any]:

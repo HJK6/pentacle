@@ -103,7 +103,9 @@ def test_close_succeeds_after_explicit_child_disposition(disposition):
                     auth_context={"token_verified": True, "stream_id": SOURCE})
             first = await server._on_close(close_message())
             second = await server._on_close(close_message())
-            assert first["type"] == "close.ok" and second["type"] == "close.already_closed"
+            assert first["type"] == "close.ok" and second == first
+            new_request = {**close_message(), "request_id": "check-closed-source"}
+            assert (await server._on_close(new_request))["type"] == "close.already_closed"
             assert tmux.killed.count("source") == 1
     asyncio.run(run())
 

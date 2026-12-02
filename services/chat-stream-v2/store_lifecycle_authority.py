@@ -238,13 +238,20 @@ def audit(conn: sqlite3.Connection, **fields: Any) -> None:
                  f"VALUES ({','.join('?' * len(cols))}, ?)", (*values, time.time()))
 
 
-async def append_audit(store: Any, **fields: Any) -> None:
-    """Commit one `audit` row on the Store writer."""
-    def _op(conn: sqlite3.Connection) -> None:
+async def append_audit(store: Any, *, require_managed: bool = False, **fields: Any) -> str | None:
+    """Commit an audit and return its refusal code, checking managed close admission on the writer."""
+    def _op(conn: sqlite3.Connection) -> str | None:
+        if require_managed:
+            from work_attendance import managed_seat_conn
+
+            if not managed_seat_conn(conn, fields["target_stream_id"], fields["target_generation"],
+                                     fields["actor_identity"]):
+                fields.update(result="refused", refusal_code="close_not_managed")
         audit(conn, **fields)
         conn.commit()
+        return fields.get("refusal_code")
 
-    await store.submit(_op)
+    return await store.submit(_op)
 
 
 def _actor(auth: dict[str, Any]) -> tuple[str, str | None, str | None]:
