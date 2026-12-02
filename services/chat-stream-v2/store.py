@@ -652,12 +652,34 @@ def _coalesced_winner(conn, row):
     from tell_proof import delivery_wire, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE
 
     winner = _send_receipt_row(row, include_rowid=True)
-    private = (winner.get("meta") or {}).get("_input_proof")
-    if (not isinstance(private, dict) or private.get("proof_state") != "proven"
-            or row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES
-            or row["reason"] in {"front_desk_held", SWEPT_REASON}):
-        return winner
     target = row["to_stream_id"]
+    if row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES:
+        return winner
+    if row["reason"] in {"front_desk_held", SWEPT_REASON}:
+        return winner
+    # Pending mirrors record the preceding winner request. Follow only older
+    # rows, then look up the binding on that physical receipt, including a
+    # binding committed after the mirror's claim. Stop on uncertain lineage.
+    for _ in range(32):
+        reason = row["reason"] or ""
+        if not reason.startswith("coalesced_replay:"):
+            break
+        row = history_query(conn,
+            "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+            "AND rowid<? ORDER BY rowid DESC LIMIT 1",
+            (target, reason.removeprefix("coalesced_replay:"), row["receipt_rowid"])).fetchone()
+        if row is None:
+            return winner
+    else:
+        return winner
+    row = history_query(conn,
+        "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+        "AND receipt_id=? ORDER BY rowid DESC LIMIT 1", (target, row["request_id"], row["receipt_id"])).fetchone()
+    if row is None or row["state"] != "accepted" or row["reason"] in {"front_desk_held", SWEPT_REASON}:
+        return winner
+    private = (_send_receipt_row(row).get("meta") or {}).get("_input_proof")
+    if not isinstance(private, dict) or private.get("proof_state") != "proven":
+        return winner
     birth, generation = _history_lifecycle_conn(conn, target, None)
     binding = receipt_proof.bound_input_proof(row, birth, generation)
     if binding is None:

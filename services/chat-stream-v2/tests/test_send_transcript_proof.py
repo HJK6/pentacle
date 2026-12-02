@@ -1206,8 +1206,24 @@ def test_codex_send_with_readable_input_and_a_residual_pass(tmp_path, busy_pass)
                                 _auth_context={"operator_authenticated": True})
                 original = await comms.send(message)
                 replied_at = time.monotonic()
+                mirror_claimed, finish_mirror = asyncio.Event(), asyncio.Event()
+                append = comms._append_send_receipt
+
+                async def delayed_mirror(plan, **kw):
+                    if kw["request_id"] == "send-early-replay":
+                        mirror_claimed.set()
+                        await finish_mirror.wait()
+                    return await append(plan, **kw)
+
+                if busy_pass:
+                    comms._append_send_receipt = delayed_mirror
+                    early = asyncio.create_task(comms.send({**message, "request_id": "send-early-replay"}))
+                    await mirror_claimed.wait()
                 release.set()
                 await consumed.wait()
+                if busy_pass:
+                    finish_mirror.set()
+                    assert not (await early)["submission_confirmed"]
                 consumed_at = time.monotonic()
                 rows = await store.submit(lambda conn: [json.loads(r[0]) for r in conn.execute(
                     "SELECT meta_json FROM v2_send_receipts WHERE request_id=?", ("send-readable",))])
