@@ -88,7 +88,7 @@ class WorkingStateTracker:
     def drop_stream(self, stream_id: str) -> bool:
         return self._streams.pop(stream_id, None) is not None
 
-    def observe(self, event: dict[str, Any], now_ms: int, *, preserve_start: bool = False) -> dict[str, Any] | None:
+    def observe(self, event: dict[str, Any], now_ms: int) -> dict[str, Any] | None:
         stream_id = str(event.get("stream_id") or "")
         if not stream_id:
             return None
@@ -106,13 +106,9 @@ class WorkingStateTracker:
             elapsed_s = parse_working_label_seconds(
                 raw.get("working_label") if isinstance(raw.get("working_label"), str) else None
             )
-            if elapsed_s is not None:
-                start = now_ms - elapsed_s * 1000
-                if preserve_start and state.turn_started_ms is not None:
-                    start = min(start, state.turn_started_ms)
-                state.turn_started_ms = start
-            elif state.turn_started_ms is None:
-                state.turn_started_ms = now_ms
+            state.turn_started_ms = now_ms - elapsed_s * 1000 if elapsed_s is not None else (
+                state.turn_started_ms if state.turn_started_ms is not None else now_ms
+            )
         else:
             state.turn_started_ms = None
         after = state.payload(now_ms)
