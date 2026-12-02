@@ -110,14 +110,25 @@ test('a successful reply for an unseen revision times out and settles all joined
   assert.equal(a.status,'failed'); assert.equal(b.status,'failed');
 });
 
-test('a waiting reply still settles if a hidden inventory update invalidates its token', async t => {
+test('a hidden inventory update settles the waiter and refreshes when the tab returns', async t => {
   t.mock.timers.enable({apis:['setTimeout']}); const doc=visibilityDocument();
-  const reads=createLaneReads({document:doc,show:async()=>reply({revision:REV_B})});
+  let calls = 0;
+  const reads = createLaneReads({ document: doc, show: async () => {
+    calls += 1;
+    return reply({ revision: REV_B });
+  } });
   reads.updateInventory(inventory(lane(REV_A))); const pending=reads.requestGoals(LANE_ID);
   let settled=false; pending.then(()=>{settled=true;}); await new Promise(resolve=>setImmediate(resolve));
   doc.set('hidden'); reads.updateInventory(inventory(lane(REV_B))); t.mock.timers.tick(5000);
   await Promise.resolve(); assert.equal(settled,true,'hidden invalidation must not strand the existing waiter');
   assert.equal((await pending).status,'failed');
+  assert.equal(calls, 1);
+  doc.set('visible');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  const state = reads.getRead(LANE_ID, 'goals');
+  assert.equal(state.status, 'held');
+  assert.equal(state.detailRevision, REV_B);
 });
 
 test('a waiting reply at an old version is not promoted by a newer inventory version', async () => {
