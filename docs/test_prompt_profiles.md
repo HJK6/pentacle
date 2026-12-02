@@ -57,13 +57,10 @@ are not zero-input probes.
 Rollback records restoration acceptance separately from model canaries not run
 by design. It does not certify inference auth/quota/availability or reply delivery,
 and never implies fresh full-fleet model acceptance. Automatic recovery preserves
-the failed forward outcome. Old receipts stay immutable under their pinned
-controller and original policy; new coordinated receipts use schema v2 and
-unsupported receipts fail closed. No new flag or model exception is required.
+the failed forward outcome.
 
 The existing immutable installer distributes and verifies matching shared
-settings, including private overlays. Coordinated transactions preserve overlay
-bytes and permissions with the other preimages and restore them on rollback.
+settings, including private overlays.
 Unrelated overlay fields remain intact. Helper settings are verified beside the
 existing artifact identity; that identity algorithm is unchanged.
 
