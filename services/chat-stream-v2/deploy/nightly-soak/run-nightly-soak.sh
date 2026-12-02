@@ -2,8 +2,9 @@
 # The existing nightly slot soaks the deployed release, never a frozen copy.
 emulate -L zsh
 setopt pipe_fail no_unset
+soak_work=''
 finish() {
-  [[ -z ${WORK-} || ${soak_rc:-0} == 70 ]] || rm -rf -- "$WORK"
+  [[ -z $soak_work || ${soak_rc:-0} == 70 ]] || rm -rf -- "$soak_work"
   [[ -n ${result-} ]] && return
   print "=== nightly-soak end $(date -u +%FT%TZ) result=BLOCKED evidence=${RUN:-unavailable}"
   [[ -n ${RUN-} && -f $RUN/evidence/receipt.json ]] &&
@@ -67,12 +68,13 @@ print(max(1, min(7200, int((end - now).total_seconds()) - 600)))
 PYBOUND
 )
 # The soak tests run from a fresh clone at the serving commit, never inside the runtime checkout.
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/nightly-soak.XXXXXXXX") || exit 70
+allocated=$(mktemp -d "${TMPDIR:-/tmp}/nightly-soak.XXXXXXXX") || exit 70
+soak_work=$allocated
 trap 'exit 130' INT; trap 'exit 143' TERM
 SERVING=$(git -C "$CHECKOUT" rev-parse HEAD) || exit 70
-git clone --quiet "$(git -C "$CHECKOUT" remote get-url origin)" "$WORK/checkout" &&
-  git -C "$WORK/checkout" checkout --quiet --detach "$SERVING" || exit 70
-cd "$WORK/checkout/services/chat-stream-v2" || exit 70
+git clone --quiet "$(git -C "$CHECKOUT" remote get-url origin)" "$soak_work/checkout" &&
+  git -C "$soak_work/checkout" checkout --quiet --detach "$SERVING" || exit 70
+cd "$soak_work/checkout/services/chat-stream-v2" || exit 70
 PYTHONDONTWRITEBYTECODE=1 $PY $TOOLS/scheduled_admission.py --envelope-s "$soak_bound" --soak-sockets --receipt "$RUN/evidence/soak-bound.json" -- \
   $PY -m pytest tests/soak -m '' -p no:cacheprovider -q --junitxml="$RUN/evidence/soak.xml" > "$RUN/evidence/soak.log" 2>&1
 soak_rc=$?

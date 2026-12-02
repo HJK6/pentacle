@@ -63,6 +63,18 @@ def test_wrapper_uses_deployed_checkout_and_existing_schedule():
     assert 'TOOLS_ROOT' not in wrapper and 'soak_gate.py' not in wrapper
     assert not (service / 'deploy/com.pentacle.spawn-fleet-smoke.plist').exists()
 
+
+def test_early_soak_exit_has_no_scratch_to_clean(tmp_path):
+    config = tmp_path / 'config.zsh'
+    config.write_text('rm() { print -r -- "cleanup: $*" }\nreturn 1\n')
+    launcher = Path(__file__).resolve().parents[1] / 'deploy/nightly-soak/run-nightly-soak.sh'
+    run = subprocess.run(['zsh', '-f', str(launcher)], cwd=tmp_path, capture_output=True,
+                         text=True, timeout=5, env={'NIGHTLY_SOAK_CONFIG': str(config),
+                                                   'WORK': 'caller-work', 'HOME': str(tmp_path)})
+    assert run.returncode == 70
+    assert 'cleanup:' not in run.stdout
+
+
 def run_soak(tmp_path, soak_result, real_venv=True):
     import os
     import sys
