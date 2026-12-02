@@ -162,3 +162,23 @@ existing bounded working capture primes each never-observed live generation
 once after boot, even without a new transcript event. Idle or failed priming
 does not create repeated fast captures; normal activity and working captures
 retain their existing refresh rules.
+
+A receipted Claude input holds Working across short idle captures until its
+reply. The hold arms when ingest commits a main-conversation USER record with a
+receipt that is not `not_landed`, text that does not start with `/`, and an
+operator timestamp under 15 seconds old. Sidechain, queued-command and
+returned-to-prompt records never arm it, and a slash command such as a
+self-compact clears with the normal 1.1-second grace. Any newer
+main-conversation USER record clears the hold, and only a qualifying one
+re-arms it. After a Working spinner is seen following the input, idle captures
+keep the seat Working instead of clearing at the grace. The hold ends on the
+next non-sidechain assistant `end_turn` record, or an interrupted user record,
+after the input in the same transcript or from another transcript file; parent
+links are not followed. It expires 15 seconds (`working_reply_bridge_ms`) after
+the later of the input and the last observed spinner, so a lost reply or a
+parked permission prompt clears at the cap. A spinner whose label shows it
+started after the last observation, an uncertain capture or a new session
+generation also releases it. While the hold alone keeps Working, the published
+label is empty. The turn observer runs after the input record commits and at
+each turn end, and any exception it raises is logged once per stream without
+interrupting ingest.
