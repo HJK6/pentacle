@@ -1148,3 +1148,82 @@ async def test_working_hold_clears_on_uncertain_capture(claude_turn):
         assert turn.sessions.get(STREAM)["capture_liveness"] == "wedged_unknown"
         assert await turn.capture(6000, "✻ Testing… (1s · thinking)") == 1000
         assert await turn.capture(8000, "❯ ") is None
+
+
+@pytest.mark.parametrize("busy_pass", [False, True], ids=["idle", "after-target-visit"])
+def test_codex_send_with_readable_input_and_a_residual_pass(tmp_path, busy_pass):
+    """A real local send, one JSONL USER, one reader and one unrelated seat."""
+    import json
+    from datetime import datetime, timezone
+
+    async def go():
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        pump = Ingest(store, sessions, tmux, lambda frame: asyncio.sleep(0),
+                      local_host=HOST, recent_limit=500,
+                      config=IngestConfig(first_delay_s=0 if busy_pass else 10))
+        comms.ingest, comms.queue_map, comms.proof_wake = pump, pump.queue_map, pump.proof_wake
+        path = tmp_path / "rollout.jsonl"
+        path.write_text(json.dumps({"type": "session_meta", "payload": {"id": "native"}}) + "\n")
+        written_at = None
+
+        def provider_write(text):
+            nonlocal written_at
+            record = {"type": "response_item", "timestamp": datetime.now(timezone.utc).isoformat(),
+                      "payload": {"type": "message", "id": "one", "role": "user",
+                                  "content": [{"type": "input_text", "text": text}]}}
+            with path.open("a") as out:
+                out.write(json.dumps(record) + "\n")
+            written_at = time.monotonic()
+
+        tmux.on_paste = provider_write
+        target_visited, release, consumed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        visit = pump._visit_stream
+
+        async def ordered_visit(row, *args):
+            if row["stream_id"] != STREAM:
+                await release.wait()  # unrelated visit outlasts this waiter's deadline
+                return "idle", 0, 0.0, None
+            result = await visit(row, *args)
+            if busy_pass and not target_visited.is_set():
+                target_visited.set()
+                await pump._hinted.wait()  # the send posts a genuine hint before the next seat
+            if result[1]:
+                consumed.set()
+            return result
+
+        pump._visit_stream = ordered_visit
+        await sessions.open(HOST, NAME, provider="codex", jsonl_path=str(path),
+                            session_generation="g1", pane_pid="4321", claude_session_id="native")
+        if busy_pass:
+            await sessions.open(HOST, "unrelated", provider="codex")
+        task = asyncio.create_task(pump.run_forever())
+        try:
+            async with asyncio.timeout(5):
+                if busy_pass:
+                    await target_visited.wait()
+                message = _send(comms, "send-readable", "one input", optimistic_id="one-logical-send",
+                                _auth_context={"operator_authenticated": True})
+                original = await comms.send(message)
+                replied_at = time.monotonic()
+                release.set()
+                await consumed.wait()
+                consumed_at = time.monotonic()
+                rows = await store.submit(lambda conn: [json.loads(r[0]) for r in conn.execute(
+                    "SELECT meta_json FROM v2_send_receipts WHERE request_id=?", ("send-readable",))])
+                assert any(row.get("_input_proof", {}).get("proof_event_id") for row in rows)
+                replay = await comms.send(message)
+                rotated = await comms.send({**message, "request_id": "send-rotated"})
+                assert replay["coalesced"] and rotated["coalesced"] and len(tmux.pastes) == 1
+                print(f"busy_pass={busy_pass} visible_to_reply_ms={(replied_at-written_at)*1000:.1f} "
+                      f"visible_to_completed_visit_observed_ms={(consumed_at-written_at)*1000:.1f}")
+                confirmed = [reply["submission_confirmed"] for reply in (original, replay, rotated)]
+                assert confirmed == [not busy_pass, True, True]
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for state in pump._streams.values():
+                ingest_module._close_stream(state)
+            store.stop()
+    asyncio.run(go())

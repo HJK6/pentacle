@@ -646,6 +646,43 @@ def _send_receipt_row(
     return result
 
 
+def _coalesced_winner(conn, row):
+    """Return proof only for the winner's own already-bound native occurrence."""
+    import receipt_proof
+    from tell_proof import delivery_wire, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE
+
+    winner = _send_receipt_row(row, include_rowid=True)
+    private = (winner.get("meta") or {}).get("_input_proof")
+    if (not isinstance(private, dict) or private.get("proof_state") != "proven"
+            or row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES
+            or row["reason"] in {"front_desk_held", SWEPT_REASON}):
+        return winner
+    target = row["to_stream_id"]
+    birth, generation = _history_lifecycle_conn(conn, target, None)
+    binding = receipt_proof.bound_input_proof(row, birth, generation)
+    if binding is None:
+        return winner
+    anchor, wire = binding["proof_event_id"], binding.get("wire_text")
+    event_row = receipt_proof.find_bound_event(conn, anchor)
+    if event_row is None or event_row["session_created_at"] != birth or event_row["stream_id"] != target:
+        return winner
+    event = json.loads(event_row["event_json"])
+    if (not isinstance(wire, str) or hashlib.sha256(wire.encode()).hexdigest() != binding.get("wire_sha256")
+            or event.get("kind") not in {"USER", "TELL"} or event.get("stream_id") != target
+            or delivery_wire(event) != wire
+            or event.get("request_id") != row["request_id"] or event.get("receipt_id") != row["receipt_id"]
+            or isinstance(event.get("raw"), dict) and event["raw"].get("bug_ref") == "ambiguous_delivery_span"):
+        return winner
+    other = history_query(conn,
+        f"SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
+        f"AND {RECEIPT_PROOF_WIRE}=? AND receipt_id!=? "
+        "AND json_extract(meta_json,'$._input_proof.proof_event_id')=? LIMIT 1",
+        (target, wire, row["receipt_id"], anchor), receipt_stream=target).fetchone()
+    if other is None:
+        winner.update(state="landed", delivery="landed", submission_confirmed=True)
+    return winner
+
+
 def _project_send_receipt_row(
     conn: sqlite3.Connection, row: sqlite3.Row, **options: bool,
 ) -> dict[str, Any]:
@@ -7633,7 +7670,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 and str(latest["state"]) != "not_landed"
                 and str(latest["delivery"]) != "not_landed"
             ):
-                return {"coalesced": True, "winner": _send_receipt_row(latest, include_rowid=True)}
+                return {"coalesced": True, "winner": _coalesced_winner(conn, latest)}
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,
