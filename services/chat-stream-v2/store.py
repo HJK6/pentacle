@@ -646,66 +646,49 @@ def _send_receipt_row(
     return result
 
 
-def _coalesced_winner(conn, row):
-    """Return proof only for the winner's own already-bound native occurrence."""
+def _coalesced_winner(conn, row, display_text, attachments):
     import receipt_proof
     from tell_proof import delivery_wire, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE
 
     winner = _send_receipt_row(row, include_rowid=True)
-    target = row["to_stream_id"]
-    if row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES:
+    if (row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES
+            or row["display_text"] != display_text or row["attachments_json"] != attachments):
         return winner
-    if row["reason"] in {"front_desk_held", SWEPT_REASON}:
-        return winner
-    # A request ID may be reused after failure. A mirror can only inherit the
-    # physical receipt captured when the claim ran, never a later same-ID send.
-    if (row["reason"] or "").startswith("coalesced_replay:"):
+    target, reason = row["to_stream_id"], row["reason"] or ""
+    source = [row["request_id"], row["receipt_id"]]
+    if reason.startswith("coalesced_replay:"):
         source = (winner.get("meta") or {}).get("_replay_source")
         if not isinstance(source, list) or len(source) != 2 or not all(isinstance(k, str) for k in source):
             return winner
-    else:
-        source = [row["request_id"], row["receipt_id"]]
     winner["replay_source"] = source
-    if source != [row["request_id"], row["receipt_id"]]:
-        row = history_query(conn,
-            "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
-            "AND receipt_id=? ORDER BY rowid DESC LIMIT 1", (target, *source)).fetchone()
-        if row is None or row["state"] == "not_landed" or row["reason"] in {"front_desk_held", SWEPT_REASON}:
-            return winner
-    row = history_query(conn,
-        "SELECT * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND receipt_id=? "
-        "AND json_valid(meta_json) AND json_extract(meta_json,'$._input_proof.proof_state')='proven' "
-        "ORDER BY rowid DESC LIMIT 1", (target, *source)).fetchone()
-    if row is None:
+    # Any refused or conflicting physical claim makes this lookup inconclusive.
+    bound = history_query(conn,
+        "SELECT r.*,e.event_json,e.session_created_at AS birth FROM v2_send_receipts r JOIN session_event_tail e "
+        "ON e.event_id=CASE WHEN json_valid(r.meta_json) THEN json_extract(r.meta_json,'$._input_proof.proof_event_id') END AND e.stream_id=r.to_stream_id "
+        "WHERE r.to_stream_id=?1 AND r.request_id=?2 AND r.receipt_id=?3 AND NOT EXISTS "
+        "(SELECT 1 FROM v2_send_receipts x WHERE x.to_stream_id=?1 AND x.request_id=?2 AND "
+        "(x.state='not_landed' OR x.reason='front_desk_held' OR x.display_text!=?4 OR x.attachments_json!=?5)) "
+        "ORDER BY r.rowid DESC LIMIT 1", (target, *source, display_text, attachments)).fetchone()
+    if bound is None:
         return winner
     birth, generation = _history_lifecycle_conn(conn, target, None)
-    binding = receipt_proof.bound_input_proof(row, birth, generation)
-    if binding is None:
-        return winner
-    anchor, wire = binding["proof_event_id"], binding.get("wire_text")
-    event_row = receipt_proof.find_bound_event(conn, anchor)
-    if event_row is None or event_row["session_created_at"] != birth or event_row["stream_id"] != target:
-        return winner
-    event = json.loads(event_row["event_json"])
-    if (not isinstance(wire, str) or hashlib.sha256(wire.encode()).hexdigest() != binding.get("wire_sha256")
-            or event.get("kind") not in {"USER", "TELL"} or event.get("stream_id") != target
-            or delivery_wire(event) != wire
+    proof = receipt_proof.bound_input_proof(bound, birth, generation)
+    event = json.loads(bound["event_json"])
+    wire = delivery_wire(event)
+    if (not proof or bound["birth"] != birth or event.get("kind") not in {"TELL", "USER"}
+            or event.get("stream_id") != target or not isinstance(wire, str) or wire != proof.get("wire_text")
+            or hashlib.sha256(wire.encode()).hexdigest() != proof.get("wire_sha256")
             or isinstance(event.get("raw"), dict) and event["raw"].get("bug_ref") == "ambiguous_delivery_span"):
         return winner
-    stamp = [event.get("request_id"), event.get("receipt_id")]
-    if stamp != source:
-        # Bare USER presentation can name a newer mirror of the same paste.
-        mirror = history_query(conn,
-            "SELECT meta_json FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND receipt_id=? "
-            "AND reason LIKE 'coalesced_replay:%' ORDER BY rowid DESC LIMIT 1", (target, *stamp)).fetchone()
+    if [event.get("request_id"), event.get("receipt_id")] != source:
+        mirror = history_query(conn, "SELECT meta_json FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+            "AND receipt_id=? AND reason LIKE 'coalesced_replay:%' ORDER BY rowid DESC LIMIT 1",
+            (target, event.get("request_id"), event.get("receipt_id"))).fetchone()
         if not mirror or json.loads(mirror["meta_json"]).get("_replay_source") != source:
             return winner
-    other = history_query(conn,
-        f"SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
-        f"AND {RECEIPT_PROOF_WIRE}=? AND receipt_id!=? "
-        "AND json_extract(meta_json,'$._input_proof.proof_event_id')=? LIMIT 1",
-        (target, wire, row["receipt_id"], anchor), receipt_stream=target).fetchone()
-    if other is None:
+    rival = history_query(conn, f"SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
+        f"AND {RECEIPT_PROOF_WIRE}=? AND receipt_id!=? LIMIT 1", (target, wire, source[1])).fetchone()
+    if not rival:
         winner.update(state="landed", delivery="landed", submission_confirmed=True)
     return winner
 
@@ -7697,7 +7680,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 and str(latest["state"]) != "not_landed"
                 and str(latest["delivery"]) != "not_landed"
             ):
-                return {"coalesced": True, "winner": _coalesced_winner(conn, latest)}
+                return {"coalesced": True, "winner": _coalesced_winner(conn, latest, display_text, encoded_attachments)}
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,

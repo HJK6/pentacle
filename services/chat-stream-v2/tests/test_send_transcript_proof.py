@@ -1245,3 +1245,67 @@ def test_codex_send_with_readable_input_and_a_residual_pass(tmp_path, busy_pass)
                 ingest_module._close_stream(state)
             store.stop()
     asyncio.run(go())
+
+
+@pytest.mark.asyncio
+async def test_cancelled_body_cannot_borrow_replacement_proof(tmp_path):
+    """A late mirror carries its claim-time source through request-ID reuse."""
+    from datetime import datetime, timezone
+    import json
+
+    tmux = SilentTmux()
+    comms, store, sessions = _new_comms(tmux, tmp_path)
+    pump = bare_ingest(sessions)
+    comms.ingest, comms.proof_wake, comms.queue_map = pump, pump.proof_wake, pump.queue_map
+    materializing, mirroring, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = _send(comms, "send-reused", "cancelled first body", optimistic_id="first",
+                     _auth_context={"operator_authenticated": True})
+    mirror = {**original, "request_id": "send-old-mirror"}
+    materialize, append = comms._materialize_send_plan, comms._append_send_receipt
+
+    async def park_original(plan):
+        if plan.message["message"] == original["message"]:
+            materializing.set()
+            await release.wait()
+        return await materialize(plan)
+
+    async def park_mirror(plan, **kwargs):
+        if kwargs["request_id"] == mirror["request_id"]:
+            mirroring.set()
+            await release.wait()
+        return await append(plan, **kwargs)
+
+    comms._materialize_send_plan = park_original
+    comms._append_send_receipt = park_mirror
+    tasks = []
+    try:
+        async with asyncio.timeout(5):
+            await sessions.open(HOST, NAME, provider="codex", session_generation="g1", pane_pid="4321")
+            tasks.append(asyncio.create_task(comms.send(original)))
+            await materializing.wait()
+            tasks.append(asyncio.create_task(comms.send(mirror)))
+            await mirroring.wait()
+            tasks[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            replacement = {**original, "message": "replacement only", "optimistic_id": "second"}
+            result = await comms.send(replacement)
+            assert not result["submission_confirmed"] and tmux.pastes == ["replacement only"]
+            event = await store.stamp_event_with_send_receipt({
+                "kind": "USER", "stream_id": STREAM, "text": tmux.pastes[0], "provider": "codex",
+                "timestamp": datetime.now(timezone.utc).isoformat(), "raw": {"record_id": "new-body"}})
+            seq = await store.append_session_event(STREAM, event, identity="new-body", limit=50)
+            rows = await store.submit(lambda conn: [json.loads(row[0]) for row in conn.execute(
+                "SELECT meta_json FROM v2_send_receipts WHERE receipt_id=?", (result["receipt_id"],))])
+            assert any(row.get("_input_proof", {}).get("proof_event_id") == seq for row in rows)
+            release.set()
+            assert not (await tasks[1])["submission_confirmed"]
+            retry = await comms.send(mirror)
+            assert retry["coalesced"] and len(tmux.pastes) == 1
+            assert retry["submission_confirmed"] is False
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        store.stop()
