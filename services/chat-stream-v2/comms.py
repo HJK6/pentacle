@@ -2572,6 +2572,8 @@ class Comms:
         )
         if own_receipt is not None:
             plan = replace(plan, meta=normalize_send_meta(own_receipt.get("meta")))
+        if not winner_confirmed and winner.get("replay_source"):
+            plan.meta["_replay_source"] = winner["replay_source"]
         winner_attempts = winner.get("attempts")
         winner_attempts = winner_attempts if isinstance(winner_attempts, int) else None
         # A replay of a send the provider holds in its native queue stays queued.

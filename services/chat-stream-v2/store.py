@@ -657,28 +657,26 @@ def _coalesced_winner(conn, row):
         return winner
     if row["reason"] in {"front_desk_held", SWEPT_REASON}:
         return winner
-    # Pending mirrors record the preceding winner request. Follow only older
-    # rows, then look up the binding on that physical receipt, including a
-    # binding committed after the mirror's claim. Stop on uncertain lineage.
-    for _ in range(32):
-        reason = row["reason"] or ""
-        if not reason.startswith("coalesced_replay:"):
-            break
-        row = history_query(conn,
-            "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
-            "AND rowid<? ORDER BY rowid DESC LIMIT 1",
-            (target, reason.removeprefix("coalesced_replay:"), row["receipt_rowid"])).fetchone()
-        if row is None:
+    # A request ID may be reused after failure. A mirror can only inherit the
+    # physical receipt captured when the claim ran, never a later same-ID send.
+    if (row["reason"] or "").startswith("coalesced_replay:"):
+        source = (winner.get("meta") or {}).get("_replay_source")
+        if not isinstance(source, list) or len(source) != 2 or not all(isinstance(k, str) for k in source):
             return winner
     else:
-        return winner
+        source = [row["request_id"], row["receipt_id"]]
+    winner["replay_source"] = source
+    if source != [row["request_id"], row["receipt_id"]]:
+        row = history_query(conn,
+            "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+            "AND receipt_id=? ORDER BY rowid DESC LIMIT 1", (target, *source)).fetchone()
+        if row is None or row["state"] == "not_landed" or row["reason"] in {"front_desk_held", SWEPT_REASON}:
+            return winner
     row = history_query(conn,
-        "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
-        "AND receipt_id=? ORDER BY rowid DESC LIMIT 1", (target, row["request_id"], row["receipt_id"])).fetchone()
-    if row is None or row["state"] != "accepted" or row["reason"] in {"front_desk_held", SWEPT_REASON}:
-        return winner
-    private = (_send_receipt_row(row).get("meta") or {}).get("_input_proof")
-    if not isinstance(private, dict) or private.get("proof_state") != "proven":
+        "SELECT * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND receipt_id=? "
+        "AND json_valid(meta_json) AND json_extract(meta_json,'$._input_proof.proof_state')='proven' "
+        "ORDER BY rowid DESC LIMIT 1", (target, *source)).fetchone()
+    if row is None:
         return winner
     birth, generation = _history_lifecycle_conn(conn, target, None)
     binding = receipt_proof.bound_input_proof(row, birth, generation)
