@@ -452,44 +452,12 @@ invocations, including refusals before a subprocess can launch.
 
 `tools/busy_seat_send_probe.py --provider claude|codex [--host H --ssh USER@HOST]` reproduces a send to a working seat without a UI: it spawns one low-cost hidden seat, holds it in a ~75 s foreground command, sends once through `send`, and compares `send.result` with the pane's native-queue chrome. Verdicts: `queued_reported` (0), `queued_unreported` (1), `not_queued` (2), `harness_error` (3, including a failed cleanup close). The seat is always closed unless `--keep`. Codex 0.159 needs a working sandbox on the seat host (`bwrap` on Linux).
 
-### Router replay harness
-
-`tools/router_replay.py` measures the same `_router_input` builder and SSH
-`AssistantRouterAdapter` used by the daemon. It selects a deterministic,
-redacted set of Claude transcript sessions, interleaves real turns with the
-short-reply and burst cases, and freezes each case's canonical router-input
-JSON bytes plus `router_input_sha256`. A run writes only a manifest, report and
-run-scoped `misses.jsonl`; it never edits the fixture automatically.
-
-Configure `PENTACLE_ASSISTANT_ROUTER_ENDPOINT` and
-`PENTACLE_ASSISTANT_ROUTER_ACTION_PATH`, then run from an isolated harness
-session:
-
-```sh
-python3 services/chat-stream-v2/tools/router_replay.py \
-  --manifest /tmp/router-replay/transcript-manifest.json \
-  --seed 20260921 --threads 3 \
-  --report /tmp/router-replay/report.json \
-  --misses /tmp/router-replay/misses.jsonl
-```
-
-Candidate runs must reuse the same manifest and harness configuration and may
-add `--baseline-report /tmp/router-replay/baseline.json`; a changed
-`harness_config_sha256` or per-case router-input digest is a `HARNESS_ERROR`.
-Compare the report before an explicit, reviewed merge:
-
-```sh
-python3 services/chat-stream-v2/tools/router_replay.py \
-  --misses /tmp/router-replay/candidate-misses.jsonl \
-  --merge-misses --fixture services/chat-stream-v2/tests/fixtures/assistant_router_v1_cases.json
-```
+### Router input
 
 The router input carries bounded `last_outbound_excerpt` and
 `last_outbound_truncated` values for each open lane. They come only from the
 newest durable `ASSIST_TEXT` publication associated with its persisted route;
-absent output is `null`/`false`. Transcript, manifest, report, fixture and
-diagnostic sinks are redacted fail-closed. Keep raw run artifacts outside the
-repository and do not put credentials or unredacted transcripts in fixtures.
+absent output is `null`/`false`.
 
 Lane publication excerpts never replace the current operator input's
 `body_excerpt`, `body_truncated` or `original_length`. On a nonzero router
