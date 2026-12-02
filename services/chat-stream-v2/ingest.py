@@ -524,7 +524,7 @@ class Ingest:
         self._pass_proof_calls = 0
         self.queue_map = QueueMap()
         self.proof_wake = ProofWake()
-        self._hints: dict[tuple[str, str], float] = {}
+        self._hints: dict[tuple[str, str], tuple[float, Any]] = {}
         self._hint_due: dict[tuple[str, str], float] = {}
         self._hint_waiters: dict[tuple[str, str], int] = {}
         self._hinted = asyncio.Event()
@@ -538,9 +538,14 @@ class Ingest:
         `deadline` (monotonic). Records the hint only; the ingest task serves it
         at its own loop boundary."""
         key = (stream_id, generation)
-        if key not in self._hints and len(self._hints) >= HINT_CAP:
+        admitted = key in self._hints or len(self._hints) < HINT_CAP
+        attempt = request_timing.get()
+        if hasattr(attempt, "phases"):
+            attempt.phases.update(hint_post=monotonic(), hint_admitted=admitted)
+        if not admitted:
             return False
-        self._hints[key] = max(self._hints.get(key, 0.0), deadline)
+        expiry = max(self._hints.get(key, (0.0, None))[0], deadline)
+        self._hints[key] = (expiry, attempt if key not in self._hints and hasattr(attempt, "phases") else None)
         self._hint_due.setdefault(key, 0.0)
         self._hint_waiters[key] = self._hint_waiters.get(key, 0) + 1
         self._hinted.set()
@@ -553,6 +558,22 @@ class Ingest:
             self._hint_waiters[key] -= 1
         else:
             self._drop_hint(key)
+
+    async def log_slow_send(self, sid, digest, elapsed, phases):
+        st = self._streams.get(sid)
+        expected = phases.pop("file_id", st.file_id if st else None)
+        try:
+            if st and st.path:
+                path = st.path
+                sample, phases["size_sample_at"] = await asyncio.to_thread(lambda: (_file_stat(path), monotonic()))
+                if sample and sample[1] == expected:
+                    phases["sample_bytes"] = sample[0]
+            if phases["event_id"] and self.store._shareable:
+                phases["insert"] = await self.store.read_feature(lambda c: c.execute(
+                    "SELECT recorded_at FROM session_event_tail WHERE event_id=?", (phases["event_id"],)).fetchone()[0])
+        except Exception:
+            pass  # Unavailable observations stay null.
+        log.info("send_late_binding %s", json.dumps(dict(phases, request_hash=digest, elapsed_ms=elapsed * 1000)))
 
     def _drop_hint(self, key: tuple[str, str]) -> None:
         self._hints.pop(key, None)
@@ -587,7 +608,7 @@ class Ingest:
                 continue
             sid, generation = key
             row = self.sessions.get(sid)
-            if (now >= self._hints[key] or not isinstance(row, dict) or row.get("status") != "open"
+            if (now >= self._hints[key][0] or not isinstance(row, dict) or row.get("status") != "open"
                     or str(row.get("host") or "") != self.local_host
                     or str(row.get("provider") or "") == "composite"
                     or self.generation_of(row) != generation):
@@ -604,6 +625,9 @@ class Ingest:
         sid = row["stream_id"]
         st = self._streams.setdefault(sid, _StreamIngest())
         visit_started = monotonic()
+        attempt = self._hints.get((sid, self.generation_of(row)), (0, None))[1]
+        if attempt and attempt.phases["visit"] is None:
+            attempt.phases["visit"] = visit_started
         timing = _VisitTiming(owner=owner)
         token = request_timing.set(timing)
         outcome, n = "ingested", 0
@@ -1304,6 +1328,7 @@ class Ingest:
             st.offset = 0
             st.file_id = None
             return 0
+        read_at = monotonic()
         chunk, consumed_id, path_id = read
         if consumed_id != st.file_id or path_id != st.file_id:
             _close_stream(st)
@@ -1465,7 +1490,12 @@ class Ingest:
                     corrected = annotate_message_envelope(
                         await self.store.stamp_event_with_send_receipt(payload),
                     )
+                    attempt = self._hints.get((sid, generation), (0, None))[1]
+                    trace = attempt.phases if attempt and corrected.get("receipt_id") == attempt.physical_receipt else None
+                    if trace is not None and trace["first_read"] is None:
+                        trace.update(first_read=read_at, file_id=consumed_id, line_end=end_offset)
                     entries.append({
+                        "send_trace": trace,
                         "stream_id": sid,
                         "event": corrected,
                         "identity": _identity_key(payload),

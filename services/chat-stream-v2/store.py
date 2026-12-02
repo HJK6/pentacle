@@ -2701,7 +2701,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._read_ready.notify_all()
         return await fut
 
-    async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False) -> Any:
+    async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False, send_trace=None) -> Any:
         """Run `fn(conn)` on the store thread; await its result.
 
         `settle_on_cancel` callers (attachment lock owners) keep awaiting an
@@ -2746,6 +2746,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if timing is not None and timing.owner is not None and fut.done() and not fut.cancelled():
                 stamps = getattr(fut, "store_timestamps", None)
                 if stamps is not None:
+                    if send_trace is not None:
+                        send_trace.update(writer_enqueue=stamps[0], writer_start=stamps[1])
                     timing.add(*stamps)
                     timing.resume_s += time.monotonic() - stamps[2]
 
@@ -7247,7 +7249,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.rollback()
                 raise
 
-        inserted, committed_at, fates = await self.submit(_op)
+        trace = next((e["send_trace"] for e in entries if e.get("send_trace")), None)
+        inserted, committed_at, fates = await self.submit(_op, **({"send_trace": trace} if trace else {}))
         if mirror_fates is not None:
             mirror_fates.extend(fates.get(index) for index in range(len(inserted)))
         # Count committed sequences before post-commit proof reconciliation.
@@ -7255,7 +7258,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if timing is not None and timing.owner is not None and timing.owner is asyncio.current_task():
             timing.events_appended += sum(isinstance(result, int) for result in inserted or ())
         if inserted is not None:
-            for entry, result in zip(entries, inserted):
+            for entry, result, prepared_row in zip(entries, inserted, prepared):
+                if trace and entry.get("send_trace") is trace and type(result) is int and trace["event_id"] is None:
+                    trace.update(prepare=prepared_row[4], event_id=result, commit=committed_at)
                 if result is not ENTRY_DROPPED:
                     if committed_at is not None and result is not None:
                         transcript_at = _iso_epoch(entry["event"].get("timestamp"))
