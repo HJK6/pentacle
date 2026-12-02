@@ -962,3 +962,189 @@ def test_a_queued_echo_after_landed_keeps_the_receipt_landed(tmp_path):
         finally:
             store.stop()
     asyncio.run(go())
+
+
+@pytest.fixture
+def claude_turn(tmp_path, monkeypatch):
+    """Send into a temporary native transcript and sample the real presence owner."""
+    import json
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+    from itertools import count
+
+    from main import attach_ingest_reactions
+    from presence import RemotePresence
+    from test_account_pool_control import OPERATOR
+    from test_remote_presence import _FakeHosts
+
+    @asynccontextmanager
+    async def turn(body="Check this", *, delay_projection=False, before_publish=None):
+        tmux = SilentTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path)
+        path = tmp_path / "native.jsonl"
+        ids = count()
+        now_ms = int(time.time() * 1000)
+        published = []
+        release = asyncio.Event()
+
+        async def broadcast(frame):
+            if frame.get("type") == "chat.event":
+                if before_publish is not None:
+                    await before_publish(frame["event"])
+                published.append(frame["event"])
+
+        presence = RemotePresence(sessions, _FakeHosts(HOST, {HOST: tmux}, {HOST: True}), broadcast=broadcast)
+        monkeypatch.setattr(presence, "_now_ms", lambda: now_ms)
+        ingest = Ingest(store, sessions, tmux, broadcast, local_host=HOST, recent_limit=64)
+        attach_ingest_reactions(ingest, presence)
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+        project = store.project_session_events
+
+        async def project_after_release(events, *args, **kwargs):
+            if delay_projection and any(e["kind"] == "USER" for e in events):
+                await release.wait()
+            return await project(events, *args, **kwargs)
+
+        monkeypatch.setattr(store, "project_session_events", project_after_release)
+
+        async def record(kind, content, *, stop=None, **fields):
+            message = {"content": content, "stop_reason": stop}
+            with path.open("a") as f:
+                print(json.dumps({"type": kind, "uuid": str(next(ids)), "sessionId": "native",
+                                  "timestamp": datetime.now(timezone.utc).isoformat(),
+                                  "message": message, **fields}), file=f)
+            return await ingest.run_pass()
+
+        async def capture(offset_ms, pane):
+            nonlocal now_ms
+            now_ms = start_ms + offset_ms
+            tmux.screen = pane
+            await presence.refresh_active_working()
+            timer = presence.tracker.get(STREAM, now_ms)
+            assert sessions.get(STREAM)["working"] == (timer["tokens_phase"] != "idle")
+            return timer["elapsed_ms"] if timer["tokens_phase"] != "idle" else None
+
+        input_tasks = []
+        try:
+            await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready",
+                                pane_pid="123", claude_session_id="native", jsonl_path=str(path))
+            start_ms = int(time.time() * 1000)
+            assert await capture(0, "❯ ") is None
+            tmux.on_paste = lambda text: input_tasks.append(asyncio.create_task(record("user", text)))
+            result = await comms.send(_send(comms, "timer-test", body, _auth_context=OPERATOR))
+            assert result["delivery"] == "landed" and not result.get("provider_queued")
+            if not delay_projection:
+                await asyncio.gather(*input_tasks)
+            yield SimpleNamespace(capture=capture, record=record, published=published, sessions=sessions)
+        finally:
+            release.set()
+            try:
+                await asyncio.gather(*input_tasks)
+            finally:
+                for state in ingest._streams.values():
+                    ingest_module._close_stream(state)
+                store.stop()
+
+    return turn
+
+
+@pytest.mark.asyncio
+async def test_working_starts_before_user_projection(claude_turn):
+    async with claude_turn(delay_projection=True) as turn:
+        assert not turn.published
+        assert await turn.capture(1000, "✻ Reading… (1s · thinking)") == 1000
+
+
+@pytest.mark.asyncio
+async def test_working_bridges_nine_seconds_to_published_reply(claude_turn):
+    async def before_publish(event):
+        if event["text"] == "Done":
+            assert await turn.capture(13_000, "❯ ") == 13_000
+
+    async with claude_turn(before_publish=before_publish) as turn:
+        assert await turn.capture(1000, "✻ Reading… (1s · thinking)") == 1000
+        assert await turn.capture(4000, "✻ Reading… (4s · thinking)") == 4000
+        assert await turn.capture(12_999, "❯ ") == 12_999
+        blocks = [{"type": "text", "text": text} for text in ("First block", "Done")]
+        await turn.record("assistant", blocks, stop="end_turn")
+        assert turn.published[-1]["text"] == "Done"
+        assert await turn.capture(13_000, "❯ ") is None
+
+
+@pytest.mark.asyncio
+async def test_working_self_compact_uses_normal_clear_grace(claude_turn):
+    from ledger import CONTEXT_COMPACT_COMMAND
+
+    async with claude_turn(CONTEXT_COMPACT_COMMAND) as turn:
+        assert await turn.capture(3000, "✻ Compacting conversation… (3s · esc to interrupt)") == 3000
+        await turn.record("system", "", subtype="compact_boundary")
+        await turn.record("user", "<local-command-stdout>Compacted</local-command-stdout>")
+        assert await turn.capture(5000, "❯ ") is None
+
+
+@pytest.mark.asyncio
+async def test_working_interrupt_releases_held_timer(claude_turn):
+    async with claude_turn() as turn:
+        assert await turn.capture(1000, "✻ Reading… (1s · thinking)") == 1000
+        assert await turn.capture(3000, "❯ ") == 3000
+        await turn.record("user", "[Request interrupted by user]", interruptedMessageId="message-1")
+        assert await turn.capture(4000, "❯ ") is None
+
+
+@pytest.mark.parametrize("pane", ["lost-reply", "parked-permission"])
+@pytest.mark.asyncio
+async def test_working_expires_at_fixed_cap(claude_turn, pane):
+    if pane == "parked-permission":
+        from pathlib import Path
+        pane = (Path(__file__).parent / "fixtures/approval_claude_bash.txt").read_text()
+    else:
+        pane = "❯ "
+    async with claude_turn() as turn:
+        assert await turn.capture(1000, "✻ Reading… (1s · thinking)") == 1000
+        assert await turn.capture(11_000, pane) == 11_000
+        assert await turn.capture(16_000, pane) is None
+        assert await turn.capture(600_000, pane) is None
+
+
+@pytest.mark.asyncio
+async def test_working_new_short_spinner_during_hold(claude_turn):
+    async with claude_turn() as turn:
+        assert await turn.capture(6000, "✻ Reading… (6s · thinking)") == 6000
+        assert await turn.capture(9000, "❯ ") == 9000
+        assert await turn.capture(12_000, "✻ Testing… (2s · thinking)") == 2000
+        assert await turn.capture(14_000, "❯ ") is None
+
+
+@pytest.mark.parametrize("final", [[], [{"type": "text", "text": "Done"}]], ids=["empty", "text"])
+@pytest.mark.asyncio
+async def test_working_ends_on_main_turn_after_tools(claude_turn, final):
+    async with claude_turn() as turn:
+        assert await turn.capture(1000, "✻ Reading… (1s · thinking)") == 1000
+        for i in range(2):
+            await turn.record("assistant", [{"type": "tool_use", "name": "Read", "id": str(i)}], stop="tool_use")
+            await turn.record("user", [{"type": "tool_result", "tool_use_id": str(i), "content": "file"}])
+        await turn.record("assistant", [{"type": "text", "text": "Side reply"}], stop="end_turn", isSidechain=True)
+        assert await turn.capture(10_000, "❯ ") == 10_000
+        await turn.record("assistant", final, stop="end_turn", parentUuid="unseen")
+        assert await turn.capture(11_000, "❯ ") is None
+
+
+@pytest.mark.asyncio
+async def test_working_hold_cannot_cross_a_new_generation(claude_turn):
+    async with claude_turn() as turn:
+        assert await turn.capture(1000, "✻ Reading… (1s · thinking)") == 1000
+        assert await turn.capture(4000, "❯ ") == 4000
+        old = turn.sessions.get(STREAM)["session_generation"]
+        new = await turn.sessions.open(HOST, NAME, provider="claude", pane_pid="456")
+        assert old != new["session_generation"]
+        assert await turn.capture(5000, "❯ ") is None
+
+
+@pytest.mark.asyncio
+async def test_working_hold_clears_on_uncertain_capture(claude_turn):
+    async with claude_turn() as turn:
+        assert await turn.capture(1000, "✻ Reading… (1s · thinking)") == 1000
+        assert await turn.capture(5000, "   ") is None
+        assert turn.sessions.get(STREAM)["capture_liveness"] == "wedged_unknown"
+        assert await turn.capture(6000, "✻ Testing… (1s · thinking)") == 1000
+        assert await turn.capture(8000, "❯ ") is None

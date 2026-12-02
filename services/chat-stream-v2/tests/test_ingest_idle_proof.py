@@ -83,7 +83,7 @@ async def test_skip_has_no_effects_or_sliding_age(tmp_path, monkeypatch, caplog,
         before = [dict(st.__dict__) for st in s.reader._streams.values()]
         with monkeypatch.context() as guards:
             for name in ("_native_session_identity_from_fd", "_codex_session_identity_from_fd", "_cursor_header", "_read_bound_span",
-                         "normalize_codex_rollout_record", "normalize_claude_jsonl_records", "append_ingested_event"):
+                         "normalize_codex_rollout_record", "normalize_claude_jsonl_records_grouped", "append_ingested_event"):
                 guards.setattr(module, name, forbid)
             for name in ("_ingest_stream", "_discover_path", "_prepare_position", "_finish_position"):
                 guards.setattr(s.reader, name, forbid)

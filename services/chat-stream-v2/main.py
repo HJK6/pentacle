@@ -406,7 +406,7 @@ def _refresh_capacity(owner):
     return batch_broadcast
 
 
-def attach_ingest_reactions(ingest):
+def attach_ingest_reactions(ingest, presence=None):
     """The provenance realign, the capacity refresh and the identity incident
     follow the pump's facts; `run()` and the tests that assert them call this."""
     import usage_accounting
@@ -423,6 +423,8 @@ def attach_ingest_reactions(ingest):
 
     ingest.hooks = IngestHooks(on_span_partly_consumed=span_partly_consumed,
                                on_batch_broadcast=_refresh_capacity(ingest), on_identity_blocked=identity_blocked)
+    if presence is not None:
+        ingest.hooks.on_claude_turn = presence.observe_claude_turn
     return ingest
 
 
@@ -1431,7 +1433,7 @@ async def run(args: argparse.Namespace) -> int:
                         inventory_emitter=inventory_emitter,
                         provenance=provenance_sink, alerts=alerts,
                         started_monotonic=daemon_started_monotonic)
-        attach_ingest_reactions(ingest)
+        attach_ingest_reactions(ingest, presence)
         # S2 PR 2: send and tell proof waiters read the queue map, hint the
         # ingest task and wake on its commit signal.
         comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake

@@ -42,12 +42,13 @@ import stat as stat_module
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from statistics import median
 from time import monotonic
 from typing import Any, Awaitable, Callable
 
-from claude_jsonl_norm import normalize_claude_jsonl_records
+from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
 from commit_wake import ProofWake
 from codex_rollout_norm import codex_is_guardian_review, codex_session_identity, normalize_codex_rollout_record
 from context_adapters import parse_codex_context_reading
@@ -110,6 +111,8 @@ class IngestHooks:
     on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # stream ids
     #: (episode, reason) -> a truthy ref once the incident is recorded, else None.
     on_identity_blocked: Callable[[str, str], Awaitable[Any]] = _ignore_async
+    # (admitted session row, native position, committed USER or None for a published turn end)
+    on_claude_turn: Callable[..., None] = _ignore
 
 
 @dataclass
@@ -391,6 +394,7 @@ async def append_ingested_event(
     on_incomplete: Callable[[str], None] | None = None,
     commit_gaps_ms: list[float] | None = None,
     proof_wake: ProofWake | None = None,
+    on_user_commit: Callable[[dict], None] | None = None,
 ) -> int | None:
     """Append one event under its raw identity, stamping durable receipt metadata."""
     if (not _segments_prepared and hasattr(store, "prepare_native_input_events")
@@ -401,7 +405,7 @@ async def append_ingested_event(
             seq = await append_ingested_event(store, broadcast, segment, recent_limit=recent_limit,
                 routing_integrity=routing_integrity, lifecycle=lifecycle, sessions=sessions,
                 _segments_prepared=True, on_incomplete=on_incomplete, commit_gaps_ms=commit_gaps_ms,
-                proof_wake=proof_wake)
+                proof_wake=proof_wake, on_user_commit=on_user_commit)
             if seq is not None:
                 last = seq
         return last
@@ -428,6 +432,8 @@ async def append_ingested_event(
     if seq is not None and proof_wake is not None:
         # The commit returned: wake proof waiters before projection can fail.
         proof_wake.signal(stream_id)
+    if seq is not None and on_user_commit is not None and corrected.get("kind") == "USER":
+        on_user_commit(corrected)
     if routing_integrity is not None:
         try:
             observation = await routing_integrity.observe_claude_event(corrected)
@@ -612,6 +618,22 @@ class Ingest:
         finally:
             request_timing.reset(token)
         return outcome, n, (monotonic() - visit_started) * 1000, timing
+
+    def _claude_admissions(self, records, ends, row, file_id):
+        host, name = self.sessions.split(row["stream_id"])
+        groups = normalize_claude_jsonl_records_grouped(records, host=host, session_name=name)
+        for record, group, end in zip(records, groups, ends):
+            position = (file_id, end)
+            for event in group:
+                committed = partial(self.hooks.on_claude_turn, row, position) if event["kind"] == "USER" else None
+                yield event, committed
+            # All visible blocks of this record have now passed publication.
+            message = record.get("message")
+            ended = (record.get("type") == "assistant" and isinstance(message, dict)
+                     and message.get("stop_reason") == "end_turn")
+            interrupted = record.get("type") == "user" and any(e["raw"].get("interrupted") for e in group)
+            if not record.get("isSidechain") and (ended or interrupted):
+                self.hooks.on_claude_turn(row, position, None)
 
     def _take_queue_records(self, sid, st, records, ends) -> None:
         """Hand each newly read `enqueue` to the queue map before the span's
@@ -1530,12 +1552,14 @@ class Ingest:
                 records, host=host, session_name=name,
                 default_session_id=st.session_id,
             )
-        else:
-            events = normalize_claude_jsonl_records(records, host=host, session_name=name)
+        if provider == "claude":
+            admissions = self._claude_admissions(records, record_end_offsets, row, st.file_id)
             self._take_queue_records(sid, st, records, record_end_offsets)
+        else:
+            admissions = ((event, None) for event in events)
         appended = 0
         capped = False
-        for payload in events:
+        for payload, committed in admissions:
             if appended >= budget:
                 # Per-pass cap hit mid-batch. Do NOT advance the offset: the whole
                 # chunk is re-read next pass, and the durable identity dedup makes
@@ -1554,7 +1578,7 @@ class Ingest:
                 sessions=self.sessions,
                 on_incomplete=lambda reason: self._hold_position(sid, st, reason),
                 commit_gaps_ms=self._pass_commit_gaps_ms,
-                proof_wake=self.proof_wake,
+                proof_wake=self.proof_wake, on_user_commit=committed,
             )
             if seq is not None:
                 appended += 1
