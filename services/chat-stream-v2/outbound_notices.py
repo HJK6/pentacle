@@ -405,6 +405,7 @@ class OutboundNoticeQueue:
                 message['_front_desk_digest_token'] = DIGEST_TOKEN
             if kind == "work_item_tracking":
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
+            if kind in {"work_item_tracking", "operator_close_children"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]

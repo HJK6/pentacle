@@ -13,6 +13,7 @@ import math
 import os
 import sqlite3
 import time
+import uuid
 from datetime import datetime, timezone
 
 from message_envelopes import build_message_envelope, build_notice_body
@@ -374,6 +375,27 @@ def _notice_valid_conn(conn, fact):
     if not child or child["session_generation"] != fact["child_generation"]:
         return False
     return child["status"] == "open" and child["parent_stream_id"] == fact["owner"]
+
+
+def prepare_inherited_watch_requests(conn, source, generation, target, target_generation, child):
+    """Keep the desk's replay keys and stable watch IDs when two owners used the same request ID."""
+    occupied = """SELECT request_id FROM v2_watch_wake WHERE owner=? AND owner_generation=?
+                  UNION ALL SELECT request_id FROM v2_watch_cancellations WHERE owner=? AND owner_generation=?"""
+    target_keys = (target, target_generation) * 2
+    watches = "SELECT id FROM v2_watch_wake WHERE owner=? AND owner_generation=? AND child=? AND child_generation=?"
+    source_keys = (source, generation, *child)
+    for row in conn.execute(f"SELECT id, fingerprint, data FROM v2_watch_wake WHERE id IN ({watches}) "
+                            f"AND request_id IN ({occupied})", source_keys + target_keys).fetchall():
+        # The inherited registration's new replay key is visible in watch.list.
+        # Its immutable id still identifies the same subscription for cancellation.
+        key = uuid.uuid4().hex
+        fingerprint = {**json.loads(row["fingerprint"]), "request_id": key}
+        data = {**json.loads(row["data"]), "request_id": key}
+        conn.execute("UPDATE v2_watch_wake SET request_id=?, fingerprint=?, data=? WHERE id=?",
+                     (key, _json(fingerprint), _json(data), row["id"]))
+    conn.execute(f"""UPDATE v2_watch_cancellations SET request_id=lower(hex(randomblob(16)))
+                     WHERE owner=? AND owner_generation=? AND target IN ({watches}) AND request_id IN ({occupied})""",
+                 (source, generation) + source_keys + target_keys)
 
 
 def move_watch_custody_conn(conn, source, generation, target, target_generation, *, child=None):

@@ -382,10 +382,24 @@ class Sessions:
                                 "request_id": reservation.get("request_id")})
         return pending
 
-    async def _guard_child_preservation(self, parent_stream_id: str) -> None:
+    async def _guard_child_preservation(self, parent_stream_id: str, *, manual_delete=False):
         """Called with the graph lock held, before any requested termination."""
         children = await self._live_children(parent_stream_id, include_generation=True)
         pending = await self._pending_child_spawns(parent_stream_id)
+        if manual_delete and children and not pending:
+            from store_lifecycle_authority import configured, front_desk_principal
+            desk = await self.store.read_feature(lambda conn: front_desk_principal(conn, configured(conn)))
+            if desk:
+                # Graph writes and binding changes share the caller's graph lock.
+                cursor = desk["stream_id"]
+                seen = set()
+                while cursor:
+                    if cursor == parent_stream_id or cursor in seen:
+                        raise VerbError("reparent_cycle", "Cannot transfer children to a descendant front desk")
+                    seen.add(cursor)
+                    row = await self.store.fetch_session(*self.split(cursor))
+                    cursor = (row or {}).get("parent_stream_id")
+                return {"desk": desk, "children": children}
         if children or pending:
             code = "close_live_children" if children else "close_pending_spawn"
             message = "Close or explicitly reparent direct children first; settle pending child spawns"
@@ -1371,6 +1385,17 @@ class Sessions:
         kwargs['request_task'] = None if death_confirmed else asyncio.current_task()
         return await _finish_despite_cancel(self._mark_closed_and_evict(*args, **kwargs))
 
+    def _evict_closed_parent(self, sid, attribution):
+        with self._inventory_context():
+            self._pop_inventory_locked(sid)
+            transfer = (attribution or {}).get("child_transfer")
+            if transfer:
+                for child in transfer["children"]:
+                    stream = child["stream_id"]
+                    cached = self._inv.get(stream)
+                    if cached and self._row_generation(cached) == child["session_generation"]:
+                        self._set_inventory_row_locked(stream, {**cached, "parent_stream_id": transfer["desk"]["stream_id"]})
+
     async def _mark_closed_and_evict(
         self,
         host: str,
@@ -1407,8 +1432,7 @@ class Sessions:
             reason or "(none)", row is not None,
         )
         if row is not None:
-            with self._inventory_context():
-                self._pop_inventory_locked(f"{host}:{session_name}")
+            self._evict_closed_parent(f"{host}:{session_name}", attribution)
             if emit_if_changed := getattr(self._inventory_emitter, "emit_if_changed", None):
                 await emit_if_changed(immediate=True)
             await self._save_close_reap(
@@ -1720,7 +1744,10 @@ class Sessions:
                         warnings.extend(await self._check_lead_disposition(sid, self._row_generation(row),
                             observation_available=observation_available))
                     if row is None or row.get("status") == "open":
-                        await self._guard_child_preservation(sid)
+                        transfer = await self._guard_child_preservation(sid, manual_delete=bool(
+                            row and close_kind == "operator_close" and operator_confirm))
+                        if transfer:
+                            attribution = {**(attribution or {}), "child_transfer": transfer}
                     async def check_attendance(recovery=None):
                         if not row or close_kind not in {"session_close", "manager_close"}:
                             return
@@ -2142,8 +2169,7 @@ class Sessions:
             if committed is not None:
                 if self._awaiter_recovery_deadline is not None:
                     self._awaiter_recovery_deadline()
-                with self._inventory_context():
-                    self._pop_inventory_locked(sid)
+                self._evict_closed_parent(sid, attribution)
             return committed
 
         closed = await _finish_despite_cancel(_commit())

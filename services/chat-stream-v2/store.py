@@ -4019,6 +4019,37 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             }
         return await self.submit(_op)
 
+    @staticmethod
+    def _transfer_children_on_close(conn, source, generation, transfer):
+        """Commit ownership, watches and the FD notice with the parent close."""
+        from outbound_notices import ensure_notice_marker
+        from store_routing import _insert_outbound_notice_conn
+        from store_watch_wake import move_watch_custody_conn, prepare_inherited_watch_requests
+
+        desk = transfer["desk"]
+        target = desk["stream_id"]
+        children = transfer["children"]
+        for child in children:
+            stream = child["stream_id"]
+            identity = (stream, child["session_generation"])
+            prepare_inherited_watch_requests(conn, source, generation, target, desk["session_generation"], identity)
+            move_watch_custody_conn(conn, source, generation, target, desk["session_generation"], child=identity)
+            moved = conn.execute(
+                "UPDATE sessions SET parent_stream_id=? WHERE host=? AND session_name=? "
+                "AND status='open' AND parent_stream_id=? AND EXISTS (SELECT 1 FROM v2_session_generations g "
+                "WHERE g.host=sessions.host AND g.session_name=sessions.session_name AND g.generation=?)",
+                (target, *stream.split(":", 1), source, child["session_generation"]))
+            if moved.rowcount != 1:
+                raise ValueError("child ownership changed during close")
+            install_default_conn(conn, stream, time.time())
+        notice = "close-children-" + generation
+        names = ", ".join(child["stream_id"] for child in children)
+        body = (f"The operator deleted {source}. Its open children are now yours: {names}. "
+                "Decide what to do with each seat or ask the operator for a ruling.")
+        _insert_outbound_notice_conn(conn, notice_id=notice, tell_id=notice, dedupe_key=notice,
+            kind="operator_close_children", recipient_stream_id=target, source_stream_id=source,
+            metadata={"root_generation": desk["session_generation"]}, body=ensure_notice_marker(notice, body))
+
     async def mark_closed(
         self,
         host: str,
@@ -4051,6 +4082,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         generation-mismatch no-op).
         """
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            transfer = (attribution or {}).get("child_transfer")
+            if transfer:
+                # Reserve the writer before checking the generation. Watch custody
+                # must move while its source is still open; the CAS below closes it.
+                conn.execute("BEGIN IMMEDIATE")
+                source = f"{host}:{session_name}"
+                current = _session_for_stream_conn(conn, source)
+                if current and current["status"] == "open" and current["session_generation"] == expected_generation:
+                    self._transfer_children_on_close(conn, source, expected_generation, transfer)
             set_cols = "status='closed', closed_at=?, pane_status=?"
             params: list[Any] = [closed_at, pane_status]
             if close_kind is not None:
