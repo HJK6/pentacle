@@ -596,6 +596,3 @@ def test_lineage_reads_survive_a_store_restart():
         finally:
             store.stop()
     asyncio.run(run())
-
-
-# --- Fix 4: read-timing receipt is optional, still validated when supplied ----

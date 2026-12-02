@@ -42,20 +42,6 @@ host-specific entries override them. Duplicate keys, unknown cells and incomplet
 explicit maps refuse before any prompt. `--dry-run` lists the resolved aliases;
 receipts and failure keys include account identity. Scheduled smoke may supply
 the same comma-separated declarations through `PENTACLE_SMOKE_ACCOUNTS`.
-Coordinated deployment intents accept optional `smoke_accounts`, an array of
-those declarations covering every included host/provider. The sealed intent,
-helper proofs, forward/rollback dry plans and actual verdict use the same map.
-Both archived runners must support explicit selection before any activation.
-Full-scope coordinated deployment seals the scheduled job definition and restores
-its prior bytes on rollback; declared-exclusion runs preserve the existing job.
-Qualified release inputs put the canary map in `activation.accounts`; it is part
-of the qualification identity. Legacy full-matrix deployment accepts repeatable
-`--account` and retains its map in the stamp and installed smoke job.
-On a subsequent forward legacy deployment, omitting `--account` resets smoke
-selection to configured legacy defaults (including `PENTACLE_SMOKE_ACCOUNTS`
-from the daemon environment, when set); it does not inherit the previous stamped map.
-The installed scheduled smoke map is replaced accordingly. Repeat the declarations
-to keep an explicit map across forward deployments. Rollback uses its recorded map.
 Startup tuple probes select the tuple's alias explicitly. Wrapper/delivery probes
 and event-push canaries accept the same map.
 Assistant bootstrap and the busy-seat probe accept scalar `--account`. The
@@ -837,7 +823,7 @@ wrapper pane is drained.
 This proof covers every open launcher for the host/provider, across account
 aliases. A helper-only or daemon-only update is refused by the shared code
 identity check. Activate an exact matched daemon/helper release through the
-coordinated deployment procedure with the prior set retained for rollback.
+[helper route](plain_daemon_release.md) with the prior set retained for rollback.
 Before activation, use the actual helper user/interpreter to probe every open
 Codex and Claude launcher on each included host, including explicit empty census
 cells. Actual bound-provider smoke on both macOS and Linux must prove exact path

@@ -55,10 +55,6 @@ deploy. The local release gate is
 
 Smoke account selection uses the [named-account declarations](provider_accounts.md#controls).
 
-`services/chat-stream-v2/tools/read_timing.py` is an optional manual spot check,
-run on a clean checkout of the exact candidate; see
-[Read-timing receipt](../services/chat-stream-v2/deploy/daemon/README.md#read-timing-receipt).
-
 Release notes are the root `CHANGELOG.md`. A PR with a user-visible change adds
 a bullet under `## Unreleased`. Before the release candidate's `Public checks`
 run, the release owner cuts the UTC dated section on that branch and adds a
