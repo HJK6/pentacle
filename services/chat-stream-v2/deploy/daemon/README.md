@@ -135,47 +135,6 @@ and later proofs cannot reset it. Exhausted waits keep the attempt count, elapse
 seconds and last outcome in the refusal. Every other exit or outcome refuses
 immediately.
 
-### Read-timing receipt (optional manual check)
-
-`read_timing.py` is an optional manual check (operator decision 2026-11-11); no
-release step reads its receipt. Use it for a spot check before a risky read change.
-The read-regression class it watched for is now covered live by the per-call
-store-call lines, which name every slow call within the first hour after a release,
-for all calls rather than three.
-
-When you choose to run it, it times the candidate's main reads on copies of the
-live database:
-
-```sh
-python services/chat-stream-v2/tools/read_timing.py \
-  --candidate /absolute/clean-candidate-checkout --out /private/read-timing.json
-```
-
-Run it with the daemon's provisioned interpreter on a clean checkout of the
-candidate. It backs up `sessions.db` and the archive it is bound to through
-SQLite's backup API from read-only sources into one temporary directory, rebinds
-the copy to the copied archive, then starts the candidate's own `Store` on the
-copies. Before the candidate is imported, the `sqlite3` module's `Connection`,
-`Cursor` and `connect` are replaced with guarded versions, so every candidate
-connection, factory subclass and cursor checks its path and `ATTACH` target before
-SQLite opens it; replacing the authorizer or enabling extensions is refused, and
-any refusal makes the run NOT_EVALUATED. This stops accidents in ordinary
-repository code; deliberate bypass (`_sqlite3`, `ctypes`, raw file I/O, another
-process) is out of scope. Budget version 2 calls each read once untimed to warm the caches of the
-fresh copy, then three times timed, and compares the median store execution with
-the budget. It certifies warmed median execution only: not a cold first read, a
-read after cache invalidation, or tail latency. A failed or short invocation,
-warm-up included, makes that read NOT_EVALUATED. The reads are
-`list_open_sessions_with_event_summary` (3.0 s), the newest 200-event
-`fetch_session_event_page` of the open session with the most events, called as the
-daemon calls it for an open chat, without a generation (1.0 s, and
-the page must hold at least 10 user or tell events), and
-`list_open_usage_fence_rows` for every host with an open session (0.1 s each).
-It exits 0 for PASS, 1 for FAIL (a breach, or the 15-minute deadline) and 2 for
-NOT_EVALUATED (anything that kept a read from running). Both copies are always
-removed; the copies need free disk of both files plus 20%, and the backup holds a
-read transaction on the live database while it runs.
-
 ### Listener identity records
 
 The daemon binds plain and optional TLS listeners in a paused state, starts
