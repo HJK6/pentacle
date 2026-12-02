@@ -1491,7 +1491,8 @@ class Ingest:
                         await self.store.stamp_event_with_send_receipt(payload),
                     )
                     attempt = self._hints.get((sid, generation), (0, None))[1]
-                    trace = attempt.phases if attempt and corrected.get("receipt_id") == attempt.physical_receipt else None
+                    receipt = getattr(attempt, "physical_receipt", None)
+                    trace = attempt.phases if receipt is not None and corrected.get("receipt_id") == receipt else None
                     if trace is not None and trace["first_read"] is None:
                         trace.update(first_read=read_at, file_id=consumed_id, line_end=end_offset)
                     entries.append({

@@ -58,6 +58,14 @@ boot pass, and recovers missed work from durable rows. The pin freezes the core-
 imports that remain, and the reaction tokens, call shapes by which core still reaches a feature,
 with a residual count per core file.
 
+One temporary exception: the slow-send `send_late_binding` diagnostic keeps in-memory phase
+bookkeeping in `Ingest.hint` under the pane and lifecycle locks, in `Ingest._visit_stream` and
+Codex batch preparation on the ingest path, and around the chat append's `Store.submit`. It adds
+no SQL there and cannot fail a send; its one feature read runs in a detached task after the send
+returns. Its removal is tracked in `spec_pentacle__send_predispatch_stall`: revert the commit
+"Name the late-binding diagnostic exception and guard its receipt read", then the commit "Log
+send-owned phase timings on slow local transcript sends".
+
 ## Names
 
 Give each feature's Store calls one unique name prefix and add it to `FEATURE_GROUPS` in

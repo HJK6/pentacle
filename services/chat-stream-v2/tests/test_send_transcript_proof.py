@@ -1414,3 +1414,61 @@ def test_late_binding_line(tmp_path, busy_pass, slow, monkeypatch, caplog):
                 ingest_module._close_stream(state)
             store.stop()
     asyncio.run(go())
+
+
+def test_hinted_attempt_without_physical_receipt_does_not_fail_batch_preparation(tmp_path, caplog):
+    """A send-owned hint posted before its receipt is known leaves Codex ingest unharmed."""
+    import json
+    import logging
+    from datetime import datetime, timezone
+
+    from loop_watchdog import request_timing
+    from send_timing import SendAttempt
+
+    async def go():
+        tmux = SilentTmux()
+        _comms, store, sessions = _new_comms(tmux, tmp_path)
+        pump = Ingest(store, sessions, tmux, lambda frame: asyncio.sleep(0),
+                      local_host=HOST, recent_limit=500, config=IngestConfig(first_delay_s=0))
+        path = tmp_path / "rollout.jsonl"
+        path.write_text(json.dumps({"type": "session_meta", "payload": {"id": "native"}}) + "\n")
+        await sessions.open(HOST, NAME, provider="codex", jsonl_path=str(path),
+                            session_generation="g1", pane_pid="4321", claude_session_id="native")
+        attempt = SendAttempt()
+        attempt.phases = dict.fromkeys(("hint_post", "hint_admitted", "visit", "first_read"))
+        token = request_timing.set(attempt)
+        try:
+            assert pump.hint(STREAM, "g1", time.monotonic() + 5)
+        finally:
+            request_timing.reset(token)
+        record = {"type": "response_item", "timestamp": datetime.now(timezone.utc).isoformat(),
+                  "payload": {"type": "message", "id": "one", "role": "user",
+                              "content": [{"type": "input_text", "text": "one input"}]}}
+        with path.open("a") as out:
+            out.write(json.dumps(record) + "\n")
+        visit = pump._visit_stream
+        visited = asyncio.Event()
+
+        async def observed_visit(row, *args):
+            result = await visit(row, *args)
+            visited.set()
+            return result
+
+        pump._visit_stream = observed_visit
+        caplog.set_level(logging.WARNING, logger="chat_streamd_v2.ingest")
+        task = asyncio.create_task(pump.run_forever())
+        try:
+            async with asyncio.timeout(5):
+                await visited.wait()
+            assert [r.message for r in caplog.records if "ingest stream failed" in r.message] == []
+            assert attempt.phases["first_read"] is None
+            kinds = await store.submit(lambda conn: [json.loads(r[0])["kind"] for r in conn.execute(
+                "SELECT event_json FROM session_event_tail WHERE stream_id=?", (STREAM,))])
+            assert kinds.count("USER") == 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for state in pump._streams.values():
+                ingest_module._close_stream(state)
+            store.stop()
+    asyncio.run(go())
