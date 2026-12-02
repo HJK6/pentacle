@@ -690,9 +690,16 @@ def _coalesced_winner(conn, row):
     if (not isinstance(wire, str) or hashlib.sha256(wire.encode()).hexdigest() != binding.get("wire_sha256")
             or event.get("kind") not in {"USER", "TELL"} or event.get("stream_id") != target
             or delivery_wire(event) != wire
-            or event.get("request_id") != row["request_id"] or event.get("receipt_id") != row["receipt_id"]
             or isinstance(event.get("raw"), dict) and event["raw"].get("bug_ref") == "ambiguous_delivery_span"):
         return winner
+    stamp = [event.get("request_id"), event.get("receipt_id")]
+    if stamp != source:
+        # Bare USER presentation can name a newer mirror of the same paste.
+        mirror = history_query(conn,
+            "SELECT meta_json FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND receipt_id=? "
+            "AND reason LIKE 'coalesced_replay:%' ORDER BY rowid DESC LIMIT 1", (target, *stamp)).fetchone()
+        if not mirror or json.loads(mirror["meta_json"]).get("_replay_source") != source:
+            return winner
     other = history_query(conn,
         f"SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
         f"AND {RECEIPT_PROOF_WIRE}=? AND receipt_id!=? "

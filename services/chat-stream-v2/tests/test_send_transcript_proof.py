@@ -1216,6 +1216,8 @@ def test_codex_send_with_readable_input_and_a_residual_pass(tmp_path, busy_pass)
                     return await append(plan, **kw)
 
                 if busy_pass:
+                    first_mirror = await comms.send({**message, "request_id": "send-first-mirror"})
+                    assert first_mirror["coalesced"] and not first_mirror["submission_confirmed"]
                     comms._append_send_receipt = delayed_mirror
                     early = asyncio.create_task(comms.send({**message, "request_id": "send-early-replay"}))
                     await mirror_claimed.wait()
