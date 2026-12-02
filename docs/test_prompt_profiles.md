@@ -44,20 +44,20 @@ Nightly post-release drift checks compare the provider pairs under
 `profiles.test_prompt`; settings and resolver hashes remain snapshot provenance,
 so unrelated local overlay edits do not invalidate an existing deployment stamp.
 
-Daemon rollback sends no model input. A known-good prior needs its accepted
-production forward qualification and exact source gate, but no test-profile API,
-sealed runner or model smoke. After restoring the owned source/settings/policy/
-helper bindings and launchd preimages, recovery proves fresh boot/PID/birth/SHA,
-account/catalog readback and one raw zero-input spawn-to-ready-and-owned-close
-per included host/provider/account binding. Fresh strict helper/native dispatch
-proof, attributed slow-consumer checks and fenced cleanup remain mandatory.
-The CLI's baseline injection and fleet smoke's marker-sending `promptless` mode
-are not zero-input probes.
+A plain put-back checks out the prior commit, starts it and waits for a new
+launchd PID and a WebSocket welcome reporting the restored runtime SHA. With
+the daemon down, the named commit must already exist in the clean checkout,
+be an ancestor of HEAD and have unchanged daemon requirements. The helper
+route restores the saved account policy before restarting the prior daemon.
+A successful automatic put-back still records the forward release as failed.
+See the [plain and helper release guide](plain_daemon_release.md).
 
-Rollback records restoration acceptance separately from model canaries not run
-by design. It does not certify inference auth/quota/availability or reply delivery,
-and never implies fresh full-fleet model acceptance. Automatic recovery preserves
-the failed forward outcome.
+Historical qualification receipts may include a raw zero-input spawn-to-ready
+and owned close for each host/provider/account binding, account and catalog
+readbacks, strict dispatch proof and attributed slow-consumer checks. Those
+checks belonged to the retired verifier. Current put-back evidence establishes
+which daemon is serving. Model availability and reply delivery require separate
+evidence.
 
 The existing immutable installer distributes and verifies matching shared
 settings, including private overlays.
