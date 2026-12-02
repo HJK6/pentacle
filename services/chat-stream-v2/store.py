@@ -2361,6 +2361,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.execute("RELEASE assistant_operation_constraint")
                     raise
             ensure_work_lane_schema(conn)
+            from work_item_tracking import retire_lane_alerts
+            retire_lane_alerts(conn, _routing_iso_now())
+            from store_work_lanes import repair_duplicate_lane_leads
+            repair_duplicate_lane_leads(conn)
             for ddl in (*EXTERNAL_WORK_DDL, *SCREEN_LEASE_DDL):
                 conn.execute(ddl)
             conn.execute(REPORTS_DDL)
@@ -2389,6 +2393,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "ALTER TABLE v2_send_receipts ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'"
                 )
             conn.execute(CLOSE_AUDIT_DDL)
+            if "result_json" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_close_audit)")}:
+                conn.execute("ALTER TABLE v2_close_audit ADD COLUMN result_json TEXT")
             conn.execute(CLOSE_AUDIT_INDEX_DDL)
             for ddl in SCHEDULE_DDL:
                 conn.execute(ddl)
@@ -4093,7 +4099,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             install_default_conn(conn, stream, time.time())
         notice = "close-children-" + generation
         names = ", ".join(child["stream_id"] for child in children)
-        body = (f"The operator deleted {source}. Its open children are now yours: {names}. "
+        body = (f"{source} closed. Its open children are now yours: {names}. "
                 "Decide what to do with each seat or ask the operator for a ruling.")
         _insert_outbound_notice_conn(conn, notice_id=notice, tell_id=notice, dedupe_key=notice,
             kind="operator_close_children", recipient_stream_id=target, source_stream_id=source,
@@ -4210,12 +4216,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             )
             conn.execute("DELETE FROM v2_routing_integrity WHERE stream_id=?", (stream_id,))
             conn.execute("DELETE FROM v2_nudge_state WHERE stream_id=?", (stream_id,))
-            # Attribute the close in the SAME transaction as the CAS UPDATE, so a
-            # closed row can never exist without its audit row.
-            _insert_close_audit(conn, _close_audit_payload(
-                host=host, session_name=session_name, close_kind=close_kind,
-                disposition="closed", attribution=attribution, reason=reason,
-            ))
+            # Persist the successful request with the close's existing audit.
+            audit = _close_audit_payload(host=host, session_name=session_name, close_kind=close_kind,
+                                         disposition="closed", attribution=attribution, reason=reason)
+            _insert_close_audit(conn, audit)
+            if audit["closed_by"] and audit["request_id"]:
+                outcome = {"already_closed": False, "closed": True, "failed": False,
+                           "session_generation": expected_generation,
+                           "reap_status": (attribution or {}).get("reap_status", "unknown"),
+                           "warnings": (attribution or {}).get("close_warnings", [])}
+                conn.execute("UPDATE v2_close_audit SET result_json=? WHERE audit_id=?",
+                             (json.dumps(outcome), audit["audit_id"]))
             if close_kind not in NO_EVIDENCE_CLOSE_KINDS and death_evidence in DEATH_EVIDENCE:
                 bound.extend(_sweep_unproven_sends_conn(conn, host, session_name, expected_generation,
                                                         death_evidence) or ())
@@ -4286,14 +4297,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> dict[str, Any] | None:
         """CAS the reconciler's death transition to one unreserved row generation."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            from work_attendance import assigned_owners_conn, attendance_ids, record_attendance_cause
-            from store_lifecycle_authority import configured, front_desk_principal
+            from work_attendance import (LEAD_ROLES, assigned_owners_conn, attendance_desk_conn,
+                                         attendance_ids, item_seat, record_attendance_cause)
             stream_id = f"{host}:{session_name}"
             prior = _session_for_stream_conn(conn, stream_id)
             try:
-                desk = front_desk_principal(conn, configured(conn)) or {}
+                desk = attendance_desk_conn(conn)
             except ValueError:
-                desk = {}
+                desk = None
             cur = conn.execute(
                 "UPDATE sessions SET status='closed', closed_at=?, pane_status='pane_dead', "
                 "presumed_dead_at=?, presumed_dead_fired_at=?, dead_open_closed_at=? "
@@ -4312,7 +4323,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if cur.rowcount == 0:
                 conn.commit()
                 return None
-            lost = attendance_ids(prior, front_desk=desk.get("stream_id") == stream_id)
+            lost = attendance_ids(prior) if (prior and prior.get("role") in LEAD_ROLES
+                                            and item_seat(prior, stream_id, desk)) else set()
             if lost:
                 remaining = assigned_owners_conn(conn)
                 for spec in lost:
@@ -4378,6 +4390,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return payload
 
         return await self.submit(_op)
+
+    async def close_request_result(self, stream_id: str, attribution: dict | None) -> dict | None:
+        actor, request = ((attribution or {}).get(key) for key in ("closed_by", "request_id"))
+        if not actor or not request:
+            return None
+
+        def read(conn):
+            row = conn.execute("SELECT result_json FROM v2_close_audit WHERE stream_id=? AND closed_by=? "
+                               "AND request_id=? AND result_json IS NOT NULL ORDER BY created_at,rowid LIMIT 1",
+                               (stream_id, actor, request)).fetchone()
+            return json.loads(row[0]) if row else None
+
+        return await self.submit(read)
 
     async def latest_close_audit(self, stream_id: str) -> dict[str, Any] | None:
         """The most recent close-attribution row for a stream, or None."""
@@ -5479,7 +5504,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             from work_item_tracking import check_input
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                check_input(conn, tell_id, *tracking_target)
+                check_input(conn, tell_id, *tracking_target, external_config=getattr(self, "external_work_config", None))
                 return _op(conn)
 
         row_id = await self.submit(prepare_tracking if tracking_target is not None else _op)

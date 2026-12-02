@@ -23,6 +23,8 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_item_tracking (spec_id TEXT PRIMARY KEY,occurrence INTEGER NOT NULL,"
     "opened_at TEXT NOT NULL,cleared_at TEXT,prior_clear TEXT,causes TEXT NOT NULL DEFAULT '{}',verified INTEGER NOT NULL DEFAULT 0,"
     "sequence INTEGER NOT NULL DEFAULT 0,notice_id TEXT,last_success TEXT)",
+    "CREATE TABLE IF NOT EXISTS v2_item_tracking_grace (spec_id TEXT NOT NULL, condition TEXT NOT NULL,"
+    "first_seen_at TEXT NOT NULL, PRIMARY KEY(spec_id,condition))",
     "CREATE TABLE IF NOT EXISTS v2_work_attendance_causes (spec_id TEXT NOT NULL,gate TEXT NOT NULL,"
     "stream_id TEXT,generation TEXT,seat_role TEXT,cause TEXT NOT NULL,observed_at TEXT NOT NULL,"
     "PRIMARY KEY(spec_id,gate))",

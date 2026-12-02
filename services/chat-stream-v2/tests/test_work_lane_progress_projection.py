@@ -54,7 +54,17 @@ def test_v2_golden_cells_and_deferred_keys():
         "completion_pending", "stale_lane", "remaining_only", "elapsed_only_ignored", "umbrella_exempt", "member_conflict",
         "member_attribution"}
     for cell in fixture["progress_v2"]:
-        actual = build_frame(cell["rows"], cell.get("sessions", {}), now_iso=cell["frame"]["generated_at"],
+        sessions = {stream: {**row, "pane_status": row.get("pane_status", "pane_alive"),
+                             "session_generation": row.get("session_generation", "fixture-generation")}
+                    for stream, row in cell.get("sessions", {}).items()}
+        for row in cell["frame"]["lanes"]:
+            if not sessions and row["goal_classes"] == "m":
+                row.update(goal_classes="q", goal_counts=[0, 0, 1, 0])
+            if row["state_reason"] in {"lead_lost", "lead_lost_unreconciled"}:
+                stored = next(lane for lane in cell["rows"] if lane["lane_id"] == row["lane_id"])
+                reason = stored.get("work_state_reason")
+                row["state_reason"] = None if reason in {"lead_lost", "lead_lost_unreconciled"} else reason
+        actual = build_frame(cell["rows"], sessions, now_iso=cell["frame"]["generated_at"],
                              work_index=cell["work_index"], questions_by_spec=cell.get("questions_by_spec"))
         assert actual == cell["frame"]
         for lane in actual["lanes"]:

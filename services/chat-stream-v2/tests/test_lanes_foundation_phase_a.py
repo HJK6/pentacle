@@ -1,0 +1,439 @@
+"""Regression cases for seat attendance, item tracking and lane lifecycle."""
+import time
+
+import pytest
+
+from _shared.work_goals import goal_id
+from test_fd_close_visible import FD as CLOSE_FD, HOST as CLOSE_HOST, close, lane as close_lane, scenario, setup
+from test_work_item_tracking import FIRST, activate, instance, isolated_config, notices, observed
+from test_work_lane_episodes import NOW, OLD, RecordingSink, episodes, member, seed_observations
+from test_work_lanes import FD, run, seed_lane_work, seed_legacy_done
+from work_attendance import attendance_conn, attendance_ids
+from work_lane_progress import lane_state
+from work_lanes_projection import attribute_members, project_lane
+
+A, B, C = "spec_demo__span", "spec_demo__second", "spec_demo__third"
+
+
+def grant(spec, provenance):
+    return {"spec_id": spec, "provenance": provenance, "granting_principal": "fixture:parent", "granted_at": OLD}
+
+
+def seat_row(role="lead", spec=A, **fields):
+    return {"role": role, "status": "open", "provider": "codex", "assigned_spec_id": spec,
+            "session_generation": "fixture-generation", "pane_status": "pane_alive", **fields}
+
+
+@pytest.mark.parametrize("role", ["nexus", "worker", "qa", "planner"])
+def test_case_1_assignment_and_explicit_grants(role):
+    row = seat_row(role, spec_ids=[A, B, C], spec_binding_provenance=[
+        grant(B, "spawn_explicit"),
+        grant(C, "handoff_inherited"),
+    ])
+    actual = attribute_members([{"spec_id": spec} for spec in (A, B, C)], {"fixture:seat": row}, None)
+    assert [m["seats_total"] for m in actual] == [1, 1, 0]
+    assert [m["lead_seat"] is not None for m in actual] == [role == "nexus", role == "nexus", False]
+
+
+@pytest.mark.parametrize("provenance,expected", [
+    ("parent_inherited", set()), ("handoff_inherited", set()), ("operator_v2", {A}),
+])
+def test_case_1_legacy_attendance_ids(provenance, expected):
+    row = seat_row("worker", None, spec_ids=[A],
+                   spec_binding_provenance=[grant(A, provenance)])
+    assert attendance_ids(row) == expected
+
+
+def test_case_1_dead_seat_is_not_attributed():
+    actual, = attribute_members([{"spec_id": A}], {"fixture:dead": seat_row(presumed_dead_at=OLD)}, None)
+    assert actual["lead_seat"] is None and actual["seats_total"] == 0
+
+
+@pytest.mark.parametrize("assigned", [None, A])
+def test_case_1_desk_is_neither_owner_nor_successor(assigned):
+    async def body(env):
+        await setup(env)
+        env.store.lifecycle_front_desk = {"name": env.server.assistant_composite.config.name,
+            "env_binding": env.server.assistant_composite._env_binding()}
+        await env.store.update_session(CLOSE_HOST, "front-desk", assigned_spec_id=assigned, pane_status="pane_alive")
+        attendance = await env.store.submit(attendance_conn)
+        assert attendance.desk == CLOSE_FD
+        assert not attendance.owners and CLOSE_FD not in attendance.successors
+    scenario(body)
+
+
+@pytest.mark.parametrize("status,role,known,expected", [
+    ("in_progress", None, True, "q"), ("in_progress", "lead", True, "m"),
+    ("in_progress", "assistant", True, "q"), ("analysis", "planner", True, "m"),
+    ("needs_qa", "lead", True, "q"), ("needs_qa", None, False, "m"),
+])
+def test_case_2_goal_classes_and_counts(status, role, known, expected):
+    epic = "epic_fixture"
+    lane = {"lane_id": "wl-fixture", "stream_id": "fixture:assistant", "version": 1,
+            "work_state": "paused", "work_state_reason": "fd", "title": "Fixture", "owner_kind": "fd",
+            "_work_index_available": True,
+            "_goals": {epic: {"facts": {"title": "Fixture", "rank": 1}, "quality": "fresh"}},
+            "_members": [dict(member(status), goal_id=goal_id(epic))]}
+    sessions = ({"fixture:seat": seat_row(role)} if role else {}) if known else None
+    projection = project_lane(lane, None, NOW, all_members=True, sessions_by_stream=sessions)
+    assert projection["goal_classes"] == expected + "-"
+    assert projection["goals"][0]["moving"] == projection["goal_counts"][0] == (expected == "m")
+
+
+@pytest.mark.asyncio
+async def test_case_3_unattended_grace_across_restart(tmp_path, monkeypatch, isolated_config):
+    monkeypatch.delenv("WORK_ALERT_GRACE_S", raising=False)
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await seed_observations(s.store, [observed(FIRST)])
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T19:00:00Z")
+        assert await notices(s) == []
+    async with instance(tmp_path) as s:
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T19:09:59Z")
+        assert await notices(s) == []
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T19:10:00Z")
+        notice, = await notices(s)
+        assert [c["condition"] for c in notice["meta"]["tracking_causes"]] == ["unattended"]
+
+
+@pytest.mark.asyncio
+async def test_case_3_no_progress_falls_back_to_first_checkpoint(tmp_path, monkeypatch, isolated_config):
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await s.store.open_session("fixture", "planner", role="planner", assigned_spec_id=A, pane_status="pane_alive")
+        await seed_observations(s.store, [dict(observed(A, "analysis"), _progress_at=None,
+                                               checkpoint_first_observed_at=OLD)])
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T19:00:00Z")
+        notice, = await notices(s)
+        assert [c["condition"] for c in notice["meta"]["tracking_causes"]] == ["no_progress"]
+
+
+def test_case_3_retires_legacy_openings_without_touching_stale_wire_fact():
+    async def body(env):
+        await env.adopt()
+        sink = RecordingSink()
+        await env.store.reconcile_work_lane_episodes(sink, now_iso="2030-01-01T00:00:00Z")
+        assert not [row for row in await episodes(env.store) if row["kind"] in {"stale", "lead_lost"}]
+    run(body)
+
+
+def presence(stream, generation, working=False):
+    return {"stream_id": stream, "session_generation": generation, "capture_generation": generation,
+            "capture_liveness": "idle", "capture_observed_at": time.time(), "online": True,
+            "working": working, "pane_status": "pane_alive"}
+
+
+def test_case_4_empty_lane_pauses_once_even_with_qualified_lead():
+    async def body(env):
+        lane = (await env.adopt(members=[A]))["lane"]
+        await seed_lane_work(env.store, lane["lane_id"], "in_progress")
+        env.store.lane_presence_reader = lambda: []
+        await env.store.reconcile_lane_lifecycle()
+        await env.store.reconcile_lane_lifecycle()
+        shown = await env.store.get_work_lane(lane["lane_id"])
+        assert (shown["lane"]["work_state"], shown["lane"]["work_state_reason"], shown["lane"]["version"]) == (
+            "paused", "work_stopped", lane["version"] + 1)
+        event, = [e for e in shown["events"] if e["operation"] == "set_state"]
+        assert event["payload"] == {"to": "paused", "auto": "work_stopped"}
+        assert shown["updates"] == []
+    run(body)
+
+
+def test_case_4_same_working_seat_resumes_both_lanes():
+    async def body(env):
+        first = (await env.adopt("stream:first", state="paused", owner="operator", members=[A]))["lane"]
+        second = (await env.adopt("stream:second", state="paused", owner="operator", members=[B]))["lane"]
+        await seed_lane_work(env.store, first["lane_id"], "in_progress")
+        await seed_lane_work(env.store, second["lane_id"], "in_progress")
+        stream, generation = await env.seat("multi", role="worker", assigned_spec_id=A, spec_ids=[A, B],
+            spec_binding_provenance=[grant(B, "spawn_explicit")], pane_status="pane_alive")
+        env.store.lane_presence_reader = lambda: [presence(stream, generation, working=True)]
+        assert set((await env.store.reconcile_lane_lifecycle())["resumed"]) == {first["lane_id"], second["lane_id"]}
+    run(body)
+
+
+def test_case_4_legacy_lead_lost_presents_plain_paused():
+    assert lane_state({"work_state": "paused", "work_state_reason": "lead_lost"}) == ("paused", None)
+
+
+@pytest.mark.parametrize("path", ["set_lead", "adopt"])
+def test_case_5_bind_refuses_a_second_open_lane(path):
+    async def body(env):
+        lead = await env.seat("shared", role="lead")
+        first = (await env.adopt("stream:first", state="paused", owner="operator", lead=lead))["lane"]
+        with pytest.raises(ValueError, match="work_lane_lead_already_bound.*" + first["lane_id"]):
+            if path == "adopt":
+                await env.adopt("stream:second", state="paused", owner="operator", lead=lead)
+            else:
+                second = (await env.adopt("stream:second", state="paused", owner="operator"))["lane"]
+                await env.op("set_lead", {"lead": dict(stream_id=lead[0], generation=lead[1])},
+                             lane=second["lane_id"], version=second["version"])
+    run(body)
+
+
+def test_case_5_reopen_clears_duplicate_historical_binding():
+    async def body(env):
+        lead = await env.seat("shared", role="lead")
+        first = (await env.adopt("stream:first", state="paused", owner="operator", lead=lead, members=[A]))["lane"]
+        first = await seed_legacy_done(env, first)
+        await env.adopt("stream:second", state="paused", owner="operator", lead=lead)
+        await seed_lane_work(env.store, first["lane_id"], "in_progress")
+        output = await env.op("set_state", {"to": "paused", "reason": "Fixture restarted.", "next_action": "Inspect."},
+                              lane=first["lane_id"], version=first["version"])
+        assert output["lane"]["bound_stream_id"] is None
+        assert output["event"]["payload"]["lead_cleared_for_lane"]
+    run(body)
+
+
+def test_case_5_desk_closes_managed_lane_lead_and_transfers_children():
+    async def body(env):
+        auth = await setup(env)
+        await close_lane(env, pointer="lead")
+        parent = CLOSE_HOST + ":target"
+        await env.open("child", parent_stream_id=parent)
+        first = await env.server._on_close(close(auth))
+        second = await env.server._on_close(close(auth))
+        assert first["type"] == second["type"] == "close.ok"
+        assert env.tmux.killed == ["target"]
+        assert (await env.store.fetch_session(CLOSE_HOST, "child"))["parent_stream_id"] == CLOSE_FD
+    scenario(body)
+
+
+def test_case_5_desk_refuses_unmanaged_seat():
+    from sessions import VerbError
+
+    async def body(env):
+        auth = await setup(env)
+        await env.store.update_session(CLOSE_HOST, "target", assigned_spec_id="")
+        with pytest.raises(VerbError) as refusal:
+            await env.server._on_close(close(auth))
+        assert refusal.value.code == "close_not_managed"
+        assert env.tmux.killed == []
+    scenario(body)
+
+
+@pytest.mark.asyncio
+async def test_case_3_stopped_seat_grace_repeat_and_detach(tmp_path, monkeypatch, isolated_config):
+    from test_work_item_tracking import adopt, dispatch
+
+    monkeypatch.delenv("WORK_ALERT_GRACE_S", raising=False)
+    claim = "2026-11-23T19:10:00Z"
+    monkeypatch.setattr("store_work_lanes._now", lambda: claim)
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        lane = await adopt(s, members=[A])
+        await seed_legacy_done(s, lane)
+        await seed_observations(s.store, [member("completed")])
+        await s.store.open_session("fixture", "worker", role="worker", assigned_spec_id=A)
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T19:00:00Z")
+        assert not await notices(s)
+    async with instance(tmp_path) as s:
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T19:09:59Z")
+        assert not await notices(s)
+        await s.store.reconcile_work_lane_episodes(None, now_iso=claim)
+        first, = await notices(s)
+        assert "fixture:worker" in first["body"]
+        assert await dispatch(s) == 1
+        def delivered_on_clock(conn):
+            with conn:
+                conn.execute("UPDATE v2_outbound_notices SET delivered_at=? WHERE notice_id=?",
+                             (claim, first["notice_id"]))
+        await s.store.submit(delivered_on_clock)
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T20:09:59Z")
+        assert len(await notices(s)) == 1
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T20:10:00Z")
+        assert [r["meta"]["delivery_type"] for r in await notices(s)] == ["initial", "repeat"]
+        await s.store.update_session("fixture", "worker", assigned_spec_id="")
+        assert await dispatch(s) == 0
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T20:10:00Z")
+        assert len(await notices(s)) == 2
+        assert (await notices(s))[1]["terminal_at"]
+
+
+async def seed_packet(store, spec, state):
+    from external_work import ExternalWorkConfig
+
+    store.external_work_config = ExternalWorkConfig("enabled", "fixture", "Queue", "fixture-queue")
+    def write(conn):
+        with conn:
+            conn.execute("INSERT INTO v2_external_work_packets "
+                         "(watch_id,tag,spec_id,state,opened_at,state_at,evidence_at) VALUES ('fixture','packet',?,?,1,1,1)",
+                         (spec, state))
+    await store.submit(write)
+
+
+@pytest.mark.asyncio
+async def test_case_3_packet_only_no_progress_and_fresh_control(tmp_path, monkeypatch, isolated_config):
+    from test_work_item_tracking import adopt
+
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await adopt(s, members=[A, B])
+        await seed_packet(s.store, A, "review")
+        await s.store.open_session("fixture", "planner", role="planner", assigned_spec_id=B)
+        await seed_observations(s.store, [
+            dict(observed(A, "ready_for_dev"), checkpoint_first_observed_at=OLD),
+            dict(observed(B, "analysis"), checkpoint_first_observed_at="2026-11-23T18:00:00Z"),
+        ])
+        await s.store.reconcile_work_lane_episodes(None, now_iso="2026-11-23T19:00:00Z")
+        notice, = await notices(s)
+        assert notice["meta"]["spec_id"] == A and "no_progress" in notice["body"]
+
+
+@pytest.mark.parametrize("role,status", [("planner", "analysis"), ("qa", "in_progress"), ("worker", "in_progress")])
+def test_case_4_idle_seat_holds_and_final_close_pauses(role, status):
+    async def body(env):
+        lane = (await env.adopt(members=[A]))["lane"]
+        await seed_lane_work(env.store, lane["lane_id"], status)
+        stream, generation = await env.seat("idle", role=role, assigned_spec_id=A, pane_status="pane_alive")
+        env.store.lane_presence_reader = lambda: [presence(stream, generation)]
+        await env.store.reconcile_lane_lifecycle()
+        assert (await env.store.get_work_lane(lane["lane_id"]))["lane"]["work_state"] == "active"
+        await env.store.mark_closed("host-a", "idle", closed_at=NOW, pane_status="pane_dead",
+                                    expected_generation=generation)
+        env.store.lane_presence_reader = lambda: []
+        await env.store.reconcile_lane_lifecycle()
+        assert (await env.store.get_work_lane(lane["lane_id"]))["lane"]["work_state"] == "paused"
+    run(body)
+
+
+@pytest.mark.parametrize("state", ["queued", "review", "working"])
+def test_case_4_external_packets_hold_lane(state):
+    async def body(env):
+        lane = (await env.adopt(members=[A]))["lane"]
+        await seed_lane_work(env.store, lane["lane_id"], "ready_for_dev")
+        await seed_packet(env.store, A, state)
+        env.store.lane_presence_reader = lambda: []
+        await env.store.reconcile_lane_lifecycle()
+        assert (await env.store.get_work_lane(lane["lane_id"]))["lane"]["work_state"] == "active"
+    run(body)
+
+
+def test_case_5_handoff_moves_only_current_open_binding_and_checks_successor():
+    async def body(env):
+        predecessor = await env.seat("predecessor", role="lead")
+        successor = await env.seat("successor", role="lead")
+        active = (await env.adopt("stream:active", state="paused", owner="operator", lead=predecessor))["lane"]
+        other = (await env.adopt("stream:other", state="paused", owner="operator", lead=successor))["lane"]
+        done = (await env.adopt("stream:done", state="paused", owner="operator"))["lane"]
+        done = await seed_legacy_done(env, done)
+        earlier = (await env.adopt("stream:earlier", state="paused", owner="operator"))["lane"]
+
+        def historical(conn):
+            with conn:
+                conn.executemany("UPDATE v2_assistant_composite_lanes SET bound_stream_id=?,bound_generation=?,"
+                                 "bound_backend_kind='lead' WHERE lane_id=?",
+                                 [(predecessor[0], predecessor[1], done["lane_id"]),
+                                  (predecessor[0], "previous-generation", earlier["lane_id"])])
+        await env.store.submit(historical)
+        with pytest.raises(ValueError, match="work_lane_lead_already_bound.*" + other["lane_id"]):
+            await env.store.work_lane_handoff(predecessor[0], successor[0])
+        await env.op("set_lead", {"lead": None}, lane=other["lane_id"], version=other["version"])
+        moved, = await env.store.work_lane_handoff(predecessor[0], successor[0])
+        assert moved["lane_id"] == active["lane_id"]
+        for lane, lead in ((active, successor), (done, predecessor), (earlier, (predecessor[0], "previous-generation"))):
+            shown = (await env.store.get_work_lane(lane["lane_id"]))["lane"]
+            assert (shown["bound_stream_id"], shown["bound_generation"]) == lead
+    run(body)
+
+
+def test_case_5_desk_takeover_and_replay_keep_exact_generation(tmp_path):
+    from _shared.specs_service import SpecsSubsystem
+    from spawnctl import SpawnCtl
+    from test_work_lane_assignment import item, spec_update
+    from sessions import VerbError
+
+    async def body(env):
+        auth = await setup(env)
+        target = CLOSE_HOST + ":target"
+        row = await env.store.update_session(CLOSE_HOST, "target", assigned_spec_id="", role="advisor")
+        generation = row["session_generation"]
+        before = close(auth, expected_generation=generation)
+        with pytest.raises(VerbError, match="close_not_managed"):
+            await env.server._on_close(before)
+        assert item(tmp_path, "demo__span") == A
+        catalog = SpecsSubsystem(memory_root=str(tmp_path), session_summaries=lambda: [],
+                                 changed_callback=lambda _: None, debounce_s=0)
+        ctl = SpawnCtl(env.store, env.sessions, tmux=env.tmux, specs=catalog)
+        result = await spec_update(env, ctl, env.sessions, "assign", target, A, auth)
+        assert result["session"]["assigned_spec_id"] == A
+        first = await env.server._on_close(before)
+        assert first["type"] == "close.ok"
+        assert await env.server._on_close(before) == first
+        assert env.tmux.killed == ["target"]
+        replacement = await env.open("target", role="advisor")
+        assert replacement["session_generation"] != generation
+        with pytest.raises(VerbError) as refusal:
+            await env.server._on_close(before)
+        assert refusal.value.code == "lifecycle_generation_mismatch"
+        assert env.tmux.killed == ["target"]
+        assert (await env.store.fetch_session(*target.split(":", 1)))["status"] == "open"
+    scenario(body)
+
+
+def test_case_5_historical_lane_binding_does_not_manage_replacement():
+    from sessions import VerbError
+
+    async def body(env):
+        await setup(env)
+        await env.store.update_session(CLOSE_HOST, "target", assigned_spec_id="")
+        historical = await close_lane(env, pointer="lead")
+        replacement = await env.open("target", role="lead")
+        assert replacement["session_generation"] != historical["bound_generation"]
+        with pytest.raises(VerbError, match="close_not_managed"):
+            await env.server._on_close(close(await env.seat("front-desk")))
+        assert env.tmux.killed == []
+    scenario(body)
+
+
+@pytest.mark.parametrize("actor", ["operator", "self", "parent", "report"])
+def test_case_5_close_paths_transfer_children(actor):
+    from ledger import Ledger
+    from test_lifecycle_authority import OPERATOR
+
+    async def body(env):
+        await setup(env)
+        target = CLOSE_HOST + ":target"
+        await env.open("parent")
+        await env.store.update_session(CLOSE_HOST, "target", parent_stream_id=CLOSE_HOST + ":parent")
+        await env.open("child", parent_stream_id=target)
+        if actor == "report":
+            ledger = Ledger(env.store, env.sessions)
+            result = await ledger._terminate_after_report({"from_stream_id": target,
+                                                           "session_generation": await env.gen("target")})
+            assert result["closed"]
+        else:
+            auth = OPERATOR if actor == "operator" else await env.seat("target" if actor == "self" else "parent")
+            reply = await env.server._on_close(close(auth, operator_confirm=actor == "operator"))
+            assert reply["type"] == "close.ok"
+        child = await env.store.fetch_session(CLOSE_HOST, "child")
+        assert child["status"] == "open" and child["parent_stream_id"] == CLOSE_FD
+        assert env.tmux.killed == ["target"]
+    scenario(body)
+
+
+@pytest.mark.parametrize("backend_kind", ["lead", "assistant_conversation"])
+def test_case_5_routing_bind_enforces_work_lane_eligibility_and_uniqueness(backend_kind):
+    async def body(env):
+        lead = await env.seat("route-target", role="lead", parent_stream_id=FD)
+        first = (await env.adopt("stream:first", state="paused", owner="operator", lead=lead))["lane"]
+        second = (await env.adopt("stream:second", state="paused", owner="operator"))["lane"]
+        route = await env.store.admit_assistant_composite_input(
+            stream_id=second["stream_id"], input_identity="msg-bind", input_request_id="msg-bind",
+            body="Fixture bind", attachments=[], reply_to_message_id=None,
+            reply_to_question_id=None, actor_stream_id="operator:fixture")
+        await env.store.update_assistant_composite_route(
+            route["route_id"], routing_state="resolved", delivery_state="landed", dispatch_id="dispatch-bind",
+            route_target=FD, route_target_generation=env.gen,
+            route_payload={"schema_version": "assistant-router/v1", "disposition": "lane",
+                           "lane_id": second["lane_id"], "depends_on_message_id": None, "reason": "fixture"})
+        desired = {"backend_kind": backend_kind, "backend_stream_id": lead[0], "backend_generation": lead[1]}
+        msg = {"operation": "lane.bind", "request_id": "routing-bind", "composite_stream_id": second["stream_id"],
+               "dispatch_id": "dispatch-bind", "lane_id": second["lane_id"],
+               "expected_lane_version": second["version"], "evidence_refs": [], "payload": desired,
+               "_auth_context": {"token_verified": True, "stream_id": FD, "session_generation": env.gen}}
+        expected = "work_lane_lead_already_bound.*" + first["lane_id"] if backend_kind == "lead" else "work_lane_lead_ineligible"
+        with pytest.raises(ValueError, match=expected):
+            await env.composite.operation(msg, actor_stream_id=FD)
+        assert not (await env.store.get_work_lane(second["lane_id"]))["lane"]["bound_stream_id"]
+    run(body)

@@ -5455,7 +5455,7 @@ class Server:
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
-                                      WorkLaneMemberInUse, WorkLanePauseRefused)
+                                      WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if composite is None or not auth.get("token_verified"):
@@ -5493,6 +5493,8 @@ class Server:
             return await composite.operation(msg, actor_stream_id=str(auth.get("stream_id") or "") or None)
         except (WorkLaneCloseBlocked, WorkLanePauseRefused) as exc:
             raise VerbError(exc.code, str(exc), **exc.details) from exc
+        except WorkLaneLeadAlreadyBound as exc:
+            raise VerbError(exc.code, str(exc), other_lane_id=exc.other_lane_id) from exc
         except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:
@@ -5608,11 +5610,11 @@ class Server:
         if shown is None or shown["_projection_row"] is None:
             self._lane_detail_history.pop(lane_id, None)
             raise VerbError("work_lane_not_found", "no first-class lane with that id")
-        from work_lanes_projection import project_lane, presence_index, _iso_now, page_lane_detail
+        from work_lanes_projection import project_lane, session_presence, _iso_now, page_lane_detail
         row = shown["_projection_row"]
-        open_sessions = presence_index(self.sessions.list_open())
+        open_sessions = session_presence(self.sessions)
         questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
-        projected = project_lane(row, open_sessions.get(str(row.get("bound_stream_id") or "")), _iso_now(),
+        projected = project_lane(row, (open_sessions or {}).get(str(row.get("bound_stream_id") or "")), _iso_now(),
                                  all_members=True, sessions_by_stream=open_sessions,
                                  worked_by_spec=self.work_lanes.worked.values if self.work_lanes is not None else None,
                                  questions_by_spec=questions)
@@ -6419,8 +6421,6 @@ class Server:
             audit_deferred=not retry_self_close,
             allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
-            # Only an explicit own-busy-child force request may use recovery;
-            # ordinary FD closes use the same disposition guard as parents.
             busy_override_recovery=fd_busy_override,
             admission_guard=(
                 (lambda row: self._seat_close_admission(auth, caller_stream_id, target_stream_id, row))
@@ -6470,7 +6470,7 @@ class Server:
             }
         # `already_closed` is still a non-error reply: a repeated close succeeds.
         kind = "close.already_closed" if result["already_closed"] else "close.ok"
-        if result.get("reap_status") == "deferred_host_offline":
+        if result.get("reap_status") == "deferred_host_offline" and not result.get("replayed"):
             deferred = await self.store.get_deferred_reap(target_stream_id)
             if deferred:
                 await self.sessions.surface_offline_close(self.notify, deferred)
@@ -6545,6 +6545,8 @@ class Server:
         target_stream_id: str, generation: str,
     ) -> dict[str, Any]:
         result = await close()
+        if result.get("replayed"):
+            return result
         closed_now = not (result.get("failed") or result.get("deferred")
                           or result.get("already_closed") or result.get("stale_generation"))
         await self._manager_audit(
@@ -6595,24 +6597,21 @@ class Server:
         elif action == "close" and target.get("status") == "closed":
             return  # Receipt only; Sessions keeps generation-fenced repeat semantics.
         if code is None:
-            children = await self.sessions._live_children(sid)
+            desk_close = action == "close" and self.sessions.assistant.front_desk_mode
+            children = [] if desk_close else await self.sessions._live_children(sid)
             pending = await self.sessions._pending_child_spawns(sid)
             code = await self.sessions.assistant.manager_fences(
                 target, generation, msg, children=children, pending_spawns=pending,
                 allow_unavailable=action == "close")
-        if code is None and action == "close" and str((target or {}).get("status") or "") == "open":
-            # Closing a seat never closes an operator lane; that keeps its own
-            # confirmation. An unavailable authoritative read propagates.
-            if await self._operator_lane_protects(sid):
-                code = "close_operator_lane_protected"
+            if code is None and desk_close:
+                from work_attendance import managed_seat_conn
+
+                if not await self.store.submit(lambda conn: managed_seat_conn(
+                        conn, sid, generation, auth["stream_id"])):
+                    code = "close_not_managed"
         if code is not None:
             await self._manager_audit(action, msg, auth, sid, generation, result="refused", refusal_code=code)
             raise VerbError(code, f"manager {action} refused: {code}")
-
-    async def _operator_lane_protects(self, sid: str) -> bool:
-        return any(lane.get("owner_kind") == "operator" and sid in {
-            lane.get("bound_stream_id"), lane.get("visible_chat_stream_id")}
-            for lane in await self.store.work_lane_rows())
 
     async def _manager_close_admission(
         self, msg: dict[str, Any], host: str, name: str, row: dict[str, Any] | None,

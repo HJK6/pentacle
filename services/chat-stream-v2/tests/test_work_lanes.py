@@ -322,16 +322,16 @@ def test_lead_loss_reconcile_and_restart_v1_v4():
                                     pane_status="pane_dead", close_kind="manager_close")
         rows = await env.store.work_lane_rows()
         assert rows[0]["work_state"] == "active" and rows[0]["_qualifies"] is False
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
-        assert len(await lead_lost_episodes(env.store, lid)) == 1  # once
+        assert await lead_lost_episodes(env.store, lid) == []
+        assert await lead_lost_episodes(env.store, lid) == []  # once
         state["lid"] = lid
 
     async def second(env):
         shown = await env.store.get_work_lane(state["lid"])
-        # Lead loss is a fault episode, never a stored pause or lane event.
+        # Without a presence refresh, the durable binding remains as history.
         assert shown["lane"]["work_state"] == "active"
         assert [e["operation"] for e in shown["events"]] == ["adopt", "set_lead"]
-        assert [e["cleared_at"] for e in await lead_lost_episodes(env.store, state["lid"])] == [None]
+        assert await lead_lost_episodes(env.store, state["lid"]) == []
         assert shown["events"][1]["payload"]["prior_lead"]["stream_id"] == "host-a:lead-a"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -545,20 +545,20 @@ def test_each_lead_loss_path_reconciles_once_v4(path):
                 assert row is not None
         rows = {r["lane_id"]: r for r in await env.store.work_lane_rows()}
         assert rows[lid]["_qualifies"] is False and rows[lid]["work_state"] == "active"
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
+        assert await lead_lost_episodes(env.store, lid) == []
+        assert await lead_lost_episodes(env.store, lid) == []
         shown = await env.store.get_work_lane(lid)
         assert shown["lane"]["work_state"] == "active"
         assert not [e for e in shown["events"] if e.get("update_kind")]  # lead loss posts no update
         assert await lead_lost_episodes(env.store, blk["lane_id"]) == []
         blocked = (await env.store.get_work_lane(blk["lane_id"]))["lane"]
         assert (blocked["work_state"], blocked["blocker"]) == ("blocked", "b")
-        # a later qualifying set_lead is the repair: the lane never paused, and the fault clears
+        # A later qualifying set_lead replaces the historical binding.
         fresh = await env.seat("fresh-lead", role="lead", parent_stream_id=FD)
         r = await env.op("set_lead", {"lead": {"stream_id": fresh[0], "generation": fresh[1]}},
                          lane=lid, version=shown["lane"]["version"])
         assert r["lane"]["work_state"] == "active"
-        assert (await lead_lost_episodes(env.store, lid))[0]["cleared_at"] is not None
+        assert await lead_lost_episodes(env.store, lid) == []
     run(body)
 
 

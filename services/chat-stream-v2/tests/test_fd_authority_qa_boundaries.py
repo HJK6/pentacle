@@ -89,7 +89,7 @@ def test_stale_fd_cannot_configure_advisor_after_waiting_for_lock(tmp_path):
     _run(tmp_path, body, front_desk=True)
 
 
-def test_fd_own_busy_child_with_pending_disposition_refuses_last_owner_close():
+def test_fd_own_busy_child_with_pending_disposition_warns_and_closes():
     from test_fd_close_visible import setup, close, FD
     from test_lifecycle_authority import scenario, HOST as LHOST
     from test_work_unattended import cached
@@ -99,16 +99,12 @@ def test_fd_own_busy_child_with_pending_disposition_refuses_last_owner_close():
         await env.store.update_session(LHOST, 'target', role='lead', assigned_spec_id='spec_demo__item_00',
             parent_stream_id=FD)
         await env.sessions.refresh()
-        # A generic force flag cannot retire the last live attending owner.
         env.tmux.working.add('target')
-        from sessions import VerbError
-        with pytest.raises(VerbError) as refused:
-            await env.server._on_close(close(auth, force=True, request_id='fd-busy-recovery'))
-        assert refused.value.code == 'work_last_owner'
-        assert env.tmux.killed == []
-        assert (await env.store.fetch_session(LHOST, 'target'))['status'] == 'open'
+        reply = await env.server._on_close(close(auth, force=True, request_id='fd-busy-recovery'))
+        assert reply['type'] == 'close.ok' and env.tmux.killed == ['target']
+        assert any(w.get('cause') == 'last_owner' for w in reply['warnings'])
         owed = await env.store.work_owed()
-        assert not any(item['closing_stream_id'] == LHOST + ':target' for item in owed['items'])
+        assert any(item['closing_stream_id'] == LHOST + ':target' for item in owed['items'])
     scenario(body)
 
 
@@ -193,7 +189,7 @@ def test_ruling_cannot_execute_after_fd_swap_between_check_and_effect():
     asyncio.run(body())
 
 
-def test_fd_own_child_operator_lane_is_still_protected():
+def test_fd_can_close_managed_child_on_operator_lane():
     from test_fd_close_visible import setup, close, lane, FD
     from test_lifecycle_authority import scenario, HOST as LHOST
     async def body(env):
@@ -201,9 +197,8 @@ def test_fd_own_child_operator_lane_is_still_protected():
         await env.store.update_session(LHOST, 'target', parent_stream_id=FD)
         await lane(env)
         await env.sessions.refresh()
-        await _refused(env.server._on_close(close(auth, operator_confirm=True, operator_override=True)),
-            'close_operator_lane_protected')
-        assert env.tmux.killed == []
+        reply = await env.server._on_close(close(auth, operator_confirm=True, operator_override=True))
+        assert reply["type"] == "close.ok" and env.tmux.killed == ["target"]
     scenario(body)
 
 

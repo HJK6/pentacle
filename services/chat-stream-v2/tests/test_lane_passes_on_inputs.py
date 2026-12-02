@@ -307,8 +307,8 @@ async def _lead_lost(store):
 
 
 @pytest.mark.timeout(30)
-def test_bind_away_and_back_with_a_constant_roster_records_lead_lost():
-    """The bind's own reconcile request opens the episode; seat emits cannot see it."""
+def test_bind_away_and_back_with_a_constant_roster_creates_no_legacy_episode():
+    """A binding change triggers refresh without reviving retired notifications."""
     async def body(rig):
         await rig.store.submit(lambda conn: link_specs_conn(conn, "spec_fixture"))
         rig.inv.refresh()
@@ -330,11 +330,11 @@ def test_bind_away_and_back_with_a_constant_roster_records_lead_lost():
         assert await _lead_lost(rig.store) == 0, "the constant roster gives the emit no lane input"
         rig.inv.refresh()  # what lane.bind's work_lanes_changed requests
         await rig.settle()
-        assert await _lead_lost(rig.store) == 1
+        assert await _lead_lost(rig.store) == 0
         await bind(*bound)
         rig.inv.refresh()
         await rig.settle()
-        assert await _lead_lost(rig.store) == 1
+        assert await _lead_lost(rig.store) == 0
     run(body)
 
 

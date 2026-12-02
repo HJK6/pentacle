@@ -39,7 +39,7 @@ def test_list_and_show_are_read_verbs(monkeypatch, capsys):
     sent = _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list", "--include-done"]) == 0
     assert sent[-1] == {"type": "work_lanes.list", "include_done": True, "limit": 200}
-    assert "paused/lead_lost" in capsys.readouterr().out
+    assert "[paused]" in capsys.readouterr().out
     sent = _wire(monkeypatch, {"type": "work_lanes.show.ok", "lane": {"lane_id": "wl-1"}, "projection": lane,
                                "events": [], "updates": []})
     assert _run(["work-lane", "show", "wl-1", "--json"]) == 0
@@ -253,14 +253,14 @@ def test_offline_requires_explicit_root_and_literal_stdin(args):
     assert result.value.code == 2
 
 
-def test_lead_lost_fault_names_repair(monkeypatch, capsys):
+def test_legacy_active_reason_has_no_lead_lost_banner(monkeypatch, capsys):
     lane = {"lane_id": "wl-9", "version": 3, "state": "active", "state_reason": "lead_lost",
             "owner_kind": "fd", "title": "T", "lead": {"stream_id": "h:dead", "qualifies": False},
             "visible_chat": {"stream_id": "h:composite", "available": "open"}}
     _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list"]) == 0
     out = capsys.readouterr().out
-    assert "active/lead_lost — LEAD LOST — repair: set-lead wl-9" in out
+    assert "[active]" in out and "LEAD LOST" not in out and "lead_lost" not in out
 
 
 def test_unattended_is_read_only_and_reports_quality(monkeypatch, capsys):

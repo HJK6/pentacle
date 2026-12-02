@@ -273,7 +273,7 @@ def test_close_uses_existing_dirty_drain_to_observe_one_accepted_move():
 
 
 
-def test_parent_confirmed_offline_recovery_preserves_planner_debt():
+def test_parent_confirmed_offline_recovery_disposes_analysis():
     async def run():
         from test_offline_operator_close import build
         from test_work_owed import observe
@@ -290,8 +290,7 @@ def test_parent_confirmed_offline_recovery_preserves_planner_debt():
             reply = await server._on_close(msg)
             assert reply["type"] == "close.ok" and reply["reap_status"] == "deferred_host_offline"
             owed = await store.work_owed()
-            assert owed["total"] == 1
-            assert owed["items"][0]["session_generation"] == row["session_generation"]
+            assert owed["total"] == 0
             assert (await store.get_deferred_reap("remote-peer:v2-offline"))["done_at"] is None
             assert peer.kills == 0
         finally:
@@ -399,12 +398,13 @@ def test_bound_fd_busy_override_is_explicit_recovery_with_debt(case):
             msg.pop("request_id")
         if case == "stale_fd":
             auth["session_generation"] = "stale"
-        if case in {"busy", "idle"}:
-            with pytest.raises(VerbError) as error:
-                await env.server._on_close(msg)
-            assert error.value.code == "work_last_owner"
-            assert env.tmux.killed == []
-            assert error.value.extra["items"][0]["spec_id"] == "spec_demo__item_00"
+        if case in {"busy", "idle", "children"}:
+            reply = await env.server._on_close(msg)
+            assert reply["type"] == "close.ok" and env.tmux.killed == ["target"]
+            assert any(w.get("cause") == "last_owner" for w in reply["warnings"])
+            if case == "children":
+                child = await env.store.fetch_session(FD_HOST, "grandchild")
+                assert child["status"] == "open" and child["parent_stream_id"] == FD
         elif case in {"unknown", "no_force", "nonchild"}:
             reply = await env.server._on_close(msg)
             assert reply["type"] == "close.failed"
@@ -443,16 +443,16 @@ def test_bound_fd_busy_override_socket_uses_cli_force_wire_shape():
                         reply = json.loads(await ws.recv())
                         if reply.get("request_id") == "fd-cli-force":
                             break
-            assert reply["type"] == "close.error" and reply["error_code"] == "work_last_owner"
-            assert env.tmux.killed == []
-            assert (await env.store.fetch_session(FD_HOST, "target"))["status"] == "open"
+            assert reply["type"] == "close.ok" and env.tmux.killed == ["target"]
+            assert (await env.store.fetch_session(FD_HOST, "target"))["status"] == "closed"
+            assert any(w.get("cause") == "last_owner" for w in reply["warnings"])
         finally:
             await env.server.close()
     scenario(run)
 
 
 @pytest.mark.parametrize("change,code", [("parent", "close_unauthorized"),
-    ("binding", "authority_holder_required"), ("grandchild", "close_live_children")])
+    ("binding", "authority_holder_required"), ("grandchild", None)])
 def test_bound_fd_busy_override_rechecks_final_admission(change, code):
     from test_fd_close_visible import setup, close, FD
     from test_lifecycle_authority import HOST as FD_HOST, scenario, _refused
@@ -484,9 +484,15 @@ def test_bound_fd_busy_override_rechecks_final_admission(change, code):
                 await env.open("grandchild", parent_stream_id=FD_HOST + ":target")
         finally:
             resume.set()
-        await _refused(task, code)
-        assert env.tmux.killed == []
-        assert (await env.store.fetch_session(FD_HOST, "target"))["status"] == "open"
+        if code is None:
+            assert (await task)["type"] == "close.ok"
+            assert env.tmux.killed == ["target"]
+            child = await env.store.fetch_session(FD_HOST, "grandchild")
+            assert child["status"] == "open" and child["parent_stream_id"] == FD
+        else:
+            await _refused(task, code)
+            assert env.tmux.killed == []
+            assert (await env.store.fetch_session(FD_HOST, "target"))["status"] == "open"
     scenario(run)
 
 

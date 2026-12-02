@@ -75,6 +75,11 @@ async def test_admit_served_or_unverified_work(env, case):
     try:
         msg = agent(caller, role="planner" if case == "planner" else None, spec=spec,
                     initial_prompt="Check the fixture.", key="fixture-work")
+        if case == "desk":
+            with pytest.raises(VerbError) as refused:
+                await server._on_spawn(msg)
+            assert refused.value.extra["errors"][0]["code"] == "work_owner_required"
+            msg = {**msg, "role": "lead", "idempotency_key": "fixture-first-lead"}
         assert (await server._on_spawn(msg))["type"] == "spawn.pending_ruling"
         rows = await env.store.submit(lambda c: [dict(r) for r in c.execute("SELECT * FROM v2_work_attendance_causes WHERE gate='commission'")])
         causes = {"stale": "source_unverified", "unknown_pane": "seat_liveness_unverified", "slow_store": "store_timeout"}
@@ -104,10 +109,10 @@ async def test_final_assignment_loss_refuses_until_live_successor(env, action):
             await mutate()
         assert error.value.code == "work_last_owner" and error.value.extra["expected_generation"] == generation
         assert [item["spec_id"] for item in error.value.extra["items"]] == [spec]
-        await spec_update(env, ctl, server.sessions, "assign", caller[0], spec)
-        await env.store.update_session(HOST, "front-desk", pane_status="pane_alive")
+        successor, _ = await seat(env.store, "successor", assigned=spec)
+        await env.store.update_session(HOST, "successor", pane_status="pane_alive")
         await mutate()
-        assert (await env.store.submit(assigned_owners_conn))[spec] == [caller[0]]
+        assert (await env.store.submit(assigned_owners_conn))[spec] == [successor]
     finally:
         await server.lane_rulings.stop()
 
@@ -141,9 +146,9 @@ async def test_simultaneous_ordinary_closes_leave_one_live_generation(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_same_approved_close_retries_after_accepted_disposition(tmp_path):
+async def test_same_approved_desk_close_returns_admitted_result(tmp_path):
     from test_approved_close_retry import HOST as peer, journey
-    from test_work_owed import observe
+
     spec = "spec_demo__active"
     folder = tmp_path / "work/in_progress/demo__active"
     folder.mkdir(parents=True)
@@ -155,14 +160,12 @@ async def test_same_approved_close_retries_after_accepted_disposition(tmp_path):
         await accept(rig.store, folder, spec)
         rig.tmux.text = "ready\n"
         pending = await rig.request()
-        refused = await rig.approve()
-        assert refused["state"] == "approved_but_not_closed"
-        assert refused["outcome"]["error_code"] == "work_last_owner" and rig.tmux.kills == 0
-        assert refused["outcome"]["items"][0]["spec_id"] == spec
-        await observe(rig.store, "blocked", "accepted-pause", time.time() + 3, identity=spec)
-        closed = await rig.request()
-        assert closed["type"] == "close.ok" and rig.tmux.kills == 1
-        assert closed["ruling_request_id"] == pending["ruling_request_id"]
+        approved = await rig.approve()
+        verdict = approved["outcome"]
+        assert approved["state"] == "done" and verdict["type"] == "close.ok"
+        assert any(w.get("cause") == "last_owner" and w["spec_id"] == spec for w in verdict["warnings"])
+        again = await rig.request()
+        assert again["ruling_request_id"] == pending["ruling_request_id"] and rig.tmux.kills == 1
 
 
 @pytest.mark.asyncio
@@ -201,7 +204,8 @@ async def test_multi_grant_departure_checks_each_item_and_only_uncovered_ones(en
             "candidates": candidates, "errors": {}, "scanned_at": now}, settle_s=0, sweep=True)
         stream, generation = await seat(env.store, "multi", home, spec, third, assigned=third)
         await env.store.update_session(HOST, "multi", pane_status="pane_alive")
-        await env.store.update_session(HOST, "front-desk", pane_status="pane_alive")
+        await seat(env.store, "other-owner", assigned=home)
+        await env.store.update_session(HOST, "other-owner", pane_status="pane_alive")
         server.sessions.tmux = IdleTmux()
         with pytest.raises(VerbError) as error:
             await server.sessions.close(HOST, "multi", expected_generation=generation)

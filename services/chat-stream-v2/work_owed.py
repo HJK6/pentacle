@@ -64,7 +64,7 @@ def _observation(conn, state, spec):
             "document_revisions": record.get("document_revisions") or {}}
 
 
-DISPOSITION_STATUSES = {"backlog", "ready_for_dev", "blocked", "needs_qa", "completed", "deprecated"}
+DISPOSITION_STATUSES = {"analysis", "backlog", "ready_for_dev", "blocked", "needs_qa", "completed", "deprecated"}
 
 
 def _advance(episode, observation):
@@ -259,7 +259,7 @@ def disposition_commands(context, *, pause_for_owner=False, successors=None):
     if pause_for_owner:
         # The publisher client supplies the identity of whoever chooses to pause.
         move.pop("requesting_stream_id")
-        move.update(reason="Execution is paused pending a live implementation owner.",
+        move.update(status="ready_for_dev", reason="Execution is paused pending a live implementation owner.",
                     next_action=f"Assign a live implementation lead to {context['spec_id']} before resuming.")
     commands = []
     if len(expected) != 2 and not pause_for_owner:
@@ -268,6 +268,9 @@ def disposition_commands(context, *, pause_for_owner=False, successors=None):
                         for name in ("spec.md", "summary.md"))
     if len(expected) == 2 and (not pause_for_owner or set(context["document_revisions"]) == {"spec.md", "summary.md"}):
         commands.append(f"python3 {shlex.quote(client)} move <<'JSON'\n" + json.dumps(move) + "\nJSON")
+        if pause_for_owner:
+            blocked = {**move, "status": "blocked", "reason": "<reason work cannot proceed>"}
+            commands.append(f"python3 {shlex.quote(client)} move <<'JSON'\n" + json.dumps(blocked) + "\nJSON")
     if successors is None:
         commands.append(f"agent-orch spec assign <successor> {context['spec_id']}")
     else:

@@ -174,19 +174,7 @@ def progress_trail(events: list[dict[str, Any]], spec_ids: set[str], limit: int 
 
 def lane_state(lane: dict[str, Any]) -> tuple[str, str | None]:
     state, reason = lane.get("work_state"), lane.get("work_state_reason")
-    if lane_lead_lost(lane):
-        return "active", "lead_lost"
-    return state, reason
-
-
-def lane_lead_lost(lane: dict[str, Any]) -> bool:
-    """Unexpected owner loss is a fault until a qualifying lead or a deliberate hold.
-
-    Legacy rows stored ``paused/lead_lost`` by the former reconciler are the same fault
-    while their lead does not qualify; a qualifying lead clears it either way."""
-    state = lane.get("work_state")
-    legacy = state == "paused" and lane.get("work_state_reason") == "lead_lost"
-    return (state == "active" or legacy) and not lane.get("_qualifies") and not lane.get("_has_work_seat") and not lane.get("_has_external_work")
+    return state, None if reason in {"lead_lost", "lead_lost_unreconciled"} else reason
 
 
 def lane_progress(lane: dict[str, Any], *, all_members: bool = False,

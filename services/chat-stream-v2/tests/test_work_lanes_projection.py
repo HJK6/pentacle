@@ -73,6 +73,10 @@ def test_projection_matches_frozen_fixture_v10():
         row = next(r for r in rows if r["lane_id"] == lane_id)
         row["_lead_row"]["status_card"] = card
     now = fixture["inventory_frame"]["generated_at"]
+    for snapshot in (fixture["inventory_frame"], fixture["hello_field"]["work_lanes"]):
+        for lane in snapshot["lanes"]:
+            if lane["state_reason"] == "lead_lost":
+                lane["state_reason"] = "fd"
     for seed in range(5):
         shuffled = list(rows)
         random.Random(seed).shuffle(shuffled)
@@ -155,7 +159,7 @@ def test_presented_paused_before_reconcile_and_server_reads_v4_v8():
         server.work_lanes = WorkLanesInventory(env.store, sessions, server.broadcast)
         frame = await server.work_lanes.current()
         lane = frame["lanes"][0]
-        assert (lane["state"], lane["state_reason"]) == ("active", "lead_lost")
+        assert (lane["state"], lane["state_reason"]) == ("active", "fd")
         assert lane["visible_chat"]["available"] == "history"
         operator = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
         msg = {"stream_id": lead[0], "generation": lead[1], "_auth_context": operator}
@@ -244,7 +248,7 @@ def test_members_working_red_caps_and_surfaces(beyond):
         if beyond == "seat":
             for i in range(8):
                 await env.seat(f"a{i}", role="lead", visibility="hidden", parent_stream_id=FD,
-                               provider="composite", assigned_spec_id=specs[0])
+                               provider="claude", assigned_spec_id=specs[0])
         await env.seat("z-eligible", role="lead", visibility="hidden", parent_stream_id=FD,
                        assigned_spec_id=specs[-1])
         sessions = assemble_sessions(env.store, tmux=None, local_host="host-a")

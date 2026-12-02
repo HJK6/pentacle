@@ -46,11 +46,11 @@ def test_fd_lead_hidden_keeps_lane_active_t1(role):
         sessions, inv = await inventory(env)
         await sessions.set_visibility("host-a", "t1-lead", "hidden")
         lane = (await refresh(inv))[lid]
-        assert (lane["state"], lane["state_reason"]) == ("active", "fd")
+        assert (lane["state"], lane["state_reason"]) == ("paused", "work_stopped")
         assert lane["lead"]["qualifies"] is True and lane["lead"]["visibility"] == "hidden"
         row, ops = await stored(env, lid)
-        assert row["work_state"] == "active" and "lead_lost" not in ops
-        assert (await refresh(inv))[lid]["state"] == "active"  # every later pass agrees
+        assert row["work_state"] == "paused" and "lead_lost" not in ops
+        assert (await refresh(inv))[lid]["state"] == "paused"  # every later pass agrees
     run(body)
 
 
@@ -108,12 +108,12 @@ def test_fd_hidden_lead_loss_still_reconciles_once_t3(path):
             await env.store.submit(drop)
         _, inv = await inventory(env)
         lane = (await refresh(inv))[lid]
-        assert (lane["state"], lane["state_reason"]) == ("active", "lead_lost")
+        assert (lane["state"], lane["state_reason"]) == ("paused", "work_stopped")
         row, ops = await stored(env, lid)
-        assert row["work_state"] == "active" and "lead_lost" not in ops
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
+        assert (row["work_state"], ops) == ("paused", ["adopt", "set_state"])
+        assert await lead_lost_episodes(env.store, lid) == []
         await refresh(inv)
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
+        assert (await stored(env, lid))[1] == ops
     run(body)
 
 
@@ -121,8 +121,10 @@ def test_explicit_paused_blocked_done_fd_lanes_unchanged_t4():
     async def body(env):
         lead = await env.seat("t4-lead", role="lead", parent_stream_id=FD, visibility="hidden")
         paused = (await env.adopt(key="stream:t4p", state="paused", lead=lead))["lane"]
-        blocked = (await env.adopt(key="stream:t4b", state="blocked", lead=lead, blocker="keys"))["lane"]
-        done = (await env.adopt(key="stream:t4d", lead=lead))["lane"]
+        blocked_lead = await env.seat("t4-blocked", role="lead", parent_stream_id=FD, visibility="hidden")
+        done_lead = await env.seat("t4-done", role="lead", parent_stream_id=FD, visibility="hidden")
+        blocked = (await env.adopt(key="stream:t4b", state="blocked", lead=blocked_lead, blocker="keys"))["lane"]
+        done = (await env.adopt(key="stream:t4d", lead=done_lead))["lane"]
         await seed_lane_work(env.store, done["lane_id"])
         done = (await env.op("set_state", {"to": "done", "outcome": "Shipped"}, lane=done["lane_id"],
                              version=done["version"]))["lane"]
@@ -145,10 +147,11 @@ def test_operator_lanes_also_accept_dedicated_hidden_leads_t5():
         hidden = await env.seat("t5-hidden", role="lead", parent_stream_id=FD, visibility="hidden")
         lane = (await env.adopt(key="stream:t5", owner="operator", lead=hidden))["lane"]
         _, inv = await inventory(env)
-        assert (await refresh(inv))[lane["lane_id"]]["lead"]["qualifies"] is True
+        projected = (await refresh(inv))[lane["lane_id"]]
+        assert projected["lead"]["qualifies"] is True
         changed = (await env.op("set_owner", {"to": "fd", "reason": "FD manages delivery"},
-                                lane=lane["lane_id"], version=1))["lane"]
-        assert changed["bound_stream_id"] == hidden[0] and changed["work_state"] == "active"
+                                lane=lane["lane_id"], version=projected["version"]))["lane"]
+        assert changed["bound_stream_id"] == hidden[0] and changed["work_state"] == "paused"
         assert await lead_lost_episodes(env.store, lane["lane_id"]) == []
     run(body)
 
@@ -170,7 +173,7 @@ def test_hidden_seats_never_become_chat_destinations_t6():
         assert code(e) == "work_lane_visible_chat_invalid"
         _, inv = await inventory(env)
         presented = (await refresh(inv))[lane["lane_id"]]
-        assert presented["state"] == "active"
+        assert presented["state"] == "paused"
         assert presented["visible_chat"]["stream_id"] == ASSISTANT
         await env.seat("t6-unadopted", role="lead", parent_stream_id=FD, visibility="hidden")
         preview = await env.store.work_lane_adopt_preview(composite_stream_id=ASSISTANT,
@@ -193,14 +196,14 @@ def test_paused_lead_lost_recovery_is_explicit_fd_set_state_t7():
         await env.store.submit(as_before_deploy)
         _, inv = await inventory(env)
         presented = (await refresh(inv))[lane["lane_id"]]
-        assert (presented["state"], presented["state_reason"]) == ("paused", "lead_lost")
+        assert (presented["state"], presented["state_reason"]) == ("paused", None)
         assert presented["lead"]["qualifies"] is True  # eligible, but no automatic unpause
         # A qualifying lead is no owner loss, so no episode opens; resuming the stored pause stays explicit.
         assert await lead_lost_episodes(env.store, lane["lane_id"]) == []
         row, _ = await stored(env, lane["lane_id"])
         r = await env.op("set_state", {"to": "active"}, lane=lane["lane_id"], version=row["version"])
         assert r["lane"]["work_state"] == "active"
-        assert (await refresh(inv))[lane["lane_id"]]["state"] == "active"
+        assert (await refresh(inv))[lane["lane_id"]]["state"] == "paused"
         assert "lead_lost" not in (await stored(env, lane["lane_id"]))[1]
         assert await lead_lost_episodes(env.store, lane["lane_id"]) == []
     run(body)

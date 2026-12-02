@@ -15,7 +15,7 @@ FD = HOST + ":front-desk"
 REASON = "Operator fixture-directive: close absorbed kickoff; custody with FD"
 
 
-async def setup(env: Env):
+async def setup(env: Env, *, managed=True):
     await env.open("front-desk", role="lead", provider="codex", effective_model="fixture-model",
                    effective_effort="medium")
     composite = AssistantComposite(env.store, config=AssistantCompositeConfig.from_env({
@@ -26,7 +26,7 @@ async def setup(env: Env):
     }))
     env.server.assistant_composite = composite
     env.sessions.assistant.front_desk = composite
-    await env.open("target")
+    await env.open("target", assigned_spec_id="spec_demo__managed" if managed else None)
     return await env.seat("front-desk")
 
 
@@ -77,7 +77,7 @@ def test_fd_close_is_audited_without_lifecycle_or_custody_change():
     ("closed_fd", "close_unauthorized"), ("unverified", "close_unauthorized"),
     ("forged", "close_unauthorized"), ("protected", "close_protected"), ("missing_reason", "lifecycle_reason_required"),
     ("default_reason", "lifecycle_reason_required"), ("missing_request", "lifecycle_request_id_required"),
-    ("generation", "lifecycle_generation_mismatch"), ("child", "close_live_children"),
+    ("generation", "lifecycle_generation_mismatch"),
     ("pending_spawn", "close_pending_spawn"),
 ])
 def test_fd_refusals_never_terminate(monkeypatch, case, code):
@@ -105,8 +105,6 @@ def test_fd_refusals_never_terminate(monkeypatch, case, code):
             msg.pop("request_id")
         elif case == "generation":
             msg["expected_generation"] = "old-target-generation"
-        elif case == "child":
-            await env.open("child", parent_stream_id=HOST + ":target")
         elif case == "pending_spawn":
             assert await env.store.reserve_stream_id(HOST, "pending", ttl_s=60, request_id="sp", nonce="n")
             assert await env.store.record_spawn_intent(HOST, "pending",
@@ -119,14 +117,15 @@ def test_fd_refusals_never_terminate(monkeypatch, case, code):
 
 
 @pytest.mark.parametrize("pointer", ["lead", "chat"])
-def test_open_operator_lane_is_protected_despite_force_and_citation(pointer):
+def test_open_operator_lane_pointers_do_not_protect_managed_seats(pointer):
     async def run(env):
         auth = await setup(env)
         saved = await lane(env, pointer=pointer)
-        await _refused(env.server._on_close(close(auth, operator_confirm=True, operator_override=True,
-                                                 confirmation_question_id="forged")), "close_operator_lane_protected")
+        result = await env.server._on_close(close(auth, operator_confirm=True, operator_override=True,
+                                                  confirmation_question_id="forged"))
+        assert result["type"] == "close.ok"
         assert (await env.store.get_work_lane(saved["lane_id"]))["lane"] == saved
-        assert env.tmux.killed == []
+        assert env.tmux.killed == ["target"]
     scenario(run)
 
 
@@ -150,7 +149,10 @@ def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
         if failure == "audit":
             monkeypatch.setattr(store_lifecycle_authority, "append_audit", broken)
         elif failure == "lanes":
-            env.store.work_lane_rows = broken
+            import work_attendance
+            def broken_read(*args):
+                raise sqlite3.OperationalError("synthetic unavailable read")
+            monkeypatch.setattr(work_attendance, "managed_seat_conn", broken_read)
         else:
             env.store.lifecycle_authority_holder = broken
         with pytest.raises((VerbError, sqlite3.OperationalError)):
@@ -161,7 +163,7 @@ def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
 
 @pytest.mark.parametrize("change,code", [("binding", "authority_holder_required"),
     ("fd_generation", "authority_holder_required"), ("target_generation", "lifecycle_generation_mismatch"),
-    ("lane", "close_operator_lane_protected")])
+    ("unmanaged", "close_not_managed")])
 def test_admission_rechecks_after_preliminary_authorization(change, code):
     async def run(env):
         auth = await setup(env)
@@ -184,7 +186,7 @@ def test_admission_rechecks_after_preliminary_authorization(change, code):
             elif change == "target_generation":
                 await env.open("target")
             else:
-                await lane(env)
+                await env.store.update_session(HOST, "target", assigned_spec_id="")
         finally:
             resume.set()
         await _refused(task, code)
@@ -262,9 +264,9 @@ def test_owner_change_before_admission_preserves_lane_and_target():
             operator_lane = await set_owner("operator", fd_lane["version"])
         finally:
             resume.set()
-        await _refused(task, "close_operator_lane_protected")
+        assert (await task)["type"] == "close.ok"
         assert (await env.store.get_work_lane(saved["lane_id"]))["lane"] == operator_lane
-        assert env.tmux.killed == []
+        assert env.tmux.killed == ["target"]
     scenario(run)
 
 
@@ -292,6 +294,7 @@ def test_fd_preserves_external_ruling_with_or_without_report(reported):
     async def run():
         async with journey() as env:
             env.sessions.assistant.front_desk = env.server.assistant_composite
+            await env.store.update_session(*TARGET.split(":", 1), assigned_spec_id="spec_demo__managed")
             await env.store.update_session(LANE_HOST, "lane", parent_stream_id=None)
             await env.sessions.refresh()
             if not reported:
@@ -315,7 +318,7 @@ def test_fd_preserves_external_ruling_with_or_without_report(reported):
     asyncio.run(run())
 
 
-def test_fd_preserves_last_owner_and_takes_custody_on_confirmed_death():
+def test_fd_warns_and_takes_custody_on_last_owner_close():
     from test_work_unattended import cached
     async def run(env):
         auth = await setup(env)
@@ -324,19 +327,10 @@ def test_fd_preserves_last_owner_and_takes_custody_on_confirmed_death():
         await env.store.update_session(HOST, "target", role="lead", assigned_spec_id="spec_demo__item_00",
                                        parent_stream_id=HOST + ":other")
         await env.sessions.refresh()
-        await env.store.update_session(HOST, "target", parent_stream_id=FD)
-        env.tmux.working.add("target")
-        with pytest.raises(VerbError) as refused:
-            await env.server._on_close(close(auth, force=True))
-        assert refused.value.code == "work_last_owner" and env.tmux.killed == []
-        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
-
-        env.tmux.live.discard("target")
-        async def session_state(name):
-            return "alive" if name in env.tmux.live else "gone"
-        env.tmux.session_state = session_state
-        result = await env.server._on_close(close(auth, force=True, request_id="retire-dead-target"))
-        assert result["type"] == "close.ok" and env.tmux.killed == []
+        result = await env.server._on_close(close(auth))
+        assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
+        assert any(w.get("cause") == "last_owner" and w["spec_id"] == "spec_demo__item_00"
+                   for w in result["warnings"])
         owed = await env.store.work_owed()
         assert [(i["spec_id"], i["closing_stream_id"]) for i in owed["items"]] == [
             ("spec_demo__item_00", HOST + ":target")]
@@ -403,9 +397,9 @@ def test_rebound_fd_closes_every_ownership_shape_without_consent(shape):
         await env.open("other", role="lead")
         name = {"non_child": "target", "hidden_child": "hidden", "handoff_successor": "successor"}[shape]
         if shape == "hidden_child":
-            await env.open("hidden", parent_stream_id=HOST + ":other", visibility="hidden")
+            await env.open("hidden", parent_stream_id=HOST + ":other", visibility="hidden", assigned_spec_id="spec_demo__managed")
         elif shape == "handoff_successor":
-            await env.open("successor", handoff_from_stream_id=HOST + ":predecessor")
+            await env.open("successor", handoff_from_stream_id=HOST + ":predecessor", assigned_spec_id="spec_demo__managed")
         await env.report(name)
         grant = await env.grant()
         result = await env.server._on_close(close(auth_b, stream_id=f"{HOST}:{name}", request_id="b-" + name))

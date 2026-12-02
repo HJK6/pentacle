@@ -772,3 +772,28 @@ async def test_fd_scheduled_seat_commission_with_explicit_spec_is_admitted(env):
     with pytest.raises(VerbError) as exc:
         await schedule.schedule_insert(insert())
     assert exc.value.code == "work_assignment_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_handoff_preserves_only_explicitly_continued_item_grants(env, explicit):
+    from work_attendance import assigned_owners_conn
+
+    first = item(env.root, "demo__assigned")
+    second = item(env.root, "demo__grant")
+    ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    predecessor = await seat(env.store, "lead", first, second, assigned=first)
+    await env.store.update_session(HOST, "lead", pane_status="pane_alive")
+    assert await env.store.submit(assigned_owners_conn) == {first: [predecessor[0]], second: [predecessor[0]]}
+    named = {"spec_ids": [first, second]} if explicit else {}
+    msg = agent(predecessor, parent=False, name="successor", role="lead", handoff=True,
+                handoff_from_stream_id=predecessor[0], **named)
+    reply = await ctl.spawn(msg, HOST)
+    assert reply["type"] == "spawn.ok"
+    successor = await env.store.update_session(HOST, "successor", pane_status="pane_alive")
+    assert successor["assigned_spec_id"] == first and successor["spec_ids"] == [first, second]
+    assert {grant["provenance"] for grant in successor["spec_binding_provenance"]} == (
+        {"spawn_explicit"} if explicit else {"handoff_inherited"})
+    assert await env.store.submit(assigned_owners_conn) == (
+        {first: [successor["stream_id"]], second: [successor["stream_id"]]} if explicit
+        else {first: [successor["stream_id"]]})

@@ -45,12 +45,6 @@ def _lane_line(lane: dict[str, Any]) -> str:
     lead_text = (f"{lead.get('stream_id')}{'' if lead.get('qualifies') else ' (not qualifying)'}"
                  f"{' online' if presence.get('online') else ''}") if lead else "-"
     state = lane.get("state")
-    if lane.get("state_reason") in ("lead_lost", "lead_lost_unreconciled"):
-        state = f"{state}/{lane['state_reason']}"
-    if lane.get("state") == "active" and lane.get("state_reason") == "lead_lost":
-        # A daemon-presented fault: the FD repairs it; acknowledging a notice never clears it.
-        state = (f"{state} — LEAD LOST — repair: set-lead {lane.get('lane_id')} <qualifying seat>, "
-                 f"a verified restart, or set-state --to paused|blocked with a reason")
     if lane.get("blocker"):
         state = f"{state}: {lane['blocker']}"
     if lane.get("parked"):

@@ -2084,6 +2084,12 @@ class _RoutingStoreMixin:
                         backend_kind = str(payload.get("backend_kind") or "").strip()
                         if not bound or not generation or not backend_kind:
                             raise ValueError("assistant_lane_bind_invalid")
+                        if lane.get("work_state") is not None:
+                            from store_work_lanes import OPEN_WORK_STATES, require_work_lane_binding_conn
+                            if backend_kind != "lead":
+                                raise ValueError("work_lane_lead_ineligible")
+                            require_work_lane_binding_conn(conn, audit_lane_id, bound, generation,
+                                                           open_lane=lane["work_state"] in OPEN_WORK_STATES)
                         if actor_generation is not None:
                             backend = _assistant_actor_conn(conn, bound, generation)
                             if backend_kind == "lead" and (

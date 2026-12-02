@@ -37,7 +37,9 @@ def test_fd_closes_visible_seat_without_lifecycle_grant(tmp_path, isolated_tmux_
         try:
             for name in ("front-desk", "target"):
                 await tmux.new_session(name, "echo ready; exec sleep 600")
-                await sessions.open(HOST, name, provider="codex", pane_status="pane_alive", bootstrap_state="ready")
+                assignment = "spec_demo__managed" if name == "target" and protected != "chat" else None
+                await sessions.open(HOST, name, provider="codex", pane_status="pane_alive", bootstrap_state="ready",
+                                    assigned_spec_id=assignment)
             fd = await store.fetch_session(HOST, "front-desk")
             target = await store.fetch_session(HOST, "target")
             composite = AssistantComposite(store, config=AssistantCompositeConfig.from_env({
@@ -94,14 +96,14 @@ def test_fd_closes_visible_seat_without_lifecycle_grant(tmp_path, isolated_tmux_
             code, reply = await close()
             row = await store.fetch_session(HOST, "target")
             alive = await tmux.has_session("target")
-            if protected:
-                assert code == 1 and reply["error_code"] == "close_operator_lane_protected", reply
+            if protected == "chat":
+                assert code == 1 and reply["error_code"] == "close_not_managed", reply
                 assert row["status"] == "open" and alive
                 assert (await store.get_work_lane(saved_lane["lane_id"]))["lane"] == saved_lane
                 assert await store.latest_close_audit(HOST + ":target") is None
                 rows = await store.lifecycle_authority_audit_rows(limit=20)
                 assert any(r["action"] == "manager_close" and r["result"] == "refused"
-                           and r["refusal_code"] == "close_operator_lane_protected" for r in rows)
+                           and r["refusal_code"] == "close_not_managed" for r in rows)
                 # Only the independently authenticated fixture operator cleans
                 # this protected target up, through the supported close ladder.
                 cleaned = await server._on_close({"stream_id": HOST + ":target", "reason": "Dispose owned fixture",
@@ -123,6 +125,8 @@ def test_fd_closes_visible_seat_without_lifecycle_grant(tmp_path, isolated_tmux_
                        and r["reason"] == REASON and r["request_id"] for r in rows)
             audit = await store.latest_close_audit(HOST + ":target")
             assert audit["actor_kind"] == "front_desk" and audit["closed_by"] == FD
+            if protected == "lead":
+                assert (await store.get_work_lane(saved_lane["lane_id"]))["lane"] == saved_lane
             assert await store.lifecycle_authority_current() == grant
             code, repeat = await close()
             assert code == 0 and repeat["type"] == "close.already_closed", repeat
@@ -199,6 +203,7 @@ def test_rebind_then_fd_close_stale_tell_and_held_digest_follow_binding(tmp_path
             code, rebound = await cli("desk-b", "assistant", "rebind", "--target", HOST + ":desk-b",
                                       "--request-id", "socket-a-to-b", "--expected-revision", "0")
             assert code == 0 and rebound["type"] == "assistant.rebind.ok", rebound
+            await store.update_session(HOST, "target", assigned_spec_id="spec_demo__managed")
             code, closed = await cli("desk-b", "close", HOST + ":target", "--reason", REASON,
                                      "--expected-generation", rows["target"]["session_generation"])
             assert code == 0 and closed["type"] == "close.ok", closed

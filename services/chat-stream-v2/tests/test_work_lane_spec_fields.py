@@ -87,6 +87,7 @@ def test_icon_survives_actual_host_custody_transfer_and_restart(tmp_path):
 def test_lead_selection_uses_role_order_and_status_card(roles, expected):
     sessions = {f"host-a:{role}": {"status": "open", "role": role, "host": "host-a", "provider": "codex",
                                  "assigned_spec_id": SPEC, "online": True, "working": True,
+                                 "session_generation": "fixture-generation", "pane_status": "pane_alive",
                                  "status_card": {"eta_at": "2026-01-02T00:00:00Z",
                                                  "plan": [{"status": "active", "text": "Review"}]}}
                 for role in roles}
@@ -113,10 +114,12 @@ def test_inventory_omits_detail_arrays_but_show_keeps_all_members():
 def test_structured_wire_fixture_matches_both_surfaces():
     fixture = json.loads((Path(__file__).resolve().parents[3] /
                           "pentacle-chat-core/tests/fixtures/work-lanes-inventory.json").read_text())["spec_details_v1"]
-    frame = build_frame([fixture["lane"]], fixture["sessions"], now_iso=fixture["now_iso"],
+    sessions = {stream: {**row, "session_generation": "fixture-generation", "pane_status": "pane_alive"}
+                for stream, row in fixture["sessions"].items()}
+    frame = build_frame([fixture["lane"]], sessions, now_iso=fixture["now_iso"],
                         worked_by_spec=fixture["worked_by_spec"])
     shown = project_lane(fixture["lane"], None, fixture["now_iso"], all_members=True,
-                         sessions_by_stream=fixture["sessions"], worked_by_spec=fixture["worked_by_spec"])
+                         sessions_by_stream=sessions, worked_by_spec=fixture["worked_by_spec"])
     # Preserve the frozen older cell while checking the one additive empty-road key.
     assert frame["lanes"][0].pop("goal_road") == ""
     assert shown.pop("goal_road") == ""
@@ -178,7 +181,8 @@ def test_real_index_show_and_material_journal(tmp_path, monkeypatch):
 
 def test_lead_step_has_a_120_character_cap():
     sessions = {"host-a:lead": {"assigned_spec_id": SPEC, "role": "lead", "host": "host-a",
-                                "status": "open", "status_card": {"plan": [{"status": "active", "text": "Z" * 121}]}}}
+                                "status": "open", "session_generation": "fixture-generation",
+                                "pane_status": "pane_alive", "status_card": {"plan": [{"status": "active", "text": "Z" * 121}]}}}
     assert attribute_members([member()], sessions, None)[0]["lead_seat"]["active_step"] == "Z" * 119 + "…"
 
 
@@ -235,6 +239,7 @@ def _budget_frame(count):
                                   observation={"quality": "fresh", "observed_at": "2026-01-01T00:00:00Z", "error": None}))
             sessions[stream_id] = {
                 "assigned_spec_id": identity, "role": "lead", "host": "host-a", "status": "open",
+                "session_generation": "fixture-generation", "pane_status": "pane_alive",
                 "provider": "codex", "online": True, "visibility": "hidden",
                 "parent_stream_id": "host-a:" + "Z" * (41 - len(stream_id) + len("host-a:lead0")),
                 "status_card": {"goal": "Z" * 293, "eta_at": "2026-01-03T00:00:00Z",
@@ -242,7 +247,7 @@ def _budget_frame(count):
             worked_by_spec[identity] = {"elapsed_h": 100.5, "censored": True, "active_h": 10.25,
                                        "seats": 8, "qa_rounds": 4, "as_of": "2026-01-02T00:00:00Z"}
         rows.append(lane(members, lane_id=f"wl-{lane_index}", title="Z" * measured["p95_lane_title_chars"],
-                         icon="phone", bound_stream_id=f"host-a:lead{lane_index}-0", _qualifies=True))
+                         icon="phone", bound_stream_id=f"host-a:lead{lane_index}-0", bound_generation="fixture-generation", _qualifies=True))
     return build_frame(rows, sessions, worked_by_spec=worked_by_spec, now_iso="2026-01-02T00:00:00Z")
 
 

@@ -174,14 +174,14 @@ def test_untouched_work_has_no_assignment_debt(status):
             assert (await store.work_owed())["total"] == 0
             owner = await lead(store)
             await end(store, owner, "session_close")
-            assert (await store.work_owed())["total"] == int(status == "analysis")
+            assert (await store.work_owed())["total"] == 0
         finally:
             store.stop()
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("status", ["blocked", "analysis", "ready_for_dev", "needs_qa"])
-def test_fresh_nonactive_status_disposes_but_analysis_remains_active(status):
+def test_fresh_nonactive_status_disposes_assignment(status):
     async def run():
         store = Store(); store.start()
         try:
@@ -189,7 +189,7 @@ def test_fresh_nonactive_status_disposes_but_analysis_remains_active(status):
             owner = await lead(store)
             await observe(store, status, "accepted-transition", 101)
             await end(store, owner)
-            assert (await store.work_owed())["total"] == int(status == "analysis")
+            assert (await store.work_owed())["total"] == 0
         finally:
             store.stop()
     asyncio.run(run())
