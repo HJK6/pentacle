@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable
 
 import prockill
-from store_lifecycle_authority import AuthorityError
+from store_lifecycle_authority import AuthorityError, configured, front_desk_principal
 from store_qa import SpecInputsUnavailable, spec_binding_source
 from mirror import _extract_live_state, _provider_from_session_name
 from v2_runtime import iso_now
@@ -338,10 +338,10 @@ class Sessions:
         await self.hooks.on_durable_condition(kind, **fields)
 
     async def _live_children(
-        self, parent_stream_id: str, *, include_generation: bool = False,
+        self, parent_stream_id: str, *, include_generation: bool = False, check_children=None,
     ) -> list[dict[str, Any]]:
         """Read the direct open-child set from the central durable registry."""
-        children = await self.store.children_of(parent_stream_id)
+        children = await self.store.children_of(parent_stream_id, check_children=check_children)
         result: list[dict[str, Any]] = []
         for child in children:
             if not isinstance(child, dict):
@@ -371,24 +371,29 @@ class Sessions:
                                 "request_id": reservation.get("request_id")})
         return pending
 
-    async def _guard_child_preservation(self, parent_stream_id: str, *, manual_delete=False):
+    async def _guard_child_preservation(self, parent_stream_id: str, *, transfer_desk=None, desk_error=None):
         """Called with the graph lock held, before any requested termination."""
-        children = await self._live_children(parent_stream_id, include_generation=True)
         pending = await self._pending_child_spawns(parent_stream_id)
-        if manual_delete and children and not pending:
-            from store_lifecycle_authority import configured, front_desk_principal
-            desk = await self.store.read_feature(lambda conn: front_desk_principal(conn, configured(conn)))
-            if desk:
-                # Graph writes and binding changes share the caller's graph lock.
-                cursor = desk["stream_id"]
-                seen = set()
-                while cursor:
-                    if cursor == parent_stream_id or cursor in seen:
-                        raise VerbError("reparent_cycle", "Cannot transfer children to a descendant front desk")
-                    seen.add(cursor)
-                    row = await self.store.fetch_session(*self.split(cursor))
-                    cursor = (row or {}).get("parent_stream_id")
-                return {"desk": desk, "children": children}
+
+        def check_desk(conn):
+            if front_desk_principal(conn, configured(conn)) != transfer_desk:
+                raise VerbError("work_observation_changed", "Front desk changed during close preflight; retry the close")
+
+        children = await self._live_children(parent_stream_id, include_generation=True,
+            check_children=check_desk if transfer_desk and not pending else None)
+        if children and not pending and desk_error is not None:
+            raise desk_error
+        if transfer_desk and children and not pending:
+            # Graph writes and binding changes share the caller's graph lock.
+            cursor = transfer_desk["stream_id"]
+            seen = set()
+            while cursor:
+                if cursor == parent_stream_id or cursor in seen:
+                    raise VerbError("reparent_cycle", "Cannot transfer children to a descendant front desk")
+                seen.add(cursor)
+                row = await self.store.fetch_session(*self.split(cursor))
+                cursor = (row or {}).get("parent_stream_id")
+            return {"desk": transfer_desk, "children": children}
         if children or pending:
             code = "close_live_children" if children else "close_pending_spawn"
             message = "Close or explicitly reparent direct children first; settle pending child spawns"
@@ -1547,7 +1552,6 @@ class Sessions:
             return frozenset()
         def read(conn):
             from store_watch_wake import _session
-            from store_lifecycle_authority import configured, front_desk_principal
             from work_attendance import attendance_ids
             from work_owed import _close_obligations
             row = _session(conn, sid)
@@ -1634,6 +1638,14 @@ class Sessions:
         self.assistant.guard_close(first, close_kind)
         if expected_generation is None and first is not None:
             expected_generation = self._row_generation(first)
+        transfer_desk = desk_error = None
+        if (close_kind == "operator_close" and operator_confirm and first and first.get("status") == "open"
+                and self._row_generation(first) == expected_generation and self.assistant.front_desk_mode):
+            try:
+                transfer_desk = await self.store.read_feature(lambda conn: front_desk_principal(conn, configured(conn)))
+            except Exception as exc:
+                # A leaf or a pending spawn does not require a transfer destination.
+                desk_error = exc
         deadline = time.monotonic() + LEAD_CLOSE_REFRESH_TIMEOUT_S
         observed = None
         observation_available = True
@@ -1695,8 +1707,8 @@ class Sessions:
                         warnings.extend(await self._check_lead_disposition(sid, self._row_generation(row),
                             observation_available=observation_available))
                     if row is None or row.get("status") == "open":
-                        transfer = await self._guard_child_preservation(sid, manual_delete=bool(
-                            row and close_kind == "operator_close" and operator_confirm))
+                        transfer = await self._guard_child_preservation(sid,
+                            transfer_desk=transfer_desk if row else None, desk_error=desk_error if row else None)
                         if transfer:
                             attribution = {**(attribution or {}), "child_transfer": transfer}
                     async def check_attendance(recovery=None):

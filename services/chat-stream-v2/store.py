@@ -4695,7 +4695,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     # -- reserved stream-id fencing (ledger req 4) -------------------------
 
-    async def children_of(self, parent_stream_id: str) -> list[dict[str, Any]]:
+    async def children_of(self, parent_stream_id: str, *, check_children=None) -> list[dict[str, Any]]:
         """Open sessions whose direct parent is `parent_stream_id` — the handoff
         reparent set (v1 Pin 7: enumerate by `parent_stream_id ==` plainly, no
         visibility/online filter)."""
@@ -4705,6 +4705,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "SELECT * FROM sessions WHERE parent_stream_id=? AND status='open'",
                 (parent_stream_id,),
             ).fetchall()
+            if rows and check_children is not None:
+                check_children(conn)
             return [_session_row(conn, r) for r in rows]
 
         return await self.submit(_op)

@@ -556,6 +556,43 @@ def test_reparent_rechecks_the_principal_under_the_graph_lock():
     scenario(run)
 
 
+@pytest.mark.parametrize("change_binding", [False, True])
+def test_manual_delete_reads_desk_before_close_locks_and_rechecks_it(monkeypatch, change_binding):
+    async def run(env):
+        await setup(env)
+        await env.open("child", parent_stream_id=HOST + ":target")
+        read_feature = env.store.read_feature
+        held = []
+        async def observe(fn, **kwargs):
+            result = await read_feature(fn, **kwargs)
+            if isinstance(result, dict) and result.get("stream_id") == FD and "binding_revision" in result:
+                held.append((env.sessions._lifecycle_lock(HOST, "target").locked(), env.sessions._graph_lock.locked()))
+                if change_binding:
+                    env.sessions.assistant.front_desk = None
+            return result
+        monkeypatch.setattr(env.store, "read_feature", observe)
+        closing = env.server._on_close(close(OPERATOR, operator_confirm=True))
+        if change_binding:
+            with pytest.raises(VerbError, match="Front desk changed"):
+                await closing
+            assert env.tmux.killed == []
+            assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == HOST + ":target"
+        else:
+            assert (await closing)["type"] == "close.ok"
+        assert held == [(False, False)]
+    scenario(run)
+
+
+def test_manual_delete_of_leaf_succeeds_when_desk_reader_is_unavailable(monkeypatch):
+    async def run(env):
+        await setup(env)
+        async def unavailable(fn, **kwargs):
+            raise TimeoutError("desk unavailable")
+        monkeypatch.setattr(env.store, "read_feature", unavailable)
+        assert (await env.server._on_close(close(OPERATOR, operator_confirm=True)))["type"] == "close.ok"
+    scenario(run)
+
+
 def test_manual_delete_transfers_children_and_delivers_one_notice():
     from outbound_notices import OutboundNoticeQueue
     from test_outbound_notices import _RecordingComms
