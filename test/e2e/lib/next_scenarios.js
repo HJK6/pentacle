@@ -401,10 +401,24 @@ async function composer(ctx) {
   report.ok('Enter sends through the shared store', await session.eval("window.__nextSends[0].streamId === 'local:web-gate-1' && window.__nextSends[0].text === 'a\\nb'"));
   report.ok('the pending send is visible in the transcript', await session.eval("!!document.querySelector('.card .slot-chat-send-status.is-sending') || !!document.querySelector('.card .slot-chat-send-status.is-queued')"));
   await session.eval('window.__releaseNextSend(),true');
-  await session.eval(`(() => {const data=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a1sAAAAASUVORK5CYII='),c=>c.charCodeAt(0));const dt=new DataTransfer();dt.items.add(new File([data],'fixture.png',{type:'image/png'}));const input=document.querySelector('.card [data-next-file-input]');input.files=dt.files;input.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
-  await session.waitFor("!!document.querySelector('.card .next-composer-attachment')",{timeoutMs:ctx.timeoutMs});
-  await session.click('.card [data-next-send]'); await session.waitFor("window.__nextSends.length===2",{timeoutMs:ctx.timeoutMs});
-  report.ok('attachment uploads and is included in the outbound turn',await session.eval("window.__nextSends[1].attachments.length === 1 && !!window.__nextSends[1].attachments[0].key"));
+  const inputWidth = () => session.eval("document.querySelector('.card [data-next-message]').clientWidth");
+  const emptyWidth = await inputWidth();
+  await session.eval(`(() => {
+    const data = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a1sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+    const transfer = new DataTransfer();
+    for (let i = 0; i < 5; i++) {
+      transfer.items.add(new File([data], 'camera-picture-' + i + '.png', {type:'image/png'}));
+    }
+    const input = document.querySelector('.card [data-next-file-input]');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', {bubbles:true}));
+  })()`);
+  await session.waitFor("document.querySelectorAll('.card .next-composer-attachment').length === 5", {timeoutMs:ctx.timeoutMs});
+  report.ok('multiple image previews preserve the caption width', emptyWidth > 0 && await inputWidth() === emptyWidth);
+  await session.click('.card [data-next-send]');
+  await session.waitFor("window.__nextSends.length === 2", {timeoutMs:ctx.timeoutMs});
+  report.ok('all five attachments are included in the outbound turn', await session.eval(
+    "window.__nextSends[1].attachments.length === 5 && window.__nextSends[1].attachments.every(attachment => attachment.key)"));
   await cdp.sleep(100);
 
   const png = await session.eval(`(() => {
