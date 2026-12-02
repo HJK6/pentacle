@@ -2785,3 +2785,112 @@ async def test_admission_explicit_planner_packet_has_item_and_no_exemption(admis
         assert "exempt" not in packet and packet["work_item"]["spec_id"] == target
     finally:
         await server.lane_rulings.stop()
+
+
+async def _overdue_pass_rig(store, tmp_path, monkeypatch):
+    root, _, server, _ = await _rulings_rig(store, spawnctl=LinkCheckingSpawn())
+    rulings = server.lane_rulings
+    held = await server._on_spawn(_spawn_msg(root, "overdue-unchanged"))
+    await rulings.stop()
+    rid = held["ruling_request_id"]
+    await store.submit(lambda c: c.execute(
+        "UPDATE v2_assistant_lane_rulings SET deadline=0 WHERE ruling_request_id=?", (rid,)))
+    await rulings.tick(periodic=True)
+    roles = []
+    enqueue = rulings._enqueue_overdue_notice_conn
+    def observe(conn, request, now, role):
+        if not conn.execute("PRAGMA query_only").fetchone()[0]:
+            roles.append(role)
+        return enqueue(conn, request, now, role)
+    monkeypatch.setattr(rulings, "_enqueue_overdue_notice_conn", observe)
+    return rulings, rid, roles
+
+
+async def _overdue_rows(store, rid):
+    return await store.submit(lambda c: {r[0]: r[1] for r in c.execute(
+        "SELECT notice_id, body FROM v2_outbound_notices WHERE notice_id LIKE ? AND notice_id LIKE '%overdue%'",
+        ("%" + rid + "%",))})
+
+
+def test_unchanged_periodic_pass_skips_overdue_writer_callbacks(tmp_path, monkeypatch, ruling_spec_root):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            before = await _overdue_rows(store, rid)
+            assert len(before) == 2
+            await rulings.tick(periodic=True)
+            assert roles == [], f"unchanged overdue writer callbacks: {roles}"
+            assert await _overdue_rows(store, rid) == before
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["missing_requester", "reader_error"])
+def test_changed_or_unknown_overdue_pass_runs_both_writers_in_order(tmp_path, monkeypatch, ruling_spec_root, change):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            before = await _overdue_rows(store, rid)
+            if change == "missing_requester":
+                await store.submit(lambda c: c.execute(
+                    "DELETE FROM v2_outbound_notices WHERE notice_id=?", ("assistant-lane-ruling-overdue:" + rid,)))
+            else:
+                async def broken(fn, **_kw):
+                    raise RuntimeError("reader down")
+                monkeypatch.setattr(store, "read_feature", broken)
+            await rulings.tick(periodic=True)
+            assert roles == ["authority", "requester"]
+            assert await _overdue_rows(store, rid) == before
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_overdue_requester_conflict_keeps_the_authority_reminder(tmp_path, monkeypatch, ruling_spec_root):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            authority = next(k for k in await _overdue_rows(store, rid) if ":overdue:" in k)
+            await store.submit(lambda c: c.execute(
+                "DELETE FROM v2_outbound_notices WHERE notice_id=?", (authority,)))
+            await store.submit(lambda c: c.execute(
+                "UPDATE v2_outbound_notices SET payload_digest='changed' WHERE notice_id=?",
+                ("assistant-lane-ruling-overdue:" + rid,)))
+            with pytest.raises(ValueError, match="outbound_notice_conflict"):
+                await rulings.tick(periodic=True)
+            assert roles == ["authority", "requester"]
+            assert authority in await _overdue_rows(store, rid)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_overdue_writer_rechecks_a_ruling_settled_after_the_read(tmp_path, monkeypatch, ruling_spec_root):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            requester = "assistant-lane-ruling-overdue:" + rid
+            await store.submit(lambda c: c.execute("DELETE FROM v2_outbound_notices WHERE notice_id=?", (requester,)))
+            read = store.read_feature
+            async def settle_after(fn, **kw):
+                result = await read(fn, **kw)
+                if "_overdue_unchanged" in fn.__qualname__:
+                    await store.submit(lambda c: c.execute(
+                        "UPDATE v2_assistant_lane_rulings SET state='done' WHERE ruling_request_id=?", (rid,)))
+                return result
+            monkeypatch.setattr(store, "read_feature", settle_after)
+            await rulings.tick(periodic=True)
+            assert roles == ["authority", "requester"]
+            assert requester not in await _overdue_rows(store, rid)
+        finally:
+            store.stop()
+    asyncio.run(run())
