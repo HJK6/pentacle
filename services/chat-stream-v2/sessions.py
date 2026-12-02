@@ -76,16 +76,6 @@ _DAEMON_NUDGE_USER_PREFIXES = (
 )
 
 
-@dataclass
-class WorkingReply:
-    """Local receipt-bound Claude input and the latest published record in its chain."""
-
-    generation: str
-    transcript: str
-    record: str
-    input_at: float
-
-
 def genuine_activity_epoch(event: object) -> float | None:
     """Return the event's turn timestamp, never an observation timestamp."""
     if not isinstance(event, dict):
@@ -316,7 +306,6 @@ class Sessions:
         self.hosts = hosts
         self.capture_timeout_s = max(0.01, float(capture_timeout_s))
         self._inv: dict[str, dict[str, Any]] = {}
-        self._working_replies: dict[str, WorkingReply] = {}
         # All registry swaps and synchronous projections use this re-entrant
         # lock. Store reads never hold it; reconcile only holds it while it
         # compares, merges, and publishes the complete replacement map.
@@ -614,7 +603,6 @@ class Sessions:
             return None
         self._inv_epoch += 1
         self._popped_at_epoch[stream_id] = self._inv_epoch
-        self._working_replies.pop(stream_id, None)
         return self._inv.pop(stream_id, None)
 
     def _set_inventory_row_locked(self, stream_id: str, row: dict[str, Any]) -> None:
@@ -752,43 +740,6 @@ class Sessions:
                 "genuine_activity_generation": generation if generation and valid else None,
             })
             return dict(row)
-
-    def observe_working_input(self, sid: str, generation: str, event: dict[str, Any]) -> None:
-        """A durable native input makes this generation eligible for a pane read."""
-        raw = event["raw"]
-        record = raw.get("jsonl_record_uuid")
-        transcript = raw.get("source_session_identity")
-        epoch = genuine_activity_epoch(event)
-        if (not record or not transcript or epoch is None or raw.get("returned_to_prompt")
-                or raw.get("subtype") == "queued-command"):
-            return
-        with self._inventory_context():
-            row = self._inv.get(sid) or {}
-            floor = _event_timestamp_epoch(row.get("created_at"))
-            if row.get("session_generation") != generation or floor is None or epoch < floor:
-                return
-            if event.get("receipt_id") and event.get("receipt_delivery") != "not_landed":
-                self._working_replies[sid] = WorkingReply(generation, transcript, record, epoch)
-            elif (prior := self._working_replies.get(sid)) and prior.transcript == transcript:
-                self._working_replies.pop(sid)
-
-    def advance_working_reply(self, sid: str, generation: str, transcript: str | None, parent: str | None,
-                              record: str | None, *, terminal: bool = False) -> None:
-        """Follow the submitted native chain. Its published terminal ends the hold."""
-        with self._inventory_context():
-            turn = self._working_replies.get(sid)
-            if (turn is None or turn.generation != generation or turn.transcript != transcript
-                    or not record or turn.record not in (parent, record)):
-                return
-            if terminal:
-                self._working_replies.pop(sid)
-            else:
-                turn.record = record
-
-    def pending_working_reply(self, key: tuple[str, str]) -> WorkingReply | None:
-        with self._inventory_context():
-            turn = self._working_replies.get(key[0])
-            return turn if turn is not None and turn.generation == key[1] else None
 
     def apply_genuine_activity_event(
         self, stream_id: str, event: dict[str, Any], *, expected_generation: str | None = None,
