@@ -104,6 +104,7 @@
   "sessions:Sessions.close.locals.check_attendance": "core",
   "spawnctl:SpawnCtl._spawn_impl": "core",
   "spawnctl:SpawnCtl._work_link_refusal": "core",
+  "store:Store._children_for_desk_transfer": "feature_write",
   "store:Store._read": "core",
   "store:Store._reconcile_ingested_tell": "core",
   "store:Store._settle_bound_sends_after_close": "core",

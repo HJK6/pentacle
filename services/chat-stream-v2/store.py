@@ -4695,19 +4695,31 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     # -- reserved stream-id fencing (ledger req 4) -------------------------
 
+    @staticmethod
+    def _children_of_conn(conn: sqlite3.Connection, parent_stream_id: str, check_children=None) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM sessions WHERE parent_stream_id=? AND status='open'",
+            (parent_stream_id,),
+        ).fetchall()
+        if rows and check_children is not None:
+            check_children(conn)
+        return [_session_row(conn, r) for r in rows]
+
+    async def _children_for_desk_transfer(self, parent_stream_id, check_children):
+        def _op(conn):
+            return self._children_of_conn(conn, parent_stream_id, check_children)
+
+        return await self.submit(_op)
+
     async def children_of(self, parent_stream_id: str, *, check_children=None) -> list[dict[str, Any]]:
         """Open sessions whose direct parent is `parent_stream_id` — the handoff
         reparent set (v1 Pin 7: enumerate by `parent_stream_id ==` plainly, no
         visibility/online filter)."""
+        if check_children is not None:
+            return await self._children_for_desk_transfer(parent_stream_id, check_children)
 
-        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                "SELECT * FROM sessions WHERE parent_stream_id=? AND status='open'",
-                (parent_stream_id,),
-            ).fetchall()
-            if rows and check_children is not None:
-                check_children(conn)
-            return [_session_row(conn, r) for r in rows]
+        def _op(conn):
+            return self._children_of_conn(conn, parent_stream_id)
 
         return await self.submit(_op)
 

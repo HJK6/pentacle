@@ -207,7 +207,33 @@ FEATURE_GROUPS = (
     "mirror_lookup", "lane_lifecycle", "watch_wake", "window_schedule", "owed_items", "external_work",
     "front_desk_digest", "outbound_finisher", "voice_reconcile", "capacity_retry", "work_index_sweep",
     "nudge_history_tail", "nudge_states", "usage_provenance", "session_lineage", "composite_activity",
+    "desk_child_transfer",
 )
+
+
+@pytest.mark.asyncio
+async def test_child_discovery_attributes_only_guarded_turn_to_desk_transfer(store, caplog, monkeypatch):
+    from test_feature_rules import load_pin
+
+    parent = "fixture:parent"
+    await store.open_session("fixture", "child", parent_stream_id=parent)
+    await finish_prior_store_calls(store)
+    caplog.set_level(logging.INFO, logger="chat_streamd_v2.store")
+    monkeypatch.setattr(store_call_diag, "SLOW_LINE_S", 0)
+    checked = []
+    ordinary = await store.children_of(parent)
+    guarded = await store.children_of(parent, check_children=lambda conn: checked.append(True))
+    await store.submit(lambda conn: store.call_diag._summarize(time.monotonic()))
+
+    assert ordinary == guarded and len(guarded) == 1
+    assert checked == [True]
+    turns = [line["name"].partition(".locals.")[0] for line in lines(caplog, "store_call_slow")
+             if line["name"].startswith("Store.")]
+    labels = load_pin()["writer_callers"]
+    assert [(name, labels["store:" + name]) for name in turns] == [
+        ("Store.children_of", "core"), ("Store._children_for_desk_transfer", "feature_write")]
+    [hour] = lines(caplog, "store_call_top")
+    assert hour["feature_groups"]["desk_child_transfer"]["calls"] == 1
 
 
 def test_hourly_lines_carry_feature_groups_ungrouped_bucket_and_feature_queue_wait(caplog):

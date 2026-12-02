@@ -24,7 +24,10 @@ with the lock it is taken under stays on the writer, is labelled `feature_write`
 here: `get_assistant_binding` and the error-alert rebind's `notice_rows(writer=True)`
 under the assistant binding lock, `assistant_composite_activity_summary` under the
 activity lock, and question scope's `list_session_lineage` for voice validation under
-the assistant binding lock. Actor-scoped asset lists and usage inspect keep the
+the assistant binding lock. During a confirmed manual close, `Store._children_for_desk_transfer`
+rechecks the exact front-desk principal for live children under the lifecycle and graph locks.
+The `desk_child_transfer` group counts the whole guarded writer turn. Ordinary child discovery
+uses the core `Store.children_of` call. Actor-scoped asset lists and usage inspect keep the
 lineage and provenance reads on the writer under the actor lock. The nudger's
 `NudgeJob.event_tail` uses the writer until the archive pair is bound because
 its page projection can initialize the pair and needs retained receipts.
