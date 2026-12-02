@@ -206,13 +206,15 @@ class RemotePresence:
                 if position[0] != file_id or position[1] > end:
                     state.reply = None
             return
-        raw = event["raw"]
-        if raw.get("is_sidechain") or raw.get("subtype") == "queued-command" or raw.get("returned_to_prompt"):
+        raw = event.get("raw") if isinstance(event, dict) else None
+        if (not isinstance(raw, dict) or raw.get("is_sidechain")
+                or raw.get("subtype") == "queued-command" or raw.get("returned_to_prompt")):
             return
         if state is not None:
             state.reply = None
-        if (not event.get("receipt_id") or event.get("receipt_delivery") == "not_landed"
-                or event["text"].lstrip().startswith("/")):
+        text = event.get("text")
+        if (not isinstance(text, str) or text.lstrip().startswith("/")
+                or not event.get("receipt_id") or event.get("receipt_delivery") == "not_landed"):
             return
         stamp = operator_user_epoch(event, row.get("created_at"))
         if stamp is not None and 0 <= time.time() - stamp < self.cfg.working_reply_bridge_ms / 1000:
@@ -959,8 +961,7 @@ class RemotePresence:
             if working:
                 if observed_input_spinner:
                     elapsed = parse_working_label_seconds(working_label)
-                    # Spinner labels have whole-second resolution. A turn that
-                    # started after the previous observation cannot own its hold.
+                    # Whole-second labels can prove the spinner started after our last observation.
                     if elapsed is not None and gap >= (elapsed + 1) * 1000:
                         state.reply = None
                 state.last_working_ms = now_ms

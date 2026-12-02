@@ -111,8 +111,7 @@ class IngestHooks:
     on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # stream ids
     #: (episode, reason) -> a truthy ref once the incident is recorded, else None.
     on_identity_blocked: Callable[[str, str], Awaitable[Any]] = _ignore_async
-    # (admitted session row, native position, committed USER or None for a published turn end)
-    on_claude_turn: Callable[..., None] = _ignore
+    on_claude_turn: Callable[..., None] = _ignore  # admitted row, native position, committed USER or terminal None
 
 
 @dataclass
@@ -222,6 +221,15 @@ class _StreamIngest:
     checkpoint_hold: str = ""
     checkpoint_last: dict = field(default_factory=dict)
     provenance_pass: tuple | None = None
+    turn_hook_warned: bool = False
+
+    def notify_turn(self, stream_id: str, hook: Callable[[dict | None], None], event: dict | None) -> None:
+        try:
+            hook(event)
+        except Exception:  # An observer failure must never interrupt transcript ingestion.
+            if not self.turn_hook_warned:
+                self.turn_hook_warned = True
+                log.exception("Claude turn hook failed sid=%s", stream_id)
 
 
 def _jsonl_event_identity(payload: dict) -> tuple:
@@ -394,7 +402,7 @@ async def append_ingested_event(
     on_incomplete: Callable[[str], None] | None = None,
     commit_gaps_ms: list[float] | None = None,
     proof_wake: ProofWake | None = None,
-    on_user_commit: Callable[[dict], None] | None = None,
+    on_user_commit: tuple[_StreamIngest, Callable[[dict | None], None]] | None = None,
 ) -> int | None:
     """Append one event under its raw identity, stamping durable receipt metadata."""
     if (not _segments_prepared and hasattr(store, "prepare_native_input_events")
@@ -433,7 +441,8 @@ async def append_ingested_event(
         # The commit returned: wake proof waiters before projection can fail.
         proof_wake.signal(stream_id)
     if seq is not None and on_user_commit is not None and corrected.get("kind") == "USER":
-        on_user_commit(corrected)
+        state, hook = on_user_commit
+        state.notify_turn(stream_id, hook, corrected)
     if routing_integrity is not None:
         try:
             observation = await routing_integrity.observe_claude_event(corrected)
@@ -619,21 +628,21 @@ class Ingest:
             request_timing.reset(token)
         return outcome, n, (monotonic() - visit_started) * 1000, timing
 
-    def _claude_admissions(self, records, ends, row, file_id):
+    def _claude_admissions(self, records, ends, row, st):
         host, name = self.sessions.split(row["stream_id"])
         groups = normalize_claude_jsonl_records_grouped(records, host=host, session_name=name)
         for record, group, end in zip(records, groups, ends):
-            position = (file_id, end)
+            hook = partial(self.hooks.on_claude_turn, row, (st.file_id, end))
             for event in group:
-                committed = partial(self.hooks.on_claude_turn, row, position) if event["kind"] == "USER" else None
-                yield event, committed
+                yield event, (st, hook) if event.get("kind") == "USER" else None
             # All visible blocks of this record have now passed publication.
             message = record.get("message")
             ended = (record.get("type") == "assistant" and isinstance(message, dict)
                      and message.get("stop_reason") == "end_turn")
-            interrupted = record.get("type") == "user" and any(e["raw"].get("interrupted") for e in group)
+            interrupted = record.get("type") == "user" and any(
+                isinstance(e.get("raw"), dict) and e["raw"].get("interrupted") for e in group)
             if not record.get("isSidechain") and (ended or interrupted):
-                self.hooks.on_claude_turn(row, position, None)
+                st.notify_turn(row["stream_id"], hook, None)
 
     def _take_queue_records(self, sid, st, records, ends) -> None:
         """Hand each newly read `enqueue` to the queue map before the span's
@@ -1553,7 +1562,7 @@ class Ingest:
                 default_session_id=st.session_id,
             )
         if provider == "claude":
-            admissions = self._claude_admissions(records, record_end_offsets, row, st.file_id)
+            admissions = self._claude_admissions(records, record_end_offsets, row, st)
             self._take_queue_records(sid, st, records, record_end_offsets)
         else:
             admissions = ((event, None) for event in events)
