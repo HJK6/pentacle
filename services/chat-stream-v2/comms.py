@@ -2572,6 +2572,8 @@ class Comms:
         )
         if own_receipt is not None:
             plan = replace(plan, meta=normalize_send_meta(own_receipt.get("meta")))
+        if not winner_confirmed and winner.get("replay_source"):
+            plan.meta["_replay_source"] = winner["replay_source"]
         winner_attempts = winner.get("attempts")
         winner_attempts = winner_attempts if isinstance(winner_attempts, int) else None
         # A replay of a send the provider holds in its native queue stays queued.
@@ -2636,6 +2638,7 @@ class Comms:
         except Exception:
             send_counter.failures += 1
         timing = SendAttempt()
+        timing.phases = dict.fromkeys("hint_post hint_admitted visit first_read prepare writer_enqueue writer_start insert commit event_id line_end size_sample_at sample_bytes".split())
         timing.started = started
         timing.parent = request_timing.get()
         token = request_timing.set(timing)
@@ -2643,6 +2646,9 @@ class Comms:
         refusal = None
         try:
             result = await self._send(msg, request_id)
+            elapsed = time.monotonic() - started
+            if elapsed >= 1 and timing.phases["hint_post"] is not None:
+                asyncio.create_task(self.ingest.log_slow_send(result["to_stream_id"], digest, elapsed, timing.phases.copy()))
             send_counter.record(started, result, backend=backend)
         except VerbError as exc:
             refusal = exc.code
@@ -2696,6 +2702,7 @@ class Comms:
                 msg_id=msg.get("msg_id", 0), existing_reviewer=True,
             )
         receipt_id = f"receipt-{uuid.uuid4()}"
+        request_timing.get().physical_receipt = receipt_id
         # Atomic idempotency claim: collapse retries of ONE logical send (the
         # client keeps optimistic_id stable and rotates only request_id) into a
         # single physical delivery. The check + 'accepted' claim run in one

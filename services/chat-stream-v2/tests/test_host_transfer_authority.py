@@ -714,7 +714,11 @@ def test_overdue_successor_reminder_preserves_requester_notice(tmp_path, request
             assert successor["recipient_stream_id"] == authority["target"]
             assert json.loads(successor["metadata"])["authority_generation"] == authority["target_generation"]
             assert await notice(requester_id) == carried
+            roles = []
+            enqueue = rulings._enqueue_overdue_notice_conn
+            rulings._enqueue_overdue_notice_conn = lambda conn, rid, now, role: (roles.append(role), enqueue(conn, rid, now, role))[1]
             await enqueue_overdue()
+            assert roles == (["authority", "requester"] if requester_state == "conflict" else [])
             assert await notice(authority_id) == successor
             assert await notice(requester_id) == carried
     asyncio.run(run())

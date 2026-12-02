@@ -229,12 +229,20 @@ function createForeclosureViewer(container, read, { now = Date.now } = {}) {
     let reply;
     try { reply = await read(); } catch {}
     if (current !== generation) return;
+    if (reply?.ok) {
+      try {
+        render(reply);
+        lastGood = reply;
+      } catch {
+        // Rendering may already have changed the DOM when it encounters a malformed field.
+        reply = null;
+      }
+    }
+    if (!reply?.ok) render(lastGood);
     const message = reply?.ok
       ? (reply.stale ? 'Dashboard data is stale.' : reply.state ? '' : 'No foreclosure CSV batch has been published.')
       : (lastGood?.state ? 'Refresh failed. Showing the last available data.' : 'Foreclosure batch data is unavailable. Retrying…');
     if (status.textContent !== message) status.textContent = message;
-    if (reply?.ok) lastGood = reply;
-    render(lastGood);
     timer = setTimeout(() => void poll(current), POLL_MS);
   }
 

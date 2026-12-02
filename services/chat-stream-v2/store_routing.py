@@ -222,6 +222,50 @@ CREATE TABLE IF NOT EXISTS v2_assistant_composite_question_bridges (
 )
 """
 
+def _existing_outbound_notice_conn(
+    conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
+    recipient_stream_id: str, tell_id: str, digest: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    """The row insertion would find for this identity, and whether insertion would
+    accept it unchanged. Read-only."""
+    existing = conn.execute(
+        """SELECT * FROM v2_outbound_notices
+           WHERE notice_id=? OR dedupe_key=? OR tell_id=?
+           LIMIT 1""",
+        (notice_id, dedupe_key, tell_id),
+    ).fetchone()
+    if existing is None:
+        return None, False
+    prior = dict(existing)
+    return prior, (
+        prior.get("payload_digest") == digest
+        and prior.get("kind") == kind
+        and prior.get("dedupe_key") == dedupe_key
+        and prior.get("recipient_stream_id") == recipient_stream_id
+        and prior.get("tell_id") == tell_id
+    )
+
+
+def outbound_notice_unchanged_conn(
+    conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
+    recipient_stream_id: str, tell_id: str, body: str,
+    source_stream_id: str | None = None, episode_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> bool:
+    """True only when `_insert_outbound_notice_conn` would return an existing row
+    without writing or raising. Read-only, for a periodic would-change question."""
+    metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"))
+    digest = _outbound_notice_digest(
+        kind, dedupe_key, recipient_stream_id, tell_id, body, metadata_json,
+        source_stream_id or "", episode_id or "",
+    )
+    prior, matches = _existing_outbound_notice_conn(
+        conn, notice_id=notice_id, kind=kind, dedupe_key=dedupe_key,
+        recipient_stream_id=recipient_stream_id, tell_id=tell_id, digest=digest,
+    )
+    return prior is not None and matches
+
+
 def _insert_outbound_notice_conn(
     conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
     recipient_stream_id: str, tell_id: str, body: str,
@@ -241,21 +285,12 @@ def _insert_outbound_notice_conn(
         source_stream_id or "",
         episode_id or "",
     )
-    existing = conn.execute(
-        """SELECT * FROM v2_outbound_notices
-           WHERE notice_id=? OR dedupe_key=? OR tell_id=?
-           LIMIT 1""",
-        (notice_id, dedupe_key, tell_id),
-    ).fetchone()
-    if existing is not None:
-        prior = dict(existing)
-        if (
-            prior.get("payload_digest") != digest
-            or prior.get("kind") != kind
-            or prior.get("dedupe_key") != dedupe_key
-            or prior.get("recipient_stream_id") != recipient_stream_id
-            or prior.get("tell_id") != tell_id
-        ):
+    prior, matches = _existing_outbound_notice_conn(
+        conn, notice_id=notice_id, kind=kind, dedupe_key=dedupe_key,
+        recipient_stream_id=recipient_stream_id, tell_id=tell_id, digest=digest,
+    )
+    if prior is not None:
+        if not matches:
             raise ValueError(
                 "outbound_notice_conflict: identity reused with a different payload "
                 f"(notice_id={notice_id}, dedupe_key={dedupe_key})"

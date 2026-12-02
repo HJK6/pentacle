@@ -154,7 +154,6 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       entry.detailRevision = null;
     }
     entry.deferred = false;
-    entry.hiddenRevisionChanged = false;
     entry.status = 'failed';
     entry.error = errorMessage(error);
     entry.settledAt = now();

@@ -114,6 +114,20 @@ def _row(host: str, name: str) -> dict[str, object]:
     return {"host": host, "session_name": name, "stream_id": f"{host}:{name}"}
 
 
+@pytest.mark.parametrize("fields", [
+    {"raw": {}}, {"raw": {}, "text": None}, {"text": "hello"},
+    {"text": "hello", "raw": None}, {"text": "hello", "raw": ["unexpected"]},
+])
+def test_malformed_receipted_user_cannot_arm_working(fields):
+    from datetime import datetime, timezone
+
+    row = {**_row(LOCAL, "v2-receipt"), "session_generation": "gen"}
+    presence = RemotePresence(_sessions_with([row]), _FakeHosts(LOCAL, {}, {}))
+    event = {"kind": "USER", "timestamp": datetime.now(timezone.utc).isoformat(), "receipt_id": "r", **fields}
+    presence.observe_claude_turn(row, ((1, 2, 1), 17), event)
+    assert not presence._capture_state
+
+
 async def _observe_and_apply(presence: RemotePresence) -> int:
     observations = await presence.observe_once()
     stamped = sum(

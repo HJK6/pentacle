@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { stageRows } = require('../renderer/next/foreclosure_viewer');
+const { createForeclosureViewer, stageRows } = require('../renderer/next/foreclosure_viewer');
 
 const counts = { raw: 19, intake: 14, matched: 6, held: 1, qualified: 3 };
 const byId = (stage, extra = {}) => Object.fromEntries(stageRows({ stage, counts, ...extra }).map(row => [row.id, row]));
@@ -40,4 +40,34 @@ test('verified, held, sent, failed and zero-eligible cases do not imply a paid s
   assert.equal(zero.csv.detail, 'No eligible leads');
   const blocked = byId('blocked');
   assert(Object.values(blocked).every(row => !row.current && row.state !== 'running'));
+});
+
+test('a malformed source preserves the last batch and the next poll recovers', async t => {
+  const { JSDOM } = require('jsdom');
+  const { window } = new JSDOM('<main></main>');
+  global.document = window.document;
+  t.after(() => { delete global.document; window.close(); });
+  const root = window.document.querySelector('main');
+  const batches = [
+    { batch_id: 'first', sources: [{ source_id: 'county' }] },
+    { batch_id: 'broken', sources: [null] },
+    { batch_id: 'next', sources: [] },
+  ];
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const viewer = createForeclosureViewer(root, async () => ({ ok: true, state: batches.shift() }));
+  t.after(() => viewer.hide());
+  viewer.show();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.querySelector('h2').textContent, 'Batch first');
+
+  t.mock.timers.tick(10_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.querySelector('h2').textContent, 'Batch first');
+  assert.equal(root.querySelector('tbody th').textContent, 'county');
+  assert.match(root.querySelector('[role=status]').textContent, /Refresh failed/);
+
+  t.mock.timers.tick(10_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.querySelector('h2').textContent, 'Batch next');
+  assert.equal(root.querySelector('[role=status]').textContent, '');
 });

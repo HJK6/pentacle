@@ -646,6 +646,53 @@ def _send_receipt_row(
     return result
 
 
+def _coalesced_winner(conn, row, display_text, attachments):
+    import receipt_proof
+    from tell_proof import delivery_wire, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE
+
+    winner = _send_receipt_row(row, include_rowid=True)
+    if (row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES
+            or row["display_text"] != display_text or row["attachments_json"] != attachments):
+        return winner
+    target, reason = row["to_stream_id"], row["reason"] or ""
+    source = [row["request_id"], row["receipt_id"]]
+    if reason.startswith("coalesced_replay:"):
+        source = (winner.get("meta") or {}).get("_replay_source")
+        if not isinstance(source, list) or len(source) != 2 or not all(isinstance(k, str) for k in source):
+            return winner
+    winner["replay_source"] = source
+    # Any refused or conflicting physical claim makes this lookup inconclusive.
+    bound = history_query(conn,
+        "SELECT r.*,e.event_json,e.session_created_at AS birth FROM v2_send_receipts r JOIN session_event_tail e "
+        "ON e.event_id=CASE WHEN json_valid(r.meta_json) THEN json_extract(r.meta_json,'$._input_proof.proof_event_id') END AND e.stream_id=r.to_stream_id "
+        "WHERE r.to_stream_id=?1 AND r.request_id=?2 AND r.receipt_id=?3 AND NOT EXISTS "
+        "(SELECT 1 FROM v2_send_receipts x WHERE x.to_stream_id=?1 AND x.request_id=?2 AND "
+        "(x.state='not_landed' OR x.reason='front_desk_held' OR x.display_text!=?4 OR x.attachments_json!=?5)) "
+        "ORDER BY r.rowid DESC LIMIT 1", (target, *source, display_text, attachments)).fetchone()
+    if bound is None:
+        return winner
+    birth, generation = _history_lifecycle_conn(conn, target, None)
+    proof = receipt_proof.bound_input_proof(bound, birth, generation)
+    event = json.loads(bound["event_json"])
+    wire = delivery_wire(event)
+    if (not proof or bound["birth"] != birth or event.get("kind") not in {"TELL", "USER"}
+            or event.get("stream_id") != target or not isinstance(wire, str) or wire != proof.get("wire_text")
+            or hashlib.sha256(wire.encode()).hexdigest() != proof.get("wire_sha256")
+            or isinstance(event.get("raw"), dict) and event["raw"].get("bug_ref") == "ambiguous_delivery_span"):
+        return winner
+    if [event.get("request_id"), event.get("receipt_id")] != source:
+        mirror = history_query(conn, "SELECT meta_json FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+            "AND receipt_id=? AND reason LIKE 'coalesced_replay:%' ORDER BY rowid DESC LIMIT 1",
+            (target, event.get("request_id"), event.get("receipt_id"))).fetchone()
+        if not mirror or json.loads(mirror["meta_json"]).get("_replay_source") != source:
+            return winner
+    rival = history_query(conn, f"SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
+        f"AND {RECEIPT_PROOF_WIRE}=? AND receipt_id!=? LIMIT 1", (target, wire, source[1])).fetchone()
+    if not rival:
+        winner.update(state="landed", delivery="landed", submission_confirmed=True)
+    return winner
+
+
 def _project_send_receipt_row(
     conn: sqlite3.Connection, row: sqlite3.Row, **options: bool,
 ) -> dict[str, Any]:
@@ -2654,7 +2701,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._read_ready.notify_all()
         return await fut
 
-    async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False) -> Any:
+    async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False, send_trace=None) -> Any:
         """Run `fn(conn)` on the store thread; await its result.
 
         `settle_on_cancel` callers (attachment lock owners) keep awaiting an
@@ -2699,6 +2746,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if timing is not None and timing.owner is not None and fut.done() and not fut.cancelled():
                 stamps = getattr(fut, "store_timestamps", None)
                 if stamps is not None:
+                    if send_trace is not None:
+                        send_trace.update(writer_enqueue=stamps[0], writer_start=stamps[1])
                     timing.add(*stamps)
                     timing.resume_s += time.monotonic() - stamps[2]
 
@@ -4695,17 +4744,31 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     # -- reserved stream-id fencing (ledger req 4) -------------------------
 
-    async def children_of(self, parent_stream_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _children_of_conn(conn: sqlite3.Connection, parent_stream_id: str, check_children=None) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM sessions WHERE parent_stream_id=? AND status='open'",
+            (parent_stream_id,),
+        ).fetchall()
+        if rows and check_children is not None:
+            check_children(conn)
+        return [_session_row(conn, r) for r in rows]
+
+    async def _children_for_desk_transfer(self, parent_stream_id, check_children):
+        def _op(conn):
+            return self._children_of_conn(conn, parent_stream_id, check_children)
+
+        return await self.submit(_op)
+
+    async def children_of(self, parent_stream_id: str, *, check_children=None) -> list[dict[str, Any]]:
         """Open sessions whose direct parent is `parent_stream_id` — the handoff
         reparent set (v1 Pin 7: enumerate by `parent_stream_id ==` plainly, no
         visibility/online filter)."""
+        if check_children is not None:
+            return await self._children_for_desk_transfer(parent_stream_id, check_children)
 
-        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                "SELECT * FROM sessions WHERE parent_stream_id=? AND status='open'",
-                (parent_stream_id,),
-            ).fetchall()
-            return [_session_row(conn, r) for r in rows]
+        def _op(conn):
+            return self._children_of_conn(conn, parent_stream_id)
 
         return await self.submit(_op)
 
@@ -7186,7 +7249,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.rollback()
                 raise
 
-        inserted, committed_at, fates = await self.submit(_op)
+        trace = next((e["send_trace"] for e in entries if e.get("send_trace")), None)
+        inserted, committed_at, fates = await self.submit(_op, **({"send_trace": trace} if trace else {}))
         if mirror_fates is not None:
             mirror_fates.extend(fates.get(index) for index in range(len(inserted)))
         # Count committed sequences before post-commit proof reconciliation.
@@ -7194,7 +7258,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if timing is not None and timing.owner is not None and timing.owner is asyncio.current_task():
             timing.events_appended += sum(isinstance(result, int) for result in inserted or ())
         if inserted is not None:
-            for entry, result in zip(entries, inserted):
+            for entry, result, prepared_row in zip(entries, inserted, prepared):
+                if trace and entry.get("send_trace") is trace and type(result) is int and trace["event_id"] is None:
+                    trace.update(prepare=prepared_row[4], event_id=result, commit=committed_at)
                 if result is not ENTRY_DROPPED:
                     if committed_at is not None and result is not None:
                         transcript_at = _iso_epoch(entry["event"].get("timestamp"))
@@ -7619,7 +7685,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 and str(latest["state"]) != "not_landed"
                 and str(latest["delivery"]) != "not_landed"
             ):
-                return {"coalesced": True, "winner": _send_receipt_row(latest, include_rowid=True)}
+                return {"coalesced": True, "winner": _coalesced_winner(conn, latest, display_text, encoded_attachments)}
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,
