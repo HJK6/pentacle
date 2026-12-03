@@ -136,7 +136,7 @@ class WorkflowControls(unittest.TestCase):
                 self.assertEqual(len(steps), 1)
                 step = steps[0]
                 with self.subTest(control='timeout'):
-                    self.assertEqual(step.get('timeout-minutes'), '10')
+                    self.assertEqual(step.get('timeout-minutes'), '20' if job_id == 'contracts' else '10')
                 with self.subTest(control='install'):
                     commands = [shlex.split(line, comments=True)
                                 for line in step['run'].splitlines()
@@ -145,8 +145,13 @@ class WorkflowControls(unittest.TestCase):
                     self.assertEqual(len(installs), 1)
                     args = installs[0]
                     self.assertEqual(args[2:args.index('install')],
-                                     ['-o', 'Acquire::Retries=1',
+                                     ['-o', 'Acquire::Retries=3' if job_id == 'contracts' else 'Acquire::Retries=1',
                                       '-o', 'Acquire::http::Timeout=30'])
+                if job_id == 'contracts':
+                    update = 'sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update'
+                    with self.subTest(control='update-retry'):
+                        self.assertEqual(step['run'].count(update), 2)
+                        self.assertIn(f'if ! {update}; then', step['run'])
 
     def test_old_command_and_selection_union(self):
         commands = [(step.get('working-directory', ''), step.get('run', ''))

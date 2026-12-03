@@ -5543,6 +5543,7 @@ def inspect(args: argparse.Namespace) -> int:
                 args.stream_id,
                 msg_id=args.msg_id,
                 event_tail=args.event_tail,
+                include_usage_provenance=getattr(args, "usage_provenance", False),
                 timeout=float(getattr(args, "timeout", 30.0) or 30.0),
             )
         )
@@ -5553,12 +5554,14 @@ def inspect(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch inspect: {message}", file=sys.stderr)
         return exit_code
+    raw = response.get("inspect") if isinstance(response.get("inspect"), dict) else response
     if args.json:
-        raw = response.get("inspect") if isinstance(response.get("inspect"), dict) else response
         print(json.dumps(raw, separators=(",", ":")))
     elif response.get("type") == "inspect_stream.ok" or response.get("ok"):
         max_text = None if getattr(args, "full", False) else getattr(args, "max_text", None) or 160
         _print_inspect_pretty(response, max_text=max_text)
+        if getattr(args, "usage_provenance", False) and "usage_provenance" in raw:
+            print("usage_provenance:", json.dumps(raw["usage_provenance"]))
     else:
         print(json.dumps(response, separators=(",", ":")), file=sys.stderr)
     return 0 if response.get("type") == "inspect_stream.ok" or response.get("ok") else 1
@@ -7046,6 +7049,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("stream_id")
     inspect_parser.add_argument("--msg-id", type=int)
     inspect_parser.add_argument("--event-tail", type=int)
+    inspect_parser.add_argument("--usage-provenance", action="store_true", help="include the usage provenance summary")
     inspect_text = inspect_parser.add_mutually_exclusive_group()
     inspect_text.add_argument("--full", action="store_true", help="print event text without truncation")
     inspect_text.add_argument("--max-text", type=_positive_int_arg, help="maximum event-text characters to print")
