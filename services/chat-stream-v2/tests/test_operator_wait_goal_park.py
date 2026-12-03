@@ -2,6 +2,7 @@
 import json
 
 import pytest
+import yaml
 
 from _shared.work_goals import goal_id, project_goals
 from test_work_lane_goals import _goal_row, adopt_with_goal, projected, reconcile, scanner, write_goal, write_item
@@ -102,14 +103,14 @@ def test_all_parked_preview_keeps_existing_goal_envelope_budget():
 
 
 def with_metadata(text, values):
-    block = "\n".join(f"{key}: {json.dumps(value)}" for key, value in values.items())
+    block = yaml.safe_dump(values, allow_unicode=True, sort_keys=False, width=2000).rstrip("\n")
     return text.replace("\n---\n", f"\n{block}\n---\n", 1)
 
 
-def test_goal_detail_exposes_full_park_reason_and_keeps_lane_state_and_completion(tmp_path):
+@pytest.mark.parametrize("reason", ["Wait. " + "é" * 274, "Wait until the next review ---", "Wait --- for the review"],
+                         ids=["280-characters", "dash-suffix", "dash-infix"])
+def test_goal_detail_exposes_full_park_reason_and_keeps_lane_state_and_completion(tmp_path, reason):
     root = tmp_path / "memory"
-    reason = "Wait. " + "é" * 274
-    assert len(reason) == 280
 
     async def body(env):
         lane = await adopt_with_goal(env, state="paused", owner="operator")
@@ -128,7 +129,9 @@ def test_goal_detail_exposes_full_park_reason_and_keeps_lane_state_and_completio
         shown, initial = await show()
         assert initial["completion_pending"] is True
         assert initial["goals"][0]["goal_id"] == goal_id("epic_fixture")
-        charter.write_text(with_metadata(original_charter, {**PARK, "parked_reason": reason}))
+        parked_charter = with_metadata(original_charter, {**PARK, "parked_reason": reason})
+        assert f"parked_reason: {reason}\n" in parked_charter
+        charter.write_text(parked_charter)
         parked_shown, parked = await show()
         assert parked["detail_revision"] != initial["detail_revision"]
         assert identities(parked) == list(reversed(identities(initial)))
