@@ -614,7 +614,10 @@ class WorkLanesInventory:
                     # Complete, settle and reopen lanes from their goals before the
                     # episode alerts and the frame are built from the new state.
                     await self.store.reconcile_lane_lifecycle()
-                    await self.store.reconcile_work_lane_episodes(self.episode_sink)
+                    questions = await self.questions_by_spec()
+                    await self.store.reconcile_work_lane_episodes(
+                        self.episode_sink, question_specs=None if questions is None else frozenset(questions),
+                    )
                     reconciled = True
                 except Exception:
                     # The next inventory observation retries rather than skipping as unchanged.
@@ -723,7 +726,7 @@ class WorkLanesInventory:
             return None
         try:
             return await self.open_questions()
-        except Exception:  # noqa: BLE001 - question attribution is display-only
+        except Exception:  # noqa: BLE001 - an unavailable question source yields unknown
             log.exception("work lanes question attribution unavailable")
             return None
 

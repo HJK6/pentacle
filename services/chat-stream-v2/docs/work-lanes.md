@@ -1011,7 +1011,7 @@ An ordinary pause and automatic resume use the same execution set, over all effe
 
 Open, unparked lanes carry `activity`: `working`, `waiting_on_dot`, `waiting_on_you`, `blocked`, or `idle`, in that precedence order. It is null when session or question inputs are unavailable; done and parked lanes omit it.
 
-### Daily tracking notices
+### Item tracking notices
 
 A release-qualified deployment opts in with `PENTACLE_ITEM_TRACKING_RELEASE=1`.
 Before 2026-11-23 19:00 UTC the release owner also supplies
@@ -1031,9 +1031,20 @@ reads hold the occurrence open. Repair the source Status, restore a live owner
 or record the disposition named in the notice. A verified clear closes the
 occurrence and cancels unattempted delivery. A later recurrence opens a new one.
 
+A fresh blocked item with no open question starts a `blocked_idle` cause when
+its progress clock is older than `WORK_LANE_STALE_H` (24 hours by default).
+The clock uses the first observed checkpoint until progress is recorded.
+The rule applies across the board, including items outside lanes and items
+with seats. A parked lane, goal or item Tracking declaration has no effect.
+A Status-line update, an increase in checked criteria, a move out of blocked
+or an open question for the item clears this cause. An unknown question set,
+unavailable index, stale observation or unknown clock holds the cause. The
+daemon checks the latest question snapshot again before delivery and omits an
+unverified blocked cause from any notice it rebuilds for another verified cause.
+
 The ordinary outbox delivers each item to the current front desk. A new cause
-can prompt an update. Continuing causes repeat once per elapsed 86,400 seconds
-from successful dispatch. Missed intervals coalesce. Retries use the original
+can prompt an update. Continuing causes repeat every `WORK_ALERT_REPEAT_S`
+(3600 seconds by default) from successful dispatch. Missed intervals coalesce. Retries use the original
 tell ID and possible input stays bound to its original generation for proof.
 For diagnosis, read `tools/work_tracking_counts.sql` on a read-only connection
 to the daemon store. Each alert row counts distinct delivered notice IDs in
@@ -1050,4 +1061,4 @@ and dispose of pending tracking rows in the stopped store. Terminalize only
 proven-unsent rows. Settle any possible input through its original tell proof
 before switching consumers. Retain the activation cursor, incident rows,
 report history and outbound receipts for recovery. A fixture may inject a shorter Store interval
-for its own sweep. Production uses the daily constant.
+for its own sweep.
