@@ -10,6 +10,7 @@ from store_host_transfer import effective_ruling, successor
 import asyncio
 from datetime import datetime, timezone
 from contextlib import nullcontext
+from contextvars import Context
 import hashlib
 import json
 import logging
@@ -2135,7 +2136,7 @@ class AssistantLaneRulings:
 
     def _ensure_worker(self) -> None:
         if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._run(), name="assistant-lane-rulings")
+            self._worker = asyncio.create_task(self._run(), name="assistant-lane-rulings", context=Context())
 
     async def start(self) -> None:
         self._ensure_worker()
