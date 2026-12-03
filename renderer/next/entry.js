@@ -455,7 +455,8 @@ function normalBoundary(element) {
   if (!rows.length || !scroller.clientHeight) return null;
   const bottom = rows.at(-1).getBoundingClientRect().bottom;
   const padding = scroller.scrollHeight - (bottom - scroller.getBoundingClientRect().top + scroller.scrollTop);
-  const limit = bottom + Math.max(0, padding) - 8 * scroller.clientHeight;
+  const leading = rows[0].getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+  const limit = bottom + Math.max(0, padding) + Math.max(0, leading) - 8 * scroller.clientHeight;
   return rows.find(row => row.getBoundingClientRect().top >= limit) || rows.at(-1);
 }
 function rowCountFor(element, id, key, max) {
@@ -624,8 +625,11 @@ function paintRows(element, id) {
   if (!pane.expanded && scroller.clientHeight && scroller.scrollHeight > 8 * scroller.clientHeight + 2) {
     const boundary = normalBoundary(element);
     const visible = place?.key && [...element.querySelectorAll('[data-transcript-key]')].find(row => row.dataset.transcriptKey === place.key);
-    if (place?.key && (!visible || (boundary && visible.getBoundingClientRect().top < boundary.getBoundingClientRect().top))) {
-      // The reader's row would be evicted. Keep the existing DOM until they return to its tail.
+    const first = boundary && transcriptRows(element)[0];
+    const removed = first && boundary ? boundary.getBoundingClientRect().top - first.getBoundingClientRect().top : 0;
+    if (place?.key && (!visible || (boundary && (visible.getBoundingClientRect().top < boundary.getBoundingClientRect().top
+        || restoreTranscriptPlace(element, place) - removed < 0)))) {
+      // Preserve the reader if trimming removes the row or makes its offset unreachable.
       if (view.replaceTranscriptHtml) view.replaceTranscriptHtml(element, oldHtml);
       else element.innerHTML = oldHtml;
       element.dataset.rendered = oldHtml; pane.rows = oldRows; pane.tail = oldTail; pane.holding = true;

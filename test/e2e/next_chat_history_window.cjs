@@ -171,6 +171,8 @@ async function run(){
     await page.locator('.chat-card:not([hidden]) .next-scroll-bottom').click();
     
     const append=async(n,count)=>{for(let j=n;j<n+count;j++){const row=daemon.appendTarget('Live row '+j+' — '+('multi-line sample text '.repeat(16)));}await page.waitForTimeout(300);await page.waitForTimeout(220);};
+    // Match the hosted phone geometry where trimming one row would require a negative scrollTop.
+    if (process.env.HISTORY_TALL_ROWS === '1') await page.addStyleTag({content:'.chat-card .slot-chat-v3-turn > .slot-chat-row{height:216px}'});
     await append(1,100);
     await inner.getByText('Live row 100 — ',{exact:false}).waitFor({state:'attached'});
     await page.waitForFunction(id=>{const e=document.querySelector(`.card .thread-inner[data-stream-id="${id}"]`),s=e?.parentNode;return s && s.scrollHeight-s.clientHeight-s.scrollTop<=2;},targetId);
@@ -182,6 +184,14 @@ async function run(){
     for(let n=101;n<341;n+=30)await append(n,30);
     capture.after=await measure();
     capture.afterAnchor=await inner.evaluate((el,key)=>{const s=el.parentNode,row=[...el.querySelectorAll('[data-transcript-key]')].find(x=>x.dataset.transcriptKey===key);return {present:!!row,offset:row?.getBoundingClientRect().top-s.getBoundingClientRect().top};},capture.anchor.key);
+    if (process.env.HISTORY_TALL_ROWS === '1') {
+      capture.arrowBefore=await page.locator('.chat-card:not([hidden]) .next-scroll-bottom').isVisible();
+      fs.mkdirSync(out,{recursive:true}); fs.writeFileSync(path.join(out,`history-tall-${width}.json`),JSON.stringify(capture,null,2));
+      assert(capture.arrowBefore && capture.afterAnchor.present && Math.abs(capture.anchor.offset-capture.afterAnchor.offset)<2, 'detached anchor preserved');
+      assert(capture.pinned.scrollHeight <= 8*capture.pinned.client+2, 'pinned transcript bounded');
+      assert(capture.after.scrollHeight <= 8*capture.after.client+2, 'detached transcript bounded');
+      return;
+    }
     
     await page.waitForFunction(id => (window.PentacleChatStore.getState().eventBucketsByStream?.[id]?.events || []).some(e=>e.text?.startsWith('Live row 340')), targetId);
     const card=page.locator('.chat-card:not([hidden])').first();
