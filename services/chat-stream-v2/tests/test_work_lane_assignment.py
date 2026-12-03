@@ -772,3 +772,61 @@ async def test_fd_scheduled_seat_commission_with_explicit_spec_is_admitted(env):
     with pytest.raises(VerbError) as exc:
         await schedule.schedule_insert(insert())
     assert exc.value.code == "work_assignment_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_handoff_preserves_only_explicitly_continued_item_grants(env, explicit, record_testsuite_property):
+    from datetime import datetime, timedelta
+    from assistant_composite import AssistantComposite
+    from test_work_lane_episodes import seed_observations, member
+    from test_work_lanes import Env, FD, _config, assert_routed_reply_delivered, seed_routed_lane_input
+    from work_attendance import assigned_owners_conn
+
+    first = item(env.root, "demo__assigned")
+    second = item(env.root, "demo__grant")
+    ctl, _sessions, _tmux = await setup(env.root, env.store, env.monkeypatch)
+    predecessor = await seat(env.store, "lead", first, second, assigned=first)
+    await env.store.update_session(HOST, "lead", pane_status="pane_alive")
+    desk = await env.store.open_session(*FD.split(":", 1), provider="codex", visibility="visible", pane_pid="4242")
+    composite = AssistantComposite(env.store, config=_config(desk["session_generation"]))
+    await composite.ensure_projection()
+    try:
+        lanes = Env(env.store, composite, desk["session_generation"])
+        adopted = (await lanes.adopt(state="paused", owner="operator", lead=predecessor, members=[first, second]))["lane"]
+        await seed_routed_lane_input(env.store, adopted, predecessor)
+        assert await env.store.submit(assigned_owners_conn) == {first: [predecessor[0]], second: [predecessor[0]]}
+        named = {"spec_ids": [first, second]} if explicit else {}
+        msg = agent(predecessor, parent=False, name="successor", role="lead", handoff=True,
+                    handoff_from_stream_id=predecessor[0], **named)
+        reply = await ctl.spawn(msg, HOST)
+        assert reply["type"] == "spawn.ok"
+        successor = await env.store.update_session(HOST, "successor", pane_status="pane_alive")
+        assert successor["assigned_spec_id"] == first and successor["spec_ids"] == [first, second]
+        assert {grant["provenance"] for grant in successor["spec_binding_provenance"]} == (
+            {"spawn_explicit"} if explicit else {"handoff_inherited"})
+        assert await env.store.submit(assigned_owners_conn) == (
+            {first: [successor["stream_id"]], second: [successor["stream_id"]]} if explicit
+            else {first: [successor["stream_id"]]})
+        await assert_routed_reply_delivered(env.store, adopted, (successor["stream_id"], successor["session_generation"]))
+
+        env.store.lifecycle_front_desk = {"name": composite.config.name, "env_binding": composite._env_binding()}
+        env.monkeypatch.setenv("PENTACLE_ITEM_TRACKING_RELEASE", "1")
+        env.monkeypatch.setenv("WORK_ALERT_GRACE_S", "600")
+        stamp = datetime.fromisoformat("2026-11-23T19:00:00+00:00")
+        await seed_observations(env.store, [dict(member("in_progress"), spec_id=spec) for spec in (first, second)])
+
+        async def unattended(seconds):
+            await env.store.reconcile_work_lane_episodes(None, now_iso=(stamp + timedelta(seconds=seconds)).isoformat())
+            return await env.store.submit(lambda conn: [tuple(row) for row in conn.execute(
+                "SELECT recipient_stream_id FROM v2_outbound_notices WHERE kind='work_item_tracking' "
+                "AND json_extract(metadata,'$.spec_id')=? AND EXISTS (SELECT 1 "
+                "FROM json_each(metadata,'$.tracking_causes') WHERE json_extract(value,'$.condition')='unattended')", (second,))])
+
+        assert await unattended(0) == await unattended(599) == []
+        assert await unattended(600) == ([] if explicit else [(FD,)])
+        record_testsuite_property("phase_a_journey", "handoff_named_reply" if explicit else "handoff_context_reply")
+        if not explicit:
+            record_testsuite_property("phase_a_journey", "handoff_context_unattended_after_grace")
+    finally:
+        await composite.stop()

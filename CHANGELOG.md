@@ -11,6 +11,10 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+## 2026-12-03
+
+- Pause lanes when their work stops and resume them when work starts. Show which items have attending leads, send hourly notices for continuing item problems, and carry open child seats to the front desk when their parent closes.
+
 - Label chat history replies with the session generation they were read from, and session rows with the durable sequence of the message their preview shows. [Protocol changes within version 2](docs/chat_protocol.md#protocol-versions)
 
 - Keep remote provider spawns available while a healthy satellite processes its next heartbeat. The last completed heartbeat still expires after 120 seconds.

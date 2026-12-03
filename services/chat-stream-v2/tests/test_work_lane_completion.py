@@ -944,8 +944,12 @@ def test_real_assigned_backend_counts_as_actual_work(tmp_path, monkeypatch, role
             idle = await env.store.get_work_lane(lid)
             assert idle['lane'] == before['lane'] and idle['events'] == before['events']
             working = True
-            assert (await lifecycle(env))['resumed'] == [lid]
+            expected = [] if role == 'protected' else [lid]
+            assert (await lifecycle(env))['resumed'] == expected
             after = await env.store.get_work_lane(lid)
+            if role == 'protected':
+                assert after['lane'] == before['lane'] and after['events'] == before['events']
+                return
             assert after['lane']['work_state'] == 'active'
             assert after['lane']['version'] == before['lane']['version'] + 1
             assert len(after['events']) == len(before['events']) + 1

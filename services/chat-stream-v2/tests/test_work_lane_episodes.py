@@ -199,20 +199,16 @@ def test_unknown_does_not_open_and_unavailable_retries_same_fact():
     run(body)
 
 
-def test_stale_clear_on_leave_active_and_immediate_recur():
+def test_stale_wire_fact_cannot_open_an_episode():
     async def body(env):
         lane = (await env.adopt())["lane"]
         sink = RecordingSink()
-        stamp = "2030-01-01T00:00:00.000Z"
+        stamp = "2030-01-01T00:00:00Z"
+        shown = (await env.store.get_work_lane(lane["lane_id"]))["_projection_row"]
+        assert lane_progress(shown, now_iso=stamp)["stale"]
         await env.store.reconcile_work_lane_episodes(sink, now_iso=stamp)
-        assert [r["kind"] for r in await episodes(env.store)] == ["stale"]
-        await env.op("set_state", {"to": "paused", "reason": "Fixture checkpoint hold", "next_action": "Resume after the fixture dependency clears"}, lane=lane["lane_id"], version=1)
-        await env.store.reconcile_work_lane_episodes(sink, now_iso=stamp)
-        assert len(sink.calls) == 1
-        await env.op("set_state", {"to": "active"}, lane=lane["lane_id"], version=2)
-        await env.store.reconcile_work_lane_episodes(sink, now_iso=stamp)
-        assert [r["sequence"] for r in await episodes(env.store)] == [1, 2]
-        assert len(sink.calls) == 2
+        assert not await episodes(env.store)
+        assert not sink.calls
     run(body)
 
 
@@ -452,22 +448,6 @@ def test_pending_fact_survives_fd_rebind_and_crash_after_sink_return():
         assert len(sink.committed) == 1 and sink.calls[0] == sink.calls[1]
         assert len(sink.lines) == 1 and sink.lines[0][1] == "initial-fd-generation"
         assert (await episodes(env.store))[0]["emitted_ref"]
-    run(body)
-
-
-def test_renewed_freshness_clears_stale_without_recovery_fact():
-    async def body(env):
-        lane = (await env.adopt(members=["spec_demo__span"]))["lane"]
-        await seed_observations(env.store, [obs("in_progress")])
-        sink = RecordingSink()
-        await env.store.reconcile_work_lane_episodes(sink, now_iso="2030-01-01T00:00:00Z")
-        assert len(sink.calls) == 1 and sink.calls[0]["kind"] == "stale"
-        fresh = dict(member("in_progress"), source_changed_at="2030-01-01T00:00:00Z")
-        await seed_observations(env.store, [fresh])
-        await env.store.reconcile_work_lane_episodes(sink, now_iso="2030-01-01T00:00:01Z")
-        assert (await episodes(env.store))[0]["cleared_at"] is not None
-        assert len(sink.calls) == 1
-        assert (await env.store.get_work_lane(lane["lane_id"]))["lane"]["version"] == lane["version"]
     run(body)
 
 

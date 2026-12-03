@@ -135,35 +135,44 @@ def _activity(row: dict[str, Any]) -> str:
     return "idle" if row.get("online") else "unknown"
 
 
-def attribute_members(members: list[dict[str, Any]], sessions_by_stream: dict[str, dict[str, Any]],
-                      questions_by_spec: dict[str, dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """D1: each member row gains the open seats assigned to it and its open questions.
+def attributed_seats(sessions_by_stream, desk=None):
+    from work_attendance import attendance_ids, item_seat
 
-    Only the effective work assignment attributes a seat; inherited authority
-    tags never do."""
-    from store_specs import effective_assignment
-    by_spec: dict[str, list[dict[str, Any]]] = {}
-    for stream_id, row in sessions_by_stream.items():
-        assigned = effective_assignment(row)
-        if assigned and str(row.get("status") or "open") == "open":
-            by_spec.setdefault(assigned, []).append({
-                "stream_id": stream_id, "role": row.get("role"), "host": row.get("host"),
-                "visibility": row.get("visibility"), "parent_stream_id": row.get("parent_stream_id"),
-                "activity": _activity(row), "last_activity": row.get("last_activity")})
+    by_spec = {}
+    for stream, row in sessions_by_stream.items():
+        if item_seat(row, stream, desk):
+            for item in attendance_ids(row):
+                by_spec.setdefault(item, []).append((stream, row))
+    return by_spec
+
+
+def attribute_members(members: list[dict[str, Any]], sessions_by_stream: dict[str, dict[str, Any]],
+                      questions_by_spec: dict[str, dict[str, Any]] | None, *, seats_by_spec=None) -> list[dict[str, Any]]:
+    from work_attendance import item_lead_live
+
+    by_spec = attributed_seats(sessions_by_stream) if seats_by_spec is None else seats_by_spec
     out = []
     for member in members:
-        seats = sorted(by_spec.get(member["spec_id"], []),
-                       key=lambda seat: (_ROLE_ORDER.get(str(seat["role"] or ""), 9), seat["stream_id"]))
+        rows = sorted(by_spec.get(member["spec_id"], []),
+                      key=lambda pair: (_ROLE_ORDER.get(pair[1].get("role"), 9), pair[0]))
+        seats = []
+        for stream, row in rows:
+            live = sessions_by_stream.get(stream)
+            if live is None or live.get("session_generation") != row.get("session_generation"):
+                live = row
+            seats.append({"stream_id": stream, "role": row.get("role"), "host": row.get("host"),
+                          "visibility": row.get("visibility"), "parent_stream_id": row.get("parent_stream_id"),
+                          "activity": _activity(live), "last_activity": live.get("last_activity")})
         question = (questions_by_spec or {}).get(member["spec_id"]) or {}
-        lead = next((seat for seat in seats if seat["role"] in {"lead", "nexus"}), None)
+        lead = next(((seat, row) for seat, (_, row) in zip(seats, rows) if item_lead_live(row)), None)
         lead_seat = None
         if lead:
-            row = sessions_by_stream[lead["stream_id"]]
+            seat, row = lead
             card = _status_card(row.get("status_card"))
             step = card["active_step"]
             if isinstance(step, str) and len(step) > 120:
                 step = step[:119] + "…"
-            lead_seat = {key: lead[key] for key in ("stream_id", "host", "activity")}
+            lead_seat = {key: seat[key] for key in ("stream_id", "host", "activity")}
             lead_seat.update(provider=row.get("provider"), eta_at=card["eta_at"], active_step=step)
         out.append({**member, "seats": seats[:SEAT_CAP], "seats_total": len(seats),
                     "lead_seat": lead_seat,
@@ -198,7 +207,8 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                  *, index_available: bool | None = None, all_members: bool = False,
                  sessions_by_stream: dict[str, dict[str, Any]] | None = None,
                  questions_by_spec: dict[str, dict[str, Any]] | None = None,
-                 worked_by_spec: dict[str, dict[str, Any] | None] | None = None) -> dict[str, Any]:
+                 worked_by_spec: dict[str, dict[str, Any] | None] | None = None,
+                 seats_by_spec=None) -> dict[str, Any]:
     lane = dict(lane)
     if index_available is not None:
         lane["_work_index_available"] = index_available
@@ -228,7 +238,14 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
             activity = "idle"
     progress = lane_progress(lane, now_iso=now_iso, index_available=index_available, all_members=all_members)
     detail_keys = detail_member_keys()
-    if sessions_by_stream is not None:
+    if sessions_by_stream is not None and lane.get("_attendance_desk", None) is not False:
+        from work_attendance import item_lead_live
+        by_spec = (attributed_seats(lane.get("_attendance_rows", sessions_by_stream), lane.get("_attendance_desk"))
+                   if seats_by_spec is None else seats_by_spec)
+        lane["_moving_specs"] = {m["spec_id"] for m in lane.get("_members", []) if
+            (m.get("status") == "analysis" and by_spec.get(m["spec_id"])) or
+            (m.get("status") == "in_progress" and any(item_lead_live(row)
+                for _, row in by_spec.get(m["spec_id"], ())))}
         # Preserve the installed client's needs-you gate even when every
         # question-bearing member falls beyond its eight-row inventory preview.
         if not all_members and not any((questions_by_spec or {}).get(m["spec_id"], {}).get("count")
@@ -237,7 +254,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
                                     if (questions_by_spec or {}).get(m["spec_id"], {}).get("count")), None)
             if question_member is not None and progress["members"]:
                 progress["members"] = [*progress["members"][:-1], question_member]
-        progress["members"] = attribute_members(progress["members"], sessions_by_stream, questions_by_spec)
+        progress["members"] = attribute_members(progress["members"], sessions_by_stream, questions_by_spec, seats_by_spec=by_spec)
     progress["members"] = [{**{k: v for k, v in member.items()
                                if not k.startswith("_") and (all_members or k not in detail_keys | {"criteria", "transitions"})},
                              "worked": (worked_by_spec or {}).get(member["spec_id"]),
@@ -361,6 +378,7 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
                                                   "revision": record.get("source_hash")}}
     lane = {key: value for key, value in shown["lane"].items()
             if not key.startswith("_") and key not in {"members", "members_json", "hue_open_order"}}
+    lane["work_state_reason"] = projected.get("state_reason")
     lane["members"] = [member["spec_id"] for member in page]
     response = {"type": "work_lanes.show.ok", "lane": lane, "projection": projection,
                 "events": shown["events"][-SHOW_EVENT_BOUND:], "events_total": len(shown["events"]),
@@ -385,19 +403,28 @@ def server_order(lanes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def project_lanes(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[str, Any]],
+def project_lanes(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[str, Any]] | None,
                   now_iso: str | None = None, *, index_available: bool | None = None,
                   questions_by_spec: dict[str, dict[str, Any]] | None = None,
                   worked_by_spec: dict[str, dict[str, Any] | None] | None = None) -> list[dict[str, Any]]:
     now_iso = now_iso or _iso_now()
-    lanes = [project_lane(row, presence_by_stream.get(str(row.get("bound_stream_id") or "")), now_iso,
-                          index_available=index_available, sessions_by_stream=presence_by_stream,
-                          questions_by_spec=questions_by_spec, worked_by_spec=worked_by_spec)
-             for row in rows]
+    presence = presence_by_stream or {}
+    by_desk = {}
+    lanes = []
+    for row in rows:
+        desk = row.get("_attendance_desk")
+        attendance = row.get("_attendance_rows", presence_by_stream)
+        key = (desk, id(attendance))
+        if attendance is not None and desk is not False and key not in by_desk:
+            by_desk[key] = attributed_seats(attendance, desk)
+        lanes.append(project_lane(row, presence.get(str(row.get("bound_stream_id") or "")), now_iso,
+                                  index_available=index_available, sessions_by_stream=presence_by_stream,
+                                  questions_by_spec=questions_by_spec, worked_by_spec=worked_by_spec,
+                                  seats_by_spec=by_desk.get(key)))
     return server_order(lanes)
 
 
-def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[str, Any]],
+def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[str, Any]] | None,
                 *, now_iso: str | None = None, cap: int = LANE_FRAME_CAP,
                 work_index: dict[str, Any] | None = None,
                 questions_by_spec: dict[str, dict[str, Any]] | None = None,
@@ -417,6 +444,15 @@ def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[s
 
 def presence_index(open_sessions: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {str(row.get("stream_id") or ""): row for row in open_sessions if isinstance(row, dict)}
+
+
+def session_presence(sessions):
+    try:
+        rows = sessions.list_open()
+        return presence_index(rows) if isinstance(rows, list) else None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        log.exception("work lane session inventory unavailable")
+        return None
 
 
 def frame_signature(frame: dict[str, Any]) -> str:
@@ -700,7 +736,7 @@ class WorkLanesInventory:
 
     async def current(self, *, read=False) -> dict[str, Any]:
         rows, work_index = await self._source_snapshot(read=read)
-        return build_frame(rows, presence_index(self.sessions.list_open()),
+        return build_frame(rows, session_presence(self.sessions),
                            work_index=work_index,
                            worked_by_spec=self.worked.values,
                            questions_by_spec=await self.questions_by_spec())
@@ -717,7 +753,7 @@ class WorkLanesInventory:
                 ordered = [row for row in ordered if key(row) < cursor]
             return ordered[:limit]
         rows, work_index = await self._source_snapshot(include_done=include_done, read=True)
-        lanes = project_lanes(rows, presence_index(self.sessions.list_open()),
+        lanes = project_lanes(rows, session_presence(self.sessions),
                               worked_by_spec=self.worked.values,
                               questions_by_spec=await self.questions_by_spec())
         page = select_rows(lanes)

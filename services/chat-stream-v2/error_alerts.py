@@ -59,13 +59,8 @@ LANE_DIGEST = {"effective_delivery_mode": "digest"}
 
 
 def _delivery_policy(family: str | None, episode_id: str | None) -> dict:
-    """Work-lane FLAGs ride the Work update digest; a lost lead alerts the FD directly.
-
-    Episode ids are ``<lane_id>:<kind>:<sequence>``. The immediate path keeps the
-    existing storm guard, which still holds a repeat or a burst."""
-    if family != WORK_LANE:
-        return POLICY
-    return POLICY if str(episode_id or "").split(":")[-2:-1] == ["lead_lost"] else LANE_DIGEST
+    """Work-lane flags ride the Work update digest."""
+    return LANE_DIGEST if family == WORK_LANE else POLICY
 _PRINCIPAL = re.compile(r"(daemon|system):[A-Za-z0-9._:@-]{1,160}")
 DELIVERY_FIELDS = (
     "state", "notice_id", "tell_id", "recipient_stream_id", "recipient_generation",
@@ -308,9 +303,10 @@ class ErrorAlerts:
 
     async def _current(self, ctx, now):
         """Fresh condition/code immediately before enqueue or submission."""
-        if ctx["family"] == WORK_LANE and ctx["code"] == "lane_status_behind":
-            from work_item_tracking import active
-            if await self.store.submit(active):
+        if ctx["family"] == WORK_LANE:
+            from work_item_tracking import RETIRED_LANE_CODES, active
+            if ctx["code"] in RETIRED_LANE_CODES or (
+                    ctx["code"] == "lane_status_behind" and await self.store.submit(active)):
                 return "cancelled", ctx["code"]
         if ctx["family"] == VOICE:
             operation = await self.store.voice_get(ctx["principal"], ctx["operation_id"])
@@ -1106,23 +1102,6 @@ class ErrorAlerts:
                                         f"over 30 minutes earlier and the Status line had not changed on: {items}. "
                                         f"Current flags: agent-orch work-lane show {lane_id} --members. "
                                         "Ask the lead of each item still flagged for a one-line Status update, or write it if the lead is gone.")
-                if ctx["family"] == WORK_LANE and ctx["code"] == "lane_lead_lost":
-                    # Name the lost owner and the repair from the stored lane, never producer text.
-                    opening = conn.execute(
-                        "SELECT e.lane_id,e.cleared_at,l.bound_stream_id,l.bound_generation "
-                        "FROM v2_work_lane_episodes AS e LEFT JOIN v2_assistant_composite_lanes AS l "
-                        "ON l.lane_id=e.lane_id WHERE e.episode_id=? AND e.kind='lead_lost'",
-                        (ctx["episode_id"],)).fetchone()
-                    if opening is not None:
-                        state = "historical opening; condition cleared" if opening["cleared_at"] else "recorded opening"
-                        lane_id = opening["lane_id"]
-                        spec["body"] = (f"Work update lane_lead_lost lane={lane_id} episode={ctx['episode_id']} {state}: "
-                                        f"lead {opening['bound_stream_id'] or 'none'} "
-                                        f"(generation {opening['bound_generation'] or 'none'}) no longer qualifies. "
-                                        "The FD repairs: agent-orch work-lane set-lead "
-                                        f"{lane_id} <qualifying seat>, a verified restart, or "
-                                        f"agent-orch work-lane set-state {lane_id} --to paused|blocked with a reason. "
-                                        "Acknowledging this notice does not clear it.")
                 meta = spec["metadata"]
                 since = iso(now - 900)
                 # A superseded never-submitted predecessor was not an immediate
@@ -1280,6 +1259,9 @@ class ErrorAlerts:
                 if not fact:
                     continue
                 ctx = fact["error_context"]
+                from work_item_tracking import RETIRED_LANE_CODES
+                if ctx["family"] == WORK_LANE and ctx["code"] in RETIRED_LANE_CODES:
+                    continue
                 if ctx["condition"] in ("recovered", "cancelled") and not prior:
                     continue
                 history = await self.notice_rows(notice_ids=(), notification_ids=(m["notification_id"],), writer=True) if prior else []

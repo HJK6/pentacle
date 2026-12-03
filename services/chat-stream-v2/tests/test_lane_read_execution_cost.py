@@ -623,7 +623,7 @@ def test_batched_latest_reports_and_open_episodes(tmp_path, monkeypatch):
         reference = Store(str(tmp_path / "reference.db")); reference.start()
         async def legacy_reconcile(store):
             from dataclasses import asdict
-            from store_work_lane_episodes import LaneEpisodeFact, lane_progress, lane_estimate_missing, lane_lead_lost, lane_status_behind, member_status_behind
+            from store_work_lane_episodes import LaneEpisodeFact, lane_progress, lane_estimate_missing, lane_status_behind, member_status_behind
             stamp = "2026-02-01T00:00:00Z"
             def evaluate(conn):
                 conn.execute("BEGIN IMMEDIATE")
@@ -632,7 +632,7 @@ def test_batched_latest_reports_and_open_episodes(tmp_path, monkeypatch):
                     conn.execute("UPDATE v2_assistant_composite_lanes SET lead_reported_done=? WHERE lane_id=?", (lane["_lead_reported_done"], lane["lane_id"]))
                     if lane["work_state"] == "done" and lane["lane_id"] not in open_lanes: continue
                     facts = lane_progress(lane, now_iso=stamp)
-                    for kind, condition in (("completed", facts["completion_pending"]), ("stale", facts["stale"]), ("estimate_missing", lane_estimate_missing(lane)), ("lead_lost", lane_lead_lost(lane)), ("status_behind", lane_status_behind(lane, stamp))):
+                    for kind, condition in (("completed", facts["completion_pending"]), ("estimate_missing", lane_estimate_missing(lane)), ("status_behind", lane_status_behind(lane, stamp))):
                         current = conn.execute("SELECT * FROM v2_work_lane_episodes WHERE lane_id=? AND kind=? AND cleared_at IS NULL", (lane["lane_id"], kind)).fetchone()
                         if condition is False and current is not None:
                             conn.execute("UPDATE v2_work_lane_episodes SET cleared_at=? WHERE episode_id=?", (stamp, current["episode_id"]))
@@ -650,7 +650,7 @@ def test_batched_latest_reports_and_open_episodes(tmp_path, monkeypatch):
             snapshot = await store.work_lane_snapshot(include_done=True)
             await (legacy_reconcile(store) if old else store.reconcile_work_lane_episodes(None, now_iso="2026-02-01T00:00:00Z"))
             episode_rows = await store.submit(lambda conn: [dict(row) for row in conn.execute("SELECT * FROM v2_work_lane_episodes ORDER BY lane_id,kind,sequence")])
-            pending = await store.submit(lambda conn: [dict(row) for row in conn.execute("SELECT episode_id,fact_json FROM v2_work_lane_episodes WHERE emitted_ref IS NULL AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (0,))])
+            pending = await store.submit(lambda conn: [dict(row) for row in conn.execute("SELECT episode_id,fact_json FROM v2_work_lane_episodes WHERE emitted_ref IS NULL AND kind NOT IN ('stale','lead_lost') AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (0,))])
             return detail, snapshot, pending, episode_rows
         try:
             monkeypatch.setattr(store_work_lanes, "enrich_latest_reports_conn", legacy)
@@ -663,16 +663,16 @@ def test_batched_latest_reports_and_open_episodes(tmp_path, monkeypatch):
             await env.store.reconcile_work_lane_episodes(None, now_iso="2026-02-01T00:00:00Z"); episode_end = len(statements)
             await env.store.submit(lambda conn: conn.set_trace_callback(None))
             episode_rows = await env.store.submit(lambda conn: [dict(row) for row in conn.execute("SELECT * FROM v2_work_lane_episodes ORDER BY lane_id,kind,sequence")])
-            pending = await env.store.submit(lambda conn: [dict(row) for row in conn.execute("SELECT episode_id,fact_json FROM v2_work_lane_episodes WHERE emitted_ref IS NULL AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (0,))])
+            pending = await env.store.submit(lambda conn: [dict(row) for row in conn.execute("SELECT episode_id,fact_json FROM v2_work_lane_episodes WHERE emitted_ref IS NULL AND kind NOT IN ('stale','lead_lost') AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (0,))])
             assert json.dumps((detail, snapshot, pending, episode_rows), ensure_ascii=False, default=str) == json.dumps(expected, ensure_ascii=False, default=str)
             members = detail["_projection_row"]["_members"]
             assert len(members) >= 30 and sum(bool(m.get("goal_id")) for m in members) >= 20
             assert any(m.get("_status_reflected_report") for m in members) and any(m.get("_progress_precedes_report") for m in members)
             assert any(m.get("_latest_report_id") is None for m in members)
-            assert any(r["lane_id"] == legacy_lane and r["cleared_at"] for r in episode_rows)
+            assert any(r["lane_id"] == legacy_lane and r["kind"] == "lead_lost" for r in episode_rows)
             assert not any(r["lane_id"] == done for r in episode_rows)
-            assert any(r["lane_id"] == target and r["cleared_at"] for r in episode_rows)
-            assert any(r["kind"] == "lead_lost" and r["lane_id"] not in (target, legacy_lane) and not r["cleared_at"] for r in episode_rows)
+            assert any(r["lane_id"] == target and r["kind"] == "lead_lost" for r in episode_rows)
+            assert not any(r["kind"] == "lead_lost" and r["lane_id"] not in (target, legacy_lane) for r in episode_rows)
             chunks = (statements[:detail_end], statements[detail_end:snapshot_end], statements[snapshot_end:episode_end])
             lookups = [sum("FROM v2_work_item_latest_report l LEFT JOIN" in s for s in chunk) for chunk in chunks]
             episode_reads = sum("FROM v2_work_lane_episodes" in s and "cleared_at IS NULL" in s and s.lstrip().upper().startswith("SELECT") for s in chunks[2])

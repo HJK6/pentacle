@@ -180,12 +180,8 @@ def test_legacy_owner_loss_is_active_or_explicitly_unavailable(tmp_path, legacy_
         server = SimpleNamespace(sessions=SimpleNamespace(list_open=lambda: []))
         facts = await Brief(h.store, h.composite, server).gather('requested')
         section = facts['sections']['lanes']
-        if legacy_count == 1:
-            assert section.head == 'Lanes: 1 active/blocked; 0 paused; 0 parked'
-            assert 'Lost owner active' in '\n'.join(section.lines)
-        else:
-            assert section.head == 'Lanes: unavailable (RuntimeError)'
-            assert section.lines == []
+        assert section.head == f'Lanes: 0 active/blocked; {legacy_count} paused; 0 parked'
+        assert section.lines == []
         assert facts['sections']['owed'].head == 'Owed: 0 open, 0 overdue'
 
     run(tmp_path, body)

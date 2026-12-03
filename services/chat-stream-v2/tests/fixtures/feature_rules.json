@@ -19,7 +19,6 @@
   "assistant_authority_restore:AuthorityRestore.reconcile": "feature_write",
   "assistant_authority_restore:AuthorityRestore.step": "feature_write",
   "assistant_authority_restore:AuthorityRestore.update": "feature_write",
-  "assistant_brief:Brief.lanes": "feature_write",
   "assistant_brief:Brief.priorities": "feature_write",
   "assistant_brief:Brief.rows": "feature_write",
   "assistant_guidelines:AssistantGuidelines.advisor_for_target": "feature_write",

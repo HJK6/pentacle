@@ -1371,7 +1371,7 @@ class Sessions:
             closed_at=iso_now(), pane_status="pane_dead",
             expected_generation=expected_generation,
             close_kind=close_kind, reason=reason,
-            attribution=attribution,
+            attribution=({**attribution, "reap_status": reap_status} if attribution else None),
             request_task=request_task,
             death_evidence=death_evidence,
         )
@@ -1552,7 +1552,7 @@ class Sessions:
             return frozenset()
         def read(conn):
             from store_watch_wake import _session
-            from work_attendance import attendance_ids
+            from work_attendance import LEAD_ROLES, attendance_desk_conn, attendance_ids, item_seat
             from work_owed import _close_obligations
             row = _session(conn, sid)
             if not row or row.get("status") != "open" or row.get("session_generation") != generation:
@@ -1560,12 +1560,12 @@ class Sessions:
             obligations = {context["spec_id"] for context in _close_obligations(
                 conn, sid, generation, pending_only=False)}
             try:
-                desk = front_desk_principal(conn, configured(conn)) or {}
-                is_desk = desk.get("stream_id") == sid and desk.get("session_generation") == generation
+                desk = attendance_desk_conn(conn)
             except ValueError:
-                # An unresolved FD principal can make any assigned seat an owner.
-                return frozenset(obligations | attendance_ids(row) | ({row["assigned_spec_id"]} if row.get("assigned_spec_id") else set()))
-            return frozenset(obligations | attendance_ids(row, front_desk=is_desk))
+                desk = None  # Refresh potential owners when the desk binding is uncertain.
+            if row.get("role") in LEAD_ROLES and item_seat(row, sid, desk):
+                obligations.update(attendance_ids(row))
+            return frozenset(obligations)
         return await self.store.submit(read)
 
     async def refresh_attendance(self):
@@ -1639,7 +1639,9 @@ class Sessions:
         if expected_generation is None and first is not None:
             expected_generation = self._row_generation(first)
         transfer_desk = desk_error = None
-        if (close_kind == "operator_close" and operator_confirm and first and first.get("status") == "open"
+        transfers_children = close_kind in {"session_close", "manager_close"} or (
+            close_kind == "operator_close" and operator_confirm)
+        if (transfers_children and first and first.get("status") == "open"
                 and self._row_generation(first) == expected_generation and self.assistant.front_desk_mode):
             try:
                 transfer_desk = await self.store.read_feature(lambda conn: front_desk_principal(conn, configured(conn)))
@@ -1693,8 +1695,13 @@ class Sessions:
                 # outcomes; a child guard never authorizes killing a newer generation.
                 async with self._graph_lock:
                     row = await self.store.fetch_session(host, session_name)
+                    replay = await self.store.close_request_result(sid, attribution)
+                    if replay and row and self._row_generation(row) != replay["session_generation"]:
+                        raise VerbError("lifecycle_generation_mismatch", "close request belongs to a previous generation")
                     if admission_guard is not None:
                         await admission_guard(row)
+                    if replay and row and row["status"] == "closed":
+                        return {**replay, "session": row, "replayed": True}
                     if row and row.get("status") == "open":
                         if expected_generation is not None and self._row_generation(row) != expected_generation:
                             return await self._stale_close_result(sid, row)
@@ -1719,9 +1726,12 @@ class Sessions:
                         def check(conn):
                             with conn:
                                 return departure_conn(conn, sid, self._row_generation(row), None, close_kind,
-                                    observation_available=observation_available, recovery=recovery, deadline=deadline)
+                                    observation_available=observation_available, recovery=recovery, deadline=deadline,
+                                    allow_last_owner=close_kind == "manager_close" and self.assistant.front_desk_mode)
                         warnings.extend(await self.store.submit(check))
 
+                    if attribution and attribution.get("request_id"):
+                        attribution = {**attribution, "close_warnings": warnings}
                     result = await self._close_locked(
                         host, session_name, reason,
                         expected_generation=expected_generation, close_kind=close_kind,
@@ -2126,7 +2136,8 @@ class Sessions:
             committed = await self.store.mark_closed(
                 host, name, closed_at=iso_now(), pane_status="unknown",
                 expected_generation=generation, close_kind="operator_offline_close",
-                attribution=attribution, reason=reason or "operator_confirmed_host_offline",
+                attribution=({**attribution, "reap_status": "deferred_host_offline"} if attribution else None),
+                reason=reason or "operator_confirmed_host_offline",
                 request_task=request_task,
             )
             if committed is not None:

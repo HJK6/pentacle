@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_composite import AssistantComposite
+from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from store import Store
 from _shared.work_goals import derive_lane_id
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config
@@ -162,6 +162,43 @@ def run(body, path=":memory:"):
             await composite.stop()
             store.stop()
     asyncio.run(go())
+
+
+async def seed_routed_lane_input(store, lane, lead):
+    original = await store.admit_assistant_composite_input(
+        stream_id=lane["stream_id"], input_identity="earlier-turn", input_request_id="earlier-turn",
+        body="Original lane question", attachments=[], reply_to_message_id=None,
+        reply_to_question_id=None, actor_stream_id="operator:fixture")
+    await store.update_assistant_composite_route(
+        original["route_id"], routing_state="resolved", delivery_state="landed",
+        dispatch_id="earlier-dispatch", route_target=lead[0], route_target_generation=lead[1],
+        route_payload={"schema_version": "assistant-router/v1", "disposition": "lane",
+                       "lane_id": lane["lane_id"], "depends_on_message_id": None, "reason": "fixture"})
+
+
+async def assert_routed_reply_delivered(store, lane, lead):
+    inbox = []
+    delivered = asyncio.Event()
+    answer = "Answer for the current lane lead."
+
+    async def dispatch(route):
+        inbox.append((route["route_target"], route["route_target_generation"], route["body"]))
+        delivered.set()
+        return {"delivery": "landed"}
+
+    routed = AssistantComposite(store, config=AssistantCompositeConfig(enabled=True, stream_id=lane["stream_id"]),
+                                dispatch=dispatch)
+    try:
+        response = await routed.accept_input({"text": answer, "optimistic_id": "lane-answer",
+                                              "reply_to_message_id": "earlier-turn"})
+        assert response["type"] == "assistant.send.accepted"
+        await asyncio.wait_for(delivered.wait(), timeout=3)
+        await asyncio.gather(*tuple(routed._dispatch_tasks))
+        assert inbox == [(lead[0], lead[1], answer)]
+        receipt = await store.get_assistant_composite_route(stream_id=lane["stream_id"], input_identity="lane-answer")
+        assert (receipt["route_target"], receipt["route_target_generation"], receipt["delivery_state"]) == (*lead, "landed")
+    finally:
+        await routed.stop()
 
 
 def code(exc_info):
@@ -322,16 +359,16 @@ def test_lead_loss_reconcile_and_restart_v1_v4():
                                     pane_status="pane_dead", close_kind="manager_close")
         rows = await env.store.work_lane_rows()
         assert rows[0]["work_state"] == "active" and rows[0]["_qualifies"] is False
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
-        assert len(await lead_lost_episodes(env.store, lid)) == 1  # once
+        assert await lead_lost_episodes(env.store, lid) == []
+        assert await lead_lost_episodes(env.store, lid) == []  # once
         state["lid"] = lid
 
     async def second(env):
         shown = await env.store.get_work_lane(state["lid"])
-        # Lead loss is a fault episode, never a stored pause or lane event.
+        # Without a presence refresh, the durable binding remains as history.
         assert shown["lane"]["work_state"] == "active"
         assert [e["operation"] for e in shown["events"]] == ["adopt", "set_lead"]
-        assert [e["cleared_at"] for e in await lead_lost_episodes(env.store, state["lid"])] == [None]
+        assert await lead_lost_episodes(env.store, state["lid"]) == []
         assert shown["events"][1]["payload"]["prior_lead"]["stream_id"] == "host-a:lead-a"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -545,20 +582,20 @@ def test_each_lead_loss_path_reconciles_once_v4(path):
                 assert row is not None
         rows = {r["lane_id"]: r for r in await env.store.work_lane_rows()}
         assert rows[lid]["_qualifies"] is False and rows[lid]["work_state"] == "active"
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
-        assert len(await lead_lost_episodes(env.store, lid)) == 1
+        assert await lead_lost_episodes(env.store, lid) == []
+        assert await lead_lost_episodes(env.store, lid) == []
         shown = await env.store.get_work_lane(lid)
         assert shown["lane"]["work_state"] == "active"
         assert not [e for e in shown["events"] if e.get("update_kind")]  # lead loss posts no update
         assert await lead_lost_episodes(env.store, blk["lane_id"]) == []
         blocked = (await env.store.get_work_lane(blk["lane_id"]))["lane"]
         assert (blocked["work_state"], blocked["blocker"]) == ("blocked", "b")
-        # a later qualifying set_lead is the repair: the lane never paused, and the fault clears
+        # A later qualifying set_lead replaces the historical binding.
         fresh = await env.seat("fresh-lead", role="lead", parent_stream_id=FD)
         r = await env.op("set_lead", {"lead": {"stream_id": fresh[0], "generation": fresh[1]}},
                          lane=lid, version=shown["lane"]["version"])
         assert r["lane"]["work_state"] == "active"
-        assert (await lead_lost_episodes(env.store, lid))[0]["cleared_at"] is not None
+        assert await lead_lost_episodes(env.store, lid) == []
     run(body)
 
 

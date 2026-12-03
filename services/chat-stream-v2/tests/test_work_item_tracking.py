@@ -26,6 +26,7 @@ def isolated_config(monkeypatch, tmp_path):
     monkeypatch.setenv("PENTACLE_MEMORY_ROOT", str(tmp_path))
     monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_ENABLED", "0")
     monkeypatch.setenv("PENTACLE_VOICE_MODE", "off")
+    monkeypatch.setenv("WORK_ALERT_GRACE_S", "0")
     monkeypatch.delenv("PENTACLE_ITEM_TRACKING_CLEARANCE_SHA256", raising=False)
     monkeypatch.delenv("PENTACLE_ITEM_TRACKING_RELEASE", raising=False)
     monkeypatch.setattr("store_capacity_retry.load", lambda *_: None)
@@ -99,7 +100,7 @@ async def test_activation_and_receipts(tmp_path, monkeypatch, isolated_config):
     async with instance(tmp_path) as s:
         await start(s)
         await activate(s, monkeypatch, "expiry")
-        assert REPEAT_SECONDS == 86400
+        assert REPEAT_SECONDS == 3600
         assert sum(await asyncio.gather(dispatch(s), dispatch(s))) == 2
         rows = await notices(s)
         assert {r["meta"]["spec_id"] for r in rows} == {FIRST,SECOND}

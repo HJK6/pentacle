@@ -46,7 +46,7 @@ async def test_missing_estimate_real_journey(tmp_path, monkeypatch, active, part
         assert digest["body"].startswith("Work update digest.")
         assert "estimate" in digest["body"] and lane["lane_id"] in digest["body"]
         assert "agent-orch work-lane show " + lane["lane_id"] in digest["body"]
-        assert (await s.store.get_work_lane(lane["lane_id"]))["lane"]["work_state"] == lane["work_state"]
+        assert (await s.store.get_work_lane(lane["lane_id"]))["lane"]["work_state"] == "paused"
 
 
 @pytest.mark.parametrize("members,available,state,expected", [
@@ -135,22 +135,20 @@ async def test_pending_clear_before_sink_and_closed_lead(tmp_path, monkeypatch):
         await s.store.mark_closed("fixture", "v2-lead", closed_at="2026-10-09T00:00:00Z", pane_status="pane_dead")
         await seed_observations(s.store, [estimated()])
         await drain(s)
-        # The closed lead is its own lead_lost fault; the estimate episode is independent of it.
         by_kind = {r["kind"]: r for r in await episodes(s.store)}
-        assert set(by_kind) == {"estimate_missing", "lead_lost"}
+        assert set(by_kind) == {"estimate_missing"}
         assert by_kind["estimate_missing"]["emitted_ref"] is None
         shown = (await s.store.get_work_lane(lane["lane_id"]))["lane"]
-        assert shown["work_state"] == "active"
+        assert shown["work_state"] == "paused"
         await seed_observations(s.store, [estimated(VALID)])
         await drain(s)
         by_kind = {r["kind"]: r for r in await episodes(s.store)}
-        assert by_kind["estimate_missing"]["cleared_at"] and not by_kind["lead_lost"]["cleared_at"]
+        assert by_kind["estimate_missing"]["cleared_at"]
         await s.server.configure_error_alerts(s.queue, s.alerts)
         await drain(s)
         await s.queue.drain_once()
-        # The lost lead alerts directly; the cleared estimate opening still rides the digest.
-        assert len(s.provider.pastes) == 2
-        assert sum("Work update lane_lead_lost" in str(p) for p in s.provider.pastes) == 1
+        # The cleared estimate opening still rides the digest.
+        assert len(s.provider.pastes) == 1
         digest = next(r for r in await notices(s) if json.loads(r["metadata"]).get("typed_digest"))
         assert "historical opening; condition cleared" in digest["body"] and "lane_lead_lost" not in digest["body"]
         estimate = [f for f in await facts(s) if f["error_context"]["code"] == "lane_estimate_missing"]

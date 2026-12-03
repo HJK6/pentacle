@@ -23,13 +23,13 @@ def lane_registry(monkeypatch):
     monkeypatch.setitem(error_adapters.FAMILY_CODES, "work_lane.v1", frozenset({"lane_stale", "lane_completed", "lane_estimate_missing", "lane_lead_lost", "lane_status_behind"}))
 
 
-async def open_lane(s, code="lane_stale", episode="lane:stale:1"):
+async def open_lane(s, code="lane_completed", episode="lane:completed:1"):
     return await s.service.emit(ErrorFact("work_lane.v1", code, episode), principal="system:work-lanes")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["off", "record-only", "on"])
-@pytest.mark.parametrize("code", ["lane_stale", "lane_completed", "lane_estimate_missing"])
+@pytest.mark.parametrize("code", ["lane_completed", "lane_estimate_missing"])
 async def test_lane_digest_only_mode_independent(subject, lane_registry, monkeypatch, mode, code):
     s = subject
     monkeypatch.setenv("PENTACLE_ERROR_ALERTS_MODE", mode)
@@ -126,7 +126,7 @@ async def test_lane_clear_after_proof_is_silent(subject, lane_registry, monkeypa
     await open_lane(s)
     monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_ENABLED", "0")
     await s.queue.drain_once()
-    await s.service.emit(ErrorFact("work_lane.v1", "lane_stale", "lane:stale:1", condition="recovered"), principal="system:work-lanes")
+    await s.service.emit(ErrorFact("work_lane.v1", "lane_completed", "lane:completed:1", condition="recovered"), principal="system:work-lanes")
     await s.queue.drain_once()
     assert len(s.provider.pastes) == 1
 
