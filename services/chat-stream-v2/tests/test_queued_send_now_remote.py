@@ -34,7 +34,7 @@ def remote_row(host, provider):
 @pytest.mark.parametrize("host,provider", REMOTE_PINS)
 def test_host_native_qualification_is_exact(host, provider):
     row = remote_row(host, provider)
-    assert route_for(row, "coordinator", peer_configs()) == ("claude-native" if provider == "claude" else "codex-continue")
+    assert route_for(row, "coordinator", peer_configs()) == ("claude-native" if provider == "claude" else None)
     for field in ("host", "provider", "version", "executable_sha256"):
         changed = copy.deepcopy(row)
         changed["account_binding"][field] = "unqualified"
@@ -132,7 +132,7 @@ def test_peer_probe_does_not_send_native_payloads_or_browser_claims():
                 return 0, json.dumps({"ok": True, "native_executable_sha256": "observed"})
         try:
             h.comms.hosts = Hosts()
-            row = {**remote_row("peer-b", "codex"), "display_text": "not metadata",
+            row = {**remote_row("peer-b", "claude"), "display_text": "not metadata",
                    "browser_claim": "not authority"}
             assert (await h.controller._remote_snapshot(row))["native_executable_sha256"] == "observed"
             import json

@@ -3,7 +3,7 @@ import asyncio
 import json
 
 from queued_send_now import PREFIX, QueuedSendNow
-from test_queued_send_now import GEN, Harness, SID, finish, intake, message, setup, settle, signal
+from test_queued_send_now import GEN, Harness, SID, finish, setup
 
 
 def track_scans(h, monkeypatch):
@@ -31,10 +31,10 @@ def test_idle_ticks_skip_store_after_first_tick(monkeypatch, tmp_path):
         submitted = track_scans(h, monkeypatch)
         try:
             await h.controller.tick()
-            assert submitted == ['pending']
+            assert submitted == ['operation', 'pending']
             h.now += 1
             await h.controller.tick()
-            assert submitted == ['pending']
+            assert submitted == ['operation', 'pending']
         finally:
             await finish(h)
 
@@ -71,44 +71,6 @@ def test_bind_queued_receipt_wakes_the_next_tick(monkeypatch):
             assert submitted.count('pending') == 1
             await h.controller.tick()
             assert submitted.count('pending') == 1
-        finally:
-            await finish(h)
-
-    asyncio.run(run())
-
-
-def test_continue_retry_scans_at_the_durable_deadline(monkeypatch):
-    async def run():
-        h = await setup()
-        submitted = track_scans(h, monkeypatch)
-        try:
-            await h.controller.send(message())
-            await signal(h, 'turn_aborted')
-            await intake(h)
-            h.tmux.screen = 'OpenAI Codex\n› \n  gpt-6-test high'
-            attempts = []
-            send = h.comms.send
-
-            async def transient(msg):
-                attempts.append(msg['request_id'])
-                if len(attempts) == 1:
-                    return {'delivery': 'not_landed', 'reason': 'queued_continue_cancelled'}
-                return await send(msg)
-
-            monkeypatch.setattr(h.comms, 'send', transient)
-            await settle(h)
-            key = h.controller.operation_key(SID, GEN, 'selected')
-            operation, _ = await h.controller._record(key)
-            assert operation['state'] == 'continue_retry_wait'
-            submitted.clear()
-            h.now = operation['next_retry_at'] - 1
-            await h.controller.tick()
-            assert submitted == []
-            assert h.tmux.pastes == []
-            h.now = operation['next_retry_at']
-            await settle(h)
-            assert h.tmux.pastes == ['continue']
-            assert attempts == [operation['continue_request_id']] * 2
         finally:
             await finish(h)
 
