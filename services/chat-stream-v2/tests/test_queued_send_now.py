@@ -116,10 +116,58 @@ def test_once_only_keys_repeated_click_and_no_original_repaste():
                     h.now += 61
                     result = await h.controller.send(message(request_id='retry-'+str(n)))
                     assert result['coalesced']
+                    assert 'interrupted' not in result
             assert h.tmux.keys == [('send-keys', '-t', '=v2-capacity:', 'C-x', 'C-s')]
             assert h.tmux.pastes == []
             assert first['landed'] is False
-            assert ('interrupted' in first) == (provider != 'claude')
+            assert 'interrupted' not in first
+        finally:
+            await finish(h)
+    asyncio.run(run())
+
+
+def test_claude_lost_shortcut_ack_retries_without_a_second_key():
+    async def run():
+        h = await setup()
+        try:
+            original_run = h.tmux.run
+
+            async def lost_ack(*args, **kwargs):
+                await original_run(*args, **kwargs)
+                raise RuntimeError('synthetic lost acknowledgement')
+
+            h.tmux.run = lost_ack
+            with patch('queued_send_now.claude_composer_empty', return_value=True):
+                with pytest.raises(RuntimeError, match='lost acknowledgement'):
+                    await h.controller.send(message())
+            assert h.tmux.keys == [('send-keys', '-t', '=v2-capacity:', 'C-x', 'C-s')]
+            assert h.tmux.pastes == []
+
+            await h.controller.close()
+            h.tmux.run = original_run
+            h.controller = QueuedSendNow(h.store, h.sessions, h.comms, h.tmux,
+                source_snapshot=qualified_source, owner='after-crash',
+                verify_executable=lambda row: asyncio.sleep(0, result=True))
+            h.controller.request_tick = lambda: None
+            h.comms.queued_send_now = h.controller
+            with patch('queued_send_now.claude_composer_empty', return_value=True):
+                reply = await h.controller.send(message(request_id='retry'))
+            assert len(h.tmux.keys) == 1 and h.tmux.pastes == []
+            assert reply.get('error_code') == 'queued_send_now_indeterminate'
+            await h.controller.tick()
+            key = h.controller.operation_key(SID, GEN, 'selected')
+            operation, _ = await h.controller._record(key)
+            assert operation['state'] == 'indeterminate'
+            assert len(h.tmux.keys) == 1 and h.tmux.pastes == []
+
+            await intake(h)
+            await h.controller.tick()
+            operation, _ = await h.controller._record(key)
+            assert operation['state'] == 'completed'
+            assert operation['reason'] == 'native_intake_observed'
+            reply = await h.controller.send(message(request_id='after-intake'))
+            assert reply['coalesced']
+            assert len(h.tmux.keys) == 1 and h.tmux.pastes == []
         finally:
             await finish(h)
     asyncio.run(run())
