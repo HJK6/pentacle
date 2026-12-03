@@ -8,6 +8,7 @@ const {
   readableGoalClass,
   readableHours,
   readableItemKind,
+  readableItemStage,
   readableLaneClass,
   readableLaneRowStatus,
   readableQueuedLine,
@@ -26,23 +27,9 @@ const SECTION_ORDER = [
   { kind: 'done', label: 'Done', limit: 8 },
 ];
 
-const STAGE_LABELS = {
-  backlog: 'Backlog',
-  analysis: 'Planning',
-  ready_for_dev: 'Ready',
-  in_progress: 'Building',
-  needs_qa: 'In review',
-  blocked: 'Blocked',
-  completed: 'Done',
-  done: 'Done',
-};
-
 const MEMBER_KIND_LABELS = {
-  done: 'Done',
   needs: 'Needs your answer',
   working: 'Working',
-  in_progress: 'In progress',
-  blocked: 'Blocked',
   next: 'Queued next',
   later: 'Queued later',
 };
@@ -333,6 +320,7 @@ function memberSections(members, expanded, keyPrefix, questions = {}) {
     const rows = classified.filter(row => row.kind === section.kind).map(({ member }) => ({
       member,
       title: member.title || null,
+      stage: readableItemStage(member),
       kind: section.kind,
       question: Number(member.open_questions && member.open_questions.count || 0) > 0 || questionsForSpec(questions, member.spec_id).length > 0,
       sentence: section.kind === 'later' || section.kind === 'done' ? readableQueuedLine(member) : readableSentence(member),
@@ -414,11 +402,9 @@ function laneDetailView(lane, reads, questions, now, expanded) {
     level: 'lane',
     lane,
     laneClass: laneClass(lane),
-    stateLine: laneClass(lane) === 'parked'
-      ? (lane.parked && lane.parked.reason ? `Parked · ${lane.parked.reason}` : 'Parked')
-      : laneClass(lane) === 'paused'
-        ? `Paused${readableAge(lane.state_at, now) ? ` · ${readableAge(lane.state_at, now)}` : ''}`
-        : readableAge(lane.progress_at, now),
+    stateLine: [readableLaneRowStatus(lane).lifecycle,
+      lane.state === 'paused' && lane.parked?.reason ? lane.parked.reason : null,
+      readableAge(lane.state === 'paused' ? lane.state_at : lane.progress_at, now)].filter(Boolean).join(' · '),
     questions: questionsForLane(questions, lane.lane_id),
     stops,
     more: unknownMore,
@@ -477,8 +463,7 @@ function specDetailView(lane, route, reads, questions, now) {
   const detailRead = route.goalId ? readForLane(reads, lane.lane_id, 'goal', route.goalId) : readForLane(reads, lane.lane_id, 'members');
   const questionItems = questionsForSpec(questions, route.specId);
   const youSaid = answeredValue(questions, route.specId);
-  const status = member && (member.status || (member.terminal === 'completed' ? 'completed' : null));
-  const stage = questionItems.length ? 'Needs you' : STAGE_LABELS[status] || null;
+  const stage = readableItemStage(member);
   const age = member ? readableAge(member.progress_at, now) : null;
   const seatCount = member ? readableSeatCount(member) : null;
   const activeHours = workedHours(member);
@@ -629,7 +614,7 @@ function appendMemberSections(doc, parent, sections, location = {}) {
         const item = el(doc, 'article', `next-lanes-member next-lanes-member-${row.kind}${row.compact ? ' compact' : ''}`, list);
         const mark = el(doc, 'span', `next-lanes-member-mark next-lanes-member-mark-${row.kind}`, item);
         mark.setAttribute('role', 'img');
-        mark.setAttribute('aria-label', MEMBER_KIND_LABELS[row.kind] || 'Work status');
+        mark.setAttribute('aria-label', MEMBER_KIND_LABELS[row.kind] || row.stage || 'Work status');
         if (row.question && row.kind !== 'needs') { const questionMark = el(doc, 'span', 'next-lanes-question-mark', item); questionMark.textContent = '?'; questionMark.setAttribute('aria-label', 'Needs your answer'); }
         if (row.title) {
           const title = button(doc, row.title, row.title, 'next-lanes-member-title', item, 'open-spec');
@@ -639,6 +624,7 @@ function appendMemberSections(doc, parent, sections, location = {}) {
           if (location.goalId) title.dataset.goalId = location.goalId;
           if (location.goalTitle) title.dataset.goalTitle = location.goalTitle;
         }
+        if (row.stage) { const stage = el(doc, 'span', 'next-lanes-member-stage', item); stage.textContent = row.stage; }
         if (row.sentence) { const line = el(doc, 'div', 'next-lanes-member-line', item); line.textContent = row.sentence; }
       }
       if (section.more) {
@@ -675,7 +661,7 @@ function appendLaneRow(doc, parent, row) {
   if (row.current && row.age) { const age = el(doc, 'span', 'next-lanes-age', titleLine); age.textContent = row.age; }
   const { primary, lifecycle, detail, secondaryActivity, lead } = row.status;
   const lifecycleFact = !row.current && lifecycle ? `Last known · ${lifecycle}`
-    : lifecycle === 'Blocked' && primary !== 'Blocked' ? 'Blocked' : null;
+    : lifecycle === 'Blocked' && primary !== lifecycle ? lifecycle : null;
   const statusFacts = [lifecycleFact, detail, secondaryActivity, lead?.label].filter(Boolean);
   const statusLine = el(doc, 'span', 'next-lanes-row-status', copy);
   statusLine.id = `next-lane-status-${row.lane.lane_id}`;

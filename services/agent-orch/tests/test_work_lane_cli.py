@@ -39,7 +39,7 @@ def test_list_and_show_are_read_verbs(monkeypatch, capsys):
     sent = _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list", "--include-done"]) == 0
     assert sent[-1] == {"type": "work_lanes.list", "include_done": True, "limit": 200}
-    assert "[paused]" in capsys.readouterr().out
+    assert "[Paused]" in capsys.readouterr().out
     sent = _wire(monkeypatch, {"type": "work_lanes.show.ok", "lane": {"lane_id": "wl-1"}, "projection": lane,
                                "events": [], "updates": []})
     assert _run(["work-lane", "show", "wl-1", "--json"]) == 0
@@ -260,7 +260,50 @@ def test_legacy_active_reason_has_no_lead_lost_banner(monkeypatch, capsys):
     _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list"]) == 0
     out = capsys.readouterr().out
-    assert "[active]" in out and "LEAD LOST" not in out and "lead_lost" not in out
+    assert "[In progress]" in out and "LEAD LOST" not in out and "lead_lost" not in out
+
+
+@pytest.mark.parametrize("state,parked,lane_word", [
+    ("active", None, "In progress"),
+    ("paused", None, "Paused"),
+    ("blocked", None, "Blocked"),
+    ("paused", {"at": "2026-01-01T00:00:00Z", "reason": "Later"}, "Parked"),
+    ("done", None, "Done"),
+])
+@pytest.mark.parametrize("led", [False, True])
+@pytest.mark.parametrize("transition", ["2026-11-10T12:00:00Z", "2026-11-08T12:00:00Z"])
+def test_lane_and_member_words_in_list_and_detail(monkeypatch, capsys, state, parked, lane_word, led, transition):
+    stages = {"backlog": "Backlog", "ready_for_dev": "Ready for dev", "analysis": "Analysis",
+              "in_progress": "Ready", "needs_qa": "Needs QA", "blocked": "Blocked",
+              "completed": "Done", "deprecated": "Deprecated"}
+    members = [{"spec_id": f"spec_example__{status}", "status": status,
+                "transitions": [{"status": status, "at": transition}],
+                "lead_seat": {"stream_id": "sample:lead"} if led else None}
+               for status in stages]
+    lane = {"lane_id": "wl-1", "state": state, "parked": parked, "members": members,
+            "state_reason": "lead_lost", "lead": {"stream_id": "sample:lead", "qualifies": False,
+                                                  "presence": {"online": True}}}
+    stored = {"lane_id": "wl-1", "work_state": state, "work_state_reason": "lead_lost",
+              "parked_at": parked["at"] if parked else None, "parked_reason": parked["reason"] if parked else None}
+    _wire(monkeypatch, lambda request: (
+        {"type": "work_lanes.list.ok", "lanes": [lane] if state != "done" or request["include_done"] else []}
+        if request["type"] == "work_lanes.list"
+        else {"type": "work_lanes.show.ok", "lane": stored, "projection": lane, "members": members}
+    ))
+    for command in (["list", "--include-done", "--members"], ["show", "wl-1"]):
+        assert _run(["work-lane", *command]) == 0
+        output = capsys.readouterr().out
+        assert f"[{lane_word}" in output
+        if command[0] == "show":
+            assert f"stored {lane_word}  owner_kind=" in output
+        assert "not qualifying" not in output and "lead_lost" not in output and "lead lost" not in output.lower()
+        for status, label in stages.items():
+            expected = "In progress" if led else label
+            assert f"spec_example__{status}  {expected}  AC" in output
+    assert _run(["work-lane", "list"]) == 0
+    assert ("wl-1" in capsys.readouterr().out) == (state != "done")
+    assert _run(["work-lane", "show", "wl-1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["lane"] == stored
 
 
 def test_unattended_is_read_only_and_reports_quality(monkeypatch, capsys):
@@ -371,10 +414,10 @@ def test_parked_printed_in_list_and_show(monkeypatch, capsys):
     lane = {"lane_id": "wl-1", "state": "paused", "parked": {"at": "2026-01-01T00:00:00Z", "reason": "Later"}}
     _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list"]) == 0
-    assert "PARKED since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
+    assert "Parked since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
     _wire(monkeypatch, {"type": "work_lanes.show.ok", "projection": lane, "lane": lane})
     assert _run(["work-lane", "show", "wl-1"]) == 0
-    assert "PARKED since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
+    assert "Parked since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('flags,payload', [
