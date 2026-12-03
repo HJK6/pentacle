@@ -24,7 +24,6 @@ OTHER = "fixture:v2-other"
 RELAY = "fixture:v2-relay"
 OPERATOR = {"operator_authenticated": True}
 FUTURE = "2040-01-01T00:00:00Z"
-LATER = "2041-01-01T00:00:00Z"
 SPEC = "spec_demo__span"
 
 
@@ -145,7 +144,8 @@ async def test_real_socket_uses_the_existing_seat_operator_authority_flag(tmp_pa
                                           "stream_token": token,
                                           "subscribe": {"snapshot": False, "mode": "rpc"}}))
                 await ws.send(json.dumps({"type": "prompt.snooze", "request_id": "snooze",
-                                          "question_id": "q-one", "until": FUTURE}))
+                                          "question_id": "q-one", "until": FUTURE,
+                                          "from_stream_id": "fixture:v2-test", "stream_token": token}))
                 async with asyncio.timeout(5):
                     while True:
                         reply = json.loads(await ws.recv())
@@ -167,18 +167,24 @@ async def test_past_malformed_closed_and_clear_or_replace(tmp_path):
         original_notification = await notify._db.call("get_notification", notification_id)
         broadcast.reset_mock()
         for invalid in ("2020-01-01T00:00:00Z", "not a time", "2040-01-01", "2040-01-01T00:00:00",
-                        "2040-01-01T00:00:00+05:00", 120):
+                        "2040-01-01T00:00:00+05:00", "2040-01-01T12:30:45.123456xyzZ", 120):
             reply = await snooze(notify, until=invalid)
             assert reply["error_code"] == "prompt_invalid", reply
+        assert await notify._db.call("get_agent_question", "q-one") == original["question"]
+        assert await notify._db.call("get_notification", notification_id) == original_notification
+        broadcast.assert_not_awaited()
         assert (await snooze(notify, until=None))["type"] == "prompt.snooze.ok"
         assert await notify._db.call("get_notification", notification_id) == original_notification
         broadcast.assert_not_awaited()
 
-        for until in (FUTURE, LATER, None):
+        fractional_z = "2040-01-01T12:30:45.123456Z"
+        fractional = "2041-01-01T00:00:00.123456Z"
+        for until, expected in ((FUTURE, FUTURE), (fractional_z, fractional_z),
+                                (fractional.replace("Z", "+00:00"), fractional), (None, None)):
             assert (await snooze(notify, until=until))["type"] == "prompt.snooze.ok"
-            assert (await notify._db.call("get_agent_question", "q-one"))["snoozed_until"] == until
+            assert (await notify._db.call("get_agent_question", "q-one"))["snoozed_until"] == expected
         assert [call.args[0]["notification"]["question"]["snoozed_until"]
-                for call in broadcast.await_args_list] == [FUTURE, LATER, None]
+                for call in broadcast.await_args_list] == [FUTURE, fractional_z, fractional, None]
         assert (await notify._db.call("get_notification", notification_id))["expires_at"] is None
         assert (await snooze(notify))["type"] == "prompt.snooze.ok"
         result = await notify.prompt({"type": "prompt.cancel", "question_id": "q-one",
@@ -187,6 +193,29 @@ async def test_past_malformed_closed_and_clear_or_replace(tmp_path):
         assert (result["question"]["state"], result["question"]["snoozed_until"]) == ("dismissed", None)
         assert result["notification"]["question"]["snoozed_until"] is None
         assert (await snooze(notify))["error_code"] == "question_terminal_state"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    {"until": FUTURE},
+    {"question_id": None, "until": FUTURE},
+    {"question_id": 101, "until": FUTURE},
+    {"question_id": "", "until": FUTURE},
+    {"question_id": " q-one ", "until": FUTURE},
+    {"question_id": "q-one"},
+    {"question_id": "q-one", "until": FUTURE, "snoozed_until": None},
+])
+async def test_snooze_refuses_malformed_payload_without_touching_the_question(tmp_path, fields):
+    async with questions(tmp_path) as (notify, broadcast):
+        original = (await ask(notify, ttl=600))["question"]
+        n_id = original["notification_id"]
+        original_notification = await notify._db.call("get_notification", n_id)
+        broadcast.reset_mock()
+        result = await notify.prompt({"type": "prompt.snooze", "_auth_context": OPERATOR, **fields})
+        assert result["error_code"] == "prompt_invalid", result
+        assert await notify._db.call("get_agent_question", "q-one") == original
+        assert await notify._db.call("get_notification", n_id) == original_notification
+        broadcast.assert_not_awaited()
 
 
 @pytest.mark.asyncio

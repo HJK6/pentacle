@@ -1366,14 +1366,20 @@ class Notify:
         return response
 
     async def _prompt_snooze(self, msg: dict, request_id: str) -> dict:
-        qid = _nullable_text(msg.get("question_id"))
+        qid = msg.get("question_id")
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if auth.get("operator_authenticated") is not True and not await self._is_bound_front_desk(auth):
-            return self._prompt_error(request_id, "question_unauthorized", question_id=qid)
+            return self._prompt_error(request_id, "question_unauthorized", question_id=_nullable_text(qid))
+        fields = {"type", "request_id", "from_stream_id", "actor_stream_id", "stream_token", "local_admin_token",
+                  "_auth_context", "question_id", "until"}
+        if msg.keys() - fields:
+            return self._prompt_error(request_id, "prompt_invalid", message="unexpected snooze fields")
+        if not isinstance(qid, str) or not qid or qid != qid.strip():
+            return self._prompt_error(request_id, "prompt_invalid", message="question_id must be an exact nonempty ID")
         until = msg.get("until")
-        if not qid or "until" not in msg or (until is not None and not isinstance(until, str)):
+        if "until" not in msg or (until is not None and not isinstance(until, str)):
             return self._prompt_error(request_id, "prompt_invalid", question_id=qid,
-                                      message="question_id and a future UTC timestamp or null are required")
+                                      message="until must be a future UTC timestamp or null")
         question, changed = await self._db.call("snooze_agent_question", qid, until)
         if changed:
             await self._broadcast_notification_by_id(question["notification_id"])

@@ -42,6 +42,7 @@ import json
 import math
 import numbers
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -63,6 +64,7 @@ DEFAULT_RESURFACE_SECONDS = 24 * 60 * 60
 DEFAULT_FIRING_HISTORY_LIMIT = 50
 DEFAULT_NOTIFICATION_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CRITICAL_NOTIFICATION_TTL_SECONDS = 30 * 24 * 60 * 60
+_SNOOZE_UTC_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)", re.ASCII)
 
 
 # Notification lifecycle states.
@@ -1386,8 +1388,10 @@ class NotificationStore(ErrorNotificationMixin):
                     return question, False
                 if until is not None:
                     try:
+                        if not _SNOOZE_UTC_TIMESTAMP.fullmatch(until):
+                            raise ValueError
                         parsed = datetime.fromisoformat(until)
-                        if parsed.utcoffset() != timedelta(0) or parsed <= _parse_iso(_iso_now()):
+                        if parsed <= _parse_iso(_iso_now()):
                             raise ValueError
                     except (TypeError, ValueError) as exc:
                         raise InvalidNotification("until must be a future UTC timestamp or null") from exc

@@ -471,6 +471,7 @@ The optional top-level `note` field is the per-answer note channel for every ans
 
 `prompt snooze <question_id> --until 2030-07-01T09:00:00Z` leaves the question open and schedules its return.
 The operator or the currently bound front desk seat can use it. A later `--until` replaces the stored time.
+Use a UTC date and time with seconds, an optional fractional part, and `Z` or `+00:00`.
 `--clear` returns a snoozed question immediately. Snoozing permanently removes the notification's TTL.
 The expiry pass clears due snoozes and broadcasts their return. The field is null when there is no return scheduled.
 A snoozed question is still returned by `prompt list --open` and can be answered through the usual routes.
