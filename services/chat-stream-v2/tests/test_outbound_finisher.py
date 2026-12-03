@@ -630,7 +630,9 @@ def test_u5_evaluate_projects_failed_and_stalled():
 # -- U6 compat ------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_u6_init_without_mandate_is_unchanged_and_get_is_content_free(voice_harness):
+async def test_u6_init_without_mandate_is_unchanged_and_owner_get_has_voice_display_text(voice_harness):
+    from cosmo_e2e.harness import ScopedMobileClient
+
     h = voice_harness
     plain = voice_meta(h)
     ack = await upload_voice(h, plain)
@@ -643,12 +645,31 @@ async def test_u6_init_without_mandate_is_unchanged_and_get_is_content_free(voic
     mandate = voice_mandate(m["voice_operation"], text_prefix="secret prefix")
     async with h.client() as c:
         await init(c, {**{k: v for k, v in m.items() if k != "_data"}, "send_mandate": mandate})
+        oid = m["voice_operation"]["operation_id"]
+        assert "display_text" not in await rpc(c, "outbound.get", operation_id=oid)
         await send_chunk(c, m, m["_data"], final=True)
-        await settle(h, m["voice_operation"]["operation_id"])
-        got = await rpc(c, "outbound.get", operation_id=m["voice_operation"]["operation_id"])
-    assert set(got) == {"type", "request_id", "operation_id", "state", "milestones"}
+        await settle(h, oid)
+        got = await rpc(c, "outbound.get", operation_id=oid)
+        receipt = await c.rpc("send.receipt.get", request_id=mandate["request_id"], to_stream_id="fixture:v2-test")
+    assert got.get("display_text") == "secret prefix\n" + TRANSCRIPT
+    assert set(got) == {"type", "request_id", "operation_id", "state", "milestones", "display_text"}
     assert set(got["milestones"]) == set(MILESTONES)
-    assert "secret" not in json.dumps(got) and TRANSCRIPT not in json.dumps(got)
+    assert "secret" not in json.dumps(got["milestones"]) and TRANSCRIPT not in json.dumps(got["milestones"])
+    assert receipt["found"] is True and "display_text" not in receipt["receipts"][0]
+
+    other_id, other_envelope = h.server.operator_credential_registry.issue("pentacle-mobile", label="other fixture")
+    other_principal = f"operator:{other_id}"
+    async with ScopedMobileClient(h.url, other_envelope) as other:
+        denied = await rpc(other, "outbound.get", operation_id=oid)
+        assert denied["error_code"] == "operation_forbidden"
+        # Even a same-identity status row cannot adopt another owner's receipt.
+        await h.store.voice_register(other_principal, m["voice_operation"])
+        await h.store.voice_mutate(other_principal, oid, lambda row: row["data"].update(
+            state="proved", server_mandate=mandate,
+        ))
+        unrelated = await rpc(other, "outbound.get", operation_id=oid)
+        assert unrelated["state"] == "proved" and "display_text" not in unrelated
+
     from error_alerts_security_scenario import peer
     async with peer(h, h.envelope) as (_, _, frames):
         snapshot = next(f for f in frames if f["type"] == "snapshot")

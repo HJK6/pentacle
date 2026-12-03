@@ -142,11 +142,24 @@ class OutboundFinisher:
         if row is None or not row["data"].get("server_mandate"):
             raise ValueError("operation_forbidden")
         data = row["data"]
+        mandate = data["server_mandate"]
         state = data["state"]
         if state == "committed" and data.get("send_proved"):
             state = "proved"
-        return {"operation_id": operation_id, "state": state,
-                "milestones": {k: data.get(k) for k in MILESTONES}}
+        result = {"operation_id": operation_id, "state": state,
+                  "milestones": {k: data.get(k) for k in MILESTONES}}
+        if state in ("committed", "proved") and row["operation_kind"] in ("voice_chat", "voice_answer"):
+            receipt = await self.store.get_send_receipt(
+                row["origin_stream_id"], mandate["request_id"], include_display_text=True,
+            )
+            # Match the receipt owner as well as the operation owner. A request
+            # ID is a correlation key, not authority to read the receipt body.
+            if (receipt and receipt.get("actor_trusted") is True
+                    and receipt.get("actor_stream_id") == principal
+                    and receipt.get("optimistic_id") == mandate["optimistic_id"]
+                    and receipt.get("state") != "not_landed" and receipt.get("display_text")):
+                result["display_text"] = receipt["display_text"]
+        return result
 
     # -- kicks --------------------------------------------------------------
 
