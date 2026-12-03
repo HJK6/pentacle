@@ -656,3 +656,27 @@ test('spaces after a picked answer do not add a custom text field', async () => 
   assert.deepEqual(calls[0][2],{selections:['keep'],submit:true});
   questions.dispose();dom.window.close();
 });
+
+test('a lost reply for a selected answer with a note restores both in the receipt', async () => {
+  const q=openItem({question:{allow_custom:true}});const {document,dom}=docWithMounts();
+  const record={question_id:'question-a',state:'answered',answered_at:'2026-12-01T00:00:00Z',answer:{selections:['keep'],custom_text:'A note'},envelope:{options:[{label:'Keep',value:'keep'}]}};
+  const questions=createQuestions({document,notifications:[q],cc:{notificationResolve:async()=>{throw Error('lost');},promptList:async()=>({ok:true,questions:[record]})},receiptMs:50});
+  questions.mountList(document.getElementById('list'));document.querySelector('.next-question-option').click();
+  const own=document.querySelector('.next-question-own');own.value='A note';own.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  document.querySelector('.next-question-send').click();await flush(12);
+  assert.equal(document.querySelector('.next-question-sent-answer').firstChild.textContent,'Keep');
+  assert.equal(document.querySelector('.next-question-sent-note').textContent,'A note');
+  questions.mountYouSaid(document.getElementById('said'),'spec-a');await flush();
+  assert.equal(document.querySelector('.next-question-you-said-answer').textContent,'Keep\nA note');
+  questions.dispose();dom.window.close();
+});
+
+test('a skipped card remains quiet for the receipt interval and then leaves', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});const q=openItem({question:{allow_custom:true}});const {document,dom}=docWithMounts();
+  const questions=createQuestions({document,notifications:[q],inventory:inventory([lane('lane-a',[member('spec-a')])]),cc:{notificationResolve:async()=>({ok:true})}});
+  questions.mountCards(document.getElementById('lane'),{level:'lane',laneId:'lane-a'});document.querySelector('.next-question-skip').click();await flush();
+  let card=document.querySelector('.next-question-card');assert.ok(card.classList.contains('is-skipped'));assert.equal(card.querySelector('.next-question-card-label').textContent,'Skipped');
+  assert.equal(card.querySelector('.next-question-card-mark'),null);assert.equal(card.querySelector('.next-question-sent-answer'),null);
+  t.mock.timers.tick(2599);assert.ok(document.querySelector('.next-question-card'));t.mock.timers.tick(1);assert.equal(document.querySelector('.next-question-card'),null);
+  questions.dispose();dom.window.close();
+});

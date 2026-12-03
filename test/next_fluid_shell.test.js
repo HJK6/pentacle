@@ -1133,3 +1133,21 @@ test('a tall message spanning the viewport remains anchored after reflow', async
   const show=id=>{s.$('[data-pane=chat] .next-chat-title').click();s.$(`.popover:not([hidden]) [data-stream-id="fixture:${id}"]`).click();};
   show('b');scale=2;show('a');assert.equal(thread.scrollTop,500);
 });
+
+test('copy does not start a card drag and feedback resets when its card switches', async t => {
+  const s=openShell(t);let captured=0;s.window.cc.writeClipboard=async()=>{};
+  s.window.HTMLElement.prototype.setPointerCapture=function(){captured++;};
+  await flush();s.choose('a');const copy=s.$('[data-pane=chat] .next-chat-copy');
+  const down=new s.window.Event('pointerdown',{bubbles:true});Object.assign(down,{button:0,pointerType:'mouse',pointerId:1,clientX:100,clientY:100});copy.dispatchEvent(down);
+  assert.equal(captured,0);copy.click();await flush();assert.equal(copy.getAttribute('aria-label'),'Copied');
+  s.$('[data-pane=chat] .next-chat-title').click();s.$('.popover:not([hidden]) [data-stream-id="fixture:b"]').click();
+  assert.equal(copy.getAttribute('aria-label'),'Copy agent ID');
+});
+
+test('a press on the machine mark starts the same header grab', async t => {
+  const s=openShell(t,1440,null,false,window=>{window.__PENTACLE_CONFIG__={hostIds:['local','other']};});let captured=0;
+  s.window.HTMLElement.prototype.setPointerCapture=function(){captured++;};await flush();s.choose('a');
+  const mark=s.$('[data-pane=chat] .next-chat-machine');assert.equal(mark.hidden,false);
+  const down=new s.window.Event('pointerdown',{bubbles:true});Object.assign(down,{button:0,pointerType:'mouse',pointerId:2,clientX:200,clientY:100});mark.dispatchEvent(down);
+  assert.equal(captured,1);
+});

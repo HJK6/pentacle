@@ -1269,6 +1269,10 @@ module.exports.assistantCarry = isolated(async ctx => {
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.right+10,box.bottom-20); await mouse(s,'mouseReleased',box.right+10,box.bottom-20);
   cancelled=await fluidRead(s);
   fluidCheck(ctx,'release outside stage cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200); await mouse(s,'mouseReleased',...origin);
+  cancelled=await fluidRead(s);fluidCheck(ctx,'release over rail cancels without switching',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200); await mouse(s,'mouseReleased',box.left+150,box.bottom+10);
+  cancelled=await fluidRead(s);fluidCheck(ctx,'release below stage cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
   await mouse(s,'mousePressed',...origin,'right'); await mouse(s,'mouseMoved',box.left+150,box.top+200,'right'); await mouse(s,'mouseReleased',box.left+150,box.top+200,'right');
   fluidCheck(ctx,'secondary press never carries',!(await fluidRead(s)).zone && !(await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')")));
   await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200);

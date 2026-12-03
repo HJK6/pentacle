@@ -720,8 +720,8 @@ const SCENARIOS = [
   // daemon) down, so it must not disturb the deterministic scenarios above.
   ['reliability-viewport-fixture', require('./reliability_fixtures').viewportReliability],
   ['reliability-capture-fixture', require('./reliability_fixtures').captureReliability],
-  ['host-restart-restores-input', hostRestartRestoresInput],
   ['next-head-one-machine', require('./next_scenarios').headOneMachine],
+  ['host-restart-restores-input', hostRestartRestoresInput],
 ];
 
 module.exports = {
