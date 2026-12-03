@@ -5,6 +5,9 @@ import pytest
 import yaml
 
 from _shared.work_goals import goal_id, project_goals
+from test_operator_wait_blocked_idle import CAUSE, FIRST, STALE, causes, instance, tracking_clock
+from test_work_item_tracking import isolated_config
+from test_work_lane_alert_sink import adopt, drain
 from test_work_lane_goals import _goal_row, adopt_with_goal, projected, reconcile, scanner, write_goal, write_item
 from test_work_lanes import run
 from work_lanes_projection import page_lane_detail
@@ -153,6 +156,31 @@ def test_goal_detail_exposes_full_park_reason_and_keeps_lane_state_and_completio
         assert all("parked_at" not in goal for goal in restored["goals"])
 
     run(body)
+
+
+@pytest.mark.asyncio
+async def test_source_parked_goal_keeps_its_overdue_blocked_item_flagged(tmp_path, tracking_clock):
+    root = tmp_path / "memory"
+    async with instance(tmp_path) as subject:
+        subject.inventory.open_questions = subject.notify.open_questions_by_spec
+        lane = await adopt(subject, members=[FIRST])
+        charter = write_goal(root, lane["lane_id"])
+        charter.write_text(with_metadata(charter.read_text(), PARK))
+        write_item(root, "span", status="blocked")
+        scan = scanner(root).scan_work_observations()
+        observed, = scan["candidates"][FIRST]
+        assert observed["quality"] == "fresh"
+        scan["scanned_at"] = tracking_clock[0] - STALE - 10
+        await subject.store.reconcile_work_observations(scan, settle_s=0, sweep=True)
+        await drain(subject)
+        assert await causes(subject) == {FIRST: {CAUSE}}
+
+        shown = await subject.store.get_work_lane(lane["lane_id"])
+        goal = page_lane_detail(shown, projected(shown), goal_filter=goal_id("epic_fixture"))
+        assert goal["projection"]["selected_goal"]["parked"] == {
+            "at": PARK["parked_at"], "reason": PARK["parked_reason"],
+        }
+        assert [member["spec_id"] for member in goal["members"]] == [FIRST]
 
 
 @pytest.mark.parametrize("invalid", [
