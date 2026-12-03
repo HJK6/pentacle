@@ -122,3 +122,30 @@ def test_retry_horizon_is_the_minimum_beyond_the_first_eight(monkeypatch):
             await finish(h)
 
     asyncio.run(run())
+
+
+def test_legacy_codex_retry_rows_are_cancelled_once_and_never_send(monkeypatch):
+    async def run():
+        h = await setup()
+        submitted = track_scans(h, monkeypatch)
+        try:
+            await h.store.open_session('fixture', 'retired', provider='codex', session_generation=GEN)
+            samples = [
+                row('provider-only', 'continue_retry_wait', provider='codex'),
+                row('route-only', 'continue_retry_wait', route='codex-continue'),
+                row('history-only', 'continue_retry_wait', stream_id='fixture:retired'),
+            ]
+            await seed(h, samples)
+            submitted.clear()
+            await h.controller.tick()
+            await h.controller.tick()
+            assert submitted.count('operation') == 1
+            for sample in samples:
+                saved, _ = await h.controller._record(sample['key'])
+                assert saved['state'] == 'cancelled'
+                assert saved['reason'] == 'codex_send_now_retired'
+            assert h.tmux.keys == h.tmux.pastes == []
+        finally:
+            await finish(h)
+
+    asyncio.run(run())
