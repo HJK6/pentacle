@@ -28,7 +28,7 @@ class _Routing:
         self.calls = calls
 
     async def observe_claude_event(self, event):
-        self.calls.append(("routing",))
+        self.calls.append(("routing", event["kind"]))
 
     async def observe_context(self, *args, **kwargs):
         return None
@@ -71,8 +71,10 @@ def test_codex_batch_reacts_in_chat_path_order(monkeypatch):
             calls, state = [], _StreamIngest()
             ingest = await _recorded_ingest(store, monkeypatch, calls, state)
             appended = await ingest._ingest_stream(await _codex_row(store, ROLLOUT), state, 500)
-            assert appended > 0
-            routing = [("routing",)] * calls.count(("routing",))
+            expected_kinds = ("SYSTEM", "SYSTEM", "USER", "THINKING", "TOOL_USE",
+                              "TOOL_RESULT", "ASSIST_TEXT", "USER", "USER")
+            assert appended == len(expected_kinds)
+            routing = [("routing", kind) for kind in expected_kinds]
             frames = [("chat.event",), ("mirror",)] * appended
             assert calls == routing + frames + [("capacity", SID, 0), ("inventory",)]
             assert state.offset > 0, "the offset advances only after every reaction"
