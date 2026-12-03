@@ -1230,12 +1230,15 @@ class WebsocketClient:
             },
         )
 
-    def inspect_stream(self, stream_id: str, msg_id: int | None = None, event_tail: int | None = None) -> dict[str, Any]:
+    def inspect_stream(self, stream_id: str, msg_id: int | None = None, event_tail: int | None = None,
+                       *, include_usage_provenance: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"type": "inspect_stream", "stream_id": stream_id}
         if msg_id is not None:
             payload["msg_id"] = msg_id
         if event_tail is not None:
             payload["event_tail"] = event_tail
+        if include_usage_provenance:
+            payload["include_usage_provenance"] = True
         return self._rpc("inspect_stream", payload)
 
     def spawn_catalog_get(self) -> dict[str, Any]:
@@ -2853,6 +2856,7 @@ async def inspect_stream_once(
     msg_id: int | None = None,
     report_id: str | None = None,
     event_tail: int | None = None,
+    include_usage_provenance: bool = False,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     request_id = f"inspect-{uuid.uuid4()}"
@@ -2863,6 +2867,8 @@ async def inspect_stream_once(
         payload["report_id"] = report_id
     if event_tail is not None:
         payload["event_tail"] = event_tail
+    if include_usage_provenance:
+        payload["include_usage_provenance"] = True
     return await _one_shot_rpc(config, payload, prefix="inspect_stream", timeout=timeout)
 
 
