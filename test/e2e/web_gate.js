@@ -356,6 +356,9 @@ async function startDaemon(args, scratch, runtime, fixtures = [
   { host: 'local', sessionName: 'web-gate-empty', streamId: 'local:web-gate-empty' },
 ]) {
   const db = path.join(scratch, 'sessions.db');
+  const fixtureMemory = path.join(scratch, 'memory');
+  fs.mkdirSync(path.join(fixtureMemory, 'work'), { recursive: true });
+  fs.mkdirSync(path.join(fixtureMemory, 'epics'), { recursive: true });
   execFileSync(args.python, [DAEMON, scratch, '--issue'], { cwd: ROOT });
   runtime.fixtureOperatorTokenPath = path.join(scratch, 'operator-auth', 'token');
   runtime.fixtureScratch = scratch;
@@ -395,7 +398,8 @@ async function startDaemon(args, scratch, runtime, fixtures = [
       // Fixture sessions have no pane; the 60 s reconciler would close them mid-gate.
       '--disable-reconciler',
     ], { cwd: ROOT, stdio: ['ignore', daemonLog, daemonLog],
-      env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' }) });
+      env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '',
+        PENTACLE_MEMORY_ROOT: fixtureMemory, WORK_INDEX_SWEEP_S: '1' }) });
     runtime.daemonProc = proc;
     let dead = false;
     proc.once('exit', () => { dead = true; });
