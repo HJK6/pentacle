@@ -1,9 +1,9 @@
 # Optional Gemini CLI provider
 
 Gemini support targets the interactive Gemini CLI v0.65.0 recording format.
-Validation in this repository uses synthetic recordings, contributor-supplied
-pane snapshots and a fake executable. We have not verified login, real model
-availability, real prompt submission or a real Gemini session end to end.
+Validation of this legacy adapter uses synthetic recordings, contributor-supplied
+pane snapshots and a fake executable. Antigravity CLI is a separate opt-in path
+described below.
 
 Install and authenticate Gemini CLI separately using its
 [official setup documentation](https://geminicli.com/docs/get-started/installation/).
@@ -88,8 +88,32 @@ fixtures and predicate updates.
 
 Gemini native recording ingest is local-daemon only. Remote Gemini tuple launches
 are refused until satellite support exists. Named subscription-account bindings
-are also unsupported and fail closed under managed account policy; there is no
+for the legacy CLI are unsupported and fail closed under managed account policy; there is no
 fallback into a Claude/Codex account. The launch-plan seam supports Gemini resume
 only with an explicit native recording whose header matches the supplied UUID,
 including a distinct resume directory. The public `agent-orch --resume` interface
 remains Claude-only. No runtime activation is implied by source merge.
+
+## Antigravity CLI terminal sessions
+
+An installation can opt in locally by setting its machine's `gemini_bin` to an
+absolute executable named `agy` and `gemini_account_email` to the expected
+personal OAuth identity. The supported identity diagnostic is qualified for
+Antigravity CLI 1.5.23; another version, an unavailable or ambiguous identity,
+or a non-consumer or mismatched account fails closed. Pentacle checks the active
+identity in the terminal launch environment immediately before interactive
+startup; it never logs the diagnostic output or changes the sign-in.
+
+The installation's local spawn policy must retain its existing Gemini model map
+and add the `gemini-4-hydrogen-low` and `gemini-4-neon-low` entries, with aliases
+`hydrogen` and `neon` respectively and only `low` effort. Set the local host's
+Gemini default and test-prompt tuple to Hydrogen Low if desired. This policy does
+not establish model entitlement; the active account must actually offer the
+selected model. Picker visibility can remain disabled.
+
+Only a fresh local promptless spawn with explicit `--account ours` is supported.
+The terminal remains attached and records the selected alias in the observer
+binding. Initial briefs, resume, handoff and scheduled launches are refused;
+enter prompts in the terminal after startup. Antigravity's native workspace
+trust and permission prompts remain in force. The adapter does not create a
+native session ID or ingest a transcript. The old Gemini CLI path is unchanged.
