@@ -81,3 +81,20 @@ test('main notification IPC forwards custom text to chatStreamClient', async () 
   assert.equal(calls[0].submit, true);
 });
 
+
+test('main question snooze bridge preserves the timestamp and explicit null on the daemon wire', async () => {
+  const handlers = new Map();
+  const calls = [];
+  const client = Object.create(require('../main/chat_stream_client'));
+  client.sendCommand = async (payload, prefix) => {
+    calls.push({ payload, prefix });
+    return { type: 'prompt.snooze.ok', ok: true };
+  };
+  registerNotificationIpcHandlers({ handle: (channel, handler) => handlers.set(channel, handler) }, client);
+  for (const until of ['2026-12-04T09:00:00Z', null]) {
+    assert.equal((await handlers.get('chat-stream:prompt-snooze')(null, { question_id: 'sample', until })).ok, true);
+    assert.deepEqual(calls.at(-1), {
+      payload: { type: 'prompt.snooze', question_id: 'sample', until }, prefix: 'prompt.snooze',
+    });
+  }
+});
