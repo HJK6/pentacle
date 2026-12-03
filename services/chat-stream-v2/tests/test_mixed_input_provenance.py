@@ -120,12 +120,9 @@ def test_send_no_input_refusal_disqualifies_only_the_refused_attempt(tmp_path, o
                 if outcome == 'not-started':
                     raise VerbError('synthetic_native_refusal', 'No input happened', phase='not_started')
                 await paste(name, wire)
+                return 'pane_in_mode'
+            h.tmux.submit_on_paste = False
             h.tmux.paste = deliver
-            if outcome == 'pasted-unconfirmed':
-                async def pasted_unconfirmed(plan):
-                    await h.tmux.paste('seat-a', plan.wire_text)
-                    return False, 1, True, 'claude', None
-                h.comms._attempt_send_delivery_bound = pasted_unconfirmed
             result = await h.send(to_stream_id=SEAT_A, request_id='refused-send')
             assert result['delivery'] == 'not_landed'
             if outcome == 'not-started':

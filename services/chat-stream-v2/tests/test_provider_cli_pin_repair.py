@@ -244,11 +244,11 @@ def test_real_queued_control_rechecks_pin_and_orders_physical_keys(move_at):
     async def run():
         h=await queued_setup();started=asyncio.Event();release=asyncio.Event();order=[]
         runtime=AccountRuntime(h.store,h.sessions,policy=policy())
-        account=replace(binding(),host="fixture",version=h.sessions.get("fixture:v2-capacity")["account_binding"]["version"],
+        account=replace(binding(provider="claude"),host="fixture",version=h.sessions.get("fixture:v2-capacity")["account_binding"]["version"],
             executable_sha256=h.sessions.get("fixture:v2-capacity")["account_binding"]["executable_sha256"])
         await runtime.run(lambda a:a.register(account))
         pin=copy.deepcopy(release_pair())
-        for artifact in pin["providers"]["codex"]["artifacts"].values():
+        for artifact in pin["providers"]["claude"]["artifacts"].values():
             artifact["native_sha256"]=account.executable_sha256
         await seed_pin(runtime,pin)
         await artifact_executor(runtime)
@@ -268,7 +268,7 @@ def test_real_queued_control_rechecks_pin_and_orders_physical_keys(move_at):
             return await run_keys(*args,**kwargs)
         h.controller.source_snapshot=paused_source;h.tmux.run=paused_keys
         async def move():
-            changed=copy.deepcopy(pin);changed["revision"]=2;changed["providers"]["codex"]["version"]="9.9.9"
+            changed=copy.deepcopy(pin);changed["revision"]=2;changed["providers"]["claude"]["version"]="9.9.9"
             await runtime.operation({"action":"pin-set","pin":changed,"expected_revision":1,"operation_id":"queued-race",
                 "reason":"fixture","_auth_context":{"operator_authenticated":True}})
             order.append("pin-moved")

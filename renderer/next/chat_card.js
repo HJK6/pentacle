@@ -6,26 +6,49 @@ const { statusRollup, nextMode } = require('./status_card');
 const { createTerminalView, disposeTerminalView } = require('../terminal_view');
 const { createTerminalPaste } = require('../terminal_paste');
 const { mountWorkingRow, modelAndEffort } = require('./chat_status');
+let machineSigil;
+try { ({ machineSigil } = require('./machine_sigil.ts')); } catch (_) { /* jsdom can provide the already bundled component */ }
 const NEW_CHAT = '__new__';
+const COPY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 9h8a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 9 18.5v-8A1.5 1.5 0 0 1 10.5 9zM15 6V5.5A1.5 1.5 0 0 0 13.5 4h-8A1.5 1.5 0 0 0 4 5.5v8A1.5 1.5 0 0 0 5.5 15H6"/></svg>';
+const TICK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 
 // One card owns its DOM, recorder, form generation and PTY slot. The shared
 // store remains the source for transcript/status, and drafts stay per stream.
 function mountChatCard(stage, { key, slot, icons, node, button, sessions, store, cc, config,
   drafts, history, paintTranscript, attachTranscript, transcriptPlace, catalogLoader,
   hostPresentation, terminalDeps, onClose, onFullScreen, onStarted, onUse, onSwitch, nameFor, recorderOptions, onMode,
-  onRename, onDelete, canEdit, isPending }) {
+  onRename, onDelete, canEdit, isPending, knownHosts = () => [] }) {
   const env = stage.ownerDocument.defaultView;
   const card = node('section', 'card chat-card', stage);
   card.dataset.pane = key;
   card.hidden = true;
   const head = node('header', 'card-head', card);
   head.dataset.grab = key;
+  const machine = node('span', 'next-chat-machine', head); machine.hidden = true;
   const heading = node('div', 'card-title', head);
+  const titleRow = node('div', 'next-chat-title-row', heading);
   const title = button('Switch chat', '', 'next-chat-title');
   const titleName = node('span', '', title);
   const chevron = node('i', 'next-title-chevron', title);
   chevron.setAttribute('aria-hidden', 'true');
-  heading.append(title);
+  titleRow.append(title);
+  const copyButton = button('Copy agent ID', COPY, 'next-chat-copy');
+  titleRow.append(copyButton);
+  let copyPending = false, copyTimer = null;
+  function resetCopy() { clearTimeout(copyTimer); copyPending = false; copyButton.innerHTML = COPY; copyButton.classList.remove('copied'); copyButton.setAttribute('aria-label', 'Copy agent ID'); copyButton.title = 'Copy agent ID'; }
+  copyButton.onclick = async event => {
+    event.stopPropagation(); if (copyPending || !selected) return;
+    const generation = selection, id = selected; copyPending = true; clearTimeout(copyTimer);
+    let ok = false;
+    try {
+      if (typeof cc.writeClipboard === 'function') { await cc.writeClipboard(id); ok = true; }
+      else if (env.navigator.clipboard?.writeText) { await env.navigator.clipboard.writeText(id); ok = true; }
+    } catch (_) {}
+    if (generation !== selection) return;
+    copyPending = false; copyButton.innerHTML = ok ? TICK : COPY; copyButton.classList.toggle('copied', ok);
+    copyButton.setAttribute('aria-label', ok ? 'Copied' : 'Copy failed'); copyButton.title = copyButton.getAttribute('aria-label');
+    copyTimer = setTimeout(resetCopy, 1200);
+  };
   title.setAttribute('aria-expanded', 'false');
   title.setAttribute('aria-controls', 'next-workspace-popover');
   const model = node('div', 'next-chat-model', heading);
@@ -138,6 +161,15 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
 
   function render() {
     const s = selected && selected !== NEW_CHAT ? session() : null;
+    copyButton.hidden = !s || mode === 'new' || !!editing;
+    const host = s && (s.host || (String(s.stream_id || '').includes(':') ? s.stream_id.split(':')[0] : ''));
+    const roster = config.hostIds || ['local'];
+    machine.hidden = !host || !hostPresentation.showMachineIcons(config, roster, knownHosts());
+    if (!machine.hidden) {
+      const label = hostPresentation.hostLabel(config, host); machine.title = label; machine.setAttribute('role', 'img'); machine.setAttribute('aria-label', label);
+      const sigil = (machineSigil || env.PentacleCosmic?.machineSigil)?.(hostPresentation.hostSigil(config, host, roster), {size: 22, color: 'currentColor'});
+      machine.replaceChildren(...(sigil ? [sigil] : []));
+    }
     if (mode !== 'new' && s) {
       titleName.textContent = getSessionName(s);
       title.setAttribute('aria-label', getSessionName(s));
@@ -192,7 +224,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
       event.stopPropagation();
       finishRename(edit, event.key === 'Enter', true);
     });
-    title.hidden = true;
+    title.hidden = true; copyButton.hidden = true;
     heading.prepend(input);
     input.focus(); input.select();
   }
@@ -292,6 +324,7 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
   function setStream(id, seed) {
     if (id === selected) return;
     ++selection;
+    resetCopy();
     if (editing) { const edit = editing; editing = null; edit.input.remove(); title.hidden = false; }
     endAsk(false);
     newChatControl?.destroy();

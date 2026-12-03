@@ -1019,7 +1019,7 @@ class Comms:
             nonlocal prepared
             await self._prepare_tell_input(msg, tell_id, route, body, digest, original, watermark)
             prepared = True
-        confirmed, attempts, provider, active_draft, proof, watermark, refusal_phase = await self._attempt_delivery(
+        confirmed, attempts, provider, proof, watermark, refusal_phase = await self._attempt_delivery(
             msg, route, body, before_paste=before_paste, recovery_verb="tell",
         )
         answer = None
@@ -1041,15 +1041,9 @@ class Comms:
             delivery_status = COMMITTED_PENDING_PROOF
             reason = proof.reason or "submission_proof_pending"
         elif provider == "codex" and not confirmed:
-            if active_draft:
-                delivery_status = "pasted_unsubmitted"
-                reason = "active_draft_present"
-            else:
-                # Paste left the composer (no active draft) but the post-
-                # watermark USER event has not yet been ingested. Committed, not
-                # failed: report the non-fatal, do_not_resubmit status.
-                delivery_status = COMMITTED_PENDING_PROOF
-                reason = "submission_proof_pending"
+            # The post-watermark USER event has not yet been ingested.
+            delivery_status = COMMITTED_PENDING_PROOF
+            reason = "submission_proof_pending"
         ack_at = iso_now() if confirmed else None
         reply = self._tell_reply(
             tell_id,
@@ -1066,7 +1060,7 @@ class Comms:
             reply.update(watermark_fields(watermark))
             reply.update(proof.audit_fields())
         if refusal_phase:
-            reply.update(phase=refusal_phase, active_draft=active_draft)
+            reply.update(phase=refusal_phase, active_draft=False)
         if refusal_phase == "body_maybe_pasted":
             reply["retry_guidance"] = (
                 "The seat is waiting on an approval prompt. Your text was not submitted "
@@ -1599,8 +1593,8 @@ class Comms:
     async def _attempt_delivery(
         self, msg: dict[str, Any], route: dict[str, Any], body: str,
         *, before_paste=None, recovery_verb=None,
-    ) -> tuple[bool, int, str, bool, EventProof, EventWatermark, str | None]:
-        """Deliver ``body`` and return proof, attempts, provider, and active-draft evidence."""
+    ) -> tuple[bool, int, str, EventProof, EventWatermark, str | None]:
+        """Deliver ``body`` and return proof, attempts, provider, and any refusal phase."""
         target = str(route["final_target"])
         if self.capacity_retry is not None and msg.get("_capacity_retry_token") is not self.capacity_retry.token:
             await self.capacity_retry.cancel_input(target)
@@ -1628,14 +1622,14 @@ class Comms:
                 await before_paste(watermark)
         token=_POOL_INPUT_MESSAGE.set(msg)
         try:
-            confirmed, attempts, active_draft, proof, watermark, refusal_phase = await self._inject_body(
+            confirmed, attempts, proof, watermark, refusal_phase = await self._inject_body(
                 tmux, name, body, provider, bool(msg.get("urgent")), target,
                 durable_proof=msg.get("_durable_notice_proof") is True or advisor_rule,
                 before_paste=prepare if proof_provider or overdue else None,
                 preserve_newlines=advisor_rule, recovery_verb=recovery_verb,
             )
         finally: _POOL_INPUT_MESSAGE.reset(token)
-        return confirmed, attempts, provider, active_draft, proof, watermark, refusal_phase
+        return confirmed, attempts, provider, proof, watermark, refusal_phase
 
     async def _prepare_answer_input(
         self, msg: dict, route: dict, body: str, watermark: EventWatermark,
@@ -1672,7 +1666,7 @@ class Comms:
         self, tmux: Any, name: str, body: str, provider: str, urgent: bool, stream_id: str,
         *, durable_proof: bool = False, before_paste: Any = None, preserve_newlines: bool = False,
             recovery_verb: str | None = None,
-    ) -> tuple[bool, int, bool, EventProof, EventWatermark, str | None]:
+    ) -> tuple[bool, int, EventProof, EventWatermark, str | None]:
         """Paste once; the paste's own Enter is the only submission."""
         # B6: `urgent` is SENDER-chosen — one Escape, then the message. The
         # caller holds the resolved-pane input lock while this entire sequence
@@ -1717,7 +1711,7 @@ class Comms:
                     transcript=proof),
                 before_paste=(lambda: before_paste(watermark)) if before_paste is not None else None)
             proof = EventProof("proven" if confirmed else "pending", stream_id, watermark.daemon_seq)
-            return confirmed, 1, False, proof, watermark, None
+            return confirmed, 1, proof, watermark, None
         async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
             if before_paste is not None:
                 await before_paste(watermark)
@@ -1732,7 +1726,7 @@ class Comms:
                 name, receipt_needle(body), RECEIPT_TIMEOUT_S, since=before, tmux=tmux,
             )
             proof = EventProof("proven" if confirmed else "pending", stream_id, 0)
-            return confirmed, 1, False, proof, watermark, None
+            return confirmed, 1, proof, watermark, None
         if durable_proof:
             proof = await self._durable_submission_evidence(
                 stream_id, body, watermark=watermark,
@@ -1746,7 +1740,7 @@ class Comms:
             proof = EventProof("proven" if confirmed else "pending", stream_id, watermark.daemon_seq)
         # Tmux.paste issued the one Enter. A pending proof is reported as is;
         # there is no Enter-only retry (S2).
-        return confirmed, 1, False, proof, watermark, None
+        return confirmed, 1, proof, watermark, None
 
     async def _submission_evidence(
         self,
@@ -2121,7 +2115,7 @@ class Comms:
                                    confirmation_pending=True,do_not_resubmit=True)
             raise VerbError(str(exc),str(exc),phase=phase,**exc.context) from None
 
-    async def _attempt_send_delivery(self, plan: SendPlan) -> tuple[bool, int, bool, str, str | None]:
+    async def _attempt_send_delivery(self, plan: SendPlan) -> tuple[bool, int, str, str | None]:
         token=_POOL_INPUT_MESSAGE.set(plan.message)
         try: return await self._attempt_send_delivery_bound(plan)
         finally: _POOL_INPUT_MESSAGE.reset(token)
@@ -2135,7 +2129,7 @@ class Comms:
         if not (pane and draft and draft(pane, body)):
             raise VerbError("paste_failed", "Retry composer is unproven", phase="enter_failed")
 
-    async def _attempt_send_delivery_bound(self, plan: SendPlan) -> tuple[bool, int, bool, str, str | None]:
+    async def _attempt_send_delivery_bound(self, plan: SendPlan) -> tuple[bool, int, str, str | None]:
         """Submit one prepared plan: one paste and its Enter.
 
         Claude and Codex get no Enter-only retry and no draft check (S2): proof
@@ -2179,14 +2173,14 @@ class Comms:
                 name, receipt_needle(plan.wire_text), RECEIPT_TIMEOUT_S, since=before, tmux=tmux, observation=observation,
             )
             if confirmed:
-                return True, 1, False, provider, None
+                return True, 1, provider, None
             self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation)
             async with self._account_input_guard(target,phase="enter_failed",execution=True):
                 enter_mode_reason = await self._send_enter(tmux, name)
             confirmed = await measure("proof_poll_ms", self.spawnctl._await_marker,
                 name, receipt_needle(plan.wire_text), RECEIPT_TIMEOUT_S, since=before, tmux=tmux,
             )
-            return confirmed, 2, False, provider, pane_mode_reason or enter_mode_reason
+            return confirmed, 2, provider, pane_mode_reason or enter_mode_reason
 
         watermark = 0
         if provider in ("codex", "claude"):
@@ -2202,7 +2196,7 @@ class Comms:
                 self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"),
                 lambda proof: measure("proof_poll_ms", self._submission_evidence, tmux, name, plan.wire_text,
                                       provider, stream_id=target, watermark=watermark, transcript=proof))
-            return confirmed, 1, False, provider, None if confirmed else pane_mode_reason
+            return confirmed, 1, provider, None if confirmed else pane_mode_reason
         async with self._account_input_guard(target,claim=True,execution=True,recovery_verb="send"):
             pane_mode_reason = await measure("paste_ms", tmux.paste, name, plan.wire_text)
         confirmed = await measure("proof_poll_ms", self._submission_evidence,
@@ -2211,9 +2205,9 @@ class Comms:
             **({"observation": observation} if provider not in ("claude", "codex") else {}),
         )
         if confirmed:
-            return True, 1, False, provider, None
+            return True, 1, provider, None
         if provider in ("claude", "codex"):
-            return False, 1, False, provider, pane_mode_reason
+            return False, 1, provider, pane_mode_reason
         self._assert_fallback_retry_composer(target, provider, plan.wire_text, observation)
         async with self._account_input_guard(target,phase="enter_failed",execution=True):
             enter_mode_reason = await self._send_enter(tmux, name)
@@ -2221,8 +2215,8 @@ class Comms:
             tmux, name, plan.wire_text, provider, baseline=before,
         )
         if confirmed:
-            return True, 2, False, provider, None
-        return False, 2, False, provider, pane_mode_reason or enter_mode_reason
+            return True, 2, provider, None
+        return False, 2, provider, pane_mode_reason or enter_mode_reason
 
     async def _append_send_receipt(
         self,
@@ -2352,13 +2346,12 @@ class Comms:
         try:
             host, name = self.sessions.split(target)
             row = await self.store.fetch_session(host, name)
-            queued_operation = plan.message.get("_queued_send_now_operation")
             queued_binding = (getattr(self, "queued_send_now", None) is not None
                 and (plan.message.get("_auth_context") or {}).get("operator_authenticated"))
             lifecycle = (
                 self.sessions._lifecycle_lock(host, name)
                 if qa_generation is not None or assistant_generation is not None or voice_generation is not None
-                or queued_operation is not None or queued_binding
+                or queued_binding
                 or (row or {}).get("provider") == "claude" else nullcontext()
             )
             # An alias send holds the FD gate through physical input, so a
@@ -2368,12 +2361,6 @@ class Comms:
                             if isinstance(plan.message.get("_assistant_alias_binding"), dict) else nullcontext())
             # Match bootstrap publishers: lifecycle before pane input, never the reverse.
             async with binding_gate, lifecycle, self._pane_input_lock(target):
-                if queued_operation is not None:
-                    policy = getattr(self, "queued_send_now", None)
-                    current = await self.store.fetch_session(host, name) or {}
-                    if (policy is None or not await policy.validate_continue_locked(
-                            queued_operation, target, current.get("session_generation"), request_id)):
-                        raise VerbError("queued_continue_cancelled", "Queued continuation was cancelled", phase="not_started")
                 if voice_generation is not None:
                     current = await self.store.fetch_session(host, name) or {}
                     if current.get("status") != "open" or current.get("session_generation") != voice_generation:
@@ -2443,7 +2430,7 @@ class Comms:
                 held = [(target, locked[0])] if locked is not None else []
                 row_token = _LOCKED_ROW.set(held)
                 try:
-                    confirmed, attempts, active_draft, provider, pane_mode_reason = await self._attempt_send_delivery(plan)
+                    confirmed, attempts, provider, pane_mode_reason = await self._attempt_send_delivery(plan)
                 finally:
                     held.clear()
                     _LOCKED_ROW.reset(row_token)
@@ -2452,11 +2439,11 @@ class Comms:
                 # one capture after Enter (Queued Send now needs it).
                 provider_queued = plan.queued_proof or (
                     (provider != "claude" or not self._ingest_reads(target))
-                    and not active_draft and pane_mode_reason is None
+                    and pane_mode_reason is None
                     and await self._prompt_in_native_queue(target, provider, plan.wire_text)
                 )
                 queued_policy = getattr(self, "queued_send_now", None)
-                if (provider_queued and queued_policy is not None
+                if (provider_queued and provider == "claude" and queued_policy is not None
                         and (plan.message.get("_auth_context") or {}).get("operator_authenticated")):
                     current = await self.store.fetch_session(host, name) or {}
                     await queued_policy.bind_receipt_locked(target, current.get("session_generation"), request_id, receipt_id)
@@ -2484,7 +2471,7 @@ class Comms:
                 action_committed=True, confirmation_pending=True,
             )
 
-        reason = pane_mode_reason or ("active_draft" if active_draft else "submit_unconfirmed")
+        reason = pane_mode_reason or "submit_unconfirmed"
         if confirmed:
             # A prompt held in the provider's native queue is delivered (the TUI
             # owns it and will submit it when the running turn ends) but is not a
@@ -2498,18 +2485,9 @@ class Comms:
                 reason="provider_queued" if provider_queued else None,
                 provider_queued=provider_queued,
             )
-        # A native-queue TUI (claude, codex — the SUBMIT_PREDICATES providers) queues
-        # mid-turn input natively: once the brief has left the active draft, it is
-        # committed to the target (submitted or queued), even if submission proof has
-        # not surfaced within the evidence window. It is a true not_landed only when
-        # the brief is still sitting in the active draft, the pane could not accept the
-        # input at all (pane_mode_reason set, e.g. an unclearable copy-mode), or the
-        # provider has no native-queue evidence. Classifying a genuinely-queued claude
-        # send as not_landed was the false "send failed" in
-        # spec_pentacle__mobile_send_status_reconcile_2026_09. (Codex reaches this point
-        # with pane_mode_reason unset — an unsafe pane raises earlier — so its
-        # classification is unchanged.)
-        if active_draft or pane_mode_reason is not None or provider not in SUBMIT_PREDICATES:
+        # Preserve late submission proof unless pane mode blocked input or the
+        # provider lacks a submission predicate.
+        if pane_mode_reason is not None or provider not in SUBMIT_PREDICATES:
             return await self._send_result(
                 plan, request_id=request_id, receipt_id=receipt_id,
                 state="not_landed", delivery="not_landed", submission_confirmed=False,
