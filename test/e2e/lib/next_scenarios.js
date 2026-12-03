@@ -191,11 +191,11 @@ async function chatCard(ctx) {
   report.ok('opening a seeded chat displays its card beside Assistant', await session.eval("!document.querySelector('.card').hidden && !document.querySelector('.pane').hidden"));
   report.ok('the visible chat lights the chats control', await session.eval("document.querySelector('.chats-button').classList.contains('on')"));
   report.ok('the two chat panes share the stage evenly', await session.eval("Math.abs(document.querySelector('.pane').getBoundingClientRect().width-document.querySelector('.card').getBoundingClientRect().width)<20"));
-  await session.click('[aria-label="Full screen"]'); report.ok('full screen hides Assistant', await session.eval("document.querySelector('.pane').hidden"));
+  await session.click('.card [aria-label="Full screen"]'); report.ok('full screen hides Assistant', await session.eval("document.querySelector('.pane').hidden"));
   await session.screenshot(path.join(report.dir, 'next-full.png'));
   await session.send('Input.dispatchKeyEvent', { type:'keyDown', key:'Escape', code:'Escape' });
   report.ok('Escape returns to the split view', await session.eval("!document.querySelector('.pane').hidden"));
-  await session.click('[aria-label="Full screen"]'); await session.click('.rail .brand');
+  await session.click('.card [aria-label="Full screen"]'); await session.click('.rail .brand');
   report.ok('logo brings Assistant out over full screen', await session.eval("!!document.querySelector('.assistant-overlay:not([hidden])') && !!document.querySelector('.chat-card:not([hidden]) [aria-label=\"Leave full screen\"]')"));
   await session.click('.assistant-keep');
   await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-survivor"]');
@@ -1344,7 +1344,11 @@ module.exports.assistantCarry = isolated(async ctx => {
 module.exports.headOneMachine = isolated(async ctx => {
   if (!ctx.configureSingleHost) throw new Error('single-host scratch profile required');
   await ctx.configureSingleHost();
-  await fluidVisit(ctx); await chooseChat(ctx.session, fluidA);
+  await fluidVisit(ctx);
+  await railClick(ctx.session, 'Chats');
+  await ctx.session.waitFor(`!!document.querySelector('.popover [data-stream-id="${fluidA}"]')`, { timeoutMs: ctx.timeoutMs });
+  if (!await ctx.session.click(`.popover [data-stream-id="${fluidA}"]`)) throw new Error('single-host fixture chat is missing');
+  await ctx.session.waitFor("!!document.querySelector('.chat-card:not([hidden]) .card-head')", { timeoutMs: ctx.timeoutMs });
   const one = await ctx.session.eval("(() => {const h=document.querySelector('.chat-card:not([hidden]) .card-head'),m=h.querySelector('.next-chat-machine'),t=h.querySelector('.next-chat-title');return {hidden:m.hidden,left:t.getBoundingClientRect().left-h.getBoundingClientRect().left}})()");
   fluidCheck(ctx,'one known machine has no mark and title begins at the mark position',one.hidden && Math.abs(one.left-18)<.5,one);
 });
