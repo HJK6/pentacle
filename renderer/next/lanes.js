@@ -385,6 +385,7 @@ function laneDetailView(lane, reads, questions, now, expanded) {
       question: group.length > 0 || (isDefault
         ? previewMembers(lane).some(member => !member.goal_id && Number(member.open_questions && member.open_questions.count || 0) > 0)
         : previewMembers(lane).some(member => member.goal_id === goalId && Number(member.open_questions && member.open_questions.count || 0) > 0)),
+      parkedAt: detailHeld ? stop.goal.parked_at : null,
       progress: progressFor(stop.goal, detailHeld),
       blockedCount: detailHeld && Number(stop.goal.blocked) > 0 ? Math.min(Number(stop.goal.blocked), Math.max(0, Number(stop.goal.total || 0) - Number(stop.goal.done || 0))) : 0,
       members: goalMembers,
@@ -419,7 +420,7 @@ function laneDetailView(lane, reads, questions, now, expanded) {
 
 function goalDetailView(lane, route, reads, questions, expanded, now) {
   const goalId = route.goalId == null ? null : route.goalId;
-  const goalRead = goalId ? readForLane(reads, lane.lane_id, 'goal', goalId) : readForLane(reads, lane.lane_id, 'members');
+  const goalRead = goalId ? readForLane(reads, lane, 'goal', goalId) : readForLane(reads, lane, 'members');
   const goalReply = readReply(goalRead);
   const full = fullGoalsFor(lane, reads, goalId);
   const members = fullMembersFor(lane, reads, goalId);
@@ -440,6 +441,7 @@ function goalDetailView(lane, route, reads, questions, expanded, now) {
     goalId,
     isDefault: goalId == null,
     title: goalTitle,
+    stateLine: selected?.parked ? `Parked ${selected.parked.at} · ${selected.parked.reason}` : null,
     goalClass: goal ? readableGoalClass(goal, goalLetter(lane, asArray(lane.goals).findIndex(item => item.goal_id === goalId))) : null,
     progress: progressFor(goal, !!(goalReply || members.reply)),
     hours: goal ? readableHours(goal.left_h) : null,
@@ -691,7 +693,10 @@ function appendStop(doc, parent, stop, laneId) {
   if (stop.number != null) { const number = el(doc, 'span', 'next-lanes-stop-number', open); number.textContent = String(stop.number); }
   const title = el(doc, 'span', 'next-lanes-stop-title', open); title.textContent = stop.goal.title;
   if (stop.question) { const mark = el(doc, 'span', 'next-lanes-question-mark', open); mark.textContent = '?'; mark.setAttribute('aria-label', 'Needs your answer'); }
-  if (stop.progress) {
+  if (stop.parkedAt) {
+    const status = el(doc, 'span', 'next-lanes-stop-counts', open);
+    status.textContent = `Parked ${stop.parkedAt}`;
+  } else if (stop.progress) {
     if (stop.blockedCount) { const blocked = el(doc, 'span', 'next-lanes-stop-blocked', open); blocked.textContent = `${stop.blockedCount} blocked`; }
     const counts = el(doc, 'span', 'next-lanes-stop-counts', open); counts.textContent = stop.progress.text;
     appendProgress(doc, wrapper, stop.progress);
@@ -777,6 +782,10 @@ function drawModel(root, model, { doc, questions, ui, scrollTop, addUnmount }) {
   } else if (model.level === 'goal') {
     const title = el(doc, 'h2', 'next-lanes-goal-title', body);
     if (model.title) title.textContent = model.title;
+    if (model.stateLine) {
+      const state = el(doc, 'div', 'next-lanes-state', body);
+      state.textContent = model.stateLine;
+    }
     const location = { level: model.isDefault ? 'lane' : 'goal', laneId: model.lane.lane_id };
     if (model.goalId) location.goalId = model.goalId;
     if (model.isDefault) location.noGoal = true;

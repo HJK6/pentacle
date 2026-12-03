@@ -14,7 +14,7 @@ export type LaneClass = 'parked' | 'paused' | 'working' | 'moving' | 'idle';
 export type GoalPosition = 'next' | 'later';
 export type GoalDot = 'done' | 'working' | 'moving' | 'blocked' | GoalPosition;
 export type ItemKind = 'done' | 'needs' | 'working' | 'in_progress' | 'blocked' | 'next' | 'later';
-export type RoadGoal = WorkLaneDefaultGoal & { goal_id: string | null; title: string; rank: number; pos?: number };
+export type RoadGoal = WorkLaneDefaultGoal & { goal_id: string | null; title: string; rank: number; pos?: number; parked_at?: string };
 /** One stop of a lane's road. `number` counts unfinished goals; `position` is set only for goals nobody has started. */
 export type RoadStop = { goal: RoadGoal; goalClass: GoalClass; isDefault: boolean; number: number | null; position: GoalPosition | null };
 export type StopWord = { text: string; tone?: 'yellow' | 'green' };
@@ -51,13 +51,11 @@ export function derivedDefaultGoal(lane: WorkLane, members: WorkLaneMember[], co
 export function readableRoad(lane: WorkLane, { legacy = false, defaultGoal = lane.default_goal }: { legacy?: boolean; defaultGoal?: WorkLaneDefaultGoal } = {}): RoadStop[] {
   const sent = lane.goals ?? [];
   const goals = sent.map((goal, i) => ({ goal: goal as RoadGoal, goalClass: readableGoalClass(goal, lane.goal_classes?.[i], legacy), isDefault: false }));
+  if (sent.every(goal => goal.pos !== undefined)) goals.sort((a, b) => a.goal.pos! - b.goal.pos!);
   if (defaultGoal && defaultGoal.total > 0) {
     const goalClass = readableGoalClass(defaultGoal, lane.goal_classes?.[sent.length], legacy);
     if (goalClass !== 'done') goals.push({ goal: { ...defaultGoal, goal_id: null, title: lane.title, rank: DEFAULT_RANK }, goalClass, isDefault: true });
   }
-  goals.sort((a, b) => a.isDefault !== b.isDefault ? (a.isDefault ? 1 : -1)
-    : a.goal.pos !== undefined && b.goal.pos !== undefined ? a.goal.pos - b.goal.pos
-      : a.goal.rank - b.goal.rank || a.goal.title.localeCompare(b.goal.title));
   const road = lane.goal_road;
   // Unfinished and not-yet-started goals that precede a stop on the road, counted over every goal of the lane.
   const before = (at: number, waiting: boolean) => [...road!.slice(0, at)].filter(l => l !== 'd' && (!waiting || l === 'b' || l === 'q')).length;

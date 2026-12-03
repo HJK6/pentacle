@@ -21,7 +21,6 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
   if (storageUnavailable) Object.defineProperty(window, 'localStorage', {
     get() { throw new window.DOMException('Storage unavailable', 'SecurityError'); },
   });
-  configure(window);
   window.requestAnimationFrame = fn => setImmediate(fn);
   window.ResizeObserver = class { observe() {} disconnect() {} };
   if (!window.HTMLElement.prototype.setPointerCapture) {
@@ -87,6 +86,7 @@ function openShell(t, width = 1440, storedRail = null, storageUnavailable = fals
     getBuild: async () => window.servedBuild || null, reloadApp: () => calls.push(['reload']),
   };
   if (wire) { rows.length = 0; Object.assign(window.cc, wire); }
+  configure(window);
   onData = (slot, data) => ptyData?.(slot, data);
   window.Function('require', fs.readFileSync(entry,'utf8'))(id => {
     if (id === '../web_cc') return { installWebCc() {} };
@@ -1189,4 +1189,143 @@ test('a live paint respects an upward viewport move before its scroll event', as
   thread.scrollTop=1200; // Native offset moved, but its scroll event has not fired yet.
   s.sendState('sending',false);
   assert.equal(top,1200,'live paint does not force the stale pinned position');
+});
+
+const chatCoreBundle = require('esbuild').buildSync({
+  entryPoints: [require.resolve('../renderer/src/chat_core_entry.ts')],
+  bundle: true, format: 'iife', platform: 'browser', write: false,
+}).outputFiles[0].text;
+
+async function openCustomLater(t, sendBridge) {
+  const attempts = [];
+  const streamId = 'fixture:front-desk';
+  const question = {
+    question_id: 'later-question', title: 'Which option?', body: 'Review the fixture.',
+    producer_stream_id: 'fixture:asker', spec_id: null, state: 'open', snoozed_until: null,
+    response_mode: 'single_choice', options: [{ label: 'Approve', value: 'yes' }],
+  };
+  const snooze = t.mock.fn(async () => ({ ok: true }));
+  let frames;
+  const s = openShell(t, 1440, null, false, window => {
+    window.structuredClone = structuredClone;
+    window.eval(chatCoreBundle);
+    t.after(() => window.PentacleChatStore.dispose());
+  }, {
+    async chatSendCorrelated(host, session, text, requestId, optimisticId) {
+      const args = { streamId: host + ':' + session, text, requestId, optimisticId };
+      attempts.push(args);
+      return sendBridge?.(args, attempts.length) ?? { ok: true };
+    },
+    async chatSendReceipt() { return { ok: true, state: 'unknown' }; },
+    onChatStreamFrame(listener) { frames = listener; },
+    getChatStreamState: async () => ({
+      connected: true,
+      sessions: [{ stream_id: streamId, host: 'fixture', provider: 'composite', session_kind: 'assistant_composite' }],
+      events: [],
+      notifications: [{
+        notification_id: 'later-notice', producer: 'agent_question.v1', title: question.title,
+        state: 'open', answer_to_stream_id: question.producer_stream_id, question,
+      }],
+    }),
+    promptList: async () => ({ ok: true, questions: [question] }),
+    promptSnooze: snooze,
+  });
+  const controller = s.window.PentacleChatStore;
+  await flush();
+  s.$('button[aria-label="Questions (1)"]').click();
+  const action = label => [...s.window.document.querySelectorAll('.questions-popover button')]
+    .find(button => button.textContent === label);
+  action('Later').click();
+  action('Something else').click();
+  const input = s.$('.questions-popover .next-question-later textarea');
+  input.value = 'After the review';
+  input.dispatchEvent(new s.window.Event('input', { bubbles: true }));
+  action('Send to front desk').click();
+  await flush();
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].streamId, streamId);
+  assert.equal(attempts[0].text, 'Later for question later-question "Which option?": After the review');
+  assert.equal(snooze.mock.callCount(), 0);
+  assert.ok(s.$('button[aria-label="Questions (1)"]'));
+  let sequence = 42;
+  function echo(attempt, optimisticId = attempt.optimisticId) {
+    frames({ type: 'chat.event', event: {
+      stream_id: streamId, provider: 'composite', kind: 'USER', text: attempt.text,
+      optimistic_id: optimisticId, message_id: optimisticId, daemon_seq: sequence++,
+      timestamp: new Date().toISOString(),
+      raw: { assistant_composite: true, input_identity: optimisticId, input_request_id: attempt.requestId },
+    } });
+  }
+  function assertSent() {
+    const id = attempts[0].optimisticId;
+    const state = controller.getState();
+    assert.equal(state.optimisticSends[id], undefined);
+    const delivered = state.events.filter(event => event.optimistic_id === id);
+    assert.equal(delivered.length, 1, 'the rendered thread has one logical send');
+    assert.equal(delivered[0].client_origin, true);
+    assert.equal(delivered[0].receiptDirectMatch, true);
+    assert.ok(Number.isFinite(delivered[0].correlatedDaemonSeq));
+    assert.equal(s.$('.questions-popover .next-question-later [role="status"]')?.textContent, 'Message sent');
+    assert.equal(s.$('.questions-popover .next-question-later [role="alert"]'), null);
+    assert.equal(action('Sending…'), undefined);
+  }
+  return { action, attempts, echo, frames, assertSent, $: s.$ };
+}
+
+test('custom Later confirms a correlated assistant USER event after the send row is pruned', async t => {
+  const later = await openCustomLater(t);
+  const [attempt] = later.attempts;
+  assert.equal(later.action('Sending…')?.disabled, true, 'a local optimistic event is pending');
+  later.echo(attempt);
+  later.frames({ type: 'send.result', request_id: attempt.requestId, state: 'landed', delivery: 'landed' });
+  later.assertSent();
+});
+
+test('custom Later clears a definitive error after retrying the same optimistic ID', async t => {
+  const later = await openCustomLater(t, async (_, count) =>
+    count === 1 ? { ok: false, error: 'Fixture send refused' } : { ok: true });
+  assert.equal(later.$('.questions-popover .next-question-later [role="alert"]')?.textContent, 'Fixture send refused');
+  later.action('Retry').click();
+  await flush();
+  const [original, retry] = later.attempts;
+  assert.equal(later.attempts.length, 2);
+  assert.equal(retry.optimisticId, original.optimisticId);
+  assert.notEqual(retry.requestId, original.requestId);
+  later.frames({ type: 'send.result', request_id: original.requestId, delivery: 'not_landed' });
+  assert.equal(later.action('Sending…')?.disabled, true, 'the failed attempt cannot affect the retry');
+  later.echo(retry);
+  later.assertSent();
+});
+
+test('custom Later reconciles a timeout using the original request and confirms delivery', async t => {
+  const later = await openCustomLater(t, async (_, count) => {
+    if (count === 1) throw new Error('Fixture dispatch timed out');
+    return { ok: true };
+  });
+  const [original] = later.attempts;
+  const retryButton = later.action('Retry');
+  assert.equal(retryButton?.disabled, false);
+  retryButton.click();
+  await flush();
+  assert.equal(later.attempts.length, 2);
+  const retry = later.attempts[1];
+  assert.equal(retry.optimisticId, original.optimisticId);
+  assert.equal(retry.requestId, original.requestId);
+  later.echo(retry);
+  later.assertSent();
+});
+
+test('custom Later keeps the matching landed frame over a different USER and late transport error', async t => {
+  let finishDispatch;
+  const later = await openCustomLater(t, () => new Promise(resolve => { finishDispatch = resolve; }));
+  const [attempt] = later.attempts;
+  later.echo(attempt, 'another-optimistic-id');
+  assert.equal(later.action('Sending…')?.disabled, true, 'matching text on another ID is insufficient');
+  later.echo(attempt);
+  const beforeReply = later.$('.questions-popover .next-question-later [role="status"]')?.textContent;
+  finishDispatch({ ok: false, error: 'Reply lost after commit' });
+  await flush();
+  later.assertSent();
+  assert.equal(beforeReply, 'Message sent', 'confirmation does not wait for the transport reply');
+  assert.equal(later.attempts.length, 1);
 });
