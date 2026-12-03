@@ -45,6 +45,29 @@ async function run(){
     browser=await chromium.launch({ ...(process.env.PENTACLE_TEST_BROWSER ? {executablePath:process.env.PENTACLE_TEST_BROWSER} : {channel:'chrome'}), args:headlessChromeArgs(['--no-sandbox'],{playwright:true}) });
     const width=Number(process.env.HISTORY_TEST_WIDTH || 1440);
     const page=await browser.newPage({viewport:{width,height:width===390?844:900},hasTouch:width===390});
+    const order=process.env.HISTORY_ORDER, spare=process.env.HISTORY_SPARE==='1';
+    if (order) await page.addInitScript(({order,spare,id})=>{
+      window.historySamples=[]; window.historyPhase='initial';
+      const inner=()=>document.querySelector(`.card .thread-inner[data-stream-id="${id}"]`);
+      window.historySample=label=>{
+        const el=inner(),s=el.parentNode,v=s.getBoundingClientRect(),rows=[...el.querySelectorAll('[data-transcript-key]')];
+        const visible=rows.find(row=>{const r=row.getBoundingClientRect();return r.height&&r.top>=v.top&&r.top<v.bottom;});
+        if(label==='reader move') window.historyAnchor=visible?.dataset.transcriptKey;
+        const anchor=rows.find(row=>row.dataset.transcriptKey===window.historyAnchor);
+        window.historySamples.push({label,top:s.scrollTop,gap:s.scrollHeight-s.clientHeight-s.scrollTop,arrow:!el.closest('.card').querySelector('.next-scroll-bottom').hidden,
+          key:window.historyAnchor,offset:anchor?anchor.getBoundingClientRect().top-v.top:null,ts:performance.now()});
+      };
+      window.historyReadUp=()=>{inner().parentNode.scrollBy(0,spare?-150:-400);window.historySample('reader move');};
+      document.addEventListener('scroll',event=>{if(window.historyPhase==='first'&&event.target===inner()?.parentNode)window.historySample('native scroll');},true);
+      window.WebSocket=class extends WebSocket {
+        constructor(...args){super(...args);this.addEventListener('message',event=>{
+          if(window.historyPhase!=='armed'||!event.data.includes(spare?'Spare room append':'Live row 101 —'))return;
+          window.historyPhase='first'; if(order==='late')window.historyReadUp();
+          window.historySample('before live frame');
+          setTimeout(()=>{window.historySample('after live frame');window.historyPhase='end';},0);
+        });}
+      };
+    },{order,spare,id:targetId});
     await page.goto(host.url);
     await page.locator('.chats-button').click();
     await page.locator('.popover [data-stream-id="'+targetId+'"]').click();
@@ -111,6 +134,33 @@ async function run(){
     assert.equal(capture.initial.requests.length,2,'fill stops at the first sufficient page');
     assert.equal(capture.initial.requests[0].before,null);
     assert(Number.isFinite(capture.initial.requests[1].before));
+    if (order) {
+      const arm=async()=>{
+        if(order==='early') { await page.evaluate(()=>window.historyReadUp()); await page.waitForFunction(()=>!document.querySelector('.chat-card:not([hidden]) .next-scroll-bottom').hidden); }
+        await page.evaluate(()=>{window.historyPhase='armed';});
+      };
+      if (spare) {
+        await arm(); daemon.appendTarget('Spare room append');
+        await inner.getByText('Spare room append',{exact:false}).waitFor({state:'attached'});
+      } else {
+        daemon.appendTarget('Spare room append');
+        await inner.getByText('Spare room append',{exact:false}).waitFor({state:'attached'});
+        for(let j=1;j<=100;j++)daemon.appendTarget('Live row '+j+' — '+('multi-line sample text '.repeat(16)));
+        await inner.getByText('Live row 100 — ',{exact:false}).waitFor({state:'attached'});
+        await page.waitForFunction(id=>{const e=document.querySelector(`.card .thread-inner[data-stream-id="${id}"]`),s=e?.parentNode;return s&&s.scrollHeight-s.clientHeight-s.scrollTop<=2;},targetId);
+        await arm(); daemon.appendTarget('Live row 101 — '+('multi-line sample text '.repeat(16)));
+        await page.waitForFunction(()=>window.historyPhase==='end');
+        for(let j=102;j<=340;j++)daemon.appendTarget('Live row '+j+' — '+('multi-line sample text '.repeat(16)));
+        await page.waitForFunction(id=>(window.PentacleChatStore.getState().eventBucketsByStream?.[id]?.events||[]).some(e=>e.text?.startsWith('Live row 340')),targetId);
+      }
+      await page.waitForFunction(()=>window.historyPhase==='end');
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      await page.evaluate(()=>window.historySample('settled'));
+      const samples=await page.evaluate(()=>window.historySamples), first=samples.find(s=>s.label==='reader move'), last=samples.at(-1);
+      fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,`history-order-${width}-${order}-${spare?'spare':'burst'}.json`),JSON.stringify({width,order,spare,samples},null,2));
+      assert(last.arrow && last.offset!==null && Math.abs(last.offset-first.offset)<=2,'visible reader anchor and arrow survive the live frame');
+      return;
+    }
     await inner.evaluate(el=>el.parentNode.scrollBy(0,-150)); await page.waitForTimeout(100);
     const spareAnchor=await inner.evaluate(el=>{const s=el.parentNode,v=s.getBoundingClientRect(),r=[...el.querySelectorAll('[data-transcript-key]')].find(x=>{const b=x.getBoundingClientRect();return b.height&&b.top>=v.top});return {key:r.dataset.transcriptKey,offset:r.getBoundingClientRect().top-v.top};});
     daemon.appendTarget('Spare room append');

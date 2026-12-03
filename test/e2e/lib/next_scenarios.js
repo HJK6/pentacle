@@ -5,16 +5,21 @@ function isolated(run) { return async ctx => { try { await run(ctx); } finally {
 const chatHistoryWindow = async ctx => {
   const { promisify } = require('node:util');
   const execFile = promisify(require('node:child_process').execFile);
-  for (const { width, mode } of [{ width: 1440 }, { width: 390 }, { width: 1440, mode: 'HISTORY_SPARSE' }, { width: 1440, mode: 'HISTORY_EVICT' }, { width: 1440, mode: 'HISTORY_RACE' }]) {
+  for (const { width, mode, order, spare } of [
+    { width: 1440 }, { width: 390 }, { width: 1440, mode: 'HISTORY_SPARSE' }, { width: 1440, mode: 'HISTORY_EVICT' }, { width: 1440, mode: 'HISTORY_RACE' },
+    { width: 1440, order: 'late' }, { width: 1440, order: 'early' }, { width: 390, order: 'late' }, { width: 390, order: 'early' },
+    { width: 1440, order: 'late', spare: true }, { width: 390, order: 'late', spare: true },
+  ]) {
     const output = path.join(ctx.report.dir, 'next-chat-history-window');
     try {
       await execFile(process.execPath, [path.join(__dirname, '..', 'next_chat_history_window.cjs'), output], {
         timeout: Math.max(ctx.timeoutMs * 3, 90000),
-        env: { ...process.env, PENTACLE_TEST_BROWSER: ctx.chromeBin, HISTORY_TEST_WIDTH: String(width), ...(mode ? { [mode]: '1' } : {}) },
+        env: { ...process.env, PENTACLE_TEST_BROWSER: ctx.chromeBin, HISTORY_TEST_WIDTH: String(width), ...(mode ? { [mode]: '1' } : {}),
+          ...(order ? { HISTORY_ORDER: order, HISTORY_SPARE: spare ? '1' : '0' } : {}) },
       });
-      ctx.report.ok(`history window ${mode || width}`, true);
+      ctx.report.ok(`history window ${mode || (order ? `${width} ${order} ${spare ? 'spare' : 'burst'}` : width)}`, true);
     } catch (error) {
-      ctx.report.ok(`history window ${mode || width}`, false, { error: String(error.stderr || error.message) });
+      ctx.report.ok(`history window ${mode || (order ? `${width} ${order} ${spare ? 'spare' : 'burst'}` : width)}`, false, { error: String(error.stderr || error.message) });
     }
   }
 };

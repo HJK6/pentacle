@@ -573,6 +573,10 @@ function paintRows(element, id) {
   pane.deferred = false;
   const scroller = element.parentElement;
   // A pane out of view has no height to measure, so it keeps what its reader last chose.
+  // A live frame can paint after native scrolling moves the viewport but before
+  // its scroll event arrives. Respect that upward move before choosing to stick.
+  if (element.dataset.rendered !== undefined && pane.pinned && scroller.clientHeight > 0 && scroller.getBoundingClientRect().width > 0
+      && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
   const stick = !element.dataset.rendered || pane.pinned;
   if (pane.holding && !stick) return;
   if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; }

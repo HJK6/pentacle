@@ -1177,3 +1177,16 @@ test('the scroll-to-bottom control affects only its own conversation', async t =
   assert.equal(own.hidden,false); assert.equal(other.hidden,true);
   own.click(); assert.equal(first.scrollTop,1400); assert.equal(second.scrollTop,1000); assert.equal(own.hidden,true);
 });
+
+test('a live paint respects an upward viewport move before its scroll event', async t => {
+  const s=openShell(t); await flush(); s.choose('a'); await flush();
+  const thread=s.$('[data-pane=chat] .thread'); let top=0;
+  Object.defineProperty(thread,'clientHeight',{configurable:true,value:400});
+  Object.defineProperty(thread,'scrollHeight',{configurable:true,value:2000});
+  Object.defineProperty(thread,'scrollTop',{configurable:true,get:()=>top,set:value=>{top=Math.min(1600,Math.max(0,value));}});
+  thread.getBoundingClientRect=()=>({width:700,height:400,top:0,bottom:400});
+  s.sendState('queued',false); assert.equal(top,1600);
+  thread.scrollTop=1200; // Native offset moved, but its scroll event has not fired yet.
+  s.sendState('sending',false);
+  assert.equal(top,1200,'live paint does not force the stale pinned position');
+});
