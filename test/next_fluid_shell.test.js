@@ -177,7 +177,7 @@ test('fluid shell sidebar reads storage and mark preserves the hidden chat benea
   assert.equal(mark.getAttribute('aria-pressed'),'true');
   assert.equal(s.$('.assistant-overlay').hidden,false);
   assert.equal(s.shown().length,2);
-  s.$('[aria-label="Keep Fixture Assistant on screen"]').click();
+  s.$('[aria-label="Put Fixture Assistant on the page"]').click();
   assert.equal(s.shown().length,1);
   assert.equal(s.shown()[0].querySelector('.thread-inner').dataset.streamId,'fixture:b');
 });
@@ -205,7 +205,7 @@ test('narrow Keep puts Assistant on stage without losing the session in Chats', 
   s.choose('a');
   s.$('.rail .brand').click();
   assert.equal(s.$('.assistant-overlay').hidden, false);
-  s.$('[aria-label="Keep Fixture Assistant on screen"]').click();
+  s.$('[aria-label="Put Fixture Assistant on the page"]').click();
   assert.equal(s.$('[data-pane=assistant]').hidden, false);
   assert.equal(s.shown().length, 0);
   s.choose('a');
@@ -402,8 +402,9 @@ test('a chat opens on its latest 120 rows and each earlier step adds 48 above th
   const select = s.window.PentacleChatStore.selectSessionDetail;
   s.window.PentacleChatStore.selectSessionDetail = (id, options) => {
     if (id !== 'fixture:a') return select(id, options);
-    shown = Math.min(total, options.visibleCount);
-    return { transcriptItems: Array.from({ length: shown }, (_, i) => ({ id: 'm' + (total - shown + i) })), remainingCount: total - shown };
+    const count = options.visibleCount === 'all' ? total : Math.min(total, options.visibleCount);
+    if (options.visibleCount !== 'all') shown = count;
+    return { transcriptItems: Array.from({ length: count }, (_, i) => ({ id: 'm' + (total - count + i) })), remainingCount: total - count };
   };
   s.window.PentacleChatView.renderTranscriptTimelineHtml = detail => `<p>${detail?.transcriptItems?.length ?? 0} rows</p>`;
   const thread = s.$('[data-pane=chat] .thread');
@@ -412,6 +413,9 @@ test('a chat opens on its latest 120 rows and each earlier step adds 48 above th
   s.update();
   assert.equal(shown, 120);
   assert.match(s.$('[data-pane=chat] .thread-inner').textContent, /120 rows/);
+  thread.scrollTop = 500; thread.dispatchEvent(new s.window.Event('scroll'));
+  thread.scrollTop = 20; thread.dispatchEvent(new s.window.Event('scroll'));
+  assert.equal(shown, 120, 'scrolling near the top does not expand history');
   thread.scrollTop = 500; thread.dispatchEvent(new s.window.Event('scroll'));
   const earlier = () => s.$('[data-pane=chat] .next-history-earlier');
   earlier().click();
@@ -967,4 +971,222 @@ test('real bridge mismatch reaches open and late tabs and clears after compatibl
     assert.ok(!late.window.document.body.textContent.includes(copy));
     client._connect();
   }
+});
+
+test('chat copy writes the selected card id and Assistant can toggle full screen', async t => {
+  let copied;
+  const s = openShell(t, 1440, null, false, window => {
+    window.__PENTACLE_CONFIG__ = { hostIds: ['local', 'other'] };
+  });
+  s.window.cc.writeClipboard = async value => { copied = value; };
+  await flush(); s.choose('a');
+  const card = s.$('[data-pane=chat]');
+  const copy = card.querySelector('.next-chat-copy');
+  assert.equal(copy.getAttribute('aria-label'), 'Copy agent ID');
+  copy.click(); await flush();
+  assert.equal(copied, 'fixture:a'); assert.equal(copy.getAttribute('aria-label'), 'Copied');
+  assert.equal(copy.querySelector('path').getAttribute('d'),'M5 12.5l4.5 4.5L19 7.5');
+  const assistant = s.$('[data-pane=assistant]');
+  assistant.querySelector('[aria-label="Full screen"]').click();
+  assert.equal(card.hidden, true);
+  assistant.querySelector('[aria-label="Leave full screen"]').click();
+  assert.equal(card.hidden, false);
+});
+
+test('copy feedback belongs to the card selection and ignores a late write', async t => {
+  const writes = []; let settle;
+  const s = openShell(t);
+  s.window.cc.writeClipboard = id => { writes.push(id); return new Promise(resolve => { settle = resolve; }); };
+  await flush(); s.choose('a');
+  const copy = s.$('[data-pane=chat] .next-chat-copy');
+  copy.click(); copy.click(); assert.deepEqual(writes, ['fixture:a']);
+  s.$('[data-pane=chat] .next-chat-title').click();
+  s.$('.popover:not([hidden]) [data-stream-id="fixture:b"]').click();
+  assert.equal(copy.getAttribute('aria-label'), 'Copy agent ID');
+  s.$('[data-pane=chat] .next-chat-title').click();
+  s.$('.popover:not([hidden]) [data-stream-id="fixture:a"]').click();
+  assert.equal(copy.getAttribute('aria-label'), 'Copy agent ID');
+  settle(); await flush();
+  assert.equal(copy.getAttribute('aria-label'), 'Copy agent ID');
+});
+
+test('machine marks use the product sigils and react to a newly known host', async t => {
+  const esbuild = require('esbuild');
+  const bundle = esbuild.buildSync({ entryPoints:[require.resolve('../renderer/src/cosmic_components_entry.ts')], bundle:true, format:'iife', platform:'browser', write:false }).outputFiles[0].text;
+  const s = openShell(t, 1440, null, false, window => { window.__PENTACLE_CONFIG__ = { hostIds:['local'], hostColors:{ local:'forest-green', other:'red' } }; window.eval(bundle); });
+  await flush(); s.choose('a');
+  let mark = s.$('[data-pane=chat] .next-chat-machine'); assert.equal(mark.hidden, true);
+  s.frame({type:'hosts.stats', hosts:{local:{},other:{}}});
+  mark = s.$('[data-pane=chat] .next-chat-machine'); assert.equal(mark.hidden, false);
+  assert.equal(mark.getAttribute('aria-label'),'Local'); assert.equal(mark.style.color,'');
+  const shape = svg => [...svg.querySelectorAll('*')].map(el => [el.localName, ...[...el.attributes].map(a=>[a.name,a.value])]);
+  assert.deepEqual(shape(mark.querySelector('svg')), shape(s.window.PentacleCosmic.machineSigil('djinni',{size:22,color:'currentColor'})));
+  s.rows.find(row=>row.stream_id==='fixture:b').host='other'; s.update(); s.choose('b');
+  const second=s.$('[data-pane=chat2] .next-chat-machine svg');
+  assert.deepEqual(shape(second),shape(s.window.PentacleCosmic.machineSigil('sun',{size:22,color:'currentColor'})));
+  assert.notDeepEqual(shape(second),shape(mark.querySelector('svg')));
+  s.frame({type:'hosts.stats',hosts:{local:{}}});
+  s.rows.find(row=>row.stream_id==='fixture:b').host='local'; s.update();
+  assert.equal(mark.hidden,true);
+});
+
+test('copy feedback is isolated per card and recovers after a refused write', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const s=openShell(t); const writes=[];
+  s.window.cc.writeClipboard=async id=>{writes.push(id); if(id==='fixture:b') throw Error('refused');};
+  await flush(); s.choose('a'); s.choose('b');
+  const a=s.$('[data-pane=chat] .next-chat-copy'), b=s.$('[data-pane=chat2] .next-chat-copy');
+  a.click(); b.click(); await flush();
+  assert.deepEqual(writes,['fixture:a','fixture:b']);
+  assert.equal(a.getAttribute('aria-label'),'Copied'); assert.equal(b.getAttribute('aria-label'),'Copy failed');
+  assert.equal(s.$('.popover').hidden,true);
+  t.mock.timers.tick(1199);
+  assert.equal(a.getAttribute('aria-label'),'Copied'); assert.equal(b.getAttribute('aria-label'),'Copy failed');
+  t.mock.timers.tick(1);
+  assert.equal(a.getAttribute('aria-label'),'Copy agent ID'); assert.equal(b.getAttribute('aria-label'),'Copy agent ID');
+});
+
+test('copy is hidden while renaming or creating and stays during delete confirmation', async t => {
+  const s=openShell(t); await flush(); s.choose('a');
+  const card=s.$('[data-pane=chat]'); const copy=card.querySelector('.next-chat-copy');
+  card.querySelector('[aria-label="Rename"]').click(); assert.equal(copy.hidden,true);
+  card.querySelector('.next-chat-edit').dispatchEvent(new s.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  assert.equal(copy.hidden,false);
+  card.querySelector('[aria-label="Delete"]').click(); assert.equal(copy.hidden,false);
+  card.querySelector('.next-chat-cancel').click();
+  card.querySelector('.next-chat-title').click(); s.$('.popover .next-chat-new').click();
+  assert.equal(copy.hidden,true); assert.equal(card.querySelector('.next-chat-machine').hidden,true);
+});
+
+test('copying again during feedback writes again and restarts its timer', async t => {
+  t.mock.timers.enable({apis:['setTimeout']}); const s=openShell(t); const calls=[];
+  s.window.cc.writeClipboard=async value=>{calls.push(value);}; await flush(); s.choose('a');
+  const copy=s.$('[data-pane=chat] .next-chat-copy'); copy.click(); await flush();
+  t.mock.timers.tick(600); copy.click(); await flush();
+  assert.deepEqual(calls,['fixture:a','fixture:a']); t.mock.timers.tick(600);
+  assert.equal(copy.getAttribute('aria-label'),'Copied'); t.mock.timers.tick(600);
+  assert.equal(copy.getAttribute('aria-label'),'Copy agent ID');
+});
+
+test('the same corrected delete drawing is used in the head and both chat lists', async t => {
+  const s=openShell(t);await flush();s.choose('a');
+  const expected='M4.5 6.5h15M9.5 6.5V5A1.5 1.5 0 0 1 11 3.5h2A1.5 1.5 0 0 1 14.5 5v1.5M6.5 6.5l.8 11.7a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8l.8-11.7M10.2 10.5v5.5M13.8 10.5v5.5';
+  assert.equal(s.$('[data-pane=chat] [aria-label="Delete"] path').getAttribute('d'),expected);
+  s.$('.rail .chats-button').click(); assert.equal(s.$('.popover .next-chat-delete path').getAttribute('d'),expected);
+  s.$('.rail .chats-button').click();s.$('[data-pane=chat] .next-chat-title').click();
+  assert.equal(s.$('.popover .next-chat-delete path').getAttribute('d'),expected);
+});
+
+test('a chat with no identifiable host has no machine mark', async t => {
+  const s=openShell(t,1440,null,false,window=>{window.__PENTACLE_CONFIG__={hostIds:['local','other']};});
+  await flush();const row=s.rows.find(x=>x.stream_id==='fixture:a');row.stream_id='unknown';delete row.host;s.update();
+  s.$('.rail .chats-button').click();s.$('.popover [data-stream-id="unknown"]').click();
+  assert.equal(s.$('[data-pane=chat] .next-chat-machine').hidden,true);
+});
+
+test('chat switch restores a visible keyed row after the pane reflows', async t => {
+  const s=openShell(t); await flush(); s.choose('a');
+  const thread=s.$('[data-pane=chat] .thread'); let scale=1;
+  Object.defineProperty(thread,'clientHeight',{configurable:true,get:()=>400});
+  Object.defineProperty(thread,'scrollHeight',{configurable:true,get:()=>3000});
+  thread.getBoundingClientRect=()=>({top:100,bottom:500,width:500,height:400,left:0,right:500});
+  const native=s.window.Element.prototype.getBoundingClientRect;
+  s.window.Element.prototype.getBoundingClientRect=function() {
+    if (this.hasAttribute('data-transcript-key')) {
+      const top=100+Number(this.dataset.y)*scale-thread.scrollTop;
+      return {top,bottom:top+150,width:400,height:150,left:0,right:400};
+    }
+    return native.call(this);
+  };
+  s.window.PentacleChatView.renderTranscriptTimelineHtml=detail=>`<div data-transcript-key="row-one" data-y="0">one</div><div data-transcript-key="row-two" data-y="400">two</div><div data-transcript-key="row-three" data-y="800">three</div>`;
+  s.update();thread.scrollTop=300;thread.dispatchEvent(new s.window.Event('scroll'));
+  const show=id=>{s.$('[data-pane=chat] .next-chat-title').click();s.$(`.popover:not([hidden]) [data-stream-id="fixture:${id}"]`).click();};
+  show('b');scale=2;show('a');
+  assert.equal(thread.scrollTop,700,'row two keeps its 100 px viewport offset');
+});
+
+test('an unavailable saved row falls back once to the old offset', async t => {
+  const s=openShell(t);await flush();s.choose('a'); const thread=s.$('[data-pane=chat] .thread');let absent=false, max=2600, currentTop=0;
+  Object.defineProperty(thread,'clientHeight',{configurable:true,get:()=>400});Object.defineProperty(thread,'scrollHeight',{configurable:true,get:()=>max+400});
+  Object.defineProperty(thread,'scrollTop',{configurable:true,get:()=>currentTop,set:value=>{currentTop=Math.max(0,Math.min(max,value));}});
+  thread.getBoundingClientRect=()=>({top:100,bottom:500,width:500,height:400,left:0,right:500});
+  const native=s.window.Element.prototype.getBoundingClientRect;
+  s.window.Element.prototype.getBoundingClientRect=function(){if(this.hasAttribute('data-transcript-key')){const top=100+400-thread.scrollTop;return {top,bottom:top+150,width:400,height:150,left:0,right:400};}return native.call(this);};
+  s.window.PentacleChatView.renderTranscriptTimelineHtml=()=>absent?'<p>row expired</p>':'<div data-transcript-key="survivor">row</div>';
+  s.update();thread.scrollTop=300;thread.dispatchEvent(new s.window.Event('scroll'));
+  const show=id=>{s.$('[data-pane=chat] .next-chat-title').click();s.$(`.popover:not([hidden]) [data-stream-id="fixture:${id}"]`).click();};
+  show('b');absent=true;max=200;show('a');assert.equal(thread.scrollTop,200,'missing key uses the old offset clamped to the new bounds');
+  thread.scrollTop=50;thread.dispatchEvent(new s.window.Event('scroll'));absent=false;s.update();
+  assert.equal(thread.scrollTop,50,'a later repaint does not consume the saved place again');
+});
+
+test('the protected Assistant host and a local alias do not create a second machine', async t => {
+  const s=openShell(t,1440,null,false,window=>{window.__PENTACLE_CONFIG__={hostIds:['local'],chatStream:{localHost:'primary',hostMap:{local:'primary',alias:'primary'}}};});
+  await flush();s.rows[0].host='other';s.rows.find(row=>row.stream_id==='fixture:a').host='alias';s.update();s.choose('a');
+  assert.equal(s.$('[data-pane=chat] .next-chat-machine').hidden,true);
+});
+
+test('a tall message spanning the viewport remains anchored after reflow', async t => {
+  const s=openShell(t);await flush();s.choose('a');const thread=s.$('[data-pane=chat] .thread');let scale=1;
+  Object.defineProperty(thread,'clientHeight',{configurable:true,get:()=>400});Object.defineProperty(thread,'scrollHeight',{configurable:true,get:()=>3000});
+  thread.getBoundingClientRect=()=>({top:100,bottom:500,width:500,height:400,left:0,right:500});
+  const native=s.window.Element.prototype.getBoundingClientRect;
+  s.window.Element.prototype.getBoundingClientRect=function(){if(this.hasAttribute('data-transcript-key')){const top=100+200*scale-thread.scrollTop;return {top,bottom:top+1000,width:400,height:1000,left:0,right:400};}return native.call(this);};
+  s.window.PentacleChatView.renderTranscriptTimelineHtml=()=>'<div data-transcript-key="tall">long message</div>';
+  s.update();thread.scrollTop=300;thread.dispatchEvent(new s.window.Event('scroll'));
+  const show=id=>{s.$('[data-pane=chat] .next-chat-title').click();s.$(`.popover:not([hidden]) [data-stream-id="fixture:${id}"]`).click();};
+  show('b');scale=2;show('a');assert.equal(thread.scrollTop,500);
+});
+
+test('copy does not start a card drag and feedback resets when its card switches', async t => {
+  const s=openShell(t);let captured=0;s.window.cc.writeClipboard=async()=>{};
+  s.window.HTMLElement.prototype.setPointerCapture=function(){captured++;};
+  await flush();s.choose('a');const copy=s.$('[data-pane=chat] .next-chat-copy');
+  const down=new s.window.Event('pointerdown',{bubbles:true});Object.assign(down,{button:0,pointerType:'mouse',pointerId:1,clientX:100,clientY:100});copy.dispatchEvent(down);
+  assert.equal(captured,0);copy.click();await flush();assert.equal(copy.getAttribute('aria-label'),'Copied');
+  s.$('[data-pane=chat] .next-chat-title').click();s.$('.popover:not([hidden]) [data-stream-id="fixture:b"]').click();
+  assert.equal(copy.getAttribute('aria-label'),'Copy agent ID');
+});
+
+test('a press on the machine mark starts the same header grab', async t => {
+  const s=openShell(t,1440,null,false,window=>{window.__PENTACLE_CONFIG__={hostIds:['local','other']};});let captured=0;
+  s.window.HTMLElement.prototype.setPointerCapture=function(){captured++;};await flush();s.choose('a');
+  const mark=s.$('[data-pane=chat] .next-chat-machine');assert.equal(mark.hidden,false);
+  const down=new s.window.Event('pointerdown',{bubbles:true});Object.assign(down,{button:0,pointerType:'mouse',pointerId:2,clientX:200,clientY:100});mark.dispatchEvent(down);
+  assert.equal(captured,1);
+});
+
+test('each conversation has its own hidden scroll-to-bottom control when it does not overflow', async t => {
+  const s=openShell(t); await flush(); s.choose('a');
+  const assistant=s.$('[data-pane=assistant] .next-scroll-bottom');
+  const chat=s.$('[data-pane=chat] .next-scroll-bottom');
+  assert.ok(assistant && chat && assistant!==chat);
+  for (const button of [assistant,chat]) { assert.equal(button.getAttribute('aria-label'),'Scroll to bottom'); assert.equal(button.title,'Scroll to bottom'); assert.equal(button.hidden,true); }
+});
+
+test('the scroll-to-bottom control affects only its own conversation', async t => {
+  const s=openShell(t); await flush(); s.choose('a'); s.choose('b'); await flush();
+  const first=s.$('[data-pane=chat] .thread'), second=s.$('[data-pane=chat2] .thread');
+  for (const thread of [first,second]) {
+    Object.defineProperty(thread,'clientHeight',{configurable:true,value:400});
+    Object.defineProperty(thread,'scrollHeight',{configurable:true,value:1400});
+    thread.scrollTop=1000; thread.dispatchEvent(new s.window.Event('scroll'));
+  }
+  first.scrollTop=600; first.dispatchEvent(new s.window.Event('scroll'));
+  const own=s.$('[data-pane=chat] .next-scroll-bottom'), other=s.$('[data-pane=chat2] .next-scroll-bottom');
+  assert.equal(own.hidden,false); assert.equal(other.hidden,true);
+  own.click(); assert.equal(first.scrollTop,1400); assert.equal(second.scrollTop,1000); assert.equal(own.hidden,true);
+});
+
+test('a live paint respects an upward viewport move before its scroll event', async t => {
+  const s=openShell(t); await flush(); s.choose('a'); await flush();
+  const thread=s.$('[data-pane=chat] .thread'); let top=0;
+  Object.defineProperty(thread,'clientHeight',{configurable:true,value:400});
+  Object.defineProperty(thread,'scrollHeight',{configurable:true,value:2000});
+  Object.defineProperty(thread,'scrollTop',{configurable:true,get:()=>top,set:value=>{top=Math.min(1600,Math.max(0,value));}});
+  thread.getBoundingClientRect=()=>({width:700,height:400,top:0,bottom:400});
+  s.sendState('queued',false); assert.equal(top,1600);
+  thread.scrollTop=1200; // Native offset moved, but its scroll event has not fired yet.
+  s.sendState('sending',false);
+  assert.equal(top,1200,'live paint does not force the stale pinned position');
 });
