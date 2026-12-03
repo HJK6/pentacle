@@ -48,10 +48,10 @@ def item_seat(row, stream, desk=None):
 
 
 def item_lead_live(row):
-    from work_lane_progress import seat_live
-
+    """Apply durable attendance liveness to stored and projected seats alike."""
     return bool(row.get("role") in LEAD_ROLES and row.get("session_generation")
-                and row.get("pane_status") == "pane_alive" and seat_live(row))
+                and row.get("status", "open") == "open" and not row.get("presumed_dead_at")
+                and row.get("pane_status") == "pane_alive" and row.get("offline_since_ts") is None)
 
 
 def attendance_desk_conn(conn):

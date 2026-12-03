@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_composite import AssistantComposite
+from assistant_composite import AssistantComposite, AssistantCompositeConfig
 from store import Store
 from _shared.work_goals import derive_lane_id
 from test_assistant_prose_mirror import ASSISTANT, ROOT, _config
@@ -162,6 +162,43 @@ def run(body, path=":memory:"):
             await composite.stop()
             store.stop()
     asyncio.run(go())
+
+
+async def seed_routed_lane_input(store, lane, lead):
+    original = await store.admit_assistant_composite_input(
+        stream_id=lane["stream_id"], input_identity="earlier-turn", input_request_id="earlier-turn",
+        body="Original lane question", attachments=[], reply_to_message_id=None,
+        reply_to_question_id=None, actor_stream_id="operator:fixture")
+    await store.update_assistant_composite_route(
+        original["route_id"], routing_state="resolved", delivery_state="landed",
+        dispatch_id="earlier-dispatch", route_target=lead[0], route_target_generation=lead[1],
+        route_payload={"schema_version": "assistant-router/v1", "disposition": "lane",
+                       "lane_id": lane["lane_id"], "depends_on_message_id": None, "reason": "fixture"})
+
+
+async def assert_routed_reply_delivered(store, lane, lead):
+    inbox = []
+    delivered = asyncio.Event()
+    answer = "Answer for the current lane lead."
+
+    async def dispatch(route):
+        inbox.append((route["route_target"], route["route_target_generation"], route["body"]))
+        delivered.set()
+        return {"delivery": "landed"}
+
+    routed = AssistantComposite(store, config=AssistantCompositeConfig(enabled=True, stream_id=lane["stream_id"]),
+                                dispatch=dispatch)
+    try:
+        response = await routed.accept_input({"text": answer, "optimistic_id": "lane-answer",
+                                              "reply_to_message_id": "earlier-turn"})
+        assert response["type"] == "assistant.send.accepted"
+        await asyncio.wait_for(delivered.wait(), timeout=3)
+        await asyncio.gather(*tuple(routed._dispatch_tasks))
+        assert inbox == [(lead[0], lead[1], answer)]
+        receipt = await store.get_assistant_composite_route(stream_id=lane["stream_id"], input_identity="lane-answer")
+        assert (receipt["route_target"], receipt["route_target_generation"], receipt["delivery_state"]) == (*lead, "landed")
+    finally:
+        await routed.stop()
 
 
 def code(exc_info):

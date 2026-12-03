@@ -1916,9 +1916,12 @@ def _reopen_lane_conn(conn, lane: dict[str, Any], stamp: str) -> bool:
     if cur.rowcount != 1:
         raise ValueError("assistant_lane_version_conflict")
     event_id = f"lifecycle:reopen:{lane['lane_id']}:{new_version}"
+    payload = {"to": "paused", "auto": "work_added"}
+    if other:
+        payload["lead_cleared_for_lane"] = other
     _insert_event(conn, event_id=event_id, lane=lane, operation="set_state", source_id=event_id,
-                  actor=DAEMON_ACTOR, generation=None, prior="done", nxt="paused",
-                  expected=None, payload={"to": "paused", "auto": "work_added"}, stamp=stamp)
+                  actor=DAEMON_ACTOR, generation=None, prior="done", nxt="paused", expected=None,
+                  payload=payload, stamp=stamp)
     enter_open_conn(conn, lane["lane_id"])
     prepare_hues_conn(conn, [lane["lane_id"]])
     repair_hues_conn(conn)

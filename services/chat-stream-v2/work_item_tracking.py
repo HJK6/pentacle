@@ -109,9 +109,12 @@ def retire_lane_alerts(conn, stamp):
                OR json_extract(metadata,'$.episode_id') IN
                   (SELECT episode_id FROM v2_work_lane_episodes WHERE kind IN ('stale','lead_lost')))
     """)}
-    for digest in conn.execute("""SELECT notice_id,metadata FROM v2_outbound_notices
-        WHERE kind IN ('error_alert','front_desk_held') AND delivered_at IS NULL AND terminal_at IS NULL
-          AND json_extract(metadata,'$.typed_digest')=1""").fetchall():
+    # An attempted digest still owns its tell for evidence-only settlement.
+    # Refolding those survivors could deliver them twice.
+    for digest in conn.execute("""SELECT n.notice_id,n.metadata FROM v2_outbound_notices n
+        WHERE n.kind IN ('error_alert','front_desk_held') AND n.delivered_at IS NULL AND n.terminal_at IS NULL
+          AND json_extract(n.metadata,'$.typed_digest')=1
+          AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)""").fetchall():
         members = json.loads(digest["metadata"]).get("member_notice_ids") or []
         if retired.isdisjoint(members):
             continue
@@ -142,7 +145,7 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id):
         for row in attendance_rows_conn(conn):
             if item_seat(row, row["stream_id"], desk):
                 for identity in attendance_ids(row):
-                    seats[identity].append(row["stream_id"])
+                    seats[identity].append((row["stream_id"], row["session_generation"]))
         seat_known = True
     except ValueError:
         seats.clear()
@@ -169,16 +172,18 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id):
             conditions.update({"seats_on_stopped_item", "no_progress"})
             continue
         working = member.get("status") in WORKING_STATUSES
-        streams = sorted(seats.get(identity, ()))
+        attending = sorted(seats.get(identity, ()))
         if not working and not seat_known:
             conditions.add("seats_on_stopped_item")
-        if not working and streams:
-            causes[identity]["seats_on_stopped_item"] = cause(
+        if not working and attending:
+            stopped = cause(
                 "seats_on_stopped_item", "stopped_item", identity,
                 action=("Close or detach these seats from the item, or move the item to a working status: "
-                        + ", ".join(streams) + "."))
+                        + ", ".join(stream for stream, _ in attending) + "."))
+            stopped["seat_generations"] = [list(seat) for seat in attending]
+            causes[identity]["seats_on_stopped_item"] = stopped
         # Either arm can prove no progress independently of the other.
-        if (working and streams) or identity in packet_items:
+        if (working and attending) or identity in packet_items:
             clock = record.get("progress_at") or member.get("checkpoint_first_observed_at")
             if not clock:
                 conditions.add("no_progress")
@@ -207,8 +212,11 @@ def apply_grace(conn, observed, uncertain, available, stamp, *, spec_id=None, pe
             (spec, condition, stamp) for spec, condition in overdue - first.keys()])
     grace = timing("WORK_ALERT_GRACE_S", GRACE_SECONDS)
     for spec, condition in overdue:
-        if epoch(stamp) - epoch(first.get((spec, condition), stamp)) < grace:
+        started = first.get((spec, condition), stamp)
+        if epoch(stamp) - epoch(started) < grace:
             del observed[spec][condition]
+        else:
+            observed[spec][condition]["grace_first_seen_at"] = started
 
 
 def cause(condition, kind, ident, *, at=None, actor=None, generation=None, role=None, gate=None, outcome=None, reason=None, action):
@@ -279,7 +287,8 @@ def collect(conn, lanes, stamp, *, spec_id=None):
 
 
 def revision(value):
-    return (value["condition"], value["event_id"], value["gate"], value["gate_outcome"])
+    return (value["condition"], value["event_id"], value["gate"], value["gate_outcome"],
+            value.get("grace_first_seen_at"), tuple(tuple(seat) for seat in value.get("seat_generations", ())))
 
 
 def reconcile(conn, lanes, stamp, repeat_seconds=None):

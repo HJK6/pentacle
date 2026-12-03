@@ -1,4 +1,5 @@
 """Regression cases for seat attendance, item tracking and lane lifecycle."""
+from datetime import datetime, timedelta, timezone
 import time
 
 import pytest
@@ -437,3 +438,219 @@ def test_case_5_routing_bind_enforces_work_lane_eligibility_and_uniqueness(backe
             await env.composite.operation(msg, actor_stream_id=FD)
         assert not (await env.store.get_work_lane(second["lane_id"]))["lane"]["bound_stream_id"]
     run(body)
+
+
+def test_remote_breaker_overlay_keeps_ownership_and_projection_in_agreement():
+    async def body(env):
+        row = await env.store.open_session("remote-node", "lead", role="lead", provider="codex",
+                                           assigned_spec_id=A, pane_status="pane_alive")
+        stream = "remote-node:lead"
+        overlay = {**row, "online": False, "host_status": "offline"}
+        epic = "epic_fixture"
+        lane = {"lane_id": "wl-fixture", "stream_id": "fixture:assistant", "version": 1,
+                "work_state": "paused", "owner_kind": "operator", "_work_index_available": True,
+                "_goals": {epic: {"facts": {"title": "Fixture", "rank": 1}, "quality": "fresh"}},
+                "_members": [dict(member("in_progress"), goal_id=goal_id(epic))]}
+        attendance = await env.store.submit(attendance_conn)
+        projection = project_lane(lane, None, NOW, all_members=True, sessions_by_stream={stream: overlay})
+        assert attendance.owners[A] == [stream]
+        assert projection["members"][0]["lead_seat"]["stream_id"] == stream
+        assert projection["goal_counts"][0] == 1
+
+        await env.store.update_session("remote-node", "lead", offline_since_ts=1)
+        overlay["offline_since_ts"] = 1
+        attendance = await env.store.submit(attendance_conn)
+        projection = project_lane(lane, None, NOW, all_members=True, sessions_by_stream={stream: overlay})
+        assert A not in attendance.owners
+        assert projection["members"][0]["lead_seat"] is None
+        assert projection["goal_counts"][0] == 0
+    run(body)
+
+
+@pytest.mark.asyncio
+async def test_recurrent_stopped_seats_notify_after_a_new_grace_with_owed_still_open(
+    tmp_path, monkeypatch, isolated_config,
+):
+    from test_work_item_tracking import dispatch
+
+    monkeypatch.setenv("WORK_ALERT_GRACE_S", "600")
+    clock = datetime.fromisoformat("2026-11-23T19:00:00+00:00")
+    stamp = clock.isoformat()
+    monkeypatch.setattr("store_work_lanes._now", lambda: stamp)
+    # Hold the sibling debt constant while the real stopped-seat cause clears and returns.
+    debt = {"spec_id": A, "closing_stream_id": "fixture:departed", "session_generation": "previous",
+            "closed_at": OLD, "started_at": OLD, "quality": "fresh"}
+    monkeypatch.setattr("work_item_tracking.owed_dispositions_conn", lambda *_a, **_k: {"items": [debt]})
+    async with instance(tmp_path) as s:
+        # Activate against a clean board, before introducing the fixture debt.
+        monkeypatch.setenv("PENTACLE_ITEM_TRACKING_RELEASE", "1")
+        await seed_observations(s.store, [observed(A, "ready_for_dev")])
+        await s.store.open_session("fixture", "worker", role="worker", assigned_spec_id=A)
+
+        async def at_minute(value, expected):
+            nonlocal stamp
+            stamp = (clock + timedelta(minutes=value)).isoformat()
+            await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+            assert await dispatch(s) == expected
+
+        await at_minute(0, 1)
+        await at_minute(10, 1)
+        await s.store.update_session("fixture", "worker", assigned_spec_id="")
+        await at_minute(11, 0)
+        await s.store.update_session("fixture", "worker", assigned_spec_id=A)
+        await at_minute(12, 0)
+        await at_minute(21, 0)
+        await at_minute(22, 1)
+        assert [r["meta"]["delivery_type"] for r in await notices(s)] == ["initial", "changed", "changed"]
+
+
+@pytest.mark.asyncio
+async def test_stopped_notice_rechecks_current_seat_names_before_input(tmp_path, monkeypatch, isolated_config):
+    from test_work_item_tracking import dispatch
+
+    stamp = "2026-11-23T19:00:00Z"
+    monkeypatch.setattr("store_work_lanes._now", lambda: stamp)
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await seed_observations(s.store, [observed(A, "ready_for_dev")])
+        await s.store.open_session("fixture", "prior", role="worker", assigned_spec_id=A)
+        await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+        first, = await notices(s)
+        assert "fixture:prior" in first["body"]
+        await s.store.update_session("fixture", "prior", assigned_spec_id="")
+        await s.store.open_session("fixture", "current", role="worker", assigned_spec_id=A)
+        assert await dispatch(s) == 0
+        await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+        assert await dispatch(s) == 1
+        first, second = await notices(s)
+        assert first["terminal_at"] and not first["delivered_at"] and second["delivered_at"]
+        assert "fixture:current" in second["body"] and "fixture:prior" not in second["body"]
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_automatic_reopen_records_the_cleared_binding_once(conflict):
+    async def body(env):
+        lead = await env.seat("shared", role="lead")
+        first = (await env.adopt("stream:first", state="paused", owner="operator", lead=lead, members=[A]))["lane"]
+        await seed_lane_work(env.store, first["lane_id"], "completed")
+        assert (await env.store.reconcile_lane_lifecycle())["completed"] == [first["lane_id"]]
+        second = (await env.adopt("stream:second", state="paused", owner="operator", lead=lead))["lane"] if conflict else None
+        await seed_lane_work(env.store, first["lane_id"], "in_progress")
+        await env.store.reconcile_lane_lifecycle()
+        await env.store.reconcile_lane_lifecycle()
+        shown = await env.store.get_work_lane(first["lane_id"])
+        assert shown["lane"]["work_state"] == "paused"
+        assert shown["lane"]["bound_stream_id"] == (None if conflict else lead[0])
+        event, = [e for e in shown["events"] if e["payload"].get("auto") == "work_added"]
+        assert event["payload"].get("lead_cleared_for_lane") == (second["lane_id"] if conflict else None)
+    run(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempted", [False, True])
+async def test_retirement_delivers_the_mixed_digest_survivor_once(tmp_path, monkeypatch, isolated_config, attempted):
+    from store_routing import _insert_outbound_notice_conn
+    from test_work_lane_alert_sink import adopt, drain
+    from work_item_tracking import retire_lane_alerts
+
+    async with instance(tmp_path) as s:
+        desk = s.origin["stream_id"]
+        await adopt(s)
+        await drain(s)
+        await s.server.error_alerts.reconcile()
+        survivor, = await s.store.submit(lambda conn: [r[0] for r in conn.execute(
+            "SELECT body FROM v2_outbound_notices WHERE kind='front_desk_held'")])
+
+        def seed(conn):
+            with conn:
+                _insert_outbound_notice_conn(conn, notice_id="lane_stale", tell_id="lane_stale",
+                    kind="front_desk_held", dedupe_key="lane_stale", recipient_stream_id=desk, body="Retired lane clock.",
+                    created_at=OLD, metadata={"family": "work_lane.v1", "code": "lane_stale",
+                        "root_generation": s.origin["session_generation"], "error_alert_v1": True,
+                        "notification_id": "lane_stale", "intent_kind": "initial", "policy_mode": "digest"})
+        await s.store.submit(seed)
+        await s.composite.front_desk_digest.tick()
+
+        def digest_rows(conn):
+            return [dict(r) for r in conn.execute("SELECT * FROM v2_outbound_notices WHERE kind='error_alert'")]
+        original, = await s.store.submit(digest_rows)
+        if attempted:
+            async def interrupt_settlement(*_args, **_kwargs):
+                raise RuntimeError("fixture restart before outbox settlement")
+            with monkeypatch.context() as crash:
+                crash.setattr(s.store, "complete_outbound_notice", interrupt_settlement)
+                with pytest.raises(RuntimeError, match="fixture restart"):
+                    await s.queue.drain_once(kinds=["error_alert"], force=True)
+            proof = await s.store.get_tell_delivery(original["tell_id"])
+            assert proof and proof["reply"]["delivery_status"] == "delivered"
+            assert sum(survivor in text for text in s.provider.pastes) == 1
+
+        def upgrade(conn):
+            with conn:
+                conn.execute("UPDATE v2_outbound_notices SET lease_until=0 WHERE notice_id=?", (original["notice_id"],))
+                conn.execute("DELETE FROM kv WHERE k='work_lane_rule_alerts_retired'")
+                retire_lane_alerts(conn, NOW)
+        await s.store.submit(upgrade)
+        await s.composite.front_desk_digest.tick()
+        assert await s.queue.drain_once(kinds=["error_alert"], force=True) == 1
+        assert sum(survivor in text for text in s.provider.pastes) == 1
+        delivered, = [row for row in await s.store.submit(digest_rows) if row["delivered_at"]]
+        assert (delivered["tell_id"] == original["tell_id"]) == attempted
+
+
+def test_fresh_set_lead_routes_the_existing_reply_to_the_new_generation(record_testsuite_property):
+    from test_work_lanes import assert_routed_reply_delivered, seed_routed_lane_input
+
+    async def body(env):
+        old_lead = await env.seat("prior", role="lead")
+        new_lead = await env.seat("replacement", role="lead")
+        lane = (await env.adopt(state="paused", owner="operator", lead=old_lead, members=[A]))["lane"]
+        await seed_routed_lane_input(env.store, lane, old_lead)
+        await env.op("set_lead", {"lead": {"stream_id": new_lead[0], "generation": new_lead[1]}},
+                     lane=lane["lane_id"], version=lane["version"])
+        await assert_routed_reply_delivered(env.store, lane, new_lead)
+        record_testsuite_property("phase_a_journey", "fresh_set_lead_reply")
+    run(body)
+
+
+@pytest.mark.asyncio
+async def test_a_real_status_line_change_clears_no_progress(
+    tmp_path, monkeypatch, isolated_config, record_testsuite_property,
+):
+    from _shared.work_observations import read_work_candidate
+    from test_work_item_tracking import dispatch
+
+    folder = tmp_path / "work" / "analysis" / A.removeprefix("spec_")
+    folder.mkdir(parents=True)
+    (folder / "spec.md").write_text(f"---\nid: {A}\ntitle: A fixture\n---\n## Acceptance Criteria\n- [ ] Review.\n")
+    summary = folder / "summary.md"
+    summary.write_text("**Status** — The review is pending.\n\n**Next action** — Review the fixture.\n")
+    monkeypatch.setenv("WORK_LANE_STALE_H", "1")
+    clock = time.time()
+    stamp = datetime.fromtimestamp(clock, timezone.utc).isoformat()
+    monkeypatch.setattr("store_work_lanes._now", lambda: stamp)
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await s.store.open_session("fixture", "planner", role="planner", assigned_spec_id=A, pane_status="pane_alive")
+
+        async def scan(now):
+            source = read_work_candidate(folder, "analysis", now=now, quiet_s=0)
+            await s.store.reconcile_work_observations(dict(available=True, root_configured=True,
+                candidates={A: [source]}, errors={}, scanned_at=now), settle_s=0, sweep=True)
+
+        await scan(clock)
+        stamp = datetime.fromtimestamp(clock + 3601, timezone.utc).isoformat()
+        await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+        pending, = await notices(s)
+        assert [c["condition"] for c in pending["meta"]["tracking_causes"]] == ["no_progress"]
+        assert await dispatch(s) == 1
+
+        summary.write_text("**Status** — The first review completed and the result is recorded.\n\n"
+                           "**Next action** — Review the fixture.\n")
+        await scan(clock + 3602)
+        stamp = datetime.fromtimestamp(clock + 3602, timezone.utc).isoformat()
+        await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+        cleared = await s.store.submit(lambda conn: conn.execute(
+            "SELECT cleared_at FROM v2_item_tracking WHERE spec_id=?", (A,)).fetchone()[0])
+        assert cleared == stamp and await dispatch(s) == 0
+        record_testsuite_property("phase_a_journey", "status_line_change_clears_no_progress")
