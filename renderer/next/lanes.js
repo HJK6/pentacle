@@ -28,10 +28,10 @@ const SECTION_ORDER = [
 
 const STAGE_LABELS = {
   backlog: 'Backlog',
-  analysis: 'Planning',
-  ready_for_dev: 'Ready',
-  in_progress: 'Building',
-  needs_qa: 'In review',
+  analysis: 'Analysis',
+  ready_for_dev: 'Ready for dev',
+  in_progress: 'Ready',
+  needs_qa: 'Needs QA',
   blocked: 'Blocked',
   completed: 'Done',
   done: 'Done',
@@ -414,11 +414,9 @@ function laneDetailView(lane, reads, questions, now, expanded) {
     level: 'lane',
     lane,
     laneClass: laneClass(lane),
-    stateLine: laneClass(lane) === 'parked'
-      ? (lane.parked && lane.parked.reason ? `Parked · ${lane.parked.reason}` : 'Parked')
-      : laneClass(lane) === 'paused'
-        ? `Paused${readableAge(lane.state_at, now) ? ` · ${readableAge(lane.state_at, now)}` : ''}`
-        : readableAge(lane.progress_at, now),
+    stateLine: [readableLaneRowStatus(lane).lifecycle,
+      lane.state === 'paused' && lane.parked?.reason ? lane.parked.reason : null,
+      readableAge(lane.state === 'paused' ? lane.state_at : lane.progress_at, now)].filter(Boolean).join(' · '),
     questions: questionsForLane(questions, lane.lane_id),
     stops,
     more: unknownMore,
@@ -478,7 +476,7 @@ function specDetailView(lane, route, reads, questions, now) {
   const questionItems = questionsForSpec(questions, route.specId);
   const youSaid = answeredValue(questions, route.specId);
   const status = member && (member.status || (member.terminal === 'completed' ? 'completed' : null));
-  const stage = questionItems.length ? 'Needs you' : STAGE_LABELS[status] || null;
+  const stage = member?.lead_seat ? 'In progress' : STAGE_LABELS[status] || null;
   const age = member ? readableAge(member.progress_at, now) : null;
   const seatCount = member ? readableSeatCount(member) : null;
   const activeHours = workedHours(member);

@@ -25,6 +25,12 @@ function laneFingerprint(lane) {
   try { return JSON.stringify(lane); } catch { return null; }
 }
 
+function seatFingerprint(lane) {
+  const members = lane?.progress?.members ?? lane?.members ?? [];
+  return JSON.stringify(members.map(member => [member.spec_id, member.lead_seat ?? null,
+    (member.seats ?? []).map(seat => [seat.stream_id, seat.role, seat.activity])]));
+}
+
 function readKey(laneId, kind, goalId) {
   return `${laneId}\u0000${kind}\u0000${goalId || ''}`;
 }
@@ -78,6 +84,8 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
         revision: laneRevision(laneFor(laneId)),
         version: laneFor(laneId)?.version ?? null,
         fingerprint: laneFingerprint(laneFor(laneId)),
+        seatFingerprint: seatFingerprint(laneFor(laneId)),
+        pendingSeatRefresh: false,
         waitingReply: null,
         waitingTimer: null,
         startedRevision: null,
@@ -172,6 +180,11 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     entry.revisionRestarts = 0;
     settleWaiter(entry);
     emit();
+    if (entry.pendingSeatRefresh && entry.active) {
+      entry.pendingSeatRefresh = false;
+      if (hidden()) entry.hiddenRevisionChanged = true;
+      else void start(entry, { preserveReply: true });
+    }
   }
 
   function waitForInventory(entry, revision, version, reply = null) {
@@ -476,6 +489,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
     for (const entry of reads.values()) {
       const nextLane = laneFor(entry.laneId);
       const nextFingerprint = laneFingerprint(nextLane);
+      const nextSeatFingerprint = seatFingerprint(nextLane);
       const nextRevision = laneRevision(nextLane);
       if (!nextLane) {
         if (entry.lane || entry.status !== 'idle' || entry.waitingReply) {
@@ -484,6 +498,8 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
           entry.revision = null;
           entry.version = null;
           entry.fingerprint = null;
+          entry.seatFingerprint = seatFingerprint(null);
+          entry.pendingSeatRefresh = false;
           entry.reply = null;
           entry.detailRevision = null;
           clearWaiting(entry);
@@ -500,6 +516,8 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
         continue;
       }
 
+      const seatChanged = entry.seatFingerprint !== nextSeatFingerprint;
+      entry.seatFingerprint = nextSeatFingerprint;
       const oldRevision = entry.revision;
       const oldVersion = entry.version;
       const nextVersion = nextLane.version ?? null;
@@ -513,7 +531,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       const waiting = entry.waitingReply;
       const identityChanged = oldRevision !== nextRevision || oldVersion !== nextVersion;
       if (hidden() && (entry.status !== 'loading' || waiting?.reply)) {
-        if (identityChanged) {
+        if (identityChanged || seatChanged) {
           entry.hiddenRevisionChanged = true;
           if (entry.status === 'loading' && !entry.deferred) {
             entry.token += 1;
@@ -524,6 +542,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
       }
 
       if (entry.status === 'loading') {
+        if (seatChanged && !identityChanged) entry.pendingSeatRefresh = true;
         if (!identityChanged || (entry.deferred && !entry.revisionRestarts)) continue;
         if (waiting && matchesInventory(nextLane, waiting.revision, waiting.version)) {
           if (waiting.reply) hold(entry, waiting.reply, nextRevision);
@@ -538,7 +557,7 @@ function createLaneReads({ show, now = () => Date.now(), document: pageDocument 
           entry.detailRevision = null;
         }
         // Most pushes change only presence; a read is due on a new revision or an old result.
-        const due = revisionChanged || oldVersion !== nextVersion || now() - entry.settledAt > SETTLED_REFRESH_MS;
+        const due = seatChanged || revisionChanged || oldVersion !== nextVersion || now() - entry.settledAt > SETTLED_REFRESH_MS;
         if (entry.active && due) start(entry, { preserveReply: !revisionChanged && entry.detailRevision === nextRevision });
       }
     }

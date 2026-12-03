@@ -109,30 +109,21 @@ export function readableLaneWord(lane: WorkLane): string | null {
   return lane.parked ? null : daemonLaneWord(lane);
 }
 
-const laneLifecycleLabels = { active: 'Active', blocked: 'Blocked', paused: 'Paused', done: 'Done' };
-const laneLeadLabels = { working: 'Lead working', idle: 'Lead idle', offline: 'Lead offline', lost: 'No visible lead' };
+const laneLifecycleLabels = { active: 'In progress', blocked: 'Blocked', paused: 'Paused', done: 'Done' };
 
-/** The aggregate lane activity and the bound seat's health are independent. */
+/** Lifecycle follows stored state; activity and questions remain separate. */
 export function readableLaneRowStatus(lane: CurrentWorkLane, current = true, placedQuestion = false) {
-  const lifecycle = lane.parked ? 'Parked' : laneLifecycleLabels[lane.state] ?? null;
+  const lifecycle = lane.state === 'paused' && lane.parked ? 'Parked' : laneLifecycleLabels[lane.state] ?? null;
   const detail = lane.parked?.reason ?? (lane.state === 'blocked' ? lane.blocker : null);
-  if (!current) {
-    return { primary: 'Connection lost', lifecycle, detail, secondaryActivity: null, lead: null, questionRoute: false };
-  }
+  if (!current) return { primary: 'Connection lost', lifecycle, detail, secondaryActivity: null, lead: null, questionRoute: false };
   const word = daemonLaneWord(lane);
-  const activity = lane.activity === 'working' ? 'Working'
+  const activity = lane.activity === 'working' ? 'Working now'
     : lane.activity === 'waiting_on_you' ? 'Waiting on you'
     : word ? word[0].toUpperCase() + word.slice(1) : null;
-  const held = !!lane.parked || lane.state === 'paused';
-  const lead = lane.lead;
-  const health = lead && (lead.status === 'closed' || !lead.presence.online) ? 'offline'
-    : !lead?.qualifies ? 'lost' : lead.presence.working ? 'working' : 'idle';
   return {
-    primary: held ? lifecycle : activity ?? (lane.state === 'blocked' ? lifecycle : null),
-    lifecycle,
-    detail,
-    secondaryActivity: held && activity !== 'Blocked' ? activity : null,
-    lead: { health, label: laneLeadLabels[health] },
+    primary: lifecycle, lifecycle, detail,
+    secondaryActivity: activity && activity !== lifecycle ? activity : null,
+    lead: null,
     questionRoute: lane.activity === 'waiting_on_you' || placedQuestion
       || (lane.progress?.members ?? []).some(member => (member.open_questions?.count ?? 0) > 0),
   };

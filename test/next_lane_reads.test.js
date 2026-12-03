@@ -879,3 +879,28 @@ test('presence pushes preserve a reply waiting for its matching revision', async
   assert.equal((await pending).detailRevision, REV_B);
   assert.equal(calls, 1);
 });
+
+test('seat-only inventory changes refresh an open detail without waiting ten minutes', async () => {
+  const lead = { stream_id: 'host:lead', activity: 'idle' };
+  let calls = 0;
+  const reads = createLaneReads({ show: async () => { calls++; return reply({ members: [{ ...member('spec-a'), lead_seat: calls === 1 ? null : lead }] }); } });
+  const initial = lane(REV_A, { version: 1, progress: { members: [{ spec_id: 'spec-a', lead_seat: null }] } });
+  reads.updateInventory(inventory(initial)); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory({ ...initial, progress: { members: [{ spec_id: 'spec-a', lead_seat: lead }] } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.deepEqual(reads.getRead(LANE_ID, 'members').reply.members[0].lead_seat, lead);
+});
+
+test('seat change during a pending read triggers a fresh read after it settles', async () => {
+  const first = deferred(); let calls = 0;
+  const lead = { stream_id: 'host:lead', activity: 'idle' };
+  const reads = createLaneReads({ show: async () => { calls++; return calls === 1 ? first.promise : reply({ members: [{ ...member('spec-a'), lead_seat: lead }] }); } });
+  const initial = lane(REV_A, { version: 1, progress: { members: [{ spec_id: 'spec-a', lead_seat: null }] } });
+  reads.updateInventory(inventory(initial)); const pending = reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory({ ...initial, progress: { members: [{ spec_id: 'spec-a', lead_seat: lead }] } }));
+  first.resolve(reply({ members: [{ ...member('spec-a'), lead_seat: null }] })); await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.deepEqual(reads.getRead(LANE_ID, 'members').reply.members[0].lead_seat, lead);
+});

@@ -7,7 +7,7 @@
 // from sessions. Chat-core helpers (tap target, ETA label) and the status-card
 // renderer are injected so this file stays free of bundle imports.
 
-const STATE_LABEL = { blocked: 'BLOCKED', active: 'ACTIVE', paused: 'PAUSED' };
+const STATE_LABEL = { blocked: 'BLOCKED', active: 'IN PROGRESS', paused: 'PAUSED', done: 'DONE' };
 
 function escapeHtml(value) {
   return String(value == null ? '' : value)
@@ -49,11 +49,8 @@ function renderLaneRow(lane, { tapTarget, etaLabel, rowStatus, current = true, n
   if (tap.generation) attrs.push(`data-generation="${escapeHtml(tap.generation)}"`);
   const eta = etaLabel(lane, nowMs);
   const etaHtml = current && eta.text
-    ? `<span class="lane-eta${eta.stale ? ' is-stale' : ''}" title="${eta.stale ? 'No current lead is updating this ETA' : 'Lead ETA'}">${escapeHtml(eta.text)}</span>`
+    ? `<span class="lane-eta${eta.stale ? ' is-stale' : ''}" title="${eta.stale ? 'ETA stale' : 'ETA'}">${escapeHtml(eta.text)}</span>`
     : '';
-  const owner = lane.owner_kind === 'operator'
-    ? '<span class="lane-owner is-operator" title="Operator-started lane" aria-label="Operator-started lane">&#9670;</span>'
-    : '<span class="lane-owner is-fd" title="FD-managed lane" aria-label="FD-managed lane">&#9671;</span>';
   const detail = status.detail
     ? `<div class="${lane.state === 'blocked' ? 'lane-blocker' : 'lane-summary'}">${escapeHtml(status.lifecycle)}: ${escapeHtml(status.detail)}</div>`
     : '';
@@ -68,17 +65,12 @@ function renderLaneRow(lane, { tapTarget, etaLabel, rowStatus, current = true, n
   const primary = status.primary && status.primary !== status.lifecycle
     ? `<div class="lane-activity">${escapeHtml(status.primary)}</div>` : '';
   const secondaryActivity = status.secondaryActivity
-    ? `<div class="lane-summary">${escapeHtml(status.secondaryActivity)}</div>` : '';
-  const presence = status.lead
-    ? `<span class="lane-presence is-${status.lead.health}" title="${status.lead.label}" aria-hidden="true"></span>` : '';
-  const leadNote = status.lead ? `<span class="lane-lead">${status.lead.label}</span>` : '';
+    ? `<div class="lane-activity">${escapeHtml(status.secondaryActivity)}</div>` : '';
   const question = status.questionRoute
     ? `<a class="lane-question-link" href="/next/?lane=${escapeHtml(encodeURIComponent(lane.lane_id))}">Open lane questions</a>` : '';
   return `<div class="lane-row-shell"><div class="lane-row" role="button" tabindex="0" ${attrs.join(' ')}>
     <div class="lane-head">
-      ${presence}
       <span class="lane-title">${escapeHtml(lane.title || lane.lane_id)}</span>
-      ${owner}
       <span class="lane-state is-${escapeHtml(lane.state)}">${current ? '' : 'Last known · '}${escapeHtml(badge)}</span>
     </div>
     ${primary}
@@ -86,7 +78,7 @@ function renderLaneRow(lane, { tapTarget, etaLabel, rowStatus, current = true, n
     ${lane.summary ? `<div class="lane-summary">${escapeHtml(lane.summary)}</div>` : ''}
     ${detail}
     ${step}
-    <div class="lane-meta">${leadNote}${etaHtml}${chatNote}</div>
+    <div class="lane-meta">${etaHtml}${chatNote}</div>
     ${cardHtml}
   </div>${question}</div>`;
 }

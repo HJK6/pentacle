@@ -834,3 +834,24 @@ test('fresh spec mount hydrates stored answers and keeps Blocked on until reload
   questions.dispose();
   dom.window.close();
 });
+
+test('foundation item stages come from stored status unless a lead is present', () => {
+  for (const [status, lead, expected] of [
+    ['backlog', null, 'Backlog'], ['ready_for_dev', null, 'Ready for dev'], ['analysis', null, 'Analysis'],
+    ['in_progress', null, 'Ready'], ['needs_qa', null, 'Needs QA'], ['blocked', null, 'Blocked'],
+    ['completed', null, 'Done'], ['analysis', { stream_id: 'host:lead' }, 'In progress'],
+  ]) {
+    const subject = member('spec-a', 'goal-a', { status, lead_seat: lead });
+    const item = lane({ members: [subject], members_total: 1 });
+    const model = buildLanesViewModel({ inventory: inventory([item]), route: { level: 'spec', laneId: item.lane_id, goalId: 'goal-a', specId: 'spec-a' } });
+    assert.equal(model.stage, expected, status);
+  }
+});
+
+test('lane detail names stored lifecycle including Done', () => {
+  for (const [state, parked, label] of [['active', null, 'In progress'], ['paused', null, 'Paused'], ['blocked', null, 'Blocked'], ['paused', { reason: 'Later' }, 'Parked'], ['done', null, 'Done']]) {
+    const item = lane({ state, parked, lead: null });
+    const model = buildLanesViewModel({ inventory: inventory([item]), route: { level: 'lane', laneId: item.lane_id } });
+    assert.match(model.stateLine, new RegExp(`^${label}`));
+  }
+});
