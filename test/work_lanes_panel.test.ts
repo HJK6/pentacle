@@ -108,7 +108,7 @@ test('panel lists lanes in server order under "Lanes (N)" with state badges', ()
   const rows = [...doc.querySelectorAll<HTMLElement>('.lane-row')];
   assert.deepEqual(rows.map((r) => r.dataset.laneId), fixture.expected.order);
   assert.deepEqual(rows.map((r) => r.querySelector('.lane-state')!.textContent),
-    ['BLOCKED', 'IN PROGRESS', 'IN PROGRESS', 'PAUSED']);
+    ['Blocked', 'In progress', 'In progress', 'Paused']);
   assert.deepEqual(rows.map((r) => r.dataset.laneState), ['blocked', 'active', 'active', 'paused']);
   assert.equal(doc.querySelector('[data-lane-state="done"]'), null);
 });
@@ -175,10 +175,10 @@ test('empty inventory renders nothing; truncated inventory says so', () => {
   assert.match(doc.querySelector('.lanes-truncated')!.textContent!, /Showing 4 of 70/);
 });
 
-test('parked pause displays PARKED and retains paused state', () => {
+test('parked pause displays Parked and retains paused state', () => {
   const parked = applyWorkLanesFrame(emptyWorkLanesInventory(), fixture.parked_v1.inventory_frame);
   const doc = mount(renderWorkLanesPanelHtml(parked, helpers));
-  assert.equal(doc.querySelector('.lane-state')!.textContent, 'PARKED');
+  assert.equal(doc.querySelector('.lane-state')!.textContent, 'Parked');
   assert.equal(doc.querySelector<HTMLElement>('.lane-row')!.dataset.laneState, 'paused');
 });
 

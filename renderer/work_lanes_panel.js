@@ -7,8 +7,6 @@
 // from sessions. Chat-core helpers (tap target, ETA label) and the status-card
 // renderer are injected so this file stays free of bundle imports.
 
-const STATE_LABEL = { blocked: 'BLOCKED', active: 'IN PROGRESS', paused: 'PAUSED', done: 'DONE' };
-
 function escapeHtml(value) {
   return String(value == null ? '' : value)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -61,7 +59,7 @@ function renderLaneRow(lane, { tapTarget, etaLabel, rowStatus, current = true, n
   const cardHtml = cardSession ? renderLeadCard(cardSession, { nowMs }) : '';
   const step = current && lane.lead && lane.lead.status_card && lane.lead.status_card.active_step
     ? `<div class="lane-step">${escapeHtml(lane.lead.status_card.active_step)}</div>` : '';
-  const badge = lane.parked ? 'PARKED' : STATE_LABEL[lane.state] || lane.state;
+  const badge = status.lifecycle;
   const primary = status.primary && status.primary !== status.lifecycle
     ? `<div class="lane-activity">${escapeHtml(status.primary)}</div>` : '';
   const secondaryActivity = status.secondaryActivity

@@ -835,16 +835,40 @@ test('fresh spec mount hydrates stored answers and keeps Blocked on until reload
   dom.window.close();
 });
 
-test('foundation item stages come from stored status unless a lead is present', () => {
-  for (const [status, lead, expected] of [
-    ['backlog', null, 'Backlog'], ['ready_for_dev', null, 'Ready for dev'], ['analysis', null, 'Analysis'],
-    ['in_progress', null, 'Ready'], ['needs_qa', null, 'Needs QA'], ['blocked', null, 'Blocked'],
-    ['completed', null, 'Done'], ['analysis', { stream_id: 'host:lead' }, 'In progress'],
-  ]) {
-    const subject = member('spec-a', 'goal-a', { status, lead_seat: lead });
-    const item = lane({ members: [subject], members_total: 1 });
-    const model = buildLanesViewModel({ inventory: inventory([item]), route: { level: 'spec', laneId: item.lane_id, goalId: 'goal-a', specId: 'spec-a' } });
-    assert.equal(model.stage, expected, status);
+test('item rows and details agree across stored stages, lead presence, age and lane lifecycle', () => {
+  const now = Date.parse('2026-11-10T12:00:00Z');
+  const stages = [
+    ['backlog', 'Backlog'], ['ready_for_dev', 'Ready for dev'], ['analysis', 'Analysis'],
+    ['in_progress', 'Ready'], ['needs_qa', 'Needs QA'], ['blocked', 'Blocked'],
+    ['completed', 'Done'], ['deprecated', 'Deprecated'],
+  ];
+  const lanes = [
+    ['active', null], ['paused', null], ['blocked', null], ['paused', { reason: 'Later' }], ['done', null],
+  ];
+  for (const [state, parked] of lanes) {
+    for (const days of [0, 2]) {
+      for (const lead of [null, { stream_id: 'sample:lead' }]) {
+        const members = stages.map(([status]) => member(`spec-${status}`, 'goal-a', {
+          status, lead_seat: lead, transitions: [{ status, at: new Date(now - days * 86_400_000).toISOString() }],
+        }));
+        const item = lane({ state, parked, members });
+        const reads = readController({ getRead: () => ({ status: 'held', reply: heldReply(item.lane_id, item.goals, members) }) });
+        const input = { inventory: inventory([item]), reads, now };
+        const goalRoute = { level: 'goal', laneId: item.lane_id, goalId: 'goal-a' };
+        const keyPrefix = `goal:${item.lane_id}:goal-a`;
+        const sections = buildLanesViewModel({ ...input, route: goalRoute, expanded: new Set([`${keyPrefix}:done`, `${keyPrefix}:in_progress`]) }).sections;
+        for (const [status, word] of stages) {
+          const specId = `spec-${status}`;
+          const expected = lead ? 'In progress' : word;
+          const detail = buildLanesViewModel({ ...input, route: { ...goalRoute, level: 'spec', specId } });
+          const row = sections.flatMap(section => section.rows).find(row => row.member.spec_id === specId);
+          const context = `${state}${parked ? ' parked' : ''}, ${status}, lead=${!!lead}, age=${days}`;
+          assert.equal(detail.stage, expected, context);
+          if (status === 'deprecated') assert.equal(row, undefined, context);
+          else assert.equal(row?.stage, expected, context);
+        }
+      }
+    }
   }
 });
 

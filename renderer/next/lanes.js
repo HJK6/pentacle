@@ -8,6 +8,7 @@ const {
   readableGoalClass,
   readableHours,
   readableItemKind,
+  readableItemStage,
   readableLaneClass,
   readableLaneRowStatus,
   readableQueuedLine,
@@ -26,25 +27,9 @@ const SECTION_ORDER = [
   { kind: 'done', label: 'Done', limit: 8 },
 ];
 
-const STAGE_LABELS = {
-  backlog: 'Backlog',
-  analysis: 'Analysis',
-  ready_for_dev: 'Ready for dev',
-  in_progress: 'Ready',
-  needs_qa: 'Needs QA',
-  blocked: 'Blocked',
-  completed: 'Done',
-  done: 'Done',
-};
-
-const itemStage = member => member?.lead_seat ? 'In progress' : STAGE_LABELS[member?.status || (member?.terminal === 'completed' ? 'completed' : '')] || null;
-
 const MEMBER_KIND_LABELS = {
-  done: 'Done',
   needs: 'Needs your answer',
   working: 'Working',
-  in_progress: 'In progress',
-  blocked: 'Blocked',
   next: 'Queued next',
   later: 'Queued later',
 };
@@ -335,7 +320,7 @@ function memberSections(members, expanded, keyPrefix, questions = {}) {
     const rows = classified.filter(row => row.kind === section.kind).map(({ member }) => ({
       member,
       title: member.title || null,
-      stage: itemStage(member),
+      stage: readableItemStage(member),
       kind: section.kind,
       question: Number(member.open_questions && member.open_questions.count || 0) > 0 || questionsForSpec(questions, member.spec_id).length > 0,
       sentence: section.kind === 'later' || section.kind === 'done' ? readableQueuedLine(member) : readableSentence(member),
@@ -478,7 +463,7 @@ function specDetailView(lane, route, reads, questions, now) {
   const detailRead = route.goalId ? readForLane(reads, lane.lane_id, 'goal', route.goalId) : readForLane(reads, lane.lane_id, 'members');
   const questionItems = questionsForSpec(questions, route.specId);
   const youSaid = answeredValue(questions, route.specId);
-  const stage = itemStage(member);
+  const stage = readableItemStage(member);
   const age = member ? readableAge(member.progress_at, now) : null;
   const seatCount = member ? readableSeatCount(member) : null;
   const activeHours = workedHours(member);
@@ -629,7 +614,7 @@ function appendMemberSections(doc, parent, sections, location = {}) {
         const item = el(doc, 'article', `next-lanes-member next-lanes-member-${row.kind}${row.compact ? ' compact' : ''}`, list);
         const mark = el(doc, 'span', `next-lanes-member-mark next-lanes-member-mark-${row.kind}`, item);
         mark.setAttribute('role', 'img');
-        mark.setAttribute('aria-label', MEMBER_KIND_LABELS[row.kind] || 'Work status');
+        mark.setAttribute('aria-label', MEMBER_KIND_LABELS[row.kind] || row.stage || 'Work status');
         if (row.question && row.kind !== 'needs') { const questionMark = el(doc, 'span', 'next-lanes-question-mark', item); questionMark.textContent = '?'; questionMark.setAttribute('aria-label', 'Needs your answer'); }
         if (row.title) {
           const title = button(doc, row.title, row.title, 'next-lanes-member-title', item, 'open-spec');
@@ -676,7 +661,7 @@ function appendLaneRow(doc, parent, row) {
   if (row.current && row.age) { const age = el(doc, 'span', 'next-lanes-age', titleLine); age.textContent = row.age; }
   const { primary, lifecycle, detail, secondaryActivity, lead } = row.status;
   const lifecycleFact = !row.current && lifecycle ? `Last known · ${lifecycle}`
-    : lifecycle === 'Blocked' && primary !== 'Blocked' ? 'Blocked' : null;
+    : lifecycle === 'Blocked' && primary !== lifecycle ? lifecycle : null;
   const statusFacts = [lifecycleFact, detail, secondaryActivity, lead?.label].filter(Boolean);
   const statusLine = el(doc, 'span', 'next-lanes-row-status', copy);
   statusLine.id = `next-lane-status-${row.lane.lane_id}`;

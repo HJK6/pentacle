@@ -180,6 +180,24 @@ export function readableDeprecated(member: WorkLaneMember) {
   return member.status === 'deprecated' || member.terminal === 'deprecated';
 }
 
+const itemStageWords = new Map([
+  ['backlog', 'Backlog'],
+  ['ready_for_dev', 'Ready for dev'],
+  ['analysis', 'Analysis'],
+  ['in_progress', 'Ready'],
+  ['needs_qa', 'Needs QA'],
+  ['blocked', 'Blocked'],
+  ['completed', 'Done'],
+  ['done', 'Done'],
+  ['deprecated', 'Deprecated'],
+]);
+
+export function readableItemStage(member: WorkLaneMember | null | undefined): string | null {
+  if (member?.lead_seat) return 'In progress';
+  const status = member?.status || member?.terminal;
+  return status ? itemStageWords.get(status) ?? null : null;
+}
+
 /** Item kind, first match wins. It decides the mark, the goal-screen section and the row order. */
 export function readableItemKind(member: WorkLaneMember): ItemKind {
   if ((member.open_questions?.count ?? 0) > 0) return 'needs';
@@ -261,12 +279,12 @@ export function readableTrouble(member: WorkLaneMember, now = Date.now()): strin
   if (active != null && member.estimate_first && active > member.estimate_first.p75)
     result.push(`${(active - member.estimate_first.median).toFixed(1)}h over estimate`);
   if ((member.worked?.qa_rounds ?? 0) >= 2) result.push(`${member.worked!.qa_rounds} review rounds`);
-  const labels: Record<string, string> = { analysis: 'Planning', in_progress: 'Building', needs_qa: 'In review' };
-  if (member.status && labels[member.status]) {
+  const { status } = member;
+  if (status === 'analysis' || status === 'in_progress' || status === 'needs_qa') {
     const times = (member.transitions ?? []).map(t => Date.parse(t.at)).filter(Number.isFinite);
     const newest = times.length ? Math.max(...times) : NaN;
     const days = Math.floor((now - newest) / 86400000);
-    if (days >= 2) result.push(`${labels[member.status]} ${days}d`);
+    if (days >= 2) result.push(`${readableItemStage(member)} ${days}d`);
   }
   return result;
 }
