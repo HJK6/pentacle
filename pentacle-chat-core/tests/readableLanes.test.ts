@@ -25,7 +25,7 @@ test('goal classes prefer the inventory letter and otherwise derive detail or le
   assert.equal(readableGoalClass(goal), 'moving');
   assert.equal(readableGoalClass({ ...goal, moving: 0, blocked: 1, working: false }, undefined, true), 'moving');
 });
-test('lane classes use uncapped counts and lead goals use class letters and rank', () => {
+test('lane classes use uncapped counts and lead goals use class letters and sent order', () => {
   const goals = Array.from({ length: 8 }, (_, rank) => ({ ...goal, goal_id: `${rank}`, title: `${rank}`, rank }));
   const item = lane({ goals, goal_counts: [1, 9, 2, 0], goal_classes: 'bbbbbbbm-' });
   assert.equal(readableLaneClass(item), 'moving');
@@ -87,7 +87,7 @@ test('a moving default goal uses the lane title and sorts last', () => {
   const item = lane({ goal_counts: [3, 0, 0, 0], goal_classes: 'mmw',
     goals: [{ ...goal, goal_id: 'later', title: 'Later', rank: 5 }, { ...goal, goal_id: 'earlier', title: 'Earlier', rank: 1 }],
     default_goal: { ...goal } });
-  assert.deepEqual(readableLeadGoals(item).map(x => x.goal.title), ['Lane', 'Earlier']);
+  assert.deepEqual(readableLeadGoals(item).map(x => x.goal.title), ['Lane', 'Later']);
 });
 
 test('last activity is the card age stamp: state_at when paused, otherwise progress_at', () => {
