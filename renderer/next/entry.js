@@ -949,8 +949,10 @@ function syncLayout(admitted = null) {
   pictureFull.setAttribute('aria-label', fullLabel);
   pictureFull.title = fullLabel;
   pictureFull.setAttribute('aria-pressed', String(state.layout.solo === 'dash'));
+  const lanesWereHidden = lanesCard.hidden;
   lanesCard.hidden = !visible.cards.includes('lanes');
   lanesCard.classList.toggle('alone', !lanesCard.hidden && visible.cards.length === 1 && assistant.hidden);
+  if (lanesWereHidden && !lanesCard.hidden) lanesControl?.render();
   stageLayout.paint();
   layingOut = false;
   focusOnScreen();
@@ -1223,8 +1225,24 @@ for (const dashboard of [designCard, forgeCard, melodyCard, foreclosureCard]) {
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
 const theme = readSetting('pentacle.next.theme'); if (['dark','light','cosmic'].includes(theme)) document.documentElement.dataset.theme = theme;
-questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
-  onOpenSpec: specId => { const placement = questionsControl.getSnapshot().list.find(item => item.placement?.specId === specId)?.placement; closePopover(); if (placement?.laneId) { openLaneTarget(placement.laneId, placement.goalId); lanesControl?.openSpec(placement.laneId, placement.goalId, specId); } },
+function laterMessageState(id) {
+  const { optimisticSends, events } = store.getState();
+  const row = optimisticSends?.[id];
+  if (['acked', 'echoed', 'reconciled'].includes(row?.status)) return { status: 'sent' };
+  // The committed assistant USER can replace the send row while retaining its local display identity.
+  if (!row && events.some(event => event.kind === 'USER' && event.optimistic_id === id
+    && (event.client_origin !== true || (event.raw?.assistant_composite === true
+      && event.receiptDirectMatch === true && Number.isFinite(event.correlatedDaemonSeq))))) {
+    return { status: 'sent' };
+  }
+  return { status: row?.status, error: row?.failure_reason };
+}
+
+questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage,
+  sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
+  retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
+ getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
+  onOpenSpec: (specId, placement) => { closePopover(); if (placement?.laneId) { openLaneTarget(placement.laneId, placement.goalId); lanesControl?.openSpec(placement.laneId, placement.goalId, specId); } },
   onOpenChat: streamId => { closePopover(); openChat(streamId); } });
 let laneRenderPending = false;
 questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
@@ -1239,11 +1257,20 @@ async function loadSnapshot() {
   if (recoveryPending) return; recoveryPending = true;
   const signal = readySignals;
   try {
-    const connection = cc.webConnectionState?.(); const snapshot = await cc.getChatStreamState();
+    const connection = cc.webConnectionState?.();
+    const snapshotVersion = questionNotifications.readVersion();
+    const snapshot = await cc.getChatStreamState();
     const current = cc.webConnectionState?.(); if (connection && (!current?.open || current.epoch !== connection.epoch)) return;
-    state.connected = !!snapshot?.connected; state.hosts = snapshot?.hosts_stats || {}; const snapshotFrame = { type: 'snapshot', ...(snapshot || {}) }; beforeStoreFrame(snapshotFrame); store.applyFrame(snapshotFrame); applyLaneFrame({ type: 'snapshot', ...(snapshot || {}) }); historyReads.setConnected(laneConnection.connected); questionNotifications.frame(snapshot);
+    state.connected = !!snapshot?.connected; state.hosts = snapshot?.hosts_stats || {}; const snapshotFrame = { type: 'snapshot', ...(snapshot || {}) }; beforeStoreFrame(snapshotFrame); store.applyFrame(snapshotFrame); applyLaneFrame({ type: 'snapshot', ...(snapshot || {}) }); historyReads.setConnected(laneConnection.connected); questionNotifications.frame(snapshot, snapshotVersion);
     void questionNotifications.refreshIdentities();
-    if (typeof cc.notificationList === 'function') void cc.notificationList({ states: ['open'] }).then(reply => { if (Array.isArray(reply?.notifications)) questionNotifications.ingest(reply.notifications); }).catch(() => {});
+    if (typeof cc.notificationList === 'function') {
+      const startedAt = questionNotifications.readVersion();
+      void cc.notificationList({ states: ['open'] }).then(reply => {
+        const latest = cc.webConnectionState?.();
+        if (current && latest?.epoch !== current.epoch) return;
+        if (Array.isArray(reply?.notifications)) questionNotifications.ingest(reply.notifications, startedAt);
+      }).catch(() => {});
+    }
     if (snapshot?.connected && recoveryEpoch !== null && current?.epoch === recoveryEpoch) {
       const unresolved = Object.values(store.getState().optimisticSends || {}).filter(send => ['queued','dispatched','indeterminate'].includes(send.status));
       for (const id of new Set(unresolved.map(send => send.stream_id))) { const result = await cc.requestStreamEvents({ streamId:id, limit:1 }); if (!result?.ok) return; }
