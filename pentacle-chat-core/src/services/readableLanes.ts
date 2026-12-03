@@ -109,30 +109,21 @@ export function readableLaneWord(lane: WorkLane): string | null {
   return lane.parked ? null : daemonLaneWord(lane);
 }
 
-const laneLifecycleLabels = { active: 'Active', blocked: 'Blocked', paused: 'Paused', done: 'Done' };
-const laneLeadLabels = { working: 'Lead working', idle: 'Lead idle', offline: 'Lead offline', lost: 'No visible lead' };
+const laneLifecycleLabels = { active: 'In progress', blocked: 'Blocked', paused: 'Paused', done: 'Done' };
 
-/** The aggregate lane activity and the bound seat's health are independent. */
+/** Lifecycle follows stored state; activity and questions remain separate. */
 export function readableLaneRowStatus(lane: CurrentWorkLane, current = true, placedQuestion = false) {
-  const lifecycle = lane.parked ? 'Parked' : laneLifecycleLabels[lane.state] ?? null;
+  const lifecycle = lane.state === 'paused' && lane.parked ? 'Parked' : laneLifecycleLabels[lane.state] ?? null;
   const detail = lane.parked?.reason ?? (lane.state === 'blocked' ? lane.blocker : null);
-  if (!current) {
-    return { primary: 'Connection lost', lifecycle, detail, secondaryActivity: null, lead: null, questionRoute: false };
-  }
+  if (!current) return { primary: 'Connection lost', lifecycle, detail, secondaryActivity: null, lead: null, questionRoute: false };
   const word = daemonLaneWord(lane);
-  const activity = lane.activity === 'working' ? 'Working'
+  const activity = lane.activity === 'working' ? 'Working now'
     : lane.activity === 'waiting_on_you' ? 'Waiting on you'
     : word ? word[0].toUpperCase() + word.slice(1) : null;
-  const held = !!lane.parked || lane.state === 'paused';
-  const lead = lane.lead;
-  const health = lead && (lead.status === 'closed' || !lead.presence.online) ? 'offline'
-    : !lead?.qualifies ? 'lost' : lead.presence.working ? 'working' : 'idle';
   return {
-    primary: held ? lifecycle : activity ?? (lane.state === 'blocked' ? lifecycle : null),
-    lifecycle,
-    detail,
-    secondaryActivity: held && activity !== 'Blocked' ? activity : null,
-    lead: { health, label: laneLeadLabels[health] },
+    primary: lifecycle, lifecycle, detail,
+    secondaryActivity: activity && activity !== lifecycle ? activity : null,
+    lead: null,
     questionRoute: lane.activity === 'waiting_on_you' || placedQuestion
       || (lane.progress?.members ?? []).some(member => (member.open_questions?.count ?? 0) > 0),
   };
@@ -189,15 +180,36 @@ export function readableDeprecated(member: WorkLaneMember) {
   return member.status === 'deprecated' || member.terminal === 'deprecated';
 }
 
+const itemStageWords = new Map([
+  ['backlog', 'Backlog'],
+  ['ready_for_dev', 'Ready for dev'],
+  ['analysis', 'Analysis'],
+  ['in_progress', 'Ready'],
+  ['needs_qa', 'Needs QA'],
+  ['blocked', 'Blocked'],
+  ['completed', 'Done'],
+  ['done', 'Done'],
+  ['deprecated', 'Deprecated'],
+]);
+
+export function readableItemStage(member: WorkLaneMember | null | undefined): string | null {
+  if (member?.lead_seat) return 'In progress';
+  const status = member?.status || member?.terminal;
+  return status ? itemStageWords.get(status) ?? null : null;
+}
+
 /** Item kind, first match wins. It decides the mark, the goal-screen section and the row order. */
 export function readableItemKind(member: WorkLaneMember): ItemKind {
-  if (member.status === 'completed') return 'done';
   if ((member.open_questions?.count ?? 0) > 0) return 'needs';
+  if (member.lead_seat) {
+    if (member.external?.some(entry => entry.state === 'working') || member.seats?.some(s => s.activity === 'working')) return 'working';
+    return 'in_progress';
+  }
+  if (member.status === 'completed') return 'done';
   if (member.external?.some(entry => entry.state === 'working')) return 'working';
   if (member.seats?.some(s => s.activity === 'working')) return 'working';
-  if (member.status === 'in_progress' || member.status === 'needs_qa') return 'in_progress';
   if (member.status === 'blocked') return 'blocked';
-  if (member.status === 'ready_for_dev' || member.status === 'analysis') return 'next';
+  if (['ready_for_dev', 'analysis', 'in_progress', 'needs_qa'].includes(member.status ?? '')) return 'next';
   return 'later';
 }
 export const ITEM_KIND_ORDER: readonly ItemKind[] = ['needs', 'working', 'in_progress', 'blocked', 'next', 'later', 'done'];
@@ -267,12 +279,12 @@ export function readableTrouble(member: WorkLaneMember, now = Date.now()): strin
   if (active != null && member.estimate_first && active > member.estimate_first.p75)
     result.push(`${(active - member.estimate_first.median).toFixed(1)}h over estimate`);
   if ((member.worked?.qa_rounds ?? 0) >= 2) result.push(`${member.worked!.qa_rounds} review rounds`);
-  const labels: Record<string, string> = { analysis: 'Planning', in_progress: 'Building', needs_qa: 'In review' };
-  if (member.status && labels[member.status]) {
+  const { status } = member;
+  if (status === 'analysis' || status === 'in_progress' || status === 'needs_qa') {
     const times = (member.transitions ?? []).map(t => Date.parse(t.at)).filter(Number.isFinite);
     const newest = times.length ? Math.max(...times) : NaN;
     const days = Math.floor((now - newest) / 86400000);
-    if (days >= 2) result.push(`${labels[member.status]} ${days}d`);
+    if (days >= 2) result.push(`${readableItemStage(member)} ${days}d`);
   }
   return result;
 }

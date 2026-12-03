@@ -395,7 +395,7 @@ test('U3 L65: no-road detail preserves daemon order, record classes and the defa
   const questionMember = member('l65-question-spec', goals[2].goal_id, {
     open_questions: { count: 1, first_question_id: 'l65-question' },
   });
-  const looseMember = member('l65-no-goal-spec', null, { status: 'in_progress' });
+  const looseMember = member('l65-no-goal-spec', null, { status: 'in_progress', lead_seat: { stream_id: 'fixture:lead' } });
   const item = lane({
     lane_id: 'lane-l65', title: 'Synthetic L65', goals: goals.slice(0, 8), goals_total: 65,
     goal_road: null, goal_classes: `${sentClasses}w`, goal_counts: [63, 2, 0, 0], default_goal: defaultGoal,
@@ -584,7 +584,7 @@ test('member marks are accessible across mobile kinds and keep a separate questi
   const rows = [
     workingQuestion,
     needs,
-    member('mark-in-progress', 'goal-a', { status: 'in_progress' }),
+    member('mark-in-progress', 'goal-a', { status: 'in_progress', lead_seat: { stream_id: 'fixture:lead' } }),
     member('mark-blocked', 'goal-a', { status: 'blocked' }),
     member('mark-next', 'goal-a', { status: 'analysis' }),
     member('mark-later', 'goal-a', { status: 'backlog' }),
@@ -833,4 +833,63 @@ test('fresh spec mount hydrates stored answers and keeps Blocked on until reload
   control.destroy();
   questions.dispose();
   dom.window.close();
+});
+
+test('item rows and details agree across stored stages, lead presence, age and lane lifecycle', () => {
+  const now = Date.parse('2026-11-10T12:00:00Z');
+  const stages = [
+    ['backlog', 'Backlog'], ['ready_for_dev', 'Ready for dev'], ['analysis', 'Analysis'],
+    ['in_progress', 'Ready'], ['needs_qa', 'Needs QA'], ['blocked', 'Blocked'],
+    ['completed', 'Done'], ['deprecated', 'Deprecated'],
+  ];
+  const lanes = [
+    ['active', null], ['paused', null], ['blocked', null], ['paused', { reason: 'Later' }], ['done', null],
+  ];
+  for (const [state, parked] of lanes) {
+    for (const days of [0, 2]) {
+      for (const lead of [null, { stream_id: 'sample:lead' }]) {
+        const members = stages.map(([status]) => member(`spec-${status}`, 'goal-a', {
+          status, lead_seat: lead, transitions: [{ status, at: new Date(now - days * 86_400_000).toISOString() }],
+        }));
+        const item = lane({ state, parked, members });
+        const reads = readController({ getRead: () => ({ status: 'held', reply: heldReply(item.lane_id, item.goals, members) }) });
+        const input = { inventory: inventory([item]), reads, now };
+        const goalRoute = { level: 'goal', laneId: item.lane_id, goalId: 'goal-a' };
+        const keyPrefix = `goal:${item.lane_id}:goal-a`;
+        const sections = buildLanesViewModel({ ...input, route: goalRoute, expanded: new Set([`${keyPrefix}:done`, `${keyPrefix}:in_progress`]) }).sections;
+        for (const [status, word] of stages) {
+          const specId = `spec-${status}`;
+          const expected = lead ? 'In progress' : word;
+          const detail = buildLanesViewModel({ ...input, route: { ...goalRoute, level: 'spec', specId } });
+          const row = sections.flatMap(section => section.rows).find(row => row.member.spec_id === specId);
+          const context = `${state}${parked ? ' parked' : ''}, ${status}, lead=${!!lead}, age=${days}`;
+          assert.equal(detail.stage, expected, context);
+          if (status === 'deprecated') assert.equal(row, undefined, context);
+          else assert.equal(row?.stage, expected, context);
+        }
+      }
+    }
+  }
+});
+
+test('lane detail names stored lifecycle including Done', () => {
+  for (const [state, parked, label] of [['active', null, 'In progress'], ['paused', null, 'Paused'], ['blocked', null, 'Blocked'], ['paused', { reason: 'Later' }, 'Parked'], ['done', null, 'Done']]) {
+    const item = lane({ state, parked, lead: null });
+    const model = buildLanesViewModel({ inventory: inventory([item]), route: { level: 'lane', laneId: item.lane_id } });
+    assert.match(model.stateLine, new RegExp(`^${label}`));
+  }
+});
+
+test('item rows display their stage and the In progress section requires a lead', () => {
+  const rows = [member('ready-item', 'goal-a', { status: 'in_progress', lead_seat: null }), member('led-item', 'goal-a', { status: 'analysis', lead_seat: { stream_id: 'host:lead' } }), member('review-item', 'goal-a', { status: 'needs_qa', lead_seat: null })];
+  const item = lane({ members: rows, members_total: rows.length });
+  const reads = readController({ getRead: () => ({ status: 'held', reply: heldReply(item.lane_id, item.goals, rows) }) });
+  const { dom, root } = makeDom(); const control = mountLanesCard(root, { getState: () => ({ inventory: inventory([item]) }), reads });
+  control.openGoal(item.lane_id, 'goal-a', 'Synthetic goal');
+  const row = id => root.querySelector(`[data-spec-id="${id}"]`).closest('.next-lanes-member');
+  assert.match(row('ready-item').textContent, /Ready/); assert.match(row('review-item').textContent, /Needs QA/);
+  assert.equal(row('ready-item').closest('.next-lanes-section-in_progress'), null);
+  assert.ok(row('led-item').closest('.next-lanes-section-in_progress'));
+  assert.match(row('led-item').textContent, /In progress/);
+  control.destroy(); dom.window.close();
 });

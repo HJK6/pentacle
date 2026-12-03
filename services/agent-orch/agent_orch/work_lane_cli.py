@@ -37,19 +37,45 @@ def _finish(response: dict[str, Any]) -> int:
     return 0 if str(response.get("type") or "").endswith(".ok") else 1
 
 
+_LANE_WORDS = {"active": "In progress", "paused": "Paused", "blocked": "Blocked", "done": "Done"}
+
+_ITEM_STAGE_WORDS = {
+    "backlog": "Backlog",
+    "ready_for_dev": "Ready for dev",
+    "analysis": "Analysis",
+    "in_progress": "Ready",
+    "needs_qa": "Needs QA",
+    "blocked": "Blocked",
+    "completed": "Done",
+    "deprecated": "Deprecated",
+}
+
+
+def _lane_word(state: str | None, parked: bool = False) -> str:
+    if state == "paused" and parked:
+        return "Parked"
+    return _LANE_WORDS.get(state, state) if state else "-"
+
+
+def _item_stage(member: dict[str, Any]) -> str:
+    if member.get("lead_seat"):
+        return "In progress"
+    status = member.get("status") or member.get("terminal")
+    return _ITEM_STAGE_WORDS.get(status, status) if status else "-"
+
+
 def _lane_line(lane: dict[str, Any]) -> str:
-    lead = lane.get("lead") or {}
-    chat = lane.get("visible_chat") or {}
-    presence = (lead.get("presence") or {})
-    lead_text = (f"{lead.get('stream_id')}{'' if lead.get('qualifies') else ' (not qualifying)'}"
-                 f"{' online' if presence.get('online') else ''}") if lead else "-"
     state = lane.get("state")
-    if lane.get("blocker"):
-        state = f"{state}: {lane['blocker']}"
-    if lane.get("parked"):
-        state = f"PARKED since {lane['parked']['at']}: {lane['parked']['reason']}"
-    return (f"{lane.get('lane_id')}  v{lane.get('version')}  [{state}]  {lane.get('owner_kind')}  "
-            f"{lane.get('title')}\n    lead {lead_text}  chat {chat.get('stream_id')} ({chat.get('available')})")
+    parked = lane.get("parked") if state == "paused" else None
+    word = _lane_word(state, bool(parked))
+    if parked:
+        word = f"{word} since {parked.get('at')}: {parked.get('reason')}"
+    elif state == "blocked" and lane.get("blocker"):
+        word = f"{word}: {lane['blocker']}"
+    lead = (lane.get("lead") or {}).get("stream_id") or "-"
+    chat = lane.get("visible_chat") or {}
+    return (f"{lane.get('lane_id')}  v{lane.get('version')}  [{word}]  {lane.get('owner_kind')}  "
+            f"{lane.get('title')}\n    lead {lead}  chat {chat.get('stream_id')} ({chat.get('available')})")
 
 
 def _print_members(members):
@@ -57,7 +83,7 @@ def _print_members(members):
         ac = (f"{member['ac_checked']}/{member['ac_total']}" if member.get("ac_total") is not None else "unknown")
         estimate = member.get("estimate")
         hours = f"{estimate['p25']}–{estimate['p75']}h (median {estimate['median']})" if estimate else "unknown"
-        print(f"    {member['spec_id']}  {member.get('status')}  AC {ac}  estimate {hours}  "
+        print(f"    {member['spec_id']}  {_item_stage(member)}  AC {ac}  estimate {hours}  "
               f"[{(member.get('observation') or {}).get('quality', 'unknown')}]")
         from _shared.checkpoint_policy import FIELDS
         for field in FIELDS:
@@ -212,8 +238,11 @@ def cmd_show(args: argparse.Namespace) -> int:
     lane = response.get("projection") or {}
     stored = response.get("lane") or {}
     print(_lane_line(lane) if lane else stored.get("lane_id"))
-    print(f"    stored {stored.get('work_state')} ({stored.get('work_state_reason')})  "
-          f"owner_kind={stored.get('owner_kind')}  version={stored.get('version')}")
+    stored_word = _lane_word(stored.get("work_state"), bool(stored.get("parked_at")))
+    reason = stored.get("work_state_reason")
+    if reason and reason not in {"lead_lost", "lead_lost_unreconciled", "recovering"}:
+        stored_word = f"{stored_word} ({reason})"
+    print(f"    stored {stored_word}  owner_kind={stored.get('owner_kind')}  version={stored.get('version')}")
     print(f"    icon: {lane.get('icon') or '-'}")
     for key in ("visibility_counts", "selected_goal", "goal_classes", "goal_counts", "progress_at", "state_at",
                 "goals", "default_goal", "recent"):
@@ -222,8 +251,10 @@ def cmd_show(args: argparse.Namespace) -> int:
     _print_members(response.get("members", lane.get("members", [])))
     for event in response.get("events") or []:
         update = f"  -> {event.get('update_kind')} {event.get('update_id')}" if event.get("update_kind") else ""
+        prior = _lane_word(event.get("prior_state"))
+        following = _lane_word(event.get("next_state"))
         print(f"    {event.get('created_at')}  {event.get('operation')}  "
-              f"{event.get('prior_state')}->{event.get('next_state')}  {event.get('event_id')}{update}")
+              f"{prior}->{following}  {event.get('event_id')}{update}")
     return 0
 
 

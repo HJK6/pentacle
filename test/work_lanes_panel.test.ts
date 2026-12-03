@@ -19,18 +19,18 @@ function mount(html: string) {
   return dom.window.document;
 }
 
-test('both web rows display daemon activity, lifecycle, lead health and question availability independently', () => {
+test('both web rows display lifecycle, activity and question availability independently', () => {
   const source = fixture.inventory_frame.lanes.find(lane => lane.lane_id === 'wl-active-0002')!;
   const closedLead = { ...source.lead!, status: 'closed' as const, presence: { ...source.lead!.presence, online: false } };
   const question = { spec_id: 'spec_fixture__lane_activity', open_questions: { count: 1, first_question_id: 'fixture-question' } };
   const cases = [
-    { patch: { activity: 'working', lead: closedLead, members: [question] }, words: ['Working', 'Lead offline'], route: true },
-    { patch: { activity: 'waiting_on_you', lead: closedLead }, words: ['Waiting on you', 'Lead offline'], route: true },
-    { patch: { activity: 'waiting_on_you', lead: closedLead, state: 'blocked', blocker: 'Review window' }, words: ['Waiting on you', 'Blocked', 'Review window', 'Lead offline'], route: true },
-    { patch: { activity: 'working', lead: closedLead, state: 'paused', parked: { at: '2026-10-07', reason: 'Hold fixture' } }, words: ['Parked', 'Working', 'Hold fixture', 'Lead offline'], route: false, hold: true },
-    { patch: { activity: 'waiting_on_you', state: 'paused', lead: null }, words: ['Paused', 'Waiting on you', 'No visible lead'], route: true, hold: true },
-    { patch: { activity: 'waiting_on_dot', external: { label: 'Review relay', working: 0, queued: 1, review: 0, verified_at: '2026-10-07T19:01:00Z' }, lead: null }, words: ['Waiting on Review relay', 'No visible lead'], route: false },
-    { patch: { activity: 'future-state', lead: { ...source.lead, qualifies: false } }, words: ['No visible lead'], route: false },
+    { patch: { activity: 'working', lead: closedLead, members: [question] }, words: ['In progress', 'Working now'], route: true },
+    { patch: { activity: 'waiting_on_you', lead: closedLead }, words: ['In progress', 'Waiting on you'], route: true },
+    { patch: { activity: 'waiting_on_you', lead: closedLead, state: 'blocked', blocker: 'Review window' }, words: ['Blocked', 'Waiting on you', 'Review window'], route: true },
+    { patch: { activity: 'working', lead: closedLead, state: 'paused', parked: { at: '2026-10-07', reason: 'Hold fixture' } }, words: ['Parked', 'Working now', 'Hold fixture'], route: false, hold: true },
+    { patch: { activity: 'waiting_on_you', state: 'paused', lead: null }, words: ['Paused', 'Waiting on you'], route: true, hold: true },
+    { patch: { activity: 'waiting_on_dot', external: { label: 'Review relay', working: 0, queued: 1, review: 0, verified_at: '2026-10-07T19:01:00Z' }, lead: null }, words: ['In progress', 'Waiting on Review relay'], route: false },
+    { patch: { activity: 'future-state', lead: { ...source.lead, qualifies: false } }, words: ['In progress'], route: false },
   ];
   for (const entry of cases) {
     const single = applyWorkLanesFrame(emptyWorkLanesInventory(), {
@@ -46,6 +46,7 @@ test('both web rows display daemon activity, lifecycle, lead health and question
     for (const row of [classic.querySelector('.lane-row')!, nextRow]) {
       const text = row.textContent!.toLowerCase();
       for (const word of entry.words) assert(text.includes(word.toLowerCase()), word);
+      assert.doesNotMatch(text, /lead offline|lead working|lead idle|no visible lead/);
       if (entry.hold) assert(text.indexOf(entry.words[0].toLowerCase()) < text.indexOf(entry.words[1].toLowerCase()));
     }
     const link = classic.querySelector('.lane-question-link');
@@ -107,12 +108,12 @@ test('panel lists lanes in server order under "Lanes (N)" with state badges', ()
   const rows = [...doc.querySelectorAll<HTMLElement>('.lane-row')];
   assert.deepEqual(rows.map((r) => r.dataset.laneId), fixture.expected.order);
   assert.deepEqual(rows.map((r) => r.querySelector('.lane-state')!.textContent),
-    ['BLOCKED', 'ACTIVE', 'ACTIVE', 'PAUSED']);
+    ['Blocked', 'In progress', 'In progress', 'Paused']);
   assert.deepEqual(rows.map((r) => r.dataset.laneState), ['blocked', 'active', 'active', 'paused']);
   assert.equal(doc.querySelector('[data-lane-state="done"]'), null);
 });
 
-test('blocked lane shows its blocker; stale ETA marker and owner glyph are present', () => {
+test('blocked lane shows its blocker and stale ETA marker without owner glyph', () => {
   const doc = mount(renderWorkLanesPanelHtml(inventory, helpers));
   const row = (id: string) => doc.querySelector<HTMLElement>(`.lane-row[data-lane-id="${id}"]`)!;
   assert.match(row('wl-blocked-0001').querySelector('.lane-blocker')!.textContent!, /Waiting for operator deploy window/);
@@ -124,17 +125,12 @@ test('blocked lane shows its blocker; stale ETA marker and owner glyph are prese
   }
   assert.match(row('wl-active-0002').querySelector('.lane-eta')!.textContent!, /^~\d+(m|h)$/);
   assert.equal(row('wl-paused-0003').dataset.ownerKind, 'operator');
-  assert.ok(row('wl-paused-0003').querySelector('.lane-owner.is-operator'));
-  assert.ok(row('wl-blocked-0001').querySelector('.lane-owner.is-fd'));
+  assert.equal(doc.querySelector('.lane-owner'), null);
 });
 
-test('presence dot reflects the lead: working, idle, offline, and none when the lead is gone', () => {
+test('lane rows do not expose lead-health dots', () => {
   const doc = mount(renderWorkLanesPanelHtml(inventory, helpers));
-  const dot = (id: string) => doc.querySelector(`.lane-row[data-lane-id="${id}"] .lane-presence`)!;
-  assert.ok(dot('wl-active-0002').classList.contains('is-working'));
-  assert.ok(dot('wl-blocked-0001').classList.contains('is-idle'));
-  assert.ok(dot('wl-paused-0003').classList.contains('is-offline'));
-  assert.ok(dot('wl-paused-0004').classList.contains('is-lost'));
+  assert.equal(doc.querySelector('.lane-presence'), null);
 });
 
 test('each row carries the exact tap target for its visible_chat.available', () => {
@@ -179,9 +175,37 @@ test('empty inventory renders nothing; truncated inventory says so', () => {
   assert.match(doc.querySelector('.lanes-truncated')!.textContent!, /Showing 4 of 70/);
 });
 
-test('parked pause displays PARKED and retains paused state', () => {
+test('parked pause displays Parked and retains paused state', () => {
   const parked = applyWorkLanesFrame(emptyWorkLanesInventory(), fixture.parked_v1.inventory_frame);
   const doc = mount(renderWorkLanesPanelHtml(parked, helpers));
-  assert.equal(doc.querySelector('.lane-state')!.textContent, 'PARKED');
+  assert.equal(doc.querySelector('.lane-state')!.textContent, 'Parked');
   assert.equal(doc.querySelector<HTMLElement>('.lane-row')!.dataset.laneState, 'paused');
+});
+
+test('foundation lane states render on both row surfaces without lead health or owner marks', () => {
+  const source = fixture.inventory_frame.lanes.find(lane => lane.lane_id === 'wl-active-0002')!;
+  for (const [state, parked, expected] of [
+    ['active', null, 'In progress'], ['paused', null, 'Paused'],
+    ['blocked', null, 'Blocked'], ['paused', { at: '2026-10-07', reason: 'Later' }, 'Parked'],
+  ] as const) {
+    const single = applyWorkLanesFrame(emptyWorkLanesInventory(), { ...fixture.inventory_frame, lanes: [{ ...source, state, parked, lead: null, state_reason: 'lead_lost', activity: 'waiting_on_you' }] });
+    const classic = mount(renderWorkLanesPanelHtml(single, helpers));
+    const dom = new JSDOM('<div id="next"></div>'); const next = dom.window.document.getElementById('next')!;
+    const control = mountLanesCard(next, { getState: () => ({ inventory: single }) });
+    next.querySelector<HTMLButtonElement>('.next-lanes-parked-toggle')?.click();
+    for (const row of [classic.querySelector('.lane-row')!, next.querySelector('.next-lanes-row-open')!]) {
+      assert.match(row.textContent!, new RegExp(expected, 'i'));
+      assert.match(row.textContent!, /Waiting on you/i);
+      assert.doesNotMatch(row.textContent!, /lead lost|lead offline|lead idle|lead working|no visible lead/i);
+      assert.equal(row.querySelector('.lane-owner, .lane-presence'), null);
+    }
+    control.destroy(); dom.window.close(); classic.defaultView?.close();
+  }
+});
+
+test('Done has a lifecycle word but never enters the open board', () => {
+  const source = fixture.inventory_frame.lanes.find(lane => lane.lane_id === 'wl-active-0002')!;
+  assert.equal(readableLaneRowStatus({ ...source, state: 'done' } as any).lifecycle, 'Done');
+  const frame = applyWorkLanesFrame(emptyWorkLanesInventory(), { ...fixture.inventory_frame, lanes: [{ ...source, state: 'done' }] });
+  assert.equal(frame.lanes.length, 0);
 });

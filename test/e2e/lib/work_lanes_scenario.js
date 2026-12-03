@@ -110,8 +110,9 @@ async function webWorkLanes(ctx) {
       id: el.dataset.laneId, state: el.dataset.laneState, action: el.dataset.tapAction,
       stale: !!el.querySelector('.lane-eta.is-stale'), badge: el.querySelector('.lane-state').textContent }))`);
     report.ok('the Lanes panel lists lanes in the daemon order', JSON.stringify(rows.map((r) => r.id)) === JSON.stringify(fixtureContract.expected.order), { rows });
-    report.ok('only ACTIVE/PAUSED/BLOCKED badges are shown and no done lane appears',
-      rows.every((r) => ['ACTIVE', 'PAUSED', 'BLOCKED'].includes(r.badge)), { rows });
+    const openBadges = { active: 'In progress', paused: 'Paused', blocked: 'Blocked' };
+    report.ok('lane badges match stored open states and no done lane appears',
+      rows.every(({ state, badge }) => openBadges[state] === badge), { rows });
     report.ok('stale ETAs read "ETA stale" for exactly the daemon-flagged lanes',
       rows.every((r) => r.stale === fixtureContract.expected.eta_stale[r.id]), { rows });
     const labelFirst = await session.eval(`(() => { const list = document.getElementById('session-list');
