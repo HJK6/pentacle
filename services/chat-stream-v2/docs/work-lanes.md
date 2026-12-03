@@ -701,7 +701,7 @@ Spec: lane tracking minimal (D1–D2).
 Each projected member (inventory, list and `show --members`) adds:
 
 - `seats` (≤ 8, ordered lead, nexus, planner, worker, qa, other, then by stream), each `{stream_id, role, host, visibility, parent_stream_id, activity: working|idle|offline|unknown, last_activity}`, and `seats_total`. Only open seats whose effective assignment (above) is the member spec attribute; inherited or attached tags never attribute a seat (`store_specs.effective_assignment`).
-- `open_questions {count, first_question_id}`, from open operator cards whose `spec_id` matches; `first_question_id` is the oldest. Counts may lag by one refresh pass.
+- `open_questions {count, first_question_id}` counts matching open operator cards that are due for an answer. The oldest due question supplies `first_question_id`. When every question for an item is snoozed, the count is zero and the ID is null. The underlying question snapshot still includes the item while any question for it is open. Counts may lag by one refresh pass.
 
 `prompt ask` without a `spec_id` defaults it to the asker's effective assignment; an explicit `spec_id` wins. Activity is an observation, never progress, intent or a pause: idle does not mean paused or waiting on the operator. `last_activity` is excluded from the frame signature. A client of an older daemon reads the fields as empty/zero.
 
