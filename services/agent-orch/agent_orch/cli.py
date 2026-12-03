@@ -54,6 +54,7 @@ from .wsclient import (
     voice_answer_once,
     prompt_ask_once,
     prompt_cancel_once,
+    prompt_snooze_once,
     prompt_list_once,
     prompt_status_once,
     reconcile_status_once,
@@ -3007,6 +3008,26 @@ def prompt_cancel(args: argparse.Namespace) -> int:
         response["question_id"] = args.question_id
         print(json.dumps(response, separators=(",", ":")))
         print(f"agent-orch prompt cancel: {message}", file=sys.stderr)
+        return exit_code
+
+
+def prompt_snooze(args: argparse.Namespace) -> int:
+    if args.until is not None and len(args.until) != 1:
+        print("agent-orch prompt snooze: provide --until once", file=sys.stderr)
+        return 2
+    payload = {"type": "prompt.snooze", "question_id": args.question_id,
+               "until": None if args.clear else args.until[0]}
+    try:
+        response = asyncio.run(prompt_snooze_once(load_config(), payload, timeout=args.timeout))
+        print(json.dumps(response, separators=(",", ":")))
+        return 0 if response.get("type") == "prompt.snooze.ok" else 1
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        response, exit_code, message = _direct_rpc_transport_error("prompt", None, exc)
+        response["question_id"] = args.question_id
+        print(json.dumps(response, separators=(",", ":")))
+        print(f"agent-orch prompt snooze: {message}", file=sys.stderr)
         return exit_code
 
 
@@ -6634,6 +6655,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prompt_cancel_parser.add_argument("--timeout", type=float, default=30.0)
     prompt_cancel_parser.set_defaults(func=prompt_cancel)
+
+    prompt_snooze_parser = prompt_sub.add_parser("snooze", allow_abbrev=False)
+    prompt_snooze_parser.add_argument("question_id")
+    snooze_time = prompt_snooze_parser.add_mutually_exclusive_group(required=True)
+    snooze_time.add_argument("--until", action="append", help="Future UTC timestamp")
+    snooze_time.add_argument("--clear", action="store_true", help="Bring the question back now")
+    prompt_snooze_parser.add_argument("--timeout", type=float, default=30.0)
+    prompt_snooze_parser.set_defaults(func=prompt_snooze)
 
     prompt_list_parser = prompt_sub.add_parser("list")
     prompt_list_parser.add_argument("--from", dest="from_stream_id")

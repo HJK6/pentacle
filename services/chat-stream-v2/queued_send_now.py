@@ -302,11 +302,13 @@ class QueuedSendNow:
         if (operation or {}).get("state") == "indeterminate":
             return {"type": "send.interrupt.error", "request_id": msg.get("request_id"),
                 "error_code": "queued_send_now_indeterminate", "error": "Send now is awaiting native confirmation"}
-        return {"type": "send.interrupt.ok", "request_id": msg.get("request_id"),
-                "interrupted": False, "landed": False,
-                "confirm": "coalesced" if reason else "interrupt_unconfirmed",
-                "coalesced": bool(reason), "queued_now_state": (operation or {}).get("state", reason),
-                "queued_now_route": (operation or {}).get("route")}
+        reply = {"type": "send.interrupt.ok", "request_id": msg.get("request_id"), "landed": False,
+                 "confirm": "coalesced" if reason else "interrupt_unconfirmed",
+                 "coalesced": bool(reason), "queued_now_state": (operation or {}).get("state", reason),
+                 "queued_now_route": (operation or {}).get("route")}
+        if reply["queued_now_route"] != "claude-native":
+            reply["interrupted"] = False
+        return reply
 
     @staticmethod
     def operation_key(sid, generation, request):
