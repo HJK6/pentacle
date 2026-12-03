@@ -366,15 +366,19 @@ def page_lane_detail(shown: dict, projected: dict, *, members_limit=32,
         goal_counts = visibility_counts(members, sessions_by_stream, questions_by_spec,
                                        source_available=shown.get("_work_index", {}).get("available", False),
                                        packets=(shown.get("_projection_row", {}).get("_external_packets") or {}).get("packets", []))
-        selected = next(goal for goal in projected["goals"] if goal["goal_id"] == goal_filter)
+        selected = next(goal for goal in projected["goals"] if goal["goal_id"] == goal_filter).copy()
+        parked_at = selected.pop("parked_at", None)
         from _shared.work_goals import goal_id
         record = next((r for identity, r in (shown.get("_projection_row", {}).get("_goals") or {}).items()
                        if goal_id(identity) == goal_filter), {})
-        detail = record.get("facts", {}).get("_detail") or {}
+        facts = record.get("facts", {})
+        detail = facts.get("_detail") or {}
+        if parked_at is not None:
+            selected["parked"] = {"at": parked_at, "reason": facts["parked_reason"]}
         projection["selected_goal"] = {**selected, "visibility_counts": goal_counts, **detail,
                                        "summary_line": detail.get("summary_line"),
                                        "recent": progress_trail(trail_events, {member["spec_id"] for member in members}),
-                                       "source": {"epic_id": record.get("facts", {}).get("epic_id"),
+                                       "source": {"epic_id": facts.get("epic_id"),
                                                   "revision": record.get("source_hash")}}
     lane = {key: value for key, value in shown["lane"].items()
             if not key.startswith("_") and key not in {"members", "members_json", "hue_open_order"}}
@@ -614,7 +618,10 @@ class WorkLanesInventory:
                     # Complete, settle and reopen lanes from their goals before the
                     # episode alerts and the frame are built from the new state.
                     await self.store.reconcile_lane_lifecycle()
-                    await self.store.reconcile_work_lane_episodes(self.episode_sink)
+                    questions = await self.questions_by_spec()
+                    await self.store.reconcile_work_lane_episodes(
+                        self.episode_sink, question_specs=None if questions is None else frozenset(questions),
+                    )
                     reconciled = True
                 except Exception:
                     # The next inventory observation retries rather than skipping as unchanged.
@@ -723,7 +730,7 @@ class WorkLanesInventory:
             return None
         try:
             return await self.open_questions()
-        except Exception:  # noqa: BLE001 - question attribution is display-only
+        except Exception:  # noqa: BLE001 - an unavailable question source yields unknown
             log.exception("work lanes question attribution unavailable")
             return None
 

@@ -5509,7 +5509,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             from work_item_tracking import check_input
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                check_input(conn, tell_id, *tracking_target, external_config=getattr(self, "external_work_config", None))
+                check_input(conn, tell_id, *tracking_target,
+                            external_config=getattr(self, "external_work_config", None),
+                            question_specs=self._tracking_question_specs)
                 return _op(conn)
 
         row_id = await self.submit(prepare_tracking if tracking_target is not None else _op)

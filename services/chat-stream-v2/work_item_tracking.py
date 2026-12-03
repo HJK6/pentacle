@@ -21,6 +21,7 @@ from work_unattended import unattended_work_conn
 REPEAT_SECONDS = 3600
 GRACE_SECONDS = 600
 GRACE_CONDITIONS = {"unattended", "seats_on_stopped_item"}
+ROW_CONDITIONS = {"seats_on_stopped_item", "no_progress", "blocked_idle"}
 RETIRED_LANE_CODES = {"lane_stale", "lane_lead_lost"}
 KIND = "work_item_tracking"
 EXPIRY = "2026-11-23T19:00:00+00:00"
@@ -138,7 +139,7 @@ def timing(name, default):
     return value
 
 
-def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id):
+def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs):
     state = _state_conn(conn)
     seats = defaultdict(list)
     try:
@@ -161,7 +162,8 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id):
                                 if packet["spec_id"] in members)
         else:
             packet_unknown.update(members)
-    stale_before = epoch(stamp) - stale_interval_h() * 3600
+    stale_h = stale_interval_h()
+    stale_before = epoch(stamp) - stale_h * 3600
     select = " WHERE spec_id=?" if spec_id else ""
     rows = conn.execute("SELECT spec_id,record_json FROM v2_work_item_observations" + select,
                         (spec_id,) if spec_id else ())
@@ -170,8 +172,20 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id):
         member = record["member"]
         conditions = uncertain[identity]
         if not state["available"] or member.get("observation", {}).get("quality") != "fresh":
-            conditions.update({"seats_on_stopped_item", "no_progress"})
+            conditions.update(ROW_CONDITIONS)
             continue
+        clock = record.get("progress_at") or member.get("checkpoint_first_observed_at")
+        if member.get("status") == "blocked":
+            if question_specs is None or not clock:
+                conditions.add("blocked_idle")
+            elif identity not in question_specs and epoch(clock) < stale_before:
+                causes[identity]["blocked_idle"] = cause(
+                    "blocked_idle", "progress_checkpoint", identity, at=clock,
+                    action=(f"Blocked with no update for over {str(stale_h).removesuffix('.0')} hours. "
+                            "Do one: clear the blocker and move the item to its real status; "
+                            "if it needs the operator, ask him with a card for this item; "
+                            "record today's state in the item's Status line; or, if the operator "
+                            "has set it aside, move it to backlog with the reason."))
         working = member.get("status") in WORKING_STATUSES
         attending = sorted(seats.get(identity, ()))
         if not working and not seat_known:
@@ -185,7 +199,6 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id):
             causes[identity]["seats_on_stopped_item"] = stopped
         # Either arm can prove no progress independently of the other.
         if (working and attending) or identity in packet_items:
-            clock = record.get("progress_at") or member.get("checkpoint_first_observed_at")
             if not clock:
                 conditions.add("no_progress")
             elif epoch(clock) < stale_before:
@@ -226,7 +239,7 @@ def cause(condition, kind, ident, *, at=None, actor=None, generation=None, role=
                 gate_outcome=outcome or "legacy/unknown", gate_reason=reason, action=action)
 
 
-def collect(conn, lanes, stamp, *, spec_id=None):
+def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None):
     causes = defaultdict(dict)
     uncertain = defaultdict(set)
     for lane in sorted(lanes, key=lambda lane: lane["lane_id"]):
@@ -269,7 +282,7 @@ def collect(conn, lanes, stamp, *, spec_id=None):
             role=evidence.get("seat_role"), generation=evidence.get("generation"),
             gate=evidence.get("gate"), outcome=evidence.get("cause"),
             action="Put a lead on the item or move it out of in progress.")
-    item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id)
+    item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, question_specs)
     debts = defaultdict(list)
     for debt in owed_dispositions_conn(conn, spec_id=spec_id)["items"]:
         debts[debt["spec_id"]].append(debt)
@@ -301,8 +314,8 @@ def delivery_changed(cause, prior):
     return occurrence is not None and occurrence != previous.get("cause_occurrence")
 
 
-def reconcile(conn, lanes, stamp, repeat_seconds=None):
-    observed, uncertain, available = collect(conn, lanes, stamp)
+def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None):
+    observed, uncertain, available = collect(conn, lanes, stamp, question_specs=question_specs)
     apply_grace(conn, observed, uncertain, available, stamp, persist=True)
     if repeat_seconds is None:
         repeat_seconds = timing("WORK_ALERT_REPEAT_S", REPEAT_SECONDS)
@@ -318,10 +331,10 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None):
         fresh = observed.get(spec, {})
         previous = json.loads(state["causes"]) if state else {}
         if any(key in previous and key not in fresh for key in
-               ("unattended", "seats_on_stopped_item", "no_progress")) and not conn.execute(
+               ROW_CONDITIONS | {"unattended"}) and not conn.execute(
                 "SELECT 1 FROM v2_work_item_observations WHERE spec_id=? "
                 "AND json_extract(record_json,'$.member.observation.quality')='fresh'", (spec,)).fetchone():
-            uncertain[spec].update(("unattended", "seats_on_stopped_item", "no_progress"))
+            uncertain[spec].update(ROW_CONDITIONS | {"unattended"})
         current = {key: value for key, value in previous.items()
                    if not available or key in uncertain.get(spec, ())}
         for key, value in fresh.items():
@@ -336,11 +349,11 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None):
         verified = bool(fresh)
         changed_after_input = False
         if notice and not notice["delivered_at"] and not notice["terminal_at"]:
+            sent = {c["condition"]: c for c in json.loads(notice["metadata"])["tracking_causes"]}
             attempted = conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice["tell_id"],)).fetchone()
             if attempted:
                 # This row has its own evidence-only recovery. A newly verified
                 # cause may need a new message while the old proof is pending.
-                sent = {c["condition"]: c for c in json.loads(notice["metadata"])["tracking_causes"]}
                 changed_after_input = any(delivery_changed(current[key], sent) for key in fresh)
                 if current and not changed_after_input:
                     # Evidence-only recovery keeps its notice, while fresh cause clears still commit.
@@ -348,7 +361,7 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None):
                         conn.execute("UPDATE v2_item_tracking SET causes=?,verified=? WHERE spec_id=?",
                                      (json.dumps(current, sort_keys=True), verified, spec))
                     continue
-            elif current == previous:
+            elif current == previous and ("blocked_idle" in sent) == ("blocked_idle" in fresh):
                 if bool(state["verified"]) != verified:
                     conn.execute("UPDATE v2_item_tracking SET verified=? WHERE spec_id=?", (verified, spec))
                 continue
@@ -382,7 +395,8 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None):
         seq = state["sequence"] + 1
         occurrence = state["occurrence"]
         nid = "tracking:" + hashlib.sha256(json.dumps([spec, occurrence, seq]).encode()).hexdigest()
-        events = [current[k] for k in sorted(current)]
+        # Keep the uncertain cause in the occurrence, but do not send it with a verified cause.
+        events = [current[k] for k in sorted(current) if k != "blocked_idle" or k in fresh]
         responsible = owners.get(spec) or [c["actor"] for c in events if c["condition"] in {"owed","unattended"}
                                            and c["actor"] != "unknown" and c["gate"] != "commission"]
         owner = ", ".join(dict.fromkeys(responsible[:3])) if responsible else "unknown; verify the assignment"
@@ -396,7 +410,7 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None):
         conn.execute("UPDATE v2_item_tracking SET sequence=?,notice_id=? WHERE spec_id=?", (seq, nid, spec))
 
 
-def check_input(conn, notice_id, target, generation, external_config=None):
+def check_input(conn, notice_id, target, generation, external_config=None, *, question_specs=None):
     """Fence the first possible paste against the current source and bound generation."""
     from store_work_index import effective_membership_conn
     from store_work_lanes import _activity_packets_conn, enrich_latest_reports_conn, _now
@@ -409,6 +423,9 @@ def check_input(conn, notice_id, target, generation, external_config=None):
         raise VerbError("tracking_changed", "tracking incident or current front desk changed")
     meta = json.loads(row[0])
     spec = meta["spec_id"]
+    expected = {c["condition"]: c for c in meta["tracking_causes"]}
+    if "blocked_idle" in expected and (question_specs is None or spec in question_specs):
+        raise VerbError("tracking_changed", "await a current blocked-item question observation")
     snapshot = effective_membership_conn(conn, spec_ids=[spec])
     member = snapshot["members"].get(spec)
     lanes = []
@@ -420,13 +437,13 @@ def check_input(conn, notice_id, target, generation, external_config=None):
                 lanes.append(dict(lane, _members=[member], _work_index_available=snapshot["state"]["available"],
                                   _external_packets=external, _activity_external_known=external_known))
     stamp = _now()
-    causes, unknown, available = collect(conn, lanes, stamp, spec_id=spec)
+    causes, unknown, available = collect(conn, lanes, stamp, spec_id=spec, question_specs=question_specs)
     apply_grace(conn, causes, unknown, available, stamp, spec_id=spec)
     fresh = causes.get(spec, {})
-    expected = {c["condition"]:c for c in meta["tracking_causes"]}
     current = json.loads(row[1])
-    # Historical causes held across a partial read never authorize a paste.
-    if (not fresh or any(k not in expected or revision(c) != revision(expected[k]) for k, c in fresh.items())
+    # A mixed notice cannot carry a blocked cause that this check cannot verify.
+    if ("blocked_idle" in expected and "blocked_idle" not in fresh
+            or not fresh or any(k not in expected or revision(c) != revision(expected[k]) for k, c in fresh.items())
             or any(k not in current or delivery_changed(current[k], expected)
                    or (k not in fresh and available and k not in unknown.get(spec, ())) for k in expected)):
         raise VerbError("tracking_changed", "await a current tracking observation")
