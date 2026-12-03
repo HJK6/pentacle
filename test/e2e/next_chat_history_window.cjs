@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('fs'), path = require('path'), assert = require('assert/strict');
+const { headlessChromeArgs } = require('./lib/chrome_launch.cjs');
 const root = path.resolve(process.env.PRODUCT_ROOT || path.join(__dirname,'../..'));
 const out = path.resolve(process.argv[2] || require('os').tmpdir());
 const {chromium} = require(path.join(root,'node_modules/playwright'));
@@ -41,7 +42,7 @@ async function run(){
       raceTimer=setInterval(()=>{if (daemon.requests.some(r=>r.type==='request_stream_events'&&r.stream_id===targetId&&r.limit===48)) { clearInterval(raceTimer); daemon.appendTarget('Live arrival during final page'); }},5);
     }
     host=await require(path.join(root,'server')).main(['--profile',daemon.configFile,'--bind','127.0.0.1','--port','0']);
-    browser=await chromium.launch({ ...(process.env.PENTACLE_TEST_BROWSER ? {executablePath:process.env.PENTACLE_TEST_BROWSER} : {channel:'chrome'}), args:['--no-sandbox','--use-mock-keychain'] });
+    browser=await chromium.launch({ ...(process.env.PENTACLE_TEST_BROWSER ? {executablePath:process.env.PENTACLE_TEST_BROWSER} : {channel:'chrome'}), args:headlessChromeArgs(['--no-sandbox'],{playwright:true}) });
     const width=Number(process.env.HISTORY_TEST_WIDTH || 1440);
     const page=await browser.newPage({viewport:{width,height:width===390?844:900},hasTouch:width===390});
     await page.goto(host.url);

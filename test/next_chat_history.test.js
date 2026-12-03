@@ -291,3 +291,17 @@ test('automatic paging requests one filtered page and stops on failure without e
   assert.deepEqual(expanded, []);
   history.setConnected(false); assert.equal(history.canFill('a'), false);
 });
+
+test('a pending automatic page cannot continue after the reader switches chats', async () => {
+  let release;
+  const calls=[], expanded=[];
+  const events=[{daemon_seq:100}];
+  const store={getState:()=>({eventBucketsByStream:{a:{events}}}),setFocusedChatStreams(){},setHistoryExpanded:id=>expanded.push(id),
+    selectSessionDetail:()=>({transcriptItems:[{id:'held'}],remainingCount:0})};
+  const history=createChatHistory({store,onChange(){},cc:{requestStreamEvents:async args=>{calls.push(args);return args.beforeDaemonSeq
+    ? new Promise(resolve=>{release=()=>resolve({ok:true,received:64,nextBeforeDaemonSeq:36});})
+    : {ok:true,received:64,nextBeforeDaemonSeq:100};}}});
+  history.setConnected(true); history.focus(['a']); await flush();
+  const pending=history.loadOlderPage('a'); await flush(); history.focus([]); release(); await pending;
+  assert.equal(calls.length,2); assert.deepEqual(expanded,[]); assert.equal(history.loadingOlder('a'),false);
+});
