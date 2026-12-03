@@ -1048,3 +1048,57 @@ def test_prompt_and_notification_resolution_derive_server_provenance(tmp_path: P
             await notify.stop()
 
     _run(go())
+
+
+def test_web_question_note_and_skip_contract(tmp_path: Path) -> None:
+    """Web payloads survive storage and delivery to the asking seat."""
+    async def scenario() -> None:
+        from notification_answer_fixture import fixture
+        async with fixture(tmp_path) as (notify, queue, comms, provider, sessions, store):
+            for index, note in enumerate(("one line", "line one\nline two")):
+                question = await _seed_live_shaped_question(notify, allow_custom=True, question_id=f"q-web-note-{index}")
+                result = await notify.notification({
+                    "type": "notification.resolve", "request_id": f"note-{index}",
+                    "notification_id": question["notification_id"], "action_kind": "yes_no",
+                    "selections": ["approve"], "custom_text": note,
+                    "_auth_context": {"operator_authenticated": True},
+                })
+                assert result["type"] == "notification.resolve.ok"
+                answered = await notify._db.call("get_agent_question", question["question_id"])
+                assert answered["state"] == "answered"
+                assert answered["answer"]["selections"] == ["approve"]
+                assert answered["answer"]["custom_text"] == note
+                await queue.drain_once(force=True)
+                consumed = await notify._db.call("get_agent_question", question["question_id"])
+                assert consumed["state"] == "consumed"
+                message = provider.pastes[-1]
+                assert "answer=approve" in message
+                if index == 0:
+                    assert "custom_text=one line" in message
+                else:
+                    assert 'custom_text_json="line one\\nline two"' in message
+                    assert "custom_text=" not in message
+            question = await _seed_live_shaped_question(notify, allow_custom=True, question_id="q-web-skip")
+            result = await notify.notification({"type":"notification.resolve", "request_id":"skip", "notification_id":question["notification_id"], "action_kind":"yes_no", "custom_text":"Skipped by operator", "_auth_context":{"operator_authenticated":True}})
+            assert result["type"] == "notification.resolve.ok"
+            answer = await notify._db.call("get_agent_question", question["question_id"])
+            assert answer["state"] == "answered" and answer["answer"]["custom_text"] == "Skipped by operator"
+            assert not answer["answer"].get("selections")
+            await queue.drain_once(force=True)
+            assert "Skipped by operator" in provider.pastes[-1]
+            assert (await notify._db.call("get_agent_question", question["question_id"]))["state"] == "consumed"
+            envelope = dict(question["envelope"])
+            envelope.update({"question_id": "q-web-free-skip", "response_mode": "free_text", "options": [], "dedup_key": "agent-question:hosta:v2-test:q-web-free-skip"})
+            free = await notify._db.call("create_agent_question", envelope=envelope, actions=[])
+            result = await notify.notification({"type":"notification.resolve", "request_id":"free-skip", "notification_id":free["notification_id"], "action_kind":"resolved", "text":"Skipped by operator", "_auth_context":{"operator_authenticated":True}})
+            assert result["type"] == "notification.resolve.ok"
+            answered = await notify._db.call("get_agent_question", "q-web-free-skip")
+            assert answered["state"] == "answered" and answered["answer"]["text"] == "Skipped by operator"
+            await queue.drain_once(force=True)
+            assert "Skipped by operator" in provider.pastes[-1]
+            assert (await notify._db.call("get_agent_question", "q-web-free-skip"))["state"] == "consumed"
+            question = await _seed_live_shaped_question(notify, question_id="q-web-no-custom")
+            result = await notify.notification({"type":"notification.resolve", "request_id":"no-custom", "notification_id":question["notification_id"], "action_kind":"yes_no", "custom_text":"Skipped by operator", "_auth_context":{"operator_authenticated":True}})
+            assert result["type"] == "notification.error"
+            assert (await notify._db.call("get_agent_question", question["question_id"]))["state"] == "open"
+    _run(scenario())

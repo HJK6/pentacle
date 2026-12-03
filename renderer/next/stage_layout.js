@@ -4,7 +4,7 @@ const layout = require('./layout');
 const INTERACTIVE = 'button,input,textarea,select,a,[role="button"],[contenteditable]';
 const HEAD = '[data-grab],.next-lanes-head';
 
-function mountStageLayout({ stage, panes, getState, onLayout, onLift }) {
+function mountStageLayout({ stage, panes, getState, onLayout, onLift, brand, onAssistantDrop }) {
   const doc = stage.ownerDocument;
   const zone = doc.createElement('div');
   zone.className = 'fluid-zone';
@@ -13,6 +13,8 @@ function mountStageLayout({ stage, panes, getState, onLayout, onLift }) {
   stage.append(zone);
   const grips = new Map();
   let gesture = null;
+  let carry = null;
+  const tag = doc.createElement('div'); tag.className = 'assistant-carry-tag'; tag.hidden = true; doc.body.append(tag);
   const viewport = () => doc.defaultView.innerWidth;
   const phone = () => viewport() < layout.PHONE_WIDTH;
   const seats = () => layout.visibleSeats(getState(), viewport());
@@ -184,6 +186,57 @@ function mountStageLayout({ stage, panes, getState, onLayout, onLift }) {
     glide(before, g.key);
   }
 
+  function insideStage(x, y) {
+    const b = rect(stage);
+    return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+  }
+  function carryPose(e) {
+    tag.style.left = `${e.clientX + 14}px`; tag.style.top = `${e.clientY}px`;
+    const b = rect(stage); zone.hidden = !insideStage(e.clientX, e.clientY);
+    if (!zone.hidden) {
+      const side = e.clientX < (b.left + b.right) / 2 ? 'left' : 'right';
+      zone.dataset.type = side;
+      const half = (b.width - layout.GAP) / 2;
+      const top = b.top + (getState().rail === 'top' ? 4 : layout.GAP);
+      Object.assign(zone.style, { left: `${side === 'left' ? b.left : b.left + half}px`, top: `${top}px`, width: `${half}px`, height: `${b.bottom - top - layout.GAP}px` });
+    }
+  }
+  function endCarry(e, commit) {
+    if (!carry || (e && e.pointerId !== carry.pointerId)) return;
+    const c = carry; carry = null;
+    if (brand.hasPointerCapture(c.pointerId)) brand.releasePointerCapture(c.pointerId);
+    if (!c.lifted) return;
+    tag.hidden = true; zone.hidden = true; doc.body.classList.remove('fluid-moving');
+    const eat = event => { event.preventDefault(); event.stopImmediatePropagation(); clear(); };
+    const clear = () => { doc.removeEventListener('click', eat, true); doc.removeEventListener('pointerup', released, true); doc.removeEventListener('pointerdown', clear, true); };
+    const released = event => { if (event.pointerId === c.pointerId) setTimeout(clear, 0); };
+    doc.addEventListener('click', eat, true);
+    if (e?.type === 'pointerup') setTimeout(clear, 0);
+    else { doc.addEventListener('pointerup', released, true); doc.addEventListener('pointerdown', clear, true); }
+    if (commit && e && viewport() === c.width && doc.defaultView.innerHeight === c.height && insideStage(e.clientX, e.clientY)) {
+      const before = currentBoxes(seats()); const b = rect(stage);
+      onLayout(layout.seatAssistant(getState(), e.clientX < (b.left+b.right)/2 ? 'left' : 'right', viewport()));
+      glide(before, 'assistant'); onAssistantDrop?.();
+    }
+  }
+  brand?.addEventListener('pointerdown', e => {
+    if (carry || gesture || phone() || e.button !== 0 || e.pointerType === 'touch' || layout.fits(getState(), viewport()).assistant) return;
+    carry = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, width: viewport(), height: doc.defaultView.innerHeight, lifted: false };
+    brand.setPointerCapture(e.pointerId);
+  });
+  brand?.addEventListener('pointermove', e => {
+    if (!carry || e.pointerId !== carry.pointerId) return;
+    if (!carry.lifted && !layout.liftReached(e.clientX-carry.x, e.clientY-carry.y)) return;
+    if (!carry.lifted) {
+      carry.lifted = true; onLift();
+      tag.replaceChildren(brand.querySelector('.logo')?.cloneNode(true) || doc.createElement('span'), doc.createTextNode(brand.getAttribute('aria-label') || 'Assistant'));
+      tag.hidden = false; doc.body.classList.add('fluid-moving');
+    }
+    carryPose(e);
+  });
+  brand?.addEventListener('pointerup', e => endCarry(e, true));
+  brand?.addEventListener('pointercancel', e => endCarry(e, false));
+  brand?.addEventListener('lostpointercapture', e => endCarry(e, false));
   function matches(e) { return e.pointerId === gesture?.pointerId; }
   stage.addEventListener('pointerdown', begin);
   stage.addEventListener('pointermove', move);
@@ -192,12 +245,13 @@ function mountStageLayout({ stage, panes, getState, onLayout, onLift }) {
   stage.addEventListener('lostpointercapture', e => { if (matches(e)) end(false); });
   stage.addEventListener('dblclick', e => { if (e.target.closest('.grip')) onLayout(layout.resetWidths(getState())); });
   doc.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && carry?.lifted) { e.stopImmediatePropagation(); e.preventDefault(); endCarry(null, false); return; }
     if (e.key !== 'Escape' || !gesture || (!gesture.drag && gesture.index === undefined)) return;
     e.stopImmediatePropagation();
     e.preventDefault();
     end(false);
   }, true);
-  return { paint, cancel() { end(false); } };
+  return { paint, cancel() { end(false); endCarry(null, false); } };
 }
 
 module.exports = { mountStageLayout };

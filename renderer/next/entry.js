@@ -126,6 +126,7 @@ const icons = {
   update: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg>',
   close: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   full: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 9V4h5m6 0h5v5M20 15v5h-5M9 20H4v-5"/></svg>',
+  page: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 5h6v14H6a2.5 2.5 0 0 1-2.5-2.5v-9A2.5 2.5 0 0 1 6 5z" fill="currentColor" fill-opacity=".34" stroke="none"/><path d="M6 5h12a2.5 2.5 0 0 1 2.5 2.5v9A2.5 2.5 0 0 1 18 19H6a2.5 2.5 0 0 1-2.5-2.5v-9A2.5 2.5 0 0 1 6 5zM12 5v14"/></svg>',
   unfull: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 4v5H4m11-5v5h5M9 20v-5H4m11 5v-5h5"/></svg>',
   rename: PENCIL,
   trash: TRASH,
@@ -151,7 +152,7 @@ assistant.dataset.pane = 'assistant';
 const assistantHead = node('header', 'assistant-head', assistant);
 assistantHead.dataset.grab = 'assistant';
 const assistantTitle = node('span', '', assistantHead);
-const keepButton = button('Keep Assistant on screen', icons.full, 'icon-button assistant-keep');
+const keepButton = button('Put Assistant on the page', icons.page, 'icon-button assistant-keep');
 keepButton.hidden = true;
 assistantHead.append(keepButton);
 const assistantThread = node('div', 'thread', assistant);
@@ -170,6 +171,7 @@ const cards = Object.fromEntries(['chat', 'chat2'].map((key, slot) => [key, moun
   // The header offers only what renameChat and deleteChat will act on.
   onRename: renameChat, onDelete: deleteChat, canEdit: s => !isProtected(s) && visibleChats().some(row => row.stream_id === s.stream_id),
   isPending: id => pendingNames.has(id) || pendingDeletes.has(id),
+  knownHosts: () => [...visibleChats().filter(s => !isProtected(s)).map(s => s.host || (String(s.stream_id || '').includes(':') ? s.stream_id.split(':')[0] : '')), ...Object.keys(state.hosts || {})],
   onSwitch: openChatSwitch, nameFor: chatName, recorderOptions: microphone.recorderOptions, onMode: () => paintWorking(),
 })]));
 // The bridge keeps one listener per event, so both cards' terminals are fed from here.
@@ -447,7 +449,26 @@ function historyNote(id, detail, status) {
 // with them, and once the chat's messages are there to return to.
 let layingOut = false;
 // Where a reader further up the chat is; null for one following the latest message.
-function transcriptPlace(element) { return paneFor(element).pinned ? null : element.parentElement.scrollTop; }
+function transcriptPlace(element) {
+  if (paneFor(element).pinned) return null;
+  const scroller = element.parentElement, top = scroller.scrollTop;
+  const viewport = scroller.getBoundingClientRect();
+  if (!scroller.clientHeight || viewport.width <= 0 || viewport.height <= 0) return { top };
+  const rows = [...element.querySelectorAll('[data-transcript-key]')].map(row => ({ row, rect: row.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+  const visible = rows.find(({ rect }) => rect.top >= viewport.top && rect.top < viewport.bottom)
+    || rows.find(({ rect }) => rect.top < viewport.top && rect.bottom > viewport.top);
+  return visible ? { top, key: visible.row.dataset.transcriptKey, offset: visible.rect.top - viewport.top } : { top };
+}
+function restoreTranscriptPlace(element, place) {
+  const scroller = element.parentElement, viewport = scroller.getBoundingClientRect();
+  if (place.key && scroller.clientHeight && viewport.width > 0 && viewport.height > 0) {
+    const row = [...element.querySelectorAll('[data-transcript-key]')].find(item => item.dataset.transcriptKey === place.key);
+    const rect = row?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) return scroller.scrollTop + rect.top - viewport.top - place.offset;
+  }
+  return place.top;
+}
 function paintTranscript(element, id, place = null) {
   const pane = paneFor(element), scroller = element.parentElement;
   paintRows(element, id);
@@ -456,7 +477,7 @@ function paintTranscript(element, id, place = null) {
   pane.opened = false;
   if (place === null) return false;
   if (opened || !pane.pinned) {
-    moveTo(scroller, pane, place);
+    moveTo(scroller, pane, restoreTranscriptPlace(element, place));
     pane.pinned = atLatest(scroller);
   } else moveTo(scroller, pane, scroller.scrollHeight);
   return true;
@@ -702,8 +723,10 @@ function render() {
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
   const assistantName = a?.assistant_display_name || a?.display_name || a?.title || 'Assistant'; brand.setAttribute('aria-label', assistantName); brand.title = assistantName;
   assistantTitle.textContent = assistantName;
-  keepButton.setAttribute('aria-label', `Keep ${assistantName} on screen`);
-  keepButton.title = keepButton.getAttribute('aria-label');
+  const assistantAction = state.layout.overlay ? `Put ${assistantName} on the page` : state.layout.solo === 'assistant' ? 'Leave full screen' : 'Full screen';
+  keepButton.setAttribute('aria-label', assistantAction);
+  keepButton.title = assistantAction;
+  keepButton.innerHTML = state.layout.overlay ? icons.page : state.layout.solo === 'assistant' ? icons.unfull : icons.full;
   for (const card of Object.values(cards)) card.render();
   paintChatStatus();
   const meters = document.createElement('span'); meters.className = 'rail-meters'; meters.setAttribute('aria-hidden', 'true'); for (const limit of store.getLimits()) { const bar = document.createElement('i'); bar.style.height = `${Math.max(3, Math.round((limit.pct || 0) * 0.13) + 3)}px`; meters.append(bar); } limitsButton.replaceChildren(meters);
@@ -717,7 +740,11 @@ function syncLayout(admitted = null) {
   if (!assistant.hidden && !visible.assistant && !overlay) void assistantComposerControl?.cancelRecording();
   assistant.hidden = !visible.assistant && !overlay;
   assistant.classList.toggle('assistant-overlay', overlay);
-  keepButton.hidden = !overlay;
+  keepButton.hidden = !overlay && (innerWidth < layout.PHONE_WIDTH || !visible.assistant || (!state.layout.solo && !visible.cards.some(key => key !== 'lanes')));
+  const assistantName = assistantTitle.textContent || 'Assistant';
+  const assistantAction = overlay ? `Put ${assistantName} on the page` : state.layout.solo === 'assistant' ? 'Leave full screen' : 'Full screen';
+  keepButton.setAttribute('aria-label', assistantAction); keepButton.title = assistantAction;
+  keepButton.innerHTML = overlay ? icons.page : state.layout.solo === 'assistant' ? icons.unfull : icons.full;
   for (const [key, card] of Object.entries(cards)) if (card.id !== state.layout[key]) card.saveHistory();
   layingOut = true;
   for (const [key, card] of Object.entries(cards)) {
@@ -889,7 +916,7 @@ function closeDashboard() {
 }
 
 const stageLayout = mountStageLayout({
-  stage, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
+  stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
     dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : !foreclosureCard.hidden ? foreclosureCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
@@ -904,7 +931,7 @@ function anchorPopover() {
   if (!state.popover) return;
   if (switchSeat) {
     const rect = cards[switchSeat].title.getBoundingClientRect();
-    const low = cards[switchSeat].title.parentElement.getBoundingClientRect().bottom;
+    const low = cards[switchSeat].title.closest('.card-title').getBoundingClientRect().bottom;
     popover.style.setProperty('--switch-x', Math.max(8, Math.min(rect.left - 8, innerWidth - 324)) + 'px');
     popover.style.setProperty('--switch-y', Math.min(low + 6, innerHeight - 70) + 'px');
     return;
@@ -955,7 +982,7 @@ function showAssistant() {
 }
 brand.onclick = showAssistant;
 keepButton.onclick = () => {
-  state.layout = layout.keepAssistant(state.layout, innerWidth);
+  state.layout = state.layout.overlay ? layout.keepAssistant(state.layout, innerWidth) : layout.toggleFullScreen(state.layout, 'assistant', innerWidth);
   syncLayout();
   if (!assistant.hidden) assistantComposerControl?.focus();
 };
@@ -1053,7 +1080,7 @@ store.subscribe(() => { questionsControl.update({ sessions: sessions() }); rende
 laneListeners.add(() => { questionsControl.update({ inventory: laneInventory }); lanesControl?.render(); render(); });
 laneReads.subscribe(() => render());
 let recoveryEpoch = null; let recoveryPending = false; let readySignals = 0;
-cc.onChatStreamFrame(frame => { beforeStoreFrame(frame); store.applyFrame(frame); applyLaneFrame(frame); historyReads.setConnected(laneConnection.connected); if (frame?.type === '__reconnect') historyReads.reconnected(); questionNotifications.frame(frame); if (frame?.type === 'hosts.stats' && frame.hosts) state.hosts = frame.hosts; if (state.popover === 'limits') renderPopover(); if (frame?.connected === true || frame?.type === '__reconnect') { readySignals++; if (recoveryEpoch !== null) void loadSnapshot().catch(() => {}); } });
+cc.onChatStreamFrame(frame => { beforeStoreFrame(frame); store.applyFrame(frame); applyLaneFrame(frame); historyReads.setConnected(laneConnection.connected); if (frame?.type === '__reconnect') historyReads.reconnected(); questionNotifications.frame(frame); if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); } if (state.popover === 'limits') renderPopover(); if (frame?.connected === true || frame?.type === '__reconnect') { readySignals++; if (recoveryEpoch !== null) void loadSnapshot().catch(() => {}); } });
 async function loadSnapshot() {
   if (recoveryPending) return; recoveryPending = true;
   const signal = readySignals;

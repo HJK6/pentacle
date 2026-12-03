@@ -6,7 +6,7 @@ The new web opens at `/`. Both `/next` and `/next/` redirect there. Dashboard li
 
 Lane inventory uses the existing pushed frames and chat-core normalizer. The additive `cc.workLanesShow` bridge supplies complete lane, goal and member details; `renderer/next/lane_reads.js` validates pagination and holds replies only at the current inventory revision. Inventory pushes mostly change presence and working counts, which `detail_revision` excludes, so a held or failed read is read again only when the revision changes or once its result is ten minutes old (worked time is outside the revision too). The host may reuse an unchanged-revision detail reply for up to thirty minutes. Failed reads remain explicit and Retry reads at once. The lanes view model uses the pinned mobile readability helper, preserves daemon order for lanes without a road, and never infers absent membership from incomplete data.
 
-The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. The shared durable-question model supplies the current and next views; transcript name links are limited to unambiguous known lane and goal titles.
+The questions view consumes the existing notification list and frames, answer operation and prompt reconciliation. Its renderer places a spec question only with positive lane membership, keeps uncertain answers from being sent twice, and reads stored answers for the spec's “You said” line. Eligible forms offer Skip, which sends the reserved text as a choice question’s custom text or a free-text question’s text. A selected answer can include a note in the same submission; both are displayed on its receipt and stored answer. The shared durable-question model supplies the current and next views; transcript name links are limited to unambiguous known lane and goal titles.
 
 Design and later dashboards use the layout module's `dash` card. The dashboard supplies its own header, including full screen and close. On a phone the layout presents one main pane and hides the full-screen control. Opening Design fetches the current catalog, then checks it every ten seconds with the last entity tag. Home refreshes in place. An open board offers the newly published version with Show and keeps the camera and the current screen when available. Reload is in the title menu and phone pull-down refreshes Home.
 
@@ -48,20 +48,20 @@ this browser profile. Pane placement, widths and open cards reset on reload.
 The stage has room for up to two main panes plus Lanes. Choose a chat from
 **Chats** to show it beside the last-used pane, replacing the other pane as
 needed. Choosing a chat already visible just uses it in place. Both chats have
-their own draft and transcript position. Mode belongs to the card and resets
+their own draft and transcript position. A reader who has scrolled up returns to the same rendered message and offset when the pane width changes, with the previous scroll offset as a fallback if that message is no longer present. Mode belongs to the card and resets
 to thread when it changes chats. Closing a card does not close its session. Starting a recording in another pane stops and discards the
 previous recording. A dashboard link opens beside the chat that contains it.
 
 The Assistant's rail mark sends the Assistant aside without closing a chat.
 Press it again to return the pane if there is room, or open it over the stage
 when there is not. Escape, another press of the mark, or a press outside the
-overlay dismisses it. **Keep [Assistant name] on screen** returns it to the
+overlay dismisses it. **Put [Assistant name] on the page** returns it to the
 stage, replacing the chat not used last when both chats were showing, or
 dismissing the open card when a narrow desktop cannot fit it beside the
-Assistant. Its session stays in Chats. The Assistant comes back automatically if the last open section closes.
+Assistant. Its session stays in Chats. The Assistant comes back automatically if the last open section closes. When beside a chat or dashboard, the Assistant can fill the stage and return with the full-screen control or Escape. Drag the Assistant’s rail mark to either half of the stage to place it there; a short press still switches it normally.
 
 Drag a section's header with the primary pointer to rearrange it. The side
-strips dock a section to a half; the top strip makes a chat or dashboard
+strips dock a section to a half; the top strip makes the Assistant, a chat or dashboard
 full-screen. Move deliberately into a strip, or farther into it if the drag
 began there. Lanes can move without resizing. Press Escape while carrying a
 section to cancel. Resize adjacent panes by dragging the gap between them;
@@ -70,7 +70,7 @@ Lanes. The phone layout still shows one section at a time and does not change.
 
 ### Chat tools in Next
 
-Use a chat's title to switch it in place. Picking the chat already in the
+Use a chat's title to switch it in place. The adjacent copy icon copies its agent ID. When more than one machine is known, a quiet machine mark identifies the host. Picking the chat already in the
 other card swaps the two sessions without moving their seats. The rail still
 opens chats with its existing placement rules. Both lists show working and
 unread state and reveal Rename and Delete on hover or keyboard focus. An open
