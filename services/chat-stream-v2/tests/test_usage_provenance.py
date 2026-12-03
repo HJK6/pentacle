@@ -667,7 +667,7 @@ def test_satellite_live_tail_exports_provenance_and_clears_on_ack(tmp_path: Path
 def test_local_ingest_records_provenance_and_inspect_reports_coverage(tmp_path: Path) -> None:
     from ingest import Ingest, _close_stream
     from server import Server
-    from main import assemble_server
+    from main import assemble_server, attach_ingest_reactions
     from sessions import Sessions
     from main import assemble_sessions
 
@@ -686,6 +686,7 @@ def test_local_ingest_records_provenance_and_inspect_reports_coverage(tmp_path: 
         sink = ProvenanceSink(store.record_provenance, HistoryLog(tmp_path / "usage_history.jsonl"))
         ingest = Ingest(store, sessions, Tmux(), lambda _: asyncio.sleep(0), local_host="host-a",
                         recent_limit=20, provenance=sink)
+        attach_ingest_reactions(ingest)
         try:
             await sessions.open("host-a", "v2-local", provider="claude", pane_status="pane_alive", jsonl_path=str(path))
             await ingest.run_pass()
@@ -805,6 +806,7 @@ def test_codex_state_never_carries_identity_across_native_sessions() -> None:
 
 def test_local_ingest_rebind_resets_provenance_state(tmp_path: Path) -> None:
     from ingest import _StreamIngest, Ingest
+    from main import attach_ingest_reactions
 
     seen: list[dict] = []
 
@@ -814,10 +816,11 @@ def test_local_ingest_rebind_resets_provenance_state(tmp_path: Path) -> None:
             return {}
 
     ingest = Ingest(None, None, None, lambda _: asyncio.sleep(0), local_host="host-a", recent_limit=20, provenance=Sink())
+    attach_ingest_reactions(ingest)
     st = _StreamIngest(path="/a.jsonl", session_id="s1")
-    asyncio.run(ingest._record_provenance("host-a:v2-x", "codex", _codex_rollout(account="acct-A", native="s1", responses=1), st))
+    asyncio.run(ingest.hooks.on_provenance("host-a:v2-x", "codex", _codex_rollout(account="acct-A", native="s1", responses=1), st))
     st.path, st.session_id = "/b.jsonl", "s2"
-    asyncio.run(ingest._record_provenance("host-a:v2-x", "codex", _codex_rollout(account=None, native="s2", responses=1)[1:], st))
+    asyncio.run(ingest.hooks.on_provenance("host-a:v2-x", "codex", _codex_rollout(account=None, native="s2", responses=1)[1:], st))
     assert [item["identity"] for item in seen if item["kind"] == "codex_response"][-1] is None
     assert {item["data"]["account_id"] for item in seen[-2:] if item["kind"] == "rate_limit"} == {None}
 

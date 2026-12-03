@@ -161,7 +161,6 @@ def test_provenance_align_runs_before_the_checkpoint(monkeypatch):
             def native_provenance(provider, records, **kwargs):
                 order.append(("provenance", len(records)))
                 return real(provider, records, **kwargs)
-            monkeypatch.setattr(module, "native_provenance", native_provenance)
             monkeypatch.setattr(usage_accounting, "native_provenance", native_provenance)
             finish = ingest._finish_position
 
@@ -180,6 +179,7 @@ def test_provenance_align_runs_before_the_checkpoint(monkeypatch):
 
 
 MOVED = {
+    "from usage_accounting import native_provenance": "IngestHooks.on_provenance",
     "import ErrorFact": "main.attach_ingest_reactions builds the identity fact",
     r"ErrorFact\(": "main.attach_ingest_reactions",
     r"\.alerts\.(emit|record|error)\(": "main.attach_ingest_reactions",
