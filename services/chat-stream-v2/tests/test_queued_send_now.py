@@ -130,6 +130,7 @@ def test_once_only_keys_repeated_click_and_no_original_repaste(provider, keys):
             assert h.tmux.keys == [('send-keys', '-t', '=v2-capacity:', *keys)]
             assert h.tmux.pastes == []
             assert first['landed'] is False
+            assert ('interrupted' in first) == (provider != 'claude')
         finally:
             await finish(h)
     asyncio.run(run())
