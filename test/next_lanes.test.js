@@ -395,7 +395,7 @@ test('U3 L65: no-road detail preserves daemon order, record classes and the defa
   const questionMember = member('l65-question-spec', goals[2].goal_id, {
     open_questions: { count: 1, first_question_id: 'l65-question' },
   });
-  const looseMember = member('l65-no-goal-spec', null, { status: 'in_progress' });
+  const looseMember = member('l65-no-goal-spec', null, { status: 'in_progress', lead_seat: { stream_id: 'fixture:lead' } });
   const item = lane({
     lane_id: 'lane-l65', title: 'Synthetic L65', goals: goals.slice(0, 8), goals_total: 65,
     goal_road: null, goal_classes: `${sentClasses}w`, goal_counts: [63, 2, 0, 0], default_goal: defaultGoal,
@@ -584,7 +584,7 @@ test('member marks are accessible across mobile kinds and keep a separate questi
   const rows = [
     workingQuestion,
     needs,
-    member('mark-in-progress', 'goal-a', { status: 'in_progress' }),
+    member('mark-in-progress', 'goal-a', { status: 'in_progress', lead_seat: { stream_id: 'fixture:lead' } }),
     member('mark-blocked', 'goal-a', { status: 'blocked' }),
     member('mark-next', 'goal-a', { status: 'analysis' }),
     member('mark-later', 'goal-a', { status: 'backlog' }),
@@ -854,4 +854,18 @@ test('lane detail names stored lifecycle including Done', () => {
     const model = buildLanesViewModel({ inventory: inventory([item]), route: { level: 'lane', laneId: item.lane_id } });
     assert.match(model.stateLine, new RegExp(`^${label}`));
   }
+});
+
+test('item rows display their stage and the In progress section requires a lead', () => {
+  const rows = [member('ready-item', 'goal-a', { status: 'in_progress', lead_seat: null }), member('led-item', 'goal-a', { status: 'analysis', lead_seat: { stream_id: 'host:lead' } }), member('review-item', 'goal-a', { status: 'needs_qa', lead_seat: null })];
+  const item = lane({ members: rows, members_total: rows.length });
+  const reads = readController({ getRead: () => ({ status: 'held', reply: heldReply(item.lane_id, item.goals, rows) }) });
+  const { dom, root } = makeDom(); const control = mountLanesCard(root, { getState: () => ({ inventory: inventory([item]) }), reads });
+  control.openGoal(item.lane_id, 'goal-a', 'Synthetic goal');
+  const row = id => root.querySelector(`[data-spec-id="${id}"]`).closest('.next-lanes-member');
+  assert.match(row('ready-item').textContent, /Ready/); assert.match(row('review-item').textContent, /Needs QA/);
+  assert.equal(row('ready-item').closest('.next-lanes-section-in_progress'), null);
+  assert.ok(row('led-item').closest('.next-lanes-section-in_progress'));
+  assert.match(row('led-item').textContent, /In progress/);
+  control.destroy(); dom.window.close();
 });

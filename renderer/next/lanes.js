@@ -37,6 +37,8 @@ const STAGE_LABELS = {
   done: 'Done',
 };
 
+const itemStage = member => member?.lead_seat ? 'In progress' : STAGE_LABELS[member?.status || (member?.terminal === 'completed' ? 'completed' : '')] || null;
+
 const MEMBER_KIND_LABELS = {
   done: 'Done',
   needs: 'Needs your answer',
@@ -333,6 +335,7 @@ function memberSections(members, expanded, keyPrefix, questions = {}) {
     const rows = classified.filter(row => row.kind === section.kind).map(({ member }) => ({
       member,
       title: member.title || null,
+      stage: itemStage(member),
       kind: section.kind,
       question: Number(member.open_questions && member.open_questions.count || 0) > 0 || questionsForSpec(questions, member.spec_id).length > 0,
       sentence: section.kind === 'later' || section.kind === 'done' ? readableQueuedLine(member) : readableSentence(member),
@@ -475,8 +478,7 @@ function specDetailView(lane, route, reads, questions, now) {
   const detailRead = route.goalId ? readForLane(reads, lane.lane_id, 'goal', route.goalId) : readForLane(reads, lane.lane_id, 'members');
   const questionItems = questionsForSpec(questions, route.specId);
   const youSaid = answeredValue(questions, route.specId);
-  const status = member && (member.status || (member.terminal === 'completed' ? 'completed' : null));
-  const stage = member?.lead_seat ? 'In progress' : STAGE_LABELS[status] || null;
+  const stage = itemStage(member);
   const age = member ? readableAge(member.progress_at, now) : null;
   const seatCount = member ? readableSeatCount(member) : null;
   const activeHours = workedHours(member);
@@ -637,6 +639,7 @@ function appendMemberSections(doc, parent, sections, location = {}) {
           if (location.goalId) title.dataset.goalId = location.goalId;
           if (location.goalTitle) title.dataset.goalTitle = location.goalTitle;
         }
+        if (row.stage) { const stage = el(doc, 'span', 'next-lanes-member-stage', item); stage.textContent = row.stage; }
         if (row.sentence) { const line = el(doc, 'div', 'next-lanes-member-line', item); line.textContent = row.sentence; }
       }
       if (section.more) {

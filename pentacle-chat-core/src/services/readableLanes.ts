@@ -182,13 +182,16 @@ export function readableDeprecated(member: WorkLaneMember) {
 
 /** Item kind, first match wins. It decides the mark, the goal-screen section and the row order. */
 export function readableItemKind(member: WorkLaneMember): ItemKind {
-  if (member.status === 'completed') return 'done';
   if ((member.open_questions?.count ?? 0) > 0) return 'needs';
+  if (member.lead_seat) {
+    if (member.external?.some(entry => entry.state === 'working') || member.seats?.some(s => s.activity === 'working')) return 'working';
+    return 'in_progress';
+  }
+  if (member.status === 'completed') return 'done';
   if (member.external?.some(entry => entry.state === 'working')) return 'working';
   if (member.seats?.some(s => s.activity === 'working')) return 'working';
-  if (member.status === 'in_progress' || member.status === 'needs_qa') return 'in_progress';
   if (member.status === 'blocked') return 'blocked';
-  if (member.status === 'ready_for_dev' || member.status === 'analysis') return 'next';
+  if (['ready_for_dev', 'analysis', 'in_progress', 'needs_qa'].includes(member.status ?? '')) return 'next';
   return 'later';
 }
 export const ITEM_KIND_ORDER: readonly ItemKind[] = ['needs', 'working', 'in_progress', 'blocked', 'next', 'later', 'done'];

@@ -855,3 +855,5 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
     animation:none!important;transition:none!important
   }
 }
+
+.next-lanes-member-stage{grid-column:2/4;grid-row:3;margin-top:4px;color:var(--dim);font-size:11px}
