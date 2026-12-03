@@ -5523,7 +5523,6 @@ class Server:
 
     async def _on_work_item_seats(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_specs import normalize_spec_ids
-        from work_attendance import item_seats_conn
 
         if not self._work_report_service_reader(msg):
             self._work_lanes_reader(msg, require_inventory=False)
@@ -5538,7 +5537,7 @@ class Server:
         seats = None
         if self.store is not None:
             try:
-                seats = await self.store.submit(lambda conn: item_seats_conn(conn, ids[0]))
+                seats = await self.store.work_item_seats(ids[0])
             except Exception:
                 # The consumer must distinguish an unreadable inventory from known absence.
                 log.warning("work item seat inventory unavailable")

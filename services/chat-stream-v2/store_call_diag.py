@@ -29,7 +29,8 @@ TOP_N = 5
 UNGROUPED_TOP_N = 10
 WIRE_HISTORY_PAGE = "Store.fetch_wire_history_page"
 GROUPS = (
-    ("lane_reads", ("_WorkLanesStoreMixin.get_work_lane", "_WorkLanesStoreMixin.work_lane_snapshot")),
+    ("lane_reads", ("_WorkLanesStoreMixin.get_work_lane", "_WorkLanesStoreMixin.work_lane_snapshot",
+                    "_WorkLanesStoreMixin.work_item_seats")),
     ("rulings_loop", ("AssistantLaneRulings.",)),
     ("advisor_checks", ("AdvisorSessions.",)),
     ("alert_notice_reads", ("ErrorAlerts.notice_rows",)),

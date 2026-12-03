@@ -847,6 +847,11 @@ class _WorkLanesStoreMixin:
         return await self.submit(check)
 
 
+    async def work_item_seats(self, spec_id: str) -> list[dict[str, Any]]:
+        from work_attendance import item_seats_conn
+
+        return await self.read_feature(lambda conn: item_seats_conn(conn, spec_id))
+
     async def get_work_lane(self, lane_id: str, *, read: bool = False,
                             events_after: str | None = None) -> dict[str, Any] | None:
         def _op(conn):

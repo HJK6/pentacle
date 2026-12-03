@@ -49,11 +49,15 @@ def test_real_cli_lane_and_card_are_disposable():
             result = await cli("adopt", "--apply", str(plan), "--composite-stream-id", target)
             lane = result["response"]["lane"]
             await seed_lane_work(harness["store"], lane["lane_id"])
-            closed = await cli("set-state", lane["lane_id"], "--to", "done", "--outcome", "Override verified.",
-                "--reason", "FD verifies the deployed administrative override.", "--expected-version", str(lane["version"]),
+            reason = "FD has verified that the disposable work is finished."
+            closed = await cli("set-state", lane["lane_id"], "--to", "done", "--outcome", "Work finished.",
+                "--reason", reason, "--expected-version", str(lane["version"]),
                 "--request-id", "smoke-close", "--composite-stream-id", target)
             assert closed["lane"]["work_state"] == "done"
-            assert closed["event"]["payload"]["override"]["actor_stream_id"] == "smoke-fixture:fd"
+            event = closed["event"]
+            assert event["actor_stream_id"] == "smoke-fixture:fd"
+            assert event["payload"]["reason"] == reason
+            assert "operator_confirmation" not in event["payload"] and event["consumed_question_id"] is None
             await harness["rpc"]({"type": "assistant.publish", "request_id": "smoke-status",
                 "composite_stream_id": target, "publish_kind": "status", "message": "Synthetic smoke status."})
             events = await harness["store"].fetch_session_event_tail(target, limit=100)
