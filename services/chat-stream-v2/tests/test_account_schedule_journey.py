@@ -114,6 +114,9 @@ async def fixture(tmp_path):
     from test_window_schedule_contract import spec_tree
     class Catalog:
         memory_root = spec_tree(tmp_path, SPEC)
+        def read_spec_status(self, value):
+            assert value == SPEC
+            return 'in_progress'
         def resolution_for(self, value):
             return 'resolved' if value == SPEC else 'zero_matches'
         def canonical_spec_identity(self, value):

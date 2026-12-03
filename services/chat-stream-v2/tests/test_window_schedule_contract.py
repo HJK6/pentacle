@@ -202,6 +202,12 @@ class RouteProbeSpecs:
     def resolution_for(self, _spec_id: str) -> str:
         return "resolved"
 
+    def read_spec_status(self, spec_id: str) -> str:
+        assert self.memory_root is not None
+        folder = self.memory_root / "work" / "in_progress" / spec_id.removeprefix("spec_")
+        assert (folder / "spec.md").is_file()
+        return "in_progress"
+
     def resolve_for_spawn(self, spec_id: str) -> dict:
         return {
             "resolution": "resolved",
