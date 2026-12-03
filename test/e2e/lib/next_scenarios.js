@@ -2,6 +2,22 @@
 const { execFileSync } = require('node:child_process');
 const path = require('path');
 function isolated(run) { return async ctx => { try { await run(ctx); } finally { await ctx.session.send('Emulation.clearDeviceMetricsOverride'); await ctx.session.send('Page.navigate', { url: ctx.url }); await ctx.session.waitFor("document.readyState === 'complete' && !!document.getElementById('session-list')", { timeoutMs: ctx.timeoutMs }); } }; }
+const chatHistoryWindow = async ctx => {
+  const { promisify } = require('node:util');
+  const execFile = promisify(require('node:child_process').execFile);
+  for (const { width, mode } of [{ width: 1440 }, { width: 390 }, { width: 1440, mode: 'HISTORY_SPARSE' }, { width: 1440, mode: 'HISTORY_EVICT' }, { width: 1440, mode: 'HISTORY_RACE' }]) {
+    const output = path.join(ctx.report.dir, 'next-chat-history-window');
+    try {
+      await execFile(process.execPath, [path.join(__dirname, '..', 'next_chat_history_window.cjs'), output], {
+        timeout: Math.max(ctx.timeoutMs * 3, 90000),
+        env: { ...process.env, PENTACLE_TEST_BROWSER: ctx.chromeBin, HISTORY_TEST_WIDTH: String(width), ...(mode ? { [mode]: '1' } : {}) },
+      });
+      ctx.report.ok(`history window ${mode || width}`, true);
+    } catch (error) {
+      ctx.report.ok(`history window ${mode || width}`, false, { error: String(error.stderr || error.message) });
+    }
+  }
+};
 async function visit(ctx, width = 1440) {
   await ctx.session.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
   await ctx.session.send('Page.navigate', { url: new URL('/', ctx.url).href });
@@ -215,7 +231,7 @@ async function chatCard(ctx) {
   await session.click('.chats-button'); report.ok('closing the card leaves the session in the list', await session.eval("!!document.querySelector('.popover [data-stream-id=\"local:web-gate-survivor\"]')"));
   report.ok('closing the card does not close its daemon session', await session.eval("window.cc.getChatStreamState().then(s=>(s.sessions||[]).some(x=>x.stream_id==='local:web-gate-survivor' && x.status!=='closed' && !x.closed_at))"));
 }
-module.exports = { homeRail: isolated(homeRail), chatCard: isolated(chatCard) };
+module.exports = { homeRail: isolated(homeRail), chatCard: isolated(chatCard), chatHistoryWindow };
 async function attachmentThumbnail(ctx) {
   const { session, report, runtime } = ctx;
   const scratch = runtime?.fixtureScratch;

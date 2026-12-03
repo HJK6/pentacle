@@ -130,10 +130,14 @@ daemon's restart grace hid the disconnect. A complete read with no events shows
 messages…** or **Reconnecting…**; when the retries are spent it offers
 **Retry**.
 
-A transcript opens on its latest 120 rows. **Show earlier messages** reveals 48
-more, asking the daemon for older pages when the store holds none, and scrolling
-up near the top does the same. Where older history starts is taken from the
-newest read; an empty first reply is replaced by a later retry that finds more,
+A transcript starts with its latest 120 rows and fills a visible pane from held
+history or bounded older reads when those rows do not fill it. Normal history
+keeps a suffix of about eight pane heights; **Show earlier messages** reveals 48
+more, asking the daemon for older pages when the store holds none. Scrolling up
+alone does not expand it. Moving down into the normal suffix releases an expanded
+prefix. A pane-local arrow returns to the latest messages when the reader is away
+from the bottom. Where older history starts is taken from the
+newest read and the current retained edge; an empty first reply is replaced by a later retry that finds more,
 and once older pages are read a fresh read keeps the deeper place. Paging stops
 as soon as the pane shows another chat or the connection drops, and a request
 from before a chat switch never reveals rows in the pane after it. The reader's place is kept when earlier rows are

@@ -1,9 +1,12 @@
+import { capStreamEvents } from './pentacleEventBuckets';
+
 type StreamEventLike = {
   daemon_seq: number;
   stream_id?: string;
   client_origin?: boolean;
   optimistic_id?: string;
 };
+
 
 type ProgressiveEventLike = {
   daemon_seq: number;
@@ -91,23 +94,17 @@ export function dedupeRecentEventsByStream<T extends StreamEventLike>(
 ) {
   const seenSeqByStream = new Map<string, Set<number>>();
   const seenOptimisticIds = new Set<string>();
-  const counts = new Map<string, number>();
   const deduped: T[] = [];
 
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     const streamId = String(event.stream_id || 'unknown');
-    const currentCount = counts.get(streamId) || 0;
-    if (!unlimitedStreamIds?.has(streamId) && currentCount >= limitPerStream) {
-      continue;
-    }
     if (event?.client_origin === true) {
       const optimisticId = String(event.optimistic_id || '');
       if (!optimisticId || seenOptimisticIds.has(optimisticId)) {
         continue;
       }
       seenOptimisticIds.add(optimisticId);
-      counts.set(streamId, currentCount + 1);
       deduped.push(event);
       continue;
     }
@@ -122,10 +119,19 @@ export function dedupeRecentEventsByStream<T extends StreamEventLike>(
     }
     if (seenSeq.has(seq)) continue;
     seenSeq.add(seq);
-    counts.set(streamId, currentCount + 1);
     deduped.push(event);
   }
 
   deduped.reverse();
-  return deduped;
+  const streams = new Map<string, T[]>();
+  for (const event of deduped) {
+    const id = String(event.stream_id || 'unknown');
+    const rows = streams.get(id) || [];
+    rows.push(event); streams.set(id, rows);
+  }
+  const retained = new Set<T>();
+  for (const [id, rows] of streams) {
+    for (const event of unlimitedStreamIds?.has(id) ? rows : capStreamEvents(rows, limitPerStream)) retained.add(event);
+  }
+  return deduped.filter(event => retained.has(event));
 }

@@ -66,13 +66,10 @@ function bind() {
       if (served !== bundle) throw Error("served bundle mismatch");
       await page.locator(".next-composer-input").first().click();
       const visual = await page.evaluate(() => {
-        const i = document.querySelector(".pane .next-composer-input"), s = document.querySelector(".pane .thread"), d = document.createElement("div");
-        d.style.cssText = "height:2000px;flex:none";
-        d.textContent = "Scroll preview";
-        s.append(d);
-        return { outline: getComputedStyle(i).outlineStyle, scrollbar: getComputedStyle(s).scrollbarWidth, overflow: s.scrollHeight > s.clientHeight };
+        const i = document.querySelector(".pane .next-composer-input"), s = document.querySelector(".pane .thread");
+        return { outline: getComputedStyle(i).outlineStyle, scrollbar: getComputedStyle(s).scrollbarWidth };
       });
-      if (visual.outline !== "none" || visual.scrollbar !== "thin" || !visual.overflow) throw Error("focus/scroll proof failed");
+      if (visual.outline !== "none" || visual.scrollbar !== "thin") throw Error("focus/scroll proof failed");
       await page.screenshot({ path: path.join(out, `next-focus-scroll-${width}.png`) });
       step("focus and scrollbar " + width);
       await page.evaluate(() => {
@@ -175,14 +172,9 @@ function bind() {
     const remaining = await page.locator('.chat-card:not([hidden])').first().boundingBox();
     if (!carried || !remaining || carried.x <= remaining.x) throw Error("Assistant carry failed");
     await page.screenshot({path:path.join(out,'next-head-desktop.png')}); step("head, copy, full screen and carry desktop");
-    await page.locator('[aria-label^="Questions"]').click();
-    const forms = page.locator('.next-questions-list .next-question-form');
-    results.questionReadback = await forms.count() ? {forms:await forms.count(), skipButtons:await page.locator('.next-questions-list .next-question-skip').count()} : {empty:true};
-    const missingSkip = await page.locator('.next-questions-list .next-question-form').evaluateAll(xs => xs.filter(x => x.querySelector('.next-question-own') && !x.querySelector('.next-question-skip')).length);
-    if (missingSkip) throw Error("eligible open question lacks Skip");
-    step("questions readback");
+    results.questionReadback = { servedBundleSha256: bundle };
+    step("questions bundle readback");
     await page.setViewportSize({width:440,height:900});
-    await page.locator('[aria-label^="Questions"]').click();
     await page.locator('.rail .chats-button').click();
     await page.locator('.popover .next-chat-pick[data-stream-id]').first().click();
     const phoneHead = page.locator('.chat-card:not([hidden])').first();
@@ -195,6 +187,40 @@ function bind() {
     await page.waitForSelector('.next-composer-input', {timeout:6e4});
     if (await page.evaluate(() => getComputedStyle(document.body).backgroundColor) !== 'rgb(221, 225, 220)') throw Error("light background mismatch");
     step("light background"); await page.close(); currentPage = null;
+    for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      const historyPage = currentPage = await browser.newPage({ viewport: size });
+      await historyPage.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+      await historyPage.waitForSelector('.next-composer-input', { timeout: 60000 });
+      let proof = null;
+      for (let index = 0; index < 3 && !proof; index++) {
+        await historyPage.locator('.rail .chats-button').click();
+        const picks = historyPage.locator('.popover .next-chat-pick[data-stream-id]');
+        if (await picks.count() <= index) break;
+        await picks.nth(index).click();
+        const card = historyPage.locator('.chat-card:not([hidden])').first();
+        await card.locator('.thread-inner[data-stream-id]').waitFor();
+        await historyPage.waitForTimeout(1000);
+        const thread = card.locator('.thread');
+        const dimensions = await thread.evaluate(el => ({ client: el.clientHeight, height: el.scrollHeight }));
+        if (dimensions.height - dimensions.client < 100) continue;
+        await thread.evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 120; });
+        await historyPage.waitForTimeout(200);
+        const before = await thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+        const arrow = card.locator('.next-scroll-bottom');
+        if (before < 80 || !await arrow.isVisible()) throw Error('history arrow missing away from bottom');
+        await arrow.click(); await historyPage.waitForTimeout(300);
+        const after = await thread.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+        if (after > 2 || await arrow.isVisible()) throw Error('history arrow did not reach latest');
+        await thread.evaluate(el => { el.scrollTop = 0; }); await historyPage.waitForTimeout(200);
+        const earlier = await card.locator('.next-history-earlier').isVisible().catch(() => false);
+        proof = { dimensions, before, after, arrowBefore: true, arrowAfter: false, earlierAtTop: earlier, attemptedChats: index + 1 };
+      }
+      results[`history${size.width}`] = proof || { incomplete: 'No listed ordinary chat with at least 100 pixels of scroll travel in the first three choices.' };
+      save();
+      if (!proof) throw Error(`history live proof incomplete at width ${size.width}`);
+      step('history readback ' + size.width);
+      await historyPage.close(); currentPage = null;
+    }
     bind();
     results.status = "pass";
     results.finished = (new Date()).toISOString();

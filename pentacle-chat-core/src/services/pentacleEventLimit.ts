@@ -1,0 +1,1 @@
+export const PENTACLE_PER_STREAM_MAX_EVENTS = 1200;

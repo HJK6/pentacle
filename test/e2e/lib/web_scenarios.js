@@ -681,6 +681,7 @@ const SCENARIOS = [
   ['next-head-copy-machine', require('./next_scenarios').headCopyMachine],
   ['next-assistant-full', require('./next_scenarios').assistantFull],
   ['next-assistant-carry', require('./next_scenarios').assistantCarry],
+  ['next-chat-history-window', require('./next_scenarios').chatHistoryWindow],
   ['next-fluid-two-chats', require('./next_scenarios').fluidTwoChats],
   ['next-fluid-move', require('./next_scenarios').fluidMove],
   ['next-fluid-sides', require('./next_scenarios').fluidSides],

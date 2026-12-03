@@ -43,7 +43,7 @@ const { createMicrophonePreference } = require('./microphone');
 const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
-const { FIRST_ROWS, PAGE_ROWS, newTailRows, createChatHistory } = require('./chat_history');
+const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
 const core = window.PentacleChatCore;
@@ -443,6 +443,34 @@ function historyNote(id, detail, status) {
   return historyReads.loadingOlder(id) ? '<div class="next-history-note" role="status">Loading earlier messages…</div>'
     : '<button type="button" class="next-history-earlier">Show earlier messages</button>';
 }
+// Measure real rows, not the thread's synthetic minimum height or its status line.
+function transcriptRows(element) {
+  return [...element.querySelectorAll('[data-transcript-key]')].filter(row => {
+    const rect = row.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && !row.parentElement.closest('[data-transcript-key]');
+  });
+}
+function normalBoundary(element) {
+  const rows = transcriptRows(element), scroller = element.parentElement;
+  if (!rows.length || !scroller.clientHeight) return null;
+  const bottom = rows.at(-1).getBoundingClientRect().bottom;
+  const padding = scroller.scrollHeight - (bottom - scroller.getBoundingClientRect().top + scroller.scrollTop);
+  const limit = bottom + Math.max(0, padding) - 8 * scroller.clientHeight;
+  return rows.find(row => row.getBoundingClientRect().top >= limit) || rows.at(-1);
+}
+function rowCountFor(element, id, key, max) {
+  let rowId;
+  try { rowId = JSON.parse(key)[1]; } catch { return max; }
+  const contains = count => store.selectSessionDetail(id, { visibleCount: count, includeDraft: false })
+    ?.transcriptItems?.some(item => item.id === rowId);
+  if (!contains(max)) return max; // Indivisible groups and synthetic rows stay whole.
+  let low = 1, high = max;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (contains(mid)) high = mid; else low = mid + 1;
+  }
+  return low;
+}
 // `place` is a saved scroll offset to return to: always for a chat just opened
 // here, and for one coming back into view only if its reader had moved up.
 // It is taken (true) once the stage has its final widths, since text reflows
@@ -469,6 +497,56 @@ function restoreTranscriptPlace(element, place) {
   }
   return place.top;
 }
+function updateBottom(element) {
+  const pane = paneFor(element), scroller = element.parentElement, control = pane.bottom;
+  if (!control) return;
+  control.hidden = !scroller.clientHeight || scroller.scrollHeight <= scroller.clientHeight || atLatest(scroller);
+  control.style.top = `${scroller.offsetTop + scroller.clientHeight - 40}px`;
+}
+function scheduleFill(element, id) {
+  const pane = paneFor(element), scroller = element.parentElement;
+  if (pane.fillDone || pane.fillPending || !id || !historyReads.canFill(id)) return;
+  if (pane.fillAwait) {
+    const retained = historyReads.retained(id);
+    if (!(retained.oldest < pane.fillAwait.oldest)) {
+      if (retained.count >= PENTACLE_PER_STREAM_MAX_EVENTS) pane.fillDone = true;
+      return;
+    }
+    pane.fillAwait = null;
+  }
+  const generation = pane.generation;
+  pane.fillPending = true;
+  window.requestAnimationFrame(async () => {
+    if (pane.generation !== generation) return;
+    pane.fillPending = false;
+    if (element.dataset.streamId !== id || pane.fillDone || !scroller.clientHeight) return;
+    const rows = transcriptRows(element);
+    if (rows.length && rows.at(-1).getBoundingClientRect().bottom - rows[0].getBoundingClientRect().top >= scroller.clientHeight) {
+      pane.fillDone = true; return;
+    }
+    const detail = store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
+    if (detail?.remainingCount > 0) {
+      pane.rows += Math.min(PAGE_ROWS, detail.remainingCount);
+      paintTranscript(element, id); return;
+    }
+    if (!historyReads.hasOlder(id)) { pane.fillDone = true; return; }
+    const retained = historyReads.retained(id);
+    pane.fillPending = true;
+    const result = await historyReads.loadOlderPage(id, () => pane.generation === generation && element.dataset.streamId === id && !pane.fillDone);
+    if (pane.generation !== generation || element.dataset.streamId !== id) return;
+    pane.fillPending = false;
+    const repeated = pane.lastFill?.before === result?.before && pane.lastFill?.next === result?.next;
+    pane.lastFill = result && { before: result.before, next: result.next };
+    if (!result?.ok || !result.received || result.before === result.next || repeated) { pane.fillDone = true; return; }
+    pane.fillAwait = { oldest: retained.oldest };
+    const waiting = pane.fillAwait;
+    window.setTimeout(() => {
+      if (pane.generation === generation && pane.fillAwait === waiting) { pane.fillDone = true; pane.fillAwait = null; }
+    }, 5000);
+    paintTranscript(element, id);
+    scheduleFill(element, id);
+  });
+}
 function paintTranscript(element, id, place = null) {
   const pane = paneFor(element), scroller = element.parentElement;
   paintRows(element, id);
@@ -486,7 +564,7 @@ function paintRows(element, id) {
   const pane = paneFor(element);
   if (element.dataset.streamId !== (id || '')) {
     delete element.dataset.rendered;
-    Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0 });
+    Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
   }
   element.dataset.streamId = id || '';
   if (!id) { element.textContent = 'Loading chat…'; return; }
@@ -495,11 +573,15 @@ function paintRows(element, id) {
   pane.deferred = false;
   const scroller = element.parentElement;
   // A pane out of view has no height to measure, so it keeps what its reader last chose.
-  const stick = !element.dataset.rendered || pane.pinned || (scroller.clientHeight > 0 && atLatest(scroller));
+  const stick = !element.dataset.rendered || pane.pinned;
+  if (pane.holding && !stick) return;
+  if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; }
+  const oldHtml = element.dataset.rendered, oldRows = pane.rows, oldTail = pane.tail;
+  const place = !stick && oldHtml !== undefined ? transcriptPlace(element) : null;
   const select = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
   let detail = select();
   // Further up the chat, new messages extend the window instead of sliding it.
-  const arrived = stick ? 0 : newTailRows(detail?.transcriptItems, pane.tail);
+  const arrived = stick ? 0 : newTailRows(store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems, pane.tail);
   if (arrived) { pane.rows += arrived; detail = select(); }
   pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
   const transcript = view.renderTranscriptTimelineHtml(detail, undefined, { showDashboardLinks: true, pictureCards: true, streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true });
@@ -512,6 +594,8 @@ function paintRows(element, id) {
   if (element.dataset.rendered === html && element.dataset.linkVersion === linkVersion) {
     decorateSendLines(element, store);
     pane.anchor = null;
+    updateBottom(element);
+    scheduleFill(element, id);
     return;
   }
   // Open agent and tool rows stay open across a repaint.
@@ -533,16 +617,52 @@ function paintRows(element, id) {
   hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
   imageAttachments.hydrate(element);
   void view.hydrateFileAttachments(element);
+  if (!pane.expanded && scroller.clientHeight && scroller.scrollHeight > 8 * scroller.clientHeight + 2) {
+    const boundary = normalBoundary(element);
+    const visible = place?.key && [...element.querySelectorAll('[data-transcript-key]')].find(row => row.dataset.transcriptKey === place.key);
+    if (place?.key && (!visible || (boundary && visible.getBoundingClientRect().top < boundary.getBoundingClientRect().top))) {
+      // The reader's row would be evicted. Keep the existing DOM until they return to its tail.
+      if (view.replaceTranscriptHtml) view.replaceTranscriptHtml(element, oldHtml);
+      else element.innerHTML = oldHtml;
+      element.dataset.rendered = oldHtml; pane.rows = oldRows; pane.tail = oldTail; pane.holding = true;
+      decorateSendLines(element, store); decorateAgentRows(element);
+      if (element === assistantInner) linkAssistantNames(element, targets);
+      markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
+      pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
+      hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
+      imageAttachments.hydrate(element); void view.hydrateFileAttachments(element);
+      moveTo(scroller, pane, restoreTranscriptPlace(element, place));
+      updateBottom(element);
+      return;
+    }
+    const count = boundary && rowCountFor(element, id, boundary.dataset.transcriptKey, pane.rows);
+    if (count && count < pane.rows) {
+      pane.rows = count;
+      paintRows(element, id);
+      if (place && !stick) moveTo(scroller, pane, restoreTranscriptPlace(element, place));
+      return;
+    }
+  }
   if (pane.anchor) {
     // Earlier messages were added above; keep the reader's place.
-    moveTo(scroller, pane, Math.max(0, pane.anchor.top + scroller.scrollHeight - pane.anchor.height));
+    const top = pane.anchor.key ? restoreTranscriptPlace(element, pane.anchor)
+      : pane.anchor.top + scroller.scrollHeight - pane.anchor.height;
+    moveTo(scroller, pane, Math.max(0, top));
     pane.anchor = null;
   } else if (stick) moveTo(scroller, pane, scroller.scrollHeight);
-  pane.pinned = stick;
+  pane.pinned = pane.expanded ? atLatest(scroller) : stick;
+  updateBottom(element);
+  scheduleFill(element, id);
 }
 async function showEarlier(element) {
   const pane = paneFor(element), id = element.dataset.streamId, scroller = element.parentElement;
   if (!id || pane.loading) return;
+  pane.fillDone = true;
+  if (pane.holding) {
+    const all = store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false });
+    pane.rows += newTailRows(all?.transcriptItems, pane.tail);
+    pane.holding = false;
+  }
   const remaining = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false })?.remainingCount || 0;
   if (!remaining()) {
     if (!historyReads.hasOlder(id)) return;
@@ -557,26 +677,52 @@ async function showEarlier(element) {
   }
   const more = remaining();
   if (more && !selecting(element)) {
-    pane.anchor = { top: scroller.scrollTop, height: scroller.scrollHeight };
+    pane.anchor = { ...(transcriptPlace(element) || { top: scroller.scrollTop }), height: scroller.scrollHeight };
     pane.rows += Math.min(PAGE_ROWS, more);
+    pane.expanded = true;
   }
   paintTranscript(element, id);
 }
 function attachTranscript(transcript, source) {
   const scroller = transcript.parentElement;
   const pane = paneFor(transcript);
+  const bottom = pane.bottom = button('Scroll to bottom', '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v15m-6-6 6 6 6-6"/></svg>', 'next-scroll-bottom');
+  bottom.hidden = true;
+  scroller.parentElement.insertBefore(bottom, scroller.nextSibling);
+  bottom.addEventListener('click', () => {
+    pane.fillDone = true; pane.expanded = false; pane.holding = false; pane.rows = FIRST_ROWS; pane.pinned = true;
+    paintTranscript(transcript, transcript.dataset.streamId);
+    moveTo(scroller, pane, scroller.scrollHeight); updateBottom(transcript);
+  });
+  for (const type of ['wheel', 'touchstart']) scroller.addEventListener(type, () => { pane.fillDone = true; }, { passive: true });
+  scroller.addEventListener('keydown', event => {
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) pane.fillDone = true;
+  });
   scroller.addEventListener('scroll', () => {
     // Only the reader moving up lets go of the latest message; a pane that grows or narrows does not.
     if (!scroller.clientHeight) return;
-    const top = scroller.scrollTop, up = top < pane.lastTop;
+    const top = scroller.scrollTop, up = top < pane.lastTop, down = top > pane.lastTop;
     pane.lastTop = top;
-    if (atLatest(scroller)) pane.pinned = true;
-    else if (up) pane.pinned = false;
-    if (up && top < 160 && transcript.querySelector('.next-history-earlier')) void showEarlier(transcript);
+    if (up || down) pane.fillDone = true;
+    if (atLatest(scroller)) {
+      pane.pinned = true;
+      if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; paintTranscript(transcript, transcript.dataset.streamId); }
+    } else if (up) pane.pinned = false;
+    if (down && pane.expanded) {
+      const boundary = normalBoundary(transcript), viewport = scroller.getBoundingClientRect();
+      if (boundary && viewport.top >= boundary.getBoundingClientRect().top) {
+        const place = transcriptPlace(transcript);
+        pane.expanded = false; pane.rows = rowCountFor(transcript, transcript.dataset.streamId, boundary.dataset.transcriptKey, pane.rows);
+        paintTranscript(transcript, transcript.dataset.streamId, place);
+      }
+    }
+    updateBottom(transcript);
   }, { passive: true });
   // Late pictures, a new width or a returning card change the height; a reader at the latest message stays there.
   // A row the reader just opened is theirs to read, so that growth does not move them.
   if (window.ResizeObserver) new ResizeObserver(() => {
+    updateBottom(transcript);
+    if (!pane.fillDone && !pane.fillPending) scheduleFill(transcript, transcript.dataset.streamId);
     if (!pane.pinned || pane.anchor || !scroller.clientHeight) return;
     if (Date.now() - pane.touched < 500) pane.pinned = atLatest(scroller);
     else moveTo(scroller, pane, scroller.scrollHeight);

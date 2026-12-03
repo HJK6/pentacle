@@ -402,8 +402,9 @@ test('a chat opens on its latest 120 rows and each earlier step adds 48 above th
   const select = s.window.PentacleChatStore.selectSessionDetail;
   s.window.PentacleChatStore.selectSessionDetail = (id, options) => {
     if (id !== 'fixture:a') return select(id, options);
-    shown = Math.min(total, options.visibleCount);
-    return { transcriptItems: Array.from({ length: shown }, (_, i) => ({ id: 'm' + (total - shown + i) })), remainingCount: total - shown };
+    const count = options.visibleCount === 'all' ? total : Math.min(total, options.visibleCount);
+    if (options.visibleCount !== 'all') shown = count;
+    return { transcriptItems: Array.from({ length: count }, (_, i) => ({ id: 'm' + (total - count + i) })), remainingCount: total - count };
   };
   s.window.PentacleChatView.renderTranscriptTimelineHtml = detail => `<p>${detail?.transcriptItems?.length ?? 0} rows</p>`;
   const thread = s.$('[data-pane=chat] .thread');
@@ -412,6 +413,9 @@ test('a chat opens on its latest 120 rows and each earlier step adds 48 above th
   s.update();
   assert.equal(shown, 120);
   assert.match(s.$('[data-pane=chat] .thread-inner').textContent, /120 rows/);
+  thread.scrollTop = 500; thread.dispatchEvent(new s.window.Event('scroll'));
+  thread.scrollTop = 20; thread.dispatchEvent(new s.window.Event('scroll'));
+  assert.equal(shown, 120, 'scrolling near the top does not expand history');
   thread.scrollTop = 500; thread.dispatchEvent(new s.window.Event('scroll'));
   const earlier = () => s.$('[data-pane=chat] .next-history-earlier');
   earlier().click();
@@ -1150,4 +1154,26 @@ test('a press on the machine mark starts the same header grab', async t => {
   const mark=s.$('[data-pane=chat] .next-chat-machine');assert.equal(mark.hidden,false);
   const down=new s.window.Event('pointerdown',{bubbles:true});Object.assign(down,{button:0,pointerType:'mouse',pointerId:2,clientX:200,clientY:100});mark.dispatchEvent(down);
   assert.equal(captured,1);
+});
+
+test('each conversation has its own hidden scroll-to-bottom control when it does not overflow', async t => {
+  const s=openShell(t); await flush(); s.choose('a');
+  const assistant=s.$('[data-pane=assistant] .next-scroll-bottom');
+  const chat=s.$('[data-pane=chat] .next-scroll-bottom');
+  assert.ok(assistant && chat && assistant!==chat);
+  for (const button of [assistant,chat]) { assert.equal(button.getAttribute('aria-label'),'Scroll to bottom'); assert.equal(button.title,'Scroll to bottom'); assert.equal(button.hidden,true); }
+});
+
+test('the scroll-to-bottom control affects only its own conversation', async t => {
+  const s=openShell(t); await flush(); s.choose('a'); s.choose('b'); await flush();
+  const first=s.$('[data-pane=chat] .thread'), second=s.$('[data-pane=chat2] .thread');
+  for (const thread of [first,second]) {
+    Object.defineProperty(thread,'clientHeight',{configurable:true,value:400});
+    Object.defineProperty(thread,'scrollHeight',{configurable:true,value:1400});
+    thread.scrollTop=1000; thread.dispatchEvent(new s.window.Event('scroll'));
+  }
+  first.scrollTop=600; first.dispatchEvent(new s.window.Event('scroll'));
+  const own=s.$('[data-pane=chat] .next-scroll-bottom'), other=s.$('[data-pane=chat2] .next-scroll-bottom');
+  assert.equal(own.hidden,false); assert.equal(other.hidden,true);
+  own.click(); assert.equal(first.scrollTop,1400); assert.equal(second.scrollTop,1000); assert.equal(own.hidden,true);
 });

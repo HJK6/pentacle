@@ -613,8 +613,12 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-history-note,.next-history-earlier{align-self:center;color:var(--faint);font-size:12.5px;text-align:center}
 /* Alone in a chat, the line sits mid-pane rather than at the foot. */
 .thread-inner:has(>.next-history-note:only-child){justify-content:center}
-.next-history-earlier{padding:5px 12px;border-radius:9px}
+.next-history-earlier{padding:5px 12px;border-radius:9px;color:var(--dim);background:var(--raised);box-shadow:inset 0 0 0 1px var(--line-strong)}
 .next-history-earlier:hover{background:var(--hover);color:var(--text)}
+.chat-card{position:relative}
+.next-scroll-bottom{position:absolute;z-index:2;left:50%;transform:translateX(-50%);width:32px;height:32px;display:grid;place-items:center;border-radius:50%;color:var(--dim);background:var(--raised);box-shadow:inset 0 0 0 1px var(--line-strong)}
+.next-scroll-bottom[hidden]{display:none}
+.next-scroll-bottom:hover{background:var(--hover);color:var(--text)}
 .next-history-retry{margin-left:8px;color:var(--accent)}
 
 /* xterm names its own root .terminal too; only the mount carries the frame.
