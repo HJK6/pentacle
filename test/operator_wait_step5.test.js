@@ -120,19 +120,18 @@ test('slow web complete and capped list rows keep a newer snooze and a newer ret
   assert.equal(hasUntil(current()), false);
 });
 
-function questionControls(t, { notifications, cc = {}, sendLaterMessage, retryLaterMessage, laterMessageState } = {}) {
+function questionControls(t, { notifications, dom = new JSDOM('<div id="list"></div><div id="card"></div>', { url: 'https://fixture.example' }), ...options } = {}) {
   const { createQuestions } = require('../renderer/next/questions');
-  const dom = new JSDOM('<div id="list"></div><div id="card"></div>');
   const document = dom.window.document;
   const list = document.querySelector('#list');
   const card = document.querySelector('#card');
   const inventory = { lanes: [{ lane_id: 'fixture-lane', title: 'Workspace', goals: [], goals_total: 0,
     members: [{ spec_id: 'fixture-item', title: 'Review notes', goal_id: null }], members_total: 1 }] };
-  const control = createQuestions({ document, inventory, notifications, cc, sendLaterMessage, retryLaterMessage, laterMessageState });
+  const control = createQuestions({ document, inventory, notifications, storage: dom.window.localStorage, ...options });
   control.mountList(list);
   control.mountCards(card, { level: 'lane', laneId: 'fixture-lane' });
   t.after(() => { control.dispose(); dom.window.close(); });
-  return { list, card, control };
+  return { dom, list, card, control };
 }
 
 function cardQuestion(id, fields = {}) {
@@ -168,6 +167,56 @@ test('snoozed web cards leave counts and inline placements, stay in Later and re
   assert.equal(control.getSnapshot().openCount, 2);
   assert.equal(list.querySelector('details'), null);
   assert.ok(list.querySelector('[data-question-id="sleeping"]'));
+  assert.equal(card.querySelector('article').dataset.questionId, 'sleeping');
+});
+
+test('a web restart presents a return once on the opened lane card', t => {
+  const ordinary = cardQuestion('ordinary', { snoozed_until: null });
+  const sleeping = cardQuestion('sleeping', { snoozed_until: until });
+  const returned = cardQuestion('sleeping', { snoozed_until: null });
+  const first = questionControls(t, { notifications: [ordinary, sleeping] });
+  assert.equal(first.card.querySelector('article').dataset.questionId, 'ordinary');
+  first.control.dispose();
+
+  first.card.hidden = true;
+  const hiddenRestart = questionControls(t, { dom: first.dom, notifications: [ordinary, returned] });
+  hiddenRestart.control.dispose();
+  first.card.hidden = false;
+  const restarted = questionControls(t, { dom: first.dom, notifications: [ordinary, returned] });
+  assert.equal(restarted.control.getSnapshot().openCount, 2);
+  assert.equal(restarted.card.querySelector('article').dataset.questionId, 'sleeping');
+  restarted.card.querySelector('[aria-label="Previous question"]').click();
+  restarted.control.update();
+  assert.equal(restarted.card.querySelector('article').dataset.questionId, 'ordinary');
+  restarted.control.dispose();
+
+  const nextRestart = questionControls(t, { dom: first.dom, notifications: [ordinary, returned] });
+  assert.equal(nextRestart.card.querySelector('article').dataset.questionId, 'ordinary');
+});
+
+test('a Later heading passes the displayed lane placement to navigation', t => {
+  const onOpenSpec = t.mock.fn();
+  const { list } = questionControls(t, {
+    notifications: [cardQuestion('later', { snoozed_until: until })], onOpenSpec,
+  });
+  clickText(list, 'Later · 1');
+  list.querySelector('.next-question-heading-link').click();
+  assert.equal(onOpenSpec.mock.callCount(), 1);
+  const [specId, placement] = onOpenSpec.mock.calls[0].arguments;
+  assert.equal(specId, 'fixture-item');
+  assert.equal(placement?.laneId, 'fixture-lane');
+});
+
+test('a Later card retries its failed placement lookup', t => {
+  const retryQuestionIdentity = t.mock.fn(async () => true);
+  const card = cardQuestion('later', { spec_id: undefined, snoozed_until: until });
+  const { list } = questionControls(t, {
+    notifications: [{ ...card, question_identity_pending: true, question_identity_failed: true }],
+    retryQuestionIdentity,
+  });
+  clickText(list, 'Later · 1');
+  clickText(list, 'Retry');
+  assert.equal(retryQuestionIdentity.mock.callCount(), 1);
 });
 
 test('web Later is gated by the durable field and applies the longest preset to the displayed question', async t => {
@@ -211,6 +260,11 @@ test('web Something else sends one assistant message and uses the existing send 
   assert.deepEqual(send.mock.calls.map(call => call.arguments[0]), ['Later for question current "Question current": After the next review']);
   assert.equal(snooze.mock.callCount(), 0);
   assert.equal(control.getSnapshot().openCount, 1);
+  const sending = [...card.querySelectorAll('button')].find(button => button.textContent === 'Sending…');
+  assert.equal(sending?.disabled, true);
+  sending.dispatchEvent(new card.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
+  assert.equal(retry.mock.callCount(), 0);
+  assert.doesNotMatch(card.textContent, /Message could not be sent/);
 
   status = { status: 'failed', error: 'Send failed' };
   control.update();

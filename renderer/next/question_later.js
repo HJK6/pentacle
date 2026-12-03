@@ -24,6 +24,15 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
     return control;
   }
 
+  function setDisabled(control, disabled) {
+    control.dataset.laterDisabled = String(disabled);
+    control.disabled = disabled;
+  }
+
+  function canRetry(status) {
+    return ['failed', 'indeterminate'].includes(status?.status);
+  }
+
   async function snooze(item, until) {
     const state = stateFor(item.id);
     if (state.sending) return;
@@ -44,6 +53,7 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
 
   function send(item, state) {
     if (state.sending || !state.draft.trim()) return;
+    if (state.sendId && !canRetry(laterMessageState?.(state.sendId))) return;
     state.error = '';
     try {
       if (state.sendId) {
@@ -72,10 +82,10 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       redraw();
     });
     later.setAttribute('aria-expanded', String(!!state.mode));
-    later.disabled = state.sending;
+    setDisabled(later, state.sending);
     if (isLater) {
       const bringBack = button(actions, 'Bring back now', () => { void snooze(item, null); });
-      bringBack.disabled = state.sending;
+      setDisabled(bringBack, state.sending);
     }
 
     const error = state.error || sendStatus?.error;
@@ -89,9 +99,9 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       presets.className = 'next-question-actions';
       panel.appendChild(presets);
       for (const { label, durationMs } of QUESTION_SNOOZE_PRESETS) {
-        button(presets, label, () => { void snooze(item, new Date(Date.now() + durationMs).toISOString()); }).disabled = state.sending;
+        setDisabled(button(presets, label, () => { void snooze(item, new Date(Date.now() + durationMs).toISOString()); }), state.sending);
       }
-      button(presets, 'Something else', () => { state.mode = 'custom'; redraw(); }).disabled = state.sending;
+      setDisabled(button(presets, 'Something else', () => { state.mode = 'custom'; redraw(); }), state.sending);
     } else if (state.mode === 'custom' && sendStatus?.status !== 'sent') {
       const input = document.createElement('textarea');
       input.className = 'next-question-own';
@@ -101,12 +111,15 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       input.value = state.draft;
       input.readOnly = !!state.sendId;
       panel.appendChild(input);
-      const failed = error || ['failed', 'indeterminate'].includes(sendStatus?.status);
-      const submit = button(panel, failed ? 'Retry' : state.sendId ? 'Sending…' : 'Send to front desk', () => send(item, state));
-      submit.disabled = !state.draft.trim() || (!!state.sendId && !failed);
+      const retry = canRetry(sendStatus);
+      const waiting = !!state.sendId && !retry;
+      const label = retry || (!state.sendId && error) ? 'Retry' : waiting ? 'Sending…' : 'Send to front desk';
+      const submit = button(panel, label, () => send(item, state));
+      setDisabled(submit, state.sending || waiting || !state.draft.trim());
       input.addEventListener('input', () => {
+        if (input.disabled || input.readOnly) return;
         state.draft = input.value;
-        submit.disabled = !state.draft.trim();
+        setDisabled(submit, state.sending || waiting || !state.draft.trim());
       });
     }
     if (sendStatus?.status === 'sent' && state.mode === 'custom') {

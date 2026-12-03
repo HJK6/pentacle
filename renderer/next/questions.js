@@ -8,6 +8,7 @@ const { createQuestionLater } = require('./question_later');
 
 const RECEIPT_MS = 2600;
 const ANSWERED_STATES = new Set(['answered', 'consumed']);
+const SNOOZED_PRESENTATION_KEY = 'pentacle.next.questions.observedSnoozes';
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -318,9 +319,19 @@ function createQuestions(options = {}) {
   let projection;
   const later = createQuestionLater({ ...options, document: doc, cc, redraw: renderAll });
   const snoozedIds = new Set();
-  const returnedIds = new Set();
+  try {
+    const held = JSON.parse(options.storage?.getItem(SNOOZED_PRESENTATION_KEY) || '[]');
+    if (Array.isArray(held)) {
+      for (const id of held) if (typeof id === 'string' && id) snoozedIds.add(id);
+    }
+  } catch { /* storage may be unavailable in this browser */ }
   let unsubscribeReads = null;
   let disposed = false;
+
+  function saveObservedSnoozes() {
+    try { options.storage?.setItem(SNOOZED_PRESENTATION_KEY, JSON.stringify([...snoozedIds])); }
+    catch { /* live presentation still works without storage */ }
+  }
 
   function currentData() {
     if (!dataOverrides.has('inventory') && typeof options.getInventory === 'function') data.inventory = options.getInventory();
@@ -367,12 +378,13 @@ function createQuestions(options = {}) {
       own.classList.toggle('is-dimmed', draft.mode === 'pick' && !!draft.text.trim());
     }
     const send = form.querySelector('.next-question-send');
+    const blocked = ['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'].includes(current.phase);
     if (send) {
-      send.disabled = !hasAnswer(item.model, draft) || ['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'].includes(current.phase);
+      send.disabled = !hasAnswer(item.model, draft) || blocked;
     }
     form.querySelectorAll('button,textarea').forEach((control) => {
       if (control === send) return;
-      control.disabled = ['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'].includes(current.phase);
+      control.disabled = blocked || control.dataset.laterDisabled === 'true';
     });
   }
 
@@ -406,18 +418,26 @@ function createQuestions(options = {}) {
   }
 
   function computeProjection() {
-    projection = buildQuestionPlacement({ ...currentData(), laneReads });
-    for (const item of projection.snoozed) snoozedIds.add(item.id);
-    for (const item of projection.questions) {
-      if (snoozedIds.delete(item.id)) returnedIds.add(item.id);
+    const data = currentData();
+    projection = buildQuestionPlacement({ ...data, laneReads });
+    let changed = false;
+    for (const item of projection.snoozed) {
+      if (snoozedIds.has(item.id)) continue;
+      snoozedIds.add(item.id);
+      changed = true;
     }
+    for (const notification of asArray(data.notifications)) {
+      if (durableQuestionNotificationId(notification) && !isOpenDurableQuestion(notification)) {
+        changed = snoozedIds.delete(questionId(notification)) || changed;
+      }
+    }
+    if (changed) saveObservedSnoozes();
   }
 
   function refresh() {
     if (disposed) return;
     computeProjection();
     renderAll();
-    returnedIds.clear();
     for (const laneId of projection.requestedMembers) requestRead(laneId, 'members');
     for (const laneId of projection.requestedGoals) requestRead(laneId, 'goals');
     emit();
@@ -767,7 +787,8 @@ function createQuestions(options = {}) {
   }
 
   function retryForQuestion(id) {
-    const item = getSnapshot().list.find((candidate) => candidate.id === id);
+    const { list, snoozed } = getSnapshot();
+    const item = list.find(candidate => candidate.id === id) || snoozed.find(candidate => candidate.id === id);
     if (!item) return Promise.resolve(false);
     if (item.placement.retryIdentity && typeof options.retryQuestionIdentity === 'function') {
       return Promise.resolve(options.retryQuestionIdentity()).catch(() => false);
@@ -816,7 +837,7 @@ function createQuestions(options = {}) {
         element('span', 'next-question-heading-separator', link, '·');
         element('span', 'next-question-goal-title', link, placement.goalTitle);
       }
-      link.addEventListener('click', () => options.onOpenSpec?.(placement.specId));
+      link.addEventListener('click', () => options.onOpenSpec?.(placement.specId, placement));
       return;
     }
     if (placement.kind === 'chat' && placement.chatId && placement.chatTitle) {
@@ -896,7 +917,7 @@ function createQuestions(options = {}) {
     if (!about) return;
     const link = element('button', 'next-question-about', parent, about);
     link.type = 'button';
-    link.addEventListener('click', () => options.onOpenSpec?.(placement.specId));
+    link.addEventListener('click', () => options.onOpenSpec?.(placement.specId, placement));
   }
 
   function renderCardItem(parent, mount, items, index, context) {
@@ -988,12 +1009,13 @@ function createQuestions(options = {}) {
     const items = itemsForContext(snapshot, mount.context);
     if (!items.length) return;
     const key = scopeKey(mount.context);
-    const returned = items.find(item => returnedIds.has(item.id));
+    const returned = items.find(item => snoozedIds.has(item.id));
     const selectedId = returned?.id || pageByScope.get(key);
     let index = selectedId ? items.findIndex((item) => item.id === selectedId) : 0;
     if (index < 0) index = 0;
     pageByScope.set(key, items[index].id);
     renderCardItem(mount.container, mount, items, index, mount.context);
+    if (returned && !mount.container.closest('[hidden]') && snoozedIds.delete(returned.id)) saveObservedSnoozes();
   }
 
   function renderAll() {
