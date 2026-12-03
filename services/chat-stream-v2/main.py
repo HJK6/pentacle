@@ -407,11 +407,38 @@ def _refresh_capacity(owner):
 
 
 def attach_ingest_reactions(ingest, presence=None):
-    """The provenance realign, the capacity refresh and the identity incident
+    """Provenance capture and realignment, the capacity refresh and the identity incident
     follow the pump's facts; `run()` and the tests that assert them call this."""
     import usage_accounting
     from error_adapters import ErrorFact
-    from ingest import IngestHooks
+    from ingest import IngestHooks, log as ingest_log
+    from usage_provenance import MAX_ITEMS, PAYLOAD_VERSION
+
+    async def record_provenance(sid: str, provider: str, records: list[dict], st) -> None:
+        """Local provenance through the same sink as satellites; best effort."""
+        if ingest.provenance is None or not records:
+            return
+        try:
+            bound = (st.path, st.session_id)
+            if st.provenance_state.get("_bound") != bound:
+                # Rebind (new file or native session) within one generation.
+                st.provenance_state.clear()
+                st.provenance_state["_bound"] = bound
+            items = usage_accounting.native_provenance(
+                provider, records, native_session_id=st.session_id or None,
+                state=st.provenance_state, proof=True,
+            )
+            for start in range(0, len(items), MAX_ITEMS):
+                result = await ingest.provenance.admit(ingest.local_host, {
+                    "version": PAYLOAD_VERSION,
+                    "items": items[start:start + MAX_ITEMS],
+                })
+                if isinstance(result, dict) and (result.get("error") or result.get("rejected")
+                        or (result.get("counts") or {}).get("history_unavailable")):
+                    ingest._hold_position(sid, st, "provenance_rejected")
+        except Exception as exc:  # noqa: BLE001 - backfill is the authority; ingest continues
+            ingest._hold_position(sid, st, "provenance_observation")
+            ingest_log.warning("usage provenance failed sid=%s: %s", sid, exc)
 
     def span_partly_consumed(provider: str, consumed: list[dict], *, native_session_id, state: dict) -> None:
         usage_accounting.native_provenance(provider, consumed, native_session_id=native_session_id,
@@ -421,7 +448,7 @@ def attach_ingest_reactions(ingest, presence=None):
         fact = ErrorFact("integrity", "ingest_identity_blocked", episode, stage=reason)
         return await ingest.alerts.error(fact) if ingest.alerts is not None else None
 
-    ingest.hooks = IngestHooks(on_span_partly_consumed=span_partly_consumed,
+    ingest.hooks = IngestHooks(on_provenance=record_provenance, on_span_partly_consumed=span_partly_consumed,
                                on_batch_broadcast=_refresh_capacity(ingest), on_identity_blocked=identity_blocked)
     if presence is not None:
         ingest.hooks.on_claude_turn = presence.observe_claude_turn
