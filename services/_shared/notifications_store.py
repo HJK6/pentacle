@@ -515,6 +515,8 @@ def _resurface_due(last_resurfaced_at: str | None, ts: str) -> bool:
 
 def _question_row_to_dict(row: sqlite3.Row) -> dict:
     record = dict(row)
+    if record["state"] != QUESTION_STATE_OPEN:
+        record["snoozed_until"] = None
     raw_envelope = record.get("envelope")
     if raw_envelope is None or raw_envelope == "":
         record["envelope"] = {}

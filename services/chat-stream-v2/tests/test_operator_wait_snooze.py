@@ -180,9 +180,12 @@ async def test_past_malformed_closed_and_clear_or_replace(tmp_path):
         assert [call.args[0]["notification"]["question"]["snoozed_until"]
                 for call in broadcast.await_args_list] == [FUTURE, LATER, None]
         assert (await notify._db.call("get_notification", notification_id))["expires_at"] is None
+        assert (await snooze(notify))["type"] == "prompt.snooze.ok"
         result = await notify.prompt({"type": "prompt.cancel", "question_id": "q-one",
                                       "_auth_context": OPERATOR})
         assert result["type"] == "prompt.cancel.ok"
+        assert (result["question"]["state"], result["question"]["snoozed_until"]) == ("dismissed", None)
+        assert result["notification"]["question"]["snoozed_until"] is None
         assert (await snooze(notify))["error_code"] == "question_terminal_state"
 
 
@@ -267,6 +270,7 @@ async def test_answers_use_existing_routes_while_snoozed(tmp_path, route):
             reply = await h.answer("q-lead")
             assert reply["type"] == "voice_answer.answer.ok", reply
             assert await h.state("q-lead") == "answered"
+            assert (await h.notify._db.call("get_agent_question", "q-lead"))["snoozed_until"] is None
         return
     async with questions(tmp_path) as (notify, _):
         original = (await ask(notify))["question"]
@@ -278,7 +282,9 @@ async def test_answers_use_existing_routes_while_snoozed(tmp_path, route):
             request.update(notification_id=original["notification_id"], action_kind="yes_no")
         reply = await notify.wire_handlers()[route](request)
         assert reply["type"] == f"{route}.ok", reply
-        assert (await notify._db.call("get_agent_question", "q-one"))["state"] == "answered"
+        question = await notify._db.call("get_agent_question", "q-one")
+        assert (question["state"], question["snoozed_until"]) == ("answered", None)
+        assert reply["notification"]["question"]["snoozed_until"] is None
 
 
 @pytest.mark.asyncio
@@ -293,12 +299,13 @@ async def test_composite_chat_answer_uses_existing_proxy_while_snoozed(tmp_path)
         server.notify = notify
         reply = await server._assistant_question_answer("q-one", "Yes", {"_auth_context": OPERATOR})
         assert reply["ok"], reply
-        assert (await notify._db.call("get_agent_question", "q-one"))["state"] == "answered"
+        question = await notify._db.call("get_agent_question", "q-one")
+        assert (question["state"], question["snoozed_until"]) == ("answered", None)
 
 
 @pytest.mark.asyncio
 async def test_close_expires_snooze_and_handoff_moves_only_ordinary_questions(tmp_path):
-    async with questions(tmp_path) as (notify, _):
+    async with questions(tmp_path) as (notify, broadcast):
         await ask(notify)
         await ask(notify, "q-moves", asker=FD)
         # The handoff subsystem creates approvals directly through the notification store.
@@ -312,7 +319,12 @@ async def test_close_expires_snooze_and_handoff_moves_only_ordinary_questions(tm
         for qid in ("q-one", "q-moves", "q-stays"):
             assert (await snooze(notify, qid))["type"] == "prompt.snooze.ok"
         assert await notify.expire_questions_for_closed_producer(LEAD, generation=LEAD)
-        assert (await notify._db.call("get_agent_question", "q-one"))["state"] == "expired"
+        expired = await notify._db.call("get_agent_question", "q-one")
+        assert (expired["state"], expired["snoozed_until"]) == ("expired", None)
+        expired_card = broadcast.await_args.args[0]["notification"]["question"]
+        assert (expired_card["state"], expired_card["snoozed_until"]) == ("expired", None)
+        listed = await notify.prompt({"type": "prompt.list"})
+        assert next(q for q in listed["questions"] if q["question_id"] == "q-one")["snoozed_until"] is None
         assert await notify.transfer_questions_for_handoff(
             {"stream_id": FD, "session_generation": FD},
             {"stream_id": OTHER, "session_generation": OTHER},
