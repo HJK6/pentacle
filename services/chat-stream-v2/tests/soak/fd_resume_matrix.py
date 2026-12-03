@@ -42,10 +42,10 @@ def write_memory(root: Path) -> Path:
     """Minimal live work tree so `--spec-id` resolves to the recovery spec."""
     memory = root / "memory"
     work = memory / "work"
-    folder = work / "backlog" / RECOVERY_TOPIC
+    folder = work / "in_progress" / RECOVERY_TOPIC
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "spec.md").write_text(
-        f"---\nid: {RECOVERY_SPEC}\ntitle: FD routing recovery\nstatus: backlog\n---\n", encoding="utf-8")
+        f"---\nid: {RECOVERY_SPEC}\ntitle: FD routing recovery\nstatus: in_progress\n---\n", encoding="utf-8")
     statuses = [{"name": n, "order": i, "display_label": n, "is_terminal": n in {"completed", "deprecated"}}
                 for i, n in enumerate(("backlog", "ready_for_dev", "in_progress", "completed", "deprecated"), 1)]
     (work / "statuses.json").write_text(json.dumps({"version": 2, "statuses": statuses}), encoding="utf-8")
@@ -491,6 +491,7 @@ def run_handoff_recovery(root: Path, evidence: Path, *, assistant_role: str | No
         attach = fd.op({"type": "session.spec_update", "action": "attach", "host": LOCAL_HOST,
                         "session_name": "opv2", "spec_id": RECOVERY_TOPIC})
         cell.note("operator_attach", reply=attach)
+        assert attach.get("type") == "session.spec_update.ok", attach
         fd.configure_composites("fd0", "daff")
         daff_before = [r for r in fd.binding_rows() if r["name"] == "daff"]
 
