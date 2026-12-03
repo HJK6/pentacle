@@ -1351,8 +1351,8 @@ module.exports.headOneMachine = isolated(async ctx => {
   await ctx.configureSingleHost();
   await fluidVisit(ctx);
   await railClick(ctx.session, 'Chats');
-  await ctx.session.waitFor(`!!document.querySelector('.popover [data-stream-id="${fluidA}"]')`, { timeoutMs: ctx.timeoutMs });
-  if (!await ctx.session.click(`.popover [data-stream-id="${fluidA}"]`)) throw new Error('single-host fixture chat is missing');
+  await ctx.session.waitFor(`!!document.querySelector('.popover [data-stream-id="${fluidB}"]')`, { timeoutMs: ctx.timeoutMs });
+  if (!await ctx.session.click(`.popover [data-stream-id="${fluidB}"]`)) throw new Error('single-host fixture chat is missing');
   await ctx.session.waitFor("!!document.querySelector('.chat-card:not([hidden]) .card-head')", { timeoutMs: ctx.timeoutMs });
   const one = await ctx.session.eval("(() => {const h=document.querySelector('.chat-card:not([hidden]) .card-head'),m=h.querySelector('.next-chat-machine'),t=h.querySelector('.next-chat-title');return {hidden:m.hidden,left:t.getBoundingClientRect().left-h.getBoundingClientRect().left}})()");
   fluidCheck(ctx,'one known machine has no mark and title begins at the mark position',one.hidden && Math.abs(one.left-18)<.5,one);
