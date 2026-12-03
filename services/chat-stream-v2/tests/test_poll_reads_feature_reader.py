@@ -149,6 +149,7 @@ def test_due_schedule_work_runs_the_same_writer_transactions_and_rows(tmp_path, 
     for label in ("reader", "writer"):
         store, spawn, surface = schedule_world(tmp_path / label, kind)
         try:
+            run(store.submit(flush))
             with monkeypatch.context() as patch:
                 seen = record_calls(patch)
                 if label == "writer":
