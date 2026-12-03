@@ -2716,10 +2716,7 @@ class Server:
                     code = "operator_auth_required"
             if code:
                 self._diag_auth_failure(websocket, code)
-                denied = {"type": f"{verb}.error", "error_code": code}
-                if request_id is not None:
-                    denied["request_id"] = request_id
-                return [denied]
+                return [self._auth_error_frame(verb, request_id, code)]
             # External scoped ("Dot") connection enforcement. Keyed on the STICKY
             # connection marker (not the per-RPC dot_principal flag) and run for
             # EVERY verb incl. base-exempt ping/hello and even loopback — so a
@@ -3240,6 +3237,8 @@ class Server:
     @staticmethod
     def _auth_error_frame(verb: str, request_id: Any, code: str) -> dict[str, Any]:
         frame = {"type": f"{verb}.error", "error_code": code}
+        if verb == "work.item.seats":
+            frame["error"] = "Work item seat lookup was denied."
         if request_id is not None:
             frame["request_id"] = request_id
         return frame

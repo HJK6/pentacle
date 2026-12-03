@@ -178,7 +178,10 @@ def test_case_10_item_seats(tmp_path, monkeypatch):
             for name, role in [("qa", "qa"), ("roleless", None), ("worker", "worker")]]}
         assert await rpc("work.item.seats", **request) == expected
         assert await rpc("work.item.seats", Peer("127.0.0.1"), **request) == expected
-        assert (await rpc("work.item.seats", remote, **request))["type"] == "work.item.seats.error"
+        assert await rpc("work.item.seats", remote, **request) == {
+            "type": "work.item.seats.error", "request_id": "read", "error_code": "authentication_required",
+            "error": "Work item seat lookup was denied.",
+        }
         assert (await rpc("work.item.seats", spec_id="spec_demo__empty")) == {**expected, "seats": []}
         assert (await rpc("work.item.seats", spec_id="spec_", extra=True))["type"] == "work.item.seats.error"
         assert (await rpc("work.report.get", report_id="missing"))["error_code"] == "not_found"
