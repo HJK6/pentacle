@@ -148,12 +148,17 @@ def lead_reported_done_conn(conn, lane: dict, route_dispatch_ids: set | None = N
 
 
 class WorkLaneEpisodesStoreMixin:
-    async def reconcile_work_lane_episodes(self, sink: LaneEpisodeSink | None,
-                                           *, now_iso: str | None = None) -> None:
+    _tracking_question_specs: frozenset[str] | None = None
+
+    async def reconcile_work_lane_episodes(self, sink: LaneEpisodeSink | None, *,
+                                           now_iso: str | None = None,
+                                           question_specs: frozenset[str] | None = None) -> None:
         from store_work_lanes import _now, work_lane_rows_conn
         stamp = now_iso or _now()
 
         def evaluate(conn):
+            # Publish this process-local snapshot on the same writer as the input fence.
+            self._tracking_question_specs = None
             conn.execute("BEGIN IMMEDIATE")
             try:
                 # Re-read membership, observations, lead and routing in this writer
@@ -168,7 +173,8 @@ class WorkLaneEpisodesStoreMixin:
                 lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item,
                                             external_config=getattr(self, "external_work_config", None))
                 if per_item:
-                    tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None))
+                    tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None),
+                                       question_specs=question_specs)
                 for lane in lanes:
                     conn.execute("UPDATE v2_assistant_composite_lanes SET lead_reported_done=? WHERE lane_id=?",
                                  (lane["_lead_reported_done"], lane["lane_id"]))
@@ -206,6 +212,7 @@ class WorkLaneEpisodesStoreMixin:
                            "WHERE emitted_ref IS NULL AND kind NOT IN ('stale','lead_lost') "
                            "AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (per_item,))]
                 conn.commit()
+                self._tracking_question_specs = question_specs
                 return pending
             except BaseException:
                 conn.rollback()

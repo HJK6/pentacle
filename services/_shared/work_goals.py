@@ -66,12 +66,20 @@ def parse_goal_facts(text: str) -> dict:
               '_detail': {'summary_text': summary_prose['text'], 'summary_text_truncated': summary_prose['truncated'],
                           'summary_line': field_line('goal_summary', summary),
                           'goal_text': goal['text'], 'goal_text_truncated': goal['truncated']}}
-    if 'target_date' in metadata:
-        target = metadata['target_date']
-        if not isinstance(target, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', target):
-            raise ValueError('work_goal_date_invalid')
-        date.fromisoformat(target)
-        result['target_date'] = target
+    if ('parked_at' in metadata) != ('parked_reason' in metadata):
+        raise ValueError('park date and reason must appear together')
+    for field in ('target_date', 'parked_at'):
+        if field in metadata:
+            value = metadata[field]
+            if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+                raise ValueError('work_goal_date_invalid')
+            date.fromisoformat(value)
+            result[field] = value
+    if 'parked_reason' in metadata:
+        reason = metadata['parked_reason']
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 280 or reason.splitlines() != [reason]:
+            raise ValueError('park reason must have 1 to 280 characters on one line')
+        result['parked_reason'] = reason
     if 'icon' in metadata:
         result['icon'] = validate_icon(metadata['icon'])
     if 'status' in metadata:
@@ -226,6 +234,7 @@ def goal_detail(members: list[dict], working: bool, moving_ids=None) -> dict:
 
 def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
     goals, seen, classes = [], set(), {}
+    parked_goals = set()
     members = lane.get('_members') or []
     working_ids = lane.get('_working_specs') or set()
     moving_ids = lane.get('_moving_specs')
@@ -237,13 +246,23 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
         seen.add(wire_id)
         owned = [member for member in members if member.get('goal_id') == wire_id]
         classes[wire_id] = goal_class(owned, working_ids, moving_ids)
+        if 'parked_at' in facts:
+            parked_goals.add(wire_id)
         goals.append({'goal_id': wire_id, 'title': wire_title(facts['title']),
                       **goal_progress(owned, certain=record['quality'] == 'fresh' and lane.get('_work_index_available', False)),
                       'rank': facts['rank'],
                       **({'icon': facts['icon']} if 'icon' in facts else {}),
                       **({'target_date': facts['target_date']} if 'target_date' in facts else {}),
+                      **({'parked_at': facts['parked_at']} if all_goals and wire_id in parked_goals else {}),
                       **(goal_detail(owned, classes[wire_id] == 'w', moving_ids) if all_goals else {})})
-    order = lambda goal: (goal['rank'], goal['goal_id'])
+
+    def order(goal):
+        return (goal['goal_id'] in parked_goals, goal['rank'], goal['goal_id'])
+
+    def preview_order(goal):
+        parked, rank, identity = order(goal)
+        return (parked, CLASS_GROUP[classes[identity]], rank, identity)
+
     goals.sort(key=order)
     if len(goals) > MAX_COUNT:
         raise ValueError('work_lane_goal_count_overflow')
@@ -251,7 +270,7 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
         for pos, goal in enumerate(goals):
             goal['pos'] = pos
     selected = goals if all_goals else sorted(
-        sorted(goals, key=lambda goal: (CLASS_GROUP[classes[goal['goal_id']]], *order(goal)))[:8], key=order)
+        sorted(goals, key=preview_order)[:8], key=order)
     result = {'goals': selected, 'goals_total': len(goals)}
     if len(goals) <= 64:
         result['goal_road'] = ''.join(classes[goal['goal_id']] for goal in goals)
