@@ -161,7 +161,7 @@ def test_closed_lead_product_reopen_and_generation_replacement_retain_report():
         dispatch = await seed_route(env, lane, lead)
         completed = await complete(env, lane, lead, dispatch)
         await seed_lane_work(env.store, lane["lane_id"])
-        done = await env.op("set_state", {"to": "done", "outcome": "Synthetic completion"},
+        done = await env.op("set_state", {"to": "done", "outcome": "Synthetic completion", "reason": "Verified delivery"},
                             lane=lane["lane_id"], version=completed["version"])
         await seed_lane_work(env.store, lane["lane_id"], "in_progress")
         await env.op("set_state", {"to": "paused", "reason": "Fixture checkpoint hold", "next_action": "Resume after the fixture dependency clears"}, lane=lane["lane_id"], version=done["lane"]["version"])
@@ -200,7 +200,7 @@ def test_lane_cancel_after_enqueue_has_unknown_outcome_until_readback(tmp_path, 
         lane = (await env.adopt(state='paused', owner='operator', members=[MEMBER]))['lane']
         await seed_lane_work(env.store, lane["lane_id"])
         payload = {'to': 'done', 'outcome': 'Already queued',
-                   'operator_confirmation': env.confirm('cancel-confirm', lane['lane_id'], 'set_state:done')}
+                   'reason': 'Verified delivery'}
         loop = asyncio.get_running_loop()
         entered, finished, release = asyncio.Event(), asyncio.Event(), threading.Event()
         submit, calls = env.store.submit, []
@@ -230,7 +230,7 @@ def test_lane_cancel_after_enqueue_has_unknown_outcome_until_readback(tmp_path, 
         await asyncio.wait_for(finished.wait(), 5)
         after = await env.store.get_work_lane(lane['lane_id'])
         assert after['lane']['work_state'] == 'done'
-        assert sum(e.get('consumed_question_id') == 'cancel-confirm' for e in after['events']) == 1
+        assert sum(e.get('payload', {}).get('reason') == 'Verified delivery' for e in after['events']) == 1
         assert calls == [LANE_CALLBACK]  # No automatic retry.
         print('CANCELLATION_RECEIPT', json.dumps({'route': 'lane', 'stage': 'after_enqueue',
               'reported': 'CancelledError; outcome unknown until durable readback', 'readback': 'done', 'enqueues': len(calls)}))
@@ -259,7 +259,7 @@ async def build_lane(env, root, *, key, goal='g', items=(), extra_goals=(), stat
     for name, status in items:
         write_item(root, name, status=status, epic='epic_' + goal)
     await reconcile(env.store, scanner(root))
-    payload = {'adoption_key': key, 'title': 'L', 'summary': 'g', 'owner_kind': owner,
+    payload = {'adoption_key': key, 'title': 'Lane ' + goal, 'summary': 'g', 'owner_kind': owner,
                'work_state': state, 'visible_chat': {'stream_id': ASSISTANT},
                'goals': ['epic_' + goal, *('epic_' + name for name in extra_goals)],
                'no_spec_reason': 'Fixture', **kw}
@@ -342,7 +342,7 @@ def test_v4_open_unplaced_item_keeps_lane_open(tmp_path):
         write_item(root, 'done1', status='completed', epic='epic_g')
         write_item(root, 'loose', status='in_progress', epic=None)
         await reconcile(env.store, scanner(root))
-        await env.op('adopt', {'adoption_key': key, 'title': 'L', 'summary': 'g', 'owner_kind': 'operator',
+        await env.op('adopt', {'adoption_key': key, 'title': 'Lane ' + key, 'summary': 'g', 'owner_kind': 'operator',
             'work_state': 'paused', 'visible_chat': {'stream_id': ASSISTANT}, 'goals': ['epic_g'],
             'members': ['spec_demo__loose']}, request_id='adopt:' + key, inject_goals=False)
         await reconcile(env.store, scanner(root))
@@ -636,7 +636,7 @@ def test_v7_open_unplaced_item_reopens(tmp_path):
         write_item(root, 'done1', status='completed', epic='epic_g')
         write_item(root, 'loose', status='completed', epic=None)
         await reconcile(env.store, scanner(root))
-        await env.op('adopt', {'adoption_key': key, 'title': 'L', 'summary': 'g', 'owner_kind': 'operator',
+        await env.op('adopt', {'adoption_key': key, 'title': 'Lane ' + key, 'summary': 'g', 'owner_kind': 'operator',
             'work_state': 'paused', 'visible_chat': {'stream_id': ASSISTANT}, 'goals': ['epic_g'],
             'members': ['spec_demo__loose']}, request_id='adopt:' + key, inject_goals=False)
         await reconcile(env.store, scanner(root))
@@ -739,7 +739,7 @@ def test_v7e_member_conflict_leaves_settled_lane_done(tmp_path):
         write_item(root, 'i1', status='completed', epic='epic_g')
         write_item(root, 'loose', status='completed', epic=None)
         await reconcile(env.store, scanner(root))
-        await env.op('adopt', {'adoption_key': 'stream:v7e1', 'title': 'L', 'summary': 'g',
+        await env.op('adopt', {'adoption_key': 'stream:v7e1', 'title': 'Lane with unplaced work', 'summary': 'g',
             'owner_kind': 'operator', 'work_state': 'paused', 'visible_chat': {'stream_id': ASSISTANT},
             'goals': ['epic_g'], 'members': ['spec_demo__loose']}, request_id='adopt:v7e1', inject_goals=False)
         await reconcile(env.store, scanner(root))

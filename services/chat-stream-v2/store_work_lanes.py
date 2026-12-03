@@ -91,9 +91,8 @@ WORK_LANE_INDEX_DDL = (
 WORK_STATES = ("active", "paused", "blocked", "done")
 OPEN_WORK_STATES = ("active", "paused", "blocked")
 OWNER_KINDS = ("operator", "fd")
-PRODUCT_OPERATIONS = ("adopt", "set_state", "set_lead", "set_chat", "set_text", "set_owner", "update", "set_members")
+PRODUCT_OPERATIONS = ("adopt", "set_state", "set_lead", "set_chat", "set_text", "update", "set_members")
 UPDATE_KINDS = ("major_decision", "lane_started", "lane_completed", "lane_blocked", "lane_unblocked", "milestone")
-GUARDED_ACTIONS = ("set_state:done", "set_owner:fd", "lane.close", "lane.decision:cancel")
 TITLE_MAX = 120
 SUMMARY_MAX = 512
 UPDATE_TEXT_MAX = 280
@@ -258,7 +257,8 @@ class WorkLaneMemberInUse(ValueError):
 
 
 def member_conflicts_conn(conn, composite_stream_id: str, members: list[str],
-                          target_lane_id: str | None = None, *, refuse: bool = False) -> list[dict[str, str]]:
+                          target_lane_id: str | None = None, *, refuse: bool = False,
+                          editing_members: bool = False) -> list[dict[str, str]]:
     """One deterministic check, reused inside the writer transaction and previews."""
     wanted = set(members)
     snapshot = effective_membership_ids_conn(conn)
@@ -266,7 +266,7 @@ def member_conflicts_conn(conn, composite_stream_id: str, members: list[str],
     for identity in sorted(wanted):
         target = snapshot["assigned"].get(identity)
         if target is not None and target != target_lane_id:
-            if refuse:
+            if refuse and not editing_members:
                 raise ValueError("work_lane_members_source_epic_required: change the source epic to move goal-derived work")
             conflicts.append({"spec_id": identity, "lane_id": target})
     if wanted:
@@ -283,12 +283,12 @@ def member_conflicts_conn(conn, composite_stream_id: str, members: list[str],
     return conflicts
 
 
-def _guard_open_members_conn(conn, lane, operation, payload, confirmation, actor):
+def _guard_open_members_conn(conn, lane, operation, payload):
     """Guard valid membership-opening requests before CAS, without side effects.
 
     Invalid payloads retain their existing CAS/validation ordering. Actor and
     idempotency checks have already run; all reads and the later write share
-    BEGIN IMMEDIATE. Confirmation verification here never consumes a question.
+    BEGIN IMMEDIATE.
     """
     members = None
     try:
@@ -298,20 +298,16 @@ def _guard_open_members_conn(conn, lane, operation, payload, confirmation, actor
             if set(payload) - {"members", "no_spec_reason", "reason"} or "members" not in payload:
                 return
             snapshot = effective_membership_ids_conn(conn)
-            derived = any(target == lane["lane_id"] for target in snapshot["assigned"].values())
-            members, _ = validate_members(payload["members"], payload.get("no_spec_reason"), derived=derived)
+            derived = {identity for identity, target in snapshot["assigned"].items() if target == lane["lane_id"]}
+            members, _ = validate_members(payload["members"], payload.get("no_spec_reason"), derived=bool(derived))
+            if not derived.issubset(members):
+                return
         elif operation == "set_state" and lane["work_state"] == "done" and payload.get("to") in OPEN_WORK_STATES:
-            if set(payload) - {"to", "blocker", "outcome", "resolution", "reason", "next_action", "operator_confirmation", "parked"}:
+            if set(payload) - {"to", "blocker", "outcome", "resolution", "reason", "next_action", "parked"}:
                 return
             parking = _parking_reason(payload)
-            _text(parking if parking is not None else payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_payload_invalid")
-            if "operator_confirmation" in payload:
-                question = _verify_confirmation(payload.get("operator_confirmation") and confirmation,
-                    lane_id=lane["lane_id"], action="set_state:" + payload["to"], actor_stream_id=actor)
-                _consume_confirmation_conn(conn, question)
-            elif lane.get("owner_kind") == "operator":
-                _text(parking if parking is not None else payload.get("reason"), UPDATE_TEXT_MAX,
-                      "work_lane_override_reason_required", required=True)
+            _text(parking if parking is not None else payload.get("reason"), UPDATE_TEXT_MAX,
+                  "work_lane_reason_required", required=True)
             if payload["to"] == "active":
                 _require_lead_or_work_seat(lane, conn)
             if payload["to"] in {"paused", "blocked"} and parking is None:
@@ -323,7 +319,8 @@ def _guard_open_members_conn(conn, lane, operation, payload, confirmation, actor
     except ValueError:
         return  # Let the unchanged operation validator report its original error.
     if members is not None:
-        member_conflicts_conn(conn, lane["stream_id"], members, lane["lane_id"], refuse=True)
+        member_conflicts_conn(conn, lane["stream_id"], members, lane["lane_id"], refuse=True,
+                              editing_members=operation == "set_members")
 
 
 from store_work_index import index_status_conn
@@ -503,7 +500,7 @@ def _binding_streams_conn(conn: sqlite3.Connection, env_binding: dict[str, str] 
     return streams
 
 
-def lead_static_eligible(row: dict[str, Any] | None, owner_kind: str | None = None) -> bool:
+def lead_static_eligible(row: dict[str, Any] | None) -> bool:
     """A dedicated lead/nexus, independent of management ownership or visibility."""
     if row is None or _is_composite(row) or _protected(row) or row.get("_fd_backend"):
         return False
@@ -517,7 +514,7 @@ def work_lane_lead_qualifies(lane: dict[str, Any], row: dict[str, Any] | None) -
         return False
     if not seat_live(row) or row.get("session_generation") != lane.get("bound_generation"):
         return False
-    return lead_static_eligible(row, lane.get("owner_kind"))
+    return lead_static_eligible(row)
 
 
 class WorkLaneLeadAlreadyBound(ValueError):
@@ -631,27 +628,6 @@ def visible_chat_readable_conn(conn, stream_id: str, generation: str | None,
     return True
 
 
-def _verify_confirmation(confirmation: dict[str, Any] | None, *, lane_id: str, action: str,
-                         actor_stream_id: str) -> str:
-    """Return the question id after checking the pre-read, immutable answered question."""
-    if not confirmation or not confirmation.get("question_id"):
-        raise ValueError("work_lane_operator_confirmation_required")
-    payload = confirmation.get("work_lane_confirmation") or {}
-    if (confirmation.get("producer_stream_id") != actor_stream_id
-            or not isinstance(payload, dict)
-            or payload.get("lane_id") != lane_id or payload.get("action") != action
-            or confirmation.get("answer") != "Confirm"
-            or confirmation.get("actor_class") != "direct_operator"):
-        raise ValueError("work_lane_operator_confirmation_mismatch")
-    return str(confirmation["question_id"])
-
-
-def _consume_confirmation_conn(conn, question_id: str) -> None:
-    if conn.execute("SELECT 1 FROM v2_work_lane_events WHERE consumed_question_id=?",
-                    (question_id,)).fetchone():
-        raise ValueError("work_lane_operator_confirmation_consumed")
-
-
 def lane_row_conn(conn, lane_id: str, snapshot: dict | None = None) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE lane_id=?", (lane_id,)).fetchone()
     if row is None:
@@ -711,40 +687,6 @@ def lane_events_conn(conn, lane_id: str, after: str | None = None) -> list[dict[
     return [_event_out(r) for r in reversed(conn.execute(
         "SELECT * FROM v2_work_lane_events WHERE lane_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
         (lane_id, max(newer, SHOW_EVENT_BOUND))).fetchall())]
-
-
-def operator_lane_guard_conn(conn, *, lane_id: str | None, action: str, actor_stream_id: str,
-                             confirmation: dict[str, Any] | None) -> str | None:
-    """Routing-path guard: ``lane.close``/``cancel`` on an operator lane need a confirmation.
-
-    Returns the question id to consume, or None when the lane is not operator-owned.
-    """
-    if not lane_id:
-        if confirmation is not None:
-            raise ValueError("work_lane_operator_confirmation_mismatch")
-        return None
-    row = conn.execute("SELECT owner_kind FROM v2_assistant_composite_lanes WHERE lane_id=?",
-                       (lane_id,)).fetchone()
-    if (row is None or row["owner_kind"] != "operator") and confirmation is None:
-        return None
-    question_id = _verify_confirmation(confirmation, lane_id=lane_id, action=action,
-                                       actor_stream_id=actor_stream_id)
-    _consume_confirmation_conn(conn, question_id)
-    return question_id
-
-
-def record_routing_confirmation_conn(conn, *, lane_id: str, stream_id: str, operation_id: str,
-                                     action: str, question_id: str, actor_stream_id: str,
-                                     actor_generation: str | None) -> None:
-    """Persist the consumed confirmation of a routing close/cancel in the routing transaction."""
-    payload = {"routing_operation": action, "operation_id": operation_id}
-    conn.execute(
-        """INSERT INTO v2_work_lane_events(event_id,lane_id,stream_id,operation,source_id,
-           actor_stream_id,actor_generation,payload_json,payload_digest,consumed_question_id,created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        ("routing-confirm:" + operation_id, lane_id, stream_id, "set_state", "routing-confirm:" + operation_id,
-         actor_stream_id, actor_generation, _canonical(payload), _digest(payload), question_id, _now()),
-    )
 
 
 def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None = None, external_config=None,
@@ -858,7 +800,7 @@ class _WorkLanesStoreMixin:
         self, *, stream_id: str, request_id: str, operation: str, lane_id: str | None,
         expected_lane_version: int | None, payload: dict[str, Any], actor_stream_id: str,
         actor_generation: str, binding_name: str, env_binding: dict[str, str] | None,
-        confirmation: dict[str, Any] | None = None, resolved_append: str | None = None,
+        resolved_append: str | None = None,
     ) -> dict[str, Any]:
         if operation not in PRODUCT_OPERATIONS or not request_id or not isinstance(payload, dict):
             raise ValueError("work_lane_operation_invalid")
@@ -868,6 +810,11 @@ class _WorkLanesStoreMixin:
         identity = {"stream_id": stream_id, "operation": operation, "lane_id": lane_id,
                     "expected_lane_version": expected_lane_version, "payload": payload,
                     "actor_stream_id": actor_stream_id}
+        # Preserve retries of old requests whose event digest included the retired input.
+        legacy_digest = _digest(identity) if "operator_confirmation" in payload else None
+        if legacy_digest:
+            payload = {key: value for key, value in payload.items() if key != "operator_confirmation"}
+            identity["payload"] = payload
         digest = _digest(identity)
         fault = self._work_lane_fault
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -877,7 +824,7 @@ class _WorkLanesStoreMixin:
                                      lane_id=lane_id, expected=expected_lane_version, payload=payload,
                                      actor=actor_stream_id, generation=actor_generation,
                                      binding_name=binding_name, env_binding=env_binding,
-                                     confirmation=confirmation, digest=digest, fault=fault, resolved_append=resolved_append,
+                                     digest=digest, legacy_digest=legacy_digest, fault=fault, resolved_append=resolved_append,
                                      activity_reader=getattr(self, "lane_presence_reader", None),
                                      capture_age_reader=getattr(self, "lane_capture_age_reader", None),
                                      external_config=getattr(self, "external_work_config", None))
@@ -1091,7 +1038,7 @@ class _WorkLanesStoreMixin:
 
 def _insert_event(conn, *, event_id, lane, operation, source_id, actor, generation, prior, nxt,
                   expected, payload, stamp, digest=None, update_kind=None, update_id=None,
-                  publication_event_id=None, consumed_question_id=None) -> None:
+                  publication_event_id=None) -> None:
     conn.execute(
         """INSERT INTO v2_work_lane_events(event_id,lane_id,stream_id,operation,source_id,actor_stream_id,
            actor_generation,prior_state,next_state,expected_lane_version,payload_json,payload_digest,
@@ -1099,7 +1046,7 @@ def _insert_event(conn, *, event_id, lane, operation, source_id, actor, generati
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (event_id, lane["lane_id"], lane["stream_id"], operation, source_id, actor, generation, prior, nxt,
          expected, _canonical(payload), digest or _digest(payload), update_kind, update_id,
-         publication_event_id, consumed_question_id, stamp),
+         publication_event_id, None, stamp),
     )
 
 
@@ -1319,14 +1266,6 @@ def _has_external_work(lane):
     return any(row["spec_id"] in ids for row in (lane.get("_external_packets") or {}).get("packets", []))
 
 
-def _override_audit(actor: str, generation: str, action: str, prior: str, nxt: str,
-                    reason: str) -> dict[str, Any]:
-    """Typed audit on the existing mutation event; no schema or extra replay key."""
-    return {"schema": "WorkLaneOverrideV1", "actor_stream_id": actor,
-            "actor_generation": generation, "action": action, "from": prior, "to": nxt,
-            "reason": reason}
-
-
 def _lane_work_status_conn(conn, lane_id: str) -> str:
     """'finished' | 'unfinished' | 'uncertain' for one enriched lane row."""
     row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id)), None)
@@ -1343,9 +1282,8 @@ def _replace_members_conn(conn, lane, payload):
     prior_members = effective_member_ids(conn, lane, snapshot)
     derived = {identity for identity, target in snapshot["assigned"].items() if target == lane["lane_id"]}
     members, reason = validate_members(payload["members"], payload.get("no_spec_reason"), derived=bool(derived))
-    if (not derived <= set(members) or any(snapshot["assigned"].get(identity, lane["lane_id"]) != lane["lane_id"]
-                                          for identity in members)):
-        raise ValueError("work_lane_members_source_epic_required: change the source epic to move goal-derived work")
+    if not derived.issubset(members):
+        raise ValueError("work_lane_members_source_epic_required: keep goal-derived work or change its source epic")
     legacy = [identity for identity in members if identity not in derived]
     removal_reason = _text(payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_payload_invalid")
     in_use = _assigned_seats_conn(conn, [identity for identity in prior_members if identity not in members])
@@ -1361,7 +1299,7 @@ def _replace_members_conn(conn, lane, payload):
 
 
 def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, payload, actor, generation,
-                binding_name, env_binding, confirmation, digest, fault, resolved_append=None,
+                binding_name, env_binding, digest, legacy_digest, fault, resolved_append=None,
                 activity_reader=None, capture_age_reader=None, external_config=None) -> dict[str, Any]:
     from store_assistant_binding import _binding_conn
     binding = _binding_conn(conn, env_binding or {}, name=binding_name, include_target=False)
@@ -1374,7 +1312,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
         raise ValueError("work_lane_actor_unverified") from exc
     prior = conn.execute("SELECT * FROM v2_work_lane_events WHERE event_id=?", (request_id,)).fetchone()
     if prior is not None:
-        if prior["payload_digest"] != digest:
+        if prior["payload_digest"] not in (digest, legacy_digest):
             raise ValueError("work_lane_idempotency_conflict")
         event = _event_out(prior)
         lane = lane_row_conn(conn, prior["lane_id"])
@@ -1387,7 +1325,6 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                                                 payload=payload, actor=actor, generation=generation,
                                                 env_binding=env_binding, stamp=stamp)
         source_id = request_id
-        consumed = None
         event_payload = payload
     else:
         lane = lane_row_conn(conn, lane_id)
@@ -1406,17 +1343,16 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             if enriched:
                 lane.update({key: enriched[key] for key in ("_members", "_goals", "_work_index_available",
                             "_external_packets", "_has_work_seat", "_has_external_work", "_activity_external_known")})
-        _guard_open_members_conn(conn, lane, operation, payload, confirmation, actor)
+        _guard_open_members_conn(conn, lane, operation, payload)
         if expected != int(lane["version"]):
             raise ValueError("assistant_lane_version_conflict")
         prior_state = lane["work_state"]
         source_id = request_id
-        consumed = None
         event_payload = payload
         update = None
         changes: dict[str, Any] = {}
         if operation == "set_state":
-            allowed = {"to", "blocker", "outcome", "resolution", "reason", "next_action", "operator_confirmation", "parked"}
+            allowed = {"to", "blocker", "outcome", "resolution", "reason", "next_action", "parked"}
             if set(payload) - allowed or payload.get("to") not in WORK_STATES:
                 raise ValueError("work_lane_payload_invalid")
             to = payload["to"]
@@ -1434,24 +1370,9 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
             park_changed = to == "paused" and was_parked != (parking is not None)
             if to == prior_state and not park_changed:
                 raise ValueError("work_lane_state_unchanged")
-            if parking is not None:
-                reason = parking
-            else:
-                reason = _text(payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_payload_invalid")
-            # Explicit confirmations retain their exact binding and single-use checks.
-            # The verified bound FD can instead override operator ownership with a reason.
-            if "operator_confirmation" in payload:
-                consumed = _verify_confirmation(payload.get("operator_confirmation") and confirmation,
-                                                lane_id=lane["lane_id"], action="set_state:" + to,
-                                                actor_stream_id=actor)
-                _consume_confirmation_conn(conn, consumed)
-            elif lane.get("owner_kind") == "operator":
-                reason = _text(parking if parking is not None else payload.get("reason"), UPDATE_TEXT_MAX,
-                               "work_lane_override_reason_required", required=True)
-                event_payload = dict(payload, override=_override_audit(
-                    actor, generation, "set_state:" + to, prior_state, to, reason))
+            _text(parking if parking is not None else payload.get("reason"), UPDATE_TEXT_MAX,
+                  "work_lane_reason_required", required=True)
             if to == "paused" and parking is None:
-                _text(payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_reason_required", required=True)
                 _text(payload.get("next_action"), UPDATE_TEXT_MAX, "work_lane_next_action_required", required=True)
                 _, specs, packets, unavailable = _LaneActivitySnapshot(conn, activity_reader, capture_age_reader).work(lane)
                 if unavailable:
@@ -1470,8 +1391,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 _require_lead_or_work_seat({**lane, **changes}, conn)
                 if lane.get("bound_stream_id") == actor:
                     raise ValueError("work_lane_lead_ineligible")
-            if to in {"paused", "blocked"} and parking is None:
-                _text(payload.get("reason"), UPDATE_TEXT_MAX, "work_lane_reason_required", required=True)
+            if to == "blocked":
                 _text(payload.get("next_action"), UPDATE_TEXT_MAX, "work_lane_next_action_required", required=True)
             if prior_state == "blocked" and to == "active":
                 _text(payload.get("resolution"), UPDATE_TEXT_MAX, "work_lane_resolution_required", required=True)
@@ -1496,7 +1416,6 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 event_payload = dict(event_payload, cleared_blocker=lane.get("blocker"))
             if prior_state == "done":
                 update = None  # D6: reopen emits no update, whatever the reopened state
-            del reason  # pause/override reasons are never published
         elif operation == "set_lead":
             if set(payload) - {"lead", "visible_chat"} or "lead" not in payload:
                 raise ValueError("work_lane_payload_invalid")
@@ -1542,8 +1461,6 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 snapshot = effective_membership_ids_conn(conn)
                 if target in effective_member_ids(conn, lane, snapshot):
                     raise ValueError("work_lane_members_unchanged")
-                if snapshot["assigned"].get(target, lane_id) != lane_id:
-                    raise ValueError("work_lane_members_source_epic_required: change the source epic to move goal-derived work")
                 if target != resolved_append:
                     raise ValueError("work_lane_member_unresolved")
                 legacy = [*member_ids(lane), target]
@@ -1556,26 +1473,6 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
                 conn.execute("UPDATE v2_work_lane_episodes SET cleared_at=? "
                              "WHERE lane_id=? AND kind='completed' AND cleared_at IS NULL",
                              (stamp, lane["lane_id"]))
-        elif operation == "set_owner":
-            if set(payload) - {"to", "reason", "operator_confirmation"} or payload.get("to") not in OWNER_KINDS:
-                raise ValueError("work_lane_payload_invalid")
-            to = payload["to"]
-            if to == lane.get("owner_kind"):
-                raise ValueError("work_lane_owner_unchanged")
-            changes["owner_kind"] = to
-            if "operator_confirmation" in payload:
-                consumed = _verify_confirmation(payload.get("operator_confirmation") and confirmation,
-                                                lane_id=lane["lane_id"], action="set_owner:" + to,
-                                                actor_stream_id=actor)
-                _consume_confirmation_conn(conn, consumed)
-            elif to == "fd":
-                reason = _text(payload.get("reason"), UPDATE_TEXT_MAX,
-                               "work_lane_override_reason_required", required=True)
-                event_payload = dict(payload, override=_override_audit(
-                    actor, generation, "set_owner:" + to, lane["owner_kind"], to, reason))
-            if to == "fd":
-                update = ("major_decision", "decision",
-                          f"Handed to FD: {lane.get('title') or lane['lane_id']}"[:UPDATE_TEXT_MAX])
         elif operation == "update":
             if set(payload) - {"kind", "source_id", "summary", "grouped_source_ids"} \
                     or payload.get("kind") not in ("major_decision", "milestone"):
@@ -1627,8 +1524,7 @@ def _apply_conn(conn, *, stream_id, request_id, operation, lane_id, expected, pa
     _insert_event(conn, event_id=request_id, lane=lane, operation=operation, source_id=source_id,
                   actor=actor, generation=generation, prior=prior_state, nxt=lane.get("work_state"),
                   expected=expected, payload=event_payload, stamp=stamp, digest=digest,
-                  update_kind=update_kind, update_id=update_id, publication_event_id=publication_event_id,
-                  consumed_question_id=consumed)
+                  update_kind=update_kind, update_id=update_id, publication_event_id=publication_event_id)
     event = _event_out(conn.execute("SELECT * FROM v2_work_lane_events WHERE event_id=?",
                                     (request_id,)).fetchone())
     return {"duplicate": False, "event": event, "lane": lane, "update": update_ref,
@@ -1646,10 +1542,11 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
     if conn.execute("SELECT 1 FROM v2_assistant_composite_lanes WHERE adoption_key=?", (key,)).fetchone():
         raise ValueError("work_lane_adoption_key_exists")
     title = validate_title(_text(payload.get("title"), TITLE_MAX, "work_lane_title_invalid", required=True))
+    if conn.execute("SELECT 1 FROM v2_assistant_composite_lanes WHERE title=? "
+                    "AND work_state IN ('active','paused','blocked')", (title,)).fetchone():
+        raise ValueError("work_lane_title_conflict")
     summary = _text(payload.get("summary"), SUMMARY_MAX, "work_lane_payload_invalid") or ""
-    owner = payload.get("owner_kind")
-    if owner is None:
-        raise ValueError("work_lane_owner_kind_required")
+    owner = payload.get("owner_kind", "fd")
     if owner not in OWNER_KINDS:
         raise ValueError("work_lane_payload_invalid")
     state = payload.get("work_state")
@@ -1669,8 +1566,6 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
         if lead["stream_id"] == actor:
             raise ValueError("work_lane_lead_ineligible")
         bound = (lead["stream_id"], lead["generation"], "lead")
-    if owner == "fd" and not _fd_lineage_conn(conn, stream_id, payload, env_binding):
-        raise ValueError("work_lane_owner_kind_unverified")
     emit = payload.get("emit_started", False)
     if not isinstance(emit, bool):
         raise ValueError("work_lane_payload_invalid")
@@ -1732,34 +1627,6 @@ def _adopt_conn(conn, *, stream_id, request_id, payload, actor, generation, env_
         goal = summary.split("\n", 1)[0] if summary else ""
         update = ("lane_started", "adoption", (title + (f" — {goal}" if goal else ""))[:UPDATE_TEXT_MAX])
     return lane, None, update
-
-
-def _fd_lineage_conn(conn, stream_id: str, payload: dict[str, Any], env_binding) -> bool:
-    """FD lineage: a routing lane with an admit route, or a parent chain reaching a direct-primary binding."""
-    target_id = payload.get("lane_id")
-    if target_id is not None:
-        if conn.execute("SELECT 1 FROM v2_assistant_composite_operations WHERE lane_id=? AND operation='lane.admit'",
-                        (target_id,)).fetchone():
-            return True
-    bindings = _binding_streams_conn(conn, env_binding)
-    candidates = []
-    for key in ("lead", "visible_chat"):
-        value = payload.get(key)
-        if isinstance(value, dict) and value.get("stream_id"):
-            candidates.append(str(value["stream_id"]))
-    for start in candidates:
-        seen: set[str] = set()
-        current = start
-        while current and current not in seen:
-            seen.add(current)
-            row = _session_conn(conn, current)
-            if row is None:
-                break
-            parent = row.get("parent_stream_id")
-            if parent in bindings:
-                return True
-            current = parent
-    return False
 
 
 def _adopt_preview_conn(conn, composite_stream_id: str, env_binding) -> list[dict[str, Any]]:
@@ -1872,7 +1739,7 @@ def _open_completed_episode_conn(conn, lane_id: str, stamp: str) -> None:
 
 
 def _complete_lane_conn(conn, lane: dict[str, Any], stamp: str) -> None:
-    """An open lane with no unfinished work becomes done, no confirmation, no publication."""
+    """An open lane with no unfinished work becomes done, without a publication."""
     new_version = int(lane["version"]) + 1
     goals = sorted((lane.get("_goals") or {}).keys())
     cur = conn.execute(

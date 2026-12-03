@@ -244,6 +244,13 @@ class SpecResolutionSnapshot:
             raise ValueError("spec_changed")
         return content.decode("utf-8")
 
+    def read_spec_status(self, spec_id: str) -> str:
+        """The resolved work status from this same captured tree, without a second scan."""
+        matches = self._service._declared_matches_from_index(self._tree, spec_id)
+        if self._service._resolution_for_matches(matches) != "resolved":
+            raise SpecResolutionUnavailable("spec_unresolved")
+        return matches[0][0]
+
     def _verified_input(self, path):
         try:
             captured = self._service._read_identity_input(path)

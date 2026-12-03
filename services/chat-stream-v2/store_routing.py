@@ -1916,7 +1916,6 @@ class _RoutingStoreMixin:
         authority_wake_tell_id: str | None = None,
         conversation_stream_id: str | None = None,
         authority_generation: str | None = None,
-        operator_confirmation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist the fixed authority-operation matrix; never interpret prose."""
         allowed = {
@@ -1957,23 +1956,6 @@ class _RoutingStoreMixin:
                         record["authority_request"] = _assistant_authority_request_receipt_conn(conn, stream_id, dispatch_id)
                     conn.commit()
                     return record
-                guarded_action = ("lane.close" if operation == "lane.close" else
-                                  "lane.decision:cancel" if operation == "lane.decision"
-                                  and payload.get("transition") == "cancel" else None)
-                if guarded_action is None and operator_confirmation is not None:
-                    raise ValueError("work_lane_operator_confirmation_mismatch")
-                if guarded_action is not None:
-                    # Owner-kind guard (work lanes D5): operator lanes need a confirmation;
-                    # a supplied one must match this lane and action on any lane.
-                    from store_work_lanes import operator_lane_guard_conn, record_routing_confirmation_conn
-                    consumed = operator_lane_guard_conn(
-                        conn, lane_id=lane_id, action=guarded_action,
-                        actor_stream_id=str(actor_stream_id or ""), confirmation=operator_confirmation)
-                    if consumed is not None:
-                        record_routing_confirmation_conn(
-                            conn, lane_id=str(lane_id), stream_id=stream_id, operation_id=operation_id,
-                            action=guarded_action, question_id=consumed,
-                            actor_stream_id=str(actor_stream_id or ""), actor_generation=actor_generation)
                 if operation == "authority.request":
                     if not actor_generation or actor_stream_id != conversation_stream_id:
                         raise ValueError("assistant_operation_luna_required")

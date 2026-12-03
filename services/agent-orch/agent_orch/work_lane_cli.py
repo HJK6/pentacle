@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_COMPOSITE = os.environ.get("PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID", "").strip()
-CONFIRM_ACTIONS = ("set_state:done", "set_owner:fd", "lane.close", "lane.decision:cancel")
 
 
 def _cli():
@@ -247,12 +246,6 @@ def _operation(args: argparse.Namespace, operation: str, payload: dict[str, Any]
         return 1
 
 
-def _confirmation(args: argparse.Namespace, payload: dict[str, Any]) -> dict[str, Any]:
-    if getattr(args, "confirmation_question_id", None):
-        payload["operator_confirmation"] = {"question_id": args.confirmation_question_id}
-    return payload
-
-
 def cmd_set_state(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"to": args.to}
     if getattr(args, "parked", False):
@@ -263,7 +256,7 @@ def cmd_set_state(args: argparse.Namespace) -> int:
     for key in ("blocker", "outcome", "resolution", "reason", "next_action"):
         if getattr(args, key, None):
             payload[key] = getattr(args, key)
-    return _operation(args, "set_state", _confirmation(args, payload))
+    return _operation(args, "set_state", payload)
 
 
 def _pointer(stream_id: str | None, generation: str | None) -> dict[str, Any]:
@@ -332,13 +325,6 @@ def cmd_add_member(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"agent-orch work-lane add-member: {exc}", file=sys.stderr)
         return 1
-
-
-def cmd_set_owner(args: argparse.Namespace) -> int:
-    payload: dict[str, Any] = {"to": args.to}
-    if args.reason:
-        payload["reason"] = args.reason
-    return _operation(args, "set_owner", _confirmation(args, payload))
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -417,32 +403,6 @@ def cmd_lane_id(args: argparse.Namespace) -> int:
         return 0
     print(json.dumps(response, separators=(",", ":"), default=str), file=sys.stderr)
     return 1
-
-
-def cmd_request_confirmation(args: argparse.Namespace) -> int:
-    """Ask the operator a lane+action-scoped question; its id is the confirmation."""
-    cli = _cli()
-    prompt_protocol = cli.prompt_protocol
-    ns = argparse.Namespace(
-        title=args.title, body=args.body, context=None, question_id=args.question_id,
-        from_stream_id=None, provider=None, spec_id=None,
-        dedup_key=f"work-lane-confirm:{args.lane_id}:{args.action}", ttl=None, allow_custom=False,
-        response_mode="single_choice",
-        prompt_options=[("plain", "Confirm"), ("plain", "Not yet")],
-    )
-    envelope = cli._prompt_envelope_from_args(ns)
-    envelope["context"] = {"schema": "WorkLaneConfirmationV1", "lane_id": args.lane_id, "action": args.action}
-    payload = {"type": "prompt.ask", "envelope": envelope,
-               "actions": prompt_protocol.notification_actions(envelope), "severity": "info"}
-    try:
-        response = asyncio.run(cli.prompt_ask_once(cli.load_config(), payload,
-                                                   timeout=float(args.timeout or 30.0)))
-    except ServiceCredentialUnavailable:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        print(f"agent-orch work-lane request-confirmation: {exc}", file=sys.stderr)
-        return 1
-    return _finish(response)
 
 
 def cmd_estimate_preview(args: argparse.Namespace) -> int:
@@ -558,13 +518,13 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--blocker")
     p.add_argument("--outcome")
     p.add_argument("--resolution")
-    p.add_argument("--reason", help="required for a bound-FD override of an operator-owned lane")
+    p.add_argument("--reason", required=True, help="reason for the state change")
     p.add_argument("--next-action", help="required resume condition when pausing or blocking a lane")
-    p.add_argument("--confirmation-question-id")
+    p.add_argument("--confirmation-question-id", help=argparse.SUPPRESS)
     p.add_argument("--parked", action="store_true", help="park a paused lane with a reason")
     p.set_defaults(func=cmd_set_state)
 
-    p = mutator("set-lead", "FD: link the lead (hidden lead/nexus allowed on FD lanes; never resumes)")
+    p = mutator("set-lead", "FD: link the lead (hidden lead/nexus allowed; never resumes)")
     p.add_argument("--lead-stream-id")
     p.add_argument("--lead-generation")
     p.add_argument("--clear", action="store_true")
@@ -598,24 +558,9 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--reason", help="required to remove a spec a live seat is assigned to")
     p.set_defaults(func=cmd_set_members)
 
-    p = mutator("set-owner", "FD: owner kind (operator->fd needs a reason or confirmation)")
-    p.add_argument("--to", required=True, choices=("fd", "operator"))
-    p.add_argument("--reason", help="required for a bound-FD override to fd")
-    p.add_argument("--confirmation-question-id")
-    p.set_defaults(func=cmd_set_owner)
-
     p = mutator("update", "FD: explicit major_decision or milestone update")
     p.add_argument("--kind", required=True, choices=("major_decision", "milestone"))
     p.add_argument("--source-id", required=True)
     p.add_argument("--summary", required=True)
     p.add_argument("--grouped-source-ids", help="comma-separated folded milestone ids")
     p.set_defaults(func=cmd_update)
-
-    p = sub.add_parser("request-confirmation", help="FD: ask the operator to confirm one guarded lane action")
-    p.add_argument("lane_id")
-    p.add_argument("--action", required=True, choices=CONFIRM_ACTIONS)
-    p.add_argument("--title", required=True)
-    p.add_argument("--body", required=True)
-    p.add_argument("--question-id")
-    p.add_argument("--timeout", type=float, default=30.0)
-    p.set_defaults(func=cmd_request_confirmation)

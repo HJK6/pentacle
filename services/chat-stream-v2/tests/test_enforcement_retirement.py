@@ -45,7 +45,7 @@ def test_completion_never_reads_spec_source(tmp_path, monkeypatch, route, source
         monkeypatch.setattr(SpecsSubsystem, '_scan_folders_by_id', forbidden)
         if route == 'lane':
             await seed_lane_work(env.store, lane["lane_id"])
-            done = await env.op('set_state', {'to': 'done', 'outcome': 'Recorded by owner'},
+            done = await env.op('set_state', {'to': 'done', 'outcome': 'Recorded by owner', 'reason': 'Verified delivery'},
                                 lane=lane['lane_id'], version=lane['version'])
             assert done['lane']['work_state'] == 'done'
         else:
@@ -66,7 +66,7 @@ def test_lane_completion_keeps_authority_generation_and_cas():
     async def body(env):
         lane = (await env.adopt(members=[SPEC]))['lane']
         outsider = await env.seat('outsider', role='lead')
-        payload = {'to': 'done', 'outcome': 'Recorded by owner'}
+        payload = {'to': 'done', 'outcome': 'Recorded by owner', 'reason': 'Verified delivery'}
         for kwargs, code in [({'actor': outsider[0], 'gen': outsider[1]}, 'work_lane_actor_unverified'),
                              ({'gen': 'old-generation'}, 'assistant_actor_generation_unverified'),
                              ({'version': 999}, 'assistant_lane_version_conflict')]:

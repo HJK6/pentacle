@@ -290,14 +290,13 @@ def test_done_history_retained():
 
 
 @pytest.mark.parametrize("to", ["active", "paused", "blocked"])
-def test_every_done_to_open_conflicts_without_consuming_confirmation(to):
+def test_every_done_to_open_preserves_membership_guard(to):
     async def body(env):
         history = await seed_legacy_done(env, (await env.adopt("stream:history", owner="operator", members=[A]))["lane"])
         holder = await a1_holder(env)
         # A fresh member makes the reopen certain once the conflicting lane is gone.
         await seed_fresh(env, A)
-        confirmation = env.confirm("reopen-confirm", history["lane_id"], "set_state:" + to)
-        payload = {"to": to, "reason": "Reopen fixture", "next_action": "Resume after dependency clears", "operator_confirmation": confirmation}
+        payload = {"to": to, "reason": "Reopen fixture", "next_action": "Resume after dependency clears"}
         if to == "blocked":
             payload["blocker"] = "Fixture dependency"
         before = await a1_snapshot(env)

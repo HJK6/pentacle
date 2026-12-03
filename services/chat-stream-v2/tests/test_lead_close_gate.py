@@ -520,7 +520,8 @@ def test_close_racing_assignment_removal_at_final_fence_retains_obligation(assig
             async def checkpoint(*args):
                 return None
             catalog = SimpleNamespace(resolution_for=lambda spec: "resolved",
-                                      canonical_spec_identity=lambda spec: spec)
+                                      canonical_spec_identity=lambda spec: spec,
+                                          read_spec_status=lambda spec: "in_progress")
             ui = UIVerbs(store=store, sessions=sessions,
                          spawnctl=SimpleNamespace(work_checkpoint_warning=checkpoint), specs=catalog)
             mutation = asyncio.create_task(ui.session_spec_update({"action": "assign" if assignment else "unassign",

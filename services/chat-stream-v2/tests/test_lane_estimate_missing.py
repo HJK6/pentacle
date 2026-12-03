@@ -101,7 +101,7 @@ def test_continuity_membership_lead_presence_unknown_correct_and_recur(tmp_path,
         await env.op("set_state", {"to": "paused", "reason": "Replace the fixture lead", "next_action": "Bind the replacement and resume"}, lane=lid, version=2)
         replacement = await env.seat("replacement", provider="codex", role="lead")
         await env.op("set_lead", {"lead": {"stream_id": replacement[0], "generation": replacement[1]}}, lane=lid, version=3)
-        await env.op("set_state", {"to": "active"}, lane=lid, version=4)
+        await env.op("set_state", {"to": "active", "reason": "Replacement lead is ready"}, lane=lid, version=4)
         await env.store.reconcile_work_lane_episodes(None)
         assert await episodes(env.store) == [opening]
         for quality in ("stale", "error", "missing", "ambiguous"):
@@ -120,7 +120,7 @@ def test_continuity_membership_lead_presence_unknown_correct_and_recur(tmp_path,
         assert [r["sequence"] for r in await episodes(env.store)] == [1, 2]
         # Completing the lane clears even when observations are unavailable.
         await seed_lane_work(env.store, lid)
-        await env.op("set_state", {"to": "done", "outcome": "Disposed"}, lane=lid, version=5)
+        await env.op("set_state", {"to": "done", "outcome": "Disposed", "reason": "Work completed"}, lane=lid, version=5)
         await seed_observations(env.store, [], available=False)
         await env.store.reconcile_work_lane_episodes(None)
         assert all(r["cleared_at"] for r in await episodes(env.store))

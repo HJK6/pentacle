@@ -98,12 +98,12 @@ def test_detail_rendering_follows_released_policy_declarations(monkeypatch, caps
 def test_mutators_wrap_assistant_operation(monkeypatch):
     sent = _wire(monkeypatch, {"type": "assistant.operation.ok"})
     assert _run(["work-lane", "set-state", "wl-1", "--to", "done", "--outcome", "Shipped",
-                 "--expected-version", "3", "--request-id", "r1", "--confirmation-question-id", "q1"]) == 0
+                 "--reason", "Verified delivery", "--expected-version", "3", "--request-id", "r1", "--confirmation-question-id", "q1"]) == 0
     assert sent[-1] == {
         "type": "assistant.operation", "request_id": "r1", "composite_stream_id": "home:assistant",
         "dispatch_id": "none", "operation": "work_lane.set_state", "lane_id": "wl-1",
         "expected_lane_version": 3,
-        "payload": {"to": "done", "outcome": "Shipped", "operator_confirmation": {"question_id": "q1"}}}
+        "payload": {"to": "done", "outcome": "Shipped", "reason": "Verified delivery"}}
     assert _run(["work-lane", "update", "wl-1", "--kind", "milestone", "--source-id", "m1", "--summary", "S",
                  "--grouped-source-ids", "a,b", "--expected-version", "4", "--request-id", "r2"]) == 0
     assert sent[-1]["payload"] == {"kind": "milestone", "source_id": "m1", "summary": "S",
@@ -132,16 +132,11 @@ def test_adopt_apply_uses_stable_request_ids(monkeypatch, tmp_path, capsys):
     assert _run(["work-lane", "adopt"]) == 2
 
 
-def test_request_confirmation_carries_typed_context(monkeypatch):
-    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "host-b:v2-fd")
-    sent = _wire(monkeypatch, {"type": "prompt.ask.ok"})
-    assert _run(["work-lane", "request-confirmation", "wl-1", "--action", "set_state:done",
-                 "--title", "Close lane?", "--body", "Mark the lane done."]) == 0
-    envelope = sent[-1]["envelope"]
-    assert envelope["context"] == {"schema": "WorkLaneConfirmationV1", "lane_id": "wl-1",
-                                   "action": "set_state:done"}
-    assert [o["value"] for o in envelope["options"]] == ["Confirm", "Not yet"]
-    assert envelope["dedup_key"] == "work-lane-confirm:wl-1:set_state:done"
+@pytest.mark.parametrize("command", ["request-confirmation", "set-owner"])
+def test_retired_lane_commands_are_unavailable(command):
+    with pytest.raises(SystemExit) as refusal:
+        _run(["work-lane", command, "wl-1"])
+    assert refusal.value.code == 2
 
 
 def test_member_commands_and_preview_payload(monkeypatch, tmp_path):

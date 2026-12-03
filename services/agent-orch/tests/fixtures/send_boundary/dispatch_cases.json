@@ -1053,7 +1053,9 @@
       "--composite-stream-id",
       "fixture:composite",
       "--to",
-      "active"
+      "active",
+      "--reason",
+      "Start fixture work"
     ],
     "handler": "agent_orch.work_lane_cli.cmd_set_state",
     "network_entry": "assistant_once",
@@ -1152,25 +1154,6 @@
     "not_applicable": null
   },
   {
-    "command": "work-lane set-owner",
-    "argv": [
-      "work-lane",
-      "set-owner",
-      "fixture",
-      "--expected-version",
-      "1",
-      "--request-id",
-      "fixture",
-      "--composite-stream-id",
-      "fixture:composite",
-      "--to",
-      "fd"
-    ],
-    "handler": "agent_orch.work_lane_cli.cmd_set_owner",
-    "network_entry": "assistant_once",
-    "not_applicable": null
-  },
-  {
     "command": "work-lane update",
     "argv": [
       "work-lane",
@@ -1191,23 +1174,6 @@
     ],
     "handler": "agent_orch.work_lane_cli.cmd_update",
     "network_entry": "assistant_once",
-    "not_applicable": null
-  },
-  {
-    "command": "work-lane request-confirmation",
-    "argv": [
-      "work-lane",
-      "request-confirmation",
-      "fixture",
-      "--action",
-      "set_state:done",
-      "--title",
-      "fixture",
-      "--body",
-      "fixture"
-    ],
-    "handler": "agent_orch.work_lane_cli.cmd_request_confirmation",
-    "network_entry": "prompt_ask_once",
     "not_applicable": null
   },
   {

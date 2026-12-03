@@ -242,15 +242,15 @@ def test_owner_change_before_admission_preserves_lane_and_target():
     async def run(env):
         auth = await setup(env)
         saved = await lane(env)
-        composite = env.server.assistant_composite
-        async def set_owner(to, version):
-            result = await composite.operation({"type": "assistant.operation", "request_id": "owner-" + to,
-                "composite_stream_id": HOST + ":assistant", "dispatch_id": "none",
-                "operation": "work_lane.set_owner", "lane_id": saved["lane_id"],
-                "expected_lane_version": version, "payload": {"to": to, "reason": "Synthetic custody change"},
-                "_auth_context": auth}, actor_stream_id=FD)
-            return result["lane"]
-        fd_lane = await set_owner("fd", saved["version"])
+        async def seed_legacy_owner(to):
+            def write(conn):
+                conn.execute("UPDATE v2_assistant_composite_lanes SET owner_kind=? WHERE lane_id=?",
+                             (to, saved["lane_id"]))
+                conn.commit()
+            await env.store.submit(write)
+            return (await env.store.get_work_lane(saved["lane_id"]))["lane"]
+
+        await seed_legacy_owner("fd")
         reached, resume = asyncio.Event(), asyncio.Event()
         original = env.sessions.close
         async def paused(*args, **kwargs):
@@ -261,7 +261,7 @@ def test_owner_change_before_admission_preserves_lane_and_target():
         task = asyncio.create_task(env.server._on_close(close(auth)))
         await asyncio.wait_for(reached.wait(), 5)
         try:
-            operator_lane = await set_owner("operator", fd_lane["version"])
+            operator_lane = await seed_legacy_owner("operator")
         finally:
             resume.set()
         assert (await task)["type"] == "close.ok"

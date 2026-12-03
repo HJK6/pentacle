@@ -6270,7 +6270,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--operation", required=True,
         choices=("lane.admit", "lane.bind", "lane.decision", "lane.close", "question.open", "question.cancel", "route.resolve", "authority.request",
                  "work_lane.adopt", "work_lane.set_state", "work_lane.set_lead", "work_lane.set_chat",
-                 "work_lane.set_text", "work_lane.set_owner", "work_lane.update"),
+                 "work_lane.set_text", "work_lane.update"),
     )
     assistant_operation_parser.add_argument("--request-id", required=True)
     assistant_operation_parser.add_argument("--composite-stream-id", required=True)

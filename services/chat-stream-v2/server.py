@@ -1105,6 +1105,7 @@ class Server:
             "assistant.operation": self._on_assistant_operation,
             "work.unattended": self._on_work_unattended,
             "work.report.get": self._on_work_report_get,
+            "work.item.seats": self._on_work_item_seats,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
             "work_lanes.list": self._on_work_lanes_list,
@@ -2638,7 +2639,7 @@ class Server:
                     else:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif service_auth["service_actor"] == WORK_REPORT_READER:
-                    if verb != "work.report.get":
+                    if verb not in {"work.report.get", "work.item.seats"}:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif wmi_brief_producer.is_actor(service_auth["service_actor"]):
                     if verb != "tell":
@@ -2763,6 +2764,7 @@ class Server:
                         return [self._auth_error_frame(verb, request_id, "blob_forbidden")]
             if verb in {
                 "hello", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
+                "work.item.seats",
                 # Upload verbs carry the owning connection so an interrupted
                 # upload can be torn down when that connection closes.
                 "upload_blob_init", "upload_blob_chunk",
@@ -5515,11 +5517,37 @@ class Server:
         self._work_lanes_reader(msg, require_inventory=False)
         return {"type": "work.unattended.ok", "unattended_work": await self.store.work_unattended(now=time.time())}
 
+    def _work_report_service_reader(self, msg: dict[str, Any]) -> bool:
+        auth = msg.get("_auth_context") or {}
+        return bool(auth.get("service_authenticated") and auth.get("service_actor") == WORK_REPORT_READER)
+
+    async def _on_work_item_seats(self, msg: dict[str, Any]) -> dict[str, Any]:
+        from store_specs import normalize_spec_ids
+        from work_attendance import item_seats_conn
+
+        if not self._work_report_service_reader(msg):
+            self._work_lanes_reader(msg, require_inventory=False)
+        if any(not key.startswith("_") and key not in {
+            "type", "request_id", "spec_id", "from_stream_id", "stream_token",
+        } for key in msg):
+            raise VerbError("invalid_spec_lookup", "spec_id is the only lookup argument")
+        raw = msg.get("spec_id")
+        ids = normalize_spec_ids(spec_id=raw) if isinstance(raw, str) else []
+        if not ids:
+            raise VerbError("invalid_spec_id", "spec_id must be a nonempty string")
+        seats = None
+        if self.store is not None:
+            try:
+                seats = await self.store.submit(lambda conn: item_seats_conn(conn, ids[0]))
+            except Exception:
+                # The consumer must distinguish an unreadable inventory from known absence.
+                log.warning("work item seat inventory unavailable")
+        return {"type": "work.item.seats.ok", "known": seats is not None, "seats": seats or []}
+
     async def _on_work_report_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         if self.store is None:
             raise VerbError("unavailable", "report store is unavailable")
-        auth = msg.get("_auth_context") or {}
-        service_reader = auth.get("service_authenticated") and auth.get("service_actor") == WORK_REPORT_READER
+        service_reader = self._work_report_service_reader(msg)
         if not service_reader:
             self._work_lanes_reader(msg, require_inventory=False)
         report_id = msg.get("report_id")

@@ -43,13 +43,12 @@ def test_preview_is_read_only_and_never_guesses_owner():
         top_payload = {k: top_entry[k] for k in ("adoption_key", "title", "owner_kind", "work_state",
                                                  "visible_chat")}
         top_payload["work_state"] = "paused"
-        with pytest.raises(ValueError) as e:
-            await env.op("adopt", top_payload, request_id="adopt:" + top_entry["adoption_key"])
-        assert code(e) == "work_lane_owner_kind_unverified"
+        adopted = await env.op("adopt", top_payload, request_id="adopt:" + top_entry["adoption_key"])
+        assert adopted["lane"]["owner_kind"] == "fd"
         # Adopted streams leave the preview.
         preview2 = await env.store.work_lane_adopt_preview(composite_stream_id=ASSISTANT,
                                                            env_binding=env.composite._env_binding())
-        assert {c["adoption_key"] for c in preview2} == {"stream:" + top[0]}
+        assert preview2 == []
     run(body)
 
 

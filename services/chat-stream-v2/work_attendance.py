@@ -75,6 +75,16 @@ def attendance_rows_conn(conn):
         yield row
 
 
+
+def item_seats_conn(conn, spec_id):
+    desk = attendance_desk_conn(conn)
+    return sorted(
+        ({"stream_id": row["stream_id"], "role": row["role"]}
+         for row in attendance_rows_conn(conn)
+         if item_seat(row, row["stream_id"], desk) and spec_id in attendance_ids(row)),
+        key=lambda seat: seat["stream_id"],
+    )
+
 def attendance_conn(conn) -> Attendance:
     try:
         desk, unknown = attendance_desk_conn(conn), False

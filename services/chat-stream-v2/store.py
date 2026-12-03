@@ -3797,6 +3797,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         expected_spec_source: dict[str, Any] | None = None,
         attendance_gate: str | None = None,
         attendance_available: bool = True,
+        attendance_admission: tuple[str, str] | None = None,
         transfer_child_watch_custody: bool = False,
         role_provenance: tuple[str, str | None, str | None] | None = None,
         authority_holder: tuple[str, str | None] | None = None,
@@ -3843,6 +3844,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 from work_attendance import departure_conn
                 current = _session_for_stream_conn(conn, f"{host}:{session_name}")
                 if current:
+                    if attendance_admission:
+                        from work_item_admission import require_working_assignment_conn
+                        require_working_assignment_conn(conn, current, cols, *attendance_admission)
                     departure_conn(conn, f"{host}:{session_name}", current["session_generation"],
                                    cols, attendance_gate, observation_available=attendance_available, deadline=attendance_deadline)
             custody_child = _session_for_stream_conn(conn, f"{host}:{session_name}") if transfer_child_watch_custody else None
