@@ -1039,7 +1039,7 @@ with seats. A parked lane, goal or item Tracking declaration has no effect.
 A Status-line update, an increase in checked criteria, a move out of blocked
 or an open question for the item clears this cause. An unknown question set,
 unavailable index, stale observation or unknown clock holds the cause. The
-daemon checks the latest question snapshot again before delivery and omits an
+daemon checks the question snapshot kept by its last pass before delivery and omits an
 unverified blocked cause from any notice it rebuilds for another verified cause.
 
 The ordinary outbox delivers each item to the current front desk. A new cause

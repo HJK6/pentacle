@@ -432,6 +432,10 @@ With `--await-answer`, the CLI requires a discoverable publishing stream (or `--
 
 `agent-orch prompt` is the standard protocol for agent-to-operator questions. It is provider-agnostic: stream ids and optional provider labels are metadata only, so Codex and Claude callers use the same `agent_question.v1` envelope. Agents should use `prompt ask` instead of ad hoc chat questions when operator input is needed.
 
+When the front desk needs operator input to unblock an item, it links the
+question to that item with `prompt ask --spec-id`. An open question for the
+item clears its [blocked-item tracking notice](../chat-stream-v2/docs/work-lanes.md#item-tracking-notices).
+
 A client Skip is an ordinary text answer equal to chat-core `QUESTION_SKIP_TEXT`
 (`Skipped by operator`). Treat this reserved answer as the operator declining the
 question. It is stored as `answered` and uses the usual `[notification.answer]`

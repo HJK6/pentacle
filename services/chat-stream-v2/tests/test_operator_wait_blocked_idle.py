@@ -174,6 +174,19 @@ async def test_blocked_condition_is_independent_of_lane_goal_and_seat(
             await s.store.open_session("fixture", "item-lead", role="lead", provider="shell",
                                        assigned_spec_id=FIRST, parent_stream_id=FD, pane_status="pane_alive")
         await drain(s)
+        lanes = await s.store.work_lane_rows(include_done=True)
+        if placement == "none":
+            assert lanes == []
+        else:
+            (placed,) = lanes
+            assert any(member["spec_id"] == FIRST for member in placed["_members"])
+            if placement == "parked_lane":
+                assert placed["parked_at"] is not None
+            elif placement == "done_lane":
+                assert placed["work_state"] == "done"
+            else:
+                goal, = placed["_goals"].values()
+                assert goal["facts"]["parked_at"] == "2026-12-01"
         assert (await causes(s))[FIRST] == ({CAUSE, STOPPED} if seat else {CAUSE})
         notice, = await notices(s)
         assert {c["condition"] for c in notice["meta"]["tracking_causes"]} == (await causes(s))[FIRST]
@@ -280,6 +293,17 @@ async def test_pending_mixed_notice_is_fenced_and_verified_stop_notice_is_delive
                 return await s.notify.open_questions_by_spec()
             if fence == "held_item":
                 await ask(s, "q-hold", FIRST)
+                # Exercise the input fence even with a previously built notice
+                # still selected. The real next pass rebuilds it below.
+                held = frozenset(await s.notify.open_questions_by_spec())
+                await s.store.submit(lambda _: setattr(s.store, "_tracking_question_specs", held))
+                with pytest.raises(VerbError) as refused:
+                    await s.store.put_tell_delivery(
+                        mixed["notice_id"], {}, tracking_target=(FD, s.origin["session_generation"]),
+                    )
+                assert refused.value.code == "tracking_changed"
+                assert await dispatch(s) == 0
+                assert s.provider.pastes == []
             s.inventory.open_questions = read
             await drain(s)
             with pytest.raises(VerbError) as refused:
