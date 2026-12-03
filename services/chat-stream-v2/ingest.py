@@ -61,8 +61,6 @@ from store import ENTRY_DROPPED
 from tell_proof import is_native_input_event
 from tmux_transport import TRANSCRIPT_DIRS, _exec
 from provider_accounts import transcript_allowed
-from usage_accounting import native_provenance
-from usage_provenance import MAX_ITEMS as PROVENANCE_MAX_ITEMS, PAYLOAD_VERSION as PROVENANCE_VERSION
 from v2_runtime import env_number
 import ingest_checkpoint as checkpoint
 
@@ -105,6 +103,7 @@ async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
 class IngestHooks:
     """Facts the pump just established; `main.attach_ingest_reactions` attaches
     the reactions. Each runs at its stage with the pump's await and handling."""
+    on_provenance: Callable[[str, str, list[dict], _StreamIngest], Awaitable[None]] = _ignore_async
     #: (provider, consumed records, *, native_session_id, state): a capped pass
     #: kept only this prefix of the span, so carried state realigns to it.
     on_span_partly_consumed: Callable[..., None] = _ignore
@@ -824,32 +823,6 @@ class Ingest:
             "resume_reason": st.resume_reason,
         }, separators=(",", ":")))
 
-    async def _record_provenance(self, sid: str, provider: str, records: list[dict], st: _StreamIngest) -> None:
-        """Thoth-local provenance through the same sink as satellites; best effort."""
-        if self.provenance is None or not records:
-            return
-        try:
-            bound = (st.path, st.session_id)
-            if st.provenance_state.get("_bound") != bound:
-                # Rebind (new file or native session) within one generation.
-                st.provenance_state.clear()
-                st.provenance_state["_bound"] = bound
-            items = native_provenance(
-                provider, records, native_session_id=st.session_id or None,
-                state=st.provenance_state, proof=True,
-            )
-            for start in range(0, len(items), PROVENANCE_MAX_ITEMS):
-                result = await self.provenance.admit(self.local_host, {
-                    "version": PROVENANCE_VERSION,
-                    "items": items[start:start + PROVENANCE_MAX_ITEMS],
-                })
-                if isinstance(result, dict) and (result.get("error") or result.get("rejected")
-                        or (result.get("counts") or {}).get("history_unavailable")):
-                    self._hold_position(sid, st, "provenance_rejected")
-        except Exception as exc:  # noqa: BLE001 - backfill is the authority; ingest continues
-            self._hold_position(sid, st, "provenance_observation")
-            log.warning("usage provenance failed sid=%s: %s", sid, exc)
-
     def _align_provenance(self, st):
         """Whole-span effects may precede the cap; carried state may not.
 
@@ -1426,7 +1399,7 @@ class Ingest:
             if usage is None:
                 return 0
             self.sessions.apply_durable(sid, usage=usage)
-            await self._record_provenance(sid, str(row.get("provider")), records, st)
+            await self.hooks.on_provenance(sid, str(row.get("provider")), records, st)
 
         if not records:
             st.offset = new_offset

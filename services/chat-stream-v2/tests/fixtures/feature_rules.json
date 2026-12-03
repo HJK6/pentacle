@@ -398,8 +398,6 @@
   "event_push -> usage_admission",
   "ingest -> context_adapters",
   "ingest -> provider_accounts",
-  "ingest -> usage_accounting",
-  "ingest -> usage_provenance",
   "launch -> provider_accounts",
   "reconciler -> ledger",
   "reconciler -> outbound_notices",
