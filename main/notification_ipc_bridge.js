@@ -16,6 +16,14 @@ function registerNotificationIpcHandlers(ipcMain, chatStreamClient, normalizeErr
       return { ok: false, error: normalizeError(error) };
     }
   });
+  ipcMain.handle('chat-stream:prompt-snooze', async (_, args) => {
+    try {
+      const reply = await chatStreamClient.promptSnooze(args || {});
+      return { ok: true, ...reply };
+    } catch (error) {
+      return { ok: false, error: normalizeError(error) };
+    }
+  });
   ipcMain.handle('chat-stream:notification-list', async (_, args) => {
     try {
       const reply = await chatStreamClient.notificationList(args || null);

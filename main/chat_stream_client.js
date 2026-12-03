@@ -1174,6 +1174,10 @@ try {
     return this.sendCommand(payload, 'prompt.list');
   }
 
+  promptSnooze({ question_id, until } = {}) {
+    return this.sendCommand({ type: 'prompt.snooze', question_id, until }, 'prompt.snooze');
+  }
+
   notificationResolve(args) {
     const a = args && typeof args === 'object' ? args : {};
     const payload = {
