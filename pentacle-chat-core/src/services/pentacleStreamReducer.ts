@@ -1498,6 +1498,10 @@ function reconciledOptimisticEvent(
       ...(priorHasDelivery ? { receipt_delivery: priorRaw?.receipt_delivery } : {}),
     }
     : serverEvent.raw;
+  // Server-owned voice hydration starts with an empty draft. The USER echo
+  // supplies the text in that case even when the optimistic row has an image.
+  const useOptimisticCaption = Boolean(optimisticAttachments?.length) && optimisticText !== undefined
+    && !(serverEvent.meta?.voice && !optimisticText.trim());
   return freezeEventInDev({
     ...serverEvent,
     ...(serverEvent.event_id == null && priorEvent?.event_id != null
@@ -1535,7 +1539,7 @@ function reconciledOptimisticEvent(
     // ("Look at the image file at …, then respond…"); keep the operator's
     // caption as the rendered bubble text so only the operator-formatted message
     // shows.
-    ...((optimisticAttachments?.length ?? 0) > 0 && optimisticText !== undefined
+    ...(useOptimisticCaption
       ? { text: optimisticText }
       : {}),
     attachments: mergeOptimisticAttachmentRenderFields(serverEvent.attachments, optimisticAttachments),
