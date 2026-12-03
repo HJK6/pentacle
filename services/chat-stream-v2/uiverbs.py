@@ -472,6 +472,12 @@ class UIVerbs:
             return bool(left_identity and left_identity == right_identity)
 
         assigned = source.get("assigned_spec_id")
+        admission = None
+        if action in {"assign", "attach"}:
+            try:
+                admission = (spec_id, view.read_spec_status(spec_id))
+            except (AttributeError, ValueError):
+                raise VerbError("spec_unresolved", f"{spec_id} is not a resolved spec", spec_id=spec_id) from None
         if action == "assign":
             assigned = spec_id
         if action in {"attach", "assign"}:
@@ -485,9 +491,10 @@ class UIVerbs:
                     "granted_at": iso_now(),
                 })
         else:
+            legacy_unassigned = assigned is None and len(spec_ids) > 1
             spec_ids = [existing for existing in spec_ids if not same(existing, spec_id)]
             bindings = [binding for binding in bindings if not same(binding["spec_id"], spec_id)]
-            if assigned and same(assigned, spec_id):
+            if (assigned and same(assigned, spec_id)) or (legacy_unassigned and len(spec_ids) == 1):
                 assigned = UNASSIGNED
 
         first_spec_id = spec_ids[0] if spec_ids else None
@@ -497,6 +504,7 @@ class UIVerbs:
                 host,
                 name,
                 expected_spec_source=source_check, attendance_gate=action, attendance_available=available,
+                attendance_admission=admission,
                 spec_id=first_spec_id,
                 spec_ids=spec_ids,
                 spec_resolution=resolver(first_spec_id) if first_spec_id else None,

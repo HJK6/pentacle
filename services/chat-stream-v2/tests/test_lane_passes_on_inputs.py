@@ -447,7 +447,8 @@ def test_attendance_attach_requests_a_lane_reconcile_after_its_write():
                 return None
             ui = UIVerbs(store=store, sessions=sessions, spawnctl=SimpleNamespace(work_checkpoint_warning=checkpoint),
                          specs=SimpleNamespace(resolution_for=lambda spec: "resolved",
-                                               canonical_spec_identity=lambda spec: spec))
+                                               canonical_spec_identity=lambda spec: spec,
+                                                   read_spec_status=lambda spec: "in_progress"))
             reply = await ui.session_spec_update({"action": "attach", "host": "fixture", "session_name": "v2-seat",
                                                   "spec_id": "spec_fixture__attach",
                                                   "_auth_context": {"operator_authenticated": True}})

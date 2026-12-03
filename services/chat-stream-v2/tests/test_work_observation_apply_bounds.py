@@ -221,7 +221,7 @@ def test_commit_uses_current_members_and_fanout_across_composites(tmp_path, monk
             for i in range(3):
                 out = await env.store.apply_work_lane_operation(
                     stream_id=f"other-{i}:assistant", request_id=f"other-adopt-{i}", operation="adopt", lane_id=None,
-                    expected_lane_version=None, payload={"adoption_key": f"request:other-{i}", "title": "Other composite",
+                    expected_lane_version=None, payload={"adoption_key": f"request:other-{i}", "title": f"Other composite {i}",
                         "owner_kind": "operator", "work_state": "paused", "visible_chat": {"stream_id": f"other-{i}:assistant"},
                         "goals": [other_epics[i]], "members": [A]}, actor_stream_id=FD, actor_generation=env.gen, binding_name="primary",
                     env_binding=env.composite._env_binding())

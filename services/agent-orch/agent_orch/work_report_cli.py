@@ -1,4 +1,4 @@
-"""Read accepted report metadata, optionally as the isolated publisher."""
+"""Read work evidence, optionally as the isolated publisher."""
 from __future__ import annotations
 
 import argparse
@@ -16,15 +16,11 @@ READER = "work-report-reader"
 TOKEN_ENV = "PENTACLE_WORK_REPORT_READER_TOKEN"
 
 
-async def get_report(config, report_id: str, *, timeout: float = 20.0) -> dict:
-    """One attempt, including connect and cleanup, bounded to twenty seconds.
-
-    A launcher-provided reader credential replaces every inferred seat and
-    operator credential. It is never attached to the lookup payload.
-    """
+async def _read(config, verb, fields, *, timeout):
+    """One attempt bounded to twenty seconds, using the launcher's reader identity when present."""
     timeout = min(20.0, max(0.01, timeout))
     deadline = time.monotonic() + timeout
-    request_id = f"work-report-{uuid.uuid4()}"
+    request_id = f"work-report-{uuid.uuid4()}" if verb == "work.report.get" else f"work-seats-{uuid.uuid4()}"
     try:
         async with asyncio.timeout(timeout):
             explicit = READER if TOKEN_ENV in os.environ else None
@@ -33,22 +29,39 @@ async def get_report(config, report_id: str, *, timeout: float = 20.0) -> dict:
             async with wsclient.websockets.connect(config.ws_url, open_timeout=timeout, close_timeout=0,
                                                    max_size=wsclient.WEBSOCKET_MAX_SIZE) as ws:
                 await send_frame(ws, hello, identity, config=config, explicit_from_stream_id=explicit, compact=False)
-                await send_frame(ws, {"type": "work.report.get", "request_id": request_id,
-                                      "report_id": report_id}, identity, config=config,
+                await send_frame(ws, {"type": verb, "request_id": request_id, **fields}, identity, config=config,
                                  explicit_from_stream_id=explicit, compact=False)
-                return await wsclient._read_rpc_response(ws, request_id, prefix="work.report.get", deadline=deadline)
+                return await wsclient._read_rpc_response(ws, request_id, prefix=verb, deadline=deadline)
     except Exception:
         # Transport/auth details can contain URLs or secrets; keep the public
         # failure typed and bounded. No retry and no fall back to a seat token.
-        return {"type": "work.report.get.error", "error_code": "unavailable", "request_id": request_id}
+        return {"type": f"{verb}.error", "error_code": "unavailable", "request_id": request_id}
 
 
-def main(argv) -> int:
-    parser = argparse.ArgumentParser(prog="agent-orch report get")
-    parser.add_argument("report_id")
+async def get_report(config, report_id: str, *, timeout: float = 20.0) -> dict:
+    return await _read(config, "work.report.get", {"report_id": report_id}, timeout=timeout)
+
+
+async def get_item_seats(config, spec_id: str, *, timeout: float = 20.0) -> dict:
+    return await _read(config, "work.item.seats", {"spec_id": spec_id}, timeout=timeout)
+
+
+def _main(argv, *, command, field, lookup, ok_type):
+    parser = argparse.ArgumentParser(prog=command)
+    parser.add_argument(field)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--timeout", type=float, default=20.0)
     args = parser.parse_args(argv)
-    response = asyncio.run(get_report(load_config(), args.report_id, timeout=args.timeout))
+    response = asyncio.run(lookup(load_config(), getattr(args, field), timeout=args.timeout))
     print(json.dumps(response, separators=(",", ":")))
-    return 0 if response.get("type") == "work.report.get.ok" else 1
+    return 0 if response.get("type") == ok_type else 1
+
+
+def main(argv) -> int:
+    return _main(argv, command="agent-orch report get", field="report_id", lookup=get_report,
+                 ok_type="work.report.get.ok")
+
+
+def seats_main(argv) -> int:
+    return _main(argv, command="agent-orch work seats", field="spec_id", lookup=get_item_seats,
+                 ok_type="work.item.seats.ok")

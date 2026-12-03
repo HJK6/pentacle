@@ -11,6 +11,12 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+## 2026-12-03 (2)
+
+- Require a working item before a direct commission, assignment or attachment adds a seat.
+- Require a reason for manual work-lane state changes and retire lane-owner confirmations.
+- Distinguish goal-derived membership omissions from cross-lane conflicts and refuse duplicate open lane titles on adoption.
+
 ## 2026-12-03
 
 - Pause lanes when their work stops and resume them when work starts. Show which items have attending leads, send hourly notices for continuing item problems, and carry open child seats to the front desk when their parent closes.

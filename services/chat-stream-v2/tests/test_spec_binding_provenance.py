@@ -52,6 +52,10 @@ def test_v2_catalog_import_does_not_expose_v1_service_path() -> None:
 
 
 class Catalog:
+    def read_spec_status(self, spec_id):
+        assert self.resolution_for(spec_id) == "resolved"
+        return "in_progress"
+
     def resolution_for(self, spec_id: str | None) -> str | None:
         return "resolved" if self.equivalent_spec_ids(spec_id, SPEC_ID) else "zero_matches"
 

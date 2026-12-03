@@ -299,8 +299,8 @@ async def test_legacy_spec_tag_change_ignores_lane_execution_state(env, action, 
     operator = {"operator_authenticated": True, "operator_principal": "operator:fixture"}
     changed_spec = other if action == "detach" else target
     reply = await spec_update(env, ctl, sessions, action, chat[0], changed_spec, operator)
-    assert reply["session"]["assigned_spec_id"] is None
-    assert effective_assignment(reply["session"]) == target
+    assert reply["session"]["assigned_spec_id"] == (UNASSIGNED if action == "detach" else None)
+    assert effective_assignment(reply["session"]) == (None if action == "detach" else target)
 
 
 @pytest.mark.asyncio

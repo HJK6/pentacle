@@ -129,7 +129,6 @@ def test_direct_primary_prompt_ask_is_held_over_websocket(tmp_path):
                 variants = [
                     {'envelope': {**ask2['envelope'], 'title': 'Changed title'}},
                     {'envelope': {**ask2['envelope'], 'body': 'Changed body'}},
-                    {'envelope': {**ask2['envelope'], 'context': {'schema': 'WorkLaneConfirmationV1', 'lane_id': 'lane1', 'action': 'lane.close'}}},
                     {'envelope': {**ask2['envelope'], 'dedup_key': 'changed-dedup'}},
                     {'envelope': {**ask2['envelope'], 'ttl_seconds': 60}},
                     {'envelope': {**ask2['envelope'], 'spec_id': 'spec_demo__changed'}},

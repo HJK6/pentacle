@@ -986,7 +986,6 @@ async def run(args: argparse.Namespace) -> int:
     async def _work_lanes_changed() -> None:
         work_lanes.refresh()
     for _composite in assistant_composites.values():
-        _composite.work_lane_confirmation_reader = notify.work_lane_confirmation
         _composite.work_lanes_changed = _work_lanes_changed
     notify.consent_snapshot = server._consent_notifications_for_msg
     spawnctl.consent_notify = notify

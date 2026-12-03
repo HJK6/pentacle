@@ -79,7 +79,7 @@ def test_fd_lane_hidden_lead_eligibility_t2(monkeypatch):
         late = await env.seat("t2-late", role="lead", parent_stream_id=FD, visibility="hidden")
         paused = (await env.op("set_lead", lead_of(late), lane=paused["lane_id"], version=1))["lane"]
         assert paused["work_state"] == "paused"  # binding never resumes
-        r = await env.op("set_state", {"to": "active"}, lane=paused["lane_id"], version=paused["version"])
+        r = await env.op("set_state", {"to": "active", "reason": "Lead available"}, lane=paused["lane_id"], version=paused["version"])
         assert r["lane"]["work_state"] == "active"
     run(body)
 
@@ -126,7 +126,7 @@ def test_explicit_paused_blocked_done_fd_lanes_unchanged_t4():
         blocked = (await env.adopt(key="stream:t4b", state="blocked", lead=blocked_lead, blocker="keys"))["lane"]
         done = (await env.adopt(key="stream:t4d", lead=done_lead))["lane"]
         await seed_lane_work(env.store, done["lane_id"])
-        done = (await env.op("set_state", {"to": "done", "outcome": "Shipped"}, lane=done["lane_id"],
+        done = (await env.op("set_state", {"to": "done", "outcome": "Shipped", "reason": "Verified delivery"}, lane=done["lane_id"],
                              version=done["version"]))["lane"]
         _, inv = await inventory(env)
         presented = await refresh(inv)
@@ -149,9 +149,7 @@ def test_operator_lanes_also_accept_dedicated_hidden_leads_t5():
         _, inv = await inventory(env)
         projected = (await refresh(inv))[lane["lane_id"]]
         assert projected["lead"]["qualifies"] is True
-        changed = (await env.op("set_owner", {"to": "fd", "reason": "FD manages delivery"},
-                                lane=lane["lane_id"], version=projected["version"]))["lane"]
-        assert changed["bound_stream_id"] == hidden[0] and changed["work_state"] == "paused"
+        assert projected["lead"]["stream_id"] == hidden[0] and projected["state"] == "paused"
         assert await lead_lost_episodes(env.store, lane["lane_id"]) == []
     run(body)
 
@@ -201,7 +199,7 @@ def test_paused_lead_lost_recovery_is_explicit_fd_set_state_t7():
         # A qualifying lead is no owner loss, so no episode opens; resuming the stored pause stays explicit.
         assert await lead_lost_episodes(env.store, lane["lane_id"]) == []
         row, _ = await stored(env, lane["lane_id"])
-        r = await env.op("set_state", {"to": "active"}, lane=lane["lane_id"], version=row["version"])
+        r = await env.op("set_state", {"to": "active", "reason": "Lead available"}, lane=lane["lane_id"], version=row["version"])
         assert r["lane"]["work_state"] == "active"
         assert (await refresh(inv))[lane["lane_id"]]["state"] == "paused"
         assert "lead_lost" not in (await stored(env, lane["lane_id"]))[1]

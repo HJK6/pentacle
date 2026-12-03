@@ -87,7 +87,7 @@ def test_close_park_repair_and_reopen_before_next_refresh(tmp_path, owner):
             assert (done["lane"]["work_state"], done["lane"]["work_state_reason"]) == ("done", "goals_done")
             assert done["event"]["actor_stream_id"] == FD and done["event"]["payload"]["reason"] == "Verified outcome"
             if owner == "operator":
-                assert done["event"]["payload"]["override"]["actor_generation"] == env.gen
+                assert done["event"]["actor_generation"] == env.gen
             write_item(root, "after_close", status="in_progress")
             inv._running = True
             await inv.refresh_for_close()

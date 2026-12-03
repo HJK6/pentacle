@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+import uuid
 from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
@@ -67,29 +68,33 @@ def reader_environment() -> dict[str, str]:
     return {TOKEN: token, URL: url, "AGENT_ORCH_TOKEN": ""}
 
 
-def _load_reader():
+def _load_reader(*, seats=False):
     release = Path(__file__).resolve().parent
     # These directories are extracted from the copied, verified release archive.
     # No site file, editable install or release runtime under a private home is used.
     sys.path[:0] = [str(release / "app/services/agent-orch"),
                    str(release / "app/services"),
                    str(release / "app/runtime-deps/websockets")]
-    from agent_orch.work_report_cli import main
-    return main
+    from agent_orch import work_report_cli
+    return work_report_cli.seats_main if seats else work_report_cli.main
 
 
 def main(argv: list[str]) -> int:
-    if argv[:2] != ["report", "get"]:
-        print("consumer permits report get only", file=sys.stderr)
+    seats = argv[:2] == ["work", "seats"]
+    if not seats and argv[:2] != ["report", "get"]:
+        print("consumer permits report get and work seats only", file=sys.stderr)
         return 2
     if not os.environ.get(TOKEN, "").strip() or not os.environ.get(URL, "").strip():
-        print(json.dumps({"type": "work.report.get.error", "error_code": "unavailable"}))
+        error = {"type": "work.report.get.error", "error_code": "unavailable"}
+        if seats:
+            error.update(type="work.item.seats.error", request_id=f"work-seats-{uuid.uuid4()}")
+        print(json.dumps(error))
         return 1
     for key in list(os.environ):
         if key.startswith(("AGENT_ORCH_", "PENTACLE_")) and key not in {TOKEN, URL}:
             os.environ.pop(key)
     os.environ["AGENT_ORCH_TOKEN"] = ""
-    return _load_reader()(argv[2:])
+    return _load_reader(seats=seats)(argv[2:])
 
 
 if __name__ == "__main__":
