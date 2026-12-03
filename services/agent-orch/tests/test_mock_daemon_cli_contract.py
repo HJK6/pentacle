@@ -349,3 +349,37 @@ def test_write_acknowledgements_exclude_credential_metadata(monkeypatch, tmp_pat
     assert "pool_id" not in output
     for key in reply.keys() - {"session", "pool_id"}:
         assert output[key] == reply[key]
+
+
+@pytest.mark.parametrize("admitted", [True, False], ids=["admitted", "refused"])
+def test_scheduled_spawn_acknowledgement_excludes_credential_metadata(monkeypatch, tmp_path, capsys, admitted):
+    if admitted:
+        public_reply = {
+            "type": "schedule.insert.ok",
+            "schedule": {"schedule_id": "sched-demo", "state": "pending", "target_host": "hosta"},
+            "receipt_command": "agent-orch receipt --request-id schedule-demo",
+            "request_id": "schedule-demo",
+        }
+        reply = public_reply
+    else:
+        public_reply = {
+            "type": "schedule.insert.error",
+            "error_code": "account_pool_cap_reached",
+            "error": "account_pool_cap_reached",
+            "control_revision": 2,
+            "request_id": "schedule-demo",
+        }
+        reply = {**public_reply, "pool_id": "synthetic-pool"}
+
+    exit_code, requests = _run_cli_against_mock(
+        monkeypatch, tmp_path,
+        ["spawn", "--provider", "codex", "--account", "primary", "--delay", "2m",
+         "--request-id", "schedule-demo", "--no-watch"],
+        lambda _request: reply,
+    )
+
+    assert len(requests) == 1
+    assert requests[0]["type"] == "schedule.insert"
+    assert requests[0]["account"] == "primary"
+    assert exit_code == (0 if admitted else 1)
+    assert json.loads(capsys.readouterr().out) == public_reply

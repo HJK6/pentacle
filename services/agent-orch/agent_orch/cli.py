@@ -1436,7 +1436,7 @@ def spawn(args: argparse.Namespace) -> int:
                 role_source=role_source,
                 loaded_baseline=loaded_baseline,
             )
-        _print_response(response)
+        _print_response(_public_session_reply(response))
         return 0 if _schedule_ok(response) else 1
     initial_prompt_payload, prompt_exit = _capture_initial_prompt(
         args, config, baseline_content=baseline_content,
