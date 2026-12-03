@@ -719,7 +719,7 @@ lane version/CAS, ownership, idle/safety and child/report checks remain enforced
 
 ## Source-derived lane goals
 
-The epic charter owns goal identity/title, `lane_id`, optional rank/date/icon and
+The epic charter owns goal identity/title, `lane_id`, optional rank, target date, icon, park fields and
 observable done condition. The canonical spec's `epic` owns membership; its
 summary mirrors it. Flat `epics/*.md` (except README) and one-level
 `epics/*/epic.md` are scanned with coherent signatures and bounded no-symlink
@@ -738,17 +738,26 @@ work-progress freshness. Actual member-set replacement clears the former lane
 completion episode atomically, including replacement by already terminal work.
 
 `WorkLane.goals` contains at most eight records in inventory/list, with
-`goals_total` counting all named goals. Selection takes working and moving
-goals first, then blocked, then the rest, by rank/goal_id inside each group (see
-[Derived lane progress](#derived-lane-progress)); the selected records display in
-rank/goal_id order. Show
-includes every named goal. Each record has `goal_id`, title, state, done, total,
+`goals_total` counting all named goals. Selection takes unparked goals before
+parked goals. Within each group it selects working and moving goals first, then
+blocked, then the rest, by rank and goal ID (see [Derived lane progress](#derived-lane-progress)).
+Selected records display in the same order as the full list, by park status,
+then rank, then goal ID. Show includes every named goal. Each record has
+`goal_id`, title, state, done, total,
 rank and optional target_date/icon. `goal_id` is `g_` plus the first 24 lowercase
 SHA256 hex characters of the epic ID; collisions are typed diagnostics. Title
 is the longest Unicode-code-point prefix whose compact JSON string occupies at
 most 120 UTF-8 bytes; source text remains whole. Date is informational. Icon
 uses the existing `lane_icons.json` keys; omitted/null uses the consumer target
 glyph, with no title inference.
+
+A parked goal has both `parked_at` (a calendar date in `YYYY-MM-DD` form)
+and `parked_reason` (one line of 1 to 280 characters) on its charter. A malformed
+pair follows the existing invalid charter path. The all-goals list includes the
+date as `parked_at`. A goal-filtered show includes `selected_goal.parked` with
+`at` and `reason`. Parking leaves goal classes, progress, counts, items,
+lane state and lane completion unchanged.
+Previews retain their existing fields and byte budget.
 
 Completed specs count as done and deprecated specs leave the denominator.
 Empty/all-deprecated goals are 0/0 not_started; fresh backlog-only goals are
@@ -939,7 +948,8 @@ list/show identify them as PARKED; older clients continue to display PAUSED.
 ## Complete goal road
 
 Lane inventory, list and show projections include `goal_road`: one `d/w/m/b/q`
-letter per named goal in ascending rank, then goal ID order. Each sent goal has
+letter per named goal in the full list order (unparked first, then rank and goal ID).
+Each sent goal has
 `pos`, its zero-based index in that road. The road length equals `goals_total`;
 zero goals produces `""`. The default goal contributes no road letter. Above
 64 named goals, both `goal_road` and every `pos` are omitted. The existing eight
