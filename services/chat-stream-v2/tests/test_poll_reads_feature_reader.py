@@ -312,14 +312,16 @@ def test_due_consent_work_runs_the_same_writer_transactions_and_rows(tmp_path, m
     def world(label):
         async def check(env):
             await consent_world(env, tmp_path / label, kind)
+            await env.store.submit(flush)
             with monkeypatch.context() as patch:
                 seen = record_calls(patch)
                 sent = push_sends(patch)
                 if label == "writer":
                     reads_on_writer(patch, env.store)
                 await run_ticks(env, patch, 1)
-            worlds[label] = (await writer_calls(env.store, seen), list(seen[env.store.feature_read_diag]),
-                             await consent_rows(env.store), sent)
+                writer = await writer_calls(env.store, seen)
+                reader = list(seen[env.store.feature_read_diag])
+            worlds[label] = (writer, reader, await consent_rows(env.store), sent)
         (tmp_path / label).mkdir(mode=0o700)
         consent_scenario(tmp_path / label, check)
 
