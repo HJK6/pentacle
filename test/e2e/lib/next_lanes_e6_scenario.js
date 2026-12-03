@@ -1,8 +1,10 @@
 'use strict';
 
-const { execFileSync } = require('node:child_process');
+const { execFile } = require('node:child_process');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
+const { promisify } = require('node:util');
 
 const F = require('./next_lanes_fixtures');
 const H = require('./next_lanes_harness');
@@ -35,7 +37,7 @@ async function press(ctx, key, code, windowsVirtualKeyCode) {
   await ctx.session.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
 }
 
-function seedPendingGoal(python, runtime, epicId, laneId, title) {
+async function seedPendingGoal(python, runtime, epicId, laneId, title, timeoutMs) {
   if (typeof python !== 'string' || !python.trim()) {
     throw new Error('E6 seeder requires the selected Python interpreter from the web-gate scenario context');
   }
@@ -48,42 +50,32 @@ function seedPendingGoal(python, runtime, epicId, laneId, title) {
   if (!path.basename(scratch).startsWith('pentacle-web-gate-')) {
     throw new Error('E6 refuses to seed a non-fixture database');
   }
-  const dbPath = path.join(scratch, 'sessions.db');
+  const memory = path.join(scratch, 'memory');
+  const charter = path.join(memory, 'epics', `${epicId}.md`);
+  const fields = { id: epicId, type: 'epic', title, summary: 'Synthetic goal.', lane_id: laneId, rank: 1000, icon: 'cube' };
+  fs.writeFileSync(charter, `---\n${Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n')}\n---\n## Goal\n\nSynthetic.\n`, { flag: 'wx' });
   const script = [
-    'import json, sqlite3, sys',
-    'sys.path.insert(0, sys.argv[5])',
-    'from store_work_index import _state_conn, ensure_work_index_schema',
-    'db_path, epic_id, lane_id, title = sys.argv[1:5]',
+    'import json, sqlite3, sys, time',
+    'db_path, epic_id, lane_id, timeout = sys.argv[1:]',
     'conn = sqlite3.connect(db_path, timeout=10)',
     'try:',
-    '    ensure_work_index_schema(conn)',
-    '    conn.execute("BEGIN IMMEDIATE")',
-    '    state = _state_conn(conn)',
-    '    state["available"] = True',
-    '    state["root_configured"] = True',
-    '    state.setdefault("snapshot_at", "2026-11-21T00:00:00.000Z")',
-    '    observations = dict(state.get("goal_observations", {}))',
-    '    if epic_id in observations:',
-    '        raise RuntimeError("E6 fixture epic already exists")',
-    '    observations[epic_id] = {',
-    '        "quality": "error", "error": "work_goal_lane_unknown",',
-    '        "pending": {',
-    '            "facts": {"epic_id": epic_id, "title": title, "lane_id": lane_id, "rank": 1000,',
-    '                      "_detail": {"summary_text": "Synthetic goal.", "summary_text_truncated": False,',
-    '                                  "summary_line": None, "goal_text": "Synthetic.",',
-    '                                  "goal_text_truncated": False}},',
-    '            "source_hash": "synthetic:" + epic_id, "path": "epics/" + epic_id + ".md"}}',
-    '    state["goal_observations"] = observations',
-    '    conn.execute("INSERT INTO v2_work_index_state(singleton,state_json) VALUES (1,?) "',
-    '                 "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",',
-    '                 (json.dumps(state, separators=(",", ":")),))',
-    '    conn.commit()',
+    '    deadline = time.monotonic() + float(timeout)',
+    '    while time.monotonic() < deadline:',
+    '        row = conn.execute("SELECT state_json FROM v2_work_index_state WHERE singleton=1").fetchone()',
+    '        state = json.loads(row[0]) if row else {}',
+    '        pending = state.get("goal_observations", {}).get(epic_id, {}).get("pending", {})',
+    '        facts = pending.get("facts", {})',
+    '        if state.get("available") and facts.get("epic_id") == epic_id and facts.get("lane_id") == lane_id:',
+    '            break',
+    '        time.sleep(0.1)',
+    '    else:',
+    '        raise TimeoutError("scanner did not publish matching pending E6 goal")',
     'finally:',
     '    conn.close()',
   ].join('\n');
-  execFileSync(python,
-    ['-c', script, dbPath, epicId, laneId, title, SERVICE_DIR],
-    { cwd: SERVICE_DIR, encoding: 'utf8', timeout: 10000 });
+  await promisify(execFile)(python,
+    ['-c', script, path.join(scratch, 'sessions.db'), epicId, laneId, String(timeoutMs / 1000)],
+    { cwd: SERVICE_DIR, encoding: 'utf8', timeout: timeoutMs + 2000 });
 }
 
 async function focusPredecessorThenTab(ctx, targetSelector, predecessorSelector, targetDescription, activation = 'Enter') {
@@ -252,7 +244,7 @@ async function nextLaneLinks(ctx) {
     const goalSelector = `.next-lane-name-link[data-lane-id="${laneId}"][data-goal-id="${goalId}"]`;
     const updateSelector = `.slot-chat-lane-update[data-lane-id="${laneId}"]`;
 
-    seedPendingGoal(ctx.python, ctx.runtime, epicId, laneId, GOAL_TITLE);
+    await seedPendingGoal(ctx.python, ctx.runtime, epicId, laneId, GOAL_TITLE, ctx.timeoutMs);
     hook = await H.enterNext(ctx, 1440);
     await H.installLaneBridge(ctx, { frame: inventory, versions: H.laneDetailVersions(lanes) });
     await wait(ctx, `!!document.querySelector('.next-lanes-scroll')`, 'E6 lanes card mounted');
