@@ -369,7 +369,7 @@ def test_off_inspect_json_matches_base_82dc9599():
             'session': {**session, 'role_source': 'spawn'}, 'recent_events': [],
             'send_frames': dict(SEND_FRAMES_NOT_IMPLEMENTED), 'existing_report': None,
             'close_audit': None, 'lane_ruling': None, 'restore': None,
-            'deferred_reap': None, 'usage_provenance': None}
+            'deferred_reap': None}
         for enabled in (None, False):
             if enabled is None:
                 if hasattr(server, 'guidelines'):

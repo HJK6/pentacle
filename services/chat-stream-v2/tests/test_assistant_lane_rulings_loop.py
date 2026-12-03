@@ -124,3 +124,28 @@ async def test_pending_request_expires_on_timeout_without_ruling(monkeypatch):
             timeout.reschedule(asyncio.get_running_loop().time())
             delay, _ = await timeouts.next_wait()
         assert delay == 15
+
+
+async def test_lazy_worker_does_not_inherit_request_actor(monkeypatch):
+    from store_host_transfer import actor_context
+
+    async with running_rig(monkeypatch) as (root, server, timeouts):
+        rulings = server.lane_rulings
+        observed = []
+        tick = rulings.tick
+
+        async def observe_tick(*, periodic=False):
+            if periodic:
+                observed.append(actor_context.get())
+            return await tick(periodic=periodic)
+
+        monkeypatch.setattr(rulings, "tick", observe_tick)
+        token = actor_context.set((ROOT, root["session_generation"]))
+        try:
+            reply = await rulings.request_spawn(_spawn_msg(root, "lazy-worker"))
+        finally:
+            actor_context.reset(token)
+        assert reply["type"] == "spawn.pending_ruling"
+        await timeouts.next_wait()
+        await timeouts.next_wait()
+        assert observed == [None]

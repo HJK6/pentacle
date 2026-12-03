@@ -692,7 +692,8 @@ def test_local_ingest_records_provenance_and_inspect_reports_coverage(tmp_path: 
             await ingest.run_pass()
             server = assemble_server(store=store, sessions=sessions)
             server.inventory_ready.set()
-            inspected = await server._on_inspect_stream({"stream_id": "host-a:v2-local", "event_tail": 0})
+            inspected = await server._on_inspect_stream(
+                {"stream_id": "host-a:v2-local", "event_tail": 0, "include_usage_provenance": True})
             provenance = inspected["usage_provenance"]
             assert provenance["account_id"] == ORG_A
             assert provenance["account_source"] == "transcript"
