@@ -52,8 +52,8 @@ _ITEM_STAGE_WORDS = {
 }
 
 
-def _lane_word(state: str | None, parked: dict[str, Any] | None = None) -> str:
-    if state == "paused" and parked is not None:
+def _lane_word(state: str | None, parked: bool = False) -> str:
+    if state == "paused" and parked:
         return "Parked"
     return _LANE_WORDS.get(state, state) if state else "-"
 
@@ -68,7 +68,7 @@ def _item_stage(member: dict[str, Any]) -> str:
 def _lane_line(lane: dict[str, Any]) -> str:
     state = lane.get("state")
     parked = lane.get("parked") if state == "paused" else None
-    word = _lane_word(state, parked)
+    word = _lane_word(state, bool(parked))
     if parked:
         word = f"{word} since {parked.get('at')}: {parked.get('reason')}"
     elif state == "blocked" and lane.get("blocker"):
@@ -239,7 +239,7 @@ def cmd_show(args: argparse.Namespace) -> int:
     lane = response.get("projection") or {}
     stored = response.get("lane") or {}
     print(_lane_line(lane) if lane else stored.get("lane_id"))
-    stored_word = _lane_word(stored.get("work_state"), stored.get("parked"))
+    stored_word = _lane_word(stored.get("work_state"), bool(stored.get("parked_at")))
     reason = stored.get("work_state_reason")
     if reason and reason not in {"lead_lost", "lead_lost_unreconciled", "recovering"}:
         stored_word = f"{stored_word} ({reason})"

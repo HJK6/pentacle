@@ -283,7 +283,8 @@ def test_lane_and_member_words_in_list_and_detail(monkeypatch, capsys, state, pa
     lane = {"lane_id": "wl-1", "state": state, "parked": parked, "members": members,
             "state_reason": "lead_lost", "lead": {"stream_id": "sample:lead", "qualifies": False,
                                                   "presence": {"online": True}}}
-    stored = {"lane_id": "wl-1", "work_state": state, "work_state_reason": "lead_lost", "parked": parked}
+    stored = {"lane_id": "wl-1", "work_state": state, "work_state_reason": "lead_lost",
+              "parked_at": parked["at"] if parked else None, "parked_reason": parked["reason"] if parked else None}
     _wire(monkeypatch, lambda request: (
         {"type": "work_lanes.list.ok", "lanes": [lane] if state != "done" or request["include_done"] else []}
         if request["type"] == "work_lanes.list"
@@ -293,6 +294,8 @@ def test_lane_and_member_words_in_list_and_detail(monkeypatch, capsys, state, pa
         assert _run(["work-lane", *command]) == 0
         output = capsys.readouterr().out
         assert f"[{lane_word}" in output
+        if command[0] == "show":
+            assert f"stored {lane_word}  owner_kind=" in output
         assert "not qualifying" not in output and "lead_lost" not in output and "lead lost" not in output.lower()
         for status, label in stages.items():
             expected = "In progress" if led else label
