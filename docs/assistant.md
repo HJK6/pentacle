@@ -251,7 +251,28 @@ The legacy singleton grant row is only a policy in this mode: no row or a popula
 - **Eligible recipient:** an open session with a positively observed live pane and `ready` bootstrap (unknown state fails closed), not offline or presumed dead, whose daemon-recorded role is `lead`, or the protected assistant role.
 - **Handoff:** a successful protected-assistant handoff moves the grant to the successor only when the source is the current holder and the successor is eligible. Front-desk mode has nothing to carry.
 
-**Manager close (current FD or holder).** One close path serves both modes, for any ownership shape: its own child, a non-child, another parent's (hidden) child or a top-level handoff successor. It requires an explicit `--reason` (CLI defaults are refused) and request id; no live children or pending child spawns; a target that is not a protected assistant and not the lead or visible chat of an open operator-owned lane (`close_operator_lane_protected`; that lane keeps its own confirmation); and fresh idle proof for a live pane, while an offline target records a generation-fenced deferred retirement, never a claimed death. A missing report or outstanding disposition is returned as a warning for accountable owners. An explicit FD `--force` request with a reason and request id may recover its own freshly proven busy child with no live children or pending spawns; disposition debt stays owed in `work owed` with FD custody. Idle or unknown capture does not grant busy override; the spec is never marked complete by close. External lane-ruling requirements still apply. An `admitted` row precedes any kill and an audit failure refuses it. Repeating a completed close returns `close.already_closed`. Audit rows use `actor_kind=front_desk` in front-desk mode and `manager` otherwise. An independently selected advisor is an ordinary close target.
+**Manager close (current front desk or legacy holder).** Supply an explicit
+`--reason` and a stable request ID. In front-desk mode an eligible target is
+the current generation of a seat bound as lead of an open work lane, a seat on
+a work item, or a descendant of the front desk. The front desk can take over an
+operator-started chat with `spec assign` to an item in a working status or by reparenting it.
+An unmanaged target returns `close_not_managed`. Protected assistant seats
+retain their dedicated lifecycle path.
+
+A live pane needs fresh idle proof. Explicit front desk `--force` can recover
+its own proven busy child, with disposition debt retained for front desk
+follow-up. Offline closure is a generation-fenced deferred retirement.
+Pending child spawns block closure. When the front desk closes a seat, its open
+direct children move to the front desk if that transfer can be verified without
+a cycle. In legacy mode, the grant holder must arrange for live children to leave
+first.
+
+Front desk close can proceed with a warning when the target is the last lead on
+an in-progress item, or when report or disposition evidence is outstanding.
+It leaves the item's status for the responsible seat or front desk to reconcile.
+Ordinary self or parent close and report termination retain the last-lead
+guard. Close admission is audited before effect. Replays retain the original
+outcome. Audit rows identify the actor as `front_desk` or `manager`.
 
 **Manager reparent.** Allowed for the principal with an explicit reason, request id and expected generation; protected assistants and cycles are refused.
 
@@ -269,7 +290,7 @@ Held front-desk rows for a proved former FD seat fold into the current binding's
 
 `send assistant` samples the binding once and re-checks it under the front-desk effect gate, held through physical input; a concurrent rebind commits before the check or after the paste. If it changed, nothing is sent and the result is `not_landed` with reason `assistant_binding_stale`; retry with a new request id. A committed send keeps its physical receipt.
 
-An advisor selection equal to a proved FD seat is the logical primary (`same_primary`) and follows the binding; an independently selected advisor keeps its own generation checks and restore budget. An unexecuted ruling requested by a former FD principal, including the same stream at an older generation, ends as `release_blocked` with `requester_superseded` and its one result notice reaches the current FD; it is never executed or reissued automatically. The supersession check and the release effect hold the front-desk effect gate, which every primary binding change (rebind, restore, host transfer) also takes, so no swap commits between them. The current FD closing its own child takes the same FD close path as any other target: explicit reason and request id, ordinary idle and disposition checks, operator-lane fence and report waiver audit. Only explicit recovery of its own proven busy child bypasses idle and disposition checks, retaining debt with FD custody; binding, generation and parentage are checked at final admission. Lock order is the FD effect gate, then a seat lifecycle lock; a question release takes the gate before its producer's lifecycle lock, and an immediate bypass inside the requester's own `prompt ask` takes no gate.
+An advisor selection equal to a proved FD seat is the logical primary (`same_primary`) and follows the binding; an independently selected advisor keeps its own generation checks and restore budget. An unexecuted ruling requested by a former FD principal, including the same stream at an older generation, ends as `release_blocked` with `requester_superseded` and its one result notice reaches the current FD; it is never executed or reissued automatically. The supersession check and the release effect hold the front-desk effect gate, which every primary binding change (rebind, restore, host transfer) also takes, so no swap commits between them. The current FD closing its own child takes the same FD close path as any other target: explicit reason and request id, ordinary idle proof, managed-seat check and report waiver audit. Explicit recovery of its own proven busy child bypasses the idle requirement, retaining debt with FD custody; binding, generation and parentage are checked at final admission. Lock order is the FD effect gate, then a seat lifecycle lock; a question release takes the gate before its producer's lifecycle lock, and an immediate bypass inside the requester's own `prompt ask` takes no gate.
 
 ## Validation
 
@@ -489,13 +510,13 @@ PY
 These are the conventions we use to keep an assistant-run workspace calm and productive. They are guidelines, not features — adopt what fits.
 
 - **One ordinary chat.** The assistant is a normal top-level chat — talk to it naturally. A new topic can begin while earlier work continues; it keeps each task's scope and owners intact.
-- **Keep the sidebar clean.** Long-running work runs in separate lanes. A lane you started is led by a visible leader you can open and talk to directly; lanes the assistant manages keep their leaders hidden and report through the assistant's chat. The helpers and reviewers under a lane stay hidden and are closed when their work is done, and finished or idle sessions are closed promptly.
+- **Keep the sidebar clean.** Long-running work runs in separate lanes. The front desk adopts lanes paused, moves the item to a working stage, spawns its lead and binds the lane's lead slot when needed. The lead owns execution. The front desk closes inherited seats or reparents them to a new lead. Managed helpers and reviewers can stay hidden and close when their work is finished. Operator-started chats outside managed work retain their existing close authority. See [lane lifecycle](../services/chat-stream-v2/docs/work-lanes.md#lane-lifecycle-and-authority).
 - **Decisions as cards.** When the assistant needs a decision from you, it asks with a durable question card carrying the context, what each option does, and a recommendation — so it can still be answered correctly later, not only inline in the moment.
 - **Simplest thing that works.** Reuse what already exists, finish the scoped work, and avoid duplicate review/permission chains or temporary patches that leave the real problem unresolved; small leftovers are finished before a task is called done.
 - **Verify, don't hand you test steps.** Features are checked with mocks and agent-driven runs; you are asked only for a step that genuinely needs you, such as real hardware or a real account action.
 - **Escalate instead of thrashing.** When something fails the same way twice, the assistant freezes retries, gets an independent look, and tells you once with a plan.
 - **A second agent for big external work.** You can connect a separate cloud agent (see the Dot connection guide) for large, self-contained tasks, while the local assistant handles day-to-day coordination and small fixes.
-- **Wake the assistant only for decisions.** The front desk is woken at once by your messages and answers, `GATE`/`BLOCKER` tells, finished child reports, failed or rejected rulings and the loss of the bound ruling authority; routine START/END tells, receipts and concurs arrive in one hourly digest, and idle notices are not sent. It compacts at 200K tokens, and an unconfirmed compact is retried. See [front desk wake reduction](front_desk_wake_reduction.md).
+- **Wake the assistant only for decisions.** The front desk is woken at once by your messages and answers, `GATE`/`BLOCKER` tells, finished child reports, failed or rejected rulings, the loss of the bound ruling authority and [qualified item notices](../services/chat-stream-v2/docs/work-lanes.md#hourly-item-notices). Routine START/END tells, receipts and concurs arrive in one hourly digest, and idle notices are not sent. It compacts at 200K tokens, and an unconfirmed compact is retried. See [front desk wake reduction](front_desk_wake_reduction.md).
 - **Spend on outcomes, not ceremony.** Cut no-op wake-ups, status relays and rebuilds of finished work, not the work itself. An advisor or external agent stays silent on a plain concur or routine progress and writes only for a rejection, a blocker, a decision or a review-ready result.
 - **One true current state.** Each lane keeps a single short current checkpoint that is replaced when reality changes, separating what is in source, deployed, user-proven and remaining; history is linked, not accumulated.
 - **Plain, timezone-aware updates.** Status and times are written for you in your own local time, and routine no-op notices stay quiet.
