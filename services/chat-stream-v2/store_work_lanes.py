@@ -748,7 +748,8 @@ def record_routing_confirmation_conn(conn, *, lane_id: str, stream_id: str, oper
 
 
 def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None = None, external_config=None,
-                        ids_snapshot: dict | None = None, activity_inputs: bool = False) -> list[dict[str, Any]]:
+                        ids_snapshot: dict | None = None, activity_inputs: bool = False,
+                        attendance_inputs: bool = False) -> list[dict[str, Any]]:
     states = WORK_STATES if include_done else OPEN_WORK_STATES
     # The coherent reader shares one identity resolution across its lane reads,
     # the filtered projection and the packet snapshot; other callers resolve here.
@@ -776,13 +777,16 @@ def work_lane_rows_conn(conn, *, include_done: bool = False, lane_id: str | None
                                     snapshot=ids_snapshot if reuse else None,
                                     decoded=snapshot["members"] if reuse else None,
                                     decoded_ids=set(named) if reuse else None), False
-    from work_attendance import attendance_desk_conn
+    from work_attendance import attendance_desk_conn, attendance_rows_conn
     try:
         desk = attendance_desk_conn(conn)
     except ValueError:
         desk = False  # A corrupt binding cannot identify a potential desk seat.
+    attendance = {seat["stream_id"]: seat for seat in attendance_rows_conn(conn)} if attendance_inputs and lanes else {}
     for lane in lanes:
         lane["_attendance_desk"] = desk
+        if attendance_inputs:
+            lane["_attendance_rows"] = attendance
         lane["_members"] = members_conn(conn, lane, snapshot)
     enrich_latest_reports_conn(conn, [member for lane in lanes for member in lane["_members"]])
     for lane in lanes:
@@ -917,7 +921,8 @@ class _WorkLanesStoreMixin:
                 "SELECT update_id,update_kind,publication_event_id,created_at,source_id FROM v2_work_lane_events "
                 "WHERE lane_id=? AND update_kind IS NOT NULL ORDER BY created_at, rowid", (lane_id,))]
             row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id,
-                       external_config=getattr(self, "external_work_config", None), ids_snapshot=snapshot)), None)
+                       external_config=getattr(self, "external_work_config", None), ids_snapshot=snapshot,
+                       attendance_inputs=True)), None)
             internal_members = row["_members"] if row is not None else members_conn(conn, lane, snapshot)
             # Public Store members retain the observation contract. Projection
             # keeps its private last-good/freshness inputs in _projection_row.
@@ -974,7 +979,8 @@ class _WorkLanesStoreMixin:
         """Read rows and index status in one coherent transaction."""
         def _op(conn):
             with hue_transaction(conn, begin="BEGIN"):
-                rows = work_lane_rows_conn(conn, include_done=include_done, external_config=getattr(self, "external_work_config", None))
+                rows = work_lane_rows_conn(conn, include_done=include_done, attendance_inputs=True,
+                                           external_config=getattr(self, "external_work_config", None))
                 return rows, index_status_conn(conn)
         return await (self.read if read else self.submit)(_op)
 

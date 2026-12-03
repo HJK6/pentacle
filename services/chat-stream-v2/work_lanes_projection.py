@@ -155,10 +155,14 @@ def attribute_members(members: list[dict[str, Any]], sessions_by_stream: dict[st
     for member in members:
         rows = sorted(by_spec.get(member["spec_id"], []),
                       key=lambda pair: (_ROLE_ORDER.get(pair[1].get("role"), 9), pair[0]))
-        seats = [{"stream_id": stream, "role": row.get("role"), "host": row.get("host"),
-                  "visibility": row.get("visibility"), "parent_stream_id": row.get("parent_stream_id"),
-                  "activity": _activity(row), "last_activity": row.get("last_activity")}
-                 for stream, row in rows]
+        seats = []
+        for stream, row in rows:
+            live = sessions_by_stream.get(stream)
+            if live is None or live.get("session_generation") != row.get("session_generation"):
+                live = row
+            seats.append({"stream_id": stream, "role": row.get("role"), "host": row.get("host"),
+                          "visibility": row.get("visibility"), "parent_stream_id": row.get("parent_stream_id"),
+                          "activity": _activity(live), "last_activity": live.get("last_activity")})
         question = (questions_by_spec or {}).get(member["spec_id"]) or {}
         lead = next(((seat, row) for seat, (_, row) in zip(seats, rows) if item_lead_live(row)), None)
         lead_seat = None
@@ -236,7 +240,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
     detail_keys = detail_member_keys()
     if sessions_by_stream is not None and lane.get("_attendance_desk", None) is not False:
         from work_attendance import item_lead_live
-        by_spec = (attributed_seats(sessions_by_stream, lane.get("_attendance_desk"))
+        by_spec = (attributed_seats(lane.get("_attendance_rows", sessions_by_stream), lane.get("_attendance_desk"))
                    if seats_by_spec is None else seats_by_spec)
         lane["_moving_specs"] = {m["spec_id"] for m in lane.get("_members", []) if
             (m.get("status") == "analysis" and by_spec.get(m["spec_id"])) or
@@ -409,12 +413,14 @@ def project_lanes(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict
     lanes = []
     for row in rows:
         desk = row.get("_attendance_desk")
-        if presence_by_stream is not None and desk is not False and desk not in by_desk:
-            by_desk[desk] = attributed_seats(presence_by_stream, desk)
+        attendance = row.get("_attendance_rows", presence_by_stream)
+        key = (desk, id(attendance))
+        if attendance is not None and desk is not False and key not in by_desk:
+            by_desk[key] = attributed_seats(attendance, desk)
         lanes.append(project_lane(row, presence.get(str(row.get("bound_stream_id") or "")), now_iso,
                                   index_available=index_available, sessions_by_stream=presence_by_stream,
                                   questions_by_spec=questions_by_spec, worked_by_spec=worked_by_spec,
-                                  seats_by_spec=by_desk.get(desk)))
+                                  seats_by_spec=by_desk.get(key)))
     return server_order(lanes)
 
 

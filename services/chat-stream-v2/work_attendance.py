@@ -48,7 +48,7 @@ def item_seat(row, stream, desk=None):
 
 
 def item_lead_live(row):
-    """Apply durable attendance liveness to stored and projected seats alike."""
+    """Qualify a lead using the current generation's persisted liveness."""
     return bool(row.get("role") in LEAD_ROLES and row.get("session_generation")
                 and row.get("status", "open") == "open" and not row.get("presumed_dead_at")
                 and row.get("pane_status") == "pane_alive" and row.get("offline_since_ts") is None)
@@ -65,6 +65,7 @@ def attendance_rows_conn(conn):
     for raw in conn.execute(
             "SELECT s.host,s.session_name,s.role,s.status,s.provider,s.pane_status,s.offline_since_ts,"
             "s.presumed_dead_at,s.spec_id,s.spec_ids,s.assigned_spec_id,s.spec_binding_provenance,"
+            "s.visibility,s.parent_stream_id,s.status_card,"
             "g.generation AS session_generation FROM sessions s "
             "LEFT JOIN v2_session_generations g USING(host,session_name) WHERE s.status='open' "
             "AND (s.role IN ('lead','nexus') OR s.assigned_spec_id IS NOT NULL "

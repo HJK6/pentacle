@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import uuid
 
 from outbound_notices import ensure_notice_marker
 from store_lifecycle_authority import configured, front_desk_principal
@@ -291,6 +292,15 @@ def revision(value):
             value.get("grace_first_seen_at"), tuple(tuple(seat) for seat in value.get("seat_generations", ())))
 
 
+def delivery_changed(cause, prior):
+    previous = prior.get(cause["condition"])
+    if previous is None or revision(cause) != revision(previous):
+        return True
+    # A continuous legacy row may have been rewritten without the occurrence field.
+    occurrence = cause.get("cause_occurrence")
+    return occurrence is not None and occurrence != previous.get("cause_occurrence")
+
+
 def reconcile(conn, lanes, stamp, repeat_seconds=None):
     observed, uncertain, available = collect(conn, lanes, stamp)
     apply_grace(conn, observed, uncertain, available, stamp, persist=True)
@@ -305,28 +315,38 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None):
     owners = assigned_owners_conn(conn) if observed else {}
     for spec in sorted(opened.keys() | observed.keys()):
         state = opened.get(spec)
-        current = dict(observed.get(spec, {}))
+        fresh = observed.get(spec, {})
         previous = json.loads(state["causes"]) if state else {}
-        if any(key in previous and key not in current for key in
+        if any(key in previous and key not in fresh for key in
                ("unattended", "seats_on_stopped_item", "no_progress")) and not conn.execute(
                 "SELECT 1 FROM v2_work_item_observations WHERE spec_id=? "
                 "AND json_extract(record_json,'$.member.observation.quality')='fresh'", (spec,)).fetchone():
             uncertain[spec].update(("unattended", "seats_on_stopped_item", "no_progress"))
-        for key, value in previous.items():
-            if key not in current and (not available or key in uncertain.get(spec, ())):
-                current[key] = value
+        current = {key: value for key, value in previous.items()
+                   if not available or key in uncertain.get(spec, ())}
+        for key, value in fresh.items():
+            # Keep old active causes compatible with notices written before occurrence IDs.
+            if key not in previous:
+                value = dict(value, cause_occurrence=uuid.uuid4().hex)
+            elif "cause_occurrence" in previous[key]:
+                value = dict(value, cause_occurrence=previous[key]["cause_occurrence"])
+            current[key] = value
         notice = (conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (state["notice_id"],)).fetchone()
                   if state and state["notice_id"] else None)
-        verified = bool(observed.get(spec))
+        verified = bool(fresh)
         changed_after_input = False
         if notice and not notice["delivered_at"] and not notice["terminal_at"]:
             attempted = conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice["tell_id"],)).fetchone()
             if attempted:
                 # This row has its own evidence-only recovery. A newly verified
                 # cause may need a new message while the old proof is pending.
-                sent = {revision(c) for c in json.loads(notice["metadata"])["tracking_causes"]}
-                changed_after_input = any(revision(c) not in sent for c in observed.get(spec, {}).values())
+                sent = {c["condition"]: c for c in json.loads(notice["metadata"])["tracking_causes"]}
+                changed_after_input = any(delivery_changed(current[key], sent) for key in fresh)
                 if current and not changed_after_input:
+                    # Evidence-only recovery keeps its notice, while fresh cause clears still commit.
+                    if current != previous or bool(state["verified"]) != verified:
+                        conn.execute("UPDATE v2_item_tracking SET causes=?,verified=? WHERE spec_id=?",
+                                     (json.dumps(current, sort_keys=True), verified, spec))
                     continue
             elif current == previous:
                 if bool(state["verified"]) != verified:
@@ -352,8 +372,8 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None):
             continue
         delivery = "changed" if changed_after_input else "initial"
         if last and not changed_after_input:
-            prior = {revision(c) for c in json.loads(last["metadata"])["tracking_causes"]}
-            if any(revision(c) not in prior for c in current.values()):
+            prior = {c["condition"]: c for c in json.loads(last["metadata"])["tracking_causes"]}
+            if any(delivery_changed(current[key], prior) for key in fresh):
                 delivery = "changed"
             elif epoch(stamp) - epoch(last["delivered_at"]) >= repeat_seconds:
                 delivery = "repeat"
@@ -381,7 +401,7 @@ def check_input(conn, notice_id, target, generation, external_config=None):
     from store_work_index import effective_membership_conn
     from store_work_lanes import _activity_packets_conn, enrich_latest_reports_conn, _now
     from sessions import VerbError
-    row = conn.execute("""SELECT n.metadata FROM v2_item_tracking i JOIN v2_outbound_notices n
+    row = conn.execute("""SELECT n.metadata,i.causes FROM v2_item_tracking i JOIN v2_outbound_notices n
         ON n.notice_id=i.notice_id WHERE i.notice_id=? AND i.cleared_at IS NULL
         AND n.terminal_at IS NULL AND n.delivered_at IS NULL""", (notice_id,)).fetchone()
     desk = front_desk_principal(conn, configured(conn)) or {}
@@ -404,9 +424,11 @@ def check_input(conn, notice_id, target, generation, external_config=None):
     apply_grace(conn, causes, unknown, available, stamp, spec_id=spec)
     fresh = causes.get(spec, {})
     expected = {c["condition"]:c for c in meta["tracking_causes"]}
+    current = json.loads(row[1])
     # Historical causes held across a partial read never authorize a paste.
-    if not fresh or any(k not in expected or revision(c) != revision(expected[k]) for k,c in fresh.items()) or any(
-            k not in fresh and available and k not in unknown.get(spec, ()) for k in expected):
+    if (not fresh or any(k not in expected or revision(c) != revision(expected[k]) for k, c in fresh.items())
+            or any(k not in current or delivery_changed(current[k], expected)
+                   or (k not in fresh and available and k not in unknown.get(spec, ())) for k in expected)):
         raise VerbError("tracking_changed", "await a current tracking observation")
     if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice_id,)).fetchone():
         raise VerbError("tracking_input_owned", "reconcile the existing input receipt")

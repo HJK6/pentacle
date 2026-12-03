@@ -1,5 +1,6 @@
 """Regression cases for seat attendance, item tracking and lane lifecycle."""
 from datetime import datetime, timedelta, timezone
+import json
 import time
 
 import pytest
@@ -654,3 +655,345 @@ async def test_a_real_status_line_change_clears_no_progress(
             "SELECT cleared_at FROM v2_item_tracking WHERE spec_id=?", (A,)).fetchone()[0])
         assert cleared == stamp and await dispatch(s) == 0
         record_testsuite_property("phase_a_journey", "status_line_change_clears_no_progress")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observer,durable,live", [
+    ("remote", "pane_alive", "pane_dead"),
+    ("remote", "unknown", "pane_alive"),
+    ("remote", "pane_dead", "pane_alive"),
+    ("local", "pane_alive", "pane_dead"),
+    ("local", "unknown", "pane_alive"),
+    ("local", "pane_dead", "pane_alive"),
+    ("overlay", "pane_alive", "pane_dead"),
+    ("overlay", "unknown", "pane_alive"),
+    ("breaker", "pane_alive", "pane_alive"),
+    ("breaker", "unknown", "unknown"),
+])
+async def test_case_1_durable_qualification_survives_presence_transitions(
+    tmp_path, monkeypatch, isolated_config, observer, durable, live,
+):
+    from unittest.mock import AsyncMock
+    from mirror import Mirror
+    from presence import PresenceObservation, RemotePresence
+    from sessions import LIVE_OVERLAY_FIELDS
+    from test_remote_presence import _FakeHosts, _FakeTmux
+    from test_work_item_tracking import adopt
+
+    async with instance(tmp_path) as s:
+        lane = await adopt(s, kind="behind")
+        sessions = s.server.sessions
+        host = "peer" if observer in {"remote", "breaker"} else "fixture"
+        name = "v2-lead"
+        row = await sessions.open(host, name, provider="codex", role="lead", assigned_spec_id=A,
+                                  pane_status=durable)
+        stream = row["stream_id"]
+        if observer in {"remote", "breaker"}:
+            online = {host: observer != "breaker"}
+            hosts = _FakeHosts("fixture", {host: _FakeTmux((0, ""))}, online)
+            remote = RemotePresence(sessions, hosts)
+            state = "host_online_tmux_present" if live == "pane_alive" else "host_online_tmux_absent"
+            remote.apply_observation([row], PresenceObservation(
+                host, state, alive={name: "42"} if state.endswith("present") else {}))
+            if observer == "breaker":
+                assert sessions.get(stream)["online"] is False
+                await assert_durable_goal_views(s, lane, stream, durable == "pane_alive")
+                online[host] = True
+                remote.apply_observation([row], PresenceObservation(host, "ambiguous"))
+        elif observer == "local":
+            mirror = Mirror(s.store, sessions, None, AsyncMock(), local_host=host)
+            monkeypatch.setattr(mirror, "_persist", AsyncMock())  # Read while persistence is still pending.
+            await mirror._observe_liveness(row, "42" if live == "pane_alive" else "")
+            mirror._persist.assert_awaited_once()
+        else:
+            overlay = dict.fromkeys(LIVE_OVERLAY_FIELDS)
+            overlay.update(pane_status=live, working=True, online=live == "pane_alive",
+                           capture_liveness="busy", background_busy=True, preview="new pane")
+            sessions.apply_live(stream, **overlay)
+        assert sessions.get(stream)["pane_status"] == live
+        assert (await s.store.fetch_session(host, name))["pane_status"] == durable
+        await assert_durable_goal_views(s, lane, stream, durable == "pane_alive",
+                                        working=observer == "overlay" and live == "pane_alive")
+
+
+async def assert_durable_goal_views(subject, lane, stream, qualified, *, seats=1, moving=None, working=False):
+    owners = (await subject.store.submit(attendance_conn)).owners
+    assert (stream in owners.get(A, [])) is qualified
+    expected_moving = qualified if moving is None else moving
+    server = subject.server
+    server.work_lanes = subject.inventory
+    auth = {"_auth_context": {"operator_authenticated": True}}
+    listed = await server._on_work_lanes_list(auth)
+    shown = await server._on_work_lanes_show(dict(auth, lane_id=lane["lane_id"]))
+    inventory = await subject.inventory.current(read=True)
+    views = [
+        next(row for row in listed["lanes"] if row["lane_id"] == lane["lane_id"]),
+        shown["projection"],
+        next(row for row in inventory["lanes"] if row["lane_id"] == lane["lane_id"]),
+    ]
+    for view in views:
+        item = next(row for row in view["members"] if row["spec_id"] == A)
+        assert (item["lead_seat"] or {}).get("stream_id") == (stream if qualified else None)
+        assert item["seats_total"] == seats
+        assert view["goal_classes"][0] == ("w" if working else "m" if expected_moving else "q")
+    assert shown["projection"]["goals"][0]["moving"] == expected_moving
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,qualified,seats", [
+    ({"pane_status": "unknown"}, False, 1),
+    ({"pane_status": "pane_dead"}, False, 1),
+    ({"offline_since_ts": 20}, False, 1),
+    ({"presumed_dead_at": OLD}, False, 0),
+    ({"role": "worker"}, False, 1),
+    ({"role": "nexus"}, True, 1),
+    ({"provider": "composite"}, False, 0),
+    ({"assigned_spec_id": B}, False, 0),
+])
+async def test_case_1_committed_seat_changes_reach_all_views_before_the_cache(
+    tmp_path, monkeypatch, isolated_config, change, qualified, seats,
+):
+    from test_work_item_tracking import adopt
+
+    async with instance(tmp_path) as s:
+        lane = await adopt(s, kind="behind")
+        sessions = s.server.sessions
+        row = await sessions.open("fixture", "v2-lead", provider="codex", role="lead", assigned_spec_id=A,
+                                  pane_status="pane_alive")
+        stream = row["stream_id"]
+        await assert_durable_goal_views(s, lane, stream, True)
+        await s.store.update_session("fixture", "v2-lead", **change)
+        await assert_durable_goal_views(s, lane, stream, qualified, seats=seats)
+        await s.store.update_session("fixture", "v2-lead", **{field: row.get(field) for field in change})
+        await assert_durable_goal_views(s, lane, stream, True)
+
+
+@pytest.mark.asyncio
+async def test_case_1_fresh_seat_and_reused_stream_without_a_matching_cache_row(
+    tmp_path, monkeypatch, isolated_config,
+):
+    from test_work_item_tracking import adopt
+
+    async with instance(tmp_path) as s:
+        lane = await adopt(s, kind="behind")
+        first = await s.store.open_session("fixture", "v2-lead", provider="codex", role="lead",
+                                          assigned_spec_id=A, pane_status="pane_alive")
+        stream = first["stream_id"]
+        assert s.server.sessions.get(stream) is None
+        await assert_durable_goal_views(s, lane, stream, True)
+        await s.server.sessions.refresh()
+        await s.store.update_session("fixture", "v2-lead", status="closed")
+        assert s.server.sessions.get(stream)["session_generation"] == first["session_generation"]
+        await assert_durable_goal_views(s, lane, stream, False, seats=0)
+        second = await s.store.open_session("fixture", "v2-lead", provider="codex", role="lead",
+                                           assigned_spec_id=A, pane_status="unknown")
+        assert second["session_generation"] != first["session_generation"]
+        assert s.server.sessions.get(stream)["session_generation"] == first["session_generation"]
+        await assert_durable_goal_views(s, lane, stream, False)
+        await s.store.update_session("fixture", "v2-lead", pane_status="pane_alive")
+        await assert_durable_goal_views(s, lane, stream, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condition", [
+    "unattended", "seats_on_stopped_item", "no_progress", "owed", "status_behind",
+])
+@pytest.mark.parametrize("clear", ["alone", "sibling", "desk_unavailable", "attempted"])
+async def test_case_3_any_observed_clear_reopens_exact_evidence(
+    tmp_path, monkeypatch, isolated_config, condition, clear,
+):
+    """Run real durable tracking with exact repeated evidence from each producer."""
+    from collections import defaultdict
+    from datetime import datetime, timedelta
+    import work_item_tracking as tracking
+
+    start = datetime.fromisoformat("2026-11-23T19:00:00+00:00")
+    sibling = "status_behind" if condition != "status_behind" else "owed"
+    observed_causes = {condition}
+    unknown = set()
+    desk_available = True
+    actual_principal = tracking.front_desk_principal
+
+    def collect(*_args, **_kw):
+        return (defaultdict(dict, {A: {kind: tracking.cause(kind, "observed", kind, action="Check the item.")
+                                       for kind in observed_causes}}),
+                defaultdict(set, {A: unknown.copy()}), True)
+
+    async with instance(tmp_path) as s:
+        await seed_observations(s.store, [observed(A)])
+        monkeypatch.setattr(tracking, "collect", collect)
+        monkeypatch.setattr(tracking, "front_desk_principal",
+                            lambda *args: actual_principal(*args) if desk_available else None)
+        grace = 600 if condition in tracking.GRACE_CONDITIONS else 0
+        monkeypatch.setenv("WORK_ALERT_GRACE_S", str(grace))
+
+        async def reconcile(offset):
+            stamp = (start + timedelta(seconds=offset)).isoformat()
+            await s.store.submit(lambda conn: tracking.reconcile(conn, [], stamp))
+            return await notices(s)
+
+        async def delivered(row, offset):
+            stamp = (start + timedelta(seconds=offset)).isoformat()
+            await s.store.submit(lambda conn: conn.execute(
+                "UPDATE v2_outbound_notices SET delivered_at=? WHERE notice_id=?",
+                (stamp, row["notice_id"])))
+
+        if grace:
+            assert await reconcile(0) == []
+            assert await reconcile(grace - 1) == []
+        first, = await reconcile(grace)
+        await delivered(first, grace)
+        if clear != "alone":
+            observed_causes.add(sibling)
+            first, combined = await reconcile(grace + 1)
+            if clear == "attempted":
+                await seed_attempted_tracking_input(s.store, combined)
+            else:
+                await delivered(combined, grace + 1)
+        before = len(await notices(s))
+        observed_causes.remove(condition)
+        unknown.add(condition)
+        assert len(await reconcile(grace + 2)) == before
+        observed_causes.add(condition)
+        unknown.clear()
+        assert len(await reconcile(grace + 3)) == before  # An unknown read does not end an occurrence.
+        observed_causes.remove(condition)
+        assert len(await reconcile(grace + 4)) == before
+        observed_causes.add(condition)
+        after_clear = grace + 5
+        if grace:
+            assert len(await reconcile(after_clear)) == before
+            assert len(await reconcile(after_clear + grace - 1)) == before
+        desk_available = clear != "desk_unavailable"
+        rows = await reconcile(after_clear + grace)
+        if not desk_available:
+            assert len(rows) == before
+            desk_available = True
+            rows = await reconcile(after_clear + grace + 1)
+        assert len(rows) == before + 1
+        new = rows[-1]
+        assert new["meta"]["delivery_type"] == ("initial" if clear == "alone" else "changed")
+        assert {c["condition"] for c in new["meta"]["tracking_causes"]} == observed_causes
+        sent = after_clear + grace + 1
+        await delivered(new, sent)
+        assert len(await reconcile(sent + 3599)) == before + 1
+        hourly = await reconcile(sent + 3600)
+        assert len(hourly) == before + 2 and hourly[-1]["meta"]["delivery_type"] == "repeat"
+
+
+async def seed_attempted_tracking_input(store, notice):
+    await store.submit(lambda conn: conn.execute(
+        "INSERT INTO v2_tell_deliveries(tell_id,reply,created_at) VALUES(?,?,?)",
+        (notice["tell_id"], '{"outcome":"pasted_unsubmitted"}', time.time())))
+
+
+@pytest.mark.asyncio
+async def test_case_3_packet_replacement_reenters_while_unattended_continues(
+    tmp_path, monkeypatch, isolated_config,
+):
+    from test_work_item_tracking import adopt, dispatch
+
+    monkeypatch.setenv("WORK_ALERT_GRACE_S", "600")
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await adopt(s, members=[A])
+        await seed_observations(s.store, [dict(observed(A), checkpoint_first_observed_at=OLD)])
+        await seed_packet(s.store, A, "review")
+
+        async def check(minute):
+            stamp = f"2026-11-23T19:{minute:02}:00Z"
+            monkeypatch.setattr("store_work_lanes._now", lambda: stamp)
+            await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+            return await dispatch(s)
+
+        assert await check(0) == 1
+        assert await check(10) == 1
+        def change_packet(conn, replacement=False):
+            with conn:
+                if replacement:
+                    conn.execute("INSERT INTO v2_external_work_packets "
+                                 "(watch_id,tag,spec_id,state,opened_at,state_at,evidence_at) VALUES "
+                                 "('fixture','replacement',?,'review',5,5,5)", (A,))
+                else:
+                    conn.execute("UPDATE v2_external_work_packets SET state='done'")
+
+        await s.store.submit(change_packet)
+        assert await check(11) == 0
+        await s.store.submit(lambda conn: change_packet(conn, replacement=True))
+        assert await check(12) == 1
+        proof = (await notices(s))[-1]
+        assert proof["meta"]["delivery_type"] == "changed"
+        assert {c["condition"] for c in proof["meta"]["tracking_causes"]} == {"unattended", "no_progress"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear", ["status_line", "seat_detached", "working_stage"])
+async def test_case_3_no_progress_seat_arm_reenters_after_a_fresh_clear(
+    tmp_path, monkeypatch, isolated_config, clear,
+):
+    from test_work_item_tracking import adopt, dispatch, seed_reports
+
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await adopt(s, members=[A])
+        await seed_reports(s.store, A)
+        await s.store.open_session("fixture", "v2-worker", provider="codex", role="worker",
+                                   assigned_spec_id=A, pane_status="pane_alive")
+        initial = dict(observed(A), checkpoint_first_observed_at=OLD)
+        await seed_observations(s.store, [initial])
+
+        async def check(minute):
+            stamp = f"2026-11-23T19:{minute:02}:00Z"
+            monkeypatch.setattr("store_work_lanes._now", lambda: stamp)
+            await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+            return await dispatch(s)
+
+        assert await check(0) == 1
+        if clear == "status_line":
+            def advance(conn):
+                with conn:
+                    conn.execute("UPDATE v2_work_item_observations SET record_json="
+                                 "json_set(record_json,'$.progress_at','2026-11-23T19:01:00Z') WHERE spec_id=?", (A,))
+            await s.store.submit(advance)
+        elif clear == "seat_detached":
+            await s.store.update_session("fixture", "v2-worker", assigned_spec_id=B)
+        else:
+            await seed_observations(s.store, [dict(initial, status="needs_qa")])
+        await check(1)
+        def active_causes(conn):
+            return json.loads(conn.execute(
+                "SELECT causes FROM v2_item_tracking WHERE spec_id=? AND cleared_at IS NULL", (A,)).fetchone()[0])
+        assert "no_progress" not in await s.store.submit(active_causes)
+        await s.store.update_session("fixture", "v2-worker", assigned_spec_id=A)
+        await seed_observations(s.store, [initial])
+        assert await check(2) == 1
+        row = (await notices(s))[-1]
+        assert row["meta"]["delivery_type"] == "changed"
+        assert "no_progress" in {cause["condition"] for cause in row["meta"]["tracking_causes"]}
+
+
+@pytest.mark.asyncio
+async def test_case_3_continuous_legacy_cause_keeps_the_delivered_clock_after_restart(
+    tmp_path, monkeypatch, isolated_config,
+):
+    from test_work_item_tracking import dispatch
+
+    async with instance(tmp_path) as s:
+        await activate(s, monkeypatch, "expiry")
+        await seed_observations(s.store, [observed(A)])
+        stamp = "2026-11-23T19:00:00Z"
+        monkeypatch.setattr("store_work_lanes._now", lambda: stamp)
+        await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+        assert await dispatch(s) == 1
+        first, = await notices(s)
+
+        def previous_daemon_state(conn):
+            with conn:
+                conn.execute("UPDATE v2_item_tracking SET causes="
+                             "json_remove(causes,'$.unattended.cause_occurrence') WHERE spec_id=?", (A,))
+
+        await s.store.submit(previous_daemon_state)
+    async with instance(tmp_path) as s:
+        stamp = "2026-11-23T19:01:00Z"
+        await s.store.reconcile_work_lane_episodes(None, now_iso=stamp)
+        assert [row["notice_id"] for row in await notices(s)] == [first["notice_id"]]
