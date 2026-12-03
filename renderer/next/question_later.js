@@ -61,8 +61,13 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
   function mount(form, actions, item, isLater) {
     if (!item.id || !questionSnoozeSupported(item.notification?.question) || typeof cc.promptSnooze !== 'function') return;
     const state = stateFor(item.id);
+    const sendStatus = state.sendId ? laterMessageState?.(state.sendId) : null;
     const later = button(actions, 'Later', () => {
-      state.mode = state.mode ? null : 'presets';
+      state.mode = state.mode ? null : state.sendId && sendStatus?.status !== 'sent' ? 'custom' : 'presets';
+      if (sendStatus?.status === 'sent') {
+        state.sendId = '';
+        state.draft = '';
+      }
       state.error = '';
       redraw();
     });
@@ -73,7 +78,6 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       bringBack.disabled = state.sending;
     }
 
-    const sendStatus = state.sendId ? laterMessageState?.(state.sendId) : null;
     const error = state.error || sendStatus?.error;
     if (!state.mode && !error) return;
     const panel = document.createElement('div');

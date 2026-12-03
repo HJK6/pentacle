@@ -2,6 +2,9 @@
 
 const { durableQuestionNotificationId, durableQuestionOptionBModel } = require('../durable_question_model');
 const { filterSidebarSessions } = require('../sidebar_filter');
+const { futureQuestionSnooze } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
+const { createQuestionLater } = require('./question_later');
+
 
 const RECEIPT_MS = 2600;
 const ANSWERED_STATES = new Set(['answered', 'consumed']);
@@ -24,13 +27,17 @@ function questionProducerId(notification) {
   return text(question.producer_stream_id || question.envelope?.producer_stream_id || notification?.producer_stream_id);
 }
 
-function isQuestionOpen(notification) {
+function isOpenDurableQuestion(notification) {
   if (!notification || typeof notification !== 'object' || !notification.question) return false;
   if (!questionId(notification)) return false;
   if (notification.producer && notification.producer !== 'agent_question.v1') return false;
   if (notification.state != null && notification.state !== 'open') return false;
   if (notification.question.state != null && notification.question.state !== 'open') return false;
   return !notification.question.answered_at && !notification.question.answer?.at;
+}
+
+function isQuestionOpen(notification) {
+  return isOpenDurableQuestion(notification) && !futureQuestionSnooze(notification.question);
 }
 
 function asArray(value) {
@@ -41,10 +48,10 @@ function asArray(value) {
   return [];
 }
 
-function uniqueOpenNotifications(notifications) {
+function uniqueOpenNotifications(notifications, isOpen = isQuestionOpen) {
   const byId = new Map();
   for (const notification of asArray(notifications)) {
-    if (!isQuestionOpen(notification)) continue;
+    if (!isOpen(notification)) continue;
     const id = questionId(notification);
     byId.set(id, notification);
   }
@@ -182,15 +189,28 @@ function placementFor(notification, lanes, laneReads, listedSessions) {
 function buildQuestionPlacement({ inventory, notifications, sessions, laneReads } = {}) {
   const lanes = Array.isArray(inventory?.lanes) ? inventory.lanes : [];
   const listedSessions = sessionIndex(sessions);
-  const questions = uniqueOpenNotifications(notifications).map((notification) => ({
-    id: questionId(notification),
-    notification,
-    model: durableQuestionOptionBModel(notification),
-    title: questionTitle(notification),
-    specId: questionSpecId(notification),
-    producerId: questionProducerId(notification),
-    placement: placementFor(notification, lanes, laneReads, listedSessions),
-  }));
+  const questions = [];
+  const snoozed = [];
+  let nextReturn = Infinity;
+  const now = Date.now();
+  for (const notification of uniqueOpenNotifications(notifications, isOpenDurableQuestion)) {
+    const returnAt = futureQuestionSnooze(notification.question, now);
+    const item = {
+      id: questionId(notification),
+      notification,
+      model: durableQuestionOptionBModel(notification),
+      title: questionTitle(notification),
+      specId: questionSpecId(notification),
+      producerId: questionProducerId(notification),
+      placement: placementFor(notification, lanes, laneReads, listedSessions),
+    };
+    if (returnAt) {
+      snoozed.push({ ...item, returnAt });
+      nextReturn = Math.min(nextReturn, Date.parse(returnAt));
+    } else {
+      questions.push(item);
+    }
+  }
 
   const requestedMembers = new Set();
   const requestedGoals = new Set();
@@ -223,7 +243,7 @@ function buildQuestionPlacement({ inventory, notifications, sessions, laneReads 
     }
   }
 
-  return { questions, requestedMembers: [...requestedMembers], requestedGoals: [...requestedGoals] };
+  return { questions, snoozed, nextReturn, requestedMembers: [...requestedMembers], requestedGoals: [...requestedGoals] };
 }
 
 function questionActionKind(notification) {
@@ -295,7 +315,10 @@ function createQuestions(options = {}) {
   const listeners = new Set();
   let data = { inventory: options.inventory || null, notifications: options.notifications || [], sessions: options.sessions || [] };
   const dataOverrides = new Set();
-  let projection = { questions: [], requestedMembers: [], requestedGoals: [] };
+  let projection;
+  const later = createQuestionLater({ ...options, document: doc, cc, redraw: renderAll });
+  const snoozedIds = new Set();
+  const returnedIds = new Set();
   let unsubscribeReads = null;
   let disposed = false;
 
@@ -337,7 +360,7 @@ function createQuestions(options = {}) {
       button.classList.toggle('is-selected', on);
       button.setAttribute('aria-checked', String(on));
     }
-    const own = form.querySelector('.next-question-own');
+    const own = form.querySelector(':scope > .next-question-own');
     if (own) {
       if (own.value !== draft.text) own.value = draft.text;
       own.classList.toggle('is-active', draft.mode === 'text' && !!draft.text.trim());
@@ -382,10 +405,19 @@ function createQuestions(options = {}) {
     try { Promise.resolve(method.call(laneReads, laneId)).catch(() => {}); } catch (_) { /* the read controller exposes failure state */ }
   }
 
+  function computeProjection() {
+    projection = buildQuestionPlacement({ ...currentData(), laneReads });
+    for (const item of projection.snoozed) snoozedIds.add(item.id);
+    for (const item of projection.questions) {
+      if (snoozedIds.delete(item.id)) returnedIds.add(item.id);
+    }
+  }
+
   function refresh() {
     if (disposed) return;
-    projection = buildQuestionPlacement({ ...currentData(), laneReads });
+    computeProjection();
     renderAll();
+    returnedIds.clear();
     for (const laneId of projection.requestedMembers) requestRead(laneId, 'members');
     for (const laneId of projection.requestedGoals) requestRead(laneId, 'goals');
     emit();
@@ -414,11 +446,13 @@ function createQuestions(options = {}) {
       if (item) { item.state = current; item.receiptText = current.receiptText; receipts.push(id); }
     }
     const list = [...byId.values()];
+    const snoozed = projection.snoozed.filter(item => !answeredIds.has(item.id))
+      .map(item => ({ ...item, state: stateFor(item.id) }));
     const openCount = projection.questions.reduce((count, item) => {
       const current = stateFor(item.id);
       return count + (answeredIds.has(item.id) || ['sent', 'answered', 'closed'].includes(current.phase) ? 0 : 1);
     }, 0);
-    return { openCount, list, byLane: new Map(), byGoal: new Map(), bySpec: new Map(), youSaidBySpec: new Map(saidBySpec), _receipts: receipts };
+    return { openCount, list, snoozed, byLane: new Map(), byGoal: new Map(), bySpec: new Map(), youSaidBySpec: new Map(saidBySpec), _receipts: receipts };
   }
 
   function indexSnapshot(snapshot) {
@@ -437,6 +471,7 @@ function createQuestions(options = {}) {
   }
 
   function getSnapshot() {
+    if (!projection || projection.nextReturn <= Date.now()) computeProjection();
     return indexSnapshot(visibleProjectionQuestions());
   }
 
@@ -447,7 +482,7 @@ function createQuestions(options = {}) {
     map.set(key, list);
   }
 
-  function mountForm(parent, mount, item) {
+  function mountForm(parent, mount, item, isLater = false) {
     const current = stateFor(item.id);
     current.notification = item.notification;
     const model = item.model || {};
@@ -546,6 +581,7 @@ function createQuestions(options = {}) {
     sendButton.addEventListener('click', () => { void send(item); });
     actions.appendChild(sendButton);
     form.appendChild(actions);
+    later.mount(form, actions, item, isLater);
     parent.appendChild(form);
     registerForm(mount, form, item);
     setFormState(form, item);
@@ -815,7 +851,7 @@ function createQuestions(options = {}) {
     return current.phase === 'sent' || current.phase === 'answered' || current.phase === 'closed' || (inCard && ['sending', 'checking'].includes(current.phase));
   }
 
-  function renderListItem(parent, mount, item) {
+  function renderListItem(parent, mount, item, isLater = false) {
     const row = element('article', 'next-question-list-item', parent);
     row.dataset.testid = `next-question-item-${item.id}`;
     row.dataset.questionId = item.id;
@@ -827,8 +863,12 @@ function createQuestions(options = {}) {
       retry.type = 'button';
       retry.addEventListener('click', () => { void retryForQuestion(item.id); });
     }
+    if (isLater) {
+      const time = element('time', 'next-question-placement', row, new Date(item.returnAt).toLocaleString());
+      time.dateTime = item.returnAt;
+    }
     const hasReceipt = renderReceipt(row, item, false);
-    if (!hasReceipt && !['closed', 'answered'].includes(item.state.phase)) mountForm(row, mount, item);
+    if (!hasReceipt && !['closed', 'answered'].includes(item.state.phase)) mountForm(row, mount, item, isLater);
   }
 
   function itemsForContext(snapshot, context) {
@@ -929,11 +969,18 @@ function createQuestions(options = {}) {
         retry.type = 'button';
         retry.addEventListener('click', () => { void options.retryQuestionIdentity?.(); });
       }
-      if (!snapshot.list.length) {
-        if (!options.questionReadFailed?.()) element('div', 'next-question-empty', mount.container, 'No questions waiting.');
-        return;
+      if (!snapshot.list.length && !options.questionReadFailed?.()) {
+        element('div', 'next-question-empty', mount.container, 'No questions waiting.');
       }
       for (const item of snapshot.list) renderListItem(mount.container, mount, item);
+      if (snapshot.snoozed.length) {
+        const group = element('details', 'next-question-later-group', mount.container);
+        group.open = !!mount.laterOpen;
+        const label = element('summary', 'next-question-list-heading', group, `Later · ${snapshot.snoozed.length}`);
+        label.addEventListener('click', () => { mount.laterOpen = !group.open; });
+        group.addEventListener('toggle', () => { mount.laterOpen = group.open; });
+        for (const item of snapshot.snoozed) renderListItem(group, mount, item, true);
+      }
       return;
     }
     mount.container.classList.add('next-question-cards');
@@ -941,7 +988,8 @@ function createQuestions(options = {}) {
     const items = itemsForContext(snapshot, mount.context);
     if (!items.length) return;
     const key = scopeKey(mount.context);
-    const selectedId = pageByScope.get(key);
+    const returned = items.find(item => returnedIds.has(item.id));
+    const selectedId = returned?.id || pageByScope.get(key);
     let index = selectedId ? items.findIndex((item) => item.id === selectedId) : 0;
     if (index < 0) index = 0;
     pageByScope.set(key, items[index].id);
