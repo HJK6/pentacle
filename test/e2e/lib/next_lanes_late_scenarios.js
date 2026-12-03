@@ -34,6 +34,8 @@ const {
   e9MovedRevisionFixture,
 } = require('./next_lanes_fixtures');
 
+const IDENTITY_RETRY = '.next-question-list-heading > button.next-question-retry';
+
 function questionIdForKey(key) {
   return `${QUESTION_PREFIX}${String(key).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 }
@@ -61,7 +63,7 @@ async function questionEvidence(session, questionId) {
       laneTitle: link?.querySelector('.next-question-lane-title')?.textContent || null,
       goalTitle: link?.querySelector('.next-question-goal-title')?.textContent || null,
       isChatLink: !!row.querySelector('.next-question-chat-link'),
-      retry: !!row.querySelector('.next-question-retry'),
+      retry: !!row.querySelector(${JSON.stringify(IDENTITY_RETRY)}),
       hasForm: !!row.querySelector('.next-question-form'),
       optionCount: row.querySelectorAll('.next-question-option').length,
       hasSend: !!row.querySelector('.next-question-send'),
@@ -150,7 +152,7 @@ async function startQuestionHeadingObserver(session, questionIds) {
           ownTitle: row.querySelector('.next-question-heading-title')?.textContent?.trim() || null,
           linkText: row.querySelector('.next-question-heading-link')?.textContent?.trim() || null,
           chatLink: !!row.querySelector('.next-question-chat-link'),
-          retry: !!row.querySelector('.next-question-retry'),
+          retry: !!row.querySelector(${JSON.stringify(IDENTITY_RETRY)}),
         };
         const serialized = JSON.stringify(state);
         if (previous.get(key) !== serialized) {
@@ -714,10 +716,10 @@ async function runDataRecovery(ctx, { ownedIds, hooks }) {
     rootAfterRetry);
 
   await openQuestionList(ctx);
-  const offPreviewSelector = questionSelector(ids[1]);
-  await session.waitFor(`!!document.querySelector(${JSON.stringify(`${offPreviewSelector} .next-question-retry`)})`, { timeoutMs: ctx.timeoutMs });
+  const offPreviewRetry = `${questionSelector(ids[1])} ${IDENTITY_RETRY}`;
+  await session.waitFor(`!!document.querySelector(${JSON.stringify(offPreviewRetry)})`, { timeoutMs: ctx.timeoutMs });
   const callsBeforeQuestionRetry = callsAfterRootRetry.length;
-  await session.click(`${offPreviewSelector} .next-question-retry`);
+  await session.click(offPreviewRetry);
   await session.waitFor(`window.__nextLanes.calls.filter(call => call.laneId === ${JSON.stringify(L11_ID)}).length > ${callsBeforeQuestionRetry}`, { timeoutMs: ctx.timeoutMs });
   await session.waitFor(`(() => {
     const first=document.querySelector(${JSON.stringify(questionSelector(ids[0]))});

@@ -39,6 +39,12 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
         : record;
     });
   }
+  function applySnooze(record, source) {
+    const question = { ...record.question };
+    if (Object.hasOwn(source || {}, 'snoozed_until')) question.snoozed_until = source.snoozed_until;
+    else delete question.snoozed_until;
+    return { ...record, question };
+  }
   function refreshIdentities() {
     if (typeof options.promptList !== 'function') return Promise.resolve();
     if (inFlight) { refreshAgain = true; return inFlight; }
@@ -46,10 +52,13 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
     readFailed = false;
     missingIdentities = new Set();
     if (wasFailed) onChange();
-    const startedAt = version;
-    inFlight = Promise.resolve().then(() => options.promptList({ open: true })).then(reply => {
+    let startedAt;
+    inFlight = Promise.resolve().then(() => {
+      startedAt = version;
+      return options.promptList({ open: true });
+    }).then(reply => {
       if (!reply || reply.ok === false || !Array.isArray(reply.questions)) throw new Error('Question identity read failed');
-      const existing = new Set([...records.values()].map(questionId));
+      const existing = new Map([...records.entries()].map(([noticeId, record]) => [questionId(record), noticeId]));
       const listed = new Set();
       let incomplete = false;
       for (const item of reply.questions) {
@@ -62,17 +71,21 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
         // prompt.list is the complete open set; notification.list is capped.
         // The durable envelope and notification ID already contain the fields
         // needed by the shared question form and resolve path.
+        const heldId = existing.get(id);
+        if (heldId) {
+          if ((versions.get(heldId) || 0) <= startedAt) records.set(heldId, applySnooze(records.get(heldId), item));
+          continue;
+        }
         const envelope = item.envelope;
         const notificationId = item.notification_id;
         const producer = item.producer_stream_id || envelope?.producer_stream_id;
-        if (!existing.has(id) && (!notificationId || !producer || !envelope)) incomplete = true;
-        if (!existing.has(id) && notificationId && producer && envelope
-            && !terminalNotifications.has(notificationId) && !terminalQuestions.has(id)) {
-          add({ notification_id: notificationId, producer: 'agent_question.v1', state: 'open',
+        if (!notificationId || !producer || !envelope) incomplete = true;
+        else if (!terminalNotifications.has(notificationId) && !terminalQuestions.has(id)) {
+          add(applySnooze({ notification_id: notificationId, producer: 'agent_question.v1', state: 'open',
             title: envelope.title, body: envelope.body, answer_to_stream_id: producer,
             question: { ...envelope, question_id: id, producer_stream_id: producer,
-              spec_id: item.spec_id || envelope.spec_id || null, state: 'open' } });
-          existing.add(id);
+              spec_id: item.spec_id || envelope.spec_id || null, state: 'open' } }, item), startedAt);
+          existing.set(id, notificationId);
         }
       }
       readFailed = incomplete;
@@ -98,9 +111,9 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
     });
     return inFlight;
   }
-  function add(record) {
+  function add(record, startedAt) {
     const id = durableQuestionNotificationId(record);
-    if (!id) return false;
+    if (!id || (startedAt !== undefined && (versions.get(id) || 0) > startedAt)) return false;
     const previous = records.get(id);
     const state = record?.state || record?.question?.state;
     if ((!state || state === 'open') && retiredQuestions.has(questionId(record))) return false;
@@ -111,27 +124,27 @@ function createQuestionNotifications(onChange = () => {}, options = {}) {
     }
     const merged = mergeDurableQuestionNotification(previous, record);
     if (!merged) return false;
-    records.set(id, merged);
-    versions.set(id, ++version);
+    records.set(id, applySnooze(merged, record.question));
+    if (startedAt === undefined) versions.set(id, ++version);
     return true;
   }
-  function ingest(items) {
+  function ingest(items, startedAt) {
     let changed = false;
     let missingIdentity = false;
     for (const item of items || []) {
-      changed = add(item) || changed;
+      changed = add(item, startedAt) || changed;
       if (needsIdentity(item) || retiredQuestions.has(questionId(item))) missingIdentity = true;
     }
     if (changed) onChange();
     if (missingIdentity) void refreshIdentities();
   }
-  function frame(payload) {
+  function frame(payload, startedAt) {
     if (payload?.type === 'notification') {
       const item = payload.notification || (payload.producer || payload.question ? payload : null);
       if (item) ingest([item]);
-    } else if (Array.isArray(payload?.notifications)) ingest(payload.notifications);
+    } else if (Array.isArray(payload?.notifications)) ingest(payload.notifications, startedAt);
   }
-  return { frame, ingest, values, refreshIdentities, readFailed: () => readFailed };
+  return { frame, ingest, values, refreshIdentities, readVersion: () => version, readFailed: () => readFailed };
 }
 
 module.exports = { createQuestionNotifications };

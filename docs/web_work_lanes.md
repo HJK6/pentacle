@@ -127,7 +127,8 @@ list/show identify them as PARKED; older clients continue to display PAUSED.
 ## Complete goal road
 
 Lane inventory, list and show projections include `goal_road`: one `d/w/m/b/q`
-letter per named goal in ascending rank, then goal ID order. Each sent goal has
+letter per named goal in daemon order. The daemon orders unparked goals before
+parked goals, with rank and goal ID order within each group. Each sent goal has
 `pos`, its zero-based index in that road. The road length equals `goals_total`;
 zero goals produces `""`. The default goal contributes no road letter. Above
 64 named goals, both `goal_road` and every `pos` are omitted. The existing eight
@@ -146,3 +147,17 @@ The shared core accepts road alignment only when the length matches the total,
 letters are valid, and every raw goal has a distinct integer position inside
 the road. Otherwise it keeps the lane/goals with a null road and no positions.
 `workLaneGoalRoad` decodes a valid road to named classes for clients.
+
+The goal preview keeps its existing display. The full goal list shows **Parked**
+and its date from `parked_at`, and the goal detail shows the date and reason from
+`selected_goal.parked`. When positions are absent, the renderer uses sent order
+and keeps the default goal last. The goal detail still lists its work items.
+
+## Later questions
+
+A durable question carries `snoozed_until` when the daemon supports **Later**.
+The Questions popover groups future returns under **Later · N** and keeps them
+out of its pending count and inline lane cards. **Bring back now** and the
+presets send `prompt.snooze`. **Something else** sends an ordinary message to
+the assistant chat. The complete open-question read refreshes the field, and
+frames received after a read started take precedence over that reply.

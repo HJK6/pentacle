@@ -411,6 +411,7 @@ export interface PentacleAgentQuestionPayload {
   options: PentacleAgentQuestionOption[];
   state: 'open' | 'answered' | 'expired' | string;
   answer: Record<string, unknown> | null;
+  snoozed_until?: string | null;
 }
 
 export interface PentacleNotification {
