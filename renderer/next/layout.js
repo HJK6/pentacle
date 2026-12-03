@@ -98,8 +98,8 @@ function pair(state) {
 function fits(state, width) {
   width = readWidth(width);
   const current = laneDefaultAtWidth(state, width);
-  if (width >= PHONE_WIDTH && current.solo && current[current.solo]) {
-    return { cards: [current.solo], assistant: false, solo: true };
+  if (width >= PHONE_WIDTH && current.solo && (current.solo === 'assistant' || current[current.solo])) {
+    return current.solo === 'assistant' ? { cards: [], assistant: true, solo: true } : { cards: [current.solo], assistant: false, solo: true };
   }
 
   let open = current.order.filter(key => current[key]);
@@ -137,6 +137,7 @@ function show(state, key, id, width) {
     const primary = next.chat ? 'chat' : next.chat2 ? 'chat2' : 'chat';
     const other = primary === 'chat' ? 'chat2' : 'chat';
     const existing = [primary, other].find(slot => next[slot] === id);
+    if (next.solo === 'assistant') next.solo = null;
     if (width >= PHONE_WIDTH && existing && fits(next, width).cards.includes(existing)) {
       next.last = existing;
       return next;
@@ -211,7 +212,7 @@ function shut(state, key, width) {
   assertCardKey(key);
   const next = prepareAction(state, width);
   next[key] = key === 'lanes' ? false : null;
-  if (next.solo === key) next.solo = null;
+  if (next.solo === key || (next.solo === 'assistant' && !next.chat && !next.chat2 && !next.dash)) next.solo = null;
 
   if (key !== 'lanes') {
     const returnChat = next.peek?.source || 'chat';
@@ -236,6 +237,8 @@ function toAssistant(state, width) {
   if (width < PHONE_WIDTH) {
     Object.assign(next, { chat: null, chat2: null, dash: null, lanes: false, solo: null,
       front: 'assistant', last: 'assistant', peek: null, aside: false, overlay: false });
+  } else if (next.solo === 'assistant') {
+    next.solo = null; next.aside = true; next.last = next.chat ? 'chat' : next.chat2 ? 'chat2' : next.dash ? 'dash' : 'assistant';
   } else if (next.overlay) {
     next.overlay = false;
   } else if (isPicture(next.dash) && chatKey(next.front) && !next.solo &&
@@ -274,6 +277,36 @@ function keepAssistant(state, width) {
   return next;
 }
 
+// Seat the Assistant only when the resulting projection can actually show it.
+function seatAssistant(state, side, width) {
+  if (!['left', 'right'].includes(side) || width < PHONE_WIDTH) return copyState(state);
+  const next = prepareAction(state, width);
+  next.solo = null; next.overlay = false; next.aside = false;
+  const main = visibleSeats(next, width).filter(key => key !== 'lanes' && key !== 'assistant');
+  if (next.chat && next.chat2) {
+    const shown = visibleSeats(next, width).filter(key => chatKey(key));
+    const remove = side === 'left' ? shown[0] : shown[shown.length - 1];
+    if (remove) next[remove] = null;
+  } else if (next.dash && main.length >= 2) {
+    const target = side === 'left' ? main[0] : main[main.length - 1];
+    if (target === 'dash') { next.dash = null; next.peek = null; }
+    next.front = 'assistant';
+  }
+  if (!fits(next, width).assistant) return { ...state, overlay: true };
+  next.front = 'assistant'; next.peek = null;
+  next.last = 'assistant'; next.half = 'assistant';
+  const without = next.seats.filter(key => key !== 'assistant');
+  if (side === 'left') {
+    const at = without.findIndex(key => key !== 'lanes' && fits(next, width).cards.includes(key));
+    without.splice(at < 0 ? without.length : at, 0, 'assistant');
+  } else {
+    let at = -1; without.forEach((key, i) => { if (key !== 'lanes' && fits(next, width).cards.includes(key)) at = i; });
+    without.splice(at < 0 ? without.length : at + 1, 0, 'assistant');
+  }
+  next.seats = without;
+  return next;
+}
+
 const dismissAssistant = state => ({ ...state, overlay: false });
 const setRail = (state, value) => ({ ...state, rail: readRail(value) });
 function replaceChat(state, slot, id) {
@@ -294,10 +327,10 @@ function switchChat(state, seat, id) {
 
 /** Toggle a chat/dashboard into or out of full screen. The mock has no such control on phones. */
 function toggleFullScreen(state, key, width) {
-  if (!chatKey(key) && key !== 'dash') throw new TypeError(`card cannot fill the screen: ${key}`);
+  if (!chatKey(key) && key !== 'dash' && key !== 'assistant') throw new TypeError(`card cannot fill the screen: ${key}`);
   width = readWidth(width);
   const next = prepareAction(state, width);
-  if (width < PHONE_WIDTH || !next[key]) return next;
+  if (width < PHONE_WIDTH || (key === 'assistant' ? (!fits(next, width).assistant || (next.solo !== 'assistant' && !fits(next, width).cards.some(card => card !== 'lanes'))) : !next[key])) return next;
   next.solo = next.solo === key ? null : key;
   return next;
 }
@@ -421,7 +454,7 @@ function aimDrag(drag, x, y) {
   const dx = x - start.x, dy = y - start.y;
   const order = drag.order.slice();
   let type = 'slot';
-  if (chatKey(key) || key === 'dash') {
+  if (chatKey(key) || key === 'dash' || key === 'assistant') {
     if (y < bounds.top + TOP && (start.y >= bounds.top + TOP || dy < -10)) type = 'full';
   }
   if (type === 'slot' && x < bounds.left + EDGE && (start.x >= bounds.left + EDGE || dx < -16)) type = 'left';
@@ -467,7 +500,7 @@ module.exports = {
   PHONE_WIDTH,
   RAIL_WIDTH, GAP, LANE_DRAWN,
   readRail, setRail, roomAt, replaceChat, switchChat, isPicture,
-  keepAssistant, dismissAssistant,
+  keepAssistant, seatAssistant, dismissAssistant,
   visibleSeats, seatWidths, seatGap, canResize, resizeBoundary, resetWidths,
   positions, liftReached, aimDrag, dropSection,
   createLayoutState,

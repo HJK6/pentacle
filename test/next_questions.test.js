@@ -314,7 +314,7 @@ test('a no-spec question links to a listed chat only; unlisted and spec-unplaced
   dom.window.close();
 });
 
-test('one answer is selected at a time across mounts; typed words are preserved, dimmed, and reactivated by focus', async () => {
+test('a picked answer and note stay together across mounts', async () => {
   const calls = [];
   let promptReads = 0;
   const q = openItem({ question: { allow_custom: true } });
@@ -344,13 +344,14 @@ test('one answer is selected at a time across mounts; typed words are preserved,
   assert.equal(document.querySelector('#lane [data-option-index="1"]').getAttribute('aria-checked'), 'true');
   own.value = '  write a sentence  ';
   own.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-  assert.equal(pick.getAttribute('aria-checked'), 'false');
+  assert.equal(pick.getAttribute('aria-checked'), 'true');
   assert.equal(own.classList.contains('is-active'), true);
   pick.click();
+  pick.click();
   assert.equal(own.value, '  write a sentence  ');
-  assert.equal(own.classList.contains('is-dimmed'), true);
+  assert.equal(own.classList.contains('is-dimmed'), false);
   own.focus();
-  assert.equal(pick.getAttribute('aria-checked'), 'false');
+  assert.equal(pick.getAttribute('aria-checked'), 'true');
   assert.equal(own.classList.contains('is-active'), true);
   assert.equal(document.querySelector('.next-question-send').disabled, false);
   document.querySelector('.next-question-send').click();
@@ -358,9 +359,9 @@ test('one answer is selected at a time across mounts; typed words are preserved,
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], 'notice-question-a');
   assert.equal(calls[0][1], 'yes_no');
-  assert.deepEqual(calls[0][2], { custom_text: 'write a sentence', submit: true });
+  assert.deepEqual(calls[0][2], { selections: ['keep'], custom_text: 'write a sentence', submit: true });
   assert.equal(questions.getSnapshot().openCount, 0);
-  assert.equal(document.querySelector('.next-question-sent-answer').textContent, 'write a sentence');
+  assert.equal(document.querySelector('.next-question-sent-answer').textContent, 'Keepwrite a sentence');
   await flush();
   assert.equal(document.querySelector('.next-question-you-said-answer').textContent, 'write a sentence');
   questions.dispose();
@@ -561,4 +562,121 @@ test('a nested durable question has no answer form, and answered records retain 
   assert.equal(JSON.stringify(fixture).includes('fleet'), false);
   questions.dispose();
   dom.window.close();
+});
+
+test('Skip sends only reserved text and reports a quiet receipt', async () => {
+  const calls = [];
+  const q = openItem({ question: { allow_custom: true } });
+  const { document, dom } = docWithMounts();
+  const questions = createQuestions({ document, notifications: [q], cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; } }, receiptMs: 50 });
+  questions.mountList(document.getElementById('list'));
+  document.querySelector('[data-option-index="1"]').click();
+  const own = document.querySelector('.next-question-own'); own.value = 'discard me'; own.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  document.querySelector('.next-question-skip').click();
+  await flush();
+  assert.deepEqual(calls[0][2], { custom_text: 'Skipped by operator', submit: true });
+  assert.equal(document.querySelector('.next-question-skipped-label').textContent, 'Skipped');
+  questions.dispose(); dom.window.close();
+});
+
+test('stored picked notes retain both labels and text, including the reserved text', () => {
+  const envelope = { options: [{ value:'a', label:'Alpha' }] };
+  assert.equal(storedAnswerText({ answer:{ selections:['a'], custom_text:'Skipped by operator' }, envelope }), 'Alpha\nSkipped by operator');
+  assert.equal(storedAnswerText({ answer:{ custom_text:'Skipped by operator' }, envelope }), 'Skipped');
+});
+
+test('free text Skip submits once and preserves a draft when reconciliation finds it open', async () => {
+  const q = notification('free', { question:{...notification('free').question, response_mode:'free_text', options:[], allow_custom:true} });
+  const { document,dom }=docWithMounts(); let release; const calls=[];
+  const questions=createQuestions({document,notifications:[q],cc:{notificationResolve:(...args)=>{calls.push(args);return new Promise((resolve,reject)=>{release=reject;});},promptList:async()=>({ok:true,questions:[{question_id:'free',state:'open'}]})}});
+  questions.mountList(document.getElementById('list'));
+  const own=document.querySelector('.next-question-own'); own.value='keep this'; own.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  const skip=document.querySelector('.next-question-skip'); skip.click(); skip.click();
+  assert.equal(calls.length,1); assert.deepEqual(calls[0][2],{text:'Skipped by operator',submit:true});
+  assert.equal(document.querySelector('.next-question-pending').textContent,'Skipping…');
+  release(new Error('lost')); await flush(12);
+  assert.equal(document.querySelector('.next-question-own').value,'keep this');
+  assert.ok(document.querySelector('.next-question-skip'));
+  questions.dispose(); dom.window.close();
+});
+
+test('a lost Skip reconciles to a skipped receipt and stored skip is named on the spec', async () => {
+  const q=openItem({question:{allow_custom:true}}); const {document,dom}=docWithMounts();
+  const record={question_id:'question-a',state:'answered',answered_at:'2026-12-01T00:00:00Z',answer:{custom_text:'Skipped by operator'}};
+  const questions=createQuestions({document,notifications:[q],inventory:inventory([lane('lane-a',[member('spec-a')])]),cc:{notificationResolve:async()=>{throw Error('lost')},promptList:async()=>({ok:true,questions:[record]})},receiptMs:50});
+  questions.mountList(document.getElementById('list')); questions.mountCards(document.getElementById('lane'),{level:'spec',specId:'spec-a'});
+  document.querySelector('#list .next-question-skip').click(); await flush(12);
+  assert.equal(document.querySelector('#list .next-question-skipped-label').textContent,'Skipped');
+  assert.equal(document.querySelector('#lane .next-question-card-label').textContent,'Skipped');
+  assert.equal(document.querySelector('#lane .next-question-card-mark'),null);
+  assert.ok(document.querySelector('#lane .next-question-card').classList.contains('is-skipped'));
+  questions.mountYouSaid(document.getElementById('said'),'spec-a'); await flush();
+  assert.equal(document.querySelector('#said .next-question-you-said-answer').textContent,'Skipped');
+  questions.dispose(); dom.window.close();
+});
+
+test('multiple picks and a multiline note are sent together, including reserved text as a note', async () => {
+  const q=notification('multi-note',{question:{...notification('multi-note').question,response_mode:'multi_choice',allow_custom:true,options:[{label:'First',value:'one'},{label:'Second',value:'two'}]}});
+  const {document,dom}=docWithMounts(); const calls=[];
+  const questions=createQuestions({document,notifications:[q],cc:{notificationResolve:async(...args)=>{calls.push(args);return {ok:true};}},receiptMs:50});
+  questions.mountList(document.getElementById('list'));
+  document.querySelectorAll('.next-question-option').forEach(x=>x.click());
+  const own=document.querySelector('.next-question-own'); assert.equal(own.getAttribute('aria-label'),'Add a note');
+  own.value='  first line\nsecond line  '; own.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  document.querySelector('.next-question-send').click(); await flush();
+  assert.deepEqual(calls[0][2],{selections:['one','two'],custom_text:'first line\nsecond line',submit:true});
+  assert.equal(document.querySelector('.next-question-sent-note').textContent,'first line\nsecond line');
+  questions.dispose();dom.window.close();
+  const next=docWithMounts(); const q2=openItem({question:{allow_custom:true}});
+  const again=createQuestions({document:next.document,notifications:[q2],cc:{notificationResolve:async()=>({ok:true})},receiptMs:50});
+  again.mountList(next.document.getElementById('list')); next.document.querySelector('.next-question-option').click();
+  const field=next.document.querySelector('.next-question-own');field.value='Skipped by operator';field.dispatchEvent(new next.dom.window.Event('input',{bubbles:true}));
+  next.document.querySelector('.next-question-send').click();await flush();
+  assert.equal(next.document.querySelector('.next-question-sent-label').textContent,'Answer sent');
+  assert.equal(next.document.querySelector('.next-question-sent-note').textContent,'Skipped by operator');
+  again.dispose();next.dom.window.close();
+});
+
+test('quick duplicate answer presses issue only one request', async () => {
+  const q=openItem(); const {document,dom}=docWithMounts(); let release; const calls=[];
+  const questions=createQuestions({document,notifications:[q],cc:{notificationResolve:(...args)=>{calls.push(args);return new Promise(resolve=>{release=resolve;});}},receiptMs:50});
+  questions.mountList(document.getElementById('list')); document.querySelector('.next-question-option').click();
+  const send=document.querySelector('.next-question-send'); send.click(); send.click();
+  assert.equal(calls.length,1); release({ok:true}); await flush();
+  assert.equal(document.querySelector('.next-question-sent-label').textContent,'Answer sent');
+  questions.dispose();dom.window.close();
+});
+
+test('spaces after a picked answer do not add a custom text field', async () => {
+  const q=openItem({question:{allow_custom:true}});const {document,dom}=docWithMounts(); const calls=[];
+  const questions=createQuestions({document,notifications:[q],cc:{notificationResolve:async(...args)=>{calls.push(args);return {ok:true};}},receiptMs:50});
+  questions.mountList(document.getElementById('list'));document.querySelector('.next-question-option').click();
+  const own=document.querySelector('.next-question-own');own.value='   ';own.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  document.querySelector('.next-question-send').click();await flush();
+  assert.deepEqual(calls[0][2],{selections:['keep'],submit:true});
+  questions.dispose();dom.window.close();
+});
+
+test('a lost reply for a selected answer with a note restores both in the receipt', async () => {
+  const q=openItem({question:{allow_custom:true}});const {document,dom}=docWithMounts();
+  const record={question_id:'question-a',state:'answered',answered_at:'2026-12-01T00:00:00Z',answer:{selections:['keep'],custom_text:'A note'},envelope:{options:[{label:'Keep',value:'keep'}]}};
+  const questions=createQuestions({document,notifications:[q],cc:{notificationResolve:async()=>{throw Error('lost');},promptList:async()=>({ok:true,questions:[record]})},receiptMs:50});
+  questions.mountList(document.getElementById('list'));document.querySelector('.next-question-option').click();
+  const own=document.querySelector('.next-question-own');own.value='A note';own.dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  document.querySelector('.next-question-send').click();await flush(12);
+  assert.equal(document.querySelector('.next-question-sent-answer').firstChild.textContent,'Keep');
+  assert.equal(document.querySelector('.next-question-sent-note').textContent,'A note');
+  questions.mountYouSaid(document.getElementById('said'),'spec-a');await flush();
+  assert.equal(document.querySelector('.next-question-you-said-answer').textContent,'Keep\nA note');
+  questions.dispose();dom.window.close();
+});
+
+test('a skipped card remains quiet for the receipt interval and then leaves', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});const q=openItem({question:{allow_custom:true}});const {document,dom}=docWithMounts();
+  const questions=createQuestions({document,notifications:[q],inventory:inventory([lane('lane-a',[member('spec-a')])]),cc:{notificationResolve:async()=>({ok:true})}});
+  questions.mountCards(document.getElementById('lane'),{level:'lane',laneId:'lane-a'});document.querySelector('.next-question-skip').click();await flush();
+  let card=document.querySelector('.next-question-card');assert.ok(card.classList.contains('is-skipped'));assert.equal(card.querySelector('.next-question-card-label').textContent,'Skipped');
+  assert.equal(card.querySelector('.next-question-card-mark'),null);assert.equal(card.querySelector('.next-question-sent-answer'),null);
+  t.mock.timers.tick(2599);assert.ok(document.querySelector('.next-question-card'));t.mock.timers.tick(1);assert.equal(document.querySelector('.next-question-card'),null);
+  questions.dispose();dom.window.close();
 });

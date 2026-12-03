@@ -2,6 +2,28 @@
 const { execFileSync } = require('node:child_process');
 const path = require('path');
 function isolated(run) { return async ctx => { try { await run(ctx); } finally { await ctx.session.send('Emulation.clearDeviceMetricsOverride'); await ctx.session.send('Page.navigate', { url: ctx.url }); await ctx.session.waitFor("document.readyState === 'complete' && !!document.getElementById('session-list')", { timeoutMs: ctx.timeoutMs }); } }; }
+const chatHistoryWindow = async ctx => {
+  const { promisify } = require('node:util');
+  const execFile = promisify(require('node:child_process').execFile);
+  for (const { width, mode, order, spare, tall } of [
+    { width: 1440 }, { width: 390 }, { width: 1440, mode: 'HISTORY_SPARSE' }, { width: 1440, mode: 'HISTORY_EVICT' }, { width: 1440, mode: 'HISTORY_RACE' },
+    { width: 1440, tall: true }, { width: 390, tall: true },
+    { width: 1440, order: 'late' }, { width: 1440, order: 'early' }, { width: 390, order: 'late' }, { width: 390, order: 'early' },
+    { width: 1440, order: 'late', spare: true }, { width: 390, order: 'late', spare: true },
+  ]) {
+    const output = path.join(ctx.report.dir, 'next-chat-history-window');
+    try {
+      await execFile(process.execPath, [path.join(__dirname, '..', 'next_chat_history_window.cjs'), output], {
+        timeout: Math.max(ctx.timeoutMs * 3, 90000),
+        env: { ...process.env, PENTACLE_TEST_BROWSER: ctx.chromeBin, HISTORY_TEST_WIDTH: String(width), ...(mode ? { [mode]: '1' } : {}),
+          ...(order ? { HISTORY_ORDER: order, HISTORY_SPARE: spare ? '1' : '0' } : {}), ...(tall ? { HISTORY_TALL_ROWS: '1' } : {}) },
+      });
+      ctx.report.ok(`history window ${mode || (order ? `${width} ${order} ${spare ? 'spare' : 'burst'}` : `${width}${tall ? ' tall' : ''}`)}`, true);
+    } catch (error) {
+      ctx.report.ok(`history window ${mode || (order ? `${width} ${order} ${spare ? 'spare' : 'burst'}` : `${width}${tall ? ' tall' : ''}`)}`, false, { error: String(error.stderr || error.message) });
+    }
+  }
+};
 async function visit(ctx, width = 1440) {
   await ctx.session.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
   await ctx.session.send('Page.navigate', { url: new URL('/', ctx.url).href });
@@ -175,11 +197,11 @@ async function chatCard(ctx) {
   report.ok('opening a seeded chat displays its card beside Assistant', await session.eval("!document.querySelector('.card').hidden && !document.querySelector('.pane').hidden"));
   report.ok('the visible chat lights the chats control', await session.eval("document.querySelector('.chats-button').classList.contains('on')"));
   report.ok('the two chat panes share the stage evenly', await session.eval("Math.abs(document.querySelector('.pane').getBoundingClientRect().width-document.querySelector('.card').getBoundingClientRect().width)<20"));
-  await session.click('[aria-label="Full screen"]'); report.ok('full screen hides Assistant', await session.eval("document.querySelector('.pane').hidden"));
+  await session.click('.card [aria-label="Full screen"]'); report.ok('full screen hides Assistant', await session.eval("document.querySelector('.pane').hidden"));
   await session.screenshot(path.join(report.dir, 'next-full.png'));
   await session.send('Input.dispatchKeyEvent', { type:'keyDown', key:'Escape', code:'Escape' });
   report.ok('Escape returns to the split view', await session.eval("!document.querySelector('.pane').hidden"));
-  await session.click('[aria-label="Full screen"]'); await session.click('.rail .brand');
+  await session.click('.card [aria-label="Full screen"]'); await session.click('.rail .brand');
   report.ok('logo brings Assistant out over full screen', await session.eval("!!document.querySelector('.assistant-overlay:not([hidden])') && !!document.querySelector('.chat-card:not([hidden]) [aria-label=\"Leave full screen\"]')"));
   await session.click('.assistant-keep');
   await session.click('.chats-button'); await session.click('.popover [data-stream-id="local:web-gate-survivor"]');
@@ -215,7 +237,7 @@ async function chatCard(ctx) {
   await session.click('.chats-button'); report.ok('closing the card leaves the session in the list', await session.eval("!!document.querySelector('.popover [data-stream-id=\"local:web-gate-survivor\"]')"));
   report.ok('closing the card does not close its daemon session', await session.eval("window.cc.getChatStreamState().then(s=>(s.sessions||[]).some(x=>x.stream_id==='local:web-gate-survivor' && x.status!=='closed' && !x.closed_at))"));
 }
-module.exports = { homeRail: isolated(homeRail), chatCard: isolated(chatCard) };
+module.exports = { homeRail: isolated(homeRail), chatCard: isolated(chatCard), chatHistoryWindow };
 async function attachmentThumbnail(ctx) {
   const { session, report, runtime } = ctx;
   const scratch = runtime?.fixtureScratch;
@@ -808,17 +830,17 @@ module.exports.fluidBartSwitch = isolated(async ctx => {
   await mark(); fluidCheck(ctx,'mark dismisses overlay', !(await read()).overlay);
   await mark(); await esc(s); fluidCheck(ctx,'Escape dismisses overlay', !(await read()).overlay);
   await mark(); await useFluid(s,`${pane('chat2')} .card-title`); fluidCheck(ctx,'outside press dismisses overlay', !(await read()).overlay);
-  await mark(); await s.click('[aria-label="Keep Assistant Fixture on screen"]');
+  await mark(); await s.click('[aria-label="Put Assistant Fixture on the page"]');
   fluidCheck(ctx,'Keep preserves the chat used last', (await read()).keys.join() === 'assistant,chat2' && (await read()).streams.chat2 === fluidB);
   await useFluid(s,`${pane('chat2')} .card-title`); await chooseMelody(s); await mark();
   fluidCheck(ctx,'mark overlays chat in front of dashboard', (await read()).overlay && (await read()).keys.join() === 'chat2,dash');
-  await s.click('[aria-label="Keep Assistant Fixture on screen"]');
+  await s.click('[aria-label="Put Assistant Fixture on the page"]');
   fluidCheck(ctx,'Keep restores Assistant without losing the waiting chat', (await read()).keys.join() === 'assistant,dash');
   await s.click('.melody-card [aria-label="Close dashboard"]');
   fluidCheck(ctx,'waiting chat returns beside Assistant', (await read()).keys.join() === 'assistant,chat2');
   await s.click(`${pane('chat2')} [aria-label="Full screen"]`); await mark();
   fluidCheck(ctx,'mark overlays while card remains full screen', (await read()).overlay && (await read()).keys.join() === 'chat2');
-  await s.click('[aria-label="Keep Assistant Fixture on screen"]');
+  await s.click('[aria-label="Put Assistant Fixture on the page"]');
   fluidCheck(ctx,'Keep exits full screen without closing the chat', (await read()).keys.join() === 'assistant,chat2');
   await mark(); await closeFluid(s,'chat2');
   fluidCheck(ctx,'closing last seat brings Assistant back', (await read()).keys.join() === 'assistant');
@@ -1158,4 +1180,181 @@ module.exports.fluidPhone = isolated(async ctx => {
   await mouse(s,'mouseReleased',r.left+140,r.top+99);
   await s.click('.rail .brand');
   fluidCheck(ctx,'phone brand still returns to Assistant and closes the chat', (await fluidRead(s)).keys.join()==='assistant');
+});
+
+module.exports.headCopyMachine = isolated(async ctx => {
+  const {session:s} = ctx;
+  await fluidVisit(ctx);
+  await s.eval(`(() => { const store=window.PentacleChatStore; const rows=store.getState().sessions.map(r=>r.stream_id===${JSON.stringify(fluidA)} ? {...r,model:'fixture-model',effort:'high'} : r); store.applyFrame({type:'session.inventory',sessions:rows}); })()`);
+  await chooseChat(s, fluidA);
+  const card = pane('chat');
+  fluidCheck(ctx,'copy and machine controls are present',await s.eval(`!!document.querySelector('${card} .next-chat-copy') && !!document.querySelector('${card} .next-chat-machine')`));
+  const measure = () => s.eval(`(() => {const h=document.querySelector('${card}'); const a=h.querySelector('.next-chat-title').getBoundingClientRect(), b=h.querySelector('.next-chat-model').getBoundingClientRect(), c=h.querySelector('.next-chat-copy').getBoundingClientRect(), m=h.querySelector('.next-chat-machine'); return {align:Math.abs(a.left-b.left),gap:c.left-a.right,markGap:a.left-m.getBoundingClientRect().right,mark:!!m&&!m.hidden&&m.getBoundingClientRect().width>0&&m.querySelectorAll('path,circle,line,ellipse').length>0,color:getComputedStyle(m).color, dim:(()=>{const x=document.createElement('i');x.style.color='var(--dim)';document.body.append(x);const y=getComputedStyle(x).color;x.remove();return y})()}})()`);
+  for (const theme of ['dark','light','cosmic']) {
+    await s.eval(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+    const m=await measure(); fluidCheck(ctx, `head alignment and machine colour ${theme}`, m.align<=.5 && m.gap>=0 && m.gap<=6 && Math.abs(m.markGap-8)<=.5 && m.mark && m.color===m.dim,m);
+  }
+  await s.send('Browser.grantPermissions', {origin:new URL(ctx.url).origin,permissions:['clipboardReadWrite','clipboardSanitizedWrite']});
+  await s.click(`${card} .next-chat-copy`);
+  fluidCheck(ctx,'copy writes the open agent ID', await s.eval(`navigator.clipboard.readText()`) === fluidA);
+  await s.waitFor(`document.querySelector('${card} .next-chat-copy')?.getAttribute('aria-label') === 'Copy agent ID'`,{timeoutMs:ctx.timeoutMs});
+  const iconBounds = await s.eval(`(() => { const p=document.querySelector('${card} [aria-label="Delete"] path'); const b=p.getBBox(); return b.x-.8>=0 && b.y-.8>=0 && b.x+b.width+.8<=24 && b.y+b.height+.8<=24; })()`);
+  fluidCheck(ctx,'delete drawing remains inside its viewbox',iconBounds);
+  const contained = await s.eval(`(() => {const b=document.querySelector('${card} [aria-label="Delete"]'),a=b.getBoundingClientRect(),r=b.querySelector('svg').getBoundingClientRect();return r.left>=a.left && r.right<=a.right && r.top>=a.top && r.bottom<=a.bottom})()`);
+  fluidCheck(ctx,'delete picture fits its head button',contained);
+  await railClick(s,'Chats');
+  const rowBounds = await s.eval(`(() => {const b=document.querySelector('.popover .next-chat-delete');b.focus();const a=b.getBoundingClientRect(),r=b.querySelector('svg').getBoundingClientRect(),p=b.querySelector('path').getBBox();return {inside:r.left>=a.left&&r.right<=a.right&&r.top>=a.top&&r.bottom<=a.bottom,path:p.x-.8>=0&&p.y-.8>=0&&p.x+p.width+.8<=24&&p.y+p.height+.8<=24}})()`);
+  fluidCheck(ctx,'list delete picture and path fit',rowBounds.inside && rowBounds.path,rowBounds); await railClick(s,'Chats');
+  await s.eval(`(() => {const store=window.PentacleChatStore;const rows=store.getState().sessions.map(r=>r.stream_id===${JSON.stringify(fluidA)}?{...r,display_name:'A deliberately very long chat title '.repeat(8)}:r);store.applyFrame({type:'session.inventory',sessions:rows});})()`);
+  for (const width of [1440,760,440]) {
+    await s.send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
+    const m=await measure();
+    const clear=await s.eval(`(() => {const h=document.querySelector('${card}'), c=h.querySelector('.next-chat-copy').getBoundingClientRect(), buttons=[...h.querySelectorAll('.card-head > button:not([hidden])')].map(x=>x.getBoundingClientRect()).filter(b=>b.width>0);return c.width>0 && buttons.every(b=>c.right<=b.left+.5)})()`);
+    fluidCheck(ctx,`long title leaves copy visible and clear ${width}`,m.align<=.5 && m.mark && clear,m);
+  }
+});
+
+module.exports.assistantFull = isolated(async ctx => {
+  const {session:s}=ctx; await fluidVisit(ctx);
+  fluidCheck(ctx,'Assistant alone has no full screen action',await s.eval("document.querySelector('.assistant-head button').hidden"));
+  await railClick(s,'Lanes');
+  fluidCheck(ctx,'Assistant beside lanes alone has no full screen action',await s.eval("document.querySelector('.assistant-head button').hidden"));
+  await railClick(s,'Lanes'); await chooseChat(s,fluidA);
+  const centers=()=>s.eval(`(() => {const a=document.querySelector('.assistant-head button').getBoundingClientRect(),b=document.querySelector('${pane('chat')} [aria-label="Full screen"]').getBoundingClientRect();return Math.abs((a.top+a.bottom-b.top-b.bottom)/2)})()`);
+  let delta=await centers(); fluidCheck(ctx,'Assistant and chat buttons align with left rail',delta<=.5,{delta});
+  await railClick(s,'Settings'); await s.click('.sidebar-choice[aria-label=Top]');
+  delta=await centers(); fluidCheck(ctx,'Assistant and chat buttons align with top rail',delta<=.5,{delta});
+  await railClick(s,'Settings'); await s.click('.sidebar-choice[aria-label=Left]');
+  const head=await bounds(s,'.assistant-head');
+  await dragFluid(s,[head.left+60,head.top+35],[head.left+60,head.top+5]);
+  fluidCheck(ctx,'Assistant header carried to the top enters full screen',(await fluidRead(s)).keys.join()==='assistant');
+  await s.click('.assistant-head [aria-label="Leave full screen"]');
+  await s.click('.assistant-head [aria-label="Full screen"]');
+  let state=await fluidRead(s); fluidCheck(ctx,'Assistant fills stage',state.keys.join()==='assistant'&&state.sizes.assistant>1300,state);
+  await s.click('.assistant-head [aria-label="Leave full screen"]');
+  fluidCheck(ctx,'Assistant restores chat',(await fluidRead(s)).keys.includes('chat'));
+  await s.click('.assistant-head [aria-label="Full screen"]'); await esc(s);
+  fluidCheck(ctx,'Escape leaves Assistant full screen',(await fluidRead(s)).keys.includes('chat'));
+  await s.click('.assistant-head [aria-label="Full screen"]'); await s.click('.rail .brand');
+  fluidCheck(ctx,'mark sends full screen Assistant aside',(await fluidRead(s)).keys.join()==='chat');
+  await fluidVisit(ctx); await chooseChat(s,fluidA); await chooseChat(s,fluidB); await s.click('.rail .brand');
+  const overlay=await s.eval(`(() => {const a=document.querySelector('.assistant-head button'),b=document.querySelector('${pane('chat')} [aria-label="Full screen"]'),x=a.getBoundingClientRect(),y=b.getBoundingClientRect();return {label:a.getAttribute('aria-label'),delta:Math.abs((x.top+x.bottom-y.top-y.bottom)/2),svg:a.innerHTML}})()`);
+  fluidCheck(ctx,'overlay has aligned page action',overlay.label==='Put Assistant Fixture on the page'&&overlay.delta<=.5&&overlay.svg.includes('fill-opacity=".34"'),overlay);
+  await s.click('.assistant-head [aria-label="Put Assistant Fixture on the page"]');
+  fluidCheck(ctx,'page action seats Assistant',(await fluidRead(s)).keys.includes('assistant'));
+  await s.send('Emulation.setDeviceMetricsOverride',{width:440,height:900,deviceScaleFactor:1,mobile:false});
+  fluidCheck(ctx,'phone hides Assistant full screen button',await s.eval("getComputedStyle(document.querySelector('.assistant-head')).display==='none'"));
+});
+
+module.exports.assistantCarry = isolated(async ctx => {
+  const {session:s}=ctx; await fluidVisit(ctx); await chooseChat(s,fluidA); await chooseChat(s,fluidB); await noMotion(s);
+  try {
+  const brand=await bounds(s,'.rail .brand'), stage=await bounds(s,'.stage');
+  const from=[brand.left+brand.width/2,brand.top+brand.height/2], right=[stage.left+stage.width*.75,stage.top+stage.height*.5];
+  await mouse(s,'mousePressed',...from); await mouse(s,'mouseMoved',from[0]+3,from[1]+3); await mouse(s,'mouseReleased',from[0]+3,from[1]+3);
+  fluidCheck(ctx,'movement below threshold remains a normal switch',(await fluidRead(s)).overlay);
+  await s.click('.rail .brand');
+  await mouse(s,'mousePressed',...from); await mouse(s,'mouseMoved',from[0]+4,from[1]+3);
+  fluidCheck(ctx,'seven pixels starts a carry',await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')"));
+  await esc(s); await mouse(s,'mouseReleased',from[0]+4,from[1]+3);
+  await s.eval(`(() => {const store=window.PentacleChatStore; const rows=store.getState().sessions.map(r=>r.session_kind==='assistant_composite'?{...r,last_kind:'assistant',last_text:'Synthetic unread carry marker'}:r);store.applyFrame({type:'session.inventory',sessions:rows});})()`);
+  await s.waitFor("document.querySelector('.rail .brand').classList.contains('assistant-unread')",{timeoutMs:ctx.timeoutMs});
+  await mouse(s,'mousePressed',...from); await mouse(s,'mouseMoved',...right);
+  fluidCheck(ctx,'carry shows tag and right drop zone',await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])') && document.querySelector('.fluid-zone:not([hidden])')?.dataset.type==='right'"));
+  await mouse(s,'mouseReleased',...right);
+  const after=await fluidRead(s); fluidCheck(ctx,'Assistant takes the right half',after.keys.at(-1)==='assistant' && after.keys.length===2 && after.lastFocus==='assistant' && Math.abs(after.sizes.assistant-(stage.width-12)/2)<1 && Object.values(after.streams).includes(fluidA),after);
+  fluidCheck(ctx,'Assistant unread mark clears on carry',await s.eval("!document.querySelector('.rail .brand').classList.contains('assistant-unread')"));
+  await railClick(s,'Chats');
+  const listed=await s.eval(`!!document.querySelector('.popover [data-stream-id="${fluidB}"]')`);
+  fluidCheck(ctx,'displaced chat remains in Chats',listed);
+  await railClick(s,'Chats');
+  await fluidVisit(ctx); await chooseChat(s,fluidA); await chooseChat(s,fluidB);
+  let mark=await bounds(s,'.rail .brand'), box=await bounds(s,'.stage');
+  let origin=[mark.left+mark.width/2,mark.top+mark.height/2];
+  const left=[box.left+box.width*.25,box.top+box.height*.5];
+  const rightRelease=[box.left+box.width*.75,box.top+box.height*.5];
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',...left);
+  fluidCheck(ctx,'left half is marked during carry',(await fluidRead(s)).zone==='left');
+  await mouse(s,'mouseReleased',...rightRelease);
+  fluidCheck(ctx,'release position chooses right half',(await fluidRead(s)).keys.at(-1)==='assistant');
+  await fluidVisit(ctx); await chooseChat(s,fluidA); await chooseChat(s,fluidB);
+  mark=await bounds(s,'.rail .brand'); box=await bounds(s,'.stage'); origin=[mark.left+mark.width/2,mark.top+mark.height/2];
+  await dragFluid(s,origin,[box.left+box.width*.25,box.top+box.height/2]);
+  const leftPlaced=await fluidRead(s);
+  fluidCheck(ctx,'left drop keeps the right chat and gives Assistant the left half',leftPlaced.keys[0]==='assistant'&&Object.values(leftPlaced.streams).includes(fluidB)&&Math.abs(leftPlaced.sizes.assistant-(box.width-12)/2)<1,leftPlaced);
+  await fluidVisit(ctx); await chooseChat(s,fluidA); await chooseChat(s,fluidB);
+  mark=await bounds(s,'.rail .brand'); box=await bounds(s,'.stage'); origin=[mark.left+mark.width/2,mark.top+mark.height/2];
+  const before=await fluidRead(s);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+box.width*.4,box.top+200); await esc(s); await mouse(s,'mouseReleased',box.left+box.width*.4,box.top+200);
+  let cancelled=await fluidRead(s);
+  fluidCheck(ctx,'Escape cancels carry and its release',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.right+10,box.bottom-20); await mouse(s,'mouseReleased',box.right+10,box.bottom-20);
+  cancelled=await fluidRead(s);
+  fluidCheck(ctx,'release outside stage cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200); await mouse(s,'mouseReleased',...origin);
+  cancelled=await fluidRead(s);fluidCheck(ctx,'release over rail cancels without switching',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200); await mouse(s,'mouseReleased',box.left+150,box.bottom+10);
+  cancelled=await fluidRead(s);fluidCheck(ctx,'release below stage cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin,'right'); await mouse(s,'mouseMoved',box.left+150,box.top+200,'right'); await mouse(s,'mouseReleased',box.left+150,box.top+200,'right');
+  fluidCheck(ctx,'secondary press never carries',!(await fluidRead(s)).zone && !(await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')")));
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200);
+  await s.eval("document.querySelector('.rail .brand').dispatchEvent(new PointerEvent('pointercancel',{pointerId:1,bubbles:true}))");
+  await mouse(s,'mouseReleased',box.left+150,box.top+200);
+  cancelled=await fluidRead(s); fluidCheck(ctx,'pointer cancellation removes carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200);
+  await s.eval("document.querySelector('.rail .brand').releasePointerCapture(1)");
+  await s.waitFor("!document.querySelector('.fluid-zone:not([hidden])')",{timeoutMs:ctx.timeoutMs});
+  await mouse(s,'mouseReleased',box.left+150,box.top+200);
+  cancelled=await fluidRead(s); fluidCheck(ctx,'lost capture cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+150,box.top+200);
+  await s.send('Emulation.setDeviceMetricsOverride',{width:1300,height:900,deviceScaleFactor:1,mobile:false});
+  await s.waitFor('window.innerWidth===1300',{timeoutMs:ctx.timeoutMs});
+  await mouse(s,'mouseReleased',box.left+150,box.top+200);
+  cancelled=await fluidRead(s); fluidCheck(ctx,'resize cancels carry',cancelled.keys.join()===before.keys.join()&&!cancelled.zone&&!cancelled.overlay,cancelled);
+  await s.send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+  await s.eval(`(() => {const b=document.querySelector('.rail .brand');b.dispatchEvent(new PointerEvent('pointerdown',{pointerId:7,pointerType:'touch',button:0,bubbles:true,clientX:80,clientY:80}));b.dispatchEvent(new PointerEvent('pointermove',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));b.dispatchEvent(new PointerEvent('pointerup',{pointerId:7,pointerType:'touch',bubbles:true,clientX:400,clientY:300}));})()`);
+  fluidCheck(ctx,'touch never carries',!(await fluidRead(s)).zone && !(await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')")));
+  await railClick(s,'Chats');
+  await mouse(s,'mousePressed',...origin); await mouse(s,'mouseMoved',box.left+160,box.top+200);
+  fluidCheck(ctx,'starting carry closes the open list',await s.eval("document.querySelector('.popover').hidden"));
+  await esc(s); await mouse(s,'mouseReleased',box.left+160,box.top+200);
+  fluidCheck(ctx,'the list stays closed after cancellation',await s.eval("document.querySelector('.popover').hidden"));
+  for (const target of ['chat','dash']) {
+    await fluidVisit(ctx); await chooseChat(s,fluidA); await useFluid(s,`${pane('chat')} .card-title`); await chooseMelody(s);
+    mark=await bounds(s,'.rail .brand'); box=await bounds(s,'.stage'); const selected=await bounds(s,pane(target));
+    origin=[mark.left+mark.width/2,mark.top+mark.height/2];
+    const dest=[selected.left+selected.width/2,box.top+box.height/2]; await dragFluid(s,origin,dest);
+    const placed=await fluidRead(s);
+    if (target==='chat') {
+      fluidCheck(ctx,'chat-side drop keeps the dashboard',placed.keys.includes('assistant')&&placed.keys.includes('dash'),placed);
+      await s.click('.melody-card [aria-label="Close dashboard"]');
+      fluidCheck(ctx,'linked chat returns when dashboard closes',(await fluidRead(s)).streams.chat===fluidA);
+    } else fluidCheck(ctx,'dashboard-side drop keeps chat and closes dashboard',placed.keys.includes('assistant')&&placed.keys.includes('chat')&&!placed.keys.includes('dash'),placed);
+  }
+  await fluidVisit(ctx); await chooseChat(s,fluidA); await s.click('.rail .brand');
+  await railClick(s,'Settings'); await s.click('.sidebar-choice[aria-label=Top]');
+  mark=await bounds(s,'.rail .brand'); box=await bounds(s,'.stage'); origin=[mark.left+mark.width/2,mark.top+mark.height/2];
+  await dragFluid(s,origin,[box.left+box.width*.75,box.top+box.height/2]);
+  fluidCheck(ctx,'rail mark carries from the top rail',(await fluidRead(s)).keys.at(-1)==='assistant');
+  await railClick(s,'Settings'); await s.click('.sidebar-choice[aria-label=Left]');
+  await fluidVisit(ctx,440); await chooseChat(s,fluidA);
+  mark=await bounds(s,'.rail .brand'); box=await bounds(s,'.stage'); origin=[mark.left+mark.width/2,mark.top+mark.height/2];
+  await dragFluid(s,origin,[box.left+box.width/2,box.top+box.height/2]);
+  fluidCheck(ctx,'phone rail mark does not carry',!(await fluidRead(s)).zone && !(await s.eval("!!document.querySelector('.assistant-carry-tag:not([hidden])')")));
+  } finally {
+    if (await s.eval("document.documentElement.dataset.rail === 'top'")) { await railClick(s,'Settings'); await s.click('.sidebar-choice[aria-label=Left]'); }
+    await noMotion(s,false);
+  }
+});
+
+module.exports.headOneMachine = isolated(async ctx => {
+  if (!ctx.configureSingleHost) throw new Error('single-host scratch profile required');
+  await ctx.configureSingleHost();
+  await fluidVisit(ctx);
+  await railClick(ctx.session, 'Chats');
+  await ctx.session.waitFor(`!!document.querySelector('.popover [data-stream-id="${fluidB}"]')`, { timeoutMs: ctx.timeoutMs });
+  if (!await ctx.session.click(`.popover [data-stream-id="${fluidB}"]`)) throw new Error('single-host fixture chat is missing');
+  await ctx.session.waitFor("!!document.querySelector('.chat-card:not([hidden]) .card-head')", { timeoutMs: ctx.timeoutMs });
+  const one = await ctx.session.eval("(() => {const h=document.querySelector('.chat-card:not([hidden]) .card-head'),m=h.querySelector('.next-chat-machine'),t=h.querySelector('.next-chat-title');return {hidden:m.hidden,left:t.getBoundingClientRect().left-h.getBoundingClientRect().left}})()");
+  fluidCheck(ctx,'one known machine has no mark and title begins at the mark position',one.hidden && Math.abs(one.left-18)<.5,one);
 });

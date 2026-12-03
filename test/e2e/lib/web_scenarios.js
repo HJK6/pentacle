@@ -678,6 +678,10 @@ const SCENARIOS = [
   ['next-chats-phone', require('./next_chat_tools_scenarios').phone],
   ['next-fluid-rail', require('./next_scenarios').fluidRail],
   ['next-fluid-assistant-switch', require('./next_scenarios').fluidBartSwitch],
+  ['next-head-copy-machine', require('./next_scenarios').headCopyMachine],
+  ['next-assistant-full', require('./next_scenarios').assistantFull],
+  ['next-assistant-carry', require('./next_scenarios').assistantCarry],
+  ['next-chat-history-window', require('./next_scenarios').chatHistoryWindow],
   ['next-fluid-two-chats', require('./next_scenarios').fluidTwoChats],
   ['next-fluid-move', require('./next_scenarios').fluidMove],
   ['next-fluid-sides', require('./next_scenarios').fluidSides],
@@ -700,6 +704,8 @@ const SCENARIOS = [
   ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],
   ['next-questions-list', require('./next_lanes_scenarios').nextQuestionsList],
   ['next-question-answer', require('./next_lanes_scenarios').nextQuestionAnswer],
+  ['next-question-skip', require('./next_lanes_scenarios').nextQuestionSkip],
+  ['next-question-note', require('./next_lanes_scenarios').nextQuestionNote],
   ['next-question-uncertain', require('./next_lanes_scenarios').nextQuestionUncertain],
   ['next-lane-links', require('./next_lanes_e6_scenario').nextLaneLinks],
   ['next-lanes-phone', require('./next_lanes_phone_scenario').nextLanesPhone],
@@ -715,6 +721,7 @@ const SCENARIOS = [
   // daemon) down, so it must not disturb the deterministic scenarios above.
   ['reliability-viewport-fixture', require('./reliability_fixtures').viewportReliability],
   ['reliability-capture-fixture', require('./reliability_fixtures').captureReliability],
+  ['next-head-one-machine', require('./next_scenarios').headOneMachine],
   ['host-restart-restores-input', hostRestartRestoresInput],
 ];
 
