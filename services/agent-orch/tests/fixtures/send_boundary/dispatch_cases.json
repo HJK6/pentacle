@@ -1390,6 +1390,18 @@
     "not_applicable": null
   },
   {
+    "command": "prompt snooze",
+    "argv": [
+      "prompt",
+      "snooze",
+      "fixture",
+      "--clear"
+    ],
+    "handler": "agent_orch.cli.prompt_snooze",
+    "network_entry": "prompt_snooze_once",
+    "not_applicable": null
+  },
+  {
     "command": "prompt list",
     "argv": [
       "prompt",

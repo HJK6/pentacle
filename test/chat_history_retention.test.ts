@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ChatStoreController } from '../renderer/src/chat_store_controller';
+import { initialPentacleStreamState } from '../pentacle-chat-core/src/services/pentacleStreamReducer';
+import { mutatePentacleEventBuckets } from '../pentacle-chat-core/src/services/pentacleEventBuckets';
+import { dedupeRecentEventsByStream } from '../pentacle-chat-core/src/services/pentacleEventUtils';
 
 const target = 'fixture:chat';
 const noise = 'fixture:pressure';
@@ -87,4 +90,26 @@ test('detaching a paged chat releases its expansion', () => {
   assert.deepEqual(store.getState().historyExpandedStreamIds, [target]);
   store.setFocusedChatStreams([noise]);
   assert.deepEqual(store.getState().historyExpandedStreamIds, []);
+});
+
+test('backfilled events evict chronological oldest while preserving protected events and survivor order', () => {
+  const events = [{ ...row(target, 30, 'USER', 'newer'), timestamp: '2026-01-01T00:00:00Z' },
+    { ...row(target, 10, 'USER', 'oldest'), timestamp: '2026-12-01T00:00:00Z' }, row(target, 20, 'USER', 'older'),
+    { ...row(target, 5, 'USER', 'pending'), client_origin: true, optimistic_id: 'pending' }];
+  const retention = { perStreamMaxEvents: 4 };
+  let state = mutatePentacleEventBuckets(initialPentacleStreamState, { type: 'append', events }, retention);
+  state = mutatePentacleEventBuckets(state, { type: 'append', events: [row(target, 40, 'ASSIST_TEXT', 'arrival')] }, retention);
+  assert.deepEqual(state.eventBucketsByStream?.[target]?.events.map(event => event.text), ['newer', 'older', 'pending', 'arrival']);
+  assert.deepEqual(dedupeRecentEventsByStream([...events, row(target, 40, 'ASSIST_TEXT', 'arrival')], 4).map(event => event.text),
+    ['newer', 'older', 'pending', 'arrival'], 'fetched merge applies the same cap');
+
+  const tied = [row(target, 30, 'USER', 'later'), row(target, Number.NaN, 'USER', 'missing'),
+    row(target, 10, 'USER', 'first tie'), row(target, 10, 'USER', 'second tie'),
+    { ...row(target, 1, 'USER', 'protected'), client_origin: true, optimistic_id: 'protected' }];
+  state = mutatePentacleEventBuckets(initialPentacleStreamState, { type: 'append', events: tied }, { perStreamMaxEvents: 3 });
+  assert.deepEqual(state.eventBucketsByStream?.[target]?.events.map(event => event.text), ['later', 'second tie', 'protected']);
+
+  const protectedOnly = [1, 2, 3].map(seq => ({ ...row(target, seq, 'USER', `pending ${seq}`), client_origin: true, optimistic_id: `pending-${seq}` }));
+  state = mutatePentacleEventBuckets(initialPentacleStreamState, { type: 'append', events: protectedOnly }, { perStreamMaxEvents: 2 });
+  assert.deepEqual(state.eventBucketsByStream?.[target]?.events.map(event => event.text), ['pending 2', 'pending 3']);
 });

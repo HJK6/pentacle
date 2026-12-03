@@ -42,6 +42,7 @@ import json
 import math
 import numbers
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -63,6 +64,7 @@ DEFAULT_RESURFACE_SECONDS = 24 * 60 * 60
 DEFAULT_FIRING_HISTORY_LIMIT = 50
 DEFAULT_NOTIFICATION_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_CRITICAL_NOTIFICATION_TTL_SECONDS = 30 * 24 * 60 * 60
+_SNOOZE_UTC_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)", re.ASCII)
 
 
 # Notification lifecycle states.
@@ -169,6 +171,7 @@ AGENT_QUESTION_COLUMNS = (
     "state",
     "envelope",
     "answer",
+    "snoozed_until",
 )
 
 # D3 (daemon_updates_2026_09): the one-time bounce-A open-question clear stamps
@@ -514,6 +517,8 @@ def _resurface_due(last_resurfaced_at: str | None, ts: str) -> bool:
 
 def _question_row_to_dict(row: sqlite3.Row) -> dict:
     record = dict(row)
+    if record["state"] != QUESTION_STATE_OPEN:
+        record["snoozed_until"] = None
     raw_envelope = record.get("envelope")
     if raw_envelope is None or raw_envelope == "":
         record["envelope"] = {}
@@ -878,7 +883,8 @@ class NotificationStore(ErrorNotificationMixin):
                     state TEXT NOT NULL,
                     envelope TEXT NOT NULL,
                     answer TEXT,
-                    producer_session_generation TEXT
+                    producer_session_generation TEXT,
+                    snoozed_until TEXT
                 )
                 """
             )
@@ -896,6 +902,8 @@ class NotificationStore(ErrorNotificationMixin):
                     "ALTER TABLE agent_questions "
                     "ADD COLUMN producer_session_generation TEXT"
                 )
+            if "snoozed_until" not in question_columns:
+                self._conn.execute("ALTER TABLE agent_questions ADD COLUMN snoozed_until TEXT")
             # One-shot markers (D3 bounce-A clear): a marker row means the
             # associated one-time write already committed and must never repeat.
             self._conn.execute(
@@ -1364,6 +1372,58 @@ class NotificationStore(ErrorNotificationMixin):
                 if isinstance(context, dict) and context.get("schema") == "HandoffModelChangeApprovalV1":
                     question["dedup_key"] = None
             return question
+
+    def snooze_agent_question(self, question_id: str, until: str | None) -> tuple[dict, bool]:
+        """Set a return time and permanently clear the linked notification's TTL."""
+        with self._lock:
+            self._require_open()
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                question = self._get_agent_question_locked(question_id)
+                if question is None:
+                    raise NotificationNotFound(question_id)
+                if question["state"] != QUESTION_STATE_OPEN:
+                    raise NotificationTerminalState(question["state"])
+                if until is None and question["snoozed_until"] is None:
+                    return question, False
+                if until is not None:
+                    try:
+                        if not _SNOOZE_UTC_TIMESTAMP.fullmatch(until):
+                            raise ValueError
+                        parsed = datetime.fromisoformat(until)
+                        if parsed <= _parse_iso(_iso_now()):
+                            raise ValueError
+                    except (TypeError, ValueError) as exc:
+                        raise InvalidNotification("until must be a future UTC timestamp or null") from exc
+                    until = _iso_z(parsed)
+                    self._conn.execute(
+                        "UPDATE notifications SET ttl_seconds=NULL, expires_at=NULL WHERE notification_id=?",
+                        (question["notification_id"],),
+                    )
+                self._conn.execute(
+                    "UPDATE agent_questions SET snoozed_until=? WHERE question_id=?",
+                    (until, question_id),
+                )
+                question["snoozed_until"] = until
+                return question, True
+
+    def return_due_snoozed_questions(self) -> list[str]:
+        """Clear each due open question once and return its notification ID."""
+        now = _parse_iso(_iso_now())
+        with self._lock:
+            self._require_open()
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rows = self._conn.execute(
+                    "SELECT question_id, notification_id, snoozed_until FROM agent_questions "
+                    "WHERE state=? AND snoozed_until IS NOT NULL", (QUESTION_STATE_OPEN,),
+                )
+                due = [row for row in rows if _parse_iso(row["snoozed_until"]) <= now]
+                self._conn.executemany(
+                    "UPDATE agent_questions SET snoozed_until=NULL WHERE question_id=?",
+                    [(row["question_id"],) for row in due],
+                )
+                return [row["notification_id"] for row in due]
 
     def stamp_agent_question_answer_operator_auth(
         self, question_id: str, operator_auth: dict[str, Any]

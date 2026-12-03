@@ -2,9 +2,9 @@
 
 const { durableQuestionNotificationId, durableQuestionOptionBModel } = require('../durable_question_model');
 const { filterSidebarSessions } = require('../sidebar_filter');
+const { QUESTION_SKIP_TEXT } = require('../../pentacle-chat-core/src/services/questionAnswerFormat.ts');
 const { futureQuestionSnooze } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
 const { createQuestionLater } = require('./question_later');
-
 
 const RECEIPT_MS = 2600;
 const ANSWERED_STATES = new Set(['answered', 'consumed']);
@@ -260,22 +260,28 @@ function recordAnswer(record) {
   return record?.answer || record?.envelope?.answer || record?.question?.answer || null;
 }
 
+function isStoredSkip(record) {
+  const answer = recordAnswer(record);
+  if (!answer || typeof answer !== 'object') return false;
+  const words = answer.text ?? answer.custom_text;
+  return words === QUESTION_SKIP_TEXT && !(Array.isArray(answer.selections) && answer.selections.length) && answer.choice == null && answer.value == null;
+}
+
 function storedAnswerText(record, questionModel) {
   const answer = recordAnswer(record);
   if (!answer || typeof answer !== 'object') return '';
-  if (typeof answer.text === 'string') return answer.text;
-  if (typeof answer.custom_text === 'string') return answer.custom_text;
+  const words = typeof answer.text === 'string' ? answer.text : (typeof answer.custom_text === 'string' ? answer.custom_text : '');
   const envelope = record?.envelope || record?.question?.envelope || {};
   let values = Array.isArray(answer.selections) ? answer.selections : [];
   if (!values.length && typeof answer.value?.answer === 'string') values = [answer.value.answer];
   if (!values.length && typeof answer.value === 'string') values = [answer.value];
-  if (!values.length) return '';
+  if (!values.length) return isStoredSkip(record) ? 'Skipped' : words;
   const options = Array.isArray(envelope.options) ? envelope.options : (questionModel?.options || []);
   const labels = values.map((value) => {
     const option = options.find((candidate) => String(candidate?.value) === String(value));
     return text(option?.label) || String(value);
   });
-  return labels.join(', ');
+  return [labels.join(', '), words].filter(Boolean).join('\n');
 }
 
 function answerTimestamp(record) {
@@ -363,7 +369,7 @@ function createQuestions(options = {}) {
   function setFormState(form, item) {
     const current = stateFor(item.id);
     const draft = current.draft;
-    const selected = draft.mode === 'pick' ? new Set(draft.values.map(String)) : new Set();
+    const selected = new Set(draft.values.map(String));
     for (const button of form.querySelectorAll('[data-option-index]')) {
       const index = Number(button.dataset.optionIndex);
       const option = item.model.options?.find((candidate) => Number(candidate.index) === index);
@@ -374,8 +380,10 @@ function createQuestions(options = {}) {
     const own = form.querySelector(':scope > .next-question-own');
     if (own) {
       if (own.value !== draft.text) own.value = draft.text;
-      own.classList.toggle('is-active', draft.mode === 'text' && !!draft.text.trim());
-      own.classList.toggle('is-dimmed', draft.mode === 'pick' && !!draft.text.trim());
+      own.classList.toggle('is-active', !!draft.text.trim());
+      own.classList.remove('is-dimmed');
+      own.placeholder = draft.values.length ? 'Add a note' : 'Or write your own answer';
+      own.setAttribute('aria-label', draft.values.length ? 'Add a note' : 'Your own answer');
     }
     const send = form.querySelector('.next-question-send');
     const blocked = ['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'].includes(current.phase);
@@ -553,7 +561,7 @@ function createQuestions(options = {}) {
             if (values.has(value)) values.delete(value); else values.add(value);
             draft.values = [...values];
             draft.mode = draft.values.length ? 'pick' : null;
-          } else if (draft.mode === 'pick' && draft.values.length === 1 && String(draft.values[0]) === value) {
+          } else if (draft.values.length === 1 && String(draft.values[0]) === value) {
             draft.values = [];
             draft.mode = null;
           } else {
@@ -576,13 +584,7 @@ function createQuestions(options = {}) {
       own.addEventListener('input', () => {
         const draft = stateFor(item.id).draft;
         draft.text = own.value;
-        if (draft.text.trim()) draft.mode = 'text';
-        else if (draft.mode === 'text') draft.mode = null;
         syncForms(item.id);
-      });
-      own.addEventListener('focus', () => {
-        const draft = stateFor(item.id).draft;
-        if (draft.text.trim()) { draft.mode = 'text'; syncForms(item.id); }
       });
       own.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
@@ -594,6 +596,12 @@ function createQuestions(options = {}) {
 
     const actions = doc.createElement('div');
     actions.className = 'next-question-actions';
+    if (model.free_text === true) {
+      const skip = doc.createElement('button');
+      skip.type = 'button'; skip.className = 'next-question-skip'; skip.textContent = 'Skip';
+      skip.addEventListener('click', () => { void send(item, true); });
+      actions.appendChild(skip);
+    }
     const sendButton = doc.createElement('button');
     sendButton.type = 'button';
     sendButton.className = 'next-question-send';
@@ -608,31 +616,24 @@ function createQuestions(options = {}) {
   }
 
   function hasAnswer(model, draft) {
-    if (draft.mode === 'text') return !!draft.text.trim() && model.free_text === true;
-    if (draft.mode === 'pick') return draft.values.length > 0;
-    return false;
+    return draft.values.length > 0 || (model.free_text === true && !!draft.text.trim());
   }
 
   function answerPayload(item) {
     const draft = stateFor(item.id).draft;
-    if (draft.mode === 'text' && draft.text.trim()) {
-      return item.model.response_mode === 'free_text'
-        ? { text: draft.text.trim(), submit: true }
-        : { custom_text: draft.text.trim(), submit: true };
-    }
-    if (draft.mode === 'pick' && draft.values.length) return { selections: draft.values.map(String), submit: true };
+    const words = item.model.free_text === true ? draft.text.trim() : '';
+    if (draft.values.length) return { selections: draft.values.map(String), ...(words ? { custom_text: words } : {}), submit: true };
+    if (words) return item.model.response_mode === 'free_text' ? { text: words, submit: true } : { custom_text: words, submit: true };
     return null;
   }
 
   function answerLabel(item) {
     const draft = stateFor(item.id).draft;
-    if (draft.mode === 'text') return draft.text.trim();
-    if (draft.mode !== 'pick') return '';
     const labels = draft.values.map((value) => {
       const option = item.model.options?.find((candidate) => String(candidate.value) === String(value));
       return text(option?.label) || String(value);
     });
-    return labels.join(', ');
+    return [labels.join(', '), draft.text.trim()].filter(Boolean).join('\n');
   }
 
   function readArgs(item) {
@@ -655,10 +656,14 @@ function createQuestions(options = {}) {
     saidBySpec.set(specId, value);
   }
 
-  function markSent(item, answerText, record = null, promptConfirmed = false) {
+  function markSent(item, answerText, record = null, promptConfirmed = false, skipped = false, hasNote = false) {
     const current = stateFor(item.id);
     current.phase = 'sent';
     current.receiptText = answerText || storedAnswerText(record, item.model) || '';
+    current.skipping = skipped || isStoredSkip(record);
+    if (current.skipping) current.draft = { mode: null, values: [], text: '' };
+    const stored = recordAnswer(record);
+    current.receiptHasNote = hasNote || !!(stored && (stored.selections?.length || stored.value?.answer || typeof stored.value === 'string') && (stored.custom_text || stored.text));
     current.notification = item.notification;
     current.receiptExpiresAt = Date.now() + (Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS);
     answeredIds.add(item.id);
@@ -730,10 +735,10 @@ function createQuestions(options = {}) {
     }
   }
 
-  async function send(item) {
+  async function send(item, skip = false) {
     const current = stateFor(item.id);
     if (['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'].includes(current.phase)) return;
-    if (!hasAnswer(item.model, current.draft)) return;
+    if (!skip && !hasAnswer(item.model, current.draft)) return;
     const notificationId = durableQuestionNotificationId(item.notification);
     if (!notificationId || typeof cc.notificationResolve !== 'function') {
       current.phase = 'not_sent';
@@ -741,16 +746,18 @@ function createQuestions(options = {}) {
       renderAll(); emit();
       return;
     }
-    const payload = answerPayload(item);
+    const payload = skip ? { [item.model.response_mode === 'free_text' ? 'text' : 'custom_text']: QUESTION_SKIP_TEXT, submit: true } : answerPayload(item);
     if (!payload) return;
-    const receiptText = answerLabel(item);
+    const receiptText = skip ? 'Skipped' : answerLabel(item);
+    const hasNote = !skip && current.draft.values.length > 0 && !!current.draft.text.trim();
+    current.skipping = skip;
     current.phase = 'sending';
     current.notification = item.notification;
     renderAll(); emit();
     try {
       const result = await cc.notificationResolve(notificationId, questionActionKind(item.notification), payload);
       if (!result || result.ok === false) throw new Error(result?.error || 'Question answer failed.');
-      markSent(item, receiptText, result.question || result.notification?.question || null);
+      markSent(item, receiptText, result.question || result.notification?.question || null, false, skip, hasNote);
     } catch (_) {
       await reconcileAfterUncertain(item);
     }
@@ -854,8 +861,13 @@ function createQuestions(options = {}) {
     const current = stateFor(item.id);
     if (current.phase === 'sent' && current.receiptExpiresAt > Date.now()) {
       const sent = element('div', 'next-question-sent', parent);
-      element('span', 'next-question-sent-label', sent, 'Answer sent');
-      element('span', 'next-question-sent-answer', sent, current.receiptText);
+      if (current.skipping) { if (!inCard) element('span', 'next-question-skipped-label', sent, 'Skipped'); }
+      else {
+        element('span', 'next-question-sent-label', sent, 'Answer sent');
+        const [label, ...note] = current.receiptHasNote ? current.receiptText.split('\n') : [current.receiptText];
+        const answer = element('span', 'next-question-sent-answer', sent, label);
+        if (note.length) element('span', 'next-question-sent-note', answer, note.join('\n'));
+      }
       return true;
     }
     if (current.phase === 'not_sent') element('div', 'next-question-not-sent', parent, 'Not sent');
@@ -867,7 +879,7 @@ function createQuestions(options = {}) {
       check.addEventListener('click', () => { void reconcileAfterUncertain(item); });
     }
     if (current.phase === 'sending' || current.phase === 'checking') {
-      element('div', 'next-question-pending', parent, current.phase === 'checking' ? 'Checking answer status…' : 'Sending answer…');
+      element('div', 'next-question-pending', parent, current.phase === 'checking' ? 'Checking answer status…' : current.skipping ? 'Skipping…' : 'Sending answer…');
     }
     return current.phase === 'sent' || current.phase === 'answered' || current.phase === 'closed' || (inCard && ['sending', 'checking'].includes(current.phase));
   }
@@ -925,14 +937,16 @@ function createQuestions(options = {}) {
     if (!item) return;
     const current = stateFor(item.id);
     const card = element('article', 'next-question-card', parent);
-    card.classList.add(current.phase === 'sent' ? 'is-sent' : 'is-attention');
+    card.classList.add(current.phase === 'sent' ? (current.skipping ? 'is-skipped' : 'is-sent') : 'is-attention');
     card.dataset.testid = `next-question-card-${item.id}`;
     card.dataset.questionId = item.id;
     const header = element('header', 'next-question-card-header', card);
-    const mark = element('span', 'next-question-card-mark', header, current.phase === 'sent' ? '✓' : '?');
-    mark.setAttribute('aria-hidden', 'true');
+    if (!(current.phase === 'sent' && current.skipping)) {
+      const mark = element('span', 'next-question-card-mark', header, current.phase === 'sent' ? '✓' : '?');
+      mark.setAttribute('aria-hidden', 'true');
+    }
     const label = element('span', 'next-question-card-label', header,
-      current.phase === 'sent' ? 'Answer sent' : items.length > 1 ? `Question ${index + 1} of ${items.length}` : 'Needs your answer');
+      current.phase === 'sent' ? (current.skipping ? 'Skipped' : 'Answer sent') : items.length > 1 ? `Question ${index + 1} of ${items.length}` : 'Needs your answer');
     label.dataset.testid = 'next-question-card-label';
     if (items.length > 1 && current.phase !== 'sent' && !['sending', 'checking', 'check_failed'].includes(current.phase)) {
       const spacer = element('span', 'next-question-card-spacer', header);
@@ -944,7 +958,7 @@ function createQuestions(options = {}) {
       next.type = 'button'; next.setAttribute('aria-label', 'Next question'); next.dataset.testid = 'next-question-next';
       next.addEventListener('click', () => changePage(context, 1));
     }
-    renderAbout(card, item, context);
+    if (!(current.phase === 'sent' && current.skipping)) renderAbout(card, item, context);
     const receipt = renderReceipt(card, item, true);
     if (!receipt && !['closed', 'answered'].includes(current.phase)) mountForm(card, mount, item);
   }

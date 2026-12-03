@@ -2234,6 +2234,16 @@ async def prompt_cancel_once(
     )
 
 
+async def prompt_snooze_once(
+    config: Config, payload: dict[str, Any], *, timeout: float = 30.0
+) -> dict[str, Any]:
+    from_stream_id, payload = _attach_agent_identity(payload)
+    payload.setdefault("request_id", f"prompt-snooze-{uuid.uuid4()}")
+    return await _one_shot_rpc(
+        config, payload, prefix="prompt", timeout=timeout, from_stream_id=from_stream_id
+    )
+
+
 async def prompt_list_once(
     config: Config, payload: dict[str, Any], *, timeout: float = 30.0
 ) -> dict[str, Any]:

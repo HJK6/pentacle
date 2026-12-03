@@ -216,3 +216,92 @@ test('an empty page without positive completion still retries', async () => {
   assert.equal(s.history.status('a:1').message, 'Loading messages…');
   assert.equal(s.timers.length, 1);
 });
+
+test('automatic older reads use only remaining retention room and never expand the store', async () => {
+  const calls = [], expanded = [], events = Array.from({ length: 1190 }, (_, i) => ({ daemon_seq: 1000 + i }));
+  const store = { getState: () => ({ eventBucketsByStream: { a: { events } } }), setFocusedChatStreams() {},
+    setHistoryExpanded: id => expanded.push(id), selectSessionDetail: () => ({ transcriptItems: [{ id: 'held' }], remainingCount: 0 }) };
+  const history = createChatHistory({ store, cc: { requestStreamEvents: async args => { calls.push(args); return args.beforeDaemonSeq
+    ? { ok: true, received: 10, nextBeforeDaemonSeq: 990 } : { ok: true, received: 64, nextBeforeDaemonSeq: 1000 }; } }, onChange() {} });
+  history.setConnected(true); history.focus(['a']); await flush();
+  await history.loadOlderPage('a');
+  assert.deepEqual(calls[1], { streamId: 'a', beforeDaemonSeq: 1000, limit: 10 });
+  assert.deepEqual(expanded, []);
+});
+
+test('an evicted retained edge restores Earlier after a known history start', async () => {
+  const calls = [], events = [{ daemon_seq: 11 }, { daemon_seq: 14 }, { daemon_seq: 20 }];
+  const store = { getState: () => ({ eventBucketsByStream: { a: { events } } }), setFocusedChatStreams() {}, setHistoryExpanded() {},
+    selectSessionDetail: () => ({ transcriptItems: [{ id: 'held' }], remainingCount: 0 }) };
+  const history = createChatHistory({ store, cc: { requestStreamEvents: async args => { calls.push(args); return args.beforeDaemonSeq
+    ? { ok: true, received: 2, nextBeforeDaemonSeq: 11, exhausted: true } : { ok: true, received: 3, nextBeforeDaemonSeq: 11, exhausted: true }; } }, onChange() {} });
+  history.setConnected(true); history.focus(['a']); await flush();
+  assert.equal(history.hasOlder('a'), false);
+  events.shift();
+  assert.equal(history.hasOlder('a'), true);
+  await history.loadOlder('a', () => true);
+  assert.equal(calls[1].beforeDaemonSeq, 14);
+});
+
+test('a full retained stream makes automatic fill stop without consuming its older cursor', async () => {
+  const calls = [], expanded = [], events = Array.from({ length: 1200 }, (_, i) => ({ daemon_seq: 1000 + i }));
+  const store = { getState: () => ({ eventBucketsByStream: { a: { events } } }), setFocusedChatStreams() {},
+    setHistoryExpanded: id => expanded.push(id), selectSessionDetail: () => ({ transcriptItems: [], remainingCount: 0 }) };
+  const history = createChatHistory({ store, cc: { requestStreamEvents: async args => { calls.push(args); return args.beforeDaemonSeq
+    ? { ok: true, received: 20, nextBeforeDaemonSeq: 980, exhausted: true } : { ok: true, received: 64, nextBeforeDaemonSeq: 1000 }; } }, onChange() {}, logger: { warn() {}, info() {} } });
+  history.setConnected(true); history.focus(['a']); await flush();
+  assert.deepEqual(await history.loadOlderPage('a'), { ok: false, full: true });
+  assert.equal(calls.length, 1); assert.deepEqual(expanded, []); assert.equal(history.hasOlder('a'), true);
+  await history.loadOlder('a', () => true);
+  assert.equal(calls[1].beforeDaemonSeq, 1000); assert.deepEqual(expanded, ['a']);
+});
+
+test('a live eviction racing an automatic page uses the retained edge on the next manual read', async () => {
+  const calls = [], events = Array.from({ length: 1198 }, (_, i) => ({ daemon_seq: 1000 + i }));
+  const store = { getState: () => ({ eventBucketsByStream: { a: { events } } }), setFocusedChatStreams() {}, setHistoryExpanded() {},
+    selectSessionDetail: () => ({ transcriptItems: [{ id: 'held' }], remainingCount: 0 }) };
+  const history = createChatHistory({ store, cc: { requestStreamEvents: async args => {
+    calls.push(args);
+    if (!args.beforeDaemonSeq) return { ok: true, received: 64, nextBeforeDaemonSeq: 1000 };
+    if (calls.length === 2) { events.splice(0, 2); events.push({daemon_seq: 4000}, {daemon_seq: 4001}); return { ok: true, received: 2, nextBeforeDaemonSeq: 980 }; }
+    return { ok: true, received: 2, nextBeforeDaemonSeq: 1000 };
+  } }, onChange() {} });
+  history.setConnected(true); history.focus(['a']); await flush();
+  await history.loadOlderPage('a');
+  assert.equal(history.hasOlder('a'), true);
+  await history.loadOlder('a', () => true);
+  assert.equal(calls[2].beforeDaemonSeq, 1002);
+});
+
+test('automatic paging requests one filtered page and stops on failure without expanding', async () => {
+  const calls = [], expanded = [];
+  const store = { getState: () => ({ eventBucketsByStream: { a: { events: [{ daemon_seq: 100 }] } } }), setFocusedChatStreams() {},
+    setHistoryExpanded: id => expanded.push(id), selectSessionDetail: () => ({ transcriptItems: [], remainingCount: 0 }) };
+  const history = createChatHistory({ store, cc: { requestStreamEvents: async args => {
+    calls.push(args);
+    if (!args.beforeDaemonSeq) return { ok: true, received: 64, nextBeforeDaemonSeq: 100 };
+    if (calls.length === 2) return { ok: true, received: 64, nextBeforeDaemonSeq: 60 };
+    return { ok: false, error: 'offline' };
+  } }, onChange() {}, logger: { warn() {}, info() {} } });
+  history.setConnected(true); history.focus(['a']); await flush();
+  assert.equal(history.canFill('a'), true);
+  assert.deepEqual(await history.loadOlderPage('a'), { ok: true, before: 100, next: 60, received: 64 });
+  assert.equal(calls.length, 2, 'a filtered page does not trigger an uncontrolled second read');
+  assert.deepEqual(await history.loadOlderPage('a'), { ok: false });
+  assert.deepEqual(expanded, []);
+  history.setConnected(false); assert.equal(history.canFill('a'), false);
+});
+
+test('a pending automatic page cannot continue after the reader switches chats', async () => {
+  let release;
+  const calls=[], expanded=[];
+  const events=[{daemon_seq:100}];
+  const store={getState:()=>({eventBucketsByStream:{a:{events}}}),setFocusedChatStreams(){},setHistoryExpanded:id=>expanded.push(id),
+    selectSessionDetail:()=>({transcriptItems:[{id:'held'}],remainingCount:0})};
+  const history=createChatHistory({store,onChange(){},cc:{requestStreamEvents:async args=>{calls.push(args);return args.beforeDaemonSeq
+    ? new Promise(resolve=>{release=()=>resolve({ok:true,received:64,nextBeforeDaemonSeq:36});})
+    : {ok:true,received:64,nextBeforeDaemonSeq:100};}}});
+  history.setConnected(true); history.focus(['a']); await flush();
+  const pending=history.loadOlderPage('a'); await flush(); history.focus([]); release(); await pending;
+  assert.equal(calls.length,2); assert.deepEqual(expanded,[]); assert.equal(history.loadingOlder('a'),false);
+});

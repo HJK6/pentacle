@@ -91,27 +91,31 @@ function historyHasOlder(streamState, streamId) {
 async function requestOlderHistory(streamState, streamId, cc, logger = console, options = {}) {
   const id = String(streamId || '');
   const paging = streamState?.historyPaging?.[id];
-  if (!paging || paging.exhausted || paging.loading || !streamState.connected) return;
+  if (!paging || (paging.exhausted && !Number.isFinite(options.beforeDaemonSeq)) || paging.loading || !streamState.connected) return;
   const current = () => streamState.connected && streamState.historyPaging?.[id] === paging
     && (typeof options.stillWanted !== 'function' || options.stillWanted(id));
   paging.loading = true;
   options.onChange?.(id);
   options.expand?.(id);
   try {
-    while (!paging.exhausted) {
+    while (!paging.exhausted || Number.isFinite(options.beforeDaemonSeq)) {
+      const before = Number.isFinite(options.beforeDaemonSeq) ? options.beforeDaemonSeq : paging.cursor;
       const reply = await cc.requestStreamEvents({
-        streamId: id, beforeDaemonSeq: paging.cursor, limit: HISTORY_PAGE_EVENTS, ...generationOf(options),
+        streamId: id, beforeDaemonSeq: before, limit: Math.min(HISTORY_PAGE_EVENTS, options.limit || HISTORY_PAGE_EVENTS), ...generationOf(options),
       });
       if (!current()) return;
       if (!reply || reply.ok === false) {
         logger.warn?.('[ChatStream] older history failed:', id, reply?.error);
-        return;
+        return { ok: false };
       }
       paging.paged = true;
       const next = Number.isFinite(reply.nextBeforeDaemonSeq) ? reply.nextBeforeDaemonSeq : null;
-      // A short or empty page is the history start.
+      // Preserve the earliest known boundary even at the true start.
+      if (next !== null && (paging.cursor === null || next < paging.cursor)) paging.cursor = next;
       if (next === null || reply.exhausted) paging.exhausted = true;
-      else paging.cursor = next;
+      else if (!Number.isFinite(options.beforeDaemonSeq) || next <= paging.cursor) paging.exhausted = false;
+      if (options.singlePage) return { ok: true, before, next, received: reply.received || 0 };
+      options.beforeDaemonSeq = undefined;
       if (options.hasNewRows?.()) return;
     }
   } finally {
