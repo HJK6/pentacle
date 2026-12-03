@@ -69,6 +69,36 @@ class AdoptTmux:
         self.screen += f"\nECHO {text}"
 
 
+@pytest.mark.parametrize("screen,expected", [
+    ("> Auto mode: ready\nauto · Gemini 4 Hydrogen · low", "delivered"),
+    ("> Auto mode: ready\nauto · Gemini 4 Neon · low", "indeterminate"),
+    ("Sign in to Antigravity\nauto · Gemini 4 Hydrogen · low", "indeterminate"),
+])
+def test_agy_promptless_restart_uses_selected_model(monkeypatch, screen, expected):
+    monkeypatch.setattr(spawnctl_mod, "ADOPTION_BOOT_DEADLINE_S", 0)
+    async def run():
+        db = Store(":memory:"); db.start()
+        try:
+            pane = AdoptTmux(alive=True, pane_pid="123", screen=screen)
+            ctl = SpawnCtl(db, assemble_sessions(db, tmux=pane, local_host="hosta"), tmux=pane)
+            async def session(*args):
+                return {"provider": "gemini", "bootstrap_state": "starting", "effective_model": "gemini-4-hydrogen-low",
+                        "observer_binding": {"executable": "/configured/agy", "account_alias": "ours"},
+                        "session_generation": "generation", "pane_pid": "123"}
+            async def yes(*args, **kwargs): return True
+            async def nonce(*args): return True, "n"
+            monkeypatch.setattr(db, "fetch_session", session)
+            monkeypatch.setattr(db, "owns_spawn_intent", yes)
+            monkeypatch.setattr(ctl, "_tmux_nonce", nonce)
+            monkeypatch.setattr(ctl, "_current_spawn_pane_verified_alive", yes)
+            result = await ctl._settle_adoption("hosta", "seat", "", pane,
+                                                resume={"request_id": "r", "nonce": "n"})
+            assert result[0] == expected
+            assert not pane.pasted
+        finally: db.stop()
+    asyncio.run(run())
+
+
 class RegistrationFailureTmux(AdoptTmux):
     """A reserved pane whose session-row registration is forced to fail."""
 

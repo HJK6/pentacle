@@ -113,6 +113,8 @@ class LocalMachine:
     agent_orch_bin_dir: str | None = None
     gemini_bin: str = "gemini"
     gemini_account_email: str = ""
+    gemini_account_home: str = ""
+    gemini_account_uid: str = ""
     resolve_cwd_locally: bool = True
     cursor_agent_bin: str = "agent"
     cursor_repl: str = str(Path(__file__).with_name("cursor_repl.py"))
@@ -127,6 +129,8 @@ def local_machine(
     codex_bin: str | None = None,
     gemini_bin: str | None = None,
     gemini_account_email: str | None = None,
+    gemini_account_home: str | None = None,
+    gemini_account_uid: str | None = None,
     cursor_agent_bin: str | None = None,
     cursor_repl: str | None = None,
     cursor_version: str | None = None,
@@ -147,6 +151,8 @@ def local_machine(
         codex_bin=codex_bin or "codex",
         gemini_bin=gemini_bin or "gemini",
         gemini_account_email=gemini_account_email or "",
+        gemini_account_home=gemini_account_home or "",
+        gemini_account_uid=gemini_account_uid or "",
         cursor_agent_bin=cursor_agent_bin or "agent",
         cursor_repl=cursor_repl or str(Path(__file__).with_name("cursor_repl.py")),
         cursor_version=cursor_version or "2026.10.22-27dcf5f",
@@ -207,6 +213,8 @@ def machine_from_config(cfg: Any, *, provider: str = "claude") -> LocalMachine:
         codex_bin=cfg.codex_bin or "",
         gemini_bin=getattr(cfg, "gemini_bin", "") or "",
         gemini_account_email=getattr(cfg, "gemini_account_email", "") or "",
+        gemini_account_home=getattr(cfg, "gemini_account_home", "") or "",
+        gemini_account_uid=getattr(cfg, "gemini_account_uid", "") or "",
         projects_root=cfg.projects_root,
         agent_orch_bin_dir=(
             explicit_agent_orch
@@ -345,6 +353,8 @@ def local_machine_from_config(
         codex_bin=codex_bin or cfg.codex_bin or None,
         gemini_bin=gemini_bin or getattr(cfg, "gemini_bin", None) or None,
         gemini_account_email=getattr(cfg, "gemini_account_email", "") or None,
+        gemini_account_home=getattr(cfg, "gemini_account_home", "") or None,
+        gemini_account_uid=getattr(cfg, "gemini_account_uid", "") or None,
         cursor_agent_bin=cursor_agent_bin or getattr(cfg, "cursor_agent_bin", None),
         cursor_repl=cursor_repl or getattr(cfg, "cursor_repl", None),
         cursor_version=cursor_version or getattr(cfg, "cursor_version", None),
@@ -532,12 +542,11 @@ def _agy_command(machine: LocalMachine, tmux_session: str, token_file: str,
                  model: str, cwd: str | None) -> str:
     binary = machine.gemini_bin
     helper = str(Path(__file__).with_name("agy_identity.py"))
-    check = shlex.join([sys.executable, helper, binary, machine.gemini_account_email])
-    argv = shlex.join([binary, "--model", model, "--effort", "low"])
+    argv = shlex.join([sys.executable, helper, binary, machine.gemini_account_email,
+                       machine.gemini_account_home, machine.gemini_account_uid, model])
     return (f"cd {shlex.quote(cwd or machine.cwd)} && "
             + agent_orch_path_export(machine, provider_bin=binary)
-            + f"{check} && " + stream_env_assignments(machine, tmux_session, token_file)
-            + f" exec {argv}")
+            + stream_env_assignments(machine, tmux_session, token_file) + f" exec {argv}")
 
 
 def _codex_command(
@@ -787,6 +796,8 @@ def build_launch(
         if is_agy(machine):
             if (launch_model not in {"gemini-4-hydrogen-low", "gemini-4-neon-low"}
                     or launch_effort != "low" or not machine.gemini_account_email
+                    or not os.path.isabs(machine.gemini_account_home)
+                    or not machine.gemini_account_uid.isdecimal()
                     or resume_session_id is not None or initial_prompt_file):
                 raise ValueError("agy_launch_unsupported")
             return LaunchPlan(_agy_command(machine, tmux_session, stream_token_file,

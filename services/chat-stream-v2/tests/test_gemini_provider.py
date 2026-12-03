@@ -75,6 +75,8 @@ def test_agy_identity_and_tty_launch_fail_closed(tmp_path, monkeypatch):
 from pathlib import Path
 home=Path(os.environ['HOME'])
 args=sys.argv[1:]
+if any(key in os.environ for key in ('GEMINI_API_KEY','GOOGLE_API_KEY','AGY_ADC_AUTH')):
+ (home/'bad_env').write_text('alternate authentication leaked')
 if args == ['--version']:
  print('1.5.23')
 elif args == ['--log-file','/dev/stderr','models']:
@@ -87,7 +89,8 @@ else:
 ''')
     binary.chmod(0o700)
     machine = launch.local_machine("local", cwd=str(cwd), gemini_bin=str(binary),
-                                   gemini_account_email="expected@example.invalid")
+                                   gemini_account_email="expected@example.invalid",
+                                   gemini_account_home=str(home), gemini_account_uid=str(os.getuid()))
     (home / "identity").write_text("expected@example.invalid")
     plan = launch.build_launch(machine, provider="gemini", tmux_session="test",
                                launch_model="gemini-4-hydrogen-low", launch_effort="low")
@@ -97,7 +100,9 @@ else:
         assert _run(plan, home) != 0
         assert not (home / "invocation").exists()
     (home / "identity").write_text("expected@example.invalid")
-    assert _run(plan, home) == 0
+    assert _run(plan, home, extra_env={"GEMINI_API_KEY": "fixture", "GOOGLE_API_KEY": "fixture",
+                                       "AGY_ADC_AUTH": "1"}) == 0
+    assert not (home / "bad_env").exists()
     assert json.loads((home / "invocation").read_text()) == {
         "argv": ["--model", "gemini-4-hydrogen-low", "--effort", "low"],
         "cwd": str(cwd), "tty": True}
@@ -106,6 +111,13 @@ else:
     assert _run(neon, home) == 0
     assert json.loads((home / "invocation").read_text())["argv"] == [
         "--model", "gemini-4-neon-low", "--effort", "low"]
+    from dataclasses import replace
+    (home / "invocation").unlink()
+    wrong_home = replace(machine, gemini_account_home=str(tmp_path / "different"))
+    refused = launch.build_launch(wrong_home, provider="gemini", tmux_session="test",
+                                  launch_model="gemini-4-hydrogen-low", launch_effort="low")
+    assert _run(refused, home) != 0
+    assert not (home / "invocation").exists()
     for model, effort in (("gemini-4-carbon-low", "low"), ("gemini-4-hydrogen-low", "high"),
                           ("gemini-3.1-pro-preview", "default")):
         with pytest.raises(ValueError, match="agy_launch_unsupported"):
@@ -147,9 +159,9 @@ def _plan(machine, **kwargs):
                                launch_model="gemini-3.1-pro-preview", launch_effort="default", **kwargs)
 
 
-def _run(plan, home, *, timeout=6):
+def _run(plan, home, *, timeout=6, extra_env=None):
     master, slave = pty.openpty()
-    proc = subprocess.Popen(["/bin/sh", "-c", plan.command], env={"HOME": str(home), "PATH": "/usr/bin:/bin:/opt/homebrew/bin"},
+    proc = subprocess.Popen(["/bin/sh", "-c", plan.command], env={"HOME": str(home), "PATH": "/usr/bin:/bin:/opt/homebrew/bin", **(extra_env or {})},
                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
     try:
@@ -367,7 +379,8 @@ def test_agy_admission_rejects_unsupported_requests_before_launch(tmp_path, monk
     import spawnctl
     from sessions import VerbError
     machine = launch.local_machine("local", cwd=str(tmp_path), gemini_bin=str(tmp_path / "agy"),
-                                   gemini_account_email="expected@example.invalid")
+                                   gemini_account_email="expected@example.invalid",
+                                   gemini_account_home=str(tmp_path), gemini_account_uid=str(os.getuid()))
     ctl = spawnctl.SpawnCtl(store=None, sessions=SimpleNamespace(local_host="local"),
                             tmux=object(), machine=machine, hosts=None)
     class Runtime:

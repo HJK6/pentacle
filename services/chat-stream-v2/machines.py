@@ -46,6 +46,8 @@ class MachineConfig:
     smoke_optional: bool = False
     gemini_bin: str = "gemini"
     gemini_account_email: str = ""
+    gemini_account_home: str = ""
+    gemini_account_uid: str = ""
     cursor_agent_bin: str = "agent"
     cursor_repl: str = str(Path(__file__).with_name("cursor_repl.py"))
     cursor_version: str = "2026.10.22-27dcf5f"
@@ -140,6 +142,8 @@ def _machine_from_dict(raw: dict) -> MachineConfig:
         codex_bin=_expand(str(raw.get("codex_bin") or codex_default)),
         gemini_bin=_expand(str(raw.get("gemini_bin") or gemini_default)),
         gemini_account_email=str(raw.get("gemini_account_email") or "").strip(),
+        gemini_account_home=_expand(str(raw.get("gemini_account_home") or "")),
+        gemini_account_uid=str(raw.get("gemini_account_uid") or ""),
         cursor_agent_bin=_expand(str(raw.get("cursor_agent_bin") or "agent")),
         cursor_repl=_expand(str(raw.get("cursor_repl") or defaults.cursor_repl)),
         cursor_version=str(raw.get("cursor_version") or defaults.cursor_version),

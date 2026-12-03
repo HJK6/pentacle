@@ -98,7 +98,10 @@ remains Claude-only. No runtime activation is implied by source merge.
 
 An installation can opt in locally by setting its machine's `gemini_bin` to an
 absolute executable named `agy` and `gemini_account_email` to the expected
-personal OAuth identity. The supported identity diagnostic is qualified for
+personal OAuth identity. Set `gemini_account_home` and `gemini_account_uid` to
+the verified local profile and numeric OS user. The launcher checks both and
+uses a clean environment without API keys or alternate authentication overrides.
+The supported identity diagnostic is qualified for
 Antigravity CLI 1.5.23; another version, an unavailable or ambiguous identity,
 or a non-consumer or mismatched account fails closed. Pentacle checks the active
 identity in the terminal launch environment immediately before interactive

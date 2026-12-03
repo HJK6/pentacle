@@ -3935,7 +3935,9 @@ class SpawnCtl:
                     or any(key in msg for key in ("prompt", "brief", "initial_prompt", "initial_prompt_blob_sha"))
                     or msg.get("_native_initial_prompt_path")
                     or model not in {"gemini-4-hydrogen-low", "gemini-4-neon-low"}
-                    or effort != "low" or not agy_machine.gemini_account_email):
+                    or effort != "low" or not agy_machine.gemini_account_email
+                    or not os.path.isabs(agy_machine.gemini_account_home)
+                    or not agy_machine.gemini_account_uid.isdecimal()):
                 raise VerbError("agy_launch_unsupported", "Antigravity requires a fresh local promptless ours Low launch")
             if account_runtime is None:
                 raise VerbError("account_feature_off", "named accounts are unavailable")
@@ -5359,9 +5361,15 @@ class SpawnCtl:
                 and session.get("bootstrap_state") in {"starting", "unproven"}):
             # No initial input is a delivery fact, not a provider-ready signal.
             # Reuse the normal bounded observer without sending any input.
+            observer = session.get("observer_binding") or {}
+            agy_model = (str(session.get("effective_model") or "")
+                         if session.get("provider") == "gemini"
+                         and observer.get("account_alias") == "ours"
+                         and os.path.basename(str(observer.get("executable") or "")) == "agy" else "")
             ready = await self._await_provider_ready(
                 name, str(session["provider"]), tmux,
                 absolute_deadline=time.monotonic() + ADOPTION_BOOT_DEADLINE_S,
+                **({"agy_model": agy_model} if agy_model else {}),
             )
             if ready.ready:
                 if await self._session_state_for_wait(name, tmux) == "gone":
