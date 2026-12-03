@@ -322,6 +322,17 @@ def codex_tui_session_visible(pane_text: str) -> bool:
 
 
 # -- Gemini -------------------------------------------------------------------
+def agy_prompt_ready(pane_text: str, model: str) -> bool:
+    """Recognize the qualified agy composer and the exact selected Low model."""
+    family = {"gemini-4-hydrogen-low": "Hydrogen", "gemini-4-neon-low": "Neon"}.get(model)
+    if not family:
+        return False
+    lines = pane_text.splitlines()
+    footer = re.compile(r"\bGemini 4 " + family + r"\s*·\s*low\s*$", re.I)
+    return (any(footer.search(line) for line in lines)
+            and any(line.strip().startswith("> Auto mode:") for line in lines)
+            and not re.search(r"Do you trust|sign in|not logged in|error|unavailable", pane_text, re.I))
+
 # gemini-cli v0.65 pane shapes: the bottom-most `> ` line is always the live
 # composer. idle: composer + placeholder over the footer; draft: the prompt IS
 # the composer; submitted: the prompt is echoed above while the composer

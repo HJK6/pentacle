@@ -1472,10 +1472,14 @@ class SpawnCtl:
 
     async def _await_provider_ready(
         self, name: str, provider: str, tmux: "tmux_transport.Tmux",
-        *, absolute_deadline: float | None = None,
+        *, absolute_deadline: float | None = None, agy_model: str = "",
     ) -> "BootReadyOutcome":
         """Poll readiness against one absolute deadline."""
-        predicate = READY_PREDICATES[provider]
+        if agy_model:
+            from boot_ready import agy_prompt_ready
+            predicate = lambda pane: agy_prompt_ready(pane, agy_model)
+        else:
+            predicate = READY_PREDICATES[provider]
         start = time.monotonic()
         deadline = float(absolute_deadline) if absolute_deadline is not None else start + BOOT_READY_HARD_DEADLINE_S
         polls = 0
@@ -3598,6 +3602,8 @@ class SpawnCtl:
         elif provider in READY_PREDICATES and not msg.get("ready_marker"):
             outcome = await self._await_provider_ready(
                 name, provider, tmux, absolute_deadline=release_deadline,
+                agy_model=str((resolution.get("resolved_launch_tuple") or {}).get("model") or "")
+                if resolution.get("account") == "ours" and provider == "gemini" else "",
             )
             if not outcome.ready:
                 if await self._auth_context_marker_observed(host, name, provider):
@@ -3920,16 +3926,36 @@ class SpawnCtl:
         effort = resolved["effort"]
         account_binding = None
         msg = await self._retain_handoff_account(msg)
+        agy_machine = self._launch_machine(host, "gemini") if provider == "gemini" else None
+        agy = bool(agy_machine and launch.is_agy(agy_machine))
+        if agy:
+            if (host != self.sessions.local_host or msg.get("account") != "ours"
+                    or msg.get("resume_session_id") or msg.get("_account_resume_binding")
+                    or handoff or msg.get("command") or msg.get("ready_marker")
+                    or any(key in msg for key in ("prompt", "brief", "initial_prompt", "initial_prompt_blob_sha"))
+                    or msg.get("_native_initial_prompt_path")
+                    or model not in {"gemini-4-hydrogen-low", "gemini-4-neon-low"}
+                    or effort != "low" or not agy_machine.gemini_account_email
+                    or not os.path.isabs(agy_machine.gemini_account_home)
+                    or not agy_machine.gemini_account_uid.isdecimal()):
+                raise VerbError("agy_launch_unsupported", "Antigravity requires a fresh local promptless ours Low launch")
+            if account_runtime is None:
+                raise VerbError("account_feature_off", "named accounts are unavailable")
+            from provider_accounts import AccountError
+            try:
+                await account_runtime.authorize_choice(msg)
+            except AccountError as exc:
+                raise VerbError(str(exc), str(exc), **exc.context) from None
         if provider == "cursor":
             if host != self.sessions.local_host:
                 raise VerbError("cursor_remote_unsupported", "Cursor seats are local only")
             if "account" in msg or msg.get("_account_resume_binding"):
                 raise VerbError("cursor_named_accounts_unsupported", "Cursor uses the local sign-in")
-        if provider == "gemini" and ("account" in msg or msg.get("_account_resume_binding")):
+        if provider == "gemini" and not agy and ("account" in msg or msg.get("_account_resume_binding")):
             raise VerbError("gemini_named_accounts_unsupported", "Gemini uses the local sign-in")
         if account_runtime is None and ("account" in msg or (provider == "codex" and msg.get("_account_resume_binding"))):
             raise VerbError("account_feature_off", "named accounts are unavailable")
-        if account_runtime is not None and provider != "cursor":
+        if account_runtime is not None and provider != "cursor" and not agy:
             from provider_accounts import AccountError
             try:
                 account_binding = await account_runtime.choose_launch(host=host, provider=provider, model=model,
@@ -3947,6 +3973,8 @@ class SpawnCtl:
         launch_model = model if (requested_model is not None or handoff) else None
         launch_effort = effort if (requested_effort is not None or handoff) else None
         if account_binding is not None:
+            launch_model, launch_effort = model, effort
+        if agy:
             launch_model, launch_effort = model, effort
 
         session_id = jsonl_path = token_hash = ""
@@ -4035,6 +4063,9 @@ class SpawnCtl:
             }
         if not explicit and provider == "cursor":
             overrides["observer_binding"]["cursor"] = plan.cursor_binding
+        if agy:
+            overrides["observer_binding"]["account_alias"] = "ours"
+            resolution["account"] = "ours"
         if account_binding is not None:
             overrides["account_binding"] = account_binding.public()
             resolution["account_binding"] = account_binding.public()
@@ -5330,9 +5361,15 @@ class SpawnCtl:
                 and session.get("bootstrap_state") in {"starting", "unproven"}):
             # No initial input is a delivery fact, not a provider-ready signal.
             # Reuse the normal bounded observer without sending any input.
+            observer = session.get("observer_binding") or {}
+            agy_model = (str(session.get("effective_model") or "")
+                         if session.get("provider") == "gemini"
+                         and observer.get("account_alias") == "ours"
+                         and os.path.basename(str(observer.get("executable") or "")) == "agy" else "")
             ready = await self._await_provider_ready(
                 name, str(session["provider"]), tmux,
                 absolute_deadline=time.monotonic() + ADOPTION_BOOT_DEADLINE_S,
+                **({"agy_model": agy_model} if agy_model else {}),
             )
             if ready.ready:
                 if await self._session_state_for_wait(name, tmux) == "gone":
