@@ -331,3 +331,47 @@ async def test_pending_mixed_notice_is_fenced_and_verified_stop_notice_is_delive
         await drain(restarted)
         assert await dispatch(restarted) == 1
         assert CAUSE in restarted.provider.pastes[-1]
+
+
+@pytest.mark.asyncio
+async def test_snoozed_question_holds_blocked_item_until_returned_question_is_answered(
+    tmp_path, tracking_clock, monkeypatch,
+):
+    notification_clock = [time.time()]
+    monkeypatch.setattr("_shared.notifications_store._iso_now", lambda: timestamp(notification_clock[0]))
+    async with instance(tmp_path) as s:
+        s.inventory.open_questions = s.notify.open_questions_by_spec
+        await adopt(s, members=[FIRST])
+        await seed_blocked(s, tracking_clock[0])
+        await ask(s, "q-later", FIRST, ttl=20)
+
+        async def activity():
+            await drain(s)
+            frame = await s.inventory.current()
+            (lane,) = frame["lanes"]
+            return lane["activity"]
+
+        assert await activity() == "waiting_on_you"
+        assert await notices(s) == []
+        returned_at = notification_clock[0] + 600
+        result = await s.notify.prompt({
+            "type": "prompt.snooze", "question_id": "q-later", "until": timestamp(returned_at),
+            "_auth_context": {"operator_authenticated": True},
+        })
+        assert result["type"] == "prompt.snooze.ok", result
+        assert await activity() == "blocked"
+        assert await s.notify.open_questions_by_spec() == {FIRST: {"count": 0, "first_question_id": None}}
+        assert await notices(s) == []
+
+        notification_clock[0] = returned_at + 1
+        await s.notify.expire_once()
+        assert await activity() == "waiting_on_you"
+        assert await notices(s) == []
+        result = await s.notify.prompt({
+            "type": "prompt.answer", "question_id": "q-later", "selections": ["yes"],
+            "_auth_context": {"operator_authenticated": True},
+        })
+        assert result["type"] == "prompt.answer.ok", result
+        assert await activity() == "blocked"
+        assert await causes(s) == {FIRST: {CAUSE}}
+        assert await dispatch(s) == 1
