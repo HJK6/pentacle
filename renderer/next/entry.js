@@ -1228,8 +1228,13 @@ const theme = readSetting('pentacle.next.theme'); if (['dark','light','cosmic'].
 function laterMessageState(id) {
   const { optimisticSends, events } = store.getState();
   const row = optimisticSends?.[id];
-  if (['acked', 'echoed', 'reconciled'].includes(row?.status)
-    || (!row && events.some(event => event.optimistic_id === id && event.client_origin !== true))) return { status: 'sent' };
+  if (['acked', 'echoed', 'reconciled'].includes(row?.status)) return { status: 'sent' };
+  // The committed assistant USER can replace the send row while retaining its local display identity.
+  if (!row && events.some(event => event.kind === 'USER' && event.optimistic_id === id
+    && (event.client_origin !== true || (event.raw?.assistant_composite === true
+      && event.receiptDirectMatch === true && Number.isFinite(event.correlatedDaemonSeq))))) {
+    return { status: 'sent' };
+  }
   return { status: row?.status, error: row?.failure_reason };
 }
 
