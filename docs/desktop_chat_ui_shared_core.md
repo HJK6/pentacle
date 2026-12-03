@@ -134,8 +134,9 @@ validation boundaries; no unrelated mobile core changes are included.
 The existing protocol stores/reports a choice Skip as `custom_text` and a
 free-text Skip as `text`. Both carry the same reserved value. Mobile's canonical
 `prompt.answer` always sends `text`; the daemon maps choice text to the existing
-`custom_text` storage path. Web's existing notification resolver sends that
-choice alias directly. Asking agents recognize either field.
+`custom_text` storage path. Web's notification resolver sends that
+choice alias directly. In the new web, a choice and a note are sent together as
+`selections` and `custom_text`; both remain in the answer and the tell. Asking agents recognize either field.
 
 ## Recovery during a daemon restart
 

@@ -356,7 +356,7 @@ test('layout transitions are pure and focus does not reorder cards', () => {
   assert.deepEqual(initial, beforeProjection);
 });
 
-test('full screen has no phone action and only chat or dashboard can use it', () => {
+test('full screen has no phone action and lanes cannot use it', () => {
   const phone = show(createLayoutState(599), 'chat', 'chat-a', 599);
   assert.equal(toggleFullScreen(phone, 'chat', 599).solo, null);
   assert.throws(() => toggleFullScreen(phone, 'lanes', 599), /cannot fill the screen/);

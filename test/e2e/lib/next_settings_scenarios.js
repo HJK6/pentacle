@@ -241,9 +241,10 @@ async function setupScroll(s, selector, long) {
 }
 async function sample(ctx, name, box, gutter, y, inset=0) {
   const file=path.join(ctx.report.dir,name+'.png');
+  const captureStart = Date.now();
   await ctx.session.screenshot(file);
   const capturedAt = Date.now();
-  return {...thumbSample(readPng(fs.readFileSync(file)),box,gutter,y,inset),capturedAt};
+  return {...thumbSample(readPng(fs.readFileSync(file)),box,gutter,y,inset),captureStart,capturedAt};
 }
 
 async function scrollbars(ctx) {
@@ -285,6 +286,7 @@ async function scrollbars(ctx) {
       requireProof(ctx,theme+' scroll event marked the actual area',
         await s.eval(`${q(thread)}.classList.contains('next-scrolling')`));
       const recent=await sample(ctx,'next-scroll-'+theme+'-recent',long,14,23);
+      ctx.report.note('scroll capture timing '+JSON.stringify({scrollAt,captureStart:recent.captureStart,capturedAt:recent.capturedAt,eventToStart:recent.captureStart-scrollAt,captureDuration:recent.capturedAt-recent.captureStart}));
       requireProof(ctx,theme+' recent scroll matches pointer-near strength within 300 ms',
         recent.capturedAt-scrollAt<300 && delta(recent.color,near.color)<=2,{recent,near});
       await sleep(1220);

@@ -538,7 +538,7 @@ function questionFixtureToken(runtime, producerStreamId) {
   return null;
 }
 
-async function seedQuestion(ctx, ownedIds, { key, specId = null, title, options,
+async function seedQuestion(ctx, ownedIds, { key, specId = null, title, options, responseMode = 'single_choice',
   producerStreamId = PRODUCER } = {}) {
   const token = questionFixtureToken(ctx.runtime || {}, producerStreamId);
   if (!ctx.runtime?.fixtureDaemonPort || !token) throw new Error(`isolated web-gate question producer unavailable: ${producerStreamId}`);
@@ -554,7 +554,7 @@ async function seedQuestion(ctx, ownedIds, { key, specId = null, title, options,
     options,
     allowCustom: true,
   });
-  const actions = fixture.options.map((option, index) => ({
+  const actions = (responseMode === 'free_text' ? [] : fixture.options).map((option, index) => ({
     kind: 'yes_no',
     action_id: `next-lanes-fixture-choice-${index + 1}`,
     label: option.label,
@@ -569,9 +569,9 @@ async function seedQuestion(ctx, ownedIds, { key, specId = null, title, options,
     title: fixture.title,
     body: fixture.body,
     ...(specId ? { spec_id: specId } : {}),
-    response_mode: fixture.response_mode,
+    response_mode: responseMode,
     allow_custom: true,
-    options: fixture.options,
+    options: responseMode === 'free_text' ? [] : fixture.options,
   };
   const result = await fixtureRequest(authority, producerStreamId, { type: 'prompt.ask', envelope, actions });
   if (result?.ok !== true || result.question?.question_id !== questionId) {
