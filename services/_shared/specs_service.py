@@ -567,7 +567,10 @@ class SpecsSubsystem:
                 with _bounded_directory(folder) as fd:
                     for name in ("spec.md", "summary.md"):
                         try:
-                            text = _BoundedSource(fd, name).read_bytes(limit=1024 * 1024).decode("utf-8")
+                            source = _BoundedSource(fd, name)
+                            if source.is_symlink():
+                                continue
+                            text = source.read_bytes(limit=1024 * 1024).decode("utf-8")
                             epic = specs_parser.load_frontmatter(text).get("epic")
                         except SOURCE_READ_ERRORS:
                             continue
