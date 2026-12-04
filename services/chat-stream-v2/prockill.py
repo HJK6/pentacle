@@ -89,17 +89,66 @@ async def terminate_and_reap(proc: object) -> None:
             pass
 
 
+def _protect_darwin_resolver_socket() -> None:
+    """Set close-on-exec on the kernel-control socket cached by Darwin's resolver."""
+    import ctypes
+    import fcntl
+    import socket
+    import struct
+
+    # The cached socket doesn't support getsockname(), which Python uses to
+    # wrap an existing socket. Inspect its sockaddr_ctl peer through libc.
+    getpeername = ctypes.CDLL(None, use_errno=True).getpeername
+    getpeername.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+    getpeername.restype = ctypes.c_int
+    peer = ctypes.create_string_buffer(32)  # sizeof(struct sockaddr_ctl)
+    ctl_info = struct.pack("=I96s", 0, b"com.apple.netsrc")
+    ctl_iocginfo = 0xC0644E03  # _IOWR('N', 3, struct ctl_info)
+    for name in os.listdir("/dev/fd"):
+        fd = int(name)
+        if fd < 3:
+            continue
+        try:
+            if not os.get_inheritable(fd):
+                continue
+        except OSError as exc:
+            if exc.errno == errno.EBADF:  # e.g. listdir's own descriptor
+                continue
+            raise
+        peer_size = ctypes.c_uint32(len(peer))
+        if getpeername(fd, peer, ctypes.byref(peer_size)) != 0:
+            code = ctypes.get_errno()
+            if code in (errno.EBADF, errno.ENOTSOCK, errno.ENOTCONN, errno.EOPNOTSUPP):
+                continue
+            raise OSError(code, os.strerror(code))
+        if peer_size.value != len(peer):
+            continue
+        _, family, sysaddr, control_id = struct.unpack_from("=BBHI", peer)
+        if (family, sysaddr) == (socket.AF_SYSTEM, socket.SYSPROTO_CONTROL):
+            netsrc_id, _ = struct.unpack("=I96s", fcntl.ioctl(fd, ctl_iocginfo, ctl_info))
+            if control_id == netsrc_id:
+                # Leave the socket open for subsequent resolver calls.
+                os.set_inheritable(fd, False)
+
+
 def spawn_options(argv: Sequence[str]) -> dict[str, Any]:
     """Popen options that let CPython posix_spawn ``argv`` instead of forking the daemon.
 
     ``shutil.which`` reads the current PATH at every call; nothing is cached, so
     a PATH wrapper such as the test tmux isolation still wins. A resolved name
     is passed as ``executable`` with ``close_fds=False``: argv itself is
-    unchanged, the daemon's descriptors are non-inheritable (PEP 446) and every
-    caller sets all three stdio streams. An unresolved name keeps today's call."""
+    unchanged, Python-created descriptors default to non-inheritable (PEP 446)
+    and every caller sets all three stdio streams. An unresolved name keeps
+    today's call."""
     executable = shutil.which(argv[0]) if argv else None
     if executable is None or not os.path.dirname(executable):
         return {}
+    if sys.platform == "darwin":
+        try:
+            _protect_darwin_resolver_socket()
+        except OSError:
+            # Use subprocess's descriptor isolation if inspection fails.
+            return {"executable": executable, "close_fds": True}
     return {"executable": executable, "close_fds": False}
 
 
