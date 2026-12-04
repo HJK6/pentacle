@@ -19,11 +19,11 @@ from _shared.specs_service import SpecsSubsystem
 from _shared.work_goals import derive_lane_id
 
 
-async def cli_call(port, tmp_path, *args, expected_status=0, command="work-lane"):
+async def cli_call(port, tmp_path, *args, expected_status=0, command="work-lane", stream_id=FD):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8",
            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "agent-orch"),
            "AGENT_ORCH_WS_URL": f"ws://127.0.0.1:{port}", "AGENT_ORCH_TOKEN": "",
-           "AGENT_ORCH_HOST_ID": "fixture-root", "AGENT_ORCH_STREAM_ID": FD,
+           "AGENT_ORCH_HOST_ID": stream_id.split(":", 1)[0], "AGENT_ORCH_STREAM_ID": stream_id,
            "AGENT_ORCH_STREAM_TOKEN": "fixture-lane-token",
            "AGENT_ORCH_RUNTIME_DIR": str(tmp_path / "cli"), "AGENT_ORCH_MEMORY_REPO": str(tmp_path / "memory"),
            "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": ASSISTANT}

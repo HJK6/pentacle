@@ -23,6 +23,8 @@ DDL = (
     "CREATE TABLE IF NOT EXISTS v2_item_tracking (spec_id TEXT PRIMARY KEY,occurrence INTEGER NOT NULL,"
     "opened_at TEXT NOT NULL,cleared_at TEXT,prior_clear TEXT,causes TEXT NOT NULL DEFAULT '{}',verified INTEGER NOT NULL DEFAULT 0,"
     "sequence INTEGER NOT NULL DEFAULT 0,notice_id TEXT,last_success TEXT)",
+    "CREATE TABLE IF NOT EXISTS v2_goal_tracking (epic_id TEXT PRIMARY KEY,lane_id TEXT NOT NULL,"
+    "occurrence TEXT NOT NULL,notice_id TEXT)",
     "CREATE TABLE IF NOT EXISTS v2_item_tracking_grace (spec_id TEXT NOT NULL, condition TEXT NOT NULL,"
     "first_seen_at TEXT NOT NULL, PRIMARY KEY(spec_id,condition))",
     "CREATE TABLE IF NOT EXISTS v2_work_attendance_causes (spec_id TEXT NOT NULL,gate TEXT NOT NULL,"
@@ -444,7 +446,8 @@ class WorkIndexStoreMixin:
                         transitions.append((spec_id, transition, revision))
                 state.update(available=scan["available"], root_configured=scan["root_configured"],
                              error=scan.get("error"), _last_scan_at=now,
-                             goal_observations=goals, goal_source_errors=scan.get("goal_errors", {}))
+                             goal_observations=goals, goal_source_errors=scan.get("goal_errors", {}),
+                             uncertain_work_goals=scan.get("uncertain_work_goals"))
                 if accepted or (scan["available"] and state.get("snapshot_at") is None):
                     state["snapshot_at"] = timestamp(now)
                 if sweep:

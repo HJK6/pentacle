@@ -410,18 +410,27 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None):
         conn.execute("UPDATE v2_item_tracking SET sequence=?,notice_id=? WHERE spec_id=?", (seq, nid, spec))
 
 
-def check_input(conn, notice_id, target, generation, external_config=None, *, question_specs=None):
+def check_input(conn, notice_id, target, generation, external_config=None, *, question_specs=None, goal_questions=None):
     """Fence the first possible paste against the current source and bound generation."""
     from store_work_index import effective_membership_conn
     from store_work_lanes import _activity_packets_conn, enrich_latest_reports_conn, _now
     from sessions import VerbError
-    row = conn.execute("""SELECT n.metadata,i.causes FROM v2_item_tracking i JOIN v2_outbound_notices n
-        ON n.notice_id=i.notice_id WHERE i.notice_id=? AND i.cleared_at IS NULL
-        AND n.terminal_at IS NULL AND n.delivered_at IS NULL""", (notice_id,)).fetchone()
+    row = conn.execute("""SELECT metadata,tell_id FROM v2_outbound_notices
+        WHERE notice_id=? AND kind=? AND terminal_at IS NULL AND delivered_at IS NULL""", (notice_id, KIND)).fetchone()
     desk = front_desk_principal(conn, configured(conn)) or {}
     if not active(conn) or not row or (target,generation) != (desk.get("stream_id"),desk.get("session_generation")):
         raise VerbError("tracking_changed", "tracking incident or current front desk changed")
-    meta = json.loads(row[0])
+    if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
+        raise VerbError("tracking_input_owned", "reconcile the existing input receipt")
+    meta = json.loads(row["metadata"])
+    import work_goal_tracking
+    if meta.get(work_goal_tracking.NOTICE_KEY):
+        work_goal_tracking.check_input(conn, notice_id, meta, goal_questions)
+        return
+    item = conn.execute("SELECT causes FROM v2_item_tracking WHERE notice_id=? AND cleared_at IS NULL",
+                        (notice_id,)).fetchone()
+    if not item:
+        raise VerbError("tracking_changed", "tracking incident changed")
     spec = meta["spec_id"]
     expected = {c["condition"]: c for c in meta["tracking_causes"]}
     if "blocked_idle" in expected and (question_specs is None or spec in question_specs):
@@ -440,12 +449,10 @@ def check_input(conn, notice_id, target, generation, external_config=None, *, qu
     causes, unknown, available = collect(conn, lanes, stamp, spec_id=spec, question_specs=question_specs)
     apply_grace(conn, causes, unknown, available, stamp, spec_id=spec)
     fresh = causes.get(spec, {})
-    current = json.loads(row[1])
+    current = json.loads(item["causes"])
     # A mixed notice cannot carry a blocked cause that this check cannot verify.
     if ("blocked_idle" in expected and "blocked_idle" not in fresh
             or not fresh or any(k not in expected or revision(c) != revision(expected[k]) for k, c in fresh.items())
             or any(k not in current or delivery_changed(current[k], expected)
                    or (k not in fresh and available and k not in unknown.get(spec, ())) for k in expected)):
         raise VerbError("tracking_changed", "await a current tracking observation")
-    if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice_id,)).fetchone():
-        raise VerbError("tracking_input_owned", "reconcile the existing input receipt")

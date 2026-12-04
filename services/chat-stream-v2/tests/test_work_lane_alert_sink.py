@@ -47,8 +47,8 @@ def inventory(s):
 
 
 @asynccontextmanager
-async def subject(root, *, configured=True):
-    async with fixture(root, host="fixture") as (notify, queue, comms, provider, sessions, store):
+async def subject(root, *, configured=True, reuse_session=False):
+    async with fixture(root, host="fixture", reuse_session=reuse_session) as (notify, queue, comms, provider, sessions, store):
         server = assemble_server(store=store, sessions=sessions, comms=comms, local_host="fixture")
         server.notify = notify
         # Blob handlers are unrelated to this journey; no upload is performed.

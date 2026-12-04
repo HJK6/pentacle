@@ -444,6 +444,7 @@ class Comms:
         # narrow target filter; ordinary Comms users remain unchanged.
         self.assistant_ingress_policy: Any = None
         self.front_desk_digest: Any = None
+        self.goal_tracking_input: Any = None
         self.guidelines: Any = None
         self.capacity_retry: Any = None
         # The observer seam is attached after bind-first construction. A single
@@ -1658,7 +1659,13 @@ class Comms:
         from outbound_notices import TRACKING_INPUT_TOKEN
         envelope = {"payload_digest": payload_digest(target, body), "reply": reply, "delivery": delivery}
         if msg.get("_tracking_input_token") is TRACKING_INPUT_TOKEN:
-            await self.store.put_tell_delivery(tell_id, envelope, tracking_target=(target, msg["_notification_answer_generation"]))
+            tracking_target = (target, msg["_notification_answer_generation"])
+            if msg.get("_tracking_goal_notice") and self.goal_tracking_input is not None:
+                async with self.goal_tracking_input() as questions:
+                    await self.store.put_tell_delivery(
+                        tell_id, envelope, tracking_target=tracking_target, goal_questions=questions)
+            else:
+                await self.store.put_tell_delivery(tell_id, envelope, tracking_target=tracking_target)
         else:
             await self.store.put_tell_delivery(tell_id, envelope)
 

@@ -35,8 +35,8 @@ def isolated_config(monkeypatch, tmp_path):
 
 
 @asynccontextmanager
-async def instance(root):
-    async with subject(root) as s:
+async def instance(root, *, reuse_session=False):
+    async with subject(root, reuse_session=reuse_session) as s:
         s.store.lifecycle_front_desk = {"name": s.composite.config.name, "env_binding": s.composite._env_binding()}
         yield s
 
