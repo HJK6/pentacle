@@ -409,3 +409,46 @@ def test_work_scan_cache_checks_summary_conflicts_and_quiet_window(tmp_path, mon
     result = service.scan_work_observations(now=now + 6)
     assert ID not in result["candidates"]
     assert result["errors"][str(folder)]["quality"] == "missing"
+
+
+def _set_pair_goals(folder, spec_goal, summary_goal):
+    spec = folder / "spec.md"
+    spec.write_text(spec.read_text().replace("title: Bridge\n", f"title: Bridge\nepic: {spec_goal}\n"))
+    summary = folder / "summary.md"
+    summary.write_text(f"---\nepic: {summary_goal}\n---\n" + summary.read_text())
+
+
+def test_fresh_duplicate_pairs_contribute_each_scope_without_reopening(tmp_path, monkeypatch):
+    from _shared.specs_service import _BoundedSource
+
+    first = write_item(tmp_path)
+    second = write_item(tmp_path, slug="demo__other")
+    _set_pair_goals(first, "epic_first", "epic_first")
+    _set_pair_goals(second, "epic_second", "epic_second")
+    service = SpecsSubsystem(memory_root=tmp_path, session_summaries=lambda: [],
+                             changed_callback=lambda ids: None, debounce_s=0)
+    opened = []
+    original = _BoundedSource.read_bytes
+
+    def counted(source, **kwargs):
+        opened.append(source.name)
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(_BoundedSource, "read_bytes", counted)
+    scan = service.scan_work_observations()
+    assert sorted(opened) == ["spec.md", "spec.md", "summary.md", "summary.md"]
+    assert scan["uncertain_work_goals"] == ["epic_first", "epic_second"]
+
+
+@pytest.mark.parametrize(("condition", "expected"), [
+    ("partial", ["epic_first"]), ("stale", ["epic_first"]), ("mismatched", ["epic_first", "epic_second"]),
+])
+def test_unsettled_goal_pairs_keep_declared_scopes_uncertain(tmp_path, condition, expected):
+    folder = write_item(tmp_path)
+    _set_pair_goals(folder, "epic_first", "epic_second" if condition == "mismatched" else "epic_first")
+    service = SpecsSubsystem(memory_root=tmp_path, session_summaries=lambda: [],
+                             changed_callback=lambda ids: None, debounce_s=5 if condition == "stale" else 0)
+    if condition == "partial":
+        (folder / "spec.md").unlink()
+    now = max(path.stat().st_mtime for path in folder.iterdir()) + 1
+    assert service.scan_work_observations(now=now)["uncertain_work_goals"] == expected

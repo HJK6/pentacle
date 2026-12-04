@@ -557,11 +557,17 @@ class SpecsSubsystem:
         from .work_goals import EPIC_ID
 
         folders = {Path(path) for path in errors}
+        goals = set()
         for group in candidates.values():
             for item in group:
-                if len(group) > 1 or item["quality"] != "fresh" or item["facts"].get("_epic_error"):
+                if item["quality"] != "fresh" or item["facts"].get("_epic_error"):
                     folders.add(Path(item["path"]))
-        goals = set()
+                elif len(group) > 1:
+                    # Duplicate spec IDs can declare different goals. Each
+                    # coherent pair already carries its own validated scope.
+                    epic = item["facts"].get("_epic")
+                    if epic is not None:
+                        goals.add(epic)
         for folder in folders:
             try:
                 with _bounded_directory(folder) as fd:
