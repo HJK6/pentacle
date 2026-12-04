@@ -222,6 +222,50 @@ CREATE TABLE IF NOT EXISTS v2_assistant_composite_question_bridges (
 )
 """
 
+def _existing_outbound_notice_conn(
+    conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
+    recipient_stream_id: str, tell_id: str, digest: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    """The row insertion would find for this identity, and whether insertion would
+    accept it unchanged. Read-only."""
+    existing = conn.execute(
+        """SELECT * FROM v2_outbound_notices
+           WHERE notice_id=? OR dedupe_key=? OR tell_id=?
+           LIMIT 1""",
+        (notice_id, dedupe_key, tell_id),
+    ).fetchone()
+    if existing is None:
+        return None, False
+    prior = dict(existing)
+    return prior, (
+        prior.get("payload_digest") == digest
+        and prior.get("kind") == kind
+        and prior.get("dedupe_key") == dedupe_key
+        and prior.get("recipient_stream_id") == recipient_stream_id
+        and prior.get("tell_id") == tell_id
+    )
+
+
+def outbound_notice_unchanged_conn(
+    conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
+    recipient_stream_id: str, tell_id: str, body: str,
+    source_stream_id: str | None = None, episode_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> bool:
+    """True only when `_insert_outbound_notice_conn` would return an existing row
+    without writing or raising. Read-only, for a periodic would-change question."""
+    metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"))
+    digest = _outbound_notice_digest(
+        kind, dedupe_key, recipient_stream_id, tell_id, body, metadata_json,
+        source_stream_id or "", episode_id or "",
+    )
+    prior, matches = _existing_outbound_notice_conn(
+        conn, notice_id=notice_id, kind=kind, dedupe_key=dedupe_key,
+        recipient_stream_id=recipient_stream_id, tell_id=tell_id, digest=digest,
+    )
+    return prior is not None and matches
+
+
 def _insert_outbound_notice_conn(
     conn: sqlite3.Connection, *, notice_id: str, kind: str, dedupe_key: str,
     recipient_stream_id: str, tell_id: str, body: str,
@@ -241,21 +285,12 @@ def _insert_outbound_notice_conn(
         source_stream_id or "",
         episode_id or "",
     )
-    existing = conn.execute(
-        """SELECT * FROM v2_outbound_notices
-           WHERE notice_id=? OR dedupe_key=? OR tell_id=?
-           LIMIT 1""",
-        (notice_id, dedupe_key, tell_id),
-    ).fetchone()
-    if existing is not None:
-        prior = dict(existing)
-        if (
-            prior.get("payload_digest") != digest
-            or prior.get("kind") != kind
-            or prior.get("dedupe_key") != dedupe_key
-            or prior.get("recipient_stream_id") != recipient_stream_id
-            or prior.get("tell_id") != tell_id
-        ):
+    prior, matches = _existing_outbound_notice_conn(
+        conn, notice_id=notice_id, kind=kind, dedupe_key=dedupe_key,
+        recipient_stream_id=recipient_stream_id, tell_id=tell_id, digest=digest,
+    )
+    if prior is not None:
+        if not matches:
             raise ValueError(
                 "outbound_notice_conflict: identity reused with a different payload "
                 f"(notice_id={notice_id}, dedupe_key={dedupe_key})"
@@ -318,7 +353,7 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
             return "defer"
     elif not front_desk:
         return None
-    if not (tracking or row["kind"] in {"report", "assistant_lane_ruling_result"}
+    if not (tracking or row["kind"] in {"report", "assistant_lane_ruling_result", "operator_close_children"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
     if not tracking and (row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk)
@@ -1881,7 +1916,6 @@ class _RoutingStoreMixin:
         authority_wake_tell_id: str | None = None,
         conversation_stream_id: str | None = None,
         authority_generation: str | None = None,
-        operator_confirmation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist the fixed authority-operation matrix; never interpret prose."""
         allowed = {
@@ -1922,23 +1956,6 @@ class _RoutingStoreMixin:
                         record["authority_request"] = _assistant_authority_request_receipt_conn(conn, stream_id, dispatch_id)
                     conn.commit()
                     return record
-                guarded_action = ("lane.close" if operation == "lane.close" else
-                                  "lane.decision:cancel" if operation == "lane.decision"
-                                  and payload.get("transition") == "cancel" else None)
-                if guarded_action is None and operator_confirmation is not None:
-                    raise ValueError("work_lane_operator_confirmation_mismatch")
-                if guarded_action is not None:
-                    # Owner-kind guard (work lanes D5): operator lanes need a confirmation;
-                    # a supplied one must match this lane and action on any lane.
-                    from store_work_lanes import operator_lane_guard_conn, record_routing_confirmation_conn
-                    consumed = operator_lane_guard_conn(
-                        conn, lane_id=lane_id, action=guarded_action,
-                        actor_stream_id=str(actor_stream_id or ""), confirmation=operator_confirmation)
-                    if consumed is not None:
-                        record_routing_confirmation_conn(
-                            conn, lane_id=str(lane_id), stream_id=stream_id, operation_id=operation_id,
-                            action=guarded_action, question_id=consumed,
-                            actor_stream_id=str(actor_stream_id or ""), actor_generation=actor_generation)
                 if operation == "authority.request":
                     if not actor_generation or actor_stream_id != conversation_stream_id:
                         raise ValueError("assistant_operation_luna_required")
@@ -2049,6 +2066,12 @@ class _RoutingStoreMixin:
                         backend_kind = str(payload.get("backend_kind") or "").strip()
                         if not bound or not generation or not backend_kind:
                             raise ValueError("assistant_lane_bind_invalid")
+                        if lane.get("work_state") is not None:
+                            from store_work_lanes import OPEN_WORK_STATES, require_work_lane_binding_conn
+                            if backend_kind != "lead":
+                                raise ValueError("work_lane_lead_ineligible")
+                            require_work_lane_binding_conn(conn, audit_lane_id, bound, generation,
+                                                           open_lane=lane["work_state"] in OPEN_WORK_STATES)
                         if actor_generation is not None:
                             backend = _assistant_actor_conn(conn, bound, generation)
                             if backend_kind == "lead" and (

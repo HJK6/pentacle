@@ -55,10 +55,6 @@ deploy. The local release gate is
 
 Smoke account selection uses the [named-account declarations](provider_accounts.md#controls).
 
-`services/chat-stream-v2/tools/read_timing.py` is an optional manual spot check,
-run on a clean checkout of the exact candidate; see
-[Read-timing receipt](../services/chat-stream-v2/deploy/daemon/README.md#read-timing-receipt).
-
 Release notes are the root `CHANGELOG.md`. A PR with a user-visible change adds
 a bullet under `## Unreleased`. Before the release candidate's `Public checks`
 run, the release owner cuts the UTC dated section on that branch and adds a
@@ -85,4 +81,6 @@ An external `--allowlist /tmp/reviewed-fixtures.json` may extend the public fixt
 
 Usage updates include `limits_health` alongside `limits`. A changed health record emits an update even when the last valid values remain the same; a healthy probe clears the error through the same path. Invalid state files retain the preceding valid frame and health. The web renderer displays the retained values and escaped provider error according to the [limits contract](desktop_config.md).
 
-An ordinary deploy refuses when the provider-CLI code identity (`deploy.coordinated_runtime.code_identity_at`) differs between prior and target SHA; compute it before drafting a deploy and use `--coordinated-plan`/`--prepare-only` then `--coordinated-receipt` when it changed.
+An ordinary deploy refuses when the provider-CLI code identity differs between
+prior and target SHA. Use [the helper release](plain_daemon_release.md)
+for a release that changes this identity.

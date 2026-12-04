@@ -21,55 +21,108 @@ class Attendance(NamedTuple):
     desk: str
 
 
-def attendance_ids(row, *, front_desk=False):
-    """Explicit work assignment, plus explicit grants for implementation seats."""
-    if front_desk:
-        return set(normalize_spec_ids(spec_id=row.get("assigned_spec_id")))
-    if row.get("role") not in {"lead", "nexus"} or row.get("provider") == "composite":
-        return set()
+LEAD_ROLES = {"lead", "nexus"}
+WORKING_STATUSES = {"analysis", "in_progress"}
+
+
+def attendance_ids(row):
+    """The effective assignment and explicit grants, including on legacy rows."""
     assigned = effective_assignment(row)
-    grants = normalize_spec_binding_provenance(row.get("spec_binding_provenance"), spec_ids=row.get("spec_ids"))
+    ids = normalize_spec_ids(row.get("spec_ids"), row.get("spec_id"))
+    grants = normalize_spec_binding_provenance(row.get("spec_binding_provenance"), spec_ids=ids)
     if row.get("assigned_spec_id") is None and any(
             grant["spec_id"] == assigned and grant["provenance"] not in EXPLICIT_GRANTS
             for grant in grants):
         assigned = None
-    identities = {grant["spec_id"] for grant in grants if grant["provenance"] in EXPLICIT_GRANTS}
-    if assigned:
-        identities.add(assigned)
-    return identities
+    return {grant["spec_id"] for grant in grants if grant["provenance"] in EXPLICIT_GRANTS} | (
+        {assigned} if assigned else set())
 
 
-def attendance_conn(conn) -> Attendance:
+def item_seat(row, stream, desk=None):
+    from assistant_policy import AssistantPolicy
+
+    return (row.get("status", "open") == "open" and not row.get("presumed_dead_at")
+            and (stream, row.get("session_generation")) != desk
+            and row.get("provider") != "composite" and not stream.endswith(":assistant")
+            and not AssistantPolicy(None, "").protects(row))
+
+
+def item_lead_live(row):
+    """Qualify a lead using the current generation's persisted liveness."""
+    return bool(row.get("role") in LEAD_ROLES and row.get("session_generation")
+                and row.get("status", "open") == "open" and not row.get("presumed_dead_at")
+                and row.get("pane_status") == "pane_alive" and row.get("offline_since_ts") is None)
+
+
+def attendance_desk_conn(conn):
     from store_lifecycle_authority import configured, front_desk_principal
-    from work_lane_progress import seat_live
-    fd_unknown = False
-    try:
-        fd = front_desk_principal(conn, configured(conn)) or {}
-    except ValueError:
-        fd, fd_unknown = {}, True
-    desk = fd.get("stream_id", "")
-    owners, uncertain, eligible = {}, {}, []
+
+    desk = front_desk_principal(conn, configured(conn))
+    return (desk["stream_id"], desk["session_generation"]) if desk else None
+
+
+def attendance_rows_conn(conn):
     for raw in conn.execute(
             "SELECT s.host,s.session_name,s.role,s.status,s.provider,s.pane_status,s.offline_since_ts,"
             "s.presumed_dead_at,s.spec_id,s.spec_ids,s.assigned_spec_id,s.spec_binding_provenance,"
+            "s.visibility,s.parent_stream_id,s.status_card,"
             "g.generation AS session_generation FROM sessions s "
             "LEFT JOIN v2_session_generations g USING(host,session_name) WHERE s.status='open' "
-            "AND (s.role IN ('lead','nexus') OR s.host || ':' || s.session_name=? OR ?)", (desk, fd_unknown)):
+            "AND (s.role IN ('lead','nexus') OR s.assigned_spec_id IS NOT NULL "
+            "OR s.spec_id IS NOT NULL OR s.spec_ids IS NOT NULL)"):
         row = dict(raw)
-        stream = f"{row['host']}:{row['session_name']}"
-        if (row.get("provider") == "composite" or stream.endswith(":assistant")
-                or row.get("presumed_dead_at") or row.get("pane_status") == "pane_dead"):
+        row["stream_id"] = f"{row['host']}:{row['session_name']}"
+        yield row
+
+
+
+def item_seats_conn(conn, spec_id):
+    desk = attendance_desk_conn(conn)
+    return sorted(
+        ({"stream_id": row["stream_id"], "role": row["role"]}
+         for row in attendance_rows_conn(conn)
+         if item_seat(row, row["stream_id"], desk) and spec_id in attendance_ids(row)),
+        key=lambda seat: seat["stream_id"],
+    )
+
+def attendance_conn(conn) -> Attendance:
+    try:
+        desk, unknown = attendance_desk_conn(conn), False
+    except ValueError:
+        desk, unknown = None, True
+    owners, uncertain, eligible = {}, {}, []
+    for row in attendance_rows_conn(conn):
+        stream = row["stream_id"]
+        if (row.get("role") not in LEAD_ROLES or row.get("pane_status") == "pane_dead"
+                or not item_seat(row, stream, desk)):
             continue
-        is_fd = stream == desk and row["session_generation"] == fd.get("session_generation")
-        ids = attendance_ids(row, front_desk=is_fd)
-        known_live = seat_live(row) and row.get("pane_status") == "pane_alive" and row["session_generation"]
-        if fd_unknown and row.get("assigned_spec_id"):
-            uncertain.setdefault(row["assigned_spec_id"], []).append(stream)
+        ids = attendance_ids(row)
+        known_live = not unknown and item_lead_live(row)
         for identity in ids:
             (owners if known_live else uncertain).setdefault(identity, []).append(stream)
-        if known_live and not ids and (is_fd or row.get("role") in {"lead", "nexus"}):
+        if known_live and not ids:
             eligible.append(stream)
-    return Attendance(owners, uncertain, sorted(eligible), desk)
+    return Attendance(owners, uncertain, sorted(eligible), desk[0] if desk else "")
+
+def managed_seat_conn(conn, stream, generation, desk_stream):
+    """An exact open-lane binding, item attendance, or desk ancestry."""
+    row = _session(conn, stream)
+    if not row or row["status"] != "open" or row["session_generation"] != generation:
+        return False
+    if conn.execute("SELECT 1 FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked') "
+                    "AND bound_stream_id=? AND bound_generation=? LIMIT 1", (stream, generation)).fetchone():
+        return True
+    if item_seat(row, stream, attendance_desk_conn(conn)) and attendance_ids(row):
+        return True
+    visited = {stream}
+    parent = row.get("parent_stream_id")
+    while parent and parent not in visited:
+        if parent == desk_stream:
+            return True
+        visited.add(parent)
+        ancestor = _session(conn, parent)
+        parent = ancestor.get("parent_stream_id") if ancestor else None
+    return False
 
 
 def assigned_owners_conn(conn, *, exclude: str | None = None) -> dict[str, list[str]]:
@@ -108,7 +161,7 @@ def commission_ownership_conn(conn, spec, auth, small, deadline):
 
 
 def departure_conn(conn, stream, generation, changes, gate, *, observation_available=True,
-                   recovery=None, deadline=None):
+                   recovery=None, deadline=None, allow_last_owner=False):
     """Under the session graph fence, check only attendance this action removes."""
     from sessions import VerbError
     row = _session(conn, stream)
@@ -118,9 +171,13 @@ def departure_conn(conn, stream, generation, changes, gate, *, observation_avail
     if not row.get("assigned_spec_id") and not row.get("spec_id") and not normalize_spec_ids(row.get("spec_ids")):
         return []
     attendance = attendance_conn(conn)
-    ids = attendance_ids(row, front_desk=stream == attendance.desk)
+    if row.get("role") not in LEAD_ROLES or stream == attendance.desk or not item_seat(row, stream):
+        return []
+    ids = attendance_ids(row)
     if changes is not None:
-        ids -= attendance_ids({**row, **changes}, front_desk=stream == attendance.desk)
+        next_row = {**row, **changes}
+        if next_row.get("role") in LEAD_ROLES and item_seat(next_row, stream):
+            ids -= attendance_ids(next_row)
     refused, warnings = [], []
     if not ids:
         return []
@@ -131,6 +188,10 @@ def departure_conn(conn, stream, generation, changes, gate, *, observation_avail
             continue
         observation = _observation(conn, state, spec)
         if observation_available and observation["known"] and observation["status"] != "in_progress":
+            continue
+        if allow_last_owner and observation_available and observation["known"] and not recovery:
+            warnings.append({"kind": "attendance", "spec_id": spec, "generation": generation, "gate": gate,
+                             "status": "warning", "cause": "last_owner"})
             continue
         cause = recovery
         if cause is None and deadline is not None and time.monotonic() >= deadline:

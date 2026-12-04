@@ -66,12 +66,20 @@ def parse_goal_facts(text: str) -> dict:
               '_detail': {'summary_text': summary_prose['text'], 'summary_text_truncated': summary_prose['truncated'],
                           'summary_line': field_line('goal_summary', summary),
                           'goal_text': goal['text'], 'goal_text_truncated': goal['truncated']}}
-    if 'target_date' in metadata:
-        target = metadata['target_date']
-        if not isinstance(target, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', target):
-            raise ValueError('work_goal_date_invalid')
-        date.fromisoformat(target)
-        result['target_date'] = target
+    if ('parked_at' in metadata) != ('parked_reason' in metadata):
+        raise ValueError('park date and reason must appear together')
+    for field in ('target_date', 'parked_at'):
+        if field in metadata:
+            value = metadata[field]
+            if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+                raise ValueError('work_goal_date_invalid')
+            date.fromisoformat(value)
+            result[field] = value
+    if 'parked_reason' in metadata:
+        reason = metadata['parked_reason']
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 280 or reason.splitlines() != [reason]:
+            raise ValueError('park reason must have 1 to 280 characters on one line')
+        result['parked_reason'] = reason
     if 'icon' in metadata:
         result['icon'] = validate_icon(metadata['icon'])
     if 'status' in metadata:
@@ -191,19 +199,25 @@ def lane_work_status(goals: dict, members: list[dict], index_available: bool) ->
     return 'finished'
 
 
-def goal_class(members: list[dict], working_ids: set[str]) -> str:
+def _moving(member, moving_ids):
+    if moving_ids is None:
+        return _status(member) in MOVING
+    return member['spec_id'] in moving_ids
+
+
+def goal_class(members: list[dict], working_ids: set[str], moving_ids=None) -> str:
     """One of done/working/moving/blocked/queued as d/w/m/b/q, in that order."""
     counted = [member for member in members if _status(member) != 'deprecated']
     if counted and all(_status(member) == 'completed' for member in counted):
         return 'd'
     if any(_status(member) != 'completed' and member['spec_id'] in working_ids for member in counted):
         return 'w'
-    if any(_status(member) in MOVING for member in counted):
+    if any(_moving(member, moving_ids) for member in counted):
         return 'm'
     return 'b' if any(_status(member) == 'blocked' for member in counted) else 'q'
 
 
-def goal_detail(members: list[dict], working: bool) -> dict:
+def goal_detail(members: list[dict], working: bool, moving_ids=None) -> dict:
     """Detail-only goal facts over the goal's full membership."""
     counted = [member for member in members if _status(member) != 'deprecated']
     # The same open, non-exempt population aggregate_members uses for the lane.
@@ -212,7 +226,7 @@ def goal_detail(members: list[dict], working: bool) -> dict:
     known = population and all(member.get('estimate') is not None
                                and member.get('observation', {}).get('quality') == 'fresh' for member in population)
     stamps = [member['_progress_at'] for member in members if member.get('_progress_at')]
-    return {'moving': sum(_status(member) in MOVING for member in counted),
+    return {'moving': sum(_moving(member, moving_ids) for member in counted),
             'blocked': sum(_status(member) == 'blocked' for member in counted), 'working': working,
             'left_h': min(round(sum(member['estimate']['median'] for member in population), 1), 99999.9) if known else None,
             'progress_at': max(stamps) if stamps else None}
@@ -220,8 +234,10 @@ def goal_detail(members: list[dict], working: bool) -> dict:
 
 def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
     goals, seen, classes = [], set(), {}
+    parked_goals = set()
     members = lane.get('_members') or []
     working_ids = lane.get('_working_specs') or set()
+    moving_ids = lane.get('_moving_specs')
     for identity, record in sorted((lane.get('_goals') or {}).items()):
         facts = record['facts']
         wire_id = goal_id(identity)
@@ -229,14 +245,24 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
             raise ValueError('work_goal_id_collision')
         seen.add(wire_id)
         owned = [member for member in members if member.get('goal_id') == wire_id]
-        classes[wire_id] = goal_class(owned, working_ids)
+        classes[wire_id] = goal_class(owned, working_ids, moving_ids)
+        if 'parked_at' in facts:
+            parked_goals.add(wire_id)
         goals.append({'goal_id': wire_id, 'title': wire_title(facts['title']),
                       **goal_progress(owned, certain=record['quality'] == 'fresh' and lane.get('_work_index_available', False)),
                       'rank': facts['rank'],
                       **({'icon': facts['icon']} if 'icon' in facts else {}),
                       **({'target_date': facts['target_date']} if 'target_date' in facts else {}),
-                      **(goal_detail(owned, classes[wire_id] == 'w') if all_goals else {})})
-    order = lambda goal: (goal['rank'], goal['goal_id'])
+                      **({'parked_at': facts['parked_at']} if all_goals and wire_id in parked_goals else {}),
+                      **(goal_detail(owned, classes[wire_id] == 'w', moving_ids) if all_goals else {})})
+
+    def order(goal):
+        return (goal['goal_id'] in parked_goals, goal['rank'], goal['goal_id'])
+
+    def preview_order(goal):
+        parked, rank, identity = order(goal)
+        return (parked, CLASS_GROUP[classes[identity]], rank, identity)
+
     goals.sort(key=order)
     if len(goals) > MAX_COUNT:
         raise ValueError('work_lane_goal_count_overflow')
@@ -244,17 +270,17 @@ def project_goals(lane: dict, *, all_goals: bool = False) -> dict:
         for pos, goal in enumerate(goals):
             goal['pos'] = pos
     selected = goals if all_goals else sorted(
-        sorted(goals, key=lambda goal: (CLASS_GROUP[classes[goal['goal_id']]], *order(goal)))[:8], key=order)
+        sorted(goals, key=preview_order)[:8], key=order)
     result = {'goals': selected, 'goals_total': len(goals)}
     if len(goals) <= 64:
         result['goal_road'] = ''.join(classes[goal['goal_id']] for goal in goals)
     legacy = [member for member in members if not member.get('goal_id') and _status(member) != 'deprecated']
-    default = goal_class(legacy, working_ids) if legacy else None
+    default = goal_class(legacy, working_ids, moving_ids) if legacy else None
     if legacy:
         # Detail facts read every unplaced member; goal_detail leaves deprecated ones out of its counts.
         unplaced = [member for member in members if not member.get('goal_id')]
         result['default_goal'] = {**goal_progress(legacy, certain=lane.get('_work_index_available', False)),
-                                  **(goal_detail(unplaced, default == 'w') if all_goals else {})}
+                                  **(goal_detail(unplaced, default == 'w', moving_ids) if all_goals else {})}
     letters = [classes[goal['goal_id']] for goal in goals] + ([default] if default else [])
     # Working goals count as moving.
     result['goal_classes'] = ''.join(classes[goal['goal_id']] for goal in selected) + (default or '-')

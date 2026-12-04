@@ -955,14 +955,17 @@ class Ledger:
         """Close the reporting stream once its report is durable."""
         host, name = self.sessions.split(row["from_stream_id"])
         try:
-            result = await self.sessions.close(host, name, "report_terminate")
+            result = await self.sessions.close(host, name, "report_terminate",
+                                               expected_generation=row.get("session_generation"))
+        except VerbError as exc:
+            return {"closed": False, "close_error": str(exc), "close_error_code": exc.code, **exc.extra}
         except Exception as exc:  # noqa: BLE001 - a failed close never voids the report
             log.exception("report --terminate close failed stream=%s", row["from_stream_id"])
             return {"closed": False, "close_error": str(exc)}
         # The close ladder can honestly leave the row OPEN (`close.failed`, no
         # deliverable signal). The report is already durable either way, but the
         # terminate result must not claim a close that did not happen.
-        if result.get("failed"):
+        if result.get("failed") or result.get("stale_generation"):
             return {"closed": False, "close_error": result.get("reason")}
         return {
             "closed": True,

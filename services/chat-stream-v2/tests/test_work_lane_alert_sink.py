@@ -130,17 +130,13 @@ async def notices(s):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["off", "record-only", "on"])
-@pytest.mark.parametrize("kind", ["completed", "stale", "estimate_missing"])
+@pytest.mark.parametrize("kind", ["completed", "estimate_missing"])
 async def test_inventory_emits_one_neutral_digest_line_per_episode(tmp_path, monkeypatch, mode, kind):
     monkeypatch.setenv("PENTACLE_ERROR_ALERTS_MODE", mode)
     monkeypatch.setenv("PENTACLE_VOICE_MODE", "off")
     monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_ENABLED", "0")
     async with subject(tmp_path) as s:
         lane = await adopt(s, kind=kind)
-        if kind == "stale":
-            monkeypatch.setattr("work_lanes_projection._iso_now", lambda: "2030-01-01T00:00:00Z")
-            # The lane store's existing sweep clock owns episode evaluation.
-            monkeypatch.setattr("store_work_lanes._now", lambda: "2030-01-01T00:00:00Z")
         await drain(s)
         await drain(s)
         (episode,) = await episodes(s.store)

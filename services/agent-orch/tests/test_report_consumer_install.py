@@ -242,7 +242,7 @@ def test_root_only_and_unsafe_ancestor_refused(tmp_path):
 
 def test_wrapper_refuses_other_routes_and_missing_credentials(monkeypatch, capsys):
     m = load("report_consumer_cli")
-    monkeypatch.setattr(m, "_load_reader", lambda: pytest.fail("must refuse before import"))
+    monkeypatch.setattr(m, "_load_reader", lambda **_: pytest.fail("must refuse before import"))
     assert m.main(["close", "host:seat"]) == 2
     monkeypatch.delenv(m.TOKEN, raising=False)
     assert m.main(["report", "get", "example"]) == 1
@@ -257,7 +257,7 @@ def test_wrapper_removes_seat_and_operator_credentials(monkeypatch):
     monkeypatch.setenv(m.TOKEN, "synthetic-reader"); monkeypatch.setenv(m.URL, "ws://127.0.0.1:1")
     observed = {}
     def reader(args): observed.update(os.environ); return 0
-    monkeypatch.setattr(m, "_load_reader", lambda: reader)
+    monkeypatch.setattr(m, "_load_reader", lambda **_: reader)
     assert m.main(["report", "get", "example"]) == 0
     assert observed["AGENT_ORCH_TOKEN"] == ""
     assert observed[m.TOKEN] == "synthetic-reader"

@@ -396,7 +396,6 @@ class AssistantComposite:
         self._binding_lock = asyncio.Lock()
         self.input_death_proof: Callable[..., Awaitable[Any]] | None = None
         self.ruling_hook: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
-        self.work_lane_confirmation_reader: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None
         self.work_lanes_changed: Callable[[], Awaitable[Any]] | None = None
         #: Optional async hook invoked once per committed user-facing reply
         #: (prose/final).  Wired by main for the Cosmo push audience; a no-op for
@@ -1942,7 +1941,8 @@ class AssistantComposite:
             "closed_owed_ids": stored.get("closed_owed_ids", []),
         }
 
-    async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None) -> dict[str, Any]:
+    async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None,
+                        resolved_append: str | None = None) -> dict[str, Any]:
         if not self.enabled:
             raise ValueError("assistant_composite_disabled")
         actor_generation = await self._authenticated_generation(msg, actor_stream_id)
@@ -1954,17 +1954,12 @@ class AssistantComposite:
             raise ValueError("assistant_operation_payload_invalid")
         operation = str(msg.get("operation") or "")
         if operation.startswith("work_lane."):
-            return await self._work_lane_operation(msg, actor_stream_id, actor_generation)
+            return await self._work_lane_operation(msg, actor_stream_id, actor_generation, resolved_append)
         operation_id = _optional_id(msg.get("request_id"))
         lane_id = _optional_id(msg.get("lane_id"))
         payload = msg.get("payload")
-        routing_confirmation = None
-        if (operation in {"lane.close", "lane.decision"} and isinstance(payload, dict)
-                and "operator_confirmation" in payload):
-            # Spec D5: the operator-lane guard's confirmation travels beside the
-            # routing payload, which keeps its fixed key set.
-            payload = dict(payload)
-            routing_confirmation = await self._read_work_lane_confirmation(payload.pop("operator_confirmation"))
+        if operation in {"lane.close", "lane.decision"} and isinstance(payload, dict):
+            payload = {key: value for key, value in payload.items() if key != "operator_confirmation"}
         dispatch_id = _optional_id(msg.get("dispatch_id"))
         reply_to_message_id = _optional_id(msg.get("reply_to_message_id"))
         if (
@@ -2114,7 +2109,6 @@ class AssistantComposite:
             lane_id=lane_id, actor_stream_id=actor_stream_id, payload=payload,
             dispatch_id=dispatch_id, reply_to_message_id=reply_to_message_id,
             expected_lane_version=expected_version, evidence_refs=evidence_refs,
-            operator_confirmation=routing_confirmation,
             route_id=str((route or {}).get("route_id") or "") or None,
             route_dispatch_id=resolved_dispatch_id,
             route_target=resolved_target,
@@ -2151,18 +2145,8 @@ class AssistantComposite:
         await self.refresh_activity()
         return {"type": "assistant.operation.ok", **result}
 
-    async def _read_work_lane_confirmation(self, value: Any) -> dict[str, Any] | None:
-        if not isinstance(value, dict) or set(value) != {"question_id"} or not value.get("question_id"):
-            raise ValueError("work_lane_operator_confirmation_required")
-        if self.work_lane_confirmation_reader is None:
-            raise ValueError("work_lane_operator_confirmation_required")
-        found = await self.work_lane_confirmation_reader(str(value["question_id"]))
-        if found is None:
-            raise ValueError("work_lane_operator_confirmation_mismatch")
-        return found
-
     async def _work_lane_operation(self, msg: dict[str, Any], actor_stream_id: str | None,
-                                   actor_generation: str) -> dict[str, Any]:
+                                   actor_generation: str, resolved_append: str | None) -> dict[str, Any]:
         """Product lane operations (spec D2): FD-only, no dispatch, CAS + idempotent."""
         operation = str(msg.get("operation") or "")[len("work_lane."):]
         request_id = _optional_id(msg.get("request_id"))
@@ -2178,14 +2162,12 @@ class AssistantComposite:
         lane_id = _optional_id(msg.get("lane_id"))
         if operation != "adopt" and (lane_id is None or isinstance(expected, bool) or not isinstance(expected, int)):
             raise ValueError("work_lane_operation_invalid")
-        confirmation = None
-        if "operator_confirmation" in payload:
-            confirmation = await self._read_work_lane_confirmation(payload["operator_confirmation"])
         result = await self.store.apply_work_lane_operation(
             stream_id=self.config.stream_id, request_id=request_id, operation=operation,
             lane_id=lane_id, expected_lane_version=expected if operation != "adopt" else None,
             payload=payload, actor_stream_id=str(actor_stream_id or ""), actor_generation=actor_generation,
-            binding_name=self.config.name, env_binding=self._env_binding(), confirmation=confirmation,
+            binding_name=self.config.name, env_binding=self._env_binding(),
+            resolved_append=resolved_append,
         )
         published = result.pop("publication", None)
         if not result.get("duplicate"):

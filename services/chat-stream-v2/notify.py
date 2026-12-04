@@ -41,6 +41,7 @@ import re
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -451,7 +452,7 @@ class Notify:
         return reconciled
 
     def wire_handlers(self) -> dict[str, Callable[[dict[str, Any]], Awaitable[Any]]]:
-        prompt = {f"prompt.{v}": self.prompt for v in ("ask", "status", "answer", "cancel", "list")}
+        prompt = {f"prompt.{v}": self.prompt for v in ("ask", "status", "answer", "cancel", "list", "snooze")}
         notif = {f"notification.{v}": self.notification
                  for v in ("create", "resolve_by_dedup", "await", "list", "resolve")}
         return {**prompt, **notif, "voice_answer.answer": self.voice_answer}
@@ -504,6 +505,7 @@ class Notify:
             "options": options,
             "state": question.get("state"),
             "answer": question.get("answer"),
+            "snoozed_until": question.get("snoozed_until"),
         }
         if envelope.get("allow_custom") is True:
             payload["allow_custom"] = True
@@ -888,6 +890,8 @@ class Notify:
                 return await self._prompt_answer(msg, request_id)
             if verb == "prompt.cancel":
                 return await self._prompt_cancel(msg, request_id)
+            if verb == "prompt.snooze":
+                return await self._prompt_snooze(msg, request_id)
             if verb == "prompt.list":
                 return await self._prompt_list(msg, request_id)
             return self._prompt_error(request_id, "prompt_unknown_command", command=verb)
@@ -1361,13 +1365,37 @@ class Notify:
             response["notification"] = client
         return response
 
+    async def _prompt_snooze(self, msg: dict, request_id: str) -> dict:
+        qid = msg.get("question_id")
+        auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        if auth.get("operator_authenticated") is not True and not await self._is_bound_front_desk(auth):
+            return self._prompt_error(request_id, "question_unauthorized", question_id=_nullable_text(qid))
+        fields = {"type", "request_id", "from_stream_id", "actor_stream_id", "stream_token", "local_admin_token",
+                  "_auth_context", "question_id", "until"}
+        if msg.keys() - fields:
+            return self._prompt_error(request_id, "prompt_invalid", message="unexpected snooze fields")
+        if not isinstance(qid, str) or not qid or qid != qid.strip():
+            return self._prompt_error(request_id, "prompt_invalid", message="question_id must be an exact nonempty ID")
+        until = msg.get("until")
+        if "until" not in msg or (until is not None and not isinstance(until, str)):
+            return self._prompt_error(request_id, "prompt_invalid", question_id=qid,
+                                      message="until must be a future UTC timestamp or null")
+        question, changed = await self._db.call("snooze_agent_question", qid, until)
+        if changed:
+            await self._broadcast_notification_by_id(question["notification_id"])
+        return {"type": "prompt.snooze.ok", "request_id": request_id, "ok": True, "question": question}
+
     async def open_questions_by_spec(self) -> dict[str, dict[str, Any]]:
-        """Open question count and oldest open question per spec, for lane member rows."""
+        """Keep every open item's key and count only questions that need an answer now."""
+        now = datetime.now(timezone.utc)
         out: dict[str, dict[str, Any]] = {}
         for question in await self._db.call("list_agent_questions", open_only=True):
             spec_id = question.get("spec_id")
             if spec_id:
                 entry = out.setdefault(spec_id, {"count": 0, "first_question_id": None})
+                until = question.get("snoozed_until")
+                if until is not None and datetime.fromisoformat(until) > now:
+                    continue
                 entry["count"] += 1
                 entry["first_question_id"] = question.get("question_id")  # newest first: ends on the oldest
         return out
@@ -1865,8 +1893,7 @@ class Notify:
     # -- expiry loop (loop rules) -----------------------------------------
 
     async def expire_once(self, *, cap: int = 200) -> int:
-        """One expiry pass: expire due rows, then post-process up to `cap` of
-        them (broadcast the expired card so UIs drop it). Returns the count."""
+        """Expire due notifications, broadcast up to `cap` expirations and return due snoozes."""
         await self.recover_once()
         expired_ids = await self._db.call("expire_due")
         for nid in list(expired_ids)[:cap]:
@@ -1876,6 +1903,8 @@ class Notify:
             client_record = await self._serialize(record)
             if self._broadcast is not None:
                 await self._broadcast({"type": "notification", "notification": client_record})
+        for nid in await self._db.call("return_due_snoozed_questions"):
+            await self._broadcast_notification_by_id(nid)
         return len(expired_ids)
 
     # -- asker lifetime (D3) ----------------------------------------------
@@ -1921,49 +1950,6 @@ class Notify:
         if not stored:
             return True
         return _nullable_text(row.get("session_generation")) == stored
-
-    async def work_lane_confirmation(self, question_id: str) -> dict | None:
-        """Facts of an answered or notice-consumed lane confirmation (spec D5).
-
-        The work-lane store verifies lane, action, producer, answer and the
-        persisted resolution ``actor_class``, and consumes the id once. Notice
-        delivery consumption is separate from the lane store's single-use guard.
-        A selected option is the decision; accompanying text remains a comment.
-        """
-        question = await self._db.call("get_agent_question", question_id)
-        if not question:
-            return None
-        context = (question.get("envelope") or {}).get("context")
-        answer = question.get("answer") or {}
-        notification = None
-        if question.get("notification_id"):
-            notification = await self._db.call("get_notification", question["notification_id"])
-        resolution = (notification or {}).get("resolution") or {}
-        if isinstance(resolution, str):
-            try:
-                resolution = json.loads(resolution)
-            except ValueError:
-                resolution = {}
-        value = answer.get("value")
-        selections = answer.get("selections")
-        if isinstance(value, dict):
-            chosen = value.get("answer")
-        elif isinstance(selections, list) and len(selections) == 1:
-            chosen = selections[0]
-        else:
-            chosen = value
-        chosen = str(chosen) if chosen not in (None, "") else None
-        resolution_class = resolution.get("actor_class") if isinstance(resolution, dict) else None
-        return {
-            "question_id": question_id,
-            "producer_stream_id": question.get("producer_stream_id"),
-            "work_lane_confirmation": ({"lane_id": context.get("lane_id"), "action": context.get("action")}
-                                       if isinstance(context, dict)
-                                       and context.get("schema") == "WorkLaneConfirmationV1" else None),
-            "answer": chosen if question.get("state") in {"answered", "consumed"} else None,
-            "actor_class": (resolution_class if resolution_class == answer.get("actor_class")
-                            else "mismatch"),
-        }
 
     async def _expire_stale_question(self, question: dict) -> dict | None:
         producer = _nullable_text(question.get("producer_stream_id"))
@@ -2260,26 +2246,9 @@ class Notify:
             # allow_custom is canonical true on EVERY question (free text is
             # always admissible), and context is never a second prose channel.
             "allow_custom": True,
-            "context": _typed_work_lane_confirmation(raw_context),
+            "context": None,
         })
         return normalized_envelope, normalized_actions
-
-
-def _typed_work_lane_confirmation(context: Any) -> dict | None:
-    """The one structured context kept on a question: the work-lane confirmation key.
-
-    It carries no prose (body stays the only readable channel); it binds an
-    operator answer to exactly one lane and one guarded action (work lanes D5).
-    """
-    if not isinstance(context, dict) or context.get("schema") != "WorkLaneConfirmationV1":
-        return None
-    lane_id, action = context.get("lane_id"), context.get("action")
-    if (set(context) != {"schema", "lane_id", "action"} or not isinstance(lane_id, str)
-            or not 0 < len(lane_id) <= 128
-            or action not in ("set_state:done", "set_owner:fd", "lane.close", "lane.decision:cancel")):
-        raise QuestionFormatError(field="context", rule="context_cap_bypass",
-                                  message="work-lane confirmation context must be {schema, lane_id, action}")
-    return {"schema": "WorkLaneConfirmationV1", "lane_id": lane_id, "action": action}
 
 
 def _answer_back_text(answer: dict) -> str:

@@ -646,6 +646,53 @@ def _send_receipt_row(
     return result
 
 
+def _coalesced_winner(conn, row, display_text, attachments):
+    import receipt_proof
+    from tell_proof import delivery_wire, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE
+
+    winner = _send_receipt_row(row, include_rowid=True)
+    if (row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES
+            or row["display_text"] != display_text or row["attachments_json"] != attachments):
+        return winner
+    target, reason = row["to_stream_id"], row["reason"] or ""
+    source = [row["request_id"], row["receipt_id"]]
+    if reason.startswith("coalesced_replay:"):
+        source = (winner.get("meta") or {}).get("_replay_source")
+        if not isinstance(source, list) or len(source) != 2 or not all(isinstance(k, str) for k in source):
+            return winner
+    winner["replay_source"] = source
+    # Any refused or conflicting physical claim makes this lookup inconclusive.
+    bound = history_query(conn,
+        "SELECT r.*,e.event_json,e.session_created_at AS birth FROM v2_send_receipts r JOIN session_event_tail e "
+        "ON e.event_id=CASE WHEN json_valid(r.meta_json) THEN json_extract(r.meta_json,'$._input_proof.proof_event_id') END AND e.stream_id=r.to_stream_id "
+        "WHERE r.to_stream_id=?1 AND r.request_id=?2 AND r.receipt_id=?3 AND NOT EXISTS "
+        "(SELECT 1 FROM v2_send_receipts x WHERE x.to_stream_id=?1 AND x.request_id=?2 AND "
+        "(x.state='not_landed' OR x.reason='front_desk_held' OR x.display_text!=?4 OR x.attachments_json!=?5)) "
+        "ORDER BY r.rowid DESC LIMIT 1", (target, *source, display_text, attachments)).fetchone()
+    if bound is None:
+        return winner
+    birth, generation = _history_lifecycle_conn(conn, target, None)
+    proof = receipt_proof.bound_input_proof(bound, birth, generation)
+    event = json.loads(bound["event_json"])
+    wire = delivery_wire(event)
+    if (not proof or bound["birth"] != birth or event.get("kind") not in {"TELL", "USER"}
+            or event.get("stream_id") != target or not isinstance(wire, str) or wire != proof.get("wire_text")
+            or hashlib.sha256(wire.encode()).hexdigest() != proof.get("wire_sha256")
+            or isinstance(event.get("raw"), dict) and event["raw"].get("bug_ref") == "ambiguous_delivery_span"):
+        return winner
+    if [event.get("request_id"), event.get("receipt_id")] != source:
+        mirror = history_query(conn, "SELECT meta_json FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+            "AND receipt_id=? AND reason LIKE 'coalesced_replay:%' ORDER BY rowid DESC LIMIT 1",
+            (target, event.get("request_id"), event.get("receipt_id"))).fetchone()
+        if not mirror or json.loads(mirror["meta_json"]).get("_replay_source") != source:
+            return winner
+    rival = history_query(conn, f"SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
+        f"AND {RECEIPT_PROOF_WIRE}=? AND receipt_id!=? LIMIT 1", (target, wire, source[1])).fetchone()
+    if not rival:
+        winner.update(state="landed", delivery="landed", submission_confirmed=True)
+    return winner
+
+
 def _project_send_receipt_row(
     conn: sqlite3.Connection, row: sqlite3.Row, **options: bool,
 ) -> dict[str, Any]:
@@ -2314,6 +2361,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.execute("RELEASE assistant_operation_constraint")
                     raise
             ensure_work_lane_schema(conn)
+            from work_item_tracking import retire_lane_alerts
+            retire_lane_alerts(conn, _routing_iso_now())
+            from store_work_lanes import repair_duplicate_lane_leads
+            repair_duplicate_lane_leads(conn)
             for ddl in (*EXTERNAL_WORK_DDL, *SCREEN_LEASE_DDL):
                 conn.execute(ddl)
             conn.execute(REPORTS_DDL)
@@ -2342,6 +2393,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "ALTER TABLE v2_send_receipts ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'"
                 )
             conn.execute(CLOSE_AUDIT_DDL)
+            if "result_json" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_close_audit)")}:
+                conn.execute("ALTER TABLE v2_close_audit ADD COLUMN result_json TEXT")
             conn.execute(CLOSE_AUDIT_INDEX_DDL)
             for ddl in SCHEDULE_DDL:
                 conn.execute(ddl)
@@ -2654,7 +2707,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             self._read_ready.notify_all()
         return await fut
 
-    async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False) -> Any:
+    async def submit(self, fn: Callable[[sqlite3.Connection], Any], *, settle_on_cancel: bool = False, send_trace=None) -> Any:
         """Run `fn(conn)` on the store thread; await its result.
 
         `settle_on_cancel` callers (attachment lock owners) keep awaiting an
@@ -2699,6 +2752,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if timing is not None and timing.owner is not None and fut.done() and not fut.cancelled():
                 stamps = getattr(fut, "store_timestamps", None)
                 if stamps is not None:
+                    if send_trace is not None:
+                        send_trace.update(writer_enqueue=stamps[0], writer_start=stamps[1])
                     timing.add(*stamps)
                     timing.resume_s += time.monotonic() - stamps[2]
 
@@ -3742,6 +3797,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         expected_spec_source: dict[str, Any] | None = None,
         attendance_gate: str | None = None,
         attendance_available: bool = True,
+        attendance_admission: tuple[str, str] | None = None,
         transfer_child_watch_custody: bool = False,
         role_provenance: tuple[str, str | None, str | None] | None = None,
         authority_holder: tuple[str, str | None] | None = None,
@@ -3788,6 +3844,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 from work_attendance import departure_conn
                 current = _session_for_stream_conn(conn, f"{host}:{session_name}")
                 if current:
+                    if attendance_admission:
+                        from work_item_admission import require_working_assignment_conn
+                        require_working_assignment_conn(conn, current, cols, *attendance_admission)
                     departure_conn(conn, f"{host}:{session_name}", current["session_generation"],
                                    cols, attendance_gate, observation_available=attendance_available, deadline=attendance_deadline)
             custody_child = _session_for_stream_conn(conn, f"{host}:{session_name}") if transfer_child_watch_custody else None
@@ -4019,6 +4078,37 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             }
         return await self.submit(_op)
 
+    @staticmethod
+    def _transfer_children_on_close(conn, source, generation, transfer):
+        """Commit ownership, watches and the FD notice with the parent close."""
+        from outbound_notices import ensure_notice_marker
+        from store_routing import _insert_outbound_notice_conn
+        from store_watch_wake import move_watch_custody_conn, prepare_inherited_watch_requests
+
+        desk = transfer["desk"]
+        target = desk["stream_id"]
+        children = transfer["children"]
+        for child in children:
+            stream = child["stream_id"]
+            identity = (stream, child["session_generation"])
+            prepare_inherited_watch_requests(conn, source, generation, target, desk["session_generation"], identity)
+            move_watch_custody_conn(conn, source, generation, target, desk["session_generation"], child=identity)
+            moved = conn.execute(
+                "UPDATE sessions SET parent_stream_id=? WHERE host=? AND session_name=? "
+                "AND status='open' AND parent_stream_id=? AND EXISTS (SELECT 1 FROM v2_session_generations g "
+                "WHERE g.host=sessions.host AND g.session_name=sessions.session_name AND g.generation=?)",
+                (target, *stream.split(":", 1), source, child["session_generation"]))
+            if moved.rowcount != 1:
+                raise ValueError("child ownership changed during close")
+            install_default_conn(conn, stream, time.time())
+        notice = "close-children-" + generation
+        names = ", ".join(child["stream_id"] for child in children)
+        body = (f"{source} closed. Its open children are now yours: {names}. "
+                "Decide what to do with each seat or ask the operator for a ruling.")
+        _insert_outbound_notice_conn(conn, notice_id=notice, tell_id=notice, dedupe_key=notice,
+            kind="operator_close_children", recipient_stream_id=target, source_stream_id=source,
+            metadata={"root_generation": desk["session_generation"]}, body=ensure_notice_marker(notice, body))
+
     async def mark_closed(
         self,
         host: str,
@@ -4051,6 +4141,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         generation-mismatch no-op).
         """
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            transfer = (attribution or {}).get("child_transfer")
+            if transfer:
+                # Reserve the writer before checking the generation. Watch custody
+                # must move while its source is still open; the CAS below closes it.
+                conn.execute("BEGIN IMMEDIATE")
+                source = f"{host}:{session_name}"
+                current = _session_for_stream_conn(conn, source)
+                if current and current["status"] == "open" and current["session_generation"] == expected_generation:
+                    self._transfer_children_on_close(conn, source, expected_generation, transfer)
             set_cols = "status='closed', closed_at=?, pane_status=?"
             params: list[Any] = [closed_at, pane_status]
             if close_kind is not None:
@@ -4121,12 +4220,17 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             )
             conn.execute("DELETE FROM v2_routing_integrity WHERE stream_id=?", (stream_id,))
             conn.execute("DELETE FROM v2_nudge_state WHERE stream_id=?", (stream_id,))
-            # Attribute the close in the SAME transaction as the CAS UPDATE, so a
-            # closed row can never exist without its audit row.
-            _insert_close_audit(conn, _close_audit_payload(
-                host=host, session_name=session_name, close_kind=close_kind,
-                disposition="closed", attribution=attribution, reason=reason,
-            ))
+            # Persist the successful request with the close's existing audit.
+            audit = _close_audit_payload(host=host, session_name=session_name, close_kind=close_kind,
+                                         disposition="closed", attribution=attribution, reason=reason)
+            _insert_close_audit(conn, audit)
+            if audit["closed_by"] and audit["request_id"]:
+                outcome = {"already_closed": False, "closed": True, "failed": False,
+                           "session_generation": expected_generation,
+                           "reap_status": (attribution or {}).get("reap_status", "unknown"),
+                           "warnings": (attribution or {}).get("close_warnings", [])}
+                conn.execute("UPDATE v2_close_audit SET result_json=? WHERE audit_id=?",
+                             (json.dumps(outcome), audit["audit_id"]))
             if close_kind not in NO_EVIDENCE_CLOSE_KINDS and death_evidence in DEATH_EVIDENCE:
                 bound.extend(_sweep_unproven_sends_conn(conn, host, session_name, expected_generation,
                                                         death_evidence) or ())
@@ -4197,14 +4301,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> dict[str, Any] | None:
         """CAS the reconciler's death transition to one unreserved row generation."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            from work_attendance import assigned_owners_conn, attendance_ids, record_attendance_cause
-            from store_lifecycle_authority import configured, front_desk_principal
+            from work_attendance import (LEAD_ROLES, assigned_owners_conn, attendance_desk_conn,
+                                         attendance_ids, item_seat, record_attendance_cause)
             stream_id = f"{host}:{session_name}"
             prior = _session_for_stream_conn(conn, stream_id)
             try:
-                desk = front_desk_principal(conn, configured(conn)) or {}
+                desk = attendance_desk_conn(conn)
             except ValueError:
-                desk = {}
+                desk = None
             cur = conn.execute(
                 "UPDATE sessions SET status='closed', closed_at=?, pane_status='pane_dead', "
                 "presumed_dead_at=?, presumed_dead_fired_at=?, dead_open_closed_at=? "
@@ -4223,7 +4327,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if cur.rowcount == 0:
                 conn.commit()
                 return None
-            lost = attendance_ids(prior, front_desk=desk.get("stream_id") == stream_id)
+            lost = attendance_ids(prior) if (prior and prior.get("role") in LEAD_ROLES
+                                            and item_seat(prior, stream_id, desk)) else set()
             if lost:
                 remaining = assigned_owners_conn(conn)
                 for spec in lost:
@@ -4290,9 +4395,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
-    async def latest_close_audit(self, stream_id: str) -> dict[str, Any] | None:
-        """The most recent close-attribution row for a stream, or None."""
+    async def close_request_result(self, stream_id: str, attribution: dict | None) -> dict | None:
+        actor, request = ((attribution or {}).get(key) for key in ("closed_by", "request_id"))
+        if not actor or not request:
+            return None
+        audit = await self.latest_close_audit(stream_id, replay_key=(actor, request))
+        return json.loads(audit["result_json"]) if audit else None
+
+    async def latest_close_audit(
+        self, stream_id: str, *, replay_key: tuple[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Latest close attribution, or the first successful audit for a replay key."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            if replay_key is not None:
+                row = conn.execute("SELECT result_json FROM v2_close_audit WHERE stream_id=? AND closed_by=? "
+                                   "AND request_id=? AND result_json IS NOT NULL ORDER BY created_at,rowid LIMIT 1",
+                                   (stream_id, *replay_key)).fetchone()
+                return {"result_json": row[0]} if row else None
             row = conn.execute(
                 f"SELECT {_CLOSE_AUDIT_COLUMNS} FROM v2_close_audit "
                 "WHERE stream_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -4655,17 +4774,31 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     # -- reserved stream-id fencing (ledger req 4) -------------------------
 
-    async def children_of(self, parent_stream_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _children_of_conn(conn: sqlite3.Connection, parent_stream_id: str, check_children=None) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM sessions WHERE parent_stream_id=? AND status='open'",
+            (parent_stream_id,),
+        ).fetchall()
+        if rows and check_children is not None:
+            check_children(conn)
+        return [_session_row(conn, r) for r in rows]
+
+    async def _children_for_desk_transfer(self, parent_stream_id, check_children):
+        def _op(conn):
+            return self._children_of_conn(conn, parent_stream_id, check_children)
+
+        return await self.submit(_op)
+
+    async def children_of(self, parent_stream_id: str, *, check_children=None) -> list[dict[str, Any]]:
         """Open sessions whose direct parent is `parent_stream_id` — the handoff
         reparent set (v1 Pin 7: enumerate by `parent_stream_id ==` plainly, no
         visibility/online filter)."""
+        if check_children is not None:
+            return await self._children_for_desk_transfer(parent_stream_id, check_children)
 
-        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                "SELECT * FROM sessions WHERE parent_stream_id=? AND status='open'",
-                (parent_stream_id,),
-            ).fetchall()
-            return [_session_row(conn, r) for r in rows]
+        def _op(conn):
+            return self._children_of_conn(conn, parent_stream_id)
 
         return await self.submit(_op)
 
@@ -5376,7 +5509,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             from work_item_tracking import check_input
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                check_input(conn, tell_id, *tracking_target)
+                check_input(conn, tell_id, *tracking_target,
+                            external_config=getattr(self, "external_work_config", None),
+                            question_specs=self._tracking_question_specs)
                 return _op(conn)
 
         row_id = await self.submit(prepare_tracking if tracking_target is not None else _op)
@@ -7146,7 +7281,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 conn.rollback()
                 raise
 
-        inserted, committed_at, fates = await self.submit(_op)
+        trace = next((e["send_trace"] for e in entries if e.get("send_trace")), None)
+        inserted, committed_at, fates = await self.submit(_op, **({"send_trace": trace} if trace else {}))
         if mirror_fates is not None:
             mirror_fates.extend(fates.get(index) for index in range(len(inserted)))
         # Count committed sequences before post-commit proof reconciliation.
@@ -7154,7 +7290,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if timing is not None and timing.owner is not None and timing.owner is asyncio.current_task():
             timing.events_appended += sum(isinstance(result, int) for result in inserted or ())
         if inserted is not None:
-            for entry, result in zip(entries, inserted):
+            for entry, result, prepared_row in zip(entries, inserted, prepared):
+                if trace and entry.get("send_trace") is trace and type(result) is int and trace["event_id"] is None:
+                    trace.update(prepare=prepared_row[4], event_id=result, commit=committed_at)
                 if result is not ENTRY_DROPPED:
                     if committed_at is not None and result is not None:
                         transcript_at = _iso_epoch(entry["event"].get("timestamp"))
@@ -7579,7 +7717,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 and str(latest["state"]) != "not_landed"
                 and str(latest["delivery"]) != "not_landed"
             ):
-                return {"coalesced": True, "winner": _send_receipt_row(latest, include_rowid=True)}
+                return {"coalesced": True, "winner": _coalesced_winner(conn, latest, display_text, encoded_attachments)}
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,

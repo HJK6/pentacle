@@ -7,8 +7,9 @@ import type {
   PentacleEventBucket,
   PentacleStreamState,
 } from '../types/pentacle';
+import { PENTACLE_PER_STREAM_MAX_EVENTS } from './pentacleEventLimit';
+export { PENTACLE_PER_STREAM_MAX_EVENTS } from './pentacleEventLimit';
 
-export const PENTACLE_PER_STREAM_MAX_EVENTS = 1200;
 // Interim G5 budget: one unit is one plain event; text, attachments, and
 // optimistic rows add deterministic schema-weighted units below. Lane 1B must
 // revisit this 20-stream assumption using peak weighted cost + device memory.
@@ -107,21 +108,25 @@ function freezeEvents(events: readonly PentacleEvent[]): PentacleEvent[] {
   return Object.freeze(copied) as unknown as PentacleEvent[];
 }
 
-function capStreamEvents(events: readonly PentacleEvent[], limit: number) {
+// Keep a recoverable durable suffix after backfill, without changing survivor order.
+export function capStreamEvents<T extends { daemon_seq: number; client_origin?: boolean }>(events: readonly T[], limit: number): readonly T[] {
   if (events.length <= limit) return events;
   const removeCount = events.length - limit;
-  const removable = events
-    .map((event, index) => ({ event, index }))
+  const removable = events.map((event, index) => ({ event, index }))
     .filter(({ event }) => event.client_origin !== true)
-    .slice(0, removeCount);
+    .sort((left, right) => {
+      const a = left.event.daemon_seq, b = right.event.daemon_seq;
+      const aValid = Number.isFinite(a), bValid = Number.isFinite(b);
+      if (aValid !== bValid) return aValid ? 1 : -1;
+      return (aValid && bValid ? Number(a) - Number(b) : 0) || left.index - right.index;
+    }).slice(0, removeCount);
   const removed = new Set(removable.map(({ index }) => index));
   if (removed.size < removeCount) {
-    for (let index = 0; index < events.length && removed.size < removeCount; index += 1) {
-      removed.add(index);
-    }
+    for (let index = 0; index < events.length && removed.size < removeCount; index += 1) removed.add(index);
   }
   return events.filter((_event, index) => !removed.has(index));
 }
+
 
 function activeOptimisticPin(state: PentacleStreamState, streamId: string) {
   return Object.values(state.optimisticSends ?? {}).some((send) => send.stream_id === streamId);

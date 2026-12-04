@@ -54,6 +54,7 @@ from .wsclient import (
     voice_answer_once,
     prompt_ask_once,
     prompt_cancel_once,
+    prompt_snooze_once,
     prompt_list_once,
     prompt_status_once,
     reconcile_status_once,
@@ -397,6 +398,24 @@ def _print_response(response: dict[str, object]) -> None:
     print(json.dumps(response, separators=(",", ":")))
     if response.get("error") == "daemon_died":
         print(str(response.get("recovery")), file=sys.stderr)
+
+
+def _public_session_reply(response: dict[str, object]) -> dict[str, object]:
+    """Drop credential metadata from CLI write acknowledgements."""
+    public = dict(response)
+    public.pop("pool_id", None)
+    session = response.get("session")
+    if isinstance(session, dict):
+        private_fields = {"token_hash", "token_hash_version", "jsonl_path", "observer_binding", "account_binding"}
+        public_session = {key: value for key, value in session.items() if key not in private_fields}
+        usage = public_session.get("usage")
+        if isinstance(usage, dict):
+            public_session["usage"] = {key: value for key, value in usage.items() if key != "account_binding"}
+        override = public_session.get("pool_override")
+        if isinstance(override, dict):
+            public_session["pool_override"] = {key: value for key, value in override.items() if key != "pool_id"}
+        public["session"] = public_session
+    return public
 
 
 def _spawn_ack_schemas() -> dict[str, object]:
@@ -1266,7 +1285,7 @@ def spawn(args: argparse.Namespace) -> int:
             _print_response(response)
             print(f"agent-orch spawn: {message}", file=sys.stderr)
             return exit_code
-        _print_response(response)
+        _print_response(_public_session_reply(response))
         return 0 if response.get("type") == "spawn.ok" and response.get("ok") is not False else 1
     try:
         if handoff:
@@ -1418,7 +1437,7 @@ def spawn(args: argparse.Namespace) -> int:
                 role_source=role_source,
                 loaded_baseline=loaded_baseline,
             )
-        _print_response(response)
+        _print_response(_public_session_reply(response))
         return 0 if _schedule_ok(response) else 1
     initial_prompt_payload, prompt_exit = _capture_initial_prompt(
         args, config, baseline_content=baseline_content,
@@ -1531,7 +1550,7 @@ def spawn(args: argparse.Namespace) -> int:
             role_source=role_source,
             loaded_baseline=loaded_baseline,
         )
-    _print_response(response)
+    _print_response(_public_session_reply(response))
     if response.get("error_code") == "replayed_stream_dead":
         print(
             f"agent-orch spawn: seat {response.get('stream_id')} for this spawn key is dead "
@@ -3010,6 +3029,26 @@ def prompt_cancel(args: argparse.Namespace) -> int:
         return exit_code
 
 
+def prompt_snooze(args: argparse.Namespace) -> int:
+    if args.until is not None and len(args.until) != 1:
+        print("agent-orch prompt snooze: provide --until once", file=sys.stderr)
+        return 2
+    payload = {"type": "prompt.snooze", "question_id": args.question_id,
+               "until": None if args.clear else args.until[0]}
+    try:
+        response = asyncio.run(prompt_snooze_once(load_config(), payload, timeout=args.timeout))
+        print(json.dumps(response, separators=(",", ":")))
+        return 0 if response.get("type") == "prompt.snooze.ok" else 1
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        response, exit_code, message = _direct_rpc_transport_error("prompt", None, exc)
+        response["question_id"] = args.question_id
+        print(json.dumps(response, separators=(",", ":")))
+        print(f"agent-orch prompt snooze: {message}", file=sys.stderr)
+        return exit_code
+
+
 def prompt_list(args: argparse.Namespace) -> int:
     payload: dict[str, object] = {"type": "prompt.list"}
     if getattr(args, "from_stream_id", None):
@@ -3474,7 +3513,7 @@ def role_set(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"agent-orch role set: connection dropped after request may have been sent: {exc}", file=sys.stderr)
         return 65
-    print(json.dumps(response, separators=(",", ":")))
+    print(json.dumps(_public_session_reply(response), separators=(",", ":")))
     return 0 if response.get("type") == "role.set.ok" else 1
 
 
@@ -3563,7 +3602,7 @@ def status(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch status: {message}", file=sys.stderr)
         return exit_code
-    _print_response(response)
+    _print_response(_public_session_reply(response))
     return 0 if response.get("type") == "status_card.ok" else 1
 
 
@@ -3845,7 +3884,7 @@ def close(args: argparse.Namespace) -> int:
     if _close_intent_saved(response):
         print(_CLOSE_SAVED_NOTICE)
         return 0
-    _print_response(response)
+    _print_response(_public_session_reply(response))
     return 0 if response.get("type") in {"close.ok", "close.already_closed"} else 1
 
 
@@ -5330,7 +5369,7 @@ def visibility_set(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch visibility set: {message}", file=sys.stderr)
         return exit_code
-    print(json.dumps(response, separators=(",", ":")))
+    print(json.dumps(_public_session_reply(response), separators=(",", ":")))
     return 0 if response.get("type") == "set_visibility.ok" else 1
 
 
@@ -5358,7 +5397,7 @@ def spec_update(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch spec {args.spec_command}: {message}", file=sys.stderr)
         return exit_code
-    print(json.dumps(response, separators=(",", ":")))
+    print(json.dumps(_public_session_reply(response), separators=(",", ":")))
     return 0 if response.get("type") == "session.spec_update.ok" else 1
 
 
@@ -5522,6 +5561,7 @@ def inspect(args: argparse.Namespace) -> int:
                 args.stream_id,
                 msg_id=args.msg_id,
                 event_tail=args.event_tail,
+                include_usage_provenance=getattr(args, "usage_provenance", False),
                 timeout=float(getattr(args, "timeout", 30.0) or 30.0),
             )
         )
@@ -5532,12 +5572,14 @@ def inspect(args: argparse.Namespace) -> int:
         _print_response(response)
         print(f"agent-orch inspect: {message}", file=sys.stderr)
         return exit_code
+    raw = response.get("inspect") if isinstance(response.get("inspect"), dict) else response
     if args.json:
-        raw = response.get("inspect") if isinstance(response.get("inspect"), dict) else response
         print(json.dumps(raw, separators=(",", ":")))
     elif response.get("type") == "inspect_stream.ok" or response.get("ok"):
         max_text = None if getattr(args, "full", False) else getattr(args, "max_text", None) or 160
         _print_inspect_pretty(response, max_text=max_text)
+        if getattr(args, "usage_provenance", False) and "usage_provenance" in raw:
+            print("usage_provenance:", json.dumps(raw["usage_provenance"]))
     else:
         print(json.dumps(response, separators=(",", ":")), file=sys.stderr)
     return 0 if response.get("type") == "inspect_stream.ok" or response.get("ok") else 1
@@ -5778,7 +5820,11 @@ def build_parser() -> argparse.ArgumentParser:
     thread_parser.add_argument("--timeout", type=float, default=30.0)
     thread_parser.set_defaults(func=thread)
     spawn_parser.add_argument("--objective", help="One-line objective; derived from the brief when omitted and truncated to 120 code points")
-    spawn_parser.add_argument("--visibility", choices=["default", "nested", "hidden"])
+    spawn_parser.add_argument(
+        "--visibility", choices=["default", "nested", "hidden"],
+        help="For an operator standby chat, use default from the current front desk with a roster "
+             "objective and no initial prompt or role. See the agent-orch README standby chat recipe.",
+    )
     spawn_parser.add_argument("--parent")
     spawn_parser.add_argument("--handoff", action="store_true")
     spawn_parser.add_argument("--handoff-from", help="Front desk: use this source stream with --handoff --account.")
@@ -6266,7 +6312,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--operation", required=True,
         choices=("lane.admit", "lane.bind", "lane.decision", "lane.close", "question.open", "question.cancel", "route.resolve", "authority.request",
                  "work_lane.adopt", "work_lane.set_state", "work_lane.set_lead", "work_lane.set_chat",
-                 "work_lane.set_text", "work_lane.set_owner", "work_lane.update"),
+                 "work_lane.set_text", "work_lane.update"),
     )
     assistant_operation_parser.add_argument("--request-id", required=True)
     assistant_operation_parser.add_argument("--composite-stream-id", required=True)
@@ -6548,8 +6594,6 @@ def build_parser() -> argparse.ArgumentParser:
     work_lane_cli.add_parser(subparsers)
     work_lane_cli.add_work_parser(subparsers)
     screen_cli.add_parser(subparsers)
-    from . import reliability_score
-    reliability_score.add_parser(subparsers)
     external_work_cli.add_parser(subparsers)
     prompt_parser = subparsers.add_parser("prompt")
     prompt_sub = prompt_parser.add_subparsers(dest="prompt_command", required=True)
@@ -6632,6 +6676,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prompt_cancel_parser.add_argument("--timeout", type=float, default=30.0)
     prompt_cancel_parser.set_defaults(func=prompt_cancel)
+
+    prompt_snooze_parser = prompt_sub.add_parser("snooze", allow_abbrev=False)
+    prompt_snooze_parser.add_argument("question_id")
+    snooze_time = prompt_snooze_parser.add_mutually_exclusive_group(required=True)
+    snooze_time.add_argument("--until", action="append", help="Future UTC timestamp")
+    snooze_time.add_argument("--clear", action="store_true", help="Bring the question back now")
+    prompt_snooze_parser.add_argument("--timeout", type=float, default=30.0)
+    prompt_snooze_parser.set_defaults(func=prompt_snooze)
 
     prompt_list_parser = prompt_sub.add_parser("list")
     prompt_list_parser.add_argument("--from", dest="from_stream_id")
@@ -7015,6 +7067,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("stream_id")
     inspect_parser.add_argument("--msg-id", type=int)
     inspect_parser.add_argument("--event-tail", type=int)
+    inspect_parser.add_argument("--usage-provenance", action="store_true", help="include the usage provenance summary")
     inspect_text = inspect_parser.add_mutually_exclusive_group()
     inspect_text.add_argument("--full", action="store_true", help="print event text without truncation")
     inspect_text.add_argument("--max-text", type=_positive_int_arg, help="maximum event-text characters to print")

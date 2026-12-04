@@ -20,9 +20,17 @@ def test_migrate_existing_events_replay_confirmation_indexes_and_rollback(tmp_pa
     async def seed(env):
         lane = (await env.adopt(state="paused", lead=False, owner="operator", emit_started=True))["lane"]
         ids["lane"] = lane["lane_id"]
-        confirmation = env.confirm("fixture-confirmation", lane["lane_id"], "set_owner:fd")
-        await env.op("set_owner", {"to": "fd", "operator_confirmation": confirmation},
-                     lane=lane["lane_id"], version=1, request_id="owner-receipt")
+        def seed_old_receipt(conn):
+            # Historic state before set_owner and confirmation were retired.
+            conn.execute("UPDATE v2_assistant_composite_lanes SET owner_kind='fd',version=2 WHERE lane_id=?",
+                         (lane["lane_id"],))
+            conn.execute("INSERT INTO v2_work_lane_events SELECT 'owner-receipt',lane_id,stream_id,'set_owner',"
+                         "'owner-receipt',actor_stream_id,actor_generation,prior_state,next_state,"
+                         "expected_lane_version,payload_json,payload_digest,update_kind,update_id,"
+                         "publication_event_id,'fixture-confirmation',created_at FROM v2_work_lane_events "
+                         "WHERE lane_id=? AND operation='adopt'", (lane["lane_id"],))
+            conn.commit()
+        await env.store.submit(seed_old_receipt)
     run(seed, path)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row

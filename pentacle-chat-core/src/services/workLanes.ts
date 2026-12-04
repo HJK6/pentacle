@@ -68,7 +68,7 @@ export type WorkLaneGoalDetail = {
 };
 export type WorkLaneGoalProgress = { state: 'not_started' | 'in_progress' | 'done'; done: number; total: number } & WorkLaneGoalDetail;
 export type WorkLaneGoal = WorkLaneGoalProgress & {
-  goal_id: string; title: string; rank: number; pos?: number; target_date?: string; icon?: LaneIconKey | null;
+  goal_id: string; title: string; rank: number; pos?: number; target_date?: string; parked_at?: string; icon?: LaneIconKey | null;
 };
 export type WorkLaneGoalClass = 'done' | 'working' | 'moving' | 'blocked' | 'queued';
 /** One entry of real progress, newest first; titles come from the member. */
@@ -184,11 +184,13 @@ export type WorkLane = {
   /** Current external packets on effective members; absent when there are none. */
   external?: WorkLaneExternal;
   visibility_counts?: Record<string, unknown>;
-  selected_goal?: WorkLaneGoal & Record<string, unknown> & { summary_line?: string | null; recent?: WorkLaneProgressEntry[] };
+  selected_goal?: WorkLaneGoal & Record<string, unknown> & {
+    summary_line?: string | null; recent?: WorkLaneProgressEntry[]; parked?: { at: string; reason: string };
+  };
   lane_id: string;
   goals?: WorkLaneGoal[];
   goals_total?: number;
-  /** Complete named-goal classes in rank/id order, or null for absent/invalid input. */
+  /** Complete named-goal classes in daemon goal order, or null for absent/invalid input. */
   goal_road: string | null;
   default_goal?: WorkLaneGoalProgress | null;
   /** One class letter per goal, then the default goal; read it only through workLaneGoalClasses. */
@@ -389,17 +391,38 @@ export function workLaneGoalClasses(lane: Pick<WorkLane, 'goals' | 'goal_classes
   };
 }
 
+function calendarDate(value: unknown): string | null {
+  return typeof value === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value)
+    && value.slice(0, 4) !== '0000' && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString().slice(0, 10) === value ? value : null;
+}
+
 function normalizeGoal(raw: unknown): WorkLaneGoal | null {
   if (!isRec(raw)) return null;
   const progress = normalizeGoalProgress(raw), id = goalId(raw.goal_id), rank = count(raw.rank);
   if (!progress || !id || typeof raw.title !== 'string' || rank === null) return null;
-  const date = typeof raw.target_date === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(raw.target_date)
-    && raw.target_date.slice(0, 4) !== '0000' && Number.isFinite(Date.parse(raw.target_date))
-    && new Date(raw.target_date).toISOString().slice(0, 10) === raw.target_date ? raw.target_date : null;
+  const targetDate = calendarDate(raw.target_date);
+  const parkedAt = calendarDate(raw.parked_at);
   return { ...progress, goal_id: id, title: raw.title, rank,
-    ...(date ? { target_date: date } : {}),
+    ...(targetDate ? { target_date: targetDate } : {}),
+    ...(parkedAt ? { parked_at: parkedAt } : {}),
     ...('icon' in raw ? { icon: typeof raw.icon === 'string' && LANE_ICON_KEYS.includes(raw.icon as LaneIconKey)
       ? raw.icon as LaneIconKey : null } : {}) };
+}
+
+function normalizeSelectedGoal(raw: unknown): WorkLane['selected_goal'] {
+  if (!isRec(raw)) return undefined;
+  const goal = normalizeGoal(raw);
+  if (!goal) return undefined;
+  const { parked, parked_at, ...fields } = raw;
+  const at = isRec(parked) ? calendarDate(parked.at) : null;
+  const reason = isRec(parked) ? nonEmpty(parked.reason) : null;
+  return {
+    ...fields, ...goal,
+    ...('summary_line' in raw ? { summary_line: str(raw.summary_line) } : {}),
+    ...('recent' in raw ? { recent: normalizeTrail(raw.recent) } : {}),
+    ...(at && reason && !/[\r\n]/.test(reason) && [...reason].length <= 280 ? { parked: { at, reason } } : {}),
+  };
 }
 
 function normalizeExternal(raw: unknown): WorkLaneExternal | null {
@@ -513,16 +536,14 @@ function normalizeLane(raw: unknown): WorkLane | null {
   // One letter per raw goal plus the default goal; dropped goals drop their letter.
   const letters = typeof raw.goal_classes === 'string' && raw.goal_classes.length === rawGoals.length + 1
     && /^[dwmbq]*[dwmbq-]$/.test(raw.goal_classes) ? raw.goal_classes : null;
+  const selectedGoal = normalizeSelectedGoal(raw.selected_goal);
   const counts = Array.isArray(raw.goal_counts) && raw.goal_counts.length === 4 ? raw.goal_counts.map(count) : null;
   return {
     lane_id: laneId,
     ...(normalizeExternal(raw.external) ? { external: normalizeExternal(raw.external)! } : {}),
     ...('activity' in raw ? { activity: str(raw.activity) } : {}),
     ...(isRec(raw.visibility_counts) ? { visibility_counts: raw.visibility_counts } : {}),
-    ...(isRec(raw.selected_goal) && normalizeGoal(raw.selected_goal)
-      ? { selected_goal: { ...raw.selected_goal, ...normalizeGoal(raw.selected_goal)!,
-        ...('summary_line' in raw.selected_goal ? { summary_line: str(raw.selected_goal.summary_line) } : {}),
-        ...('recent' in raw.selected_goal ? { recent: normalizeTrail(raw.selected_goal.recent) } : {}) } } : {}),
+    ...(selectedGoal ? { selected_goal: selectedGoal } : {}),
     goals: goals.filter((goal): goal is WorkLaneGoal => goal !== null),
     goals_total: count(raw.goals_total) ?? 0,
     goal_road: road,

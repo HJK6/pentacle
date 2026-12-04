@@ -120,6 +120,8 @@ function freePort() {
   });
 }
 
+const daemonStartupTimeoutMs = scenarioTimeoutMs => Math.max(30000, scenarioTimeoutMs);
+
 function waitForListen(port, timeoutMs, isDead = () => false) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
@@ -304,7 +306,7 @@ class Report {
 // `mic` (one scenario only): { micServerUrl, hostNames } enables the MIC panel
 // against an unused loopback port, with no start command, so no mic service
 // can run; hostNames names the web host for the room Source label.
-function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = null, mic = null) {
+function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = null, mic = null, singleHost = false) {
   const dashboards = {
     ...(fs.existsSync(path.join(scratch, 'design-library')) ? { designLibraryRoot: path.join(scratch, 'design-library') } : {}),
     // Dashboard scenarios opt in to a seeded catalog; the default gate
@@ -319,12 +321,12 @@ function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = n
     ...(Object.keys(dashboards).length ? { dashboards } : {}),
     tmux: 'tmux',
     // Contrast scenarios exercise real machine glyphs, which require multiple hosts.
-    hosts: { local: { kind: 'local' }, local2: { kind: 'local' } },
+    hosts: singleHost ? { local: { kind: 'local' } } : { local: { kind: 'local' }, local2: { kind: 'local' } },
     agents: {},
     chatStream: {
       url: `ws://127.0.0.1:${daemonPort}`,
       localHost: 'local',
-      hosts: ['local', 'local2'],
+      hosts: singleHost ? ['local'] : ['local', 'local2'],
       // An isolated credential exercises the real operator authentication contract.
       tokenPath: path.join(scratch, 'operator-auth', 'token'),
     },
@@ -354,6 +356,9 @@ async function startDaemon(args, scratch, runtime, fixtures = [
   { host: 'local', sessionName: 'web-gate-empty', streamId: 'local:web-gate-empty' },
 ]) {
   const db = path.join(scratch, 'sessions.db');
+  const fixtureMemory = path.join(scratch, 'memory');
+  fs.mkdirSync(path.join(fixtureMemory, 'work'), { recursive: true });
+  fs.mkdirSync(path.join(fixtureMemory, 'epics'), { recursive: true });
   execFileSync(args.python, [DAEMON, scratch, '--issue'], { cwd: ROOT });
   runtime.fixtureOperatorTokenPath = path.join(scratch, 'operator-auth', 'token');
   runtime.fixtureScratch = scratch;
@@ -381,6 +386,7 @@ async function startDaemon(args, scratch, runtime, fixtures = [
     const port = await freePort();
     assertNotStopping(runtime);
     const startupLogOffset = fs.fstatSync(daemonLog).size;
+    const startedAt = process.hrtime.bigint();
     const proc = spawn(args.python, [DAEMON, scratch,
       '--host', '127.0.0.1', '--port', String(port), '--local-host', 'local',
       '--db', db,
@@ -392,24 +398,28 @@ async function startDaemon(args, scratch, runtime, fixtures = [
       // Fixture sessions have no pane; the 60 s reconciler would close them mid-gate.
       '--disable-reconciler',
     ], { cwd: ROOT, stdio: ['ignore', daemonLog, daemonLog],
-      env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '' }) });
+      env: fixtureDaemonEnv({ ...runtime.modelerFixture?.policyEnv, PENTACLE_WEB_GATE_COSMO_URL: runtime.fakeCosmo?.url || '',
+        PENTACLE_MEMORY_ROOT: fixtureMemory, WORK_INDEX_SWEEP_S: '1' }) });
     runtime.daemonProc = proc;
     let dead = false;
     proc.once('exit', () => { dead = true; });
     try {
-      await waitForListen(port, args.timeoutMs, () => dead);
+      const startupBound = daemonStartupTimeoutMs(args.timeoutMs);
+      await waitForListen(port, startupBound, () => dead);
+      const listenMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
       // Bind-first bootstrap can serve a snapshot before error-alerts/finisher
       // setup. This fixture needs the committed path, not the legacy fallback.
       // The existing startup line follows configure_error_alerts; the byte
       // offset prevents a previous owned process's log from satisfying readiness.
-      const readyDeadline = Date.now() + args.timeoutMs;
+      const readyDeadline = Date.now() + startupBound;
       while (!fs.readFileSync(path.join(scratch, 'daemon.log')).subarray(startupLogOffset)
         .includes(Buffer.from('awaiter-resolution: every'))) {
         if (dead) throw new Error('owned daemon exited before outbound setup');
         if (Date.now() >= readyDeadline) throw new Error('owned daemon outbound setup timed out');
         await cdp.sleep(50);
       }
-      return { proc, port, seed: seed.trim() };
+      const readyMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+      return { proc, port, seed: seed.trim(), listenMs: Math.round(listenMs), readyMs: Math.round(readyMs), startupBound };
     } catch (e) {
       lastErr = e;
       try { proc.kill('SIGKILL'); } catch {}
@@ -565,6 +575,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       }
       runtime.fixtureDaemonPort = daemon.port;
       profile = writeProfile(scratch, daemon.port, runtime.modelerFixture.url);
+      report.note(`scratch daemon startup: listening ${daemon.listenMs}ms, ready ${daemon.readyMs}ms, bound ${daemon.startupBound}ms`);
       report.note(`seeded loopback daemon on 127.0.0.1:${daemon.port} (${daemon.seed})`);
     } else {
       report.note(args.servedUrl ? 'explicit served proof (no shared service is started or stopped)'
@@ -658,6 +669,19 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       await session.waitFor("document.readyState === 'complete' && typeof window.focusStreamId === 'function'", { timeoutMs: args.timeoutMs });
     } : null;
 
+    // Run the single-machine head control last on its own scratch profile.
+    const configureSingleHost = fixture ? async () => {
+      await stopHost();
+      await killDaemon();
+      // The synthetic remote host cannot self-close through a local-only daemon.
+      // Retire only that scratch row while the fixture daemon is stopped.
+      execFileSync(args.python, ['-c', "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"UPDATE sessions SET status='closed' WHERE host='local2' AND session_name='web-gate-second-host'\"); c.commit()", path.join(scratch, 'sessions.db')]);
+      await startDaemonSamePort();
+      writeProfile(scratch, daemon.port, runtime.modelerFixture.url, null, null, true);
+      await startHostSamePort();
+      await session.send('Page.navigate', {url});
+    } : null;
+
     // Daemon lifecycle primitives (hermetic runs only), so a scenario can model
     // a chat-stream daemon blip around a host restart — the real trigger for the
     // input-freeze bug: the browser latches connected:false at a high state
@@ -742,7 +766,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
     }
 
     const ctx = { session, report, cdp, cdpPort, chromeBin: resolveChrome({ absolute: true }), url, python: args.python, wrapProof: args.wrapProof, timeoutMs: args.timeoutMs, tmux, fixture, runtime, restartHost, stopHost, startHostSamePort, killDaemon, startDaemonSamePort,
-      configureModeler, configureMic, modelerFixtureUrl: runtime.modelerFixture?.url, catalog };
+      configureModeler, configureMic, configureSingleHost, modelerFixtureUrl: runtime.modelerFixture?.url, catalog };
     const failed = []; let passed = 0;
     for (const [name, fn] of scenarios.SCENARIOS.filter(([name]) => !args.scenarios?.length || args.scenarios.includes(name))) {
       if (runtime.stopping) break;
@@ -809,4 +833,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { run, parseArgs, FIXTURE, startDaemon, writeProfile, freePort, onceExit, stopOwnedProcess, stopOwnedGroup, allocateReportDir, resolveChrome, fixtureDaemonEnv };
+module.exports = { run, parseArgs, FIXTURE, startDaemon, writeProfile, freePort, waitForListen, daemonStartupTimeoutMs, onceExit, stopOwnedProcess, stopOwnedGroup, allocateReportDir, resolveChrome, fixtureDaemonEnv };

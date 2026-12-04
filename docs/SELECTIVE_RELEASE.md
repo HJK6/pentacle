@@ -1,14 +1,11 @@
 # One release path
 
-Releases use the ordinary deploy path or the sealed coordinated path when helper
-identity changes. The mandatory merge gate, saved gate-evidence validation and
-boot/runtime identity checks remain required. Selective qualification, its
+Releases use the [plain daemon release](plain_daemon_release.md), or its helper
+route when helper identity changes. The mandatory merge gate and the release's
+own serving-identity check remain required. Selective qualification, its
 registry and the `--release-inputs` activation option are retired.
 
-After activation is committed, both paths run the same full-fleet smoke,
-slow-consumer log and Front Desk checks. Failures produce a BLOCKER while leaving
-the newly serving release running; rollback remains explicit. The nightly job
-uses these checks against the deployed checkout in its existing window. It does
+The nightly job soaks the deployed commit in its existing window. It does
 not deploy, restart, or create another admission path.
 
 `deploy/release_selection.py` now retains only the exact digest/file/manifest

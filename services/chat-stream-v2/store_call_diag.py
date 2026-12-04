@@ -29,7 +29,8 @@ TOP_N = 5
 UNGROUPED_TOP_N = 10
 WIRE_HISTORY_PAGE = "Store.fetch_wire_history_page"
 GROUPS = (
-    ("lane_reads", ("_WorkLanesStoreMixin.get_work_lane", "_WorkLanesStoreMixin.work_lane_snapshot")),
+    ("lane_reads", ("_WorkLanesStoreMixin.get_work_lane", "_WorkLanesStoreMixin.work_lane_snapshot",
+                    "_WorkLanesStoreMixin.work_item_seats")),
     ("rulings_loop", ("AssistantLaneRulings.",)),
     ("advisor_checks", ("AdvisorSessions.",)),
     ("alert_notice_reads", ("ErrorAlerts.notice_rows",)),
@@ -62,6 +63,8 @@ FEATURE_GROUPS = (
     ("usage_provenance", ("UsageStoreMixin.usage_provenance_summary",)),
     ("session_lineage", ("Store.list_session_lineage",)),
     ("composite_activity", ("_RoutingStoreMixin.assistant_composite_activity_summary",)),
+    ("desk_child_transfer", ("Store._children_for_desk_transfer.",)),
+    ("overdue_reminders", ("AssistantLaneRulings._overdue_unchanged.",)),
 )
 _GROUPED = tuple(prefix for _, prefixes in GROUPS + FEATURE_GROUPS for prefix in prefixes)
 #: The chat core (see FEATURE-RULES.md). A call from any other module that matches

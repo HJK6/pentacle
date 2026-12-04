@@ -15,7 +15,7 @@ FD = HOST + ":front-desk"
 REASON = "Operator fixture-directive: close absorbed kickoff; custody with FD"
 
 
-async def setup(env: Env):
+async def setup(env: Env, *, managed=True):
     await env.open("front-desk", role="lead", provider="codex", effective_model="fixture-model",
                    effective_effort="medium")
     composite = AssistantComposite(env.store, config=AssistantCompositeConfig.from_env({
@@ -26,7 +26,7 @@ async def setup(env: Env):
     }))
     env.server.assistant_composite = composite
     env.sessions.assistant.front_desk = composite
-    await env.open("target")
+    await env.open("target", assigned_spec_id="spec_demo__managed" if managed else None)
     return await env.seat("front-desk")
 
 
@@ -77,7 +77,7 @@ def test_fd_close_is_audited_without_lifecycle_or_custody_change():
     ("closed_fd", "close_unauthorized"), ("unverified", "close_unauthorized"),
     ("forged", "close_unauthorized"), ("protected", "close_protected"), ("missing_reason", "lifecycle_reason_required"),
     ("default_reason", "lifecycle_reason_required"), ("missing_request", "lifecycle_request_id_required"),
-    ("generation", "lifecycle_generation_mismatch"), ("child", "close_live_children"),
+    ("generation", "lifecycle_generation_mismatch"),
     ("pending_spawn", "close_pending_spawn"),
 ])
 def test_fd_refusals_never_terminate(monkeypatch, case, code):
@@ -105,8 +105,6 @@ def test_fd_refusals_never_terminate(monkeypatch, case, code):
             msg.pop("request_id")
         elif case == "generation":
             msg["expected_generation"] = "old-target-generation"
-        elif case == "child":
-            await env.open("child", parent_stream_id=HOST + ":target")
         elif case == "pending_spawn":
             assert await env.store.reserve_stream_id(HOST, "pending", ttl_s=60, request_id="sp", nonce="n")
             assert await env.store.record_spawn_intent(HOST, "pending",
@@ -119,14 +117,15 @@ def test_fd_refusals_never_terminate(monkeypatch, case, code):
 
 
 @pytest.mark.parametrize("pointer", ["lead", "chat"])
-def test_open_operator_lane_is_protected_despite_force_and_citation(pointer):
+def test_open_operator_lane_pointers_do_not_protect_managed_seats(pointer):
     async def run(env):
         auth = await setup(env)
         saved = await lane(env, pointer=pointer)
-        await _refused(env.server._on_close(close(auth, operator_confirm=True, operator_override=True,
-                                                 confirmation_question_id="forged")), "close_operator_lane_protected")
+        result = await env.server._on_close(close(auth, operator_confirm=True, operator_override=True,
+                                                  confirmation_question_id="forged"))
+        assert result["type"] == "close.ok"
         assert (await env.store.get_work_lane(saved["lane_id"]))["lane"] == saved
-        assert env.tmux.killed == []
+        assert env.tmux.killed == ["target"]
     scenario(run)
 
 
@@ -150,7 +149,10 @@ def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
         if failure == "audit":
             monkeypatch.setattr(store_lifecycle_authority, "append_audit", broken)
         elif failure == "lanes":
-            env.store.work_lane_rows = broken
+            import work_attendance
+            def broken_read(*args):
+                raise sqlite3.OperationalError("synthetic unavailable read")
+            monkeypatch.setattr(work_attendance, "managed_seat_conn", broken_read)
         else:
             env.store.lifecycle_authority_holder = broken
         with pytest.raises((VerbError, sqlite3.OperationalError)):
@@ -161,7 +163,7 @@ def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
 
 @pytest.mark.parametrize("change,code", [("binding", "authority_holder_required"),
     ("fd_generation", "authority_holder_required"), ("target_generation", "lifecycle_generation_mismatch"),
-    ("lane", "close_operator_lane_protected")])
+    ("unmanaged", "close_not_managed")])
 def test_admission_rechecks_after_preliminary_authorization(change, code):
     async def run(env):
         auth = await setup(env)
@@ -184,7 +186,7 @@ def test_admission_rechecks_after_preliminary_authorization(change, code):
             elif change == "target_generation":
                 await env.open("target")
             else:
-                await lane(env)
+                await env.store.update_session(HOST, "target", assigned_spec_id="")
         finally:
             resume.set()
         await _refused(task, code)
@@ -240,15 +242,15 @@ def test_owner_change_before_admission_preserves_lane_and_target():
     async def run(env):
         auth = await setup(env)
         saved = await lane(env)
-        composite = env.server.assistant_composite
-        async def set_owner(to, version):
-            result = await composite.operation({"type": "assistant.operation", "request_id": "owner-" + to,
-                "composite_stream_id": HOST + ":assistant", "dispatch_id": "none",
-                "operation": "work_lane.set_owner", "lane_id": saved["lane_id"],
-                "expected_lane_version": version, "payload": {"to": to, "reason": "Synthetic custody change"},
-                "_auth_context": auth}, actor_stream_id=FD)
-            return result["lane"]
-        fd_lane = await set_owner("fd", saved["version"])
+        async def seed_legacy_owner(to):
+            def write(conn):
+                conn.execute("UPDATE v2_assistant_composite_lanes SET owner_kind=? WHERE lane_id=?",
+                             (to, saved["lane_id"]))
+                conn.commit()
+            await env.store.submit(write)
+            return (await env.store.get_work_lane(saved["lane_id"]))["lane"]
+
+        await seed_legacy_owner("fd")
         reached, resume = asyncio.Event(), asyncio.Event()
         original = env.sessions.close
         async def paused(*args, **kwargs):
@@ -259,12 +261,12 @@ def test_owner_change_before_admission_preserves_lane_and_target():
         task = asyncio.create_task(env.server._on_close(close(auth)))
         await asyncio.wait_for(reached.wait(), 5)
         try:
-            operator_lane = await set_owner("operator", fd_lane["version"])
+            operator_lane = await seed_legacy_owner("operator")
         finally:
             resume.set()
-        await _refused(task, "close_operator_lane_protected")
+        assert (await task)["type"] == "close.ok"
         assert (await env.store.get_work_lane(saved["lane_id"]))["lane"] == operator_lane
-        assert env.tmux.killed == []
+        assert env.tmux.killed == ["target"]
     scenario(run)
 
 
@@ -292,6 +294,7 @@ def test_fd_preserves_external_ruling_with_or_without_report(reported):
     async def run():
         async with journey() as env:
             env.sessions.assistant.front_desk = env.server.assistant_composite
+            await env.store.update_session(*TARGET.split(":", 1), assigned_spec_id="spec_demo__managed")
             await env.store.update_session(LANE_HOST, "lane", parent_stream_id=None)
             await env.sessions.refresh()
             if not reported:
@@ -315,7 +318,7 @@ def test_fd_preserves_external_ruling_with_or_without_report(reported):
     asyncio.run(run())
 
 
-def test_fd_preserves_last_owner_and_takes_custody_on_confirmed_death():
+def test_fd_warns_and_takes_custody_on_last_owner_close():
     from test_work_unattended import cached
     async def run(env):
         auth = await setup(env)
@@ -324,19 +327,10 @@ def test_fd_preserves_last_owner_and_takes_custody_on_confirmed_death():
         await env.store.update_session(HOST, "target", role="lead", assigned_spec_id="spec_demo__item_00",
                                        parent_stream_id=HOST + ":other")
         await env.sessions.refresh()
-        await env.store.update_session(HOST, "target", parent_stream_id=FD)
-        env.tmux.working.add("target")
-        with pytest.raises(VerbError) as refused:
-            await env.server._on_close(close(auth, force=True))
-        assert refused.value.code == "work_last_owner" and env.tmux.killed == []
-        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
-
-        env.tmux.live.discard("target")
-        async def session_state(name):
-            return "alive" if name in env.tmux.live else "gone"
-        env.tmux.session_state = session_state
-        result = await env.server._on_close(close(auth, force=True, request_id="retire-dead-target"))
-        assert result["type"] == "close.ok" and env.tmux.killed == []
+        result = await env.server._on_close(close(auth))
+        assert result["type"] == "close.ok" and env.tmux.killed == ["target"]
+        assert any(w.get("cause") == "last_owner" and w["spec_id"] == "spec_demo__item_00"
+                   for w in result["warnings"])
         owed = await env.store.work_owed()
         assert [(i["spec_id"], i["closing_stream_id"]) for i in owed["items"]] == [
             ("spec_demo__item_00", HOST + ":target")]
@@ -403,9 +397,9 @@ def test_rebound_fd_closes_every_ownership_shape_without_consent(shape):
         await env.open("other", role="lead")
         name = {"non_child": "target", "hidden_child": "hidden", "handoff_successor": "successor"}[shape]
         if shape == "hidden_child":
-            await env.open("hidden", parent_stream_id=HOST + ":other", visibility="hidden")
+            await env.open("hidden", parent_stream_id=HOST + ":other", visibility="hidden", assigned_spec_id="spec_demo__managed")
         elif shape == "handoff_successor":
-            await env.open("successor", handoff_from_stream_id=HOST + ":predecessor")
+            await env.open("successor", handoff_from_stream_id=HOST + ":predecessor", assigned_spec_id="spec_demo__managed")
         await env.report(name)
         grant = await env.grant()
         result = await env.server._on_close(close(auth_b, stream_id=f"{HOST}:{name}", request_id="b-" + name))
@@ -553,4 +547,151 @@ def test_reparent_rechecks_the_principal_under_the_graph_lock():
             resume.set()
         await _refused(task, "authority_holder_required")
         assert (await env.store.fetch_session(HOST, "kid"))["parent_stream_id"] == HOST + ":other"
+    scenario(run)
+
+
+@pytest.mark.parametrize("change_binding", [False, True])
+def test_manual_delete_reads_desk_before_close_locks_and_rechecks_it(monkeypatch, change_binding):
+    async def run(env):
+        await setup(env)
+        await env.open("child", parent_stream_id=HOST + ":target")
+        read_feature = env.store.read_feature
+        held = []
+        async def observe(fn, **kwargs):
+            result = await read_feature(fn, **kwargs)
+            if isinstance(result, dict) and result.get("stream_id") == FD and "binding_revision" in result:
+                held.append((env.sessions._lifecycle_lock(HOST, "target").locked(), env.sessions._graph_lock.locked()))
+                if change_binding:
+                    env.sessions.assistant.front_desk = None
+            return result
+        monkeypatch.setattr(env.store, "read_feature", observe)
+        closing = env.server._on_close(close(OPERATOR, operator_confirm=True))
+        if change_binding:
+            with pytest.raises(VerbError, match="Front desk changed"):
+                await closing
+            assert env.tmux.killed == []
+            assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == HOST + ":target"
+        else:
+            assert (await closing)["type"] == "close.ok"
+        assert held == [(False, False)]
+    scenario(run)
+
+
+def test_manual_delete_of_leaf_succeeds_when_desk_reader_is_unavailable(monkeypatch):
+    async def run(env):
+        await setup(env)
+        async def unavailable(fn, **kwargs):
+            raise TimeoutError("desk unavailable")
+        monkeypatch.setattr(env.store, "read_feature", unavailable)
+        assert (await env.server._on_close(close(OPERATOR, operator_confirm=True)))["type"] == "close.ok"
+    scenario(run)
+
+
+def test_manual_delete_transfers_children_and_delivers_one_notice():
+    from outbound_notices import OutboundNoticeQueue
+    from test_outbound_notices import _RecordingComms
+
+    async def run(env):
+        await setup(env)
+        parent = HOST + ":target"
+        await env.open("child", parent_stream_id=parent)
+        await env.store.open_session("peer", "child", parent_stream_id=parent)
+        await env.open("grandchild", parent_stream_id=HOST + ":child")
+        await env.server._on_close(close(OPERATOR, operator_confirm=True))
+        assert env.tmux.killed == ["target"]
+        assert {row["stream_id"] for row in await env.store.children_of(FD)} == {HOST + ":child", "peer:child"}
+        assert (await env.store.fetch_session(HOST, "grandchild"))["parent_stream_id"] == HOST + ":child"
+        assert next(row for row in env.sessions.list_open() if row["stream_id"] == HOST + ":child")["parent_stream_id"] == FD
+        await env.server._on_close(close(OPERATOR, operator_confirm=True))
+        transport = _RecordingComms()
+        queue = OutboundNoticeQueue(env.store, transport)
+        assert await queue.drain_once(kinds={"operator_close_children"}) == 1
+        assert await queue.drain_once(kinds={"operator_close_children"}) == 0
+        (message, _), = transport.calls
+        assert message["stream_id"] == FD
+        assert message["_notification_answer_generation"] == await env.gen("front-desk")
+        for text in (parent, HOST + ":child", "peer:child", "ask the operator"):
+            assert text in message["message"]
+        pair = await env.store.submit(lambda conn: conn.execute(
+            "SELECT parent, parent_generation FROM v2_watch_pairs WHERE child=?", (HOST + ":child",)).fetchone())
+        assert tuple(pair) == (FD, await env.gen("front-desk"))
+    scenario(run)
+
+
+@pytest.mark.parametrize("case", ["no_confirmation", "missing_desk", "pending_spawn", "descendant_desk", "failed_close"])
+def test_refused_manual_delete_keeps_graph_and_outbox(case, monkeypatch):
+    async def run(env):
+        await setup(env)
+        parent = HOST + ":target"
+        await env.open("child", parent_stream_id=parent)
+        if case == "missing_desk":
+            env.sessions.assistant.front_desk = None
+        if case == "pending_spawn":
+            await env.store.reserve_stream_id(HOST, "pending", ttl_s=60, request_id="pending")
+            await env.store.record_spawn_intent(HOST, "pending",
+                {"open_fields": {"parent_stream_id": parent}}, request_id="pending")
+        if case == "descendant_desk":
+            await env.store.update_session(HOST, "front-desk", parent_stream_id=HOST + ":child")
+        if case == "failed_close":
+            async def fail_termination(_):
+                return "failed", "", {"reap_status": "unknown", "reason": "instance_authority_unproven"}
+            monkeypatch.setattr(env.sessions, "_terminate_pane", fail_termination)
+            result = await env.server._on_close(close(OPERATOR, operator_confirm=True))
+            assert result["type"] == "close.failed"
+        else:
+            with pytest.raises(VerbError) as refusal:
+                await env.server._on_close(close(OPERATOR, operator_confirm=case != "no_confirmation"))
+            assert refusal.value.code == ("reparent_cycle" if case == "descendant_desk" else "close_live_children")
+        assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == parent
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+        assert await env.store.list_outbound_notice_ids(kinds={"operator_close_children"}, limit=10, now=0, force=True) == []
+        assert env.tmux.killed == []
+    scenario(run)
+
+
+def test_manual_delete_rolls_back_custody_if_notice_cannot_be_saved():
+    async def run(env):
+        await setup(env)
+        parent = HOST + ":target"
+        await env.open("child", parent_stream_id=parent)
+        await env.store.submit(lambda conn: conn.execute(
+            "CREATE TRIGGER reject_notice BEFORE INSERT ON v2_outbound_notices "
+            "WHEN NEW.kind='operator_close_children' BEGIN SELECT RAISE(ABORT, 'notice failed'); END"))
+        with pytest.raises(sqlite3.IntegrityError, match="notice failed"):
+            await env.server._on_close(close(OPERATOR, operator_confirm=True))
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+        assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == parent
+        await env.store.submit(lambda conn: conn.execute("DROP TRIGGER reject_notice"))
+        assert (await env.server._on_close(close(OPERATOR, operator_confirm=True)))["type"] == "close.ok"
+        assert (await env.store.fetch_session(HOST, "child"))["parent_stream_id"] == FD
+    scenario(run)
+
+
+def test_manual_delete_preserves_watches_with_owner_local_request_ids():
+    async def run(env):
+        await setup(env)
+        watches = []
+        for owner, child in [("target", "child"), ("front-desk", "existing")]:
+            sid = HOST + ":" + owner
+            generation = await env.gen(owner)
+            await env.open(child, parent_stream_id=sid, no_watch=True)
+            payload = {"request_id": "progress", "child_stream_id": HOST + ":" + child, "triggers": ["blocker"]}
+            watch = await env.store.register_watch_wake("watch", sid, generation, payload)
+            old = await env.store.register_watch_wake("watch", sid, generation, {**payload, "request_id": "old"})
+            await env.store.cancel_watch_wake("watch", sid, generation, old["id"], request_id="stop")
+            watches.append((watch["id"], payload, old["id"]))
+
+        assert (await env.server._on_close(close(OPERATOR, operator_confirm=True)))["type"] == "close.ok"
+        generation = await env.gen("front-desk")
+        inherited = {w["id"]: w for w in await env.store.list_watch_wake("watch", FD, generation)}
+        assert len(inherited) == 4
+        assert inherited[watches[1][0]]["request_id"] == "progress"
+        for watch_id, payload, old_id in watches:
+            replay = {**payload, "request_id": inherited[watch_id]["request_id"]}
+            assert (await env.store.register_watch_wake("watch", FD, generation, replay))["id"] == watch_id
+            assert inherited[old_id]["state"] == "cancelled"
+            await env.store.cancel_watch_wake("watch", FD, generation, watch_id, request_id="stop-" + watch_id)
+        assert (await env.store.cancel_watch_wake("watch", FD, generation, watches[1][2],
+                                                  request_id="stop"))["id"] == watches[1][2]
+        assert len(await env.store.list_outbound_notice_ids(kinds={"operator_close_children"})) == 1
     scenario(run)

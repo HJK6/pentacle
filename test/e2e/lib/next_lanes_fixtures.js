@@ -104,11 +104,16 @@ function isDeprecated(member) {
   return member.status === 'deprecated' || member.terminal === 'deprecated';
 }
 
+function movingMember(member) {
+  return (member.status === 'analysis' && (member.seats || []).length > 0)
+    || (member.status === 'in_progress' && Boolean(member.lead_seat));
+}
+
 function goalClass(members) {
   const counted = members.filter(member => !isDeprecated(member));
   if (counted.length && counted.every(isDone)) return 'd';
   if (counted.some(member => !isDone(member) && (member.seats || []).some(seat => seat.activity === 'working'))) return 'w';
-  if (counted.some(member => !isDone(member) && ['analysis', 'in_progress', 'needs_qa'].includes(member.status))) return 'm';
+  if (counted.some(movingMember)) return 'm';
   if (counted.some(member => member.status === 'blocked')) return 'b';
   return counted.length ? 'q' : 'q';
 }
@@ -130,7 +135,7 @@ function goalRecord(goal, members, cls, { detail = false } = {}) {
     ...progressFor(members),
   };
   if (detail) {
-    record.moving = members.filter(member => ['analysis', 'in_progress', 'needs_qa'].includes(member.status) && !isDone(member)).length;
+    record.moving = members.filter(movingMember).length;
     record.blocked = members.filter(member => member.status === 'blocked').length;
     record.working = cls === 'w';
     const estimated = members.filter(member => !['completed', 'deprecated', 'missing', 'ambiguous'].includes(member.status)
@@ -158,7 +163,7 @@ function defaultGoalProjection(members, cls, { detail = false } = {}) {
   if (!detail) return progress;
   return {
     ...progress,
-    moving: members.filter(member => ['analysis', 'in_progress', 'needs_qa'].includes(member.status) && !isDone(member)).length,
+    moving: members.filter(movingMember).length,
     blocked: members.filter(member => member.status === 'blocked').length,
     working: cls === 'w',
     left_h: (() => {
@@ -661,9 +666,14 @@ function makeL11({ revision: revisionValue = REVISION_A, previewQuestionIds = []
         : classes[position] === 'd' ? 'completed'
           : classes[position] === 'q' ? (index % 2 ? 'backlog' : 'ready_for_dev')
             : 'in_progress';
-    const seats = classes[position] === 'w' && index === assignments.findIndex(item => item === position)
-      ? [{ stream_id: `fixture:worker-l11-${String(position).padStart(2, '0')}`, role: 'worker', host: 'fixture',
-        visibility: 'default', parent_stream_id: null, activity: 'working', last_activity: '2026-11-20T12:00:00Z' }]
+    const workerSeat = classes[position] === 'w' && index === assignments.findIndex(item => item === position);
+    // Keep the planner outside the preview so goal classification uses the full census.
+    const plannerSeat = classes[position] === 'm' && index === assignments.findLastIndex(item => item === position);
+    const role = plannerSeat ? 'planner' : 'worker';
+    const seats = workerSeat || plannerSeat
+      ? [{ stream_id: `fixture:${role}-l11-${String(position).padStart(2, '0')}`, role, host: 'fixture',
+        visibility: 'default', parent_stream_id: null, activity: plannerSeat ? 'idle' : 'working',
+        last_activity: '2026-11-20T12:00:00Z' }]
       : [];
     const openQuestionIds = [];
     if (previewQuestionIds.length && specId === 'spec_gate__next_lanes__07') openQuestionIds.push(...previewQuestionIds);

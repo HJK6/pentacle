@@ -1,4 +1,4 @@
-"""Bound FD overrides through a disposable daemon and the real work-lane CLI."""
+"""State-change authority and audit through the daemon and the real work-lane CLI."""
 import asyncio
 import hashlib
 import json
@@ -17,7 +17,7 @@ from test_assistant_prose_mirror import ASSISTANT, _config_for
 from test_work_lanes import FD, run
 
 
-def test_fd_done_override_real_cli(tmp_path):
+def test_fd_done_with_reason_real_cli(tmp_path):
     async def go():
         async with fixture(tmp_path, host="fixture") as (notify, queue, comms, provider, sessions, store):
             actor = "fixture:v2-test"
@@ -63,20 +63,12 @@ def test_fd_done_override_real_cli(tmp_path):
                 assert rc == 0, result
                 assert result["lane"]["work_state"] == "done"
                 assert result["lane"]["work_state_reason"] == "goals_done"
-                assert result["event"]["payload"]["override"] == {
-                    "schema": "WorkLaneOverrideV1", "action": "set_state:done", "from": "paused", "to": "done",
-                    "reason": "FD closes completed work", "actor_stream_id": actor,
-                    "actor_generation": row["session_generation"]}
+                assert result["event"]["payload"]["reason"] == "FD closes completed work"
+                assert result["event"]["actor_generation"] == row["session_generation"]
                 rc, replay = await cli(*args)
                 assert rc == 0 and replay["duplicate"] is True
-                rc, owned = await cli("set-owner", lane["lane_id"], "--to", "fd", "--reason", "FD takes responsibility",
-                    "--expected-version", str(result["lane"]["version"]), "--request-id", "override-owner",
-                    "--composite-stream-id", ASSISTANT)
-                assert rc == 0, owned
-                assert owned["event"]["payload"]["override"]["action"] == "set_owner:fd"
-                assert owned["event"]["payload"]["override"]["from"] == "operator"
                 shown = await store.get_work_lane(lane["lane_id"])
-                assert len(shown["events"]) == 3
+                assert len(shown["events"]) == 2
                 assert all(e["consumed_question_id"] is None for e in shown["events"])
             finally:
                 await server.close(); await composite.stop()
@@ -84,47 +76,21 @@ def test_fd_done_override_real_cli(tmp_path):
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("operation,payload", [("set_state", {"to": "done", "outcome": "Shipped"}),
-    ("set_state", {"to": "blocked", "blocker": "Dependency"}), ("set_state", {"to": "active"}),
-    ("set_owner", {"to": "fd"})])
-def test_override_audit_and_replay(operation, payload):
-    async def body(env):
-        lead = await env.seat("override-lead", role="lead", parent_stream_id=FD)
-        lane = (await env.adopt(owner="operator", state="paused", lead=lead))["lane"]
-        if payload["to"] == "done":
-            await seed_lane_work(env.store, lane["lane_id"])
-        payload_with_reason = dict(payload, reason="FD manages this work")
-        if operation == "set_state" and payload["to"] == "blocked":
-            payload_with_reason["next_action"] = "Resume after dependency clears"
-        result = await env.op(operation, payload_with_reason, lane=lane["lane_id"], version=1, request_id="override")
-        audit = result["event"]["payload"]["override"]
-        assert audit == {"schema": "WorkLaneOverrideV1", "action": operation + ":" + payload["to"],
-            "from": "operator" if operation == "set_owner" else "paused", "to": payload["to"],
-            "reason": "FD manages this work", "actor_stream_id": FD, "actor_generation": env.gen}
-        assert result["event"]["consumed_question_id"] is None
-        replay = await env.op(operation, payload_with_reason, lane=lane["lane_id"], version=1, request_id="override")
-        assert replay["duplicate"] is True and replay["event"] == result["event"]
-        with pytest.raises(ValueError, match="work_lane_idempotency_conflict"):
-            await env.op(operation, dict(payload, reason="Different reason"), lane=lane["lane_id"], version=1,
-                         request_id="override")
-    run(body)
-
-
-@pytest.mark.parametrize("operation,payload", [("set_state", {"to": "done", "outcome": "Shipped"}),
-    ("set_state", {"to": "blocked", "blocker": "Dependency"}), ("set_owner", {"to": "fd"})])
+@pytest.mark.parametrize("payload", [{"to": "done", "outcome": "Shipped"},
+                                      {"to": "blocked", "blocker": "Dependency"}, {"to": "active"}])
 @pytest.mark.parametrize("reason", [None, "", "  "])
-def test_override_reason_required(operation, payload, reason):
+def test_state_reason_required_for_every_transition(payload, reason):
     async def body(env):
         lane = (await env.adopt(owner="operator", state="paused"))["lane"]
         wire = dict(payload) if reason is None else dict(payload, reason=reason)
-        with pytest.raises(ValueError, match="work_lane_override_reason_required"):
-            await env.op(operation, wire, lane=lane["lane_id"], version=1)
+        with pytest.raises(ValueError, match="^work_lane_reason_required$"):
+            await env.op("set_state", wire, lane=lane["lane_id"], version=1)
         assert len((await env.store.get_work_lane(lane["lane_id"]))["events"]) == 1
     run(body)
 
 
 @pytest.mark.parametrize("unverified", ["non_fd", "stale_generation"])
-def test_override_does_not_widen_actor_authority(unverified):
+def test_state_change_does_not_widen_actor_authority(unverified):
     async def body(env):
         lane = (await env.adopt(owner="operator", state="paused"))["lane"]
         actor, generation = await env.seat("other-lead", role="lead", parent_stream_id=FD) if unverified == "non_fd" else (FD, "stale")
@@ -136,7 +102,7 @@ def test_override_does_not_widen_actor_authority(unverified):
     run(body)
 
 
-def test_override_store_refuses_stale_binding_and_rolls_back_audit():
+def test_state_change_refuses_stale_binding_and_rolls_back_audit():
     async def body(env):
         lane = (await env.adopt(owner="operator", state="paused"))["lane"]
         payload = {"to": "done", "outcome": "Shipped", "reason": "FD closes work"}
@@ -158,18 +124,5 @@ def test_override_store_refuses_stale_binding_and_rolls_back_audit():
         assert shown["lane"]["work_state"] == "paused" and shown["lane"]["version"] == 1
         assert len(shown["events"]) == 1
         result = await env.op("set_state", payload, lane=lane["lane_id"], version=1, request_id="override-fault")
-        assert result["event"]["payload"]["override"]["reason"] == "FD closes work"
-    run(body)
-
-
-def test_fd_owned_explicit_confirmation_preserves_confirmation_on_settlement():
-    async def body(env):
-        lane = (await env.adopt(owner="fd"))["lane"]
-        await seed_lane_work(env.store, lane["lane_id"])
-        confirmation = env.confirm("q-fd-owned", lane["lane_id"], "set_state:done")
-        result = await env.op("set_state", {"to": "done", "outcome": "Shipped",
-            "operator_confirmation": confirmation}, lane=lane["lane_id"], version=1)
-        assert result["lane"]["work_state_reason"] == "goals_done"
-        assert result["event"]["consumed_question_id"] == "q-fd-owned"
-        assert "override" not in result["event"]["payload"]
+        assert result["event"]["payload"]["reason"] == "FD closes work"
     run(body)

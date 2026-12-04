@@ -442,7 +442,7 @@ jobs:
         RELEASE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       run: python3 services/chat-stream-v2/tools/daemon_contract_gate.py --base "$RELEASE_BASE"
     - name: System packages
-      timeout-minutes: 10
+      timeout-minutes: 20
       run: |
         missing=()
         installed_tmux="$(dpkg-query -W -f='${db:Status-Status} ${Version}' tmux 2>/dev/null || true)"
@@ -456,8 +456,11 @@ jobs:
             echo "apt mirror list:"; cat /etc/apt/apt-mirrors.txt
           fi
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=30 install -y --no-install-recommends --allow-downgrades "${missing[@]}"
+          if ! sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update; then
+            echo "apt update failed; retrying once"
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          fi
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends --allow-downgrades "${missing[@]}"
           for package in "${missing[@]}"; do echo "installed $package: $(command -v "${package%%=*}")"; done
         fi
     - name: Installed doctor and exact upgrade checklist

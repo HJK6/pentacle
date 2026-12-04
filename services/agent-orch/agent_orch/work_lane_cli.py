@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_COMPOSITE = os.environ.get("PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID", "").strip()
-CONFIRM_ACTIONS = ("set_state:done", "set_owner:fd", "lane.close", "lane.decision:cancel")
 
 
 def _cli():
@@ -38,25 +37,45 @@ def _finish(response: dict[str, Any]) -> int:
     return 0 if str(response.get("type") or "").endswith(".ok") else 1
 
 
+_LANE_WORDS = {"active": "In progress", "paused": "Paused", "blocked": "Blocked", "done": "Done"}
+
+_ITEM_STAGE_WORDS = {
+    "backlog": "Backlog",
+    "ready_for_dev": "Ready for dev",
+    "analysis": "Analysis",
+    "in_progress": "Ready",
+    "needs_qa": "Needs QA",
+    "blocked": "Blocked",
+    "completed": "Done",
+    "deprecated": "Deprecated",
+}
+
+
+def _lane_word(state: str | None, parked: bool = False) -> str:
+    if state == "paused" and parked:
+        return "Parked"
+    return _LANE_WORDS.get(state, state) if state else "-"
+
+
+def _item_stage(member: dict[str, Any]) -> str:
+    if member.get("lead_seat"):
+        return "In progress"
+    status = member.get("status") or member.get("terminal")
+    return _ITEM_STAGE_WORDS.get(status, status) if status else "-"
+
+
 def _lane_line(lane: dict[str, Any]) -> str:
-    lead = lane.get("lead") or {}
-    chat = lane.get("visible_chat") or {}
-    presence = (lead.get("presence") or {})
-    lead_text = (f"{lead.get('stream_id')}{'' if lead.get('qualifies') else ' (not qualifying)'}"
-                 f"{' online' if presence.get('online') else ''}") if lead else "-"
     state = lane.get("state")
-    if lane.get("state_reason") in ("lead_lost", "lead_lost_unreconciled"):
-        state = f"{state}/{lane['state_reason']}"
-    if lane.get("state") == "active" and lane.get("state_reason") == "lead_lost":
-        # A daemon-presented fault: the FD repairs it; acknowledging a notice never clears it.
-        state = (f"{state} — LEAD LOST — repair: set-lead {lane.get('lane_id')} <qualifying seat>, "
-                 f"a verified restart, or set-state --to paused|blocked with a reason")
-    if lane.get("blocker"):
-        state = f"{state}: {lane['blocker']}"
-    if lane.get("parked"):
-        state = f"PARKED since {lane['parked']['at']}: {lane['parked']['reason']}"
-    return (f"{lane.get('lane_id')}  v{lane.get('version')}  [{state}]  {lane.get('owner_kind')}  "
-            f"{lane.get('title')}\n    lead {lead_text}  chat {chat.get('stream_id')} ({chat.get('available')})")
+    parked = lane.get("parked") if state == "paused" else None
+    word = _lane_word(state, bool(parked))
+    if parked:
+        word = f"{word} since {parked.get('at')}: {parked.get('reason')}"
+    elif state == "blocked" and lane.get("blocker"):
+        word = f"{word}: {lane['blocker']}"
+    lead = (lane.get("lead") or {}).get("stream_id") or "-"
+    chat = lane.get("visible_chat") or {}
+    return (f"{lane.get('lane_id')}  v{lane.get('version')}  [{word}]  {lane.get('owner_kind')}  "
+            f"{lane.get('title')}\n    lead {lead}  chat {chat.get('stream_id')} ({chat.get('available')})")
 
 
 def _print_members(members):
@@ -64,7 +83,7 @@ def _print_members(members):
         ac = (f"{member['ac_checked']}/{member['ac_total']}" if member.get("ac_total") is not None else "unknown")
         estimate = member.get("estimate")
         hours = f"{estimate['p25']}–{estimate['p75']}h (median {estimate['median']})" if estimate else "unknown"
-        print(f"    {member['spec_id']}  {member.get('status')}  AC {ac}  estimate {hours}  "
+        print(f"    {member['spec_id']}  {_item_stage(member)}  AC {ac}  estimate {hours}  "
               f"[{(member.get('observation') or {}).get('quality', 'unknown')}]")
         from _shared.checkpoint_policy import FIELDS
         for field in FIELDS:
@@ -219,8 +238,11 @@ def cmd_show(args: argparse.Namespace) -> int:
     lane = response.get("projection") or {}
     stored = response.get("lane") or {}
     print(_lane_line(lane) if lane else stored.get("lane_id"))
-    print(f"    stored {stored.get('work_state')} ({stored.get('work_state_reason')})  "
-          f"owner_kind={stored.get('owner_kind')}  version={stored.get('version')}")
+    stored_word = _lane_word(stored.get("work_state"), bool(stored.get("parked_at")))
+    reason = stored.get("work_state_reason")
+    if reason and reason not in {"lead_lost", "lead_lost_unreconciled", "recovering"}:
+        stored_word = f"{stored_word} ({reason})"
+    print(f"    stored {stored_word}  owner_kind={stored.get('owner_kind')}  version={stored.get('version')}")
     print(f"    icon: {lane.get('icon') or '-'}")
     for key in ("visibility_counts", "selected_goal", "goal_classes", "goal_counts", "progress_at", "state_at",
                 "goals", "default_goal", "recent"):
@@ -229,8 +251,10 @@ def cmd_show(args: argparse.Namespace) -> int:
     _print_members(response.get("members", lane.get("members", [])))
     for event in response.get("events") or []:
         update = f"  -> {event.get('update_kind')} {event.get('update_id')}" if event.get("update_kind") else ""
+        prior = _lane_word(event.get("prior_state"))
+        following = _lane_word(event.get("next_state"))
         print(f"    {event.get('created_at')}  {event.get('operation')}  "
-              f"{event.get('prior_state')}->{event.get('next_state')}  {event.get('event_id')}{update}")
+              f"{prior}->{following}  {event.get('event_id')}{update}")
     return 0
 
 
@@ -253,12 +277,6 @@ def _operation(args: argparse.Namespace, operation: str, payload: dict[str, Any]
         return 1
 
 
-def _confirmation(args: argparse.Namespace, payload: dict[str, Any]) -> dict[str, Any]:
-    if getattr(args, "confirmation_question_id", None):
-        payload["operator_confirmation"] = {"question_id": args.confirmation_question_id}
-    return payload
-
-
 def cmd_set_state(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"to": args.to}
     if getattr(args, "parked", False):
@@ -269,7 +287,7 @@ def cmd_set_state(args: argparse.Namespace) -> int:
     for key in ("blocker", "outcome", "resolution", "reason", "next_action"):
         if getattr(args, key, None):
             payload[key] = getattr(args, key)
-    return _operation(args, "set_state", _confirmation(args, payload))
+    return _operation(args, "set_state", payload)
 
 
 def _pointer(stream_id: str | None, generation: str | None) -> dict[str, Any]:
@@ -321,21 +339,14 @@ def cmd_add_member(args: argparse.Namespace) -> int:
             shown = _call(args, {"type": "work_lanes.show", "lane_id": args.lane_id})
             if shown.get("type") != "work_lanes.show.ok":
                 return _finish(shown)
-            shown = _complete_members(args, {"type": "work_lanes.show", "lane_id": args.lane_id}, shown)
-            if shown.get("type") != "work_lanes.show.ok":
-                return _finish(shown)
-            lane = shown["lane"]
-            version = lane["version"]
-            members = list(lane["members"])
-            if args.spec_id not in members:
-                members.append(args.spec_id)
+            version = shown["lane"]["version"]
             request_id = args.request_id or "add-member:" + hashlib.sha256(
                 json.dumps([args.lane_id, args.spec_id, version], separators=(",", ":")).encode()).hexdigest()
             response = _call(args, {
                 "type": "assistant.operation", "request_id": request_id,
                 "composite_stream_id": args.composite_stream_id, "dispatch_id": "none",
                 "operation": "work_lane.set_members", "lane_id": args.lane_id,
-                "expected_lane_version": version, "payload": {"members": members},
+                "expected_lane_version": version, "payload": {"append_member": args.spec_id},
             })
             if attempt == 0 and response.get("error_code") == "assistant_lane_version_conflict":
                 continue
@@ -345,13 +356,6 @@ def cmd_add_member(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"agent-orch work-lane add-member: {exc}", file=sys.stderr)
         return 1
-
-
-def cmd_set_owner(args: argparse.Namespace) -> int:
-    payload: dict[str, Any] = {"to": args.to}
-    if args.reason:
-        payload["reason"] = args.reason
-    return _operation(args, "set_owner", _confirmation(args, payload))
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -430,32 +434,6 @@ def cmd_lane_id(args: argparse.Namespace) -> int:
         return 0
     print(json.dumps(response, separators=(",", ":"), default=str), file=sys.stderr)
     return 1
-
-
-def cmd_request_confirmation(args: argparse.Namespace) -> int:
-    """Ask the operator a lane+action-scoped question; its id is the confirmation."""
-    cli = _cli()
-    prompt_protocol = cli.prompt_protocol
-    ns = argparse.Namespace(
-        title=args.title, body=args.body, context=None, question_id=args.question_id,
-        from_stream_id=None, provider=None, spec_id=None,
-        dedup_key=f"work-lane-confirm:{args.lane_id}:{args.action}", ttl=None, allow_custom=False,
-        response_mode="single_choice",
-        prompt_options=[("plain", "Confirm"), ("plain", "Not yet")],
-    )
-    envelope = cli._prompt_envelope_from_args(ns)
-    envelope["context"] = {"schema": "WorkLaneConfirmationV1", "lane_id": args.lane_id, "action": args.action}
-    payload = {"type": "prompt.ask", "envelope": envelope,
-               "actions": prompt_protocol.notification_actions(envelope), "severity": "info"}
-    try:
-        response = asyncio.run(cli.prompt_ask_once(cli.load_config(), payload,
-                                                   timeout=float(args.timeout or 30.0)))
-    except ServiceCredentialUnavailable:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        print(f"agent-orch work-lane request-confirmation: {exc}", file=sys.stderr)
-        return 1
-    return _finish(response)
 
 
 def cmd_estimate_preview(args: argparse.Namespace) -> int:
@@ -571,13 +549,13 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--blocker")
     p.add_argument("--outcome")
     p.add_argument("--resolution")
-    p.add_argument("--reason", help="required for a bound-FD override of an operator-owned lane")
+    p.add_argument("--reason", required=True, help="reason for the state change")
     p.add_argument("--next-action", help="required resume condition when pausing or blocking a lane")
-    p.add_argument("--confirmation-question-id")
+    p.add_argument("--confirmation-question-id", help=argparse.SUPPRESS)
     p.add_argument("--parked", action="store_true", help="park a paused lane with a reason")
     p.set_defaults(func=cmd_set_state)
 
-    p = mutator("set-lead", "FD: link the lead (hidden lead/nexus allowed on FD lanes; never resumes)")
+    p = mutator("set-lead", "FD: link the lead (hidden lead/nexus allowed; never resumes)")
     p.add_argument("--lead-stream-id")
     p.add_argument("--lead-generation")
     p.add_argument("--clear", action="store_true")
@@ -611,24 +589,9 @@ def add_parser(subparsers: Any) -> None:
     p.add_argument("--reason", help="required to remove a spec a live seat is assigned to")
     p.set_defaults(func=cmd_set_members)
 
-    p = mutator("set-owner", "FD: owner kind (operator->fd needs a reason or confirmation)")
-    p.add_argument("--to", required=True, choices=("fd", "operator"))
-    p.add_argument("--reason", help="required for a bound-FD override to fd")
-    p.add_argument("--confirmation-question-id")
-    p.set_defaults(func=cmd_set_owner)
-
     p = mutator("update", "FD: explicit major_decision or milestone update")
     p.add_argument("--kind", required=True, choices=("major_decision", "milestone"))
     p.add_argument("--source-id", required=True)
     p.add_argument("--summary", required=True)
     p.add_argument("--grouped-source-ids", help="comma-separated folded milestone ids")
     p.set_defaults(func=cmd_update)
-
-    p = sub.add_parser("request-confirmation", help="FD: ask the operator to confirm one guarded lane action")
-    p.add_argument("lane_id")
-    p.add_argument("--action", required=True, choices=CONFIRM_ACTIONS)
-    p.add_argument("--title", required=True)
-    p.add_argument("--body", required=True)
-    p.add_argument("--question-id")
-    p.add_argument("--timeout", type=float, default=30.0)
-    p.set_defaults(func=cmd_request_confirmation)

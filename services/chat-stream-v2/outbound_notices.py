@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 import logging
 import os
 import time
@@ -50,6 +51,7 @@ TRACKING_INPUT_TOKEN = object()
 _URGENT_KINDS = frozenset({"wake_urgent", "screen_lease_revoked"})
 
 _TERMINAL_CODES = frozenset({
+    "assistant_ruling_overdue_stale",
     "pool_at_cap", "pool_blocked", "pool_usage_unknown",
     "pool_notice_stale",
     "bad_request",
@@ -403,6 +405,7 @@ class OutboundNoticeQueue:
                 message['_front_desk_digest_token'] = DIGEST_TOKEN
             if kind == "work_item_tracking":
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
+            if kind in {"work_item_tracking", "operator_close_children"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]
@@ -442,6 +445,21 @@ class OutboundNoticeQueue:
                     message["_assistant_lane_ruling"] = True
                 if kind == NOTICE_KIND_ASSISTANT_LANE_RULING:
                     message["_assistant_lane_ruling_request_id"] = metadata["ruling_request_id"]
+                elif kind == NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT and (rid := metadata.get("ruling_request_id")):
+                    # Existing overdue rows share the result kind with terminal ruling notices.
+                    requester_notice = f"assistant-lane-ruling-overdue:{rid}"
+                    notice_id = str(row["notice_id"])
+                    role = None
+                    if notice_id == requester_notice or notice_id.startswith(requester_notice + ":"):
+                        role = "requester"
+                    elif notice_id.startswith(f"assistant-lane-ruling:{rid}:overdue:"):
+                        role = "authority"
+                    if role:
+                        from assistant_lane_rulings import overdue_recipient_is_current_conn
+
+                        message["_assistant_lane_ruling_overdue_check"] = partial(
+                            overdue_recipient_is_current_conn, rid=rid, role=role,
+                        )
             deliver_notice = getattr(self.comms, "deliver_outbound_notice", None)
             if callable(deliver_notice):
                 reply = await deliver_notice(

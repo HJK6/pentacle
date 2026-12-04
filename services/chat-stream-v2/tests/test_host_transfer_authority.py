@@ -653,6 +653,77 @@ def test_pending_ruling_delivery_resolves_successor_and_preserves_identity(tmp_p
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("requester_state", ["carried", "delivered", "conflict"])
+def test_overdue_successor_reminder_preserves_requester_notice(tmp_path, requester_state):
+    async def run():
+        async with fixture(tmp_path, authority=True) as (store, server, composite, gateway, _, _):
+            row, _, _, _ = await claim_bundle(store, server, gateway, composite)
+            rulings = server.lane_rulings
+            rulings.sla_s = 0
+            requester_generation = row["sources"][OLD]["session_generation"]
+            request = await rulings._create(
+                action="session_close", key="pending-overdue-close", intent={"reason": "Synthetic close"},
+                requester=OLD, requester_generation=requester_generation, binding=await rulings.binding(),
+                target=ADVISOR, target_generation=row["sources"][ADVISOR]["session_generation"], covered=True,
+            )
+            rid = request["ruling_request_id"]
+            requester_id = f"assistant-lane-ruling-overdue:{rid}"
+            body = "ruling overdue, request still pending; nothing was started\n" + rulings.packet(request)
+            if requester_state == "conflict":
+                body += "\nDifferent recorded payload"
+            await store.enqueue_outbound_notice(
+                notice_id=requester_id, kind="assistant_lane_ruling_result", dedupe_key=requester_id,
+                recipient_stream_id=OLD, tell_id=requester_id, source_stream_id=OLD, body=body,
+                metadata={"authority_generation": requester_generation, "ruling_request_id": rid},
+            )
+            if requester_state == "delivered":
+                await store.claim_outbound_notice(requester_id, owner="fixture", lease_s=30, force=True)
+                assert await store.complete_outbound_notice(requester_id, owner="fixture")
+
+            async def notice(notice_id):
+                saved = await store.submit(lambda conn: conn.execute(
+                    "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,),
+                ).fetchone())
+                return dict(saved) if saved else None
+
+            original = await notice(requester_id)
+            parts = await prepare_bundle(store, server, row)
+            await server.host_transfer.commit(row)
+            requester = next(part for part in parts if part["source"] == OLD)
+            authority = next(part for part in parts if part["source"] == ADVISOR)
+            carried = await notice(requester_id)
+            assert carried["source_stream_id"] == OLD and carried["body"] == original["body"]
+            if requester_state == "delivered":
+                assert carried == original
+            else:
+                assert carried["recipient_stream_id"] == requester["target"]
+                assert json.loads(carried["metadata"])["authority_generation"] == requester["target_generation"]
+            authority_id = f"assistant-lane-ruling:{rid}:overdue:{authority['target_generation']}"
+            assert await notice(authority_id) is None
+
+            async def enqueue_overdue():
+                if requester_state == "conflict":
+                    with pytest.raises(ValueError, match="outbound_notice_conflict"):
+                        await rulings.tick(periodic=True)
+                else:
+                    await rulings.tick(periodic=True)
+
+            await enqueue_overdue()
+            successor = await notice(authority_id)
+            assert successor is not None
+            assert successor["recipient_stream_id"] == authority["target"]
+            assert json.loads(successor["metadata"])["authority_generation"] == authority["target_generation"]
+            assert await notice(requester_id) == carried
+            roles = []
+            enqueue = rulings._enqueue_overdue_notice_conn
+            rulings._enqueue_overdue_notice_conn = lambda conn, rid, now, role: (roles.append(role), enqueue(conn, rid, now, role))[1]
+            await enqueue_overdue()
+            assert roles == (["authority", "requester"] if requester_state == "conflict" else [])
+            assert await notice(authority_id) == successor
+            assert await notice(requester_id) == carried
+    asyncio.run(run())
+
+
 def test_close_hook_before_question_projection_keeps_committed_successor_question(tmp_path):
     from test_question_contract_d3 import _ask
     async def run():

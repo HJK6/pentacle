@@ -167,7 +167,7 @@ class TmuxNamespace:
         self.nonce = uuid.uuid4().hex
         self._manifest = manifest_path_from_env()
         with self._ownership_lock():
-            self.root = Path(tempfile.mkdtemp(prefix="v2s-", dir="/tmp"))
+            self.root = Path(tempfile.mkdtemp(prefix="v2s-", dir=os.environ.get("PENTACLE_SOAK_SOCKET_ROOT", "/tmp")))
             self.root.chmod(0o700)
             self._root_identity = (self.root.stat().st_dev, self.root.stat().st_ino)
         self.socket_path = self.root / "s"

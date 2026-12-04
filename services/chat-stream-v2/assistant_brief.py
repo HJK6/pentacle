@@ -136,22 +136,8 @@ class Brief:
         totals = {r['work_state']: r['n'] for r in counts}
         parked = sum(r['parked'] or 0 for r in counts)
         rows = await self.rows("SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','blocked') AND parked_at IS NULL ORDER BY CASE work_state WHEN 'blocked' THEN 0 ELSE 1 END,updated_at DESC,lane_id LIMIT 12")
-        from work_lanes_projection import project_lanes, presence_index, server_order
-        from work_lane_progress import lane_state
-        from store_work_lanes import work_lane_rows_conn
-        # Legacy paused/lead_lost is a computed owner-loss fault. Inspect a
-        # bounded exceptional set with the canonical enrichment, not all lanes.
-        legacy = await self.rows("SELECT lane_id FROM v2_assistant_composite_lanes WHERE work_state='paused' AND work_state_reason='lead_lost' ORDER BY lane_id LIMIT 13")
-        if len(legacy) > 12:
-            raise RuntimeError('legacy_lane_limit')
-        promoted = []
-        for item in legacy:
-            enriched = await self.store.submit(lambda c, ident=item['lane_id']: work_lane_rows_conn(c, lane_id=ident, external_config=getattr(self.store, 'external_work_config', None)))
-            if enriched and lane_state(enriched[0])[0] == 'active':
-                promoted.append(enriched[0])
-                totals['paused'] -= 1
-                totals['active'] = totals.get('active', 0) + 1
-        projected = server_order(project_lanes(rows + promoted, presence_index(self.server.sessions.list_open()), utc(now)))[:12]
+        from work_lanes_projection import project_lanes, session_presence, server_order
+        projected = server_order(project_lanes(rows, session_presence(self.server.sessions), utc(now)))[:12]
         lines = []
         for r in projected:
             lead = r.get('lead') or {}

@@ -403,6 +403,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     recurringUpdate: (recurringId, fields) => call('chat-stream:recurring-update', { recurringId, fields }),
 
     promptList: (args) => call('chat-stream:prompt-list', args || null),
+    promptSnooze: (args) => call('chat-stream:prompt-snooze', args || {}),
     notificationList: (args) => call('chat-stream:notification-list', args || null),
     workLanesShow: (laneId, options) => call('chat-stream:work-lanes-show', laneId, options || {}),
     notificationResolve: (notificationId, actionKind, options) => call('chat-stream:notification-resolve', {

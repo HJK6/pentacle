@@ -11,7 +11,7 @@
 // blocks `import` over file:// (origin null). See
 // Consumers inject this optional dependency explicitly.
 //
-// b437724cb49f is replaced by build.js with the source git short-sha.
+// b6d991faeda0 is replaced by build.js with the source git short-sha.
 
 (function (root, factory) {
   const api = factory();
@@ -21,7 +21,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const VERSION = 'b437724cb49f';
+  const VERSION = 'b6d991faeda0';
 
   // ── Status set ────────────────────────────────────────────────
   // Canonical JS mirror of triforce-shared/specs_parser DEFAULT_STATUSES and
@@ -1364,6 +1364,81 @@
       });
     }
 
+    function makeStageFlow(container, stages, actionFor, interactive = false) {
+      const flow = document.createElement('div');
+      flow.className = 'pipeline-flow';
+      const stageEls = {};
+      stages.forEach((def, i) => {
+        const box = document.createElement(interactive ? 'button' : 'div');
+        box.className = 'pipeline-stage';
+        box.dataset.stageId = def.id;
+        if (interactive) box.type = 'button';
+        const iconEl = document.createElement('div');
+        iconEl.className = 'stage-icon pending';
+        iconEl.textContent = '○';
+        const labelEl = document.createElement('div');
+        labelEl.className = 'stage-label';
+        labelEl.textContent = def.label;
+        const sec = document.createElement('div');
+        sec.className = 'stage-secondary';
+        box.append(iconEl, labelEl, sec);
+
+        const open = actionFor(def);
+        if (open) {
+          box.classList.add('clickable');
+          box.addEventListener('click', open);
+        }
+        flow.appendChild(box);
+        stageEls[def.id] = { box, iconEl, labelEl, sec };
+
+        if (i < stages.length - 1) {
+          const arrow = document.createElement('div');
+          arrow.className = 'pipeline-arrow';
+          arrow.setAttribute('aria-hidden', 'true');
+          arrow.textContent = '→';
+          flow.appendChild(arrow);
+        }
+      });
+      container.appendChild(flow);
+      return stageEls;
+    }
+
+    function paintStageIcon(iconEl, meta, running) {
+      iconEl.textContent = meta.icon;
+      iconEl.className = `stage-icon ${meta.cls}${running ? ' spin' : ''}`;
+    }
+
+    // The CSV board uses the same rail, status colors and motion without
+    // mounting the legacy tabs or their pipeline controls.
+    function mountStageFlow(container, stages, onOpen) {
+      injectBoardCss('foreclosure', FORECLOSURE_CSS);
+      const els = makeStageFlow(container, stages, def => () => onOpen(def.id), true);
+      for (const el of Object.values(els)) {
+        el.iconEl.setAttribute('aria-hidden', 'true');
+        el.pulse = document.createElement('span');
+        el.pulse.className = 'pipeline-stage-pulse';
+        el.pulse.setAttribute('aria-hidden', 'true');
+        el.pulse.hidden = true;
+        el.box.appendChild(el.pulse);
+      }
+      return {
+        update(rows) {
+          for (const row of rows) {
+            const { box, iconEl, sec, pulse } = els[row.id];
+            const meta = row.state === 'awaiting'
+              ? { icon: '◷', cls: 'waiting' } : _stateMeta(row.state);
+            box.dataset.status = meta.cls;
+            box.className = `pipeline-stage clickable ${meta.cls}`;
+            paintStageIcon(iconEl, meta, row.state === 'running');
+            sec.textContent = row.detail;
+            pulse.hidden = row.state !== 'awaiting';
+            if (row.current) box.setAttribute('aria-current', 'step');
+            else box.removeAttribute('aria-current');
+          }
+        },
+      };
+    }
+
     // ── mount ──
     function mount(container, ctx) {
       injectBoardCss('foreclosure', FORECLOSURE_CSS);
@@ -1461,55 +1536,15 @@
         view.className = 'pipeline-view';
         view.dataset.pipelineId = p.id;
 
-        const flow = document.createElement('div');
-        flow.className = 'pipeline-flow';
-
-        const stageEls = {};
-        p.stages.forEach((def, i) => {
-          const box = document.createElement('div');
-          box.className = 'pipeline-stage';
-          box.dataset.stageId = def.id;
-
-          const iconEl = document.createElement('div');
-          iconEl.className = 'stage-icon pending';
-          iconEl.textContent = '○';
-
-          const lbl = document.createElement('div');
-          lbl.className = 'stage-label';
-          lbl.textContent = def.label;
-
-          const sec = document.createElement('div');
-          sec.className = 'stage-secondary';
-
-          box.appendChild(iconEl);
-          box.appendChild(lbl);
-          box.appendChild(sec);
-
-          // Drill-down is an interactiveOnly action — clickable on the desktop,
-          // display-only on the Pi (the wall shows the stage, Pi-Control fires
-          // the drill-down on its behalf).
-          if (_STAGES_WITH_BREAKDOWN.includes(def.id) && drillInteractive) {
-            box.classList.add('clickable');
-            box.addEventListener('click', () => {
-              const latest = root._latestData;
-              if (!latest) return;
-              const stageRow = (latest.pipeline_stages || []).find(x => x.stage === def.id);
-              _openStageModal(def.id, def.label, stageRow ? (stageRow.metrics || {}) : {});
-            });
-          }
-
-          flow.appendChild(box);
-          stageEls[def.id] = { box, iconEl, labelEl: lbl, sec };
-
-          if (i < p.stages.length - 1) {
-            const arrow = document.createElement('div');
-            arrow.className = 'pipeline-arrow';
-            arrow.textContent = '→';
-            flow.appendChild(arrow);
-          }
+        const stageEls = makeStageFlow(view, p.stages, def => {
+          if (!_STAGES_WITH_BREAKDOWN.includes(def.id) || !drillInteractive) return null;
+          return () => {
+            const latest = root._latestData;
+            if (!latest) return;
+            const stageRow = (latest.pipeline_stages || []).find(x => x.stage === def.id);
+            _openStageModal(def.id, def.label, stageRow ? (stageRow.metrics || {}) : {});
+          };
         });
-
-        view.appendChild(flow);
 
         if (p.id === 'scraping') {
           const rejectedBox = document.createElement('div');
@@ -2169,8 +2204,7 @@
           const payGatedStage = def.id === 'skipmatrix_pay' && payGateClosed && !skiptraceExecuted && state !== 'complete';
           const anyGated = gatedStage || payGatedStage;
 
-          el.iconEl.textContent = meta.icon;
-          el.iconEl.className = `stage-icon ${meta.cls}${state === 'running' ? ' spin' : ''}`;
+          paintStageIcon(el.iconEl, meta, state === 'running');
 
           el.box.classList.remove('active', 'success', 'blocked', 'pending', 'error', 'waiting', 'stage-gated');
           el.box.classList.add(meta.cls);
@@ -2512,6 +2546,7 @@
 
     return {
       id: 'foreclosure',
+      mountStageFlow,
       name: 'Foreclosure Pipeline',
       description: 'Scraping + skiptrace pipeline with stage status, drill-down, distribution pills, and the skiptrace gate. Interactive controls (batch select, gate, drill-down) are desktop-only; the Pi renders display-mode.',
       color: '#56d364',

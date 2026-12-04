@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -11,11 +12,19 @@ from typing import Any, Awaitable, Callable
 
 from inventory import InventoryEmitter
 from mirror import _extract_live_state, _extract_preview_line, _provider_from_session_name
+from sessions import operator_user_epoch
 from session_names import is_agent_session_name, is_surfaceable_session
-from working_state import WorkingStateTracker
+from working_state import WorkingStateTracker, parse_working_label_seconds
 from v2_runtime import env_number
 
 log = logging.getLogger("chat_streamd_v2.presence")
+
+# Linux tmux also reports server absence as a missing socket. The diagnostic
+# describes the target host's socket.
+_TMUX_MISSING_SOCKET = re.compile(
+    r"^error connecting to /[^\r\n]+ \(no such file or directory\)\r?$",
+    re.MULTILINE,
+)
 
 
 @dataclass
@@ -42,6 +51,8 @@ class PresenceConfig:
     #: Grace after the last observed spinner before a missed capture flips the
     #: indicator off; smooths a single mid-turn miss without stranding it.
     working_clear_grace_ms: int = 1100
+    # Maximum silence after a receipted Claude input or its last real spinner.
+    working_reply_bridge_ms: int = 15_000
 
     def capture_rotation_age_s(self, row_count: int, interval_s: float) -> float:
         """A healthy idle capture can be one whole bounded rotation old."""
@@ -128,6 +139,8 @@ class _RemoteCaptureState:
     working: bool = False
     working_label: str = ""
     last_working_ms: int = 0
+    # Native input position and observation time, only while awaiting a reply.
+    reply: tuple[tuple, int] | None = None
     background_label: str = ""
     last_activity: str = ""
     observer_source: str = "reconciler-fallback"
@@ -182,6 +195,31 @@ class RemotePresence:
         #: refresh (never held across the SSH/tmux capture), so the two passes
         #: never interleave a mutation of the shared capture caches.
         self._apply_lock = asyncio.Lock()
+
+    def observe_claude_turn(self, row: dict, position: tuple, event: dict | None) -> None:
+        key = self._preview_key(row)
+        state = self._capture_state.get(key)
+        if event is None:
+            # A capped ingest pass can reread a terminal preceding the input.
+            if state and state.reply:
+                (file_id, end), _ = state.reply
+                if position[0] != file_id or position[1] > end:
+                    state.reply = None
+            return
+        raw = event.get("raw") if isinstance(event, dict) else None
+        if (not isinstance(raw, dict) or raw.get("is_sidechain")
+                or raw.get("subtype") == "queued-command" or raw.get("returned_to_prompt")):
+            return
+        if state is not None:
+            state.reply = None
+        text = event.get("text")
+        if (not isinstance(text, str) or text.lstrip().startswith("/")
+                or not event.get("receipt_id") or event.get("receipt_delivery") == "not_landed"):
+            return
+        stamp = operator_user_epoch(event, row.get("created_at"))
+        if stamp is not None and 0 <= time.time() - stamp < self.cfg.working_reply_bridge_ms / 1000:
+            state = self._capture_state.setdefault(key, _RemoteCaptureState())
+            state.reply = position, self._now_ms()
 
     def record_admitted_activity(
         self,
@@ -362,6 +400,7 @@ class RemotePresence:
             state = self._capture_state.get(key)
             if state is not None:
                 state.capture_liveness = "transport_unknown"
+                state.reply = None
             overlay = {**overlay, "capture_generation": None,
                        "capture_liveness": "transport_unknown"}
         after = self.sessions.apply_live(sid, **overlay)
@@ -433,7 +472,7 @@ class RemotePresence:
             if any(signature in lowered for signature in (
                 "no server running",
                 "failed to connect to server",
-            )):
+            )) or _TMUX_MISSING_SOCKET.search(lowered):
                 return PresenceObservation(
                     host, "host_online_tmux_absent", known=known_order or tuple(sorted(known)),
                     reason="tmux_server_absent",
@@ -487,6 +526,10 @@ class RemotePresence:
             sid = str(r["stream_id"])
             sname = str(r.get("session_name") or "")
             key = self._preview_key(r)
+            current = self.sessions.get(sid)
+            # The pane listing awaited transport after selecting this row.
+            if current is None or self._preview_key(current) != key:
+                continue
             if sname in alive:
                 overlay: dict[str, Any] = {
                     "online": True, "pane_status": "pane_alive",
@@ -807,6 +850,7 @@ class RemotePresence:
                 self.sessions.get(sid) or {}, key, state, pane=pane, preview=preview, live=live,
             )
         state.working = False
+        state.reply = None
         state.working_label = ""
         state.last_working_ms = 0
         state.background_label = ""
@@ -843,7 +887,7 @@ class RemotePresence:
             # An attempted capture records liveness (including failure), so
             # idle/failed generations do not become a new polling workload.
             unobserved = state is None or not state.capture_liveness
-            if unobserved or recent or (state is not None and state.working):
+            if unobserved or recent or (state is not None and (state.working or state.reply)):
                 targets.append((host, row))
         return targets
 
@@ -860,7 +904,7 @@ class RemotePresence:
         and the generation/liveness-checked apply are serialized), so a slow
         reconcile sweep cannot starve a short turn's refresh.
         """
-        now = time.time()
+        now = self._now_ms() / 1000
         # Phase 1 (apply lock): choose the hot targets, bounded and rotated so a
         # burst of concurrent turns cannot starve the tail.
         async with self._apply_lock:
@@ -906,16 +950,22 @@ class RemotePresence:
     ) -> int:
         sid = key[0]
         now_ms = self._now_ms()
+        if state.reply and now_ms - max(state.last_working_ms, state.reply[1]) >= self.cfg.working_reply_bridge_ms:
+            state.reply = None
+        observed_input_spinner = state.reply is not None and state.last_working_ms >= state.reply[1]
+        gap = now_ms - state.last_working_ms
+        grace = min(self.cfg.working_clear_grace_ms, self.cfg.working_reply_bridge_ms)
         if pane is not None and live is not None and preview is not None:
             working = bool(live.get("working"))
             working_label = str(live.get("working_label") or "")
             if working:
+                if observed_input_spinner:
+                    elapsed = parse_working_label_seconds(working_label)
+                    # Whole-second labels can prove the spinner started after our last observation.
+                    if elapsed is not None and gap >= (elapsed + 1) * 1000:
+                        state.reply = None
                 state.last_working_ms = now_ms
-            elif state.working and now_ms - state.last_working_ms < self.cfg.working_clear_grace_ms:
-                # Hold the last spinner briefly so a single missed frame mid-turn
-                # does not flap the indicator off; a real turn end clears once the
-                # grace since the last observed spinner elapses. Time-based (not a
-                # pass count) so the reconcile sweep cannot strand it for minutes.
+            elif state.working and (observed_input_spinner or gap < grace):
                 working = True
                 working_label = state.working_label
             content_hash = hash(pane)
@@ -930,6 +980,10 @@ class RemotePresence:
             background = live.get("background")
             state.background_label = " · ".join(background) if isinstance(background, list) else ""
             state.observer_source = "reconciler-fallback"
+        elif (state.working and not observed_input_spinner and gap >= grace
+              and round(state.capture_observed_at * 1000) > state.last_working_ms):
+            # A cached idle preview cannot renew a bridge after publication or expiry.
+            state.working, state.working_label = False, ""
 
         prior_generation = self._tracker_generation.get(sid)
         if prior_generation is not None and prior_generation != key:
@@ -945,7 +999,7 @@ class RemotePresence:
                 "kind": "WORKING",
                 "raw": {
                     "working": state.working,
-                    "working_label": state.working_label,
+                    "working_label": state.working_label if live and live.get("working") else "",
                     "state": "working" if state.working else "idle",
                 },
             },

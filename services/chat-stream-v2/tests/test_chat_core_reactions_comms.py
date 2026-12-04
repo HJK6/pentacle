@@ -107,7 +107,7 @@ def test_comms_writes_exchange_in_the_same_tell_delivery_row(monkeypatch, prepar
                 watermark = EventWatermark(STREAM_ID, 0, "reachable")
                 if prepared:
                     await before_paste(watermark)
-                return True, 1, "claude", False, EventProof("proven", STREAM_ID, 0), watermark, None
+                return True, 1, "claude", EventProof("proven", STREAM_ID, 0), watermark, None
 
             monkeypatch.setattr(comms.hooks, "tell_delivery_fields", exchange)
             monkeypatch.setattr(store, "put_tell_delivery", put_delivery)

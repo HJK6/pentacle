@@ -110,14 +110,25 @@ test('a successful reply for an unseen revision times out and settles all joined
   assert.equal(a.status,'failed'); assert.equal(b.status,'failed');
 });
 
-test('a waiting reply still settles if a hidden inventory update invalidates its token', async t => {
+test('a hidden inventory update settles the waiter and refreshes when the tab returns', async t => {
   t.mock.timers.enable({apis:['setTimeout']}); const doc=visibilityDocument();
-  const reads=createLaneReads({document:doc,show:async()=>reply({revision:REV_B})});
+  let calls = 0;
+  const reads = createLaneReads({ document: doc, show: async () => {
+    calls += 1;
+    return reply({ revision: REV_B });
+  } });
   reads.updateInventory(inventory(lane(REV_A))); const pending=reads.requestGoals(LANE_ID);
   let settled=false; pending.then(()=>{settled=true;}); await new Promise(resolve=>setImmediate(resolve));
   doc.set('hidden'); reads.updateInventory(inventory(lane(REV_B))); t.mock.timers.tick(5000);
   await Promise.resolve(); assert.equal(settled,true,'hidden invalidation must not strand the existing waiter');
   assert.equal((await pending).status,'failed');
+  assert.equal(calls, 1);
+  doc.set('visible');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  const state = reads.getRead(LANE_ID, 'goals');
+  assert.equal(state.status, 'held');
+  assert.equal(state.detailRevision, REV_B);
 });
 
 test('a waiting reply at an old version is not promoted by a newer inventory version', async () => {
@@ -494,6 +505,107 @@ test('bad cursors, duplicate IDs, and count mismatches fail visibly; Retry can r
   assert.equal(calls, 5);
 });
 
+// The bridge can serve its cached first page until inventory advances, while
+// an uncached continuation already sees the daemon's new membership.
+for (const change of ['reorder', 'replace', 'legacy replacement']) {
+  for (const inventoryFirst of [false, true]) {
+    test(`paged ${change} recovers once with inventory ${inventoryFirst ? 'before' : 'after'} the continuation`, async () => {
+      const ids = Array.from({ length: 33 }, (_, i) => `spec_fixture__n${String(i).padStart(2, '0')}`);
+      const order = change === 'reorder' ? [ids[32], ...ids.slice(0, 32)] : [ids[0] + 'b', ...ids.slice(1)];
+      const revision = change === 'reorder' ? REV_A : REV_B;
+      const goalId = inventoryFirst ? GOAL_ID : null;
+      const calls = [];
+      const continuation = deferred();
+      let inventoryVersion = 1;
+      function page(after, version) {
+        const stored = version === 1 ? ids : order;
+        const sorted = [...stored].sort();
+        const pageIds = after ? sorted.slice(32) : sorted.slice(0, 32);
+        const result = reply({ revision: version === 1 ? REV_A : revision, members: pageIds.map(member),
+          next: after ? null : sorted[31], total: 33, goalId });
+        if (change !== 'legacy replacement') result.lane.version = version;
+        result.explicit_member_positions = Object.fromEntries(pageIds.map(id => [id, stored.indexOf(id)]));
+        return result;
+      }
+      const reads = createLaneReads({ show: (laneId, options) => {
+        assert.equal(laneId, LANE_ID);
+        assert.equal(options.goalId ?? null, goalId);
+        calls.push(options.membersAfter ?? null);
+        if (calls.length === 2) return continuation.promise;
+        return Promise.resolve(page(options.membersAfter, inventoryVersion));
+      } });
+      const states = [];
+      reads.subscribe(() => states.push(reads.getRead(LANE_ID, goalId ? 'goal' : 'members', goalId)));
+      reads.updateInventory(inventory(lane(REV_A, { version: 1 })));
+      const pending = goalId ? reads.requestGoal(LANE_ID, goalId) : reads.requestMembers(LANE_ID);
+      const joined = goalId ? reads.requestGoal(LANE_ID, goalId) : reads.requestGoals(LANE_ID);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(calls, [null, ids[31]]);
+      function advance() {
+        inventoryVersion = 2;
+        reads.updateInventory(inventory(lane(revision, { version: 2 })));
+      }
+      if (inventoryFirst) advance();
+      continuation.resolve(page(ids[31], 2));
+      if (!inventoryFirst) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(calls, [null, ids[31]], 'wait until the cached first page is invalidated');
+        advance();
+      }
+      const state = await pending;
+      assert.deepEqual(await joined, state);
+      assert.equal(state.status, 'held');
+      assert.equal(state.detailRevision, revision);
+      assert.equal(state.reply.lane.version, change === 'legacy replacement' ? undefined : 2);
+      assert.deepEqual(state.reply.members.map(row => row.spec_id), [...order].sort());
+      const positions = Object.fromEntries(order.map((id, i) => [id, i]));
+      assert.deepEqual(state.reply.explicit_member_positions, positions);
+      assert.deepEqual(calls, [null, ids[31], null, ids[31]]);
+      assert.equal(states.some(s => s.status === 'failed' || (s.reply && s.reply !== state.reply)), false);
+    });
+  }
+}
+
+test('a mixed read waits through presence updates and releases joined callers at its deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const a = member('a');
+  let calls = 0;
+  const reads = createLaneReads({ show: async () => ++calls === 1
+    ? reply({ members: [a], total: 2, next: a.spec_id })
+    : reply({ revision: REV_B, members: [member('b')], total: 2 }) });
+  reads.updateInventory(inventory(lane()));
+  const pending = reads.requestMembers(LANE_ID), joined = reads.requestGoals(LANE_ID);
+  await new Promise(resolve => setImmediate(resolve));
+  reads.updateInventory(inventory(lane(REV_A, { working: 1 })));
+  assert.equal(reads.getRead(LANE_ID, 'members').status, 'loading');
+  t.mock.timers.tick(5000);
+  assert.equal((await pending).status, 'failed');
+  assert.equal((await joined).reply, null);
+  assert.equal(calls, 2);
+});
+
+test('a hidden recovery retains its budget when the new read sees another change', async () => {
+  const doc = visibilityDocument();
+  const a = member('a'), b = member('b');
+  const responses = [
+    reply({ members: [a], total: 2, next: a.spec_id }),
+    reply({ revision: REV_B, members: [b], total: 2 }),
+    reply({ revision: REV_C, members: [b] }),
+  ];
+  let calls = 0;
+  const reads = createLaneReads({ document: doc, show: async () => responses[calls++] });
+  reads.updateInventory(inventory(lane()));
+  const pending = reads.requestMembers(LANE_ID);
+  await new Promise(resolve => setImmediate(resolve));
+  doc.set('hidden');
+  reads.updateInventory(inventory(lane(REV_B)));
+  assert.equal(calls, 2);
+  doc.set('visible');
+  assert.equal((await pending).status, 'failed');
+  assert.equal(reads.getRead(LANE_ID, 'members').reply, null);
+  assert.equal(calls, 3);
+});
+
 test('a page revision change restarts once from page one and a second change fails', async () => {
   const a = member('spec_fixture__a');
   const b = member('spec_fixture__b');
@@ -507,7 +619,10 @@ test('a page revision change restarts once from page one and a second change fai
   } });
   reads.updateInventory(inventory(lane(REV_A)));
 
-  await reads.requestMembers(LANE_ID);
+  const pending = reads.requestMembers(LANE_ID);
+  await new Promise(resolve => setImmediate(resolve));
+  reads.updateInventory(inventory(lane(REV_B)));
+  await pending;
 
   assert.equal(call, 4, 'after one restart, a second page revision change fails');
   assert.equal(reads.getRead(LANE_ID, 'members').status, 'failed');
@@ -763,4 +878,29 @@ test('presence pushes preserve a reply waiting for its matching revision', async
   reads.updateInventory(inventory(lane(REV_B, { working: 2 })));
   assert.equal((await pending).detailRevision, REV_B);
   assert.equal(calls, 1);
+});
+
+test('seat-only inventory changes refresh an open detail without waiting ten minutes', async () => {
+  const lead = { stream_id: 'host:lead', activity: 'idle' };
+  let calls = 0;
+  const reads = createLaneReads({ show: async () => { calls++; return reply({ members: [{ ...member('spec-a'), lead_seat: calls === 1 ? null : lead }] }); } });
+  const initial = lane(REV_A, { version: 1, progress: { members: [{ spec_id: 'spec-a', lead_seat: null }] } });
+  reads.updateInventory(inventory(initial)); await reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory({ ...initial, progress: { members: [{ spec_id: 'spec-a', lead_seat: lead }] } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.deepEqual(reads.getRead(LANE_ID, 'members').reply.members[0].lead_seat, lead);
+});
+
+test('seat change during a pending read triggers a fresh read after it settles', async () => {
+  const first = deferred(); let calls = 0;
+  const lead = { stream_id: 'host:lead', activity: 'idle' };
+  const reads = createLaneReads({ show: async () => { calls++; return calls === 1 ? first.promise : reply({ members: [{ ...member('spec-a'), lead_seat: lead }] }); } });
+  const initial = lane(REV_A, { version: 1, progress: { members: [{ spec_id: 'spec-a', lead_seat: null }] } });
+  reads.updateInventory(inventory(initial)); const pending = reads.requestMembers(LANE_ID);
+  reads.updateInventory(inventory({ ...initial, progress: { members: [{ spec_id: 'spec-a', lead_seat: lead }] } }));
+  first.resolve(reply({ members: [{ ...member('spec-a'), lead_seat: null }] })); await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.deepEqual(reads.getRead(LANE_ID, 'members').reply.members[0].lead_seat, lead);
 });

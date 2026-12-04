@@ -796,7 +796,9 @@ class SpawnCtl:
 
     async def _work_link_refusal(self, msg: dict[str, Any], binding: dict[str, Any]) -> VerbError | None:
         """Request-time assignment/lane checks and the first small-item check."""
-        from work_item_admission import small_item_occupied_conn, small_item_message
+        from work_item_admission import small_item_occupied_conn, small_item_message, work_item_not_started
+        from work_attendance import WORKING_STATUSES
+
         composite = getattr(getattr(self.sessions, "assistant", None), "front_desk", None)
         fd = front_desk_commission(msg, composite)
         exempt = front_desk_exemption(msg, composite)
@@ -818,6 +820,17 @@ class SpawnCtl:
             return VerbError("work_assignment_required",
                 "a managed commission needs one assigned spec: pass --spec-id naming this commission's spec"
                 + (f"; {source_id} carries {carried} specs and no assignment" if source_id else ""))
+        if isinstance(binding, _SpecBinding):
+            explicit_items = [entry["spec_id"] for entry in binding.get("spec_binding_provenance", [])
+                              if entry["provenance"] == "spawn_explicit"]
+            items = dict.fromkeys([spec_id, *explicit_items] if spec_id else explicit_items)
+            for identity in items:
+                try:
+                    status = binding.spec_view.read_spec_status(identity)
+                except (AttributeError, ValueError):
+                    return VerbError("spec_unresolved", f"{identity} is not a resolved spec", spec_id=identity)
+                if status not in WORKING_STATUSES:
+                    return work_item_not_started(identity, status)
         if fd and not exempt:
             membership = await self.store.work_item_lane_membership(spec_id)
             if membership["available"] is False:
@@ -4195,8 +4208,7 @@ class SpawnCtl:
                         if notify is not None:
                             result["prompts_moved"] = None
                             result["prompts_moved"] = await notify.transfer_questions_for_handoff(source, successor)
-                        # Work lanes D-2: lanes led by the predecessor follow the
-                        # successor before the close can reconcile them as lead loss.
+                        # The exact generation's open work lane follows the successor.
                         stage = "work_lanes"
                         result["work_lanes_moved"] = len(
                             await self.store.work_lane_handoff(handoff_from, successor_stream_id))

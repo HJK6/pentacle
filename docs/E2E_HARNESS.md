@@ -466,8 +466,11 @@ from the daemon's send receipts.
 The fixture waits for the owned daemon's existing post-configuration
 `awaiter-resolution` startup log before starting the web host. A TCP listener
 alone can precede finisher setup and leave the host's initial capability cache
-on the legacy path. The log wait starts at that process's spawn byte offset. A
-reload before the commit is the control, and it loses the take on every build.
+on the legacy path. The log wait starts at that process's spawn byte offset.
+The initial scratch daemon receives at least 30 seconds each for listening and for
+post-configuration readiness, independently of a shorter scenario timeout. The
+web gate records both elapsed startup times and the bound in its report. A reload
+before the commit is the control, and it loses the take on every build.
 Correlated metadata is saved before the ACK and delivery assertions and again
 in `finally`, including pre-ACK timeout paths. It records the take/request and
 intended origin/generation, actual reply operation/RPC identity and ownership

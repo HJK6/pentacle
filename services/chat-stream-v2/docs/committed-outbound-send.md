@@ -42,6 +42,7 @@ The mandate is stored on the existing `voice_operations` row as `data.server_man
 
   The reply never means the message landed.
 - `outbound.get {operation_id}` → `{state, milestones}`. The milestones are content-free: `upload_committed, pending_blobs, transcribe_started, transcribe_result, transcribe_failed(_code), send_attempted, send_committed, send_proved, server_finish_failed(_code), cancelled_at, send_request_id`.
+  For committed voice, `display_text` is also returned when the exact send receipt belongs to the authenticated operation owner. It is the transcript and any user-entered prefix as shown in chat. The field is optional until the matching receipt is available and absent from general receipt queries.
 
 ## Alerts
 

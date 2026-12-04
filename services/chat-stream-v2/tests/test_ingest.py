@@ -277,6 +277,57 @@ def test_fetch_hides_a_preexisting_row_without_the_current_lifecycle() -> None:
     asyncio.run(_go())
 
 
+@pytest.mark.asyncio
+async def test_raising_turn_hook_still_publishes_and_consumes_the_span(tmp_path, caplog):
+    path = tmp_path / "native.jsonl"
+    records = [
+        {"type": "user", "message": {"content": "First"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Reply"}], "stop_reason": "end_turn"}},
+        {"type": "user", "message": {"content": "Next"}},
+    ]
+    path.write_text("".join(json.dumps(dict(record, uuid=str(i), sessionId="native")) + "\n"
+                            for i, record in enumerate(records)))
+    observed, published = [], []
+
+    def broken(row, position, event):
+        observed.append(event["text"] if event is not None else "end_turn")
+        raise RuntimeError("broken observer")
+
+    async def broadcast(frame):
+        published.append(frame["event"]["text"])
+
+    store = _open_store()
+    sessions = assemble_sessions(store, tmux=None, local_host="h")
+    pump = Ingest(store, sessions, None, broadcast, local_host="h", recent_limit=64)
+    pump.hooks.on_claude_turn = broken
+    try:
+        await sessions.open("h", "seat", provider="claude", jsonl_path=str(path),
+                            pane_pid="4321", claude_session_id="native")
+        assert await pump.run_pass() == 3
+        assert observed == ["First", "end_turn", "Next"]
+        assert published == ["First", "Reply", "Next"]
+        assert pump._streams["h:seat"].offset == path.stat().st_size
+        assert await pump.run_pass() == 0
+        assert len([r for r in caplog.records if "turn hook failed sid=h:seat" in r.getMessage()]) == 1
+    finally:
+        for state in pump._streams.values():
+            ingest_module._close_stream(state)
+        store.stop()
+
+
+def test_claude_groups_preserve_record_order_including_empty_and_multiblock():
+    from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
+
+    records = [
+        {"type": "user", "uuid": "u", "message": {"content": "first"}},
+        {"type": "assistant", "uuid": "empty", "message": {"content": [], "stop_reason": "end_turn"}},
+        {"type": "assistant", "uuid": "a", "message": {"content": [
+            {"type": "text", "text": "second"}, {"type": "text", "text": "third"}]}},
+    ]
+    groups = normalize_claude_jsonl_records_grouped(records, host="h", session_name="seat")
+    assert [[e["text"] for e in group] for group in groups] == [["first"], [], ["second", "third"]]
+
+
 def test_normalizer_maps_user_and_assistant_records() -> None:
     records = [
         {"type": "user", "uuid": "u1", "sessionId": "sid",

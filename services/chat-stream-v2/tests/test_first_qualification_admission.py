@@ -1,10 +1,11 @@
 """Exercise satellite's spawn and account fences on the same durable hold."""
 import asyncio
+import json
+import os
 
 import pytest
 
 from account_runtime import AccountRuntime
-from deploy.first_qualification import change_admission
 import qualification_admission
 from provider_accounts import AccountError
 from provider_cli_fixtures import seed_pin
@@ -16,10 +17,30 @@ from test_account_rotation import binding
 from test_provider_cli_pin import artifact_executor
 
 
+async def set_qualification(store, host, phase, *, cells=None):
+    """Seed the admission record used by the daemon's retained read path."""
+    seal = "a" * 64
+    hold = {
+        "host": host, "held_until": qualification_admission.HOLD_UNTIL,
+        "reason": qualification_admission.HOLD_PREFIX + seal, "set_at": 1,
+    }
+    state = {
+        "seal": seal, "phase": phase, "pid": os.getpid(), "expires_at": 4070908800,
+        "hold": hold, "cells": cells or {},
+    }
+
+    def seed(conn):
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO v2_spawn_admission_hold VALUES (?, ?, ?, ?)",
+                         tuple(hold[key] for key in ("host", "held_until", "reason", "set_at")))
+            conn.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)",
+                         (qualification_admission.RECORD, json.dumps(state)))
+
+    await store.submit(seed)
+
+
 def test_only_owned_qualification_requests_cross_both_fences(tmp_path):
     async def exercise():
-        import os
-
         database = str(tmp_path / "admission.db")
         store = Store(database)
         store.start()
@@ -37,17 +58,13 @@ def test_only_owned_qualification_requests_cross_both_fences(tmp_path):
             message = {**approved, "request_id": "fixture-owned", "catalog_version": "fixture-catalog",
                        "_auth_context": {"operator_authenticated": True}}
             cell = {"request": approved, "binding": account.public()}
-            receipt = {"accounts": {"database": database}, "receipt_sha256": "a" * 64,
-                       "qualification_admission_before": [None, None], "intent": {
-                           "first_qualification": {"expires_at": "2099-01-01T00:00:00Z",
-                                                   "prior_exclusion": {"host": "satellite"}}}}
             row = {"stream_id": "satellite:" + approved["session_name"], "session_generation": "one",
                    "account_binding": account.public()}
-            change_admission(receipt, "fenced")
+            await set_qualification(store, "satellite", "fenced")
             with pytest.raises(VerbError, match="frozen"):
                 await spawner._spawn_impl({"type": "spawn", "host": "satellite", "session_name": "unrelated",
                                           "command": "/bin/false"}, "satellite")
-            change_admission(receipt, "testing", pid=os.getpid(), cells={key: cell})
+            await set_qualification(store, "satellite", "testing", cells={key: cell})
 
             async def claim(payload):
                 return await store.atomic_claim_or_replay("satellite", approved["session_name"], ttl_s=10,
@@ -67,7 +84,7 @@ def test_only_owned_qualification_requests_cross_both_fences(tmp_path):
             assert await store.submit(lambda conn: conn.execute(
                 "SELECT COUNT(*) FROM v2_account_session_bindings WHERE stream_id=?", (row["stream_id"],)
             ).fetchone()[0]) == 1
-            change_admission(receipt, "rollback")
+            await set_qualification(store, "satellite", "rollback")
             with pytest.raises(VerbError, match="frozen"):
                 await spawner._spawn_impl({"type": "spawn", "host": "satellite", "session_name": "after-rollback",
                                           "command": "/bin/false"}, "satellite")

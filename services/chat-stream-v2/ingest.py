@@ -42,12 +42,13 @@ import stat as stat_module
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from statistics import median
 from time import monotonic
 from typing import Any, Awaitable, Callable
 
-from claude_jsonl_norm import normalize_claude_jsonl_records
+from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
 from commit_wake import ProofWake
 from codex_rollout_norm import codex_is_guardian_review, codex_session_identity, normalize_codex_rollout_record
 from context_adapters import parse_codex_context_reading
@@ -60,8 +61,6 @@ from store import ENTRY_DROPPED
 from tell_proof import is_native_input_event
 from tmux_transport import TRANSCRIPT_DIRS, _exec
 from provider_accounts import transcript_allowed
-from usage_accounting import native_provenance
-from usage_provenance import MAX_ITEMS as PROVENANCE_MAX_ITEMS, PAYLOAD_VERSION as PROVENANCE_VERSION
 from v2_runtime import env_number
 import ingest_checkpoint as checkpoint
 
@@ -104,12 +103,14 @@ async def _ignore_async(*_args: Any, **_kwargs: Any) -> None:
 class IngestHooks:
     """Facts the pump just established; `main.attach_ingest_reactions` attaches
     the reactions. Each runs at its stage with the pump's await and handling."""
+    on_provenance: Callable[[str, str, list[dict], _StreamIngest], Awaitable[None]] = _ignore_async
     #: (provider, consumed records, *, native_session_id, state): a capped pass
     #: kept only this prefix of the span, so carried state realigns to it.
     on_span_partly_consumed: Callable[..., None] = _ignore
     on_batch_broadcast: Callable[[list[str]], Awaitable[None]] = _ignore_async  # stream ids
     #: (episode, reason) -> a truthy ref once the incident is recorded, else None.
     on_identity_blocked: Callable[[str, str], Awaitable[Any]] = _ignore_async
+    on_claude_turn: Callable[..., None] = _ignore  # admitted row, native position, committed USER or terminal None
 
 
 @dataclass
@@ -219,6 +220,15 @@ class _StreamIngest:
     checkpoint_hold: str = ""
     checkpoint_last: dict = field(default_factory=dict)
     provenance_pass: tuple | None = None
+    turn_hook_warned: bool = False
+
+    def notify_turn(self, stream_id: str, hook: Callable[[dict | None], None], event: dict | None) -> None:
+        try:
+            hook(event)
+        except Exception:  # An observer failure must never interrupt transcript ingestion.
+            if not self.turn_hook_warned:
+                self.turn_hook_warned = True
+                log.exception("Claude turn hook failed sid=%s", stream_id)
 
 
 def _jsonl_event_identity(payload: dict) -> tuple:
@@ -391,6 +401,7 @@ async def append_ingested_event(
     on_incomplete: Callable[[str], None] | None = None,
     commit_gaps_ms: list[float] | None = None,
     proof_wake: ProofWake | None = None,
+    on_user_commit: tuple[_StreamIngest, Callable[[dict | None], None]] | None = None,
 ) -> int | None:
     """Append one event under its raw identity, stamping durable receipt metadata."""
     if (not _segments_prepared and hasattr(store, "prepare_native_input_events")
@@ -401,7 +412,7 @@ async def append_ingested_event(
             seq = await append_ingested_event(store, broadcast, segment, recent_limit=recent_limit,
                 routing_integrity=routing_integrity, lifecycle=lifecycle, sessions=sessions,
                 _segments_prepared=True, on_incomplete=on_incomplete, commit_gaps_ms=commit_gaps_ms,
-                proof_wake=proof_wake)
+                proof_wake=proof_wake, on_user_commit=on_user_commit)
             if seq is not None:
                 last = seq
         return last
@@ -428,6 +439,9 @@ async def append_ingested_event(
     if seq is not None and proof_wake is not None:
         # The commit returned: wake proof waiters before projection can fail.
         proof_wake.signal(stream_id)
+    if seq is not None and on_user_commit is not None and corrected.get("kind") == "USER":
+        state, hook = on_user_commit
+        state.notify_turn(stream_id, hook, corrected)
     if routing_integrity is not None:
         try:
             observation = await routing_integrity.observe_claude_event(corrected)
@@ -509,7 +523,7 @@ class Ingest:
         self._pass_proof_calls = 0
         self.queue_map = QueueMap()
         self.proof_wake = ProofWake()
-        self._hints: dict[tuple[str, str], float] = {}
+        self._hints: dict[tuple[str, str], tuple[float, Any]] = {}
         self._hint_due: dict[tuple[str, str], float] = {}
         self._hint_waiters: dict[tuple[str, str], int] = {}
         self._hinted = asyncio.Event()
@@ -523,9 +537,14 @@ class Ingest:
         `deadline` (monotonic). Records the hint only; the ingest task serves it
         at its own loop boundary."""
         key = (stream_id, generation)
-        if key not in self._hints and len(self._hints) >= HINT_CAP:
+        admitted = key in self._hints or len(self._hints) < HINT_CAP
+        attempt = request_timing.get()
+        if hasattr(attempt, "phases"):
+            attempt.phases.update(hint_post=monotonic(), hint_admitted=admitted)
+        if not admitted:
             return False
-        self._hints[key] = max(self._hints.get(key, 0.0), deadline)
+        expiry = max(self._hints.get(key, (0.0, None))[0], deadline)
+        self._hints[key] = (expiry, attempt if key not in self._hints and hasattr(attempt, "phases") else None)
         self._hint_due.setdefault(key, 0.0)
         self._hint_waiters[key] = self._hint_waiters.get(key, 0) + 1
         self._hinted.set()
@@ -538,6 +557,22 @@ class Ingest:
             self._hint_waiters[key] -= 1
         else:
             self._drop_hint(key)
+
+    async def log_slow_send(self, sid, digest, elapsed, phases):
+        st = self._streams.get(sid)
+        expected = phases.pop("file_id", st.file_id if st else None)
+        try:
+            if st and st.path:
+                path = st.path
+                sample, phases["size_sample_at"] = await asyncio.to_thread(lambda: (_file_stat(path), monotonic()))
+                if sample and sample[1] == expected:
+                    phases["sample_bytes"] = sample[0]
+            if phases["event_id"] and self.store._shareable:
+                phases["insert"] = await self.store.read_feature(lambda c: c.execute(
+                    "SELECT recorded_at FROM session_event_tail WHERE event_id=?", (phases["event_id"],)).fetchone()[0])
+        except Exception:
+            pass  # Unavailable observations stay null.
+        log.info("send_late_binding %s", json.dumps(dict(phases, request_hash=digest, elapsed_ms=elapsed * 1000)))
 
     def _drop_hint(self, key: tuple[str, str]) -> None:
         self._hints.pop(key, None)
@@ -572,7 +607,7 @@ class Ingest:
                 continue
             sid, generation = key
             row = self.sessions.get(sid)
-            if (now >= self._hints[key] or not isinstance(row, dict) or row.get("status") != "open"
+            if (now >= self._hints[key][0] or not isinstance(row, dict) or row.get("status") != "open"
                     or str(row.get("host") or "") != self.local_host
                     or str(row.get("provider") or "") == "composite"
                     or self.generation_of(row) != generation):
@@ -589,6 +624,9 @@ class Ingest:
         sid = row["stream_id"]
         st = self._streams.setdefault(sid, _StreamIngest())
         visit_started = monotonic()
+        attempt = self._hints.get((sid, self.generation_of(row)), (0, None))[1]
+        if attempt and attempt.phases["visit"] is None:
+            attempt.phases["visit"] = visit_started
         timing = _VisitTiming(owner=owner)
         token = request_timing.set(timing)
         outcome, n = "ingested", 0
@@ -612,6 +650,22 @@ class Ingest:
         finally:
             request_timing.reset(token)
         return outcome, n, (monotonic() - visit_started) * 1000, timing
+
+    def _claude_admissions(self, records, ends, row, st):
+        host, name = self.sessions.split(row["stream_id"])
+        groups = normalize_claude_jsonl_records_grouped(records, host=host, session_name=name)
+        for record, group, end in zip(records, groups, ends):
+            hook = partial(self.hooks.on_claude_turn, row, (st.file_id, end))
+            for event in group:
+                yield event, (st, hook) if event.get("kind") == "USER" else None
+            # All visible blocks of this record have now passed publication.
+            message = record.get("message")
+            ended = (record.get("type") == "assistant" and isinstance(message, dict)
+                     and message.get("stop_reason") == "end_turn")
+            interrupted = record.get("type") == "user" and any(
+                isinstance(e.get("raw"), dict) and e["raw"].get("interrupted") for e in group)
+            if not record.get("isSidechain") and (ended or interrupted):
+                st.notify_turn(row["stream_id"], hook, None)
 
     def _take_queue_records(self, sid, st, records, ends) -> None:
         """Hand each newly read `enqueue` to the queue map before the span's
@@ -768,32 +822,6 @@ class Ingest:
             "disposition": disposition,
             "resume_reason": st.resume_reason,
         }, separators=(",", ":")))
-
-    async def _record_provenance(self, sid: str, provider: str, records: list[dict], st: _StreamIngest) -> None:
-        """Thoth-local provenance through the same sink as satellites; best effort."""
-        if self.provenance is None or not records:
-            return
-        try:
-            bound = (st.path, st.session_id)
-            if st.provenance_state.get("_bound") != bound:
-                # Rebind (new file or native session) within one generation.
-                st.provenance_state.clear()
-                st.provenance_state["_bound"] = bound
-            items = native_provenance(
-                provider, records, native_session_id=st.session_id or None,
-                state=st.provenance_state, proof=True,
-            )
-            for start in range(0, len(items), PROVENANCE_MAX_ITEMS):
-                result = await self.provenance.admit(self.local_host, {
-                    "version": PROVENANCE_VERSION,
-                    "items": items[start:start + PROVENANCE_MAX_ITEMS],
-                })
-                if isinstance(result, dict) and (result.get("error") or result.get("rejected")
-                        or (result.get("counts") or {}).get("history_unavailable")):
-                    self._hold_position(sid, st, "provenance_rejected")
-        except Exception as exc:  # noqa: BLE001 - backfill is the authority; ingest continues
-            self._hold_position(sid, st, "provenance_observation")
-            log.warning("usage provenance failed sid=%s: %s", sid, exc)
 
     def _align_provenance(self, st):
         """Whole-span effects may precede the cap; carried state may not.
@@ -1273,6 +1301,7 @@ class Ingest:
             st.offset = 0
             st.file_id = None
             return 0
+        read_at = monotonic()
         chunk, consumed_id, path_id = read
         if consumed_id != st.file_id or path_id != st.file_id:
             _close_stream(st)
@@ -1370,7 +1399,7 @@ class Ingest:
             if usage is None:
                 return 0
             self.sessions.apply_durable(sid, usage=usage)
-            await self._record_provenance(sid, str(row.get("provider")), records, st)
+            await self.hooks.on_provenance(sid, str(row.get("provider")), records, st)
 
         if not records:
             st.offset = new_offset
@@ -1434,7 +1463,13 @@ class Ingest:
                     corrected = annotate_message_envelope(
                         await self.store.stamp_event_with_send_receipt(payload),
                     )
+                    attempt = self._hints.get((sid, generation), (0, None))[1]
+                    receipt = getattr(attempt, "physical_receipt", None)
+                    trace = attempt.phases if receipt is not None and corrected.get("receipt_id") == receipt else None
+                    if trace is not None and trace["first_read"] is None:
+                        trace.update(first_read=read_at, file_id=consumed_id, line_end=end_offset)
                     entries.append({
+                        "send_trace": trace,
                         "stream_id": sid,
                         "event": corrected,
                         "identity": _identity_key(payload),
@@ -1530,12 +1565,14 @@ class Ingest:
                 records, host=host, session_name=name,
                 default_session_id=st.session_id,
             )
-        else:
-            events = normalize_claude_jsonl_records(records, host=host, session_name=name)
+        if provider == "claude":
+            admissions = self._claude_admissions(records, record_end_offsets, row, st)
             self._take_queue_records(sid, st, records, record_end_offsets)
+        else:
+            admissions = ((event, None) for event in events)
         appended = 0
         capped = False
-        for payload in events:
+        for payload, committed in admissions:
             if appended >= budget:
                 # Per-pass cap hit mid-batch. Do NOT advance the offset: the whole
                 # chunk is re-read next pass, and the durable identity dedup makes
@@ -1554,7 +1591,7 @@ class Ingest:
                 sessions=self.sessions,
                 on_incomplete=lambda reason: self._hold_position(sid, st, reason),
                 commit_gaps_ms=self._pass_commit_gaps_ms,
-                proof_wake=self.proof_wake,
+                proof_wake=self.proof_wake, on_user_commit=committed,
             )
             if seq is not None:
                 appended += 1

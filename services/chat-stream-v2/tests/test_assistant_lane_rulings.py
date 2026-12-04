@@ -1444,6 +1444,126 @@ def test_covered_request_stays_pending_past_deadline_and_accepts_late_approval()
     asyncio.run(go())
 
 
+@pytest.mark.parametrize(("settlement", "provider"), [
+    ("before_enqueue", "codex"), ("after_enqueue", "codex"),
+    ("after_enqueue", "shell"), ("pending", "codex"),
+])
+def test_overdue_notice_delivery_requires_pending_ruling(tmp_path, monkeypatch, settlement, provider):
+    from front_desk_ingress_replay import DESK, HOST, harness
+
+    async def go():
+        async with harness(tmp_path) as h:
+            dispatch, store, queue = h["dispatch"], h["store"], h["queue"]
+            rulings = h["server"].lane_rulings
+            held = await dispatch({
+                "type": "spawn", "host": HOST, "session_name": "overdue-lane",
+                "role": "lead", "request_id": "overdue", "idempotency_key": "overdue",
+                "spec_id": "spec_fixture__ingress", "objective": "Synthetic approved lane",
+            }, "desk")
+            assert held["type"] == "spawn.pending_ruling"
+            rid = held["ruling_request_id"]
+            await rulings.stop()
+            await store.submit(lambda conn: conn.execute(
+                "UPDATE v2_assistant_lane_rulings SET deadline=0 WHERE ruling_request_id=?", (rid,)))
+
+            async def deny():
+                result = await dispatch({
+                    "type": "assistant.ruling", "request_id": "deny", "ruling_request_id": rid,
+                    "ruling": "deny", "reason": "Synthetic denial",
+                }, "advisor")
+                assert result["state"] == "denied"
+
+            if settlement == "before_enqueue":
+                enqueue_request = rulings._enqueue_notice
+
+                async def enqueue_then_deny(row):
+                    await enqueue_request(row)
+                    await deny()
+
+                monkeypatch.setattr(rulings, "_enqueue_notice", enqueue_then_deny)
+            await rulings.tick(periodic=True)
+            if settlement == "after_enqueue":
+                await deny()
+
+            overdue_id = f"assistant-lane-ruling-overdue:{rid}"
+            overdue_rows = await store.submit(lambda conn: conn.execute(
+                "SELECT count(*) FROM v2_outbound_notices WHERE notice_id=? OR notice_id LIKE ?",
+                (overdue_id, f"assistant-lane-ruling:{rid}:overdue:%")).fetchone()[0])
+            assert overdue_rows == (0 if settlement == "before_enqueue" else 2)
+            if provider == "shell":
+                await store.update_session(HOST, "v2-test", provider=provider)
+                await h["sessions"].refresh()
+                assert h["sessions"].get(DESK)["provider"] == "shell"
+            assert await queue.deliver_now(overdue_id) is (settlement == "pending")
+            if settlement == "after_enqueue":
+                overdue = await store.submit(lambda conn: conn.execute(
+                    "SELECT terminal_at, delivered_at FROM v2_outbound_notices WHERE notice_id=?",
+                    (overdue_id,)).fetchone())
+                assert overdue["terminal_at"] and overdue["delivered_at"] is None
+            if settlement == "pending":
+                assert "request still pending" in h["provider"].pastes[0]
+            else:
+                assert await store.get_tell_delivery(overdue_id) is None
+                if provider == "shell":
+                    await store.update_session(HOST, "v2-test", provider="codex")
+                    await h["sessions"].refresh()
+                assert await queue.deliver_now(f"assistant-lane-ruling-result:{rid}")
+                assert '"state":"denied"' in h["provider"].pastes[0]
+            assert len(h["provider"].pastes) == 1
+            assert sum(event["kind"] == "USER" for event in await store.fetch_session_event_tail(DESK, limit=10)) == 1
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("role", ["requester", "authority"])
+def test_overdue_notice_eligibility_requires_current_custody_and_seat_generation(role):
+    from assistant_lane_rulings import overdue_recipient_is_current_conn
+
+    async def go():
+        store = Store(":memory:")
+        store.start()
+        try:
+            root, _, server, _ = await _rulings_rig(store)
+            rulings = server.lane_rulings
+            held = await server._on_spawn(_spawn_msg(root, "overdue-custody"))
+            rid = held["ruling_request_id"]
+            await rulings.stop()
+            original = await rulings._fetch(rid)
+            source, source_generation = original[f"{role}_stream_id"], original[f"{role}_generation"]
+            target = "fixture-target:successor"
+            seat = await store.open_session("fixture-target", "successor", provider="codex")
+            target_generation = seat["session_generation"]
+            await store.submit(lambda conn: conn.execute(
+                "UPDATE v2_assistant_lane_rulings SET deadline=0 WHERE ruling_request_id=?", (rid,)))
+
+            async def eligible(stream_id, generation):
+                return await store.submit(lambda conn: overdue_recipient_is_current_conn(
+                    conn, rid, role, stream_id, generation,
+                ))
+
+            assert await eligible(source, source_generation)
+
+            def record_fixture_transfer(conn):
+                with conn:
+                    conn.execute("INSERT INTO v2_host_transfers VALUES (?,?,?,?,?,?,?,?)",
+                                 ("fixture-transfer", "fixture-chat:assistant", "fixture-input",
+                                  "fixture-dispatch", "fixture-digest", "committed", 0, "{}"))
+                    conn.execute("INSERT INTO v2_host_transfer_seats "
+                                 "(command_id,source,source_generation,target,target_generation,ready) "
+                                 "VALUES (?,?,?,?,?,1)",
+                                 ("fixture-transfer", source, source_generation, target, target_generation))
+
+            await store.submit(record_fixture_transfer)
+            assert not await eligible(source, source_generation)
+            assert await eligible(target, target_generation)
+            await store.submit(lambda conn: conn.execute(
+                "UPDATE v2_session_generations SET generation='reopened' WHERE host=? AND session_name=?",
+                ("fixture-target", "successor")))
+            assert not await eligible(target, target_generation)
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
 def test_covered_column_is_added_to_an_existing_database_once(tmp_path):
     import sqlite3
     from assistant_lane_rulings import RULING_REQUESTS_DDL
@@ -2361,6 +2481,152 @@ async def approve_admission(server, pending, advisor):
 
 
 @pytest.mark.asyncio
+async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(admission_env, tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import shlex
+    import sys
+    from pathlib import Path
+
+    import test_spawn_wip_cap
+    from account_runtime import AccountRuntime
+    from comms import Comms
+    from launch import local_machine
+    from provider_cli_fixtures import seed_pin
+    from store import STREAM_TOKEN_HASH_VERSION, effective_assignment
+    from test_account_pool_control import OPERATOR
+    from test_account_rotation import NOW, binding
+    from test_provider_cli_pin import artifact_executor
+
+    class StandbyPanes(test_spawn_wip_cap.CountingTmux):
+        def __init__(self):
+            super().__init__()
+            self.panes = {}
+            self.nonces = {}
+            self.staged = {}
+
+        async def stage_text(self, path, data):
+            self.staged[path] = data
+
+        async def pretrust_codex_cwd(self, cwd, **kwargs):
+            assert cwd == str(tmp_path)
+
+        async def new_session(self, name, command, cwd=None, env=None):
+            await super().new_session(name, command, cwd=cwd, env=env)
+            self.panes[name] = []
+            self.nonces[name] = env["PENTACLE_SPAWN_NONCE"]
+
+        async def run(self, *args, **kwargs):
+            if args[0] == "show-environment":
+                name = args[2].removeprefix("=").removesuffix(":")
+                return 0, f"PENTACLE_SPAWN_NONCE={self.nonces[name]}\n"
+            return await super().run(*args, **kwargs)
+
+        async def capture(self, name):
+            history = "".join(f"› {text}\n• Acknowledged.\n" for text in self.panes[name])
+            return f"OpenAI Codex (v0.160.0)\nmodel: gpt-6.2-astra high\n{history}› \n  ? for shortcuts"
+
+        async def paste(self, name, text):
+            self.panes[name].append(text)
+
+    monkeypatch.setattr(test_spawn_wip_cap, "CountingTmux", StandbyPanes)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    server, ctl, tmux, fd, advisor, _, _ = await admission_rig(admission_env, linked=False)
+    host, fd_name = fd[0].split(":")
+    store = admission_env.store
+    token = "fixture-front-desk-token"
+    await store.grant_stream_token(host, fd_name, hashlib.sha256(token.encode()).hexdigest(),
+                                   STREAM_TOKEN_HASH_VERSION)
+    # Keep real launch resolution and account admission. Only the host and provider are fixtures.
+    ctl.machine = local_machine(host, cwd=str(tmp_path), codex_bin="/fixture/codex")
+    monkeypatch.setattr(ctl, "_resolve_launch", SpawnCtl._resolve_launch.__get__(ctl))
+    server.comms = Comms(store, server.sessions, ctl, attachment_root=tmp_path / "attachments")
+    accounts = AccountRuntime(store, server.sessions, policy={"enabled": True}, clock=lambda: NOW)
+    accounts.attach(server, ctl, server.comms)
+    def register_accounts(ledger):
+        ledger.register(binding("primary", host=host))
+        ledger.register(binding("example", host=host))
+        ledger.set_default(host=host, provider="codex", alias="primary")
+
+    await accounts.run(register_accounts)
+    await seed_pin(accounts)
+    await artifact_executor(accounts)
+
+    cli_dir = Path(__file__).resolve().parents[2] / "agent-orch"
+    recipe = (cli_dir / "README.md").read_text().split("### Open an operator standby chat", 1)[1]
+    executable, *args = shlex.split(recipe.split("```sh\n", 1)[1].split("```", 1)[0])
+    assert executable == "agent-orch"
+    server.binds, server.port = ["127.0.0.1"], 0
+    port = await server.bind()
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTHONPATH": str(cli_dir),
+        "AGENT_ORCH_WS_URL": f"ws://127.0.0.1:{port}", "AGENT_ORCH_TOKEN": "",
+        "AGENT_ORCH_HOST_ID": host, "AGENT_ORCH_STREAM_ID": fd[0], "AGENT_ORCH_STREAM_TOKEN": token,
+        "AGENT_ORCH_MEMORY_REPO": str(admission_env.root), "AGENT_ORCH_RUNTIME_DIR": str(tmp_path / "cli"),
+    }
+
+    async def cli(*argv, expected_exit=0):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "agent_orch.cli", *argv, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), 20)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert proc.returncode == expected_exit, (stdout, stderr)
+        return json.loads(stdout)
+
+    try:
+        first = await cli(*args, expected_exit=1)
+        retry = await cli(*args, expected_exit=1)
+        second_args = args.copy()
+        second_args[args.index("--idempotency-key") + 1] = "request-example-chat-2"
+        second = await cli(*second_args, expected_exit=1)
+        assert first["type"] == retry["type"] == second["type"] == "spawn.pending_ruling"
+        for field in ("ruling_request_id", "stream_id"):
+            assert first[field] == retry[field] != second[field]
+        assert tmux.created == 0
+
+        for count, pending in enumerate((first, second), 1):
+            stream_id = pending["stream_id"]
+            ruling = await server.lane_rulings._fetch(pending["ruling_request_id"])
+            intent = json.loads(ruling["intent_json"])
+            assert intent["assignment_exempt"] == "promptless"
+            assert intent["objective"] == "Stand by for operator input"
+            assert not ctl._prompt_requested(intent)
+            approved = await approve_admission(server, pending, advisor)
+            assert approved["state"] == "done", approved
+            async with asyncio.timeout(15):
+                while True:
+                    inspected = await cli("inspect", stream_id, "--json")
+                    session = inspected["session"]
+                    if session["bootstrap_state"] != "starting":
+                        break
+                    await asyncio.sleep(0.05)
+            assert inspected["stream_id"] == stream_id
+            assert (session["status"], session["bootstrap_state"], session["visibility"]) == ("open", "ready", "default")
+            assert (session["provider"], session["effective_model"], session["effective_effort"]) == (
+                "codex", "gpt-6.2-astra", "high")
+            assert session["account_binding"]["alias"] == "example"
+            assert session["parent_stream_id"] == fd[0] and session["role"] is None
+            assert effective_assignment(session) is None
+            assert tmux.created == count
+        assert not any(tmux.panes.values())
+        message = "Hello from the operator"
+        reply = await server._on_send({"stream_id": first["stream_id"], "message": message,
+                                       "request_id": "first-operator-input", "_auth_context": OPERATOR})
+        assert reply["submission_confirmed"] is True, reply
+        assert tmux.panes[first["stream_id"].split(":")[1]] == [message]
+        assert not tmux.panes[second["stream_id"].split(":")[1]]
+    finally:
+        await server.lane_rulings.stop()
+        await server.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exemption", ["planner", "promptless"])
 async def test_admission_exemption_survives_held_retry_and_release(admission_env, exemption):
     from test_work_lane_assignment import agent, HOST
@@ -2519,3 +2785,112 @@ async def test_admission_explicit_planner_packet_has_item_and_no_exemption(admis
         assert "exempt" not in packet and packet["work_item"]["spec_id"] == target
     finally:
         await server.lane_rulings.stop()
+
+
+async def _overdue_pass_rig(store, tmp_path, monkeypatch):
+    root, _, server, _ = await _rulings_rig(store, spawnctl=LinkCheckingSpawn())
+    rulings = server.lane_rulings
+    held = await server._on_spawn(_spawn_msg(root, "overdue-unchanged"))
+    await rulings.stop()
+    rid = held["ruling_request_id"]
+    await store.submit(lambda c: c.execute(
+        "UPDATE v2_assistant_lane_rulings SET deadline=0 WHERE ruling_request_id=?", (rid,)))
+    await rulings.tick(periodic=True)
+    roles = []
+    enqueue = rulings._enqueue_overdue_notice_conn
+    def observe(conn, request, now, role):
+        if not conn.execute("PRAGMA query_only").fetchone()[0]:
+            roles.append(role)
+        return enqueue(conn, request, now, role)
+    monkeypatch.setattr(rulings, "_enqueue_overdue_notice_conn", observe)
+    return rulings, rid, roles
+
+
+async def _overdue_rows(store, rid):
+    return await store.submit(lambda c: {r[0]: r[1] for r in c.execute(
+        "SELECT notice_id, body FROM v2_outbound_notices WHERE notice_id LIKE ? AND notice_id LIKE '%overdue%'",
+        ("%" + rid + "%",))})
+
+
+def test_unchanged_periodic_pass_skips_overdue_writer_callbacks(tmp_path, monkeypatch, ruling_spec_root):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            before = await _overdue_rows(store, rid)
+            assert len(before) == 2
+            await rulings.tick(periodic=True)
+            assert roles == [], f"unchanged overdue writer callbacks: {roles}"
+            assert await _overdue_rows(store, rid) == before
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["missing_requester", "reader_error"])
+def test_changed_or_unknown_overdue_pass_runs_both_writers_in_order(tmp_path, monkeypatch, ruling_spec_root, change):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            before = await _overdue_rows(store, rid)
+            if change == "missing_requester":
+                await store.submit(lambda c: c.execute(
+                    "DELETE FROM v2_outbound_notices WHERE notice_id=?", ("assistant-lane-ruling-overdue:" + rid,)))
+            else:
+                async def broken(fn, **_kw):
+                    raise RuntimeError("reader down")
+                monkeypatch.setattr(store, "read_feature", broken)
+            await rulings.tick(periodic=True)
+            assert roles == ["authority", "requester"]
+            assert await _overdue_rows(store, rid) == before
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_overdue_requester_conflict_keeps_the_authority_reminder(tmp_path, monkeypatch, ruling_spec_root):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            authority = next(k for k in await _overdue_rows(store, rid) if ":overdue:" in k)
+            await store.submit(lambda c: c.execute(
+                "DELETE FROM v2_outbound_notices WHERE notice_id=?", (authority,)))
+            await store.submit(lambda c: c.execute(
+                "UPDATE v2_outbound_notices SET payload_digest='changed' WHERE notice_id=?",
+                ("assistant-lane-ruling-overdue:" + rid,)))
+            with pytest.raises(ValueError, match="outbound_notice_conflict"):
+                await rulings.tick(periodic=True)
+            assert roles == ["authority", "requester"]
+            assert authority in await _overdue_rows(store, rid)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_overdue_writer_rechecks_a_ruling_settled_after_the_read(tmp_path, monkeypatch, ruling_spec_root):
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        try:
+            rulings, rid, roles = await _overdue_pass_rig(store, tmp_path, monkeypatch)
+            requester = "assistant-lane-ruling-overdue:" + rid
+            await store.submit(lambda c: c.execute("DELETE FROM v2_outbound_notices WHERE notice_id=?", (requester,)))
+            read = store.read_feature
+            async def settle_after(fn, **kw):
+                result = await read(fn, **kw)
+                if "_overdue_unchanged" in fn.__qualname__:
+                    await store.submit(lambda c: c.execute(
+                        "UPDATE v2_assistant_lane_rulings SET state='done' WHERE ruling_request_id=?", (rid,)))
+                return result
+            monkeypatch.setattr(store, "read_feature", settle_after)
+            await rulings.tick(periodic=True)
+            assert roles == ["authority", "requester"]
+            assert requester not in await _overdue_rows(store, rid)
+        finally:
+            store.stop()
+    asyncio.run(run())

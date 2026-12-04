@@ -38,8 +38,8 @@ Oversized rows stay hot and emit a count-only diagnostic. `PassResult` includes
 `receipts_moved`, `routes_moved`, and per-batch examined/byte/oversize counts.
 
 Byte preflight uses SQLite `octet_length`, which reads column byte lengths
-without materializing large text. SQLite **3.43 or newer** is required for this
-movement path. Check the actual installed interpreter before activation:
+without materializing large text. The daemon requires SQLite **3.45 or newer**
+for its two-argument `json_valid` index. Check the installed interpreter before activation:
 
 ```sh
 /path/to/daemon/python -c 'import sqlite3; print(sqlite3.sqlite_version); print(sqlite3.connect(":memory:").execute("select octet_length(?)", ("x",)).fetchone())'

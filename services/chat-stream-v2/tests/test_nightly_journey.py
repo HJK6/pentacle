@@ -208,7 +208,8 @@ print(json.dumps(value))
     return run
 
 
-def test_fake_soak_failure_report_critical_and_dedupe(transports, tmp_path):
+def test_fake_soak_failure_report_critical_and_dedupe(transports, tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_RELIABILITY_WRITER_CONFIG", str(tmp_path / "retired.json"))
     response, first = transports("FAIL", primary="socket timeout 123 /tmp/run-a/file")
     assert response.returncode == 0, response.stderr
     assert first["report_line"].startswith("REPORT nightly-soak date=2026-11-15 result=FAIL")
@@ -216,6 +217,11 @@ def test_fake_soak_failure_report_critical_and_dedupe(transports, tmp_path):
     assert first["notice_delivery"]["delivered_at"]
     assert first["item"].startswith("pentacle__nightly_soak_")
     stem = first["item"]
+    calls_path = tmp_path / "calls.jsonl"
+    first_calls = calls_path.read_text()
+    response, retried = transports("FAIL", primary="socket timeout 123 /tmp/run-a/file")
+    assert response.returncode == 0 and retried == first
+    assert calls_path.read_text() == first_calls
     (tmp_path / "work" / "completed").mkdir()
     (tmp_path / "work" / "backlog" / stem).rename(tmp_path / "work" / "completed" / stem)
     response, second = transports("FAIL", date="2026-11-16", primary="socket timeout 987 /tmp/run-b/file")
@@ -287,26 +293,45 @@ def test_both_seasonal_schedules_fit_and_old_times_fail(window):
         assert sa.admit(window, "nightly-soak", 2400, instant) == "BLOCKED:outside_window"
 
 
-def test_nightly_publishes_original_receipt_before_reconciling_work(tmp_path, monkeypatch):
-    receipt = tmp_path / 'receipt.json'
-    receipt.write_text(json.dumps({'source_sha': 'a' * 40}))
-    writer_config = tmp_path / 'writer.json'
-    item = 'pentacle__fixture'
-    calls = []
+@pytest.mark.parametrize("with_links", [True, False])
+def test_nightly_retry_preserves_a_completed_scorecard_receipt(transports, tmp_path, with_links):
+    evidence = tmp_path / "2026-11-15"
+    evidence.mkdir()
+    path = evidence / "receipt.json"
+    item = "pentacle__prior_incident" if with_links else "none"
+    receipt = {
+        "job": "nightly-soak", "date": "2026-11-15", "result": "FAIL",
+        "primary_error": "socket timeout", "item": item, "finalized_at": NOW,
+        "report_line": f"REPORT nightly-soak date=2026-11-15 result=FAIL receipt={path} item={item}",
+        "report_delivery": {"landed": True}, "reporting_errors": [],
+    }
+    if with_links:
+        receipt["scorecard_items"] = [item]
+    path.write_text(json.dumps(receipt))
 
-    def reconcile(argv, **kwargs):
-        calls.append(argv)
-        saved = json.loads(receipt.read_text())
-        assert saved['result'] == 'FAIL' and saved['job'] == 'nightly-soak'
-        assert saved['finalized_at'].endswith('Z')
-        return SimpleNamespace(returncode=0, stdout=json.dumps({
-            'links': {str(receipt): [item]}, 'handled_sources': [str(receipt)]}))
+    response, retried = transports("FAIL", primary="socket timeout")
+    assert response.returncode == 0 and retried == receipt
+    assert not (tmp_path / "calls.jsonl").exists()
 
-    monkeypatch.setattr(nj.subprocess, 'run', reconcile)
-    monkeypatch.setattr(nj, 'deliver_report', lambda record, path, rpc: None)
-    assert nj.main(['report', '--job', 'nightly-soak', '--evidence', str(tmp_path), '--result', 'FAIL',
-                    '--scorecard-writer', str(writer_config)]) == 0
-    assert calls == [['agent-orch', 'reliability', 'reconcile', '--config', str(writer_config),
-                      '--surface', 'nightly']]
-    saved = json.loads(receipt.read_text())
-    assert saved['item'] == item and saved['scorecard_items'] == [item]
+
+@pytest.mark.parametrize("delivery_only", [True, False])
+def test_nightly_delivery_attribution_preserves_the_existing_incident(transports, tmp_path, delivery_only):
+    evidence = tmp_path / "2026-11-15"
+    evidence.mkdir()
+    target = "pentacle__prior_incident"
+    checks = {"client_delivery": {"outcome": "failed", "classification": "delivery_failure",
+                                  "cause_target": target}}
+    if not delivery_only:
+        checks["infrastructure"] = {"outcome": "failed"}
+    (evidence / "receipt.json").write_text(json.dumps({"checks": checks}))
+
+    response, receipt = transports("FAIL", primary="delivery failed")
+    assert response.returncode == 0, response.stderr
+    assert receipt["report_delivery"]["landed"] and receipt["notice_delivery"]["delivered_at"]
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    notice, = [args for mode, args in calls if mode == "notify"]
+    assert target in notice[notice.index("--message") + 1]
+    if delivery_only:
+        assert receipt["item"] == target and "publisher" not in receipt
+    else:
+        assert receipt["item"].startswith("pentacle__nightly_soak_") and receipt["publisher"]["ok"]

@@ -46,16 +46,9 @@ def evidence(tmp_path, request):
 
 
 def _marker(cell: rm.Cell) -> dict[str, Any] | None:
-    from store import Store
-    async def read():
-        store = Store(cell.daemon.db)
-        store.start()
-        try:
-            raw = await store.get(MARKER_KEY)
-            return json.loads(raw) if raw else None
-        finally:
-            store.stop()
-    return asyncio.run(read())
+    rows = cell.sql("SELECT v FROM kv WHERE k = ?", (MARKER_KEY,))
+    raw = rows[0]["v"] if rows else None
+    return json.loads(raw) if raw else None
 
 
 def _new_marker(cell: rm.Cell, previous_instance: str | None, timeout: float = 60) -> dict[str, Any] | None:

@@ -219,11 +219,13 @@ def test_reconcile_skips_done_lanes_keeps_clears_and_always_drains():
                 conn.execute("UPDATE v2_assistant_composite_lanes SET work_state='done' WHERE lane_id=?", (lane,))
             # done_open: an UNcleared, unemitted opening -> lane is NOT skipped,
             # its predicate is False for done so it must be cleared, then drained.
+            estimate_episode = f"{done_open['lane_id']}:estimate_missing:1"
             conn.execute(
                 "INSERT INTO v2_work_lane_episodes(episode_id,lane_id,kind,sequence,opened_at,cleared_at,emitted_ref,fact_json)"
                 " VALUES (?,?,?,?,?,NULL,NULL,?)",
-                (f"{done_open['lane_id']}:stale:1", done_open["lane_id"], "stale", 1, OLD,
-                 json.dumps({"lane_id": done_open["lane_id"], "kind": "stale", "episode_id": f"{done_open['lane_id']}:stale:1", "opened_at": OLD})))
+                (estimate_episode, done_open["lane_id"], "estimate_missing", 1, OLD,
+                 json.dumps({"lane_id": done_open["lane_id"], "kind": "estimate_missing",
+                             "episode_id": estimate_episode, "opened_at": OLD})))
             # done_cleared: a CLEARED but still-unemitted opening and NO uncleared
             # episode -> the lane IS skipped in the loop, yet the post-loop drain
             # must still emit it.
@@ -241,8 +243,8 @@ def test_reconcile_skips_done_lanes_keeps_clears_and_always_drains():
         rows = {(r["lane_id"], r["kind"]): r for r in await episodes(env.store)}
         drained = {c.get("lane_id") for c in sink.calls}
 
-        # done_open: processed (uncleared episode present) -> stale cleared, drained.
-        assert rows[(done_open["lane_id"], "stale")]["cleared_at"] == NOW
+        # done_open: the unretired episode is cleared and drained.
+        assert rows[(done_open["lane_id"], "estimate_missing")]["cleared_at"] == NOW
         assert done_open["lane_id"] in drained
         # done_cleared: skipped in the loop (no uncleared episode) -> episode row
         # untouched, but its unemitted opening is still drained post-loop.
@@ -596,6 +598,3 @@ def test_lineage_reads_survive_a_store_restart():
         finally:
             store.stop()
     asyncio.run(run())
-
-
-# --- Fix 4: read-timing receipt is optional, still validated when supplied ----

@@ -11,6 +11,10 @@
   --text:#edf1ef;--dim:#a2aca7;--faint:#69736e;--icon:#838d88;
   /* accent (from the logo) and attention; --ink is text set on either */
   --accent:#4ee6ac;--accent-hi:#7bf0c2;--accent-soft:rgba(78,230,172,.11);--accent-glow:rgba(78,230,172,.3);--accent-line:rgba(78,230,172,.4);--amber:#ffd84d;--amber-soft:rgba(255,216,77,.11);--amber-line:rgba(255,216,77,.42);--ink:#05130d;
+  /* Foreclosure keeps the original pipeline palette. */
+  --foreclosure-canvas:#0c1310;--foreclosure-surface:#121e18;--foreclosure-line:#254432;
+  --foreclosure-text:#e2eee5;--foreclosure-dim:#a2b8a9;--foreclosure-confirmed:#56d364;
+  --foreclosure-warning:#eac358;--foreclosure-error:#f47067;
   /* terminal, shadows */
   --term-bg:#050706;--term-text:#c3cbc7;--term-strong:#edf1ef;--shade:rgba(0,0,0,.35);--shade-pop:rgba(0,0,0,.6);
   /* type: body, titles, small labels, code */
@@ -20,11 +24,14 @@
   --radius:20px;--logo-blend:screen;--sky:none}
 html[data-theme=light],.sw-light{
   --scroll-rest:rgba(16,28,22,.19);--scroll-near:rgba(16,28,22,.31);--scroll-hot:rgba(16,28,22,.52);
-  --bg:#f2f4f1;--surface:#ffffff;--raised:#e7eae6;--float:#ffffff;
-  --hover:rgba(16,28,22,.05);--press:rgba(16,28,22,.09);--line:rgba(16,28,22,.1);--line-strong:rgba(16,28,22,.26);--edge:rgba(16,28,22,.08);
-  --text:#141816;--dim:#4d5852;--faint:#6f7a74;--icon:#5f6a64;
-  --accent:#0b8a5d;--accent-hi:#09774f;--accent-soft:rgba(11,138,93,.1);--accent-glow:rgba(11,138,93,.3);--accent-line:rgba(11,138,93,.45);--amber:#a66d00;--amber-soft:rgba(166,109,0,.11);--amber-line:rgba(166,109,0,.45);--ink:#ffffff;
-  --term-bg:#141816;--term-text:#c3cbc7;--term-strong:#f2f5f3;--shade:rgba(20,30,25,.1);--shade-pop:rgba(20,30,25,.2);
+  --bg:#dde1dc;--surface:#e9ece8;--raised:#d2d7d1;--float:#eef0ed;
+  --hover:rgba(16,28,22,.06);--press:rgba(16,28,22,.1);--line:rgba(16,28,22,.12);--line-strong:rgba(16,28,22,.28);--edge:rgba(16,28,22,.1);
+  --text:#171c19;--dim:#434d47;--faint:#5a655f;--icon:#535e58;
+  --accent:#07694a;--accent-hi:#055a3f;--accent-soft:rgba(7,105,74,.12);--accent-glow:rgba(7,105,74,.28);--accent-line:rgba(7,105,74,.45);--amber:#7d5100;--amber-soft:rgba(125,81,0,.12);--amber-line:rgba(125,81,0,.45);--ink:#f6f8f5;
+  --foreclosure-canvas:#dfe5e0;--foreclosure-surface:#eaeeea;--foreclosure-line:#c2d1c6;
+  --foreclosure-text:#16271d;--foreclosure-dim:#4b6556;--foreclosure-confirmed:#0f6e43;
+  --foreclosure-warning:#885b05;--foreclosure-error:#b33329;
+  --term-bg:#141816;--term-text:#c3cbc7;--term-strong:#f2f5f3;--shade:rgba(20,30,25,.12);--shade-pop:rgba(20,30,25,.22);
   --logo-blend:normal}
 html[data-theme=cosmic],.sw-cosmic{
   --scroll-rest:rgba(120,255,160,.2);--scroll-near:rgba(120,255,160,.32);--scroll-hot:rgba(120,255,160,.56);
@@ -72,7 +79,12 @@ html[data-theme=cosmic] {
 @media(max-width:599px){.card{margin:0;border-radius:0}.rail{width:60px}.pane{min-width:0}.thread{padding:16px}.popover{right:60px;max-width:calc(100vw - 72px)}.fullscreen{display:none}}
 .slot-chat-copy-btn{opacity:0;color:var(--faint);font-size:12px}.slot-chat-row:hover .slot-chat-copy-btn,.slot-chat-copy-btn:focus-visible{opacity:1}.slot-chat-row details{color:var(--dim)}.slot-chat-row a{color:inherit}.status-age{float:right;color:var(--faint);font-size:12px}
 .theme-swatch{display:inline-block;width:20px;height:20px;margin-right:10px;border-radius:6px;vertical-align:middle;background:var(--surface);border:3px solid var(--accent)}html.swap *,html.swap *::before,html.swap *::after{transition:none!important}
-.next-composer{width:calc(100% - 48px);max-width:var(--read,720px);margin:0 auto 24px;border-radius:24px;background:var(--surface);box-shadow:0 0 0 1px var(--line),0 12px 40px var(--shade)}.card .next-composer{width:calc(100% - 32px);margin-bottom:16px;background:var(--raised)}.next-composer-controls,.next-voice-panel{display:flex;align-items:flex-end;gap:6px;padding:8px}.next-composer-input{display:block;flex:1;min-width:0;min-height:38px;max-height:160px;resize:none;overflow:auto;border:0;outline:0;background:none;padding:8px 4px;line-height:22px}.next-composer-attach,.next-composer-mic,.next-composer-send,.next-voice-cancel,.next-voice-send{flex:none;width:38px;height:38px;display:grid;place-items:center;border-radius:50%;color:var(--icon);font-size:20px}.next-composer-send,.next-voice-send{background:var(--accent);color:var(--ink)}.next-composer-attachments{display:flex;gap:6px;flex-wrap:wrap}.next-composer-attachments:empty{display:none}.next-composer-attachment{position:relative;max-width:120px}.next-composer-attachment-preview{max-width:48px;max-height:48px;border-radius:6px}.next-composer-attachment-name,.next-composer-error{color:var(--dim);font-size:12px}.next-voice-panel{align-items:center}.next-voice-recording-dot{width:7px;height:7px;border-radius:50%;background:var(--accent)}.next-voice-time{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}.next-voice-bars{display:flex;align-items:center;justify-content:flex-end;gap:3px;flex:1;min-width:0;height:32px;overflow:hidden}.next-voice-bar,.next-voice-pending-bar{display:block;width:3px;flex:none;border-radius:3px;background:var(--accent)}.next-voice-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.voice-host{width:100%;max-width:var(--read,720px);margin:0 auto}.next-voice-pending{margin-left:auto;width:max-content;max-width:78%;padding:10px 16px;background:var(--raised);border-radius:20px;color:var(--dim)}.next-voice-pending-bars{display:inline-flex;align-items:center;gap:3px;margin-right:10px}.next-voice-pending-caption{font-size:12px;color:var(--faint)}
+.next-composer{width:calc(100% - 48px);max-width:var(--read,720px);margin:0 auto 24px;border-radius:24px;background:var(--surface);box-shadow:0 0 0 1px var(--line),0 12px 40px var(--shade)}.card .next-composer{width:calc(100% - 32px);margin-bottom:16px;background:var(--raised)}.next-composer-controls,.next-voice-panel{display:flex;align-items:flex-end;gap:6px;padding:8px}.next-composer-input{display:block;flex:1;min-width:0;min-height:38px;max-height:160px;resize:none;overflow:auto;border:0;outline:0;background:none;padding:8px 4px;line-height:22px}.next-composer-attach,.next-composer-mic,.next-composer-send,.next-voice-cancel,.next-voice-send{flex:none;width:38px;height:38px;display:grid;place-items:center;border-radius:50%;color:var(--icon);font-size:20px}.next-composer-send,.next-voice-send{background:var(--accent);color:var(--ink)}
+.next-composer-controls{flex-wrap:wrap}
+.next-composer-attachments{display:flex;flex:0 0 100%;min-width:0;gap:6px;overflow-x:auto}.next-composer-attachments:empty{display:none}
+.next-composer-attachment{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;flex:none;width:96px}
+.next-composer-attachment-name{grid-column:1 / -1;grid-row:2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.next-composer-attachment-preview{max-width:48px;max-height:48px;border-radius:6px}.next-composer-attachment-name,.next-composer-error{color:var(--dim);font-size:12px}.next-voice-panel{align-items:center}.next-voice-recording-dot{width:7px;height:7px;border-radius:50%;background:var(--accent)}.next-voice-time{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}.next-voice-bars{display:flex;align-items:center;justify-content:flex-end;gap:3px;flex:1;min-width:0;height:32px;overflow:hidden}.next-voice-bar,.next-voice-pending-bar{display:block;width:3px;flex:none;border-radius:3px;background:var(--accent)}.next-voice-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.voice-host{width:100%;max-width:var(--read,720px);margin:0 auto}.next-voice-pending{margin-left:auto;width:max-content;max-width:78%;padding:10px 16px;background:var(--raised);border-radius:20px;color:var(--dim)}.next-voice-pending-bars{display:inline-flex;align-items:center;gap:3px;margin-right:10px}.next-voice-pending-caption{font-size:12px;color:var(--faint)}
 @media(max-width:599px){.next-composer{width:calc(100% - 32px);margin-bottom:16px}}
 .next-composer-input:focus-visible{outline:0}.next-composer:focus-within{box-shadow:0 0 0 1px var(--line-strong),0 12px 40px var(--shade)}.card .next-composer:focus-within{box-shadow:0 0 0 1px var(--line-strong)}
 .popover.limits-popover{width:300px;padding:16px 18px}.limits-view{display:flex;flex-direction:column;gap:16px}.limits-view h3{margin:0 0 8px;font-size:12.5px;font-weight:500;color:var(--faint)}.limits-view .prow{display:grid;grid-template-columns:86px minmax(0,1fr) 38px;align-items:center;column-gap:10px;font-size:13.5px;padding:4px 0}.limits-view .bar{display:flex;height:4px;overflow:hidden;border-radius:2px;background:var(--line)}.limits-view .bar i{display:block;background:var(--dim)}.limits-view .prow .num{text-align:right;color:var(--dim)}.limits-view .hrow{display:grid;grid-template-columns:86px repeat(3,minmax(0,1fr));column-gap:10px;align-items:center;padding:4px 0;font-size:13.5px;color:var(--dim)}.limits-view .hrow span:first-child{color:var(--text)}.limits-view .hrow.hd{font-size:12.5px;color:var(--faint)}
@@ -328,7 +340,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   .next-app>.stage{position:relative;gap:var(--fluid-gap,12px);padding-right:12px;min-height:0}
   .stage>.card{min-width:312px;margin-left:0}
   .stage>.lanes-card{min-width:344px}
-  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.forge-card,.stage>.melody-card{position:relative}
+  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.forge-card,.stage>.melody-card,.stage>.foreclosure-dashboard{position:relative}
   .stage>.grip{position:absolute;width:12px;top:12px;bottom:12px;margin:0}
   .stage>.fluid-lifted,.stage>.fluid-landing{z-index:4;pointer-events:none}
   .stage>.fluid-lifted{box-shadow:0 12px 40px var(--shade-pop)}
@@ -336,7 +348,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   .fluid-zone{position:fixed;border-radius:var(--radius);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent-line);pointer-events:none;z-index:1}
   .stage:has(> [data-pane]:not([hidden]) ~ [data-pane]:not([hidden])) :is([data-grab],.next-lanes-head){cursor:grab}
   .stage:has(> [data-pane]:not([hidden]) ~ [data-pane]:not([hidden])) :is([data-grab],.next-lanes-head) :is(button,input,textarea,select,a){cursor:revert}
-  .assistant-head{display:flex;align-items:center;justify-content:space-between;height:60px;flex:none;padding:0 24px;color:var(--dim);font:600 15px var(--display)}
+  .assistant-head{display:flex;align-items:center;justify-content:space-between;height:72px;flex:none;padding:0 24px;color:var(--dim);font:600 15px var(--display)}
   .assistant-keep{flex:none}
   .stage>.assistant-overlay{position:absolute;inset:0 auto 0 0;width:min(480px,100% - 120px);min-width:0;border-radius:0 var(--radius) var(--radius) 0;background:var(--bg);background-image:var(--sky);box-shadow:0 0 0 1px var(--line),30px 0 80px var(--shade-pop);z-index:4}
   .sidebar-setting{display:block;margin-top:12px;padding-top:8px;border-top:1px solid var(--line)}
@@ -349,7 +361,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   html[data-rail=top] .next-app>.rail{height:48px;width:100%;flex-direction:row;padding:4px 12px}
   html[data-rail=top] .rail-group{flex-direction:row;margin:0 0 0 12px}
   html[data-rail=top] .rail .rail-button.on:not(.brand)::before{right:12px;left:12px;top:auto;bottom:-4px;width:auto;height:3px;border-radius:3px 3px 0 0}
-  html[data-rail=top] .assistant-head{height:48px}
+  html[data-rail=top] .assistant-head{height:56px}
   html[data-rail=top] .stage>.assistant-overlay{border-radius:0 var(--radius) 0 0}
   html[data-rail=top] .stage>.card{margin-top:4px}
   html[data-rail=top] .next-app>.popover{top:calc(var(--rail-bottom,48px) + 4px);left:var(--anchor-x,8px);bottom:auto;max-height:calc(100% - var(--rail-bottom,48px) - 12px)}
@@ -601,8 +613,12 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-history-note,.next-history-earlier{align-self:center;color:var(--faint);font-size:12.5px;text-align:center}
 /* Alone in a chat, the line sits mid-pane rather than at the foot. */
 .thread-inner:has(>.next-history-note:only-child){justify-content:center}
-.next-history-earlier{padding:5px 12px;border-radius:9px}
+.next-history-earlier{padding:5px 12px;border-radius:9px;color:var(--dim);background:var(--raised);box-shadow:inset 0 0 0 1px var(--line-strong)}
 .next-history-earlier:hover{background:var(--hover);color:var(--text)}
+.chat-card{position:relative}
+.next-scroll-bottom{position:absolute;z-index:2;left:50%;transform:translateX(-50%);width:32px;height:32px;display:grid;place-items:center;border-radius:50%;color:var(--dim);background:var(--raised);box-shadow:inset 0 0 0 1px var(--line-strong)}
+.next-scroll-bottom[hidden]{display:none}
+.next-scroll-bottom:hover{background:var(--hover);color:var(--text)}
 .next-history-retry{margin-left:8px;color:var(--accent)}
 
 /* xterm names its own root .terminal too; only the mount carries the frame.
@@ -766,3 +782,100 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .forge-sheet-actions button:hover{color:var(--accent)}
 .next-shell{display:flex;flex-direction:column}.next-shell>.next-app{height:auto;flex:1;min-height:0}
 .version-notice:not([hidden]){flex:none;padding:10px 16px;background:var(--amber);color:var(--ink);text-align:center;font:600 14px var(--font)}
+
+.card.foreclosure-dashboard{
+  --bg2:var(--foreclosure-surface);--border:var(--foreclosure-line);
+  --fg:var(--foreclosure-text);--fg-dim:var(--foreclosure-dim);
+  --green:var(--foreclosure-confirmed);--blue:var(--foreclosure-confirmed);
+  --yellow:var(--foreclosure-warning);--red:var(--foreclosure-error);
+  min-width:312px;min-height:0;overflow:hidden;display:flex;flex-direction:column;
+  background:var(--foreclosure-canvas);color:var(--fg);container-type:inline-size;
+}
+.foreclosure-head{display:flex;align-items:center;gap:4px;padding:12px max(16px,3%);border-bottom:1px solid var(--border)}
+.foreclosure-head h1{font-size:18px;letter-spacing:.02em;margin:0 auto 0 0}
+.foreclosure-body{overflow:auto;min-height:0;flex:1;padding:clamp(16px,3.5cqw,44px) max(16px,4%) 26px}
+.foreclosure-content,.foreclosure-message{max-width:1200px;margin:0 auto}
+.foreclosure-body p:empty{display:none}
+.foreclosure-content .pipeline-header{align-items:flex-start;gap:12px;margin-bottom:10px}
+.foreclosure-content .pipeline-title{margin:0;font-size:clamp(18px,2.4cqw,28px)}
+.foreclosure-content .pipeline-updated{color:var(--fg-dim);font-size:12px;margin:5px 0 0}
+.foreclosure-content .pipeline-status{
+  border:1px solid var(--border);border-radius:999px;color:var(--fg);
+  font-size:12px;padding:5px 9px;white-space:nowrap
+}
+.foreclosure-content .pipeline-status:is([data-status=awaiting_propertyradar],[data-status=blocked]){color:var(--foreclosure-warning);border-color:currentColor}
+.foreclosure-content .pipeline-status:is([data-status=success],[data-status=verified],[data-status=scraping],[data-status=qualifying]){color:var(--foreclosure-confirmed);border-color:currentColor}
+.foreclosure-flow .pipeline-flow{
+  display:grid;align-items:stretch;grid-template-columns:repeat(4,minmax(0,1fr) 20px) minmax(0,1fr);gap:8px;
+  padding:12px 4px 16px;overflow:visible
+}
+.foreclosure-flow .pipeline-flow .pipeline-stage{
+  color:var(--fg);font:inherit;cursor:pointer;min-width:0;max-width:none;min-height:114px;
+  padding:16px 8px 14px;display:grid;align-content:center;justify-items:center;gap:4px
+}
+.foreclosure-flow .pipeline-stage:focus-visible,.foreclosure-details summary:focus-visible{outline:2px solid var(--foreclosure-confirmed);outline-offset:3px}
+.foreclosure-flow .pipeline-stage:is(:hover,:focus-visible){background:color-mix(in srgb,var(--bg2) 91%,var(--foreclosure-confirmed))}
+.foreclosure-flow .pipeline-stage.waiting .pipeline-stage-pulse{--stage-color:var(--foreclosure-warning)}
+.foreclosure-flow .stage-label{color:var(--fg);font-weight:700;overflow-wrap:anywhere}
+.foreclosure-flow .stage-secondary{margin:0;font-variant-numeric:tabular-nums}
+.foreclosure-flow .pipeline-flow .pipeline-arrow{align-self:center;width:auto;padding:0;font-size:20px}
+.foreclosure-coverage{border:1px solid var(--border);border-radius:9px;padding:11px 13px;background:var(--bg2)}
+.foreclosure-coverage>div{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:13px}
+.foreclosure-coverage span{color:var(--fg-dim);font-variant-numeric:tabular-nums}
+.foreclosure-coverage progress{display:block;appearance:none;width:100%;height:5px;margin-top:10px;border:0;border-radius:4px;overflow:hidden}
+.foreclosure-coverage progress::-webkit-progress-bar{background:var(--border)}
+.foreclosure-coverage progress::-webkit-progress-value{background:var(--foreclosure-confirmed);transition:width .3s ease}
+.foreclosure-body dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));gap:9px 14px;margin:0}
+.foreclosure-body dt{color:var(--fg-dim);font-size:12px}
+.foreclosure-body dd{margin:3px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.foreclosure-content .foreclosure-totals{grid-template-columns:repeat(4,minmax(0,1fr));margin:12px 0 18px}
+.foreclosure-totals>div{border:1px solid var(--border);border-radius:8px;background:var(--bg2);padding:10px 12px}
+.foreclosure-totals dd{font:700 22px var(--mono)}
+.foreclosure-details{display:grid;gap:8px}
+.foreclosure-details>details{margin:0}
+.foreclosure-details summary.pipeline-section-header{margin:0;color:var(--fg);cursor:pointer;font-size:12px}
+.foreclosure-details details[open] summary{margin-bottom:12px}
+.foreclosure-panel-body h3{font-size:13px;margin:0 0 8px}
+.foreclosure-panel-body section+section{margin-top:16px}
+.foreclosure-source-scroll{overflow-x:auto}
+.foreclosure-body table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:12px}
+.foreclosure-body :is(th,td){text-align:left;padding:6px 8px;border-bottom:1px solid var(--border)}
+.foreclosure-body td{white-space:nowrap}
+@container (max-width:740px){
+  .foreclosure-flow .pipeline-flow{display:flex;flex-direction:column;gap:5px}
+  .foreclosure-flow .pipeline-flow .pipeline-stage{
+    width:100%;min-height:48px;padding:8px 11px;grid-template-columns:29px minmax(0,1fr) minmax(0,1fr);
+    align-items:center;justify-items:start;column-gap:8px;text-align:left
+  }
+  .foreclosure-flow .pipeline-stage .stage-icon{font-size:20px;justify-self:center}
+  .foreclosure-flow .pipeline-stage .stage-label{margin-top:0}
+  .foreclosure-flow .stage-secondary{justify-self:end;text-align:right}
+  .foreclosure-flow .pipeline-flow .pipeline-arrow{transform:rotate(90deg);height:10px;line-height:10px;font-size:14px}
+  .foreclosure-content .foreclosure-totals{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:599px){.card.foreclosure-dashboard{min-width:0}}
+@media(prefers-reduced-motion:reduce){
+  .foreclosure-flow :is(.pipeline-stage,.stage-icon,.pipeline-stage-pulse),.foreclosure-coverage progress::-webkit-progress-value{
+    animation:none!important;transition:none!important
+  }
+}
+
+.next-lanes-member-stage{grid-column:2/4;grid-row:3;margin-top:4px;color:var(--dim);font-size:11px}
+.next-question-actions{justify-content:space-between}
+.next-question-skip{height:32px;padding:0 10px;border-radius:10px;color:var(--dim);font-size:13.5px;font-weight:500}
+.next-question-skip:hover{background:var(--hover)}
+.next-question-card.is-skipped{background:var(--raised);box-shadow:inset 0 0 0 1px var(--line)}
+.is-skipped .next-question-card-header,.next-question-skipped-label{color:var(--dim)}
+.next-question-sent-note{display:block;margin-top:3px;color:var(--dim);font-weight:400;white-space:pre-wrap}
+.next-question-you-said-answer{white-space:pre-wrap}
+.next-chat-machine{width:24px;flex:none;margin:0 8px 0 -2px;display:grid;place-items:center;color:var(--dim)}
+.next-chat-title-row{display:flex;align-items:center;min-width:0;gap:2px}
+.next-chat-title{min-width:0;padding:0}
+.next-chat-copy{width:24px;height:22px;flex:none;border-radius:7px;display:grid;place-items:center;color:var(--faint)}
+.next-chat-copy:hover{background:var(--hover);color:var(--text)}
+.next-chat-copy.copied{color:var(--accent)}
+.assistant-carry-tag{position:fixed;z-index:9999;pointer-events:none;transform:translateY(-50%);height:44px;border-radius:22px;padding:0 18px 0 7px;display:flex;align-items:center;gap:8px;background:var(--bg);box-shadow:0 0 0 1px var(--line-strong),0 12px 36px var(--shade-pop);color:var(--dim);font:600 15px var(--display)}
+.assistant-carry-tag .logo{width:30px;height:30px}
+.next-chat-machine[hidden] + .card-title{margin-left:-2px}
+.chat-card .card-head{column-gap:0}
+.chat-card .card-head > .icon-button,.chat-card .card-head > .next-chat-ask{margin-left:4px}

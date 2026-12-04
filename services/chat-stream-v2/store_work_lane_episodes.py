@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Literal, Protocol
 
-from work_lane_progress import lane_progress, lane_estimate_missing, lane_lead_lost, lane_status_behind, member_status_behind
+from work_lane_progress import lane_progress, lane_estimate_missing, lane_status_behind, member_status_behind
 
 log = logging.getLogger(__name__)
 
@@ -148,38 +148,41 @@ def lead_reported_done_conn(conn, lane: dict, route_dispatch_ids: set | None = N
 
 
 class WorkLaneEpisodesStoreMixin:
-    async def reconcile_work_lane_episodes(self, sink: LaneEpisodeSink | None,
-                                           *, now_iso: str | None = None) -> None:
+    _tracking_question_specs: frozenset[str] | None = None
+
+    async def reconcile_work_lane_episodes(self, sink: LaneEpisodeSink | None, *,
+                                           now_iso: str | None = None,
+                                           question_specs: frozenset[str] | None = None) -> None:
         from store_work_lanes import _now, work_lane_rows_conn
         stamp = now_iso or _now()
 
         def evaluate(conn):
+            # Publish this process-local snapshot on the same writer as the input fence.
+            self._tracking_question_specs = None
             conn.execute("BEGIN IMMEDIATE")
             try:
                 # Re-read membership, observations, lead and routing in this writer
                 # transaction; never apply a projection captured before set_members.
-                # A done lane can neither open an episode (lane_progress/estimate/
-                # lead_lost are all False once work_state=='done') nor hold one to
-                # clear unless it already has an uncleared episode, so skip the
-                # episode checks for done lanes with none. The lead_reported_done
-                # write and the pending drain below stay unconditional.
+                # Done lanes have no new openings. A retained open episode
+                # can still clear. Report facts and the drain stay unconditional.
                 open_episodes = {(r["lane_id"], r["kind"]): r for r in conn.execute(
                     "SELECT * FROM v2_work_lane_episodes WHERE cleared_at IS NULL")}
                 open_episode_lanes = {lane_id for lane_id, _ in open_episodes}
                 import work_item_tracking as tracking
-                lanes = work_lane_rows_conn(conn, include_done=True, external_config=getattr(self, "external_work_config", None))
                 per_item = tracking.activate(conn, stamp)
+                lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item,
+                                            external_config=getattr(self, "external_work_config", None))
                 if per_item:
-                    tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", tracking.REPEAT_SECONDS))
+                    tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None),
+                                       question_specs=question_specs)
                 for lane in lanes:
                     conn.execute("UPDATE v2_assistant_composite_lanes SET lead_reported_done=? WHERE lane_id=?",
                                  (lane["_lead_reported_done"], lane["lane_id"]))
                     if lane["work_state"] == "done" and lane["lane_id"] not in open_episode_lanes:
                         continue
                     facts = lane_progress(lane, now_iso=stamp)
-                    for kind, condition in (("completed", facts["completion_pending"]), ("stale", facts["stale"]),
+                    for kind, condition in (("completed", facts["completion_pending"]),
                                             ("estimate_missing", lane_estimate_missing(lane)),
-                                            ("lead_lost", lane_lead_lost(lane)),
                                             ("status_behind", False if per_item else lane_status_behind(lane, stamp))):
                         key = (lane["lane_id"], kind)
                         current = open_episodes.get(key)
@@ -206,8 +209,10 @@ class WorkLaneEpisodesStoreMixin:
                             open_episodes[key] = {"episode_id": episode_id}
                 # A clear is silent but does not discard an unhanded opening.
                 pending = [dict(r) for r in conn.execute("SELECT episode_id,fact_json FROM v2_work_lane_episodes "
-                           "WHERE emitted_ref IS NULL AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (per_item,))]
+                           "WHERE emitted_ref IS NULL AND kind NOT IN ('stale','lead_lost') "
+                           "AND (?=0 OR kind!='status_behind') ORDER BY lane_id,kind,sequence", (per_item,))]
                 conn.commit()
+                self._tracking_question_specs = question_specs
                 return pending
             except BaseException:
                 conn.rollback()

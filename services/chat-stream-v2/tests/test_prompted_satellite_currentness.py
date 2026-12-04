@@ -1,7 +1,6 @@
 """Reach remote qualification admission during an authenticated satellite heartbeat."""
 import asyncio
 import json
-import os
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,7 +11,7 @@ from _shared.spawn_profiles import CATALOG_VERSION
 import launch
 import qualification_admission
 from account_runtime import AccountRuntime
-from deploy.first_qualification import change_admission
+from test_first_qualification_admission import set_qualification
 from provider_cli_fixtures import seed_pin
 from satellite import Satellite, SatelliteConfig
 from sessions import Sessions, VerbError
@@ -53,11 +52,8 @@ def exercise_prompted_qualification(tmp_path, monkeypatch, window):
             request = qualification_admission.smoke_request(host, key, "claude", "prompted", "claude-haiku-5-5", "low")
             message = dict(request, request_id="owned-request", catalog_version=CATALOG_VERSION,
                            _auth_context={"operator_authenticated": True})
-            receipt = {"accounts": {"database": db}, "receipt_sha256": "a" * 64,
-                       "qualification_admission_before": [None, None], "intent": {"first_qualification": {
-                           "expires_at": "2099-01-01T00:00:00Z", "prior_exclusion": {"host": host}}}}
-            change_admission(receipt, "fenced")
-            change_admission(receipt, "testing", pid=os.getpid(), cells={key: {"request": request, "binding": account.public()}})
+            await set_qualification(store, host, "testing",
+                                    cells={key: {"request": request, "binding": account.public()}})
 
             sink, _, _ = _sink(store, secret="fixture")
             sat = Satellite(SatelliteConfig(host=host, checkout=str(tmp_path), no_autoupdate=True,

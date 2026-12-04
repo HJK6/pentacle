@@ -11,14 +11,22 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+## 2026-12-03 (2)
+
+- Require a working item before a direct commission, assignment or attachment adds a seat.
+- Require a reason for manual work-lane state changes and retire lane-owner confirmations.
+- Distinguish goal-derived membership omissions from cross-lane conflicts and refuse duplicate open lane titles on adoption.
+
+## 2026-12-03
+
+- Pause lanes when their work stops and resume them when work starts. Show which items have attending leads, send hourly notices for continuing item problems, and carry open child seats to the front desk when their parent closes.
+
 - Label chat history replies with the session generation they were read from, and session rows with the durable sequence of the message their preview shows. [Protocol changes within version 2](docs/chat_protocol.md#protocol-versions)
 
 - Keep remote provider spawns available while a healthy satellite processes its next heartbeat. The last completed heartbeat still expires after 120 seconds.
 
-- Show first-attempt release and CI outcomes, scheduled checks and open decisions with `agent-orch reliability score`. [Scorecard inputs and thresholds](docs/release_scorecard.md)
 - Refuse placeholder final reports: a done, error or aborted report needs a 20+ character summary and a 4+ character next action, and a done report with no findings sets `"no_findings": true`. Every refused report ends with a `REJECTED: <field>: <detail>` line.
 - Let the front desk send `started`, `change` and `other` notes (`other` with a logged `--why` reason, one `started` or `change` per record per day), and wake it at once for tells from a chat the operator is working in.
-- Make coordinated deploy restoration wait up to 60 s for a satellite host to reconnect after the daemon restarts, instead of failing the release.
 - Let a seat acquire and clear one maintenance hold with a server-verified operator dispatch and advisor ruling, without operator privileges.
 
 - Add stable release records and tools for checking and updating a single-user install.

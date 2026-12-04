@@ -14,7 +14,7 @@ KEYS = {"stream_token", "identity_token", "token"}
 ENV = {"AGENT_ORCH_TOKEN", "AGENT_ORCH_STREAM_TOKEN", "AGENT_ORCH_STREAM_TOKEN_FILE", "PENTACLE_WORK_REPORT_READER_TOKEN"}
 READS = {"stream_token_from_env", "_stream_token_from_env", "_stream_token_from_file", "_file_token", "_token_path", "decode_envelope"}
 CONNECTS = {("wsclient", name) for name in ("WebsocketClient._connect_and_read", "_fetch_snapshot_async", "_connect_ready", "_connect_rpc_ready", "_operator_envelope_rpc")}
-CONNECTS.add(("work_report_cli", "get_report"))
+CONNECTS.add(("work_report_cli", "_read"))
 UNCREDED = {
     ("wsclient", "WebsocketClient._handle_message", "pong"),
     ("wsclient", "_fetch_snapshot_async", "pong"), ("wsclient", "_connect_ready", "pong"),
@@ -54,8 +54,8 @@ BASE_ROUTING = [
     ("wsclient", "upload_prompt_blob_once", "upload_prompt_blob_init", "upload-prompt"),
     ("wsclient", "upload_prompt_blob_once", "upload_prompt_blob_chunk", "upload-prompt"),
     ("wsclient", "_fetch_blob_once_attempt", "fetch_blob", "fetch"),
-    ("work_report_cli", "get_report", "hello", "reader"),
-    ("work_report_cli", "get_report", "work.report.get", "reader"),
+    ("work_report_cli", "_read", "hello", "reader"),
+    ("work_report_cli", "_read", "request", "reader"),
 ]
 
 

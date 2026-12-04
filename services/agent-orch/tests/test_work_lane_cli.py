@@ -39,7 +39,7 @@ def test_list_and_show_are_read_verbs(monkeypatch, capsys):
     sent = _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list", "--include-done"]) == 0
     assert sent[-1] == {"type": "work_lanes.list", "include_done": True, "limit": 200}
-    assert "paused/lead_lost" in capsys.readouterr().out
+    assert "[Paused]" in capsys.readouterr().out
     sent = _wire(monkeypatch, {"type": "work_lanes.show.ok", "lane": {"lane_id": "wl-1"}, "projection": lane,
                                "events": [], "updates": []})
     assert _run(["work-lane", "show", "wl-1", "--json"]) == 0
@@ -98,12 +98,12 @@ def test_detail_rendering_follows_released_policy_declarations(monkeypatch, caps
 def test_mutators_wrap_assistant_operation(monkeypatch):
     sent = _wire(monkeypatch, {"type": "assistant.operation.ok"})
     assert _run(["work-lane", "set-state", "wl-1", "--to", "done", "--outcome", "Shipped",
-                 "--expected-version", "3", "--request-id", "r1", "--confirmation-question-id", "q1"]) == 0
+                 "--reason", "Verified delivery", "--expected-version", "3", "--request-id", "r1", "--confirmation-question-id", "q1"]) == 0
     assert sent[-1] == {
         "type": "assistant.operation", "request_id": "r1", "composite_stream_id": "home:assistant",
         "dispatch_id": "none", "operation": "work_lane.set_state", "lane_id": "wl-1",
         "expected_lane_version": 3,
-        "payload": {"to": "done", "outcome": "Shipped", "operator_confirmation": {"question_id": "q1"}}}
+        "payload": {"to": "done", "outcome": "Shipped", "reason": "Verified delivery"}}
     assert _run(["work-lane", "update", "wl-1", "--kind", "milestone", "--source-id", "m1", "--summary", "S",
                  "--grouped-source-ids", "a,b", "--expected-version", "4", "--request-id", "r2"]) == 0
     assert sent[-1]["payload"] == {"kind": "milestone", "source_id": "m1", "summary": "S",
@@ -132,16 +132,11 @@ def test_adopt_apply_uses_stable_request_ids(monkeypatch, tmp_path, capsys):
     assert _run(["work-lane", "adopt"]) == 2
 
 
-def test_request_confirmation_carries_typed_context(monkeypatch):
-    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "host-b:v2-fd")
-    sent = _wire(monkeypatch, {"type": "prompt.ask.ok"})
-    assert _run(["work-lane", "request-confirmation", "wl-1", "--action", "set_state:done",
-                 "--title", "Close lane?", "--body", "Mark the lane done."]) == 0
-    envelope = sent[-1]["envelope"]
-    assert envelope["context"] == {"schema": "WorkLaneConfirmationV1", "lane_id": "wl-1",
-                                   "action": "set_state:done"}
-    assert [o["value"] for o in envelope["options"]] == ["Confirm", "Not yet"]
-    assert envelope["dedup_key"] == "work-lane-confirm:wl-1:set_state:done"
+@pytest.mark.parametrize("command", ["request-confirmation", "set-owner"])
+def test_retired_lane_commands_are_unavailable(command):
+    with pytest.raises(SystemExit) as refusal:
+        _run(["work-lane", command, "wl-1"])
+    assert refusal.value.code == 2
 
 
 def test_member_commands_and_preview_payload(monkeypatch, tmp_path):
@@ -253,14 +248,57 @@ def test_offline_requires_explicit_root_and_literal_stdin(args):
     assert result.value.code == 2
 
 
-def test_lead_lost_fault_names_repair(monkeypatch, capsys):
+def test_legacy_active_reason_has_no_lead_lost_banner(monkeypatch, capsys):
     lane = {"lane_id": "wl-9", "version": 3, "state": "active", "state_reason": "lead_lost",
             "owner_kind": "fd", "title": "T", "lead": {"stream_id": "h:dead", "qualifies": False},
             "visible_chat": {"stream_id": "h:composite", "available": "open"}}
     _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list"]) == 0
     out = capsys.readouterr().out
-    assert "active/lead_lost — LEAD LOST — repair: set-lead wl-9" in out
+    assert "[In progress]" in out and "LEAD LOST" not in out and "lead_lost" not in out
+
+
+@pytest.mark.parametrize("state,parked,lane_word", [
+    ("active", None, "In progress"),
+    ("paused", None, "Paused"),
+    ("blocked", None, "Blocked"),
+    ("paused", {"at": "2026-01-01T00:00:00Z", "reason": "Later"}, "Parked"),
+    ("done", None, "Done"),
+])
+@pytest.mark.parametrize("led", [False, True])
+@pytest.mark.parametrize("transition", ["2026-11-10T12:00:00Z", "2026-11-08T12:00:00Z"])
+def test_lane_and_member_words_in_list_and_detail(monkeypatch, capsys, state, parked, lane_word, led, transition):
+    stages = {"backlog": "Backlog", "ready_for_dev": "Ready for dev", "analysis": "Analysis",
+              "in_progress": "Ready", "needs_qa": "Needs QA", "blocked": "Blocked",
+              "completed": "Done", "deprecated": "Deprecated"}
+    members = [{"spec_id": f"spec_example__{status}", "status": status,
+                "transitions": [{"status": status, "at": transition}],
+                "lead_seat": {"stream_id": "sample:lead"} if led else None}
+               for status in stages]
+    lane = {"lane_id": "wl-1", "state": state, "parked": parked, "members": members,
+            "state_reason": "lead_lost", "lead": {"stream_id": "sample:lead", "qualifies": False,
+                                                  "presence": {"online": True}}}
+    stored = {"lane_id": "wl-1", "work_state": state, "work_state_reason": "lead_lost",
+              "parked_at": parked["at"] if parked else None, "parked_reason": parked["reason"] if parked else None}
+    _wire(monkeypatch, lambda request: (
+        {"type": "work_lanes.list.ok", "lanes": [lane] if state != "done" or request["include_done"] else []}
+        if request["type"] == "work_lanes.list"
+        else {"type": "work_lanes.show.ok", "lane": stored, "projection": lane, "members": members}
+    ))
+    for command in (["list", "--include-done", "--members"], ["show", "wl-1"]):
+        assert _run(["work-lane", *command]) == 0
+        output = capsys.readouterr().out
+        assert f"[{lane_word}" in output
+        if command[0] == "show":
+            assert f"stored {lane_word}  owner_kind=" in output
+        assert "not qualifying" not in output and "lead_lost" not in output and "lead lost" not in output.lower()
+        for status, label in stages.items():
+            expected = "In progress" if led else label
+            assert f"spec_example__{status}  {expected}  AC" in output
+    assert _run(["work-lane", "list"]) == 0
+    assert ("wl-1" in capsys.readouterr().out) == (state != "done")
+    assert _run(["work-lane", "show", "wl-1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["lane"] == stored
 
 
 def test_unattended_is_read_only_and_reports_quality(monkeypatch, capsys):
@@ -285,7 +323,9 @@ def test_add_member_preserves_concurrent_members_and_bounds_retry(monkeypatch, c
     def reply(payload):
         nonlocal version, members, attempts
         if payload["type"] == "work_lanes.show":
-            return {"type": "work_lanes.show.ok", "lane": {"version": version, "members": members.copy()}}
+            assert "members_after" not in payload
+            return {"type": "work_lanes.show.ok", "lane": {"version": version},
+                    "members_total": 40, "members_next": "next-page"}
         attempts += 1
         assert payload["operation"] == "work_lane.set_members"
         assert payload["expected_lane_version"] == version
@@ -293,7 +333,7 @@ def test_add_member_preserves_concurrent_members_and_bounds_retry(monkeypatch, c
             version += 1
             members.append(f"spec_demo__concurrent_{attempts}")
             return {"type": "assistant.operation.error", "error_code": "assistant_lane_version_conflict"}
-        assert payload["payload"] == {"members": [*members, "spec_demo__new"]}
+        assert payload["payload"] == {"append_member": "spec_demo__new"}
         version += 1
         members.append("spec_demo__new")
         return {"type": "assistant.operation.ok", "lane": {"version": version, "members": members}}
@@ -323,12 +363,14 @@ def test_add_member_repeat_uses_unique_members_and_stable_request(monkeypatch, c
     def reply(payload):
         if payload["type"] == "work_lanes.show":
             return {"type": "work_lanes.show.ok", "lane": {"version": 8, "members": ["spec_demo__new"]}}
-        assert payload["payload"]["members"] == ["spec_demo__new"]
         return {"type": "assistant.operation.error", "error_code": "work_lane_members_unchanged"}
     sent = _wire(monkeypatch, reply)
     for _ in range(2):
         assert _run(["work-lane", "add-member", "wl-1", "spec_demo__new"]) == 1
-    assert sent[1]["request_id"] == sent[3]["request_id"]
+        assert json.loads(capsys.readouterr().out)["error_code"] == "work_lane_members_unchanged"
+    writes = [msg for msg in sent if msg["type"] == "assistant.operation"]
+    assert [msg["payload"] for msg in writes] == [{"append_member": "spec_demo__new"}] * 2
+    assert writes[0]["request_id"] == writes[1]["request_id"]
 
 
 def test_add_member_show_failure_never_writes(monkeypatch):
@@ -367,10 +409,10 @@ def test_parked_printed_in_list_and_show(monkeypatch, capsys):
     lane = {"lane_id": "wl-1", "state": "paused", "parked": {"at": "2026-01-01T00:00:00Z", "reason": "Later"}}
     _wire(monkeypatch, {"type": "work_lanes.list.ok", "lanes": [lane]})
     assert _run(["work-lane", "list"]) == 0
-    assert "PARKED since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
+    assert "Parked since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
     _wire(monkeypatch, {"type": "work_lanes.show.ok", "projection": lane, "lane": lane})
     assert _run(["work-lane", "show", "wl-1"]) == 0
-    assert "PARKED since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
+    assert "Parked since 2026-01-01T00:00:00Z: Later" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('flags,payload', [

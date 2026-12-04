@@ -350,7 +350,7 @@ def _socket_binding(socket: str, binding: dict[str, Any]) -> dict[str, Any]:
     path = Path(socket)
     if (not isinstance(binding, dict) or set(binding) != _SOCKET_FIELDS
             or not path.is_absolute() or path.name != "s"
-            or path.parent.parent != Path("/tmp") or not path.parent.name.startswith("v2s-")
+            or not re.fullmatch(r"/tmp/(?:pts-[a-z0-9_]{8}/)?v2s-[^/]+/s", str(path))
             or str(path) != socket):
         raise ManifestError("invalid private socket ownership binding")
     if not isinstance(binding["nonce"], str) or not re.fullmatch(r"[0-9a-f]{32}", binding["nonce"]):

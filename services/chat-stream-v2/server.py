@@ -1105,6 +1105,7 @@ class Server:
             "assistant.operation": self._on_assistant_operation,
             "work.unattended": self._on_work_unattended,
             "work.report.get": self._on_work_report_get,
+            "work.item.seats": self._on_work_item_seats,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
             "work_lanes.list": self._on_work_lanes_list,
@@ -2638,7 +2639,7 @@ class Server:
                     else:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif service_auth["service_actor"] == WORK_REPORT_READER:
-                    if verb != "work.report.get":
+                    if verb not in {"work.report.get", "work.item.seats"}:
                         return [self._auth_error_frame(verb, request_id, "system_producer_forbidden")]
                 elif wmi_brief_producer.is_actor(service_auth["service_actor"]):
                     if verb != "tell":
@@ -2715,10 +2716,7 @@ class Server:
                     code = "operator_auth_required"
             if code:
                 self._diag_auth_failure(websocket, code)
-                denied = {"type": f"{verb}.error", "error_code": code}
-                if request_id is not None:
-                    denied["request_id"] = request_id
-                return [denied]
+                return [self._auth_error_frame(verb, request_id, code)]
             # External scoped ("Dot") connection enforcement. Keyed on the STICKY
             # connection marker (not the per-RPC dot_principal flag) and run for
             # EVERY verb incl. base-exempt ping/hello and even loopback — so a
@@ -2763,6 +2761,7 @@ class Server:
                         return [self._auth_error_frame(verb, request_id, "blob_forbidden")]
             if verb in {
                 "hello", "list_sessions", "inspect_stream", "request_stream_events", "send.receipt.get", "work.report.get",
+                "work.item.seats",
                 # Upload verbs carry the owning connection so an interrupted
                 # upload can be torn down when that connection closes.
                 "upload_blob_init", "upload_blob_chunk",
@@ -2794,8 +2793,9 @@ class Server:
                 await self.store.require_current_actor(*actor)
                 actor_reset = host_transfer.actor_context.set(actor)
             # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
+            # await_spawn can park at boot or on a read without blocking the actor's sends.
             if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
-                                                        'event.push'}:
+                                                        'event.push','await_spawn'}:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -2814,6 +2814,11 @@ class Server:
                     )
                 else:
                     reply = await handler(dispatch_msg)
+                if actor_reset is not None and verb == "await_spawn":
+                    # The unlocked read may outlive the caller's authority.
+                    await self.store.require_current_actor(*actor)
+                    if self._rejected_rpc(websocket, verb):
+                        return [self._auth_error_frame(verb, request_id, "authentication_required")]
         except (VerbError, StatusCardError, host_transfer.TransferError) as exc:  # expected business failures
             reply = {"type": f"{verb}.error", "error_code": exc.code, "error": str(exc),
                      **getattr(exc, "extra", {})}
@@ -3232,6 +3237,8 @@ class Server:
     @staticmethod
     def _auth_error_frame(verb: str, request_id: Any, code: str) -> dict[str, Any]:
         frame = {"type": f"{verb}.error", "error_code": code}
+        if verb == "work.item.seats":
+            frame["error"] = "Work item seat lookup was denied."
         if request_id is not None:
             frame["request_id"] = request_id
         return frame
@@ -4362,8 +4369,9 @@ class Server:
                 "role_source": role_source_for(session, (stored or {}).get("role_source")),
             }
         close_audit = await self.store.latest_close_audit(stream_id)
+        include_provenance = msg.get("include_usage_provenance") is True
         usage_provenance = None
-        if hasattr(self.store, "usage_provenance_summary"):
+        if include_provenance and hasattr(self.store, "usage_provenance_summary"):
             try:
                 usage_provenance = await self.store.usage_provenance_summary(
                     stream_id, str(session.get("session_generation") or ""),
@@ -4383,7 +4391,7 @@ class Server:
                 self.authority_restore and self.assistant_composite and
                 stream_id == self.assistant_composite.config.direct_primary_stream_id) else None,
             "deferred_reap": await self.store.get_deferred_reap(stream_id),
-            "usage_provenance": usage_provenance,
+            **({"usage_provenance": usage_provenance} if include_provenance else {}),
             **({"assistant_guidelines": await self.guidelines.inspect(stream_id)}
                if getattr(getattr(self, "guidelines", None), "enabled", False) else {}),
         }
@@ -5449,7 +5457,7 @@ class Server:
 
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
-                                      WorkLaneMemberInUse, WorkLanePauseRefused)
+                                      WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if composite is None or not auth.get("token_verified"):
@@ -5463,12 +5471,23 @@ class Server:
                 # Let the store handle stale CAS and replay before catalog checks.
                 if (shown and shown["lane"]["version"] == msg.get("expected_lane_version")
                         and isinstance(msg.get("payload"), dict)):
-                    from work_lane_members import validate_members
+                    from work_lane_members import SPEC_ID_RE, validate_members
                     payload = msg["payload"]
-                    members, _ = validate_members(payload.get("members"), payload.get("no_spec_reason"),
-                                                  derived=any(member.get("goal_id") for member in shown["members"]))
                     existing = set(shown["lane"]["members"])
                     specs = self.work_lanes.specs if self.work_lanes is not None else None
+                    if "append_member" in payload:
+                        resolved = None
+                        target = payload["append_member"]
+                        if (set(payload) == {"append_member"} and isinstance(target, str)
+                                and SPEC_ID_RE.fullmatch(target) and target not in existing and specs is not None
+                                and await asyncio.to_thread(specs.resolution_for, target) == "resolved"):
+                            resolved = target
+                        # Pass only the daemon's resolution. The writer validates the
+                        # original intent after authority, replay and CAS checks.
+                        return await composite.operation(msg, actor_stream_id=str(auth.get("stream_id") or "") or None,
+                                                         resolved_append=resolved)
+                    members, _ = validate_members(payload.get("members"), payload.get("no_spec_reason"),
+                                                  derived=any(member.get("goal_id") for member in shown["members"]))
                     for identity in members:
                         if identity not in existing and (
                                 specs is None or await asyncio.to_thread(specs.resolution_for, identity) != "resolved"):
@@ -5476,6 +5495,8 @@ class Server:
             return await composite.operation(msg, actor_stream_id=str(auth.get("stream_id") or "") or None)
         except (WorkLaneCloseBlocked, WorkLanePauseRefused) as exc:
             raise VerbError(exc.code, str(exc), **exc.details) from exc
+        except WorkLaneLeadAlreadyBound as exc:
+            raise VerbError(exc.code, str(exc), other_lane_id=exc.other_lane_id) from exc
         except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:
@@ -5496,11 +5517,36 @@ class Server:
         self._work_lanes_reader(msg, require_inventory=False)
         return {"type": "work.unattended.ok", "unattended_work": await self.store.work_unattended(now=time.time())}
 
+    def _work_report_service_reader(self, msg: dict[str, Any]) -> bool:
+        auth = msg.get("_auth_context") or {}
+        return bool(auth.get("service_authenticated") and auth.get("service_actor") == WORK_REPORT_READER)
+
+    async def _on_work_item_seats(self, msg: dict[str, Any]) -> dict[str, Any]:
+        from store_specs import normalize_spec_ids
+
+        if not self._work_report_service_reader(msg):
+            self._work_lanes_reader(msg, require_inventory=False)
+        if any(not key.startswith("_") and key not in {
+            "type", "request_id", "spec_id", "from_stream_id", "stream_token",
+        } for key in msg):
+            raise VerbError("invalid_spec_lookup", "spec_id is the only lookup argument")
+        raw = msg.get("spec_id")
+        ids = normalize_spec_ids(spec_id=raw) if isinstance(raw, str) else []
+        if not ids:
+            raise VerbError("invalid_spec_id", "spec_id must be a nonempty string")
+        seats = None
+        if self.store is not None:
+            try:
+                seats = await self.store.work_item_seats(ids[0])
+            except Exception:
+                # The consumer must distinguish an unreadable inventory from known absence.
+                log.warning("work item seat inventory unavailable")
+        return {"type": "work.item.seats.ok", "known": seats is not None, "seats": seats or []}
+
     async def _on_work_report_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         if self.store is None:
             raise VerbError("unavailable", "report store is unavailable")
-        auth = msg.get("_auth_context") or {}
-        service_reader = auth.get("service_authenticated") and auth.get("service_actor") == WORK_REPORT_READER
+        service_reader = self._work_report_service_reader(msg)
         if not service_reader:
             self._work_lanes_reader(msg, require_inventory=False)
         report_id = msg.get("report_id")
@@ -5591,11 +5637,11 @@ class Server:
         if shown is None or shown["_projection_row"] is None:
             self._lane_detail_history.pop(lane_id, None)
             raise VerbError("work_lane_not_found", "no first-class lane with that id")
-        from work_lanes_projection import project_lane, presence_index, _iso_now, page_lane_detail
+        from work_lanes_projection import project_lane, session_presence, _iso_now, page_lane_detail
         row = shown["_projection_row"]
-        open_sessions = presence_index(self.sessions.list_open())
+        open_sessions = session_presence(self.sessions)
         questions = await self.work_lanes.questions_by_spec() if self.work_lanes is not None else None
-        projected = project_lane(row, open_sessions.get(str(row.get("bound_stream_id") or "")), _iso_now(),
+        projected = project_lane(row, (open_sessions or {}).get(str(row.get("bound_stream_id") or "")), _iso_now(),
                                  all_members=True, sessions_by_stream=open_sessions,
                                  worked_by_spec=self.work_lanes.worked.values if self.work_lanes is not None else None,
                                  questions_by_spec=questions)
@@ -6402,8 +6448,6 @@ class Server:
             audit_deferred=not retry_self_close,
             allow_absent_pane=bool(direct_self and auth.get("session_generation") and not requires_idle),
             attribution=attribution,
-            # Only an explicit own-busy-child force request may use recovery;
-            # ordinary FD closes use the same disposition guard as parents.
             busy_override_recovery=fd_busy_override,
             admission_guard=(
                 (lambda row: self._seat_close_admission(auth, caller_stream_id, target_stream_id, row))
@@ -6453,7 +6497,7 @@ class Server:
             }
         # `already_closed` is still a non-error reply: a repeated close succeeds.
         kind = "close.already_closed" if result["already_closed"] else "close.ok"
-        if result.get("reap_status") == "deferred_host_offline":
+        if result.get("reap_status") == "deferred_host_offline" and not result.get("replayed"):
             deferred = await self.store.get_deferred_reap(target_stream_id)
             if deferred:
                 await self.sessions.surface_offline_close(self.notify, deferred)
@@ -6528,6 +6572,8 @@ class Server:
         target_stream_id: str, generation: str,
     ) -> dict[str, Any]:
         result = await close()
+        if result.get("replayed"):
+            return result
         closed_now = not (result.get("failed") or result.get("deferred")
                           or result.get("already_closed") or result.get("stale_generation"))
         await self._manager_audit(
@@ -6539,15 +6585,17 @@ class Server:
 
     async def _manager_audit(self, action: str, msg: dict[str, Any], auth: dict[str, Any],
                              target: str, generation: str | None, *, result: str,
-                             refusal_code: str | None = None, actor_kind: str | None = None) -> None:
+                             refusal_code: str | None = None, actor_kind: str | None = None,
+                             require_managed: bool = False) -> str | None:
         """Audit a lifecycle action under the policy revision current at write time.
 
         Only the server-verified seat identity is recorded, never wire claims.
         """
         actor_kind = actor_kind or self.sessions.assistant.manager_kind
         revision = (await self.store.lifecycle_authority_current())["revision"]
-        await lifecycle_authority.append_audit(
+        return await lifecycle_authority.append_audit(
             self.store,
+            require_managed=require_managed,
             action=f"manager_{action}", actor_kind=actor_kind,
             actor_identity=str(auth.get("stream_id") or "") or None,
             actor_generation=auth.get("session_generation"), target_stream_id=target,
@@ -6578,24 +6626,15 @@ class Server:
         elif action == "close" and target.get("status") == "closed":
             return  # Receipt only; Sessions keeps generation-fenced repeat semantics.
         if code is None:
-            children = await self.sessions._live_children(sid)
+            desk_close = action == "close" and self.sessions.assistant.front_desk_mode
+            children = [] if desk_close else await self.sessions._live_children(sid)
             pending = await self.sessions._pending_child_spawns(sid)
             code = await self.sessions.assistant.manager_fences(
                 target, generation, msg, children=children, pending_spawns=pending,
                 allow_unavailable=action == "close")
-        if code is None and action == "close" and str((target or {}).get("status") or "") == "open":
-            # Closing a seat never closes an operator lane; that keeps its own
-            # confirmation. An unavailable authoritative read propagates.
-            if await self._operator_lane_protects(sid):
-                code = "close_operator_lane_protected"
         if code is not None:
             await self._manager_audit(action, msg, auth, sid, generation, result="refused", refusal_code=code)
             raise VerbError(code, f"manager {action} refused: {code}")
-
-    async def _operator_lane_protects(self, sid: str) -> bool:
-        return any(lane.get("owner_kind") == "operator" and sid in {
-            lane.get("bound_stream_id"), lane.get("visible_chat_stream_id")}
-            for lane in await self.store.work_lane_rows())
 
     async def _manager_close_admission(
         self, msg: dict[str, Any], host: str, name: str, row: dict[str, Any] | None,
@@ -6604,13 +6643,17 @@ class Server:
         await self._manager_lifecycle_fences("close", msg, host, name, row, auth, expected_generation)
         if (row or {}).get("status") == "closed":
             return
-        if busy_override and (row or {}).get("parent_stream_id") != auth.get("stream_id"):
-            await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation,
-                                      result="refused", refusal_code="close_unauthorized")
-            raise VerbError("close_unauthorized", "FD busy override requires its own child")
+        code = "close_unauthorized" if busy_override and row.get("parent_stream_id") != auth.get("stream_id") else None
         # Durable attribution precedes the effect: an audit failure refuses the close.
-        await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation, result="admitted")
-        if self.sessions.assistant.front_desk_mode and (row or {}).get("status") == "open":
+        desk_close = self.sessions.assistant.front_desk_mode
+        code = await self._manager_audit("close", msg, auth, f"{host}:{name}", expected_generation,
+                                         result="refused" if code else "admitted", refusal_code=code,
+                                         require_managed=desk_close)
+        if code == "close_unauthorized":
+            raise VerbError(code, "FD busy override requires its own child")
+        if code:
+            raise VerbError(code, f"manager close refused: {code}")
+        if desk_close:
             await self.store.front_desk_disposition_custody(f"{host}:{name}", expected_generation)
 
     async def _on_assistant_lifecycle(self, msg: dict[str, Any]) -> dict[str, Any]:

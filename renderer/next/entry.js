@@ -13,6 +13,7 @@ const { WebglAddon } = require('@xterm/addon-webgl');
 const layout = require('./layout');
 const pictures = require('./picture');
 const { createMelodyViewer } = require('./melody_viewer');
+const { createForeclosureViewer } = require('./foreclosure_viewer');
 const { createDesignViewer } = require('./design_viewer');
 const { buildForgePath, initialForgeRoute, replaceForgeAddress } = require('./forge_location');
 const { createForgeViewer } = require('./forge_viewer');
@@ -42,7 +43,7 @@ const { createMicrophonePreference } = require('./microphone');
 const { mountSettingsFields } = require('./settings_fields');
 const { trackScroll } = require('./scroll_activity');
 const { createShellBridge } = require('./shell_bridge');
-const { FIRST_ROWS, PAGE_ROWS, newTailRows, createChatHistory } = require('./chat_history');
+const { FIRST_ROWS, PAGE_ROWS, PENTACLE_PER_STREAM_MAX_EVENTS, newTailRows, createChatHistory } = require('./chat_history');
 const store = window.PentacleChatStore;
 const view = window.PentacleChatView;
 const core = window.PentacleChatCore;
@@ -125,6 +126,7 @@ const icons = {
   update: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg>',
   close: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   full: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 9V4h5m6 0h5v5M20 15v5h-5M9 20H4v-5"/></svg>',
+  page: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 5h6v14H6a2.5 2.5 0 0 1-2.5-2.5v-9A2.5 2.5 0 0 1 6 5z" fill="currentColor" fill-opacity=".34" stroke="none"/><path d="M6 5h12a2.5 2.5 0 0 1 2.5 2.5v9A2.5 2.5 0 0 1 18 19H6a2.5 2.5 0 0 1-2.5-2.5v-9A2.5 2.5 0 0 1 6 5zM12 5v14"/></svg>',
   unfull: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 4v5H4m11-5v5h5M9 20v-5H4m11 5v-5h5"/></svg>',
   rename: PENCIL,
   trash: TRASH,
@@ -150,7 +152,7 @@ assistant.dataset.pane = 'assistant';
 const assistantHead = node('header', 'assistant-head', assistant);
 assistantHead.dataset.grab = 'assistant';
 const assistantTitle = node('span', '', assistantHead);
-const keepButton = button('Keep Assistant on screen', icons.full, 'icon-button assistant-keep');
+const keepButton = button('Put Assistant on the page', icons.page, 'icon-button assistant-keep');
 keepButton.hidden = true;
 assistantHead.append(keepButton);
 const assistantThread = node('div', 'thread', assistant);
@@ -169,6 +171,7 @@ const cards = Object.fromEntries(['chat', 'chat2'].map((key, slot) => [key, moun
   // The header offers only what renameChat and deleteChat will act on.
   onRename: renameChat, onDelete: deleteChat, canEdit: s => !isProtected(s) && visibleChats().some(row => row.stream_id === s.stream_id),
   isPending: id => pendingNames.has(id) || pendingDeletes.has(id),
+  knownHosts: () => [...visibleChats().filter(s => !isProtected(s)).map(s => s.host || (String(s.stream_id || '').includes(':') ? s.stream_id.split(':')[0] : '')), ...Object.keys(state.hosts || {})],
   onSwitch: openChatSwitch, nameFor: chatName, recorderOptions: microphone.recorderOptions, onMode: () => paintWorking(),
 })]));
 // The bridge keeps one listener per event, so both cards' terminals are fed from here.
@@ -190,6 +193,22 @@ const forgeCard = node('section', 'card forge-card', stage);
 forgeCard.setAttribute('aria-label', 'Forge');
 forgeCard.dataset.pane = 'dash';
 forgeCard.hidden = true;
+const foreclosureAvailable = config.dashboards?.foreclosureAvailable === true;
+const foreclosureCard = node('section', 'card foreclosure-dashboard', stage);
+foreclosureCard.setAttribute('aria-label', 'Foreclosure Pipeline');
+foreclosureCard.dataset.pane = 'dash';
+foreclosureCard.hidden = true;
+const foreclosureHead = node('header', 'foreclosure-head', foreclosureCard);
+foreclosureHead.dataset.grab = 'dash';
+const foreclosureTitle = node('h1', '', foreclosureHead);
+foreclosureTitle.textContent = 'Foreclosure Pipeline';
+const foreclosureFull = button('Full screen', icons.full, 'icon-button');
+foreclosureFull.onclick = toggleDashboardFullScreen;
+const foreclosureClose = button('Close foreclosure dashboard', icons.close, 'icon-button');
+foreclosureClose.onclick = closeDashboard;
+foreclosureHead.append(foreclosureFull, foreclosureClose);
+const foreclosureBody = node('div', 'foreclosure-body', foreclosureCard);
+let foreclosureViewer;
 let forgeViewer;
 let forgeOpen = false;
 let lastForgeTarget = null;
@@ -424,13 +443,111 @@ function historyNote(id, detail, status) {
   return historyReads.loadingOlder(id) ? '<div class="next-history-note" role="status">Loading earlier messages…</div>'
     : '<button type="button" class="next-history-earlier">Show earlier messages</button>';
 }
+// Measure real rows, not the thread's synthetic minimum height or its status line.
+function transcriptRows(element) {
+  return [...element.querySelectorAll('[data-transcript-key]')].filter(row => {
+    const rect = row.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && !row.parentElement.closest('[data-transcript-key]');
+  });
+}
+function normalBoundary(element) {
+  const rows = transcriptRows(element), scroller = element.parentElement;
+  if (!rows.length || !scroller.clientHeight) return null;
+  const bottom = rows.at(-1).getBoundingClientRect().bottom;
+  const padding = scroller.scrollHeight - (bottom - scroller.getBoundingClientRect().top + scroller.scrollTop);
+  const leading = rows[0].getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+  const limit = bottom + Math.max(0, padding) + Math.max(0, leading) - 8 * scroller.clientHeight;
+  return rows.find(row => row.getBoundingClientRect().top >= limit) || rows.at(-1);
+}
+function rowCountFor(element, id, key, max) {
+  let rowId;
+  try { rowId = JSON.parse(key)[1]; } catch { return max; }
+  const contains = count => store.selectSessionDetail(id, { visibleCount: count, includeDraft: false })
+    ?.transcriptItems?.some(item => item.id === rowId);
+  if (!contains(max)) return max; // Indivisible groups and synthetic rows stay whole.
+  let low = 1, high = max;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (contains(mid)) high = mid; else low = mid + 1;
+  }
+  return low;
+}
 // `place` is a saved scroll offset to return to: always for a chat just opened
 // here, and for one coming back into view only if its reader had moved up.
 // It is taken (true) once the stage has its final widths, since text reflows
 // with them, and once the chat's messages are there to return to.
 let layingOut = false;
 // Where a reader further up the chat is; null for one following the latest message.
-function transcriptPlace(element) { return paneFor(element).pinned ? null : element.parentElement.scrollTop; }
+function transcriptPlace(element) {
+  if (paneFor(element).pinned) return null;
+  const scroller = element.parentElement, top = scroller.scrollTop;
+  const viewport = scroller.getBoundingClientRect();
+  if (!scroller.clientHeight || viewport.width <= 0 || viewport.height <= 0) return { top };
+  const rows = [...element.querySelectorAll('[data-transcript-key]')].map(row => ({ row, rect: row.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+  const visible = rows.find(({ rect }) => rect.top >= viewport.top && rect.top < viewport.bottom)
+    || rows.find(({ rect }) => rect.top < viewport.top && rect.bottom > viewport.top);
+  return visible ? { top, key: visible.row.dataset.transcriptKey, offset: visible.rect.top - viewport.top } : { top };
+}
+function restoreTranscriptPlace(element, place) {
+  const scroller = element.parentElement, viewport = scroller.getBoundingClientRect();
+  if (place.key && scroller.clientHeight && viewport.width > 0 && viewport.height > 0) {
+    const row = [...element.querySelectorAll('[data-transcript-key]')].find(item => item.dataset.transcriptKey === place.key);
+    const rect = row?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) return scroller.scrollTop + rect.top - viewport.top - place.offset;
+  }
+  return place.top;
+}
+function updateBottom(element) {
+  const pane = paneFor(element), scroller = element.parentElement, control = pane.bottom;
+  if (!control) return;
+  control.hidden = !scroller.clientHeight || scroller.scrollHeight <= scroller.clientHeight || atLatest(scroller);
+  control.style.top = `${scroller.offsetTop + scroller.clientHeight - 40}px`;
+}
+function scheduleFill(element, id) {
+  const pane = paneFor(element), scroller = element.parentElement;
+  if (pane.fillDone || pane.fillPending || !id || !historyReads.canFill(id)) return;
+  if (pane.fillAwait) {
+    const retained = historyReads.retained(id);
+    if (!(retained.oldest < pane.fillAwait.oldest)) {
+      if (retained.count >= PENTACLE_PER_STREAM_MAX_EVENTS) pane.fillDone = true;
+      return;
+    }
+    pane.fillAwait = null;
+  }
+  const generation = pane.generation;
+  pane.fillPending = true;
+  window.requestAnimationFrame(async () => {
+    if (pane.generation !== generation) return;
+    pane.fillPending = false;
+    if (element.dataset.streamId !== id || pane.fillDone || !scroller.clientHeight) return;
+    const rows = transcriptRows(element);
+    if (rows.length && rows.at(-1).getBoundingClientRect().bottom - rows[0].getBoundingClientRect().top >= scroller.clientHeight) {
+      pane.fillDone = true; return;
+    }
+    const detail = store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
+    if (detail?.remainingCount > 0) {
+      pane.rows += Math.min(PAGE_ROWS, detail.remainingCount);
+      paintTranscript(element, id); return;
+    }
+    if (!historyReads.hasOlder(id)) { pane.fillDone = true; return; }
+    const retained = historyReads.retained(id);
+    pane.fillPending = true;
+    const result = await historyReads.loadOlderPage(id, () => pane.generation === generation && element.dataset.streamId === id && !pane.fillDone);
+    if (pane.generation !== generation || element.dataset.streamId !== id) return;
+    pane.fillPending = false;
+    const repeated = pane.lastFill?.before === result?.before && pane.lastFill?.next === result?.next;
+    pane.lastFill = result && { before: result.before, next: result.next };
+    if (!result?.ok || !result.received || result.before === result.next || repeated) { pane.fillDone = true; return; }
+    pane.fillAwait = { oldest: retained.oldest };
+    const waiting = pane.fillAwait;
+    window.setTimeout(() => {
+      if (pane.generation === generation && pane.fillAwait === waiting) { pane.fillDone = true; pane.fillAwait = null; }
+    }, 5000);
+    paintTranscript(element, id);
+    scheduleFill(element, id);
+  });
+}
 function paintTranscript(element, id, place = null) {
   const pane = paneFor(element), scroller = element.parentElement;
   paintRows(element, id);
@@ -439,7 +556,7 @@ function paintTranscript(element, id, place = null) {
   pane.opened = false;
   if (place === null) return false;
   if (opened || !pane.pinned) {
-    moveTo(scroller, pane, place);
+    moveTo(scroller, pane, restoreTranscriptPlace(element, place));
     pane.pinned = atLatest(scroller);
   } else moveTo(scroller, pane, scroller.scrollHeight);
   return true;
@@ -448,7 +565,7 @@ function paintRows(element, id) {
   const pane = paneFor(element);
   if (element.dataset.streamId !== (id || '')) {
     delete element.dataset.rendered;
-    Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0 });
+    Object.assign(pane, { rows: FIRST_ROWS, tail: null, anchor: null, loading: false, older: null, pinned: true, deferred: false, touched: 0, opened: true, waiting: false, lastTop: 0, fillDone: false, fillPending: false, fillAwait: null, lastFill: null, generation: {}, expanded: false, holding: false });
   }
   element.dataset.streamId = id || '';
   if (!id) { element.textContent = 'Loading chat…'; return; }
@@ -457,11 +574,19 @@ function paintRows(element, id) {
   pane.deferred = false;
   const scroller = element.parentElement;
   // A pane out of view has no height to measure, so it keeps what its reader last chose.
-  const stick = !element.dataset.rendered || pane.pinned || (scroller.clientHeight > 0 && atLatest(scroller));
+  // A live frame can paint after native scrolling moves the viewport but before
+  // its scroll event arrives. Respect that upward move before choosing to stick.
+  if (element.dataset.rendered !== undefined && pane.pinned && scroller.clientHeight > 0 && scroller.getBoundingClientRect().width > 0
+      && scroller.scrollTop < pane.lastTop && !atLatest(scroller)) pane.pinned = false;
+  const stick = !element.dataset.rendered || pane.pinned;
+  if (pane.holding && !stick) return;
+  if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; }
+  const oldHtml = element.dataset.rendered, oldRows = pane.rows, oldTail = pane.tail;
+  const place = !stick && oldHtml !== undefined ? transcriptPlace(element) : null;
   const select = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false });
   let detail = select();
   // Further up the chat, new messages extend the window instead of sliding it.
-  const arrived = stick ? 0 : newTailRows(detail?.transcriptItems, pane.tail);
+  const arrived = stick ? 0 : newTailRows(store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false })?.transcriptItems, pane.tail);
   if (arrived) { pane.rows += arrived; detail = select(); }
   pane.tail = detail?.transcriptItems?.at(-1)?.id ?? null;
   const transcript = view.renderTranscriptTimelineHtml(detail, undefined, { showDashboardLinks: true, pictureCards: true, streamId: id, allowQueuedSendNow: true, allowFailedDiscard: true });
@@ -474,6 +599,8 @@ function paintRows(element, id) {
   if (element.dataset.rendered === html && element.dataset.linkVersion === linkVersion) {
     decorateSendLines(element, store);
     pane.anchor = null;
+    updateBottom(element);
+    scheduleFill(element, id);
     return;
   }
   // Open agent and tool rows stay open across a repaint.
@@ -495,16 +622,55 @@ function paintRows(element, id) {
   hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
   imageAttachments.hydrate(element);
   void view.hydrateFileAttachments(element);
+  if (!pane.expanded && scroller.clientHeight && scroller.scrollHeight > 8 * scroller.clientHeight + 2) {
+    const boundary = normalBoundary(element);
+    const visible = place?.key && [...element.querySelectorAll('[data-transcript-key]')].find(row => row.dataset.transcriptKey === place.key);
+    const first = boundary && transcriptRows(element)[0];
+    const removed = first && boundary ? boundary.getBoundingClientRect().top - first.getBoundingClientRect().top : 0;
+    if (place?.key && (!visible || (boundary && (visible.getBoundingClientRect().top < boundary.getBoundingClientRect().top
+        || restoreTranscriptPlace(element, place) - removed < 0)))) {
+      // Preserve the reader if trimming removes the row or makes its offset unreachable.
+      if (view.replaceTranscriptHtml) view.replaceTranscriptHtml(element, oldHtml);
+      else element.innerHTML = oldHtml;
+      element.dataset.rendered = oldHtml; pane.rows = oldRows; pane.tail = oldTail; pane.holding = true;
+      decorateSendLines(element, store); decorateAgentRows(element);
+      if (element === assistantInner) linkAssistantNames(element, targets);
+      markDesignLinks(element, designCard.hidden ? null : currentDesignPath);
+      pictures.markPictures(element, pictureCard.hidden ? null : currentPicture?.id);
+      hydrateDesignPreviews(element, key => cc.chatFetchBlob(key));
+      imageAttachments.hydrate(element); void view.hydrateFileAttachments(element);
+      moveTo(scroller, pane, restoreTranscriptPlace(element, place));
+      updateBottom(element);
+      return;
+    }
+    const count = boundary && rowCountFor(element, id, boundary.dataset.transcriptKey, pane.rows);
+    if (count && count < pane.rows) {
+      pane.rows = count;
+      paintRows(element, id);
+      if (place && !stick) moveTo(scroller, pane, restoreTranscriptPlace(element, place));
+      return;
+    }
+  }
   if (pane.anchor) {
     // Earlier messages were added above; keep the reader's place.
-    moveTo(scroller, pane, Math.max(0, pane.anchor.top + scroller.scrollHeight - pane.anchor.height));
+    const top = pane.anchor.key ? restoreTranscriptPlace(element, pane.anchor)
+      : pane.anchor.top + scroller.scrollHeight - pane.anchor.height;
+    moveTo(scroller, pane, Math.max(0, top));
     pane.anchor = null;
   } else if (stick) moveTo(scroller, pane, scroller.scrollHeight);
-  pane.pinned = stick;
+  pane.pinned = pane.expanded ? atLatest(scroller) : stick;
+  updateBottom(element);
+  scheduleFill(element, id);
 }
 async function showEarlier(element) {
   const pane = paneFor(element), id = element.dataset.streamId, scroller = element.parentElement;
   if (!id || pane.loading) return;
+  pane.fillDone = true;
+  if (pane.holding) {
+    const all = store.selectSessionDetail(id, { visibleCount: 'all', includeDraft: false });
+    pane.rows += newTailRows(all?.transcriptItems, pane.tail);
+    pane.holding = false;
+  }
   const remaining = () => store.selectSessionDetail(id, { visibleCount: pane.rows, includeDraft: false })?.remainingCount || 0;
   if (!remaining()) {
     if (!historyReads.hasOlder(id)) return;
@@ -519,26 +685,52 @@ async function showEarlier(element) {
   }
   const more = remaining();
   if (more && !selecting(element)) {
-    pane.anchor = { top: scroller.scrollTop, height: scroller.scrollHeight };
+    pane.anchor = { ...(transcriptPlace(element) || { top: scroller.scrollTop }), height: scroller.scrollHeight };
     pane.rows += Math.min(PAGE_ROWS, more);
+    pane.expanded = true;
   }
   paintTranscript(element, id);
 }
 function attachTranscript(transcript, source) {
   const scroller = transcript.parentElement;
   const pane = paneFor(transcript);
+  const bottom = pane.bottom = button('Scroll to bottom', '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v15m-6-6 6 6 6-6"/></svg>', 'next-scroll-bottom');
+  bottom.hidden = true;
+  scroller.parentElement.insertBefore(bottom, scroller.nextSibling);
+  bottom.addEventListener('click', () => {
+    pane.fillDone = true; pane.expanded = false; pane.holding = false; pane.rows = FIRST_ROWS; pane.pinned = true;
+    paintTranscript(transcript, transcript.dataset.streamId);
+    moveTo(scroller, pane, scroller.scrollHeight); updateBottom(transcript);
+  });
+  for (const type of ['wheel', 'touchstart']) scroller.addEventListener(type, () => { pane.fillDone = true; }, { passive: true });
+  scroller.addEventListener('keydown', event => {
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) pane.fillDone = true;
+  });
   scroller.addEventListener('scroll', () => {
     // Only the reader moving up lets go of the latest message; a pane that grows or narrows does not.
     if (!scroller.clientHeight) return;
-    const top = scroller.scrollTop, up = top < pane.lastTop;
+    const top = scroller.scrollTop, up = top < pane.lastTop, down = top > pane.lastTop;
     pane.lastTop = top;
-    if (atLatest(scroller)) pane.pinned = true;
-    else if (up) pane.pinned = false;
-    if (up && top < 160 && transcript.querySelector('.next-history-earlier')) void showEarlier(transcript);
+    if (up || down) pane.fillDone = true;
+    if (atLatest(scroller)) {
+      pane.pinned = true;
+      if (pane.holding) { pane.holding = false; pane.rows = FIRST_ROWS; paintTranscript(transcript, transcript.dataset.streamId); }
+    } else if (up) pane.pinned = false;
+    if (down && pane.expanded) {
+      const boundary = normalBoundary(transcript), viewport = scroller.getBoundingClientRect();
+      if (boundary && viewport.top >= boundary.getBoundingClientRect().top) {
+        const place = transcriptPlace(transcript);
+        pane.expanded = false; pane.rows = rowCountFor(transcript, transcript.dataset.streamId, boundary.dataset.transcriptKey, pane.rows);
+        paintTranscript(transcript, transcript.dataset.streamId, place);
+      }
+    }
+    updateBottom(transcript);
   }, { passive: true });
   // Late pictures, a new width or a returning card change the height; a reader at the latest message stays there.
   // A row the reader just opened is theirs to read, so that growth does not move them.
   if (window.ResizeObserver) new ResizeObserver(() => {
+    updateBottom(transcript);
+    if (!pane.fillDone && !pane.fillPending) scheduleFill(transcript, transcript.dataset.streamId);
     if (!pane.pinned || pane.anchor || !scroller.clientHeight) return;
     if (Date.now() - pane.touched < 500) pane.pinned = atLatest(scroller);
     else moveTo(scroller, pane, scroller.scrollHeight);
@@ -602,9 +794,9 @@ function renderPopover() {
   if (state.popover === 'limits' && limitsControl) { limitsControl.update({ limits: store.getLimits(), hosts: state.hosts }); return; }
   popover.replaceChildren();
   if (state.popover === 'dashboards') {
-    const actions = { Design: openDesign, Forge: openForge, Melody: openMelody };
+    const actions = { Design: openDesign, Forge: openForge, Foreclosure: openForeclosure, Melody: openMelody };
     const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
-    for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null)) {
+    for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null, { foreclosure: foreclosureAvailable })) {
       const row = button(name, name, 'dashboard-choice');
       row.setAttribute('aria-pressed', String(active));
       row.onclick = () => {
@@ -685,8 +877,10 @@ function render() {
   paintTranscript(assistantInner, a?.stream_id); mountAssistantComposer(a?.stream_id);
   const assistantName = a?.assistant_display_name || a?.display_name || a?.title || 'Assistant'; brand.setAttribute('aria-label', assistantName); brand.title = assistantName;
   assistantTitle.textContent = assistantName;
-  keepButton.setAttribute('aria-label', `Keep ${assistantName} on screen`);
-  keepButton.title = keepButton.getAttribute('aria-label');
+  const assistantAction = state.layout.overlay ? `Put ${assistantName} on the page` : state.layout.solo === 'assistant' ? 'Leave full screen' : 'Full screen';
+  keepButton.setAttribute('aria-label', assistantAction);
+  keepButton.title = assistantAction;
+  keepButton.innerHTML = state.layout.overlay ? icons.page : state.layout.solo === 'assistant' ? icons.unfull : icons.full;
   for (const card of Object.values(cards)) card.render();
   paintChatStatus();
   const meters = document.createElement('span'); meters.className = 'rail-meters'; meters.setAttribute('aria-hidden', 'true'); for (const limit of store.getLimits()) { const bar = document.createElement('i'); bar.style.height = `${Math.max(3, Math.round((limit.pct || 0) * 0.13) + 3)}px`; meters.append(bar); } limitsButton.replaceChildren(meters);
@@ -700,7 +894,11 @@ function syncLayout(admitted = null) {
   if (!assistant.hidden && !visible.assistant && !overlay) void assistantComposerControl?.cancelRecording();
   assistant.hidden = !visible.assistant && !overlay;
   assistant.classList.toggle('assistant-overlay', overlay);
-  keepButton.hidden = !overlay;
+  keepButton.hidden = !overlay && (innerWidth < layout.PHONE_WIDTH || !visible.assistant || (!state.layout.solo && !visible.cards.some(key => key !== 'lanes')));
+  const assistantName = assistantTitle.textContent || 'Assistant';
+  const assistantAction = overlay ? `Put ${assistantName} on the page` : state.layout.solo === 'assistant' ? 'Leave full screen' : 'Full screen';
+  keepButton.setAttribute('aria-label', assistantAction); keepButton.title = assistantAction;
+  keepButton.innerHTML = overlay ? icons.page : state.layout.solo === 'assistant' ? icons.unfull : icons.full;
   for (const [key, card] of Object.entries(cards)) if (card.id !== state.layout[key]) card.saveHistory();
   layingOut = true;
   for (const [key, card] of Object.entries(cards)) {
@@ -722,7 +920,15 @@ function syncLayout(admitted = null) {
   }
   const forgeSelected = state.layout.dash?.startsWith('forge:');
   forgeCard.hidden = !visible.cards.includes('dash') || !forgeSelected;
-  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible;
+  const foreclosureVisible = visible.cards.includes('dash') && state.layout.dash === 'foreclosure';
+  if (foreclosureVisible === foreclosureCard.hidden) {
+    foreclosureCard.hidden = !foreclosureVisible;
+    if (foreclosureVisible) {
+      foreclosureViewer ??= createForeclosureViewer(foreclosureBody, () => cc.getPipelineStats());
+      foreclosureViewer.show();
+    } else foreclosureViewer?.hide();
+  }
+  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible || foreclosureVisible;
   forgeViewer?.setFullScreen(state.layout.solo === 'dash');
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
@@ -734,14 +940,19 @@ function syncLayout(admitted = null) {
     melodyFull.setAttribute('aria-label', fullLabel);
     melodyFull.title = fullLabel;
   }
+  foreclosureFull.hidden = innerWidth < layout.PHONE_WIDTH;
+  foreclosureFull.setAttribute('aria-label', fullLabel);
+  foreclosureFull.title = fullLabel;
   full.setAttribute('aria-label', fullLabel);
   full.title = fullLabel;
   pictureFull.hidden = innerWidth < layout.PHONE_WIDTH;
   pictureFull.setAttribute('aria-label', fullLabel);
   pictureFull.title = fullLabel;
   pictureFull.setAttribute('aria-pressed', String(state.layout.solo === 'dash'));
+  const lanesWereHidden = lanesCard.hidden;
   lanesCard.hidden = !visible.cards.includes('lanes');
   lanesCard.classList.toggle('alone', !lanesCard.hidden && visible.cards.length === 1 && assistant.hidden);
+  if (lanesWereHidden && !lanesCard.hidden) lanesControl?.render();
   stageLayout.paint();
   layingOut = false;
   focusOnScreen();
@@ -841,6 +1052,13 @@ function openForge(target = lastForgeTarget) {
   void forgeViewer.open(target);
 }
 
+function openForeclosure() {
+  closePopover();
+  state.layout = layout.show(state.layout, 'dash', 'foreclosure', innerWidth);
+  if (state.layout.solo !== 'dash') state.layout = layout.toggleFullScreen(state.layout, 'dash', innerWidth);
+  syncLayout();
+}
+
 function openMelody() {
   closePopover();
   state.layout = layout.show(state.layout, 'dash', 'melody', innerWidth);
@@ -854,8 +1072,8 @@ function closeDashboard() {
 }
 
 const stageLayout = mountStageLayout({
-  stage, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : designCard, lanes: lanesCard }),
+  stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
+    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : !foreclosureCard.hidden ? foreclosureCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -869,7 +1087,7 @@ function anchorPopover() {
   if (!state.popover) return;
   if (switchSeat) {
     const rect = cards[switchSeat].title.getBoundingClientRect();
-    const low = cards[switchSeat].title.parentElement.getBoundingClientRect().bottom;
+    const low = cards[switchSeat].title.closest('.card-title').getBoundingClientRect().bottom;
     popover.style.setProperty('--switch-x', Math.max(8, Math.min(rect.left - 8, innerWidth - 324)) + 'px');
     popover.style.setProperty('--switch-y', Math.min(low + 6, innerHeight - 70) + 'px');
     return;
@@ -920,7 +1138,7 @@ function showAssistant() {
 }
 brand.onclick = showAssistant;
 keepButton.onclick = () => {
-  state.layout = layout.keepAssistant(state.layout, innerWidth);
+  state.layout = state.layout.overlay ? layout.keepAssistant(state.layout, innerWidth) : layout.toggleFullScreen(state.layout, 'assistant', innerWidth);
   syncLayout();
   if (!assistant.hidden) assistantComposerControl?.focus();
 };
@@ -1002,13 +1220,29 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, forgeCard, melodyCard]) {
+for (const dashboard of [designCard, forgeCard, melodyCard, foreclosureCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
 const theme = readSetting('pentacle.next.theme'); if (['dark','light','cosmic'].includes(theme)) document.documentElement.dataset.theme = theme;
-questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
-  onOpenSpec: specId => { const placement = questionsControl.getSnapshot().list.find(item => item.placement?.specId === specId)?.placement; closePopover(); if (placement?.laneId) { openLaneTarget(placement.laneId, placement.goalId); lanesControl?.openSpec(placement.laneId, placement.goalId, specId); } },
+function laterMessageState(id) {
+  const { optimisticSends, events } = store.getState();
+  const row = optimisticSends?.[id];
+  if (['acked', 'echoed', 'reconciled'].includes(row?.status)) return { status: 'sent' };
+  // The committed assistant USER can replace the send row while retaining its local display identity.
+  if (!row && events.some(event => event.kind === 'USER' && event.optimistic_id === id
+    && (event.client_origin !== true || (event.raw?.assistant_composite === true
+      && event.receiptDirectMatch === true && Number.isFinite(event.correlatedDaemonSeq))))) {
+    return { status: 'sent' };
+  }
+  return { status: row?.status, error: row?.failure_reason };
+}
+
+questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage,
+  sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
+  retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
+ getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
+  onOpenSpec: (specId, placement) => { closePopover(); if (placement?.laneId) { openLaneTarget(placement.laneId, placement.goalId); lanesControl?.openSpec(placement.laneId, placement.goalId, specId); } },
   onOpenChat: streamId => { closePopover(); openChat(streamId); } });
 let laneRenderPending = false;
 questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
@@ -1018,16 +1252,25 @@ store.subscribe(() => { questionsControl.update({ sessions: sessions() }); rende
 laneListeners.add(() => { questionsControl.update({ inventory: laneInventory }); lanesControl?.render(); render(); });
 laneReads.subscribe(() => render());
 let recoveryEpoch = null; let recoveryPending = false; let readySignals = 0;
-cc.onChatStreamFrame(frame => { beforeStoreFrame(frame); store.applyFrame(frame); applyLaneFrame(frame); historyReads.setConnected(laneConnection.connected); if (frame?.type === '__reconnect') historyReads.reconnected(); questionNotifications.frame(frame); if (frame?.type === 'hosts.stats' && frame.hosts) state.hosts = frame.hosts; if (state.popover === 'limits') renderPopover(); if (frame?.connected === true || frame?.type === '__reconnect') { readySignals++; if (recoveryEpoch !== null) void loadSnapshot().catch(() => {}); } });
+cc.onChatStreamFrame(frame => { beforeStoreFrame(frame); store.applyFrame(frame); applyLaneFrame(frame); historyReads.setConnected(laneConnection.connected); if (frame?.type === '__reconnect') historyReads.reconnected(); questionNotifications.frame(frame); if (frame?.type === 'hosts.stats' && frame.hosts) { state.hosts = frame.hosts; render(); } if (state.popover === 'limits') renderPopover(); if (frame?.connected === true || frame?.type === '__reconnect') { readySignals++; if (recoveryEpoch !== null) void loadSnapshot().catch(() => {}); } });
 async function loadSnapshot() {
   if (recoveryPending) return; recoveryPending = true;
   const signal = readySignals;
   try {
-    const connection = cc.webConnectionState?.(); const snapshot = await cc.getChatStreamState();
+    const connection = cc.webConnectionState?.();
+    const snapshotVersion = questionNotifications.readVersion();
+    const snapshot = await cc.getChatStreamState();
     const current = cc.webConnectionState?.(); if (connection && (!current?.open || current.epoch !== connection.epoch)) return;
-    state.connected = !!snapshot?.connected; state.hosts = snapshot?.hosts_stats || {}; const snapshotFrame = { type: 'snapshot', ...(snapshot || {}) }; beforeStoreFrame(snapshotFrame); store.applyFrame(snapshotFrame); applyLaneFrame({ type: 'snapshot', ...(snapshot || {}) }); historyReads.setConnected(laneConnection.connected); questionNotifications.frame(snapshot);
+    state.connected = !!snapshot?.connected; state.hosts = snapshot?.hosts_stats || {}; const snapshotFrame = { type: 'snapshot', ...(snapshot || {}) }; beforeStoreFrame(snapshotFrame); store.applyFrame(snapshotFrame); applyLaneFrame({ type: 'snapshot', ...(snapshot || {}) }); historyReads.setConnected(laneConnection.connected); questionNotifications.frame(snapshot, snapshotVersion);
     void questionNotifications.refreshIdentities();
-    if (typeof cc.notificationList === 'function') void cc.notificationList({ states: ['open'] }).then(reply => { if (Array.isArray(reply?.notifications)) questionNotifications.ingest(reply.notifications); }).catch(() => {});
+    if (typeof cc.notificationList === 'function') {
+      const startedAt = questionNotifications.readVersion();
+      void cc.notificationList({ states: ['open'] }).then(reply => {
+        const latest = cc.webConnectionState?.();
+        if (current && latest?.epoch !== current.epoch) return;
+        if (Array.isArray(reply?.notifications)) questionNotifications.ingest(reply.notifications, startedAt);
+      }).catch(() => {});
+    }
     if (snapshot?.connected && recoveryEpoch !== null && current?.epoch === recoveryEpoch) {
       const unresolved = Object.values(store.getState().optimisticSends || {}).filter(send => ['queued','dispatched','indeterminate'].includes(send.status));
       for (const id of new Set(unresolved.map(send => send.stream_id))) { const result = await cc.requestStreamEvents({ streamId:id, limit:1 }); if (!result?.ok) return; }

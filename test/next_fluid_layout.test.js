@@ -129,7 +129,7 @@ test('U4 taken-there edges and top, with lane fixed and proportions retained', (
   assert.equal(aim(topStart, 530, 17).type, 'slot');
   assert.equal(aim(topStart, 530, 13).type, 'full');
   assert.equal(aim(d, 75, 15).type, 'full');
-  assert.equal(aim({ ...d, key: 'assistant' }, 75, 15).type, 'left');
+  assert.equal(aim({ ...d, key: 'assistant' }, 75, 15).type, 'full');
   assert.equal(layout.dropSection(s, aim(d, 75, 15), W).solo, 'chat');
   const half = layout.dropSection(s, aim(d, 1417, 55), W);
   assert.equal(half.half, 'chat');
@@ -167,4 +167,118 @@ test('U6 stored Top changes room; absent and unknown default to Left', () => {
   assert.deepEqual(show('right'), ['chat']);
   assert.equal(layout.setRail(fresh(), 'top').rail, 'top');
   assert.equal(layout.setRail(fresh(640, 'top'), 'typo').rail, 'left');
+});
+
+test('Assistant can take full screen beside an open chat and return', () => {
+  const initial = start();
+  const solo = layout.toggleFullScreen(initial, 'assistant', W);
+  assert.equal(solo.solo, 'assistant');
+  assert.deepEqual(layout.fits(solo, W).cards, []);
+  assert.equal(layout.fits(solo, W).assistant, true);
+  const restored = layout.toggleFullScreen(solo, 'assistant', W);
+  assert.equal(restored.solo, null);
+  assert.deepEqual(seats(restored), ['assistant', 'chat']);
+});
+
+test('carrying Assistant onto either half displaces only the chosen chat', () => {
+  const two = open(start(), 'b');
+  for (const [side, removed] of [['left','chat'], ['right','chat2']]) {
+    const result = layout.seatAssistant(two, side, W);
+    assert.equal(result[removed], null);
+    assert.equal(layout.fits(result, W).assistant, true);
+    const main = seats(result).filter(key => key !== 'lanes');
+    assert.equal(main[side === 'left' ? 0 : main.length - 1], 'assistant');
+  }
+});
+
+test('Assistant full screen preserves cards, lanes and exit routes', () => {
+  const withChat = layout.show(start(), 'lanes', true, W);
+  const solo = layout.toggleFullScreen(withChat, 'assistant', W);
+  assert.deepEqual(seats(solo), ['assistant']);
+  assert.equal(layout.show(solo, 'lanes', true, W).solo, null);
+  assert.equal(layout.show(solo, 'dash', 'melody', W).solo, null);
+  assert.equal(layout.show(solo, 'chat', 'a', W).solo, null);
+  const aside = layout.toAssistant(solo, W);
+  assert.equal(aside.solo, null); assert.equal(aside.aside, true);
+  assert.equal(layout.toAssistant(aside, W).solo, null);
+  const followed = layout.follow(solo, 'assistant', 'melody', W);
+  assert.equal(followed.solo, null);
+  assert.equal(layout.shut(followed, 'dash', W).solo, null);
+  assert.equal(layout.shut(solo, 'chat', W).solo, null);
+  assert.equal(layout.toggleFullScreen(fresh(), 'assistant', W).solo, null);
+  assert.equal(layout.toggleFullScreen(withChat, 'assistant', 440).solo, null);
+  assert.equal(layout.fits(solo, 440).solo, undefined);
+  assert.equal(layout.fits(solo, W).assistant, true);
+});
+
+test('Assistant carry preserves a linked chat or closes the targeted dashboard', () => {
+  const linked = layout.follow(start(), 'chat', 'melody', W);
+  const main = seats(linked).filter(key => key !== 'lanes');
+  const chatSide = main[0] === 'chat' ? 'left' : 'right';
+  const dashSide = chatSide === 'left' ? 'right' : 'left';
+  const overChat = layout.seatAssistant(linked, chatSide, W);
+  assert.equal(overChat.chat, 'a'); assert.equal(overChat.dash, 'melody');
+  assert.ok(seats(layout.shut(overChat, 'dash', W)).includes('chat'));
+  const overDash = layout.seatAssistant(linked, dashSide, W);
+  assert.equal(overDash.chat, 'a'); assert.equal(overDash.dash, null); assert.equal(overDash.peek, null);
+  const narrow = layout.toAssistant(open(fresh(610), 'a', 610), 610);
+  const noFit = layout.seatAssistant(narrow, 'left', 610);
+  assert.equal(noFit.chat, 'a'); assert.equal(noFit.overlay, true);
+  const solo = layout.toggleFullScreen(start(), 'chat', W);
+  assert.equal(layout.seatAssistant(solo, 'right', W).solo, null);
+  const linkedSolo=layout.follow(solo,'chat','melody',W);
+  const mainSolo=seats(linkedSolo).filter(key=>key!=='lanes');
+  for (const target of ['chat','dash']) {
+    const side=mainSolo[0]===target?'left':'right';
+    const placed=layout.seatAssistant(linkedSolo,side,W);
+    const after=target==='chat'?layout.shut(placed,'dash',W):placed;
+    assert.equal(after.solo,null); assert.ok(seats(after).includes('assistant')); assert.ok(seats(after).includes('chat'));
+  }
+});
+
+test('Assistant half width is clamped to leave the other pane its minimum', () => {
+  const width=682; const initial=open(fresh(width),'a',width);
+  const aside=layout.toAssistant(initial,width);
+  const seated=layout.seatAssistant(aside,'left',width);
+  assert.equal(layout.fits(seated,width).assistant,true);
+  assert.deepEqual(layout.seatWidths(seated,layout.visibleSeats(seated,width),610),{assistant:286,chat:312});
+  const withLanes=layout.show(start(),'lanes',true,W);
+  const placed=layout.seatAssistant(layout.toAssistant(withLanes,W),'right',W);
+  const size=layout.seatWidths(placed,layout.visibleSeats(placed,W),1368);
+  assert.equal(size.assistant,684);assert.equal(size.lanes,344);
+});
+
+test('a picture that must stand alone brings Assistant out without displacing it', () => {
+  const width=900;const initial=layout.follow(open(fresh(width),'a',width),'assistant','picture:test',width);
+  const result=layout.seatAssistant(initial,'left',width);
+  assert.equal(result.dash,'picture:test');assert.equal(result.chat,initial.chat);
+  assert.equal(result.overlay,true);assert.deepEqual(result.seats,initial.seats);
+});
+
+test('a picture link leaves Assistant full screen and stands alone on a narrow stage', () => {
+  const width=900;const withChat=open(fresh(width),'a',width);
+  const full=layout.toggleFullScreen(withChat,'assistant',width);
+  assert.equal(full.solo,'assistant');
+  const followed=layout.follow(full,'assistant','picture:test',width);
+  assert.equal(followed.solo,null);assert.deepEqual(seats(followed,width),['dash']);
+  const closed=layout.shut(followed,'dash',width);assert.equal(closed.solo,null);
+  assert.ok(seats(closed,width).includes('assistant'));
+  const dashboard=layout.show(fresh(),'dash','melody',W);
+  assert.equal(layout.shut(layout.toggleFullScreen(dashboard,'assistant',W),'dash',W).solo,null);
+});
+
+test('both carry sides work from full screen, one chat, empty stage and a wide picture', () => {
+  for (const side of ['left','right']) {
+    const one=start(); const aside=layout.toAssistant(one,W); const returned=layout.seatAssistant(aside,side,W);
+    assert.equal(returned.chat,'a');assert.equal(returned.last,'assistant');assert.ok(seats(returned).includes('assistant'));
+    const empty=layout.toAssistant(fresh(),W);const alone=layout.seatAssistant(empty,side,W);
+    assert.deepEqual(seats(alone),['assistant']);
+    const two=open(one,'b'); const solo=layout.toggleFullScreen(two,'chat',W);
+    const placed=layout.seatAssistant(solo,side,W);assert.equal(placed.solo,null);assert.equal(seats(placed).filter(k=>k==='chat'||k==='chat2').length,1);
+    const linked=layout.follow(one,'chat','picture:test',W); const before=seats(linked).filter(k=>k!=='lanes');
+    const expectedTarget=side==='left'?before[0]:before.at(-1);const after=layout.seatAssistant(linked,side,W);
+    if(expectedTarget==='dash'){assert.equal(after.dash,null);assert.equal(after.chat,'a');}
+    else {assert.equal(after.dash,'picture:test');assert.equal(after.chat,'a');assert.ok(seats(layout.shut(after,'dash',W)).includes('chat'));}
+    assert.ok(seats(after).includes('assistant'));
+  }
 });

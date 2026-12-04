@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from test_work_lanes import FD, _lane_activity, run
-from work_lane_progress import lane_state, lane_lead_lost
+from work_lane_progress import lane_state
 from work_lanes_projection import build_frame, project_lane, page_lane_detail
 from test_work_lane_assignment import env, item, lane, seat, agent, refused, spec_update
 from test_spawn_wip_cap import HOST, setup
@@ -119,7 +119,7 @@ def test_any_assigned_role_works_beyond_preview_and_page_caps(role, member_index
     projected = frame["lanes"][0]
     assert projected["lead"]["presence"]["working"] is True
     assert projected["lead"]["status"] == "closed" and projected["lead"]["qualifies"] is False
-    assert (projected["state"], projected["state_reason"]) == ("active", "lead_lost")
+    assert (projected["state"], projected["state_reason"]) == ("active", None)
     assert len(projected["members"]) == 8
     full = project_lane(lane, None, NOW, all_members=True, sessions_by_stream=seats)
     shown = {"lane": lane, "events": [], "updates": [], "_work_index": {}}
@@ -135,9 +135,9 @@ def test_off_preview_question_retains_existing_needs_you_gate():
     assert projected["members"][-1]["open_questions"]["count"] == 1
 
 
-def test_attendance_neither_resumes_pause_nor_hides_owner_loss():
+def test_projection_keeps_stored_state_with_working_members():
     lane = {**motion_lane(), "_members_working": True}
-    assert lane_lead_lost(lane)
+    assert lane_state(lane) == ("active", None)
     lane.update(work_state="paused", work_state_reason="fd")
     assert lane_state(lane) == ("paused", "fd")
 
@@ -149,13 +149,12 @@ def test_fd_backend_cannot_be_bound_as_lane_execution_lead():
     run(body)
 
 
-def test_active_lead_binding_cannot_be_cleared():
+def test_active_lane_can_release_lead_slot():
     async def body(env):
         lane = (await env.adopt())["lane"]
-        with pytest.raises(ValueError, match="work_lane_visible_lead_required"):
-            await env.op("set_lead", {"lead": None}, lane=lane["lane_id"], version=1)
+        await env.op("set_lead", {"lead": None}, lane=lane["lane_id"], version=1)
         shown = (await env.store.get_work_lane(lane["lane_id"]))["lane"]
-        assert shown["bound_stream_id"] == lane["bound_stream_id"] and shown["version"] == 1
+        assert shown["bound_stream_id"] is None and shown["version"] == 2
     run(body)
 
 
