@@ -200,7 +200,8 @@ def test_unresolved_name_keeps_the_bare_call_at_every_site(tmp_path, monkeypatch
 
 # -- descriptors a posix_spawned child inherits -----------------------------------------------
 
-def test_child_sees_only_its_stdio_inside_the_fixture_daemon(tmp_path, spawns):
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_child_sees_only_its_stdio_inside_the_fixture_daemon(tmp_path, spawns, host):
     from main import assemble_server, assemble_sessions
     from store import Store
 
@@ -230,16 +231,17 @@ def test_child_sees_only_its_stdio_inside_the_fixture_daemon(tmp_path, spawns):
 
     async def scenario():
         server = assemble_server(store=store, sessions=assemble_sessions(store, local_host="fixture"),
-                                 local_host="fixture")
+                                 local_host="fixture", host=host, port=0)
         accepted: list[asyncio.StreamWriter] = []
         listener = await asyncio.start_unix_server(lambda _reader, writer: accepted.append(writer),
                                                    path=f"{socket_dir}/d.sock")
         reader, writer = await asyncio.open_unix_connection(f"{socket_dir}/d.sock")
         file_reader = open(journal, "rb")
         try:
+            await server.bind(start_serving=False)
             while not accepted:
                 await asyncio.sleep(0.01)
-            assert server is not None and not reader.at_eof()
+            assert not reader.at_eof()
             baseline = await today_default_listing()
             inherited = await new_path_listing()
             # Positive control: a descriptor marked inheritable does reach the child.
@@ -253,6 +255,7 @@ def test_child_sees_only_its_stdio_inside_the_fixture_daemon(tmp_path, spawns):
                 peer.close()
             listener.close()
             await listener.wait_closed()
+            await server.close()
 
     try:
         baseline, inherited, leaked, control = asyncio.run(scenario())
