@@ -17,7 +17,7 @@ import tempfile
 import time as clock
 
 RESERVE_S = 600
-ENVELOPES = {"journey": 1200, "nightly-soak": 2400, "daily-main": 11400}
+ENVELOPES = {"journey": 1200, "nightly-soak": 2400}
 
 
 def utc(value: str) -> datetime:
