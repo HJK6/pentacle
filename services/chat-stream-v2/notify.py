@@ -29,7 +29,7 @@ backoff on failure, kill switch `--disable-notification-expiry`.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 
 from error_adapters import FAMILY_CODES, adapt
 import asyncio
@@ -333,6 +333,7 @@ class Notify:
         alerts: Any = None,
     ) -> None:
         self._db = _StoreThread(db_path)
+        self._goal_question_input = asyncio.Lock()
         self.alerts = alerts
         self._comms = comms
         self._broadcast = broadcast
@@ -945,6 +946,13 @@ class Notify:
         # An open visible seat or the authenticated current assistant may ask.
         # Other hidden/subagent seats must ask their parent by a normal tell.
         # Rechecked here under the current session inventory before creation.
+        from work_goal_tracking import QUESTION_BINDING, QUESTION_KEY, QUESTION_PREFIX
+        key = envelope["dedup_key"]
+        envelope.pop(QUESTION_BINDING, None)
+        goal_question = key.startswith(QUESTION_PREFIX)
+        if goal_question and not QUESTION_KEY.fullmatch(key):
+            return self._prompt_error(request_id, "prompt_invalid", question_id=question_id,
+                                      message="invalid goal disposition key")
         generation: str | None = None
         if self._sessions is not None:
             row = self._sessions.get(producer)
@@ -977,7 +985,7 @@ class Notify:
         if generation is not None:
             envelope = {**envelope, "producer_session_generation": generation}
         spec_omitted = not envelope.get("spec_id")
-        if spec_omitted and self._sessions is not None and isinstance(row, dict):
+        if spec_omitted and not goal_question and self._sessions is not None and isinstance(row, dict):
             # A question belongs to the asker's work assignment unless it names one (D1).
             from store_specs import effective_assignment
             assigned = effective_assignment(row)
@@ -985,6 +993,13 @@ class Notify:
                 envelope = {**envelope, "spec_id": assigned}
 
         frozen = {"envelope": envelope, "actions": actions, "severity": str(msg.get("severity") or "info")}
+        if goal_question:
+            async with self._goal_question_input:
+                if not await self._is_bound_front_desk(auth):
+                    return self._prompt_error(request_id, "question_unauthorized", question_id=question_id)
+                envelope[QUESTION_BINDING] = True
+                envelope.pop("spec_id", None)
+                return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
         if self._lane_rulings is not None and not assistant_proxy:
             try:
                 held = await self._lane_rulings.request_question(frozen, auth, spec_omitted=spec_omitted)
@@ -1384,6 +1399,23 @@ class Notify:
         if changed:
             await self._broadcast_notification_by_id(question["notification_id"])
         return {"type": "prompt.snooze.ok", "request_id": request_id, "ok": True, "question": question}
+
+    async def open_goal_questions(self) -> frozenset[str]:
+        """Read all pending disposition keys, including snoozed questions."""
+        from work_goal_tracking import QUESTION_BINDING, QUESTION_KEY
+
+        return frozenset(
+            question["dedup_key"]
+            for question in await self._db.call("list_agent_questions", open_only=True)
+            if question["envelope"].get(QUESTION_BINDING) is True
+            and QUESTION_KEY.fullmatch(question.get("dedup_key") or "")
+        )
+
+    @asynccontextmanager
+    async def goal_tracking_input(self):
+        # Serialize a new question with the outbox's final input reservation.
+        async with self._goal_question_input:
+            yield await self.open_goal_questions()
 
     async def open_questions_by_spec(self) -> dict[str, dict[str, Any]]:
         """Keep every open item's key and count only questions that need an answer now."""

@@ -552,6 +552,41 @@ class SpecsSubsystem:
                     "goal_error": "work_goal_root_unavailable"}
         return {"goal_candidates": goals, "goal_errors": errors, "goals_available": True, "goal_error": None}
 
+    def _uncertain_work_goals(self, candidates: dict, errors: dict) -> list[str]:
+        """Read declared scope from either side of an unsettled or partial pair."""
+        from .work_goals import EPIC_ID
+
+        folders = {Path(path) for path in errors}
+        goals = set()
+        for group in candidates.values():
+            for item in group:
+                if item["quality"] != "fresh" or item["facts"].get("_epic_error"):
+                    folders.add(Path(item["path"]))
+                elif len(group) > 1:
+                    # Duplicate spec IDs can declare different goals. Each
+                    # coherent pair already carries its own validated scope.
+                    epic = item["facts"].get("_epic")
+                    if epic is not None:
+                        goals.add(epic)
+        for folder in folders:
+            try:
+                with _bounded_directory(folder) as fd:
+                    for name in ("spec.md", "summary.md"):
+                        try:
+                            source = _BoundedSource(fd, name)
+                            if source.is_symlink():
+                                continue
+                            text = source.read_bytes(limit=1024 * 1024).decode("utf-8")
+                            epic = specs_parser.load_frontmatter(text).get("epic")
+                        except SOURCE_READ_ERRORS:
+                            continue
+                        if isinstance(epic, str) and EPIC_ID.fullmatch(epic):
+                            goals.add(epic)
+            except SOURCE_READ_ERRORS:
+                # Retained observations already fence the last known goal of a lost pair.
+                continue
+        return sorted(goals)
+
     def scan_work_observations(self, *, now: float | None = None) -> dict:
         """One depth-capped scan; no catalog or artifact reads and no persistence."""
         # A sweep also covers events missed on new/moved folders. Keep the
@@ -639,6 +674,7 @@ class SpecsSubsystem:
                     "error": "work_scan_error:" + type(exc).__name__, "candidates": {}, "errors": {}, "scanned_at": now}
         return {"available": True, "root_configured": True, "error": None,
                 "candidates": candidates, "errors": errors, "scanned_at": now,
+                "uncertain_work_goals": self._uncertain_work_goals(candidates, errors),
                 **self._scan_goal_candidates(now)}
 
     def _cached_work_candidate(self, folder, status, now, prior_cache, *, directory_fd=None):

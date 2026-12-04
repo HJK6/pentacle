@@ -152,7 +152,9 @@ class WorkLaneEpisodesStoreMixin:
 
     async def reconcile_work_lane_episodes(self, sink: LaneEpisodeSink | None, *,
                                            now_iso: str | None = None,
-                                           question_specs: frozenset[str] | None = None) -> None:
+                                           question_specs: frozenset[str] | None = None,
+                                           goal_questions: frozenset[str] | None = None) -> None:
+        from store_work_index import effective_membership_ids_conn
         from store_work_lanes import _now, work_lane_rows_conn
         stamp = now_iso or _now()
 
@@ -170,11 +172,21 @@ class WorkLaneEpisodesStoreMixin:
                 open_episode_lanes = {lane_id for lane_id, _ in open_episodes}
                 import work_item_tracking as tracking
                 per_item = tracking.activate(conn, stamp)
+                snapshot = effective_membership_ids_conn(conn) if per_item else None
                 lanes = work_lane_rows_conn(conn, include_done=True, activity_inputs=per_item,
+                                            ids_snapshot=snapshot,
                                             external_config=getattr(self, "external_work_config", None))
                 if per_item:
                     tracking.reconcile(conn, lanes, stamp, getattr(self, "tracking_repeat_seconds", None),
                                        question_specs=question_specs)
+                    import work_goal_tracking
+                    from store_lifecycle_authority import configured, front_desk_principal
+                    try:
+                        desk = front_desk_principal(conn, configured(conn))
+                    except ValueError:
+                        desk = None
+                    work_goal_tracking.reconcile(conn, lanes, snapshot["state"], stamp, desk, goal_questions,
+                                                 getattr(self, "tracking_repeat_seconds", None))
                 for lane in lanes:
                     conn.execute("UPDATE v2_assistant_composite_lanes SET lead_reported_done=? WHERE lane_id=?",
                                  (lane["_lead_reported_done"], lane["lane_id"]))

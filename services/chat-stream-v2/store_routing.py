@@ -347,9 +347,14 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
             return "defer"
         if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
             return None  # Recover original-generation proof without another paste.
-        if not front_desk or not conn.execute(
+        from work_goal_tracking import NOTICE_KEY, owns_notice
+        if metadata.get(NOTICE_KEY):
+            current = owns_notice(conn, notice_id, metadata)
+        else:
+            current = conn.execute(
                 "SELECT 1 FROM v2_item_tracking WHERE spec_id=? AND notice_id=? AND verified=1 AND cleared_at IS NULL",
-                (metadata["spec_id"], notice_id)).fetchone():
+                (metadata["spec_id"], notice_id)).fetchone()
+        if not front_desk or not current:
             return "defer"
     elif not front_desk:
         return None

@@ -30,6 +30,7 @@ import uuid
 
 import socket
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from module_paths import install as install_module_paths
@@ -1009,6 +1010,17 @@ async def run(args: argparse.Namespace) -> int:
     )
     server.notify = notify
     work_lanes.open_questions = notify.open_questions_by_spec
+    work_lanes.open_goal_questions = notify.open_goal_questions
+
+    @asynccontextmanager
+    async def _goal_tracking_input():
+        # Re-read the source before reserving the first possible input.
+        # Only scheduled sweeps advance unsettled observation counters.
+        await work_lanes.reconcile_index(force_scan=True)
+        async with notify.goal_tracking_input() as questions:
+            yield questions
+
+    comms.goal_tracking_input = _goal_tracking_input
 
     async def _work_lanes_changed() -> None:
         work_lanes.refresh()

@@ -503,6 +503,7 @@ class WorkLanesInventory:
             raise ValueError("work_lanes_refresh_interval_invalid")
         # Optional async reader of open operator questions keyed by spec (main wires notify).
         self.open_questions: Callable[[], Awaitable[dict[str, dict[str, Any]]]] | None = None
+        self.open_goal_questions: Callable[[], Awaitable[frozenset[str]]] | None = None
         self._last_pass = float("-inf")
         self._last_sweep = float("-inf")
         self._index_dirty = specs is not None
@@ -621,6 +622,7 @@ class WorkLanesInventory:
                     questions = await self.questions_by_spec()
                     await self.store.reconcile_work_lane_episodes(
                         self.episode_sink, question_specs=None if questions is None else frozenset(questions),
+                        goal_questions=await self.goal_questions(),
                     )
                     reconciled = True
                 except Exception:
@@ -645,12 +647,12 @@ class WorkLanesInventory:
                     self._reconciles_done = self._reconciles_started
                     self._reconcile_done.set()
 
-    async def reconcile_index(self, *, force_sweep: bool = False) -> None:
+    async def reconcile_index(self, *, force_sweep: bool = False, force_scan: bool = False) -> None:
         if self.specs is None:
             return
         async with self._index_lock:
             sweep = force_sweep or time.monotonic() - self._last_sweep >= self.sweep_interval_s
-            if not sweep and not self._index_dirty:
+            if not sweep and not self._index_dirty and not force_scan:
                 return
             store, specs, epoch = self.store, self.specs, self._epoch
             worker = getattr(store, "_thread", None)
@@ -724,6 +726,15 @@ class WorkLanesInventory:
         if self._watcher_start is not None:
             await asyncio.shield(self._watcher_start)
         self._periodic = self._task = self._watcher_start = None
+
+    async def goal_questions(self) -> frozenset[str] | None:
+        if self.open_goal_questions is None:
+            return None
+        try:
+            return await self.open_goal_questions()
+        except Exception:  # An unavailable question store defers every goal reminder.
+            log.exception("work lanes goal question attribution unavailable")
+            return None
 
     async def questions_by_spec(self) -> dict[str, dict[str, Any]] | None:
         if self.open_questions is None:
