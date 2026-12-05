@@ -802,8 +802,17 @@ class _WorkLanesStoreMixin:
         self, *, stream_id: str, request_id: str, operation: str, lane_id: str | None,
         expected_lane_version: int | None, payload: dict[str, Any], actor_stream_id: str,
         actor_generation: str, binding_name: str, env_binding: dict[str, str] | None,
-        resolved_append: str | None = None,
+        resolved_append: str | None = None, project: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if project is not None:
+            from store_work_projects import WorkProjects
+            apply = WorkProjects.transaction(
+                stream_id=stream_id, request_id=request_id, operation=operation, payload=payload,
+                actor_stream_id=actor_stream_id, actor_generation=actor_generation,
+                binding_name=binding_name, env_binding=env_binding,
+                fault=getattr(self, "_work_project_fault", None), **project)
+            async with self.session_graph_lock:
+                return await self.submit(apply)
         if operation not in PRODUCT_OPERATIONS or not request_id or not isinstance(payload, dict):
             raise ValueError("work_lane_operation_invalid")
         if operation != "adopt" and (not lane_id or isinstance(expected_lane_version, bool)

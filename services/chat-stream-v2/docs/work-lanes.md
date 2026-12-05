@@ -996,7 +996,9 @@ Projects are optional, versioned records owned by an assistant. Each has a stabl
 `project_id`, a title, a required lane-palette icon and an ordered list of up to
 64 first-class lanes. A lane belongs to at most one non-removed project. Removed
 projects retain their row and event history; their lanes become available again.
-Project writes do not alter lane rows or events.
+Project writes do not alter lane rows or events. The two project tables are the
+source of truth; each lane snapshot and show read derives its project references
+and the frame from them, so no derived store needs a rebuild.
 
 The front desk sends `work_project.create`, `work_project.set_text`,
 `work_project.set_lanes` and `work_project.remove` through `assistant.operation`.

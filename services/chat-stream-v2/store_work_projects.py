@@ -97,12 +97,17 @@ def _title_unique(conn, title, stream_id, project_id):
         raise ValueError('work_project_title_conflict')
 
 
-class WorkProjectsStoreMixin:
-    _work_project_fault = None
+class WorkProjects:
+    def __init__(self, server, admit):
+        self.server, self.admit = server, admit
 
-    async def apply_work_project_operation(self, *, stream_id, request_id, operation, project_id,
-                                           expected_project_version, payload, actor_stream_id,
-                                           actor_generation, binding_name, env_binding):
+    def wire_handlers(self):
+        return {'work_projects.list': self.on_list, 'work_projects.show': self.on_show}
+
+    @staticmethod
+    def transaction(*, stream_id, request_id, operation, project_id,
+                    expected_project_version, payload, actor_stream_id,
+                    actor_generation, binding_name, env_binding, fault=None):
         from store_work_lanes import _canonical, _digest, _now
         from store_assistant_binding import _binding_conn
         if (operation not in {'create', 'set_text', 'set_lanes', 'remove'} or
@@ -171,8 +176,8 @@ class WorkProjectsStoreMixin:
                         accepted = {}; project['lanes'] = []; project['removed_at'] = stamp
                     conn.execute('UPDATE v2_work_projects SET title=?,icon=?,lanes_json=?,version=version+1,updated_at=?,removed_at=? WHERE project_id=?',
                                  (project['title'], project['icon'], _canonical(project['lanes']), stamp, project['removed_at'], pid))
-                if self._work_project_fault:
-                    self._work_project_fault('after_row')
+                if fault:
+                    fault('after_row')
                 conn.execute('INSERT INTO v2_work_project_events VALUES (?,?,?,?,?,?,?,?,?,?)',
                              (request_id, pid, stream_id, operation, actor_stream_id, actor_generation,
                               expected_project_version, _canonical(accepted), digest, stamp))
@@ -183,10 +188,9 @@ class WorkProjectsStoreMixin:
             except BaseException:
                 conn.rollback()
                 raise
-        async with self.session_graph_lock:
-            return await self.submit(apply)
+        return apply
 
-    async def list_work_projects(self, *, include_removed=False, limit=200, after_created_at=None, after_project_id=None):
+    async def list(self, *, include_removed=False, limit=200, after_created_at=None, after_project_id=None):
         def read(conn):
             rows = project_rows_conn(conn, include_removed)
             if after_created_at is not None:
@@ -196,9 +200,9 @@ class WorkProjectsStoreMixin:
             return {'type': 'work_projects.list.ok', 'projects': page,
                     'next_after_created_at': last['created_at'] if last else None,
                     'next_after_project_id': last['project_id'] if last else None}
-        return await self.read(read)
+        return await self.server.store.read_feature(read)
 
-    async def show_work_project(self, project_id):
+    async def show(self, project_id):
         def read(conn):
             project = _row(conn.execute('SELECT * FROM v2_work_projects WHERE project_id=?', (project_id,)).fetchone())
             if project is None:
@@ -206,4 +210,23 @@ class WorkProjectsStoreMixin:
             total = conn.execute('SELECT count(*) FROM v2_work_project_events WHERE project_id=?', (project_id,)).fetchone()[0]
             events = conn.execute('SELECT * FROM v2_work_project_events WHERE project_id=? ORDER BY created_at DESC,event_id DESC LIMIT 100', (project_id,)).fetchall()
             return {'type': 'work_projects.show.ok', 'project': project, 'events': [_event(e) for e in reversed(events)], 'events_total': total}
-        return await self.read(read)
+        return await self.server.store.read_feature(read)
+
+    async def on_list(self, msg):
+        from sessions import VerbError
+        self.admit(msg)
+        limit, removed = msg.get("limit", 200), msg.get("include_removed", False)
+        after, project_id = msg.get("after_created_at"), msg.get("after_project_id")
+        if (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200
+                or not isinstance(removed, bool) or (after is None) != (project_id is None)
+                or (after is not None and (not isinstance(after, str) or not isinstance(project_id, str)))):
+            raise VerbError("work_projects_list_invalid", "invalid list parameters")
+        return await self.list(include_removed=removed, limit=limit, after_created_at=after, after_project_id=project_id)
+
+    async def on_show(self, msg):
+        from sessions import VerbError
+        self.admit(msg)
+        try:
+            return await self.show(msg.get("project_id"))
+        except ValueError as exc:
+            raise VerbError(str(exc), "project not found") from exc

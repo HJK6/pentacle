@@ -2156,11 +2156,18 @@ class AssistantComposite:
                 or msg.get("dispatch_id") not in (None, "", "none")
                 or msg.get("reply_to_message_id") is not None or msg.get("evidence_refs")):
             raise ValueError("assistant_operation_required_fields")
-        result = await self.store.apply_work_project_operation(
-            stream_id=self.config.stream_id, request_id=msg.get("request_id"), operation=operation,
-            project_id=msg.get("project_id"), expected_project_version=msg.get("expected_project_version"),
-            payload=msg.get("payload"), actor_stream_id=str(actor_stream_id or ""),
-            actor_generation=actor_generation, binding_name=self.config.name, env_binding=self._env_binding())
+        from sessions import VerbError
+        from store_work_projects import WorkProjectLaneConflict
+        try:
+            result = await self.store.apply_work_lane_operation(
+                stream_id=self.config.stream_id, request_id=msg.get("request_id"), operation=operation,
+                lane_id=None, expected_lane_version=None,
+                payload=msg.get("payload"), actor_stream_id=str(actor_stream_id or ""),
+                actor_generation=actor_generation, binding_name=self.config.name, env_binding=self._env_binding(),
+                project={"project_id": msg.get("project_id"),
+                         "expected_project_version": msg.get("expected_project_version")})
+        except WorkProjectLaneConflict as exc:
+            raise VerbError(exc.code, str(exc)) from exc
         if not result.get("duplicate") and self.work_lanes_changed is not None:
             await self.work_lanes_changed()
         return {"type": "assistant.operation.ok", "operation": "work_project." + operation,

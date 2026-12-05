@@ -1072,6 +1072,7 @@ class Server:
         # ONE generic dispatch table. Unknown types fall through to
         # `unsupported_in_v2` — never a per-verb error branch. Keys and reply
         # types are v1's vocabulary verbatim.
+        self.lock_free_reads: set[str] = set()
         self.handlers: dict[str, Handler] = {
             "ping": self._on_ping,
             "hello": self._on_hello,
@@ -1108,8 +1109,6 @@ class Server:
             "work.item.seats": self._on_work_item_seats,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
-            "work_projects.list": self._on_work_projects_list,
-            "work_projects.show": self._on_work_projects_show,
             "work_lanes.list": self._on_work_lanes_list,
             "work_lanes.show": self._on_work_lanes_show,
             "work_lanes.adopt_preview": self._on_work_lanes_adopt_preview,
@@ -2797,7 +2796,7 @@ class Server:
             # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
             # await_spawn can park at boot or on a read without blocking the actor's sends.
             if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
-                                                        'event.push','await_spawn'}:
+                                                        'event.push','await_spawn'} and verb not in self.lock_free_reads:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -2816,7 +2815,7 @@ class Server:
                     )
                 else:
                     reply = await handler(dispatch_msg)
-                if actor_reset is not None and verb == "await_spawn":
+                if actor_reset is not None and (verb == "await_spawn" or verb in self.lock_free_reads):
                     # The unlocked read may outlive the caller's authority.
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -5460,7 +5459,6 @@ class Server:
     async def _on_assistant_operation(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_work_lanes import (WorkLaneCloseBlocked, WorkLaneGoalUnresolved, WorkLaneMemberConflict,
                                       WorkLaneMemberInUse, WorkLanePauseRefused, WorkLaneLeadAlreadyBound)
-        from store_work_projects import WorkProjectLaneConflict
         composite = self._composite_for_message(msg)
         auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
         if composite is None or not auth.get("token_verified"):
@@ -5500,7 +5498,7 @@ class Server:
             raise VerbError(exc.code, str(exc), **exc.details) from exc
         except WorkLaneLeadAlreadyBound as exc:
             raise VerbError(exc.code, str(exc), other_lane_id=exc.other_lane_id) from exc
-        except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse, WorkProjectLaneConflict) as exc:
+        except (WorkLaneGoalUnresolved, WorkLaneMemberConflict, WorkLaneMemberInUse) as exc:
             raise VerbError(exc.code, str(exc)) from exc
         except ValueError as exc:
             raise VerbError(str(exc), str(exc)) from exc
@@ -5612,26 +5610,6 @@ class Server:
         reader = getattr(getattr(self, "watch_wake", None), "root_binding", None)
         root = reader() if callable(reader) else None
         return {"type": "work.owed.ok", "owed_dispositions": await self.store.work_owed(now=time.time(), root_binding=root)}
-
-    async def _on_work_projects_list(self, msg: dict[str, Any]) -> dict[str, Any]:
-        self._work_lanes_reader(msg)
-        limit = msg.get("limit", 200)
-        removed = msg.get("include_removed", False)
-        after = msg.get("after_created_at")
-        project_id = msg.get("after_project_id")
-        if (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200
-                or not isinstance(removed, bool) or (after is None) != (project_id is None)
-                or (after is not None and (not isinstance(after, str) or not isinstance(project_id, str)))):
-            raise VerbError("work_projects_list_invalid", "invalid list parameters")
-        return await self.store.list_work_projects(include_removed=removed, limit=limit,
-                                                    after_created_at=after, after_project_id=project_id)
-
-    async def _on_work_projects_show(self, msg: dict[str, Any]) -> dict[str, Any]:
-        self._work_lanes_reader(msg)
-        try:
-            return await self.store.show_work_project(msg.get("project_id"))
-        except ValueError as exc:
-            raise VerbError(str(exc), "project not found") from exc
 
     async def _on_work_lanes_list(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
