@@ -70,6 +70,7 @@ def test_project_reads_are_bounded_and_paged():
         assert len(second['projects']) == 1 and second['next_after_project_id'] is None
         pid = first['projects'][0]['project_id']
         def seed(conn):
+            # Synthetic maximum-size history: a real project has only one create.
             event = conn.execute('SELECT * FROM v2_work_project_events WHERE project_id=?', (pid,)).fetchone()
             lane_ids = ['wl-' + f'{i:024x}' for i in range(64)]
             payload = json.dumps({'title': '😀' * 60, 'icon': 'pentacle', 'lanes': lane_ids})
@@ -109,7 +110,7 @@ def test_titles_icons_membership_and_version_rules():
             await op(env, 'create', {'title': 'Another', 'icon': 'key', 'lanes': [lane['lane_id']]}, request='conflict-lane')
         with pytest.raises(ValueError, match='work_project_lane_not_found'):
             await op(env, 'create', {'title': 'Another', 'icon': 'key', 'lanes': ['unknown']}, request='unknown-lane')
-        for lanes in ([other['lane_id']] * 2, 'wrong', ['x'] * 65):
+        for lanes in ([other['lane_id']] * 2, 'wrong', [1], ['x'] * 65):
             with pytest.raises(ValueError, match='work_project_payload_invalid'):
                 await op(env, 'set_lanes', {'lanes': lanes}, request='bad-lanes', project=first['project_id'], version=1)
         with pytest.raises(ValueError, match='work_project_version_conflict'):
@@ -126,18 +127,30 @@ def test_titles_icons_membership_and_version_rules():
     run(body)
 
 
-def test_project_write_fault_leaves_nothing_behind():
+@__import__('pytest').mark.parametrize('operation', ['create', 'set_text', 'set_lanes', 'remove'])
+def test_project_write_fault_leaves_nothing_behind(operation):
     import pytest
     async def body(env):
+        lane = (await env.adopt(state='paused'))['lane']
+        project = None
+        if operation != 'create':
+            project = (await op(env, 'create', {'title': 'Before', 'icon': 'key', 'lanes': [lane['lane_id']]}, request='before'))['project']
+        before = await project_read(env, 'list')
+        shown_before = await project_read(env, 'show', project_id=project['project_id']) if project else None
         def fault(stage):
             raise RuntimeError(stage)
+        payload = {'create': {'title': 'Failure', 'icon': 'key'}, 'set_text': {'title': 'Changed'},
+                   'set_lanes': {'lanes': []}, 'remove': {}}[operation]
         env.store._work_project_fault = fault
         try:
             with pytest.raises(RuntimeError):
-                await op(env, 'create', {'title': 'Failure', 'icon': 'key'})
+                await op(env, operation, payload, request='fault',
+                         project=project['project_id'] if project else None, version=1 if project else None)
         finally:
             env.store._work_project_fault = None
-        assert (await project_read(env, 'list'))['projects'] == []
+        assert await project_read(env, 'list') == before
+        if project:
+            assert await project_read(env, 'show', project_id=project['project_id']) == shown_before
     run(body)
 
 
