@@ -242,6 +242,7 @@ def direct_dispatch_envelope(
     config: AssistantCompositeConfig, route: dict[str, Any], *, dispatch_id: str,
     target: str, generation: str, voice_answers: dict[str, Any] | None = None,
     batch: dict[str, Any] | None = None, strict_publication: bool | None = None,
+    tags_required: bool = False,
 ) -> dict[str, Any]:
     """Freeze the trusted root instruction with its durable route intent."""
     if strict_publication is None:
@@ -261,6 +262,9 @@ def direct_dispatch_envelope(
         f"{question_arg}--publish-kind prose --response-state final "
         "--owes <none or safely quoted label> --message <safely quoted final answer>"
     )
+    if tags_required:
+        from thread_tags import TAG_ARGUMENT
+        command += TAG_ARGUMENT
     original_json = json.dumps(original_input, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     wire_body = (
         "[canonical assistant direct dispatch — daemon authored]\n"
@@ -1274,12 +1278,14 @@ class AssistantComposite:
 
                     strict_publication = (await self.store.strict_publication_state(self.config.stream_id))["enabled"]
 
-                    def _direct_payload(open_dispatches: list[dict[str, Any]]):
+                    def _direct_payload(conn, open_dispatches: list[dict[str, Any]]):
+                        from thread_tags import REQUIRED, setting
                         batch = _dispatch_batch(open_dispatches, dispatch_id, str(route.get("input_identity") or "")) if batchable else None
                         direct_envelope = direct_dispatch_envelope(
                             self.config, route, dispatch_id=dispatch_id,
                             target=self.config.direct_primary_stream_id, generation=generation,
                             voice_answers=voice_answers, batch=batch, strict_publication=strict_publication,
+                            tags_required=setting(conn, REQUIRED) == "on",
                         )
                         return ({"schema_version": "assistant-direct/v1", "admission_mode": "direct_primary",
                                  "disposition": "conversation", "lane_id": None,
@@ -1730,7 +1736,7 @@ class AssistantComposite:
             "reply_to_message_id", "reply_to_question_id", "publish_kind", "message",
             "attachment_ids", "dashboard_link", "evidence_refs", "response_state", "reply_to_message_ids",
             "note_type", "ref", "note_reason",
-            "owes", "owes_due", "owes_spec", "owes_lane", "closes",
+            "owes", "owes_due", "owes_spec", "owes_lane", "closes", "tags",
         }
         if {str(key) for key in msg if not str(key).startswith("_")} - publish_fields:
             raise ValueError("assistant_publish_payload_invalid")
@@ -1912,6 +1918,7 @@ class AssistantComposite:
             reply_to_message_ids=reply_to_message_ids,
             owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if k in msg},
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
+            tags=msg.get("tags"), tags_present="tags" in msg,
         )
         if not stored.get("duplicate"):
             self._advance_summary(stored["event"])
@@ -1939,6 +1946,7 @@ class AssistantComposite:
             "closed_dispatch_ids": list(stored.get("closed_dispatch_ids") or []),
             "owed_id": stored.get("owed_id"),
             "closed_owed_ids": stored.get("closed_owed_ids", []),
+            "tags": stored["tags"], "tags_unresolved": stored["tags_unresolved"],
         }
 
     async def operation(self, msg: dict[str, Any], *, actor_stream_id: str | None,

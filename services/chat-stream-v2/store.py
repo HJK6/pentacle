@@ -2413,6 +2413,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN objective TEXT")
             import assistant_owed
             assistant_owed.initialize(conn)
+            import thread_tags
+            thread_tags.initialize(conn)
             import assistant_priorities
             assistant_priorities.initialize(conn)
             import coordination_holds
@@ -2664,10 +2666,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             time.monotonic() - submitted, running)
             raise FeatureReadTimeout(f"feature read passed its {deadline_s} s deadline") from None
 
-    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None) -> Any:
-        """Run a materialized history callback with an optional monotonic deadline at dequeue."""
-        if host_transfer.actor_context.get() is not None:
-            return await self.submit(fn)
+    async def read_history(self, fn: Callable[[HistoryConnection], Any], *, deadline: float | None = None,
+                           fenced: bool = False) -> Any:
+        """Read a history snapshot with an optional actor fence and dequeue deadline."""
+        actor = host_transfer.actor_context.get()
+        if actor is not None:
+            if not fenced:
+                return await self.submit(fn)
+            operation = fn
+
+            @wraps(operation)
+            def fn(conn):
+                host_transfer.require_active(conn, *actor)
+                return operation(conn)
         if self._history_binding is None:
             task = asyncio.current_task()
             cancellations = task.cancelling() if task is not None else 0
@@ -2681,7 +2692,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return _materialize_history_result(fn(conn))
 
             return await self.submit(checked)
-        return await self._read(self._history, fn, deadline=deadline)
+        return await self._read(self._history, fn, deadline=deadline, fenced=fenced)
 
     async def _read(self, reader, fn, *, deadline, fenced=False):
         if not self._shareable or not fenced and host_transfer.actor_context.get() is not None:
@@ -3202,6 +3213,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                    f"{args}--publish-kind status --response-state acknowledged --message 'I received your message.'")
             final = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id)} "
                      f"{args}--publish-kind prose --response-state final --owes '<none or label>' --message '<final answer>'")
+            from thread_tags import REQUIRED, TAG_ARGUMENT, setting
+            if setting(conn, REQUIRED) == "on":
+                final += TAG_ARGUMENT
             body = (f"No reply was published for dispatch {dispatch_id}.\n"
                     f"Message: {str(route['body'] or '')[:80]}\nAcknowledgment: {ack}\nFinal: {final}")
             _insert_outbound_notice_conn(conn, notice_id=notice_id, kind="dispatch_no_reply",
