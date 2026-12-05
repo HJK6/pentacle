@@ -81,6 +81,7 @@ from store_qa import QaStoreMixin, SpecInputsUnavailable, spec_binding_source
 from store_exchange import ExchangeStoreMixin
 
 from store_work_lanes import _WorkLanesStoreMixin, ensure_work_lane_schema
+from store_work_projects import WorkProjectsStoreMixin
 from store_work_index import WorkIndexStoreMixin
 from store_work_lane_episodes import WorkLaneEpisodesStoreMixin
 from store_screen_lease import SCREEN_LEASE_DDL, ScreenLeaseStoreMixin, release_holder_conn
@@ -1897,7 +1898,7 @@ class _StoreReader:
         self.active = False  # else the running callable's name
 
 
-class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStoreMixin, WorkLaneEpisodesStoreMixin, VoiceOperationsStoreMixin, WorkIndexStoreMixin, store_attachments.AttachmentStoreMixin, _WorkLanesStoreMixin, _ExternalWorkStoreMixin, QaStoreMixin, store_usage.UsageStoreMixin, ExchangeStoreMixin, AssistantBindingStoreMixin, _RoutingStoreMixin, _SpecPersistenceMixin, _WatchWakeStoreMixin, VoiceAnswersStoreMixin):
+class Store(WorkProjectsStoreMixin, store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStoreMixin, WorkLaneEpisodesStoreMixin, VoiceOperationsStoreMixin, WorkIndexStoreMixin, store_attachments.AttachmentStoreMixin, _WorkLanesStoreMixin, _ExternalWorkStoreMixin, QaStoreMixin, store_usage.UsageStoreMixin, ExchangeStoreMixin, AssistantBindingStoreMixin, _RoutingStoreMixin, _SpecPersistenceMixin, _WatchWakeStoreMixin, VoiceAnswersStoreMixin):
     """Worker-owned SQLite connections; async callers use await."""
 
     def __init__(self, path: str = ":memory:", *, max_pending: int = 10_000,

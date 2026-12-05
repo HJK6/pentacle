@@ -75,7 +75,7 @@ def _lane_line(lane: dict[str, Any]) -> str:
     lead = (lane.get("lead") or {}).get("stream_id") or "-"
     chat = lane.get("visible_chat") or {}
     return (f"{lane.get('lane_id')}  v{lane.get('version')}  [{word}]  {lane.get('owner_kind')}  "
-            f"{lane.get('title')}\n    lead {lead}  chat {chat.get('stream_id')} ({chat.get('available')})")
+            f"{lane.get('title')}{"  project " + lane['project_id'] if lane.get('project_id') else ""}\n    lead {lead}  chat {chat.get('stream_id')} ({chat.get('available')})")
 
 
 def _print_members(members):

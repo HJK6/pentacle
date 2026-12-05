@@ -809,3 +809,17 @@ def test_conditional_show_ignores_scan_clock(tmp_path):
                      (("unchanged_delta", delta), ("two_changed_delta", changed))}
             (Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"]) / "b14-sizes.json").write_text(json.dumps(sizes) + "\n")
     run(body)
+
+
+def test_projects_v1_fixture_projection():
+    fixture = json.loads(FIXTURE.read_text())
+    rows, presence = _stored_rows(fixture)
+    contract = fixture['projects_v1']
+    for row in rows:
+        row['_projects'] = contract['projects']
+        if row['lane_id'] in contract['lane_projects']:
+            row['project_id'] = contract['lane_projects'][row['lane_id']]
+    frame = build_frame(rows, presence, now_iso=fixture['inventory_frame']['generated_at'])
+    assert frame['projects'] == contract['projects']
+    assert {lane['lane_id']: lane['project_id'] for lane in frame['lanes'] if lane.get('project_id')} == contract['lane_projects']
+    assert not next(lane for lane in frame['lanes'] if lane['lane_id'] == contract['ungrouped_lane_id']).get('project_id')

@@ -317,6 +317,12 @@ def test_maximum_goal_envelope_and_correlated_full_frame_budgets():
                 prior = {key: value for key, value in member.items()
                          if key not in {'worked', 'lead_seat', 'status_line', 'next_line', 'goal_id'}}
                 assert compact_size(member) - compact_size(prior) <= 800
+        frame['projects'] = []
+        for i, lane in enumerate(frame['lanes']):
+            project_id = 'wp-' + f'{i:024x}'
+            lane['project_id'] = project_id
+            frame['projects'].append({'project_id': project_id, 'title': '😀' * 60,
+                                      'icon': 'briefcase', 'version': 1, 'lanes': [lane['lane_id']]})
         assert len(_encode_frame(frame).encode()) <= limit
 
 

@@ -249,6 +249,10 @@ See [network access](REMOTE_AUTH.md) for trust boundaries.
 3. If the daemon advertises `snapshot.capabilities.work_lanes_v1: true`,
    offer `capabilities: {"work_lanes_v1":true}` in hello to receive
    `snapshot.work_lanes` and subsequent `work_lanes.inventory` pushes.
+
+   The `work_lanes.inventory` frame includes `projects` for projects with
+   lanes in that frame, listing only in-frame lane ids in stored order. Member
+   lanes carry `project_id`; ungrouped lanes omit it.
    Read-only RPC example: send
    `{"type":"work_lanes.list","request_id":"lanes-1","limit":20}`;
    read `work_lanes.list.ok.lanes`, keyed by `lane_id`. Lanes require the

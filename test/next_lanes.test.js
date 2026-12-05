@@ -893,3 +893,16 @@ test('item rows display their stage and the In progress section requires a lead'
   assert.match(row('led-item').textContent, /In progress/);
   control.destroy(); dom.window.close();
 });
+
+test('an inventory carrying projects renders as before', () => {
+  const plain = structuredClone(liveLaneFixture.inventory);
+  const withProjects = structuredClone(plain);
+  const first = withProjects.lanes[0];
+  first.project_id = 'wp-project';
+  withProjects.projects = [{project_id: 'wp-project', title: 'Project', icon: 'pentacle', version: 1, lanes: [first.lane_id]}];
+  const firstDom = makeDom(), secondDom = makeDom();
+  const firstControl = mountLanesCard(firstDom.root, { getState: () => ({ inventory: plain }), reads: readController() });
+  const secondControl = mountLanesCard(secondDom.root, { getState: () => ({ inventory: withProjects }), reads: readController() });
+  assert.equal(secondDom.root.innerHTML, firstDom.root.innerHTML);
+  firstControl.destroy(); secondControl.destroy();
+});

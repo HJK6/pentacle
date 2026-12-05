@@ -281,6 +281,7 @@ def project_lane(lane: dict[str, Any], presence: dict[str, Any] | None, now_iso:
         **({"activity": activity} if state != "done" and not lane.get("parked_at") else {}),
         **({"external": external_summary} if external_summary else {}),
         "lane_id": lane["lane_id"], "title": lane.get("title"), "summary": lane.get("summary") or "",
+        **({"project_id": lane["project_id"]} if lane.get("project_id") else {}),
         "icon": resolve_icon(lane.get("icon"), lane.get("title")),
         "hue": resolve_hue(lane.get("hue")),
         "state": state, "state_reason": reason, "blocker": lane.get("blocker"),
@@ -440,7 +441,14 @@ def build_frame(rows: list[dict[str, Any]], presence_by_stream: dict[str, dict[s
     counts = {"open": len(lanes), "active": 0, "paused": 0, "blocked": 0}
     for lane in lanes:
         counts[lane["state"]] += 1
-    return {"type": "work_lanes.inventory", "lanes": lanes[:cap], "counts": counts,
+    frame_lanes = lanes[:cap]
+    included = {lane["lane_id"] for lane in frame_lanes}
+    projects = []
+    for project in (rows[0].get("_projects", []) if rows else []):
+        selected = [lane_id for lane_id in project["lanes"] if lane_id in included]
+        if selected:
+            projects.append({key: project[key] for key in ("project_id", "title", "icon", "version")} | {"lanes": selected})
+    return {"type": "work_lanes.inventory", "lanes": frame_lanes, "projects": projects, "counts": counts,
             "truncated": len(lanes) > cap, "generated_at": now_iso or _iso_now(),
             "work_index": work_index or {"available": False, "root_configured": False,
                                          "snapshot_at": None, "last_sweep_at": None, "error": "work_index_unavailable"}}
