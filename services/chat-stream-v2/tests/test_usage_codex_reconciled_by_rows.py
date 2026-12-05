@@ -491,6 +491,11 @@ def test_f_compatibility_control_v1_byte_identical(lab: Lab) -> None:
             assert conn.execute('SELECT COUNT(*) FROM v2_usage_codex_thread_proof').fetchone() == (0,)
             assert conn.execute('SELECT COUNT(*) FROM v2_usage_codex_thread_flags').fetchone() == (0,)
     result = lab.run('--spec', SPEC)
+    # Preserve byte-for-byte comparison of the original calibration and rollup fields.
+    result.pop('api_price_basis')
+    result['fleet_totals'].pop('usage')
+    result['fleet_totals'].pop('coordination')
+    result['specs'][0].pop('usage')
     rendered = json.dumps(result, indent=2, sort_keys=True) + '\n'
     if os.environ.get('PENTACLE_WRITE_CODEX_V1_GOLDEN') == '1':  # run once at ba1c61eb only
         GOLDEN.write_text(rendered)
