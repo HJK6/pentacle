@@ -162,11 +162,17 @@ def test_project_writes_never_touch_lane_rows():
     run(body)
 
 
-def test_text_that_cannot_be_encoded_fails_and_writes_nothing():
+def test_text_that_cannot_be_encoded_fails_and_writes_nothing(monkeypatch):
     import pytest
+    import store_assistant_binding
     async def body(env):
+        original = store_assistant_binding._binding_conn
+        def should_not_read(*args, **kwargs):
+            raise AssertionError('actor lookup reached before digest')
+        monkeypatch.setattr(store_assistant_binding, '_binding_conn', should_not_read)
         with pytest.raises(UnicodeEncodeError):
             await op(env, 'create', {'title': '\ud800', 'icon': 'key'})
+        monkeypatch.setattr(store_assistant_binding, '_binding_conn', original)
         assert (await env.store.list_work_projects())['projects'] == []
         created = await op(env, 'create', {'title': '😀' * 60, 'icon': 'key'}, request='astral')
         assert created['project']['title'] == '😀' * 60
