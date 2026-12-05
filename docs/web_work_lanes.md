@@ -4,6 +4,9 @@ The web renderer shows the daemon's first-class work lanes. The daemon owns lane
 
 ## Lane organization
 
+A project optionally groups the lanes of one product family. The front desk
+maintains its title, palette icon and ordered lanes with `agent-orch work-project`.
+
 Keep one lane per product area. A product area is a durable user-facing capability that groups related work, such as lanes UI or dashboards; a new seat, spec, ask, release or presentation variant does not by itself define a new area. Create a lane only for a new product area, after checking the existing lanes.
 
 For work in an existing area, add the spec as a member of that area's lane, or track the seat under the area lane when there is no spec to add. Apply this rule at lane creation and adoption.

@@ -989,6 +989,102 @@
     "not_applicable": "local estimator"
   },
   {
+    "command": "work-project list",
+    "argv": [
+      "work-project",
+      "list",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_project_cli.run",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-project show",
+    "argv": [
+      "work-project",
+      "show",
+      "wp-fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_project_cli.run",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-project create",
+    "argv": [
+      "work-project",
+      "create",
+      "--title",
+      "Product",
+      "--icon",
+      "key",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_project_cli.run",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-project set-text",
+    "argv": [
+      "work-project",
+      "set-text",
+      "wp-fixture",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--title",
+      "Product",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_project_cli.run",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-project set-lanes",
+    "argv": [
+      "work-project",
+      "set-lanes",
+      "wp-fixture",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_project_cli.run",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "work-project remove",
+    "argv": [
+      "work-project",
+      "remove",
+      "wp-fixture",
+      "--expected-version",
+      "1",
+      "--request-id",
+      "fixture",
+      "--composite-stream-id",
+      "fixture:composite"
+    ],
+    "handler": "agent_orch.work_project_cli.run",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "work-lane list",
     "argv": [
       "work-lane",

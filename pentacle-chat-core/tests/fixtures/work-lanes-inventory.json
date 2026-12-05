@@ -1219,7 +1219,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -1517,7 +1518,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -1695,7 +1697,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -1857,7 +1860,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -2019,7 +2023,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -2181,7 +2186,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -2288,7 +2294,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -2466,7 +2473,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": "work_root_unavailable"
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -2700,7 +2708,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -2934,7 +2943,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -3196,7 +3206,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     },
     {
@@ -3484,7 +3495,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       },
       "sources": [
         {
@@ -3750,7 +3762,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       },
       "sources": [
         {
@@ -4105,7 +4118,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       },
       "sources": [
         {
@@ -4328,7 +4342,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       },
       "sources": [
         {
@@ -4719,7 +4734,8 @@
           "snapshot_at": "2026-01-02T00:00:00.000Z",
           "last_sweep_at": "2026-01-02T00:00:00.000Z",
           "error": null
-        }
+        },
+        "projects": []
       }
     }
   ],
@@ -4913,7 +4929,8 @@
         "snapshot_at": null,
         "last_sweep_at": null,
         "error": "work_index_unavailable"
-      }
+      },
+      "projects": []
     },
     "show_projection": {
       "lane_id": "wl-detail",
@@ -5310,7 +5327,8 @@
         "snapshot_at": null,
         "last_sweep_at": null,
         "error": "work_index_unavailable"
-      }
+      },
+      "projects": []
     },
     "show_projection": {
       "lane_id": "wl-detail",
@@ -5582,7 +5600,8 @@
         "snapshot_at": null,
         "last_sweep_at": null,
         "error": "work_index_unavailable"
-      }
+      },
+      "projects": []
     }
   },
   "goal_road_v1": {
@@ -6080,7 +6099,8 @@
         "snapshot_at": null,
         "last_sweep_at": null,
         "error": "work_index_unavailable"
-      }
+      },
+      "projects": []
     },
     "show_projection": {
       "lane_id": "wl-detail",
@@ -6691,5 +6711,34 @@
       },
       "activity": null
     }
+  },
+  "projects_v1": {
+    "projects": [
+      {
+        "project_id": "wp-000000000000000000000001",
+        "title": "Product",
+        "icon": "pentacle",
+        "version": 1,
+        "lanes": [
+          "wl-paused-0004",
+          "wl-blocked-0001"
+        ]
+      },
+      {
+        "project_id": "wp-000000000000000000000002",
+        "title": "Other",
+        "icon": "shield",
+        "version": 1,
+        "lanes": [
+          "wl-active-0002"
+        ]
+      }
+    ],
+    "lane_projects": {
+      "wl-blocked-0001": "wp-000000000000000000000001",
+      "wl-paused-0004": "wp-000000000000000000000001",
+      "wl-active-0002": "wp-000000000000000000000002"
+    },
+    "ungrouped_lane_id": "wl-paused-0003"
   }
 }

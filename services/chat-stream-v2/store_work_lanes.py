@@ -382,6 +382,8 @@ def ensure_work_lane_schema(conn: sqlite3.Connection) -> None:
         if column not in present:
             conn.execute(f"ALTER TABLE v2_assistant_composite_lanes ADD COLUMN {column} {ddl}")
     upgrade_events(conn, WORK_LANE_EVENTS_DDL)
+    from store_work_projects import ensure_work_project_schema
+    ensure_work_project_schema(conn)
     ensure_work_index_schema(conn)
     ensure_latest_report_schema(conn)
     ensure_work_lane_episodes_schema(conn)
@@ -800,8 +802,17 @@ class _WorkLanesStoreMixin:
         self, *, stream_id: str, request_id: str, operation: str, lane_id: str | None,
         expected_lane_version: int | None, payload: dict[str, Any], actor_stream_id: str,
         actor_generation: str, binding_name: str, env_binding: dict[str, str] | None,
-        resolved_append: str | None = None,
+        resolved_append: str | None = None, project: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if project is not None:
+            from store_work_projects import WorkProjects
+            apply = WorkProjects.transaction(
+                stream_id=stream_id, request_id=request_id, operation=operation, payload=payload,
+                actor_stream_id=actor_stream_id, actor_generation=actor_generation,
+                binding_name=binding_name, env_binding=env_binding,
+                fault=getattr(self, "_work_project_fault", None), **project)
+            async with self.session_graph_lock:
+                return await self.submit(apply)
         if operation not in PRODUCT_OPERATIONS or not request_id or not isinstance(payload, dict):
             raise ValueError("work_lane_operation_invalid")
         if operation != "adopt" and (not lane_id or isinstance(expected_lane_version, bool)
@@ -875,6 +886,11 @@ class _WorkLanesStoreMixin:
             row = next(iter(work_lane_rows_conn(conn, include_done=True, lane_id=lane_id,
                        external_config=getattr(self, "external_work_config", None), ids_snapshot=snapshot,
                        attendance_inputs=True)), None)
+            from store_work_projects import project_rows_conn
+            for project in project_rows_conn(conn):
+                if row is not None and lane_id in project["lanes"]:
+                    row["project_id"] = project["project_id"]
+                    break
             internal_members = row["_members"] if row is not None else members_conn(conn, lane, snapshot)
             # Public Store members retain the observation contract. Projection
             # keeps its private last-good/freshness inputs in _projection_row.
@@ -933,6 +949,13 @@ class _WorkLanesStoreMixin:
             with hue_transaction(conn, begin="BEGIN"):
                 rows = work_lane_rows_conn(conn, include_done=include_done, attendance_inputs=True,
                                            external_config=getattr(self, "external_work_config", None))
+                from store_work_projects import project_rows_conn
+                projects = project_rows_conn(conn)
+                mapping = {lane_id: p["project_id"] for p in projects for lane_id in p["lanes"]}
+                for row in rows:
+                    if row["lane_id"] in mapping:
+                        row["project_id"] = mapping[row["lane_id"]]
+                    row["_projects"] = projects
                 return rows, index_status_conn(conn)
         return await (self.read if read else self.submit)(_op)
 

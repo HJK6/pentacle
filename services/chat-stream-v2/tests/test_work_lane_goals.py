@@ -284,6 +284,8 @@ def test_shared_goals_fixture_matches_inventory_and_show(cell_name):
 
 
 def test_maximum_goal_envelope_and_correlated_full_frame_budgets():
+    from test_work_projects import test_stored_projects_and_empty_rows_fit_actual_frame_budgets
+    test_stored_projects_and_empty_rows_fit_actual_frame_budgets()
     from server import _encode_frame
     from test_work_lane_spec_fields import _budget_frame
     maximum = {'goal_id': 'g_' + 'f' * 24, 'title': wire_title(('😀\\\"\n' * 100)),
@@ -317,6 +319,12 @@ def test_maximum_goal_envelope_and_correlated_full_frame_budgets():
                 prior = {key: value for key, value in member.items()
                          if key not in {'worked', 'lead_seat', 'status_line', 'next_line', 'goal_id'}}
                 assert compact_size(member) - compact_size(prior) <= 800
+        frame['projects'] = []
+        for i, lane in enumerate(frame['lanes']):
+            project_id = 'wp-' + f'{i:024x}'
+            lane['project_id'] = project_id
+            frame['projects'].append({'project_id': project_id, 'title': '😀' * 60,
+                                      'icon': 'briefcase', 'version': 1, 'lanes': [lane['lane_id']]})
         assert len(_encode_frame(frame).encode()) <= limit
 
 

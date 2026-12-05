@@ -119,7 +119,7 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
 def test_command_local_catches_do_not_swallow_service_error():
     # Audit every package catch, including command modules imported by the CLI.
     # Reader's intentionally isolated JSON translator is the sole exception.
-    for module in ("cli", "work_lane_cli", "screen_cli", "external_work_cli"):
+    for module in ("cli", "work_lane_cli", "work_project_cli", "screen_cli", "external_work_cli"):
         tree = ast.parse((Path(cli.__file__).parent / (module + ".py")).read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Try):

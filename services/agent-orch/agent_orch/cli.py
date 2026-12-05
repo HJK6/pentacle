@@ -18,7 +18,7 @@ from typing import Callable
 
 from .send_boundary import ServiceCredentialUnavailable, SeatCredentialUnavailable, resolve_outbound_identity, seat_credential_source_present, defer_stream_token
 from .config import load_config
-from . import screen_cli, external_work_cli, prompt_protocol, triage, work_lane_cli
+from . import screen_cli, external_work_cli, prompt_protocol, triage, work_lane_cli, work_project_cli
 from . import role_baseline, schema
 from .stream_id import discover_leader_stream_id_short, env_stream_id
 from .wsclient import (
@@ -6591,6 +6591,7 @@ def build_parser() -> argparse.ArgumentParser:
     nexus_route.add_argument("--timeout", type=float, default=30.0)
     nexus_route.set_defaults(func=nexus)
 
+    work_project_cli.add_parser(subparsers)
     work_lane_cli.add_parser(subparsers)
     work_lane_cli.add_work_parser(subparsers)
     screen_cli.add_parser(subparsers)

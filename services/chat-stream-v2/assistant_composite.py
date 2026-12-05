@@ -1950,9 +1950,13 @@ class AssistantComposite:
             "type", "request_id", "composite_stream_id", "dispatch_id", "operation", "lane_id",
             "expected_lane_version", "payload", "evidence_refs", "reply_to_message_id",
         }
+        if msg.get("operation") in {"work_project.set_text", "work_project.set_lanes", "work_project.remove"}:
+            operation_fields |= {"project_id", "expected_project_version"}
         if {str(key) for key in msg if not str(key).startswith("_")} - operation_fields:
             raise ValueError("assistant_operation_payload_invalid")
         operation = str(msg.get("operation") or "")
+        if operation.startswith("work_project."):
+            return await self._work_project_operation(msg, actor_stream_id, actor_generation)
         if operation.startswith("work_lane."):
             return await self._work_lane_operation(msg, actor_stream_id, actor_generation, resolved_append)
         operation_id = _optional_id(msg.get("request_id"))
@@ -2144,6 +2148,30 @@ class AssistantComposite:
             self._wake_worker()
         await self.refresh_activity()
         return {"type": "assistant.operation.ok", **result}
+
+    async def _work_project_operation(self, msg: dict[str, Any], actor_stream_id: str | None,
+                                      actor_generation: str) -> dict[str, Any]:
+        operation = str(msg.get("operation") or "")[len("work_project."):]
+        if (_optional_id(msg.get("composite_stream_id")) != self.config.stream_id
+                or msg.get("dispatch_id") not in (None, "", "none")
+                or msg.get("reply_to_message_id") is not None or msg.get("evidence_refs")):
+            raise ValueError("assistant_operation_required_fields")
+        from sessions import VerbError
+        from store_work_projects import WorkProjectLaneConflict
+        try:
+            result = await self.store.apply_work_lane_operation(
+                stream_id=self.config.stream_id, request_id=msg.get("request_id"), operation=operation,
+                lane_id=None, expected_lane_version=None,
+                payload=msg.get("payload"), actor_stream_id=str(actor_stream_id or ""),
+                actor_generation=actor_generation, binding_name=self.config.name, env_binding=self._env_binding(),
+                project={"project_id": msg.get("project_id"),
+                         "expected_project_version": msg.get("expected_project_version")})
+        except WorkProjectLaneConflict as exc:
+            raise VerbError(exc.code, str(exc)) from exc
+        if not result.get("duplicate") and self.work_lanes_changed is not None:
+            await self.work_lanes_changed()
+        return {"type": "assistant.operation.ok", "operation": "work_project." + operation,
+                "request_id": msg.get("request_id"), **result}
 
     async def _work_lane_operation(self, msg: dict[str, Any], actor_stream_id: str | None,
                                    actor_generation: str, resolved_append: str | None) -> dict[str, Any]:

@@ -594,6 +594,10 @@ def assemble_server(**kwargs) -> Server:
     server.handlers.update(server.watch_wake.wire_handlers())
     # Operator-only adapter to the Cosmo household store (Pentacle Personal).
     server.handlers.update(Household().wire_handlers())
+    from store_work_projects import WorkProjects
+    server.work_projects = WorkProjects(server, server._work_lanes_reader)
+    server.handlers.update(server.work_projects.wire_handlers())
+    server.lock_free_reads.update({"work_projects.list", "work_projects.show"})
     _attach_server_reactions(server)
     return server
 

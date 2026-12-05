@@ -1072,6 +1072,7 @@ class Server:
         # ONE generic dispatch table. Unknown types fall through to
         # `unsupported_in_v2` — never a per-verb error branch. Keys and reply
         # types are v1's vocabulary verbatim.
+        self.lock_free_reads: set[str] = set()
         self.handlers: dict[str, Handler] = {
             "ping": self._on_ping,
             "hello": self._on_hello,
@@ -2795,7 +2796,7 @@ class Server:
             # event.push takes no seat lock: it is a satellite verb, and its mirror reads run on the feature reader.
             # await_spawn can park at boot or on a read without blocking the actor's sends.
             if actor_reset is not None and verb not in {'spawn','await_report','notification.await','request_stream_events',
-                                                        'event.push','await_spawn'}:
+                                                        'event.push','await_spawn'} and verb not in self.lock_free_reads:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):
@@ -2814,7 +2815,7 @@ class Server:
                     )
                 else:
                     reply = await handler(dispatch_msg)
-                if actor_reset is not None and verb == "await_spawn":
+                if actor_reset is not None and (verb == "await_spawn" or verb in self.lock_free_reads):
                     # The unlocked read may outlive the caller's authority.
                     await self.store.require_current_actor(*actor)
                     if self._rejected_rpc(websocket, verb):

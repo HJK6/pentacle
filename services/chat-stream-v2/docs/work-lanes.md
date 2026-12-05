@@ -989,3 +989,33 @@ remains. Close or detach the other seats and retry the same request. The moving
 lead then closes, or detaches from the item if it has continuing work. An
 unavailable check is recorded in the receipt and the hourly notices cover any
 remaining seats.
+
+## Projects
+
+Projects are optional, versioned records owned by an assistant. Each has a stable
+`project_id`, a title, a required lane-palette icon and an ordered list of up to
+64 first-class lanes. A lane belongs to at most one non-removed project. Removed
+projects retain their row and event history; their lanes become available again.
+Project writes do not alter lane rows or events. The two project tables are the
+source of truth; each lane snapshot and show read derives its project references
+and the frame from them, so no derived store needs a rebuild.
+
+The front desk sends `work_project.create`, `work_project.set_text`,
+`work_project.set_lanes` and `work_project.remove` through `assistant.operation`.
+Existing-project writes carry `project_id` and `expected_project_version`;
+all writes carry a request id. A matching replay returns the original event and
+current row. A conflicting reuse is `work_project_idempotency_conflict`.
+Other refusals include `work_project_operation_invalid`,
+`work_project_actor_unverified`, `work_project_not_found`,
+`work_project_version_conflict`, `work_project_payload_invalid`,
+`work_project_title_invalid`, `work_project_title_conflict`,
+`work_project_icon_invalid`, `work_project_lane_not_found` and
+`work_project_lane_conflict` (the message identifies the other project).
+
+`work_projects.list` pages full records by creation time and id, including
+removed rows when requested. `work_projects.show` returns the full row and the
+newest 100 events with a total count. The encoded project row and events stay
+below the daemon reply ceiling; the echoed read request id is outside that claim.
+The inventory frame carries `projects` for projects with lanes in that frame,
+with only in-frame lane ids in stored order; each member lane carries
+`project_id`. Empty and entirely off-frame projects remain available in list.

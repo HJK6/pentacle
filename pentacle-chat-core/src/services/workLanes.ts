@@ -188,6 +188,7 @@ export type WorkLane = {
     summary_line?: string | null; recent?: WorkLaneProgressEntry[]; parked?: { at: string; reason: string };
   };
   lane_id: string;
+  project_id?: string;
   goals?: WorkLaneGoal[];
   goals_total?: number;
   /** Complete named-goal classes in daemon goal order, or null for absent/invalid input. */
@@ -225,7 +226,10 @@ export type WorkLane = {
 
 export type WorkLanesCounts = { open: number; active: number; paused: number; blocked: number };
 
+export type WorkProject = { project_id: string; title: string; icon: LaneIconKey; version: number | null; lanes: string[] };
+
 export type WorkLanesInventory = {
+  projects: WorkProject[];
   lanes: WorkLane[];
   counts: WorkLanesCounts;
   truncated: boolean;
@@ -258,7 +262,7 @@ const nonEmpty = (value: unknown): string | null => (typeof value === 'string' &
 const finite = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null);
 
 export function emptyWorkLanesInventory(): WorkLanesInventory {
-  return { lanes: [], counts: { open: 0, active: 0, paused: 0, blocked: 0 }, truncated: false, generated_at: null, work_index: null };
+  return { projects: [], lanes: [], counts: { open: 0, active: 0, paused: 0, blocked: 0 }, truncated: false, generated_at: null, work_index: null };
 }
 
 function normalizeLead(raw: unknown): WorkLaneLead | null {
@@ -540,6 +544,7 @@ function normalizeLane(raw: unknown): WorkLane | null {
   const counts = Array.isArray(raw.goal_counts) && raw.goal_counts.length === 4 ? raw.goal_counts.map(count) : null;
   return {
     lane_id: laneId,
+    ...(nonEmpty(raw.project_id) ? { project_id: nonEmpty(raw.project_id)! } : {}),
     ...(normalizeExternal(raw.external) ? { external: normalizeExternal(raw.external)! } : {}),
     ...('activity' in raw ? { activity: str(raw.activity) } : {}),
     ...(isRec(raw.visibility_counts) ? { visibility_counts: raw.visibility_counts } : {}),
@@ -597,7 +602,17 @@ export function normalizeWorkLanesInventory(frame: unknown): WorkLanesInventory 
     blocked: finite(rawCounts?.blocked) ?? tally('blocked'),
     open: finite(rawCounts?.open) ?? lanes.length,
   };
-  return { lanes, counts, truncated: frame.truncated === true, generated_at: str(frame.generated_at), work_index: normalizeWorkIndex(frame.work_index) };
+  const seen = new Set<string>();
+  const projects: WorkProject[] = [];
+  for (const raw of Array.isArray(frame.projects) ? frame.projects : []) {
+    if (!isRec(raw)) continue;
+    const id = nonEmpty(raw.project_id), title = nonEmpty(raw.title);
+    if (!id || !title || seen.has(id) || typeof raw.icon !== 'string' || !LANE_ICON_KEYS.includes(raw.icon as LaneIconKey)) continue;
+    seen.add(id);
+    projects.push({ project_id: id, title, icon: raw.icon as LaneIconKey, version: finite(raw.version),
+      lanes: Array.isArray(raw.lanes) ? raw.lanes.filter((id): id is string => typeof id === 'string') : [] });
+  }
+  return { projects, lanes, counts, truncated: frame.truncated === true, generated_at: str(frame.generated_at), work_index: normalizeWorkIndex(frame.work_index) };
 }
 
 /**
@@ -669,4 +684,29 @@ export function laneUpdateFromEvent(event: { publish_kind?: unknown; raw?: unkno
     title: str(update.title),
     ts: str(update.ts),
   };
+}
+
+/** Group only mutually confirmed references; preserve every lane exactly once. */
+export function workLaneProjectGroups(inventory: WorkLanesInventory): { project: WorkProject | null; lanes: WorkLane[] }[] {
+  const projects = new Map(inventory.projects.map((project) => [project.project_id, project]));
+  const lanes = new Map<string, WorkLane[]>();
+  for (const lane of inventory.lanes) lanes.set(lane.lane_id, [...(lanes.get(lane.lane_id) ?? []), lane]);
+  const emitted = new Set<string>();
+  const groups: { project: WorkProject | null; lanes: WorkLane[] }[] = [];
+  for (const lane of inventory.lanes) {
+    const project = lane.project_id ? projects.get(lane.project_id) : undefined;
+    if (!project || !project.lanes.includes(lane.lane_id)) {
+      groups.push({ project: null, lanes: [lane] });
+    } else if (!emitted.has(project.project_id)) {
+      emitted.add(project.project_id);
+      const used = new Set<string>();
+      const members = project.lanes.flatMap((id) => {
+        if (used.has(id)) return [];
+        used.add(id);
+        return (lanes.get(id) ?? []).filter((member) => member.project_id === project.project_id);
+      });
+      groups.push({ project, lanes: members });
+    }
+  }
+  return groups;
 }

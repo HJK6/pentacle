@@ -437,3 +437,9 @@ def test_set_text_icon_usage_and_daemon_refusal(monkeypatch, capsys):
     assert error.value.code == 2 and sent == []
     assert _run(base + ['--icon', 'unknown']) == 1
     assert 'work_lane_icon_invalid' in capsys.readouterr().out
+
+
+def test_lane_line_shows_project_id():
+    line = work_lane_cli._lane_line({'lane_id': 'wl-one', 'version': 1, 'state': 'paused',
+                                     'title': 'Lane', 'project_id': 'wp-one'})
+    assert 'project wp-one' in line
