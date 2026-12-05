@@ -14,14 +14,14 @@ from websockets.asyncio.client import connect
 SERVICE=Path(__file__).resolve().parents[2]
 REPO=SERVICE.parents[1]
 
-async def operator_send(port,credential,key):
+async def operator_send(port,credential,key,stream='fixture-host:assistant'):
     credential=operator_auth.decode_envelope(credential)
     async with connect(f'ws://127.0.0.1:{port}') as ws:
         welcome=json.loads(await ws.recv())
         proof=operator_auth.make_proof(credential['proof_key'],welcome['auth']['operator']['nonce'],credential['credential_id'],credential['client_kind'])
         await ws.send(json.dumps({'type':'hello','client':credential['client_kind'],'auth_v2':{'scheme':operator_auth.AUTH_SCHEME,'credential_id':credential['credential_id'],'proof':proof},'subscribe':{'mode':'rpc','snapshot':False}}))
         assert json.loads(await ws.recv())['type']=='ready'
-        await ws.send(json.dumps({'type':'send','request_id':key,'msg_id':key,'stream_id':'fixture-host:assistant','text':'Please return a result'}))
+        await ws.send(json.dumps({'type':'send','request_id':key,'msg_id':key,'stream_id':stream,'text':'Please return a result'}))
         while True:
             row=json.loads(await asyncio.wait_for(ws.recv(),5))
             if row.get('request_id')==key:return row

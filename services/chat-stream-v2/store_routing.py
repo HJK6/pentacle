@@ -471,6 +471,11 @@ def _closed_dispatch_ids_conn(conn: sqlite3.Connection, event_id: int, publicati
         "WHERE merged_into_event_id=? AND publication_key<>? ORDER BY rowid", (event_id, publication_key))]
 
 
+def _direct_acknowledgment(direct_dispatch, kind, payload, key, dispatch):
+    return (direct_dispatch and kind == "status" and payload.get("response_state") == "acknowledged"
+            and key == "publish:" + dispatch + ":ack")
+
+
 def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication_key, dispatch_id, reply_to_message_id,
                              reply_to_question_id, publish_kind, attachment_ids, evidence_refs,
                              canonical_payload, event, actor_stream_id=None, actor_generation=None,
@@ -564,9 +569,8 @@ def _record_publication_conn(conn: sqlite3.Connection, *, stream_id, publication
             raise ValueError("assistant_publish_question_unverified")
         # A direct-primary first-visible acknowledgment has no lane operation to
         # correlate; its exact immutable key is its one-per-dispatch identity.
-        direct_ack = (direct_single_final and publish_kind == "status"
-                      and canonical_payload.get("response_state") == "acknowledged"
-                      and publication_key == "publish:" + dispatch_id + ":ack")
+        direct_ack = _direct_acknowledgment(
+            direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id)
         if publish_kind != "prose" and not direct_ack:
             correlated = False
             for ref in evidence_refs:
@@ -1843,6 +1847,9 @@ class _RoutingStoreMixin:
         reply_to_message_ids: list[str] | None = None,
         owed_flags: dict | None = None,
         owed_authorize=None,
+        thread_tags_enabled: bool = False,
+        tags=None,
+        tags_present: bool = False,
     ) -> dict[str, Any]:
         """Append one assistant event and its idempotency receipt together."""
         if not publication_key or (not dispatch_id and proactive_binding_name is None):
@@ -1886,6 +1893,14 @@ class _RoutingStoreMixin:
                     owed_authorize(conn)
                 stored.update(publication_effects(conn,stream_id,publication_key,canonical_payload,
                     owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False)))
+                if thread_tags_enabled:
+                    import thread_tags
+                    stored.update(thread_tags.publication_effects(
+                        conn, stored, tags, actor=actor_stream_id, generation=actor_generation,
+                        is_ack=_direct_acknowledgment(
+                            direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
+                        tags_present=tags_present,
+                    ))
                 conn.commit()
                 return stored
             except BaseException:

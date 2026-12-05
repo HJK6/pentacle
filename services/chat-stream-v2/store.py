@@ -1903,6 +1903,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     def __init__(self, path: str = ":memory:", *, max_pending: int = 10_000,
                  archive_path: str | None = None, daemon_start: bool = False) -> None:
         self._path = path
+        self.no_reply_final_suffix = ""
         self._daemon_start = daemon_start
         # Process-local; stamped only inside a tell preparation's stored delivery
         # so a later boot can tell an abandoned preparation from live custody.
@@ -3202,6 +3203,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                    f"{args}--publish-kind status --response-state acknowledged --message 'I received your message.'")
             final = (f"agent-orch assistant publish --request-id {shlex.quote('publish:' + dispatch_id)} "
                      f"{args}--publish-kind prose --response-state final --owes '<none or label>' --message '<final answer>'")
+            if self._assistant_mirror_binding[composite_stream_id][4] == primary_assistant_name():
+                final += self.no_reply_final_suffix
             body = (f"No reply was published for dispatch {dispatch_id}.\n"
                     f"Message: {str(route['body'] or '')[:80]}\nAcknowledgment: {ack}\nFinal: {final}")
             _insert_outbound_notice_conn(conn, notice_id=notice_id, kind="dispatch_no_reply",

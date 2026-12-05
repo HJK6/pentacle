@@ -1,0 +1,46 @@
+"""Argument registration for the thread ledger commands."""
+
+VERBS = frozenset("thread_ledger." + name for name in (
+    "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
+))
+FIELDS = ("subject", "stream", "tag", "goal", "lane", "kind", "before", "since", "limit", "name", "value")
+
+
+def register(subparsers, handler):
+    ledger = subparsers.add_parser("thread-ledger", help="Read and manage the tagged work timeline")
+    actions = ledger.add_subparsers(dest="ledger_action", required=True)
+
+    def verb(parent, name, help_text, action=None):
+        result = parent.add_parser(name, help=help_text)
+        result.add_argument("--json", action="store_true", help="Print the structured daemon response")
+        result.add_argument("--timeout", type=float, default=300.0 if name == "rebuild" else 30.0)
+        result.set_defaults(func=handler, ledger_action=action or name)
+        return result
+
+    correction = actions.add_parser("tag", help="Correct a subject's live tags").add_subparsers(required=True)
+    for action in ("add", "remove"):
+        command = verb(correction, action, f"{action.capitalize()} a target", "tag." + action)
+        command.add_argument("--subject", required=True, help="Subject kind and source ID")
+        command.add_argument("--stream", help="Stream containing the source record")
+        command.add_argument("--tag", required=True, help="Target kind and ID, or none when adding")
+
+    tags = verb(actions, "tags", "List a subject's live and retired tag episodes")
+    tags.add_argument("--subject", required=True, help="Subject kind and source ID")
+    tags.add_argument("--stream", help="Stream containing the source record")
+    timeline = verb(actions, "timeline", "Read entries newest first")
+    selection = timeline.add_mutually_exclusive_group(required=True)
+    for name in ("goal", "lane", "stream"):
+        selection.add_argument("--" + name)
+    timeline.add_argument("--kind")
+    timeline.add_argument("--limit", type=int)
+    timeline.add_argument("--before")
+    verb(actions, "audit", "Count gaps and list open tagged instructions").add_argument("--since")
+    verb(actions, "rebuild", "Reconstruct the timeline from its source records")
+    brief = verb(actions, "brief", "Read a goal or lane briefing").add_mutually_exclusive_group(required=True)
+    brief.add_argument("--goal")
+    brief.add_argument("--lane")
+    settings = actions.add_parser("setting", help="Read or change ledger settings").add_subparsers(required=True)
+    verb(settings, "get", "Read a setting", "setting.get").add_argument("name")
+    setter = verb(settings, "set", "Change a setting", "setting.set")
+    setter.add_argument("name")
+    setter.add_argument("value")

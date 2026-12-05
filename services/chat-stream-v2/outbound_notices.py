@@ -193,6 +193,7 @@ class OutboundNoticeQueue:
         self.front_desk_digest = None
         self.external_work = None
         self.owed = []
+        self.thread_filing = None
         self.error_alerts = None
         self.monotonic = time.monotonic
         self._error_alerts_reconciled_at: float | None = None
@@ -313,6 +314,11 @@ class OutboundNoticeQueue:
                 await owed.tick()
             except Exception:
                 log.exception("subsystem=assistant_owed action=tick_failed")
+        if self.thread_filing is not None:
+            try:
+                await self.thread_filing.tick()
+            except Exception:
+                log.exception("subsystem=thread_filing action=tick_failed")
         cap = max(1, int(limit or NOTICE_MAX_PER_PASS))
         kind_set = set(kinds) if kinds is not None else None
         notice_ids = await self.store.list_outbound_notice_ids(

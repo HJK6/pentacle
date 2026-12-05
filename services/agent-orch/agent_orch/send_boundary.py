@@ -7,7 +7,7 @@ at every send, including retries and persistent queue replay.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -73,6 +73,11 @@ def _token_path() -> Path:
 def _file_token(path: Path | None = None) -> str | None:
     path = _token_path() if path is None else path
     return path.read_text(encoding="utf-8").strip() if path.exists() else None
+
+
+def seat_only_config(config: Config) -> Config:
+    """Use the seat credential without loading the operator credential."""
+    return replace(config, token="", operator_token_source=None)
 
 
 def resolve_operator_token(config: Config) -> ResolvedOperatorToken:
