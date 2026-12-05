@@ -5744,6 +5744,7 @@ def usage(args: argparse.Namespace) -> int:
 # services/ in a source tree, <release>/app/services in a fleet release (put on
 # sys.path by pentacle_release.pth; agent_orch itself sits in site-packages there).
 USAGE_ROLLUP_TOOL = Path(_shared.__file__).resolve().parents[1] / "chat-stream-v2" / "tools" / "usage_rollup.py"
+USAGE_SCORECARD_TOOL = USAGE_ROLLUP_TOOL.with_name("scorecard.py")
 
 
 def usage_rollup_passthrough(rollup_args: list[str]) -> int:
@@ -5758,6 +5759,14 @@ def usage_rollup_passthrough(rollup_args: list[str]) -> int:
         print(f"agent-orch usage rollup: tool not found at {tool}", file=sys.stderr)
         return 2
     return subprocess.call([sys.executable, str(tool), *rollup_args])
+
+
+def usage_scorecard_passthrough(args: list[str]) -> int:
+    tool = USAGE_SCORECARD_TOOL
+    if not tool.is_file():
+        print(f"agent-orch usage scorecard: tool not found at {tool}", file=sys.stderr)
+        return 2
+    return subprocess.call([sys.executable, str(tool), *args])
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -7205,6 +7214,8 @@ def main(argv: list[str] | None = None) -> int:
     # tool's own flags (--spec, --json, --help) pass through untouched.
     if len(effective_argv) >= 2 and effective_argv[0] == "usage" and effective_argv[1] == "rollup":
         return usage_rollup_passthrough(list(effective_argv[2:]))
+    if list(effective_argv[:2]) == ["usage", "scorecard"]:
+        return usage_scorecard_passthrough(list(effective_argv[2:]))
     # `agent-orch spawn cancel|status <...>` is surfaced UX for the
     # `spawn-cancel`/`spawn-status` sibling verbs (a flat `spawn` parser cannot
     # host subcommands). Rewrite only the exact two-token prefix; `spawn --help`

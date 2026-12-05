@@ -11,6 +11,10 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+## 2026-12-05 (3)
+
+- Read coordination token use, reply times, likely corrections and late promises for a UTC window with `agent-orch usage scorecard`.
+
 ## 2026-12-05 (2)
 
 - Household due reminders and account login links publish when tags are required. Household reminder failure records include the daemon's refusal code when available.

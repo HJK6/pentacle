@@ -507,6 +507,44 @@ and [OpenAI price list](https://developers.openai.com/api/docs/pricing).
 The legacy quota consumption proxy remains available in the existing JSON
 fields and calibration commands.
 
+### Coordination scorecard
+
+```sh
+agent-orch usage scorecard --since 2026-11-28T00:00:00Z --until 2026-12-05T00:00:00Z
+agent-orch usage scorecard --since 2026-11-28T00:00:00Z --until 2026-12-05T00:00:00Z --json
+```
+
+Run the installed CLI on the collector host. The window includes `since`
+and excludes `until`. Include a UTC offset in each timestamp. The
+standalone tool reads the live ledger and its validated retention archive in
+SQLite read-only mode. WAL databases need their existing reader sidecars.
+The combined assistant metrics use the configured primary chat. When the
+normal `PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID` environment setting is empty,
+the tool identifies it from front desk authority and lane adoption records.
+
+- **Coordination usage** is the single combined total from the same-window
+  usage rollup. Fleet usage and the coordination seat breakdown provide
+  context. A seat subtotal covers its whole window. Pricing covers the
+  priced tokens, with unpriced tokens and coverage reasons shown separately.
+- **Reply time** measures elapsed seconds from each operator input in the
+  primary assistant chat to its earliest final prose reply before `until`.
+  Each input in a batch has its own clock. The median and nearest-rank p90
+  cover answered inputs, alongside arrival, answered and unanswered counts.
+- **Errors and issues** counts delivered promises due in the window whose
+  delivery publication came after the due time and before `until`. Likely
+  corrections are inputs containing “I said,” “I told you,” or “no I meant,”
+  counted once per input after case, punctuation and whitespace
+  normalization. Wrong routing, router tokens and reply time by owner are
+  unavailable because the corresponding evidence is missing.
+
+UTC daily rows show front desk and lane lead turns and compactions within
+their recorded tenures. A stable lane ID identifies successors and each row
+names its seat. Counts use the event timestamp and deduplicate resumed
+generations. Turns are USER and TELL events. Compactions are available
+for Claude-only seat-days with known coverage. A healthy empty count is
+zero. Text and JSON distinguish unavailable or partial evidence from that
+zero, with a reason in each case.
+
 ### Quota calibration and compatibility fields
 
 **Attribution.** In these fields a stream counts toward its first spec id, which is the same
