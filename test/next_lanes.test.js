@@ -894,6 +894,8 @@ test('item rows display their stage and the In progress section requires a lead'
   control.destroy(); dom.window.close();
 });
 
+// Synthetic project keys exercise the existing card in jsdom; a visible extra
+// element is the failing control. The live web readback is a separate release proof.
 test('an inventory carrying projects renders as before', () => {
   const plain = structuredClone(liveLaneFixture.inventory);
   const withProjects = structuredClone(plain);

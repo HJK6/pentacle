@@ -1,3 +1,11 @@
+"""Project writes and reads through the store, dispatcher, loopback and installed CLI.
+
+The disposable SQLite/seat fixtures exercise authority, replay, membership, frame
+and reply bounds on Darwin and Linux. Controls mutate those boundaries and compare
+with these passing tests; the loopback CLI uses the real transport with synthetic
+credentials. The upgrade case needs Git and the frozen prior commit. No live daemon,
+external service, installed client or production data is part of this suite.
+"""
 import json
 from test_work_lanes import FD, run
 from test_assistant_prose_mirror import ASSISTANT

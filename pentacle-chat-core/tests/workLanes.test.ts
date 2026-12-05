@@ -290,6 +290,8 @@ test('lane activity words and unknown future values survive normalization', () =
 });
 
 
+// Projects fixture: synthetic malformed references and duplicate lanes; mutation
+// controls drop normalization or grouping. Runs with the shared core Node suite.
 test('projects normalize and grouping preserves every lane even when references disagree', () => {
   const raw = structuredClone(fixture.inventory_frame);
   const [a, b, c] = raw.lanes;

@@ -1,4 +1,9 @@
-"""Project commands send the supported wire shapes."""
+"""Project CLI wire shapes and credential failure through the production transport.
+
+Synthetic replies and loopback sockets cover command construction on Darwin and
+Linux; mutation controls reverse lane order, omit paging or block verb admission.
+These tests require the CLI test dependencies and do not address a live daemon.
+"""
 import pytest
 from agent_orch import cli, work_project_cli
 
