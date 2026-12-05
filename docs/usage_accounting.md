@@ -445,13 +445,71 @@ daemon. It covers Claude and Codex; Codex is reconciled per native session
 first (see **Codex** below).
 
 ```
+agent-orch usage rollup --since 2026-11-28 --until 2026-12-05 --json
 agent-orch usage rollup --spec <spec_id>... [--since ISO] [--until ISO] --json
+agent-orch usage rollup --stream <host:seat> [--since ISO] [--until ISO] --json
 agent-orch usage rollup --project <epic_id|repo> --json
 agent-orch usage rollup --comparables --repo <repo> [--kind feature|defect|infra|convention|analysis] [--n 20]
 agent-orch usage rollup --calibrate [--redact] --json
 ```
 
-**Attribution.** A stream counts toward its first spec id, which is the same
+### Observed usage reports
+
+Read `fleet_totals.usage.by_provider` for provider totals and account rows.
+`by_attribution` partitions each provider's placed tokens into item,
+coordination and unattributed usage. `fleet_totals.coordination.by_stream` gives
+each coordination seat its own row. `--spec` returns `specs[].usage` for the
+item and `--stream` returns `stream.usage` for the named seat. The latter
+uses a full stream ID and includes all its recorded generations. An unknown
+seat has `status: "unknown_stream"`. Without `--json`, the selected scopes
+are printed as text.
+
+The bounds are inclusive at `--since` and exclusive at `--until`. Dates
+without times are UTC midnight. Totals use placed, timestamped records.
+The provider's `withheld_tokens` enumerates amounts excluded on evidence
+grounds. A missing timestamp or cumulative remainder cannot be attributed to
+the requested dates, so those diagnostics show all-time amounts. Coverage
+reasons from the underlying ledger, including ownership conflicts, remain
+visible. Placed counts are lower bounds on historical usage.
+
+The item and seat views group records by provider, seat role and transcript
+model. Missing roles and missing generation metadata have separate counts.
+The item view needs exact generation metadata and item association. A
+single-successor dedicated handoff can inherit the successor's item when
+the predecessor has no assignment. Front desk, lane leads, Nexus, advisor,
+router and multi-item seats are reported as coordination even if they have
+item tags. Lane lead designation comes from the generation-bound lane
+record and its retained lead events. Named assistant bindings and advisor
+session records supply equivalent evidence for those seats.
+
+Account rows include their identity source, or the reason identity is still
+unresolved. The report prefers native transcript identity and uses an exact
+managed seat-generation binding when that identity is absent. Claude uses
+the organization pool ID and Codex uses the account provider ID. Disagreement
+or conflict stays visible. `--redact` covers account IDs from both sources.
+
+When the legacy Codex reconciler cannot place a session because its cumulative
+snapshot trails its response records, observed usage can recover the live
+rows through their own-thread proof. Each response must have one valid proof
+and those five-dimensional counters must form an exact chain from zero,
+including a terminal vector that covers the first owner's cumulative values.
+Mixed proof sources, invalid rows, conflict and adverse flags prevent recovery.
+Where the owner's lifetime is known, it bounds Codex response placement.
+Cached input and reasoning remain subsets of input and output respectively.
+
+`api_price_basis` identifies the dated official rate snapshot and the
+assumptions shown in text. `estimated_api_price_usd` sums the priced subset
+and is null when the report has no priced records. `priced_tokens` and
+`unpriced_tokens` show coverage. The estimate uses standard short-context
+rates and assumes the shortest published cache-write durations. See the
+[Anthropic price list](https://platform.claude.com/docs/en/about-claude/pricing)
+and [OpenAI price list](https://developers.openai.com/api/docs/pricing).
+The legacy quota consumption proxy remains available in the existing JSON
+fields and calibration commands.
+
+### Quota calibration and compatibility fields
+
+**Attribution.** In these fields a stream counts toward its first spec id, which is the same
 rule as the snapshot. An unattributed predecessor in a `handoff_from_stream_id`
 chain folds into its successor's spec (`folded_streams`). A predecessor that
 already has its own spec keeps it. A project is an epic (`epic:` frontmatter) or

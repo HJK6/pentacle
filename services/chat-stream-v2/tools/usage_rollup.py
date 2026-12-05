@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from store_specs import normalize_spec_ids  # noqa: E402
 from tools.usage_codex_sample_reconcile import digest as session_digest  # noqa: E402
+from tools.usage_reporting import ReportingMetadata, UsageReport, object_json, report_lines  # noqa: E402
 from usage_history import HISTORY_FILENAME, dedupe_key  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -137,7 +138,7 @@ class Pricing:
 
 class Seat:
     __slots__ = ('stream_id', 'host', 'provider', 'created', 'closed', 'status', 'specs',
-                 'handoff_from', 'source')
+                 'handoff_from', 'source', 'generation', 'role', 'verified_model', 'account_binding')
 
     def __init__(self, row: dict[str, Any], source: str):
         self.stream_id = f"{row['host']}:{row['session_name']}"
@@ -149,6 +150,10 @@ class Seat:
         self.specs = normalize_spec_ids(row.get('spec_ids'), row.get('spec_id'))
         self.handoff_from = row.get('handoff_from_stream_id') or None
         self.source = source
+        self.generation = row.get('usage_generation') or object_json(row.get('observer_binding')).get('generation')
+        self.role = row.get('role') or None
+        self.verified_model = row.get('effective_model') if row.get('routing_integrity') == 'verified' else None
+        self.account_binding = object_json(row.get('account_binding'))
 
 
 def _ints(raw: Any) -> dict[str, int]:
@@ -369,6 +374,7 @@ class CodexSession:
         self.blocked_by: list[str] | None = None
         self.proof_boundary_seq: int | None = None
         self.stream_id = cumulative.stream_id if cumulative is not None else None
+        self.cumulative_record = cumulative
         self.cumulative = dict(cumulative.tokens) if cumulative is not None else None
         self.responses = responses
         self.account, self.account_state = identity
@@ -556,9 +562,11 @@ LEFT JOIN v2_usage_identity i ON i.host=r.host AND i.provider=r.provider
 class Sources:
     """Everything the rollup reads, loaded once, read-only."""
 
-    def __init__(self, *, data_dir: Path, work_root: Path, pricing: Pricing, now: float):
+    def __init__(self, *, data_dir: Path, work_root: Path, pricing: Pricing, now: float,
+                 report_usage: bool = False):
         self.now = now
         self.pricing = pricing
+        self.reporting = ReportingMetadata() if report_usage else None
         self.seats: dict[str, Seat] = {}
         self.records: list[Rec] = []
         self.reports: list[tuple[str, str | None, float | None]] = []
@@ -619,9 +627,14 @@ class Sources:
     def _read_db(self, conn: sqlite3.Connection, source: str) -> None:
         tables = _tables(conn)
         if 'sessions' in tables:
-            for row in conn.execute('SELECT * FROM sessions'):
+            select = ('SELECT s.*,g.generation AS usage_generation FROM sessions s '
+                      'LEFT JOIN v2_session_generations g USING(host,session_name)'
+                      if self.reporting is not None and 'v2_session_generations' in tables else 'SELECT * FROM sessions')
+            for row in conn.execute(select):
                 seat = Seat(dict(row), source)
                 self.seats[seat.stream_id] = seat  # live wins over archive (loaded second)
+        if self.reporting is not None:
+            self.reporting.load(conn, tables, parse_ts)
         if {'v2_usage_records', 'v2_usage_provenance', 'v2_usage_identity'} <= tables:
             for row in conn.execute(RECORDS_SQL):
                 rec = Rec(row, self.pricing)
@@ -717,7 +730,7 @@ def norm_repo(value: str) -> str:
     return value.strip().replace('-', '_')
 
 
-def attribute(seats: dict[str, Seat]) -> dict[str, tuple[str | None, bool]]:
+def attribute(seats: dict[str, Seat], *, dedicated: set[str] | None = None) -> dict[str, tuple[str | None, bool]]:
     """stream -> (spec, folded): first spec id; an unattributed predecessor folds into its successor's spec."""
     successors: dict[str, list[Seat]] = {}
     for seat in seats.values():
@@ -726,10 +739,15 @@ def attribute(seats: dict[str, Seat]) -> dict[str, tuple[str | None, bool]]:
     resolved: dict[str, tuple[str | None, bool]] = {}
 
     def resolve(stream_id: str, stack: frozenset) -> str | None:
+        if dedicated is not None and stream_id not in dedicated:
+            return None
         seat = seats.get(stream_id)
         if seat is not None and seat.specs:
             return seat.specs[0]
-        for succ in sorted(successors.get(stream_id, ()), key=lambda s: (s.created or 0, s.stream_id)):
+        options = successors.get(stream_id, ())
+        if dedicated is not None and len(options) != 1:
+            return None
+        for succ in sorted(options, key=lambda s: (s.created or 0, s.stream_id)):
             if succ.stream_id in stack:
                 continue
             spec = resolve(succ.stream_id, stack | {succ.stream_id})
@@ -738,7 +756,9 @@ def attribute(seats: dict[str, Seat]) -> dict[str, tuple[str | None, bool]]:
         return None
 
     for stream_id, seat in seats.items():
-        if seat.specs:
+        if dedicated is not None and stream_id not in dedicated:
+            resolved[stream_id] = (None, False)
+        elif seat.specs:
             resolved[stream_id] = (seat.specs[0], False)
         else:
             spec = resolve(stream_id, frozenset({stream_id}))
@@ -1843,13 +1863,13 @@ def redact(obj: Any, mapping: dict[str, str]) -> Any:
     return obj
 
 
-def redaction_map(src: Sources, config: dict[str, Any] | None) -> dict[str, str]:
+def redaction_map(src: Sources, config: dict[str, Any] | None, report_accounts: set[str] = frozenset()) -> dict[str, str]:
     mapping = {a['account_id']: a.get('label') or 'configured_account'
                for a in (config or {}).get('accounts') or [] if a.get('account_id')}
     seen = ({r.account for r in src.records if r.account} | {s.account for s in src.codex if s.account}
             | {a.get(k) for a in (config or {}).get('account_aliases') or [] if isinstance(a, dict)
                for k in ('account_id', 'alias_of') if isinstance(a.get(k), str) and a.get(k)})
-    others = sorted(a for a in seen if a not in mapping)
+    others = sorted((seen | report_accounts) - mapping.keys())
     others += sorted({l.get('account_id') for l in src.history
                       if l.get('account_id') and l.get('account_id') not in mapping and l.get('account_id') not in others})
     for index, account in enumerate(others, 1):
@@ -1880,6 +1900,9 @@ def _health_text(h: dict[str, Any]) -> str:
 
 def render_text(result: dict[str, Any]) -> str:
     out = []
+    price_basis = result.get('api_price_basis')
+    if price_basis and (result['since'] or result['until']):
+        out.append(f"UTC range  {result['since'] or 'unbounded'} through {result['until'] or 'unbounded'} (end exclusive)")
 
     def claude_line(name: str, c: dict[str, Any]) -> str:
         return (f"{name}: claude tokens={c['total_tokens']:,} dollars~{c['dollars']:,.2f} "
@@ -1887,6 +1910,10 @@ def render_text(result: dict[str, Any]) -> str:
                 f"measured_cov={c['measured_coverage']}")
 
     for spec in result.get('specs', []):
+        if price_basis and 'usage' in spec:
+            status = (spec.get('work_item') or {}).get('status') or 'unknown work item'
+            out.extend(report_lines(f"{spec['spec_id']} ({status})", spec['usage'], price_basis['date'], groups=True))
+            continue
         out.append(claude_line(spec['spec_id'], spec['claude']))
         t = spec['time']
         d = t['elapsed_delivery_h']
@@ -1929,10 +1956,26 @@ def render_text(result: dict[str, Any]) -> str:
             out.append(f"  {e['account_id']}: status={e['status']} usd_per_pct={e['coefficient']}"
                        f" tokens_per_pct={e['tokens_per_pct']} completeness={e['completeness']}"
                        f" measured_cov={e.get('measured_coverage')} reason={e.get('reason', '')}")
-    if 'fleet_totals' in result:
-        for row in result['fleet_totals']['by_account']:
-            out.append(f"fleet {row['account_id']}: attributed={row['attributed']['tokens']:,}"
-                       f" unattributed={row['unattributed']['tokens']:,}")
+    if 'stream' in result:
+        stream = result['stream']
+        if stream['status'] == 'unknown_stream':
+            out.append(f"{stream['stream_id']}  unknown seat")
+        else:
+            out.extend(report_lines(stream['stream_id'], stream['usage'], price_basis['date'], groups=True))
+    if 'fleet_totals' in result and (not price_basis or not (result.get('specs') or result.get('stream'))):
+        fleet = result['fleet_totals']
+        if price_basis and 'usage' in fleet:
+            out.extend(report_lines("Fleet", fleet['usage'], price_basis['date']))
+            out.extend(report_lines("Coordination", fleet['coordination'], price_basis['date']))
+            for seat in fleet['coordination']['by_stream']:
+                out.append(f"  {seat['stream_id']}  {seat['total_tokens']:,} observed tokens")
+        else:
+            for row in fleet['by_account']:
+                out.append(f"fleet {row['account_id']}: attributed={row['attributed']['tokens']:,}"
+                           f" unattributed={row['unattributed']['tokens']:,}")
+    if price_basis:
+        out.append(price_basis['basis'])
+        out.append('Withheld amounts without a timestamp cover all time.')
     for spec in result.get('specs', []):
         if 'test_health' in spec:
             out.append(spec['spec_id'] + ':')
@@ -1946,6 +1989,7 @@ def render_text(result: dict[str, Any]) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='agent-orch usage rollup', description=__doc__.splitlines()[0])
     parser.add_argument('--spec', nargs='+', default=[])
+    parser.add_argument('--stream', metavar='HOST:SEAT', help='report observed usage for one registered seat')
     parser.add_argument('--attempt-manifest', action='append', default=[], metavar='PATH',
                         help='explicit local attempt manifest (repeatable; no remote fetching)')
     parser.add_argument('--project')
@@ -1973,6 +2017,8 @@ def run(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
     args = build_parser().parse_args(argv)
     if args.comparables and not args.repo:
         raise RollupError('--comparables requires --repo')
+    if args.stream and not re.fullmatch(r'[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+', args.stream):
+        raise RollupError('--stream requires HOST:SEAT')
     data_dir = Path(args.data_dir).expanduser()
     work_root = Path(args.work_root).expanduser() if args.work_root else Path(args.memory_root).expanduser() / 'work'
     now = parse_ts(args.now) if args.now else time.time()
@@ -1981,7 +2027,7 @@ def run(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
     if (args.since and since is None) or (args.until and until is None):
         raise RollupError('--since/--until must be UTC ISO-8601')
     pricing = Pricing.load(Path(args.pricing))
-    src = Sources(data_dir=data_dir, work_root=work_root, pricing=pricing, now=now)
+    src = Sources(data_dir=data_dir, work_root=work_root, pricing=pricing, now=now, report_usage=True)
     config_path = Path(args.config).expanduser() if args.config else data_dir / CONFIG_NAME
     config = load_config(config_path)
     aliases, src.codex_alias_report = codex_aliases(config)
@@ -2016,8 +2062,10 @@ def run(argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
     if args.comparables:
         result['comparables'] = comparables(ctx, args.repo, args.kind, args.n)
     result['fleet_totals'] = fleet_totals(ctx)
+    usage = UsageReport(ctx, attribute, (spec['spec_id'] for spec in result.get('specs', ())), args.stream, aliases)
+    report_accounts = usage.populate(result)
     if args.redact:
-        result = redact(result, redaction_map(src, config))
+        result = redact(result, redaction_map(src, config, report_accounts))
     return 0, result
 
 
