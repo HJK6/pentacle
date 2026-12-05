@@ -61,6 +61,7 @@ def test_project_reads_are_bounded_and_paged():
         shown = await env.store.show_work_project(pid)
         assert shown['events_total'] == 151 and len(shown['events']) == 100
         assert all(len(event['event_id']) == 200 and len(event['payload']['lanes']) == 64 for event in shown['events'])
+        assert [event['created_at'] for event in shown['events']] == sorted(event['created_at'] for event in shown['events'])
         assert len(json.dumps({'project': shown['project'], 'events': shown['events']}, ensure_ascii=False).encode()) < 4194304
     run(body)
 
