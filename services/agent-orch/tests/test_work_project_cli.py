@@ -39,7 +39,7 @@ def test_project_verbs_pass_the_production_transport(monkeypatch, tmp_path):
     from queue import Queue
     from agent_orch import wsclient
     from test_wsclient import StubServer, Config
-    monkeypatch.setenv('AGENT_ORCH_STREAM_ID', 'hosta:planner')
+    monkeypatch.setenv('AGENT_ORCH_STREAM_ID', 'fixture:planner')
     monkeypatch.setenv('AGENT_ORCH_STREAM_TOKEN', 'seat-test-secret')
     monkeypatch.delenv('AGENT_ORCH_STREAM_TOKEN_FILE', raising=False)
     for payload in ({'type': 'work_projects.list'}, {'type': 'work_projects.show', 'project_id': 'wp-1'},
@@ -51,11 +51,11 @@ def test_project_verbs_pass_the_production_transport(monkeypatch, tmp_path):
             captured.put(command)
             await ws.send(json.dumps({'type': command['type'] + '.ok', 'request_id': command['request_id']}))
         with StubServer(handler) as server:
-            reply = asyncio.run(wsclient.assistant_once(Config(server.url, 'operator-test-token', 'hosta', tmp_path), payload, timeout=2))
+            reply = asyncio.run(wsclient.assistant_once(Config(server.url, 'operator-test-token', 'fixture', tmp_path), payload, timeout=2))
         assert reply['type'] == payload['type'] + '.ok'
         assert captured.get(timeout=2)['type'] == payload['type']
     with pytest.raises(ValueError, match='assistant_verb_invalid'):
-        asyncio.run(wsclient.assistant_once(Config('ws://127.0.0.1:1', 'token', 'hosta', tmp_path), {'type': 'unrelated'}, timeout=1))
+        asyncio.run(wsclient.assistant_once(Config('ws://127.0.0.1:1', 'token', 'fixture', tmp_path), {'type': 'unrelated'}, timeout=1))
 
 
 def test_list_follows_pages_and_show_prints_events(monkeypatch, capsys):
