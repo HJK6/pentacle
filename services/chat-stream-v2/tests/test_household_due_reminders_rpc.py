@@ -86,6 +86,10 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             await sessions.refresh()
             server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=sink, ledger=Ledger(store, sessions, sink), local_host=host)
             server.assistant_composite = composite
+            await server.thread_ledger.initialize()
+            composite.thread_ledger = server.thread_ledger
+            await server.thread_ledger.request("setting.set", {"name": "thread.tags.required", "value": "on"},
+                {"operator_authenticated": True, "operator_principal": "operator:fixture"})
             port = await server.bind()
             # The real CLI authenticates only through these fixture seat token files.
             # Production credential bytes and HOME are never read or changed here.
@@ -100,6 +104,7 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             key = "household-due:2026-11-12"; text = "Due today · Thu, Nov 12\n• Synthetic filter"
             first_reply = await asyncio.to_thread(wrapper.publish, key, text)
             assert first_reply["type"] == "assistant.publish.ok" and not first_reply["duplicate"]
+            assert first_reply["tags"] == ["none"]
             replay = await asyncio.to_thread(wrapper.publish, key, text)
             assert replay["duplicate"] and replay["event_id"] == first_reply["event_id"]
             # Commit a real BLOCKER but simulate losing its local receipt before handoff.
