@@ -26,8 +26,9 @@ def test_create_assigns_a_stable_id_and_version_one():
         assert frame['projects'][0]['lanes'] == [lane['lane_id']]
         renamed = await op(env, 'set_text', {'title': 'Renamed'}, request='rename', project=project['project_id'], version=1)
         assert renamed['project']['version'] == 2 and renamed['project']['icon'] == 'pentacle'
-        with __import__('pytest').raises(ValueError, match='work_project_icon_invalid'):
-            await op(env, 'set_text', {'icon': None}, request='null-icon', project=project['project_id'], version=2)
+        for invalid_icon in (None, 'unknown'):
+            with __import__('pytest').raises(ValueError, match='work_project_icon_invalid'):
+                await op(env, 'set_text', {'icon': invalid_icon}, request='bad-icon', project=project['project_id'], version=2)
         reicon = await op(env, 'set_text', {'icon': 'shield'}, request='icon', project=project['project_id'], version=2)
         assert reicon['project']['project_id'] == project['project_id'] and reicon['project']['version'] == 3
         retry = await op(env, 'create', payload)
@@ -36,6 +37,10 @@ def test_create_assigns_a_stable_id_and_version_one():
         assert removed['project']['removed_at'] and removed['project']['lanes'] == []
         assert (await op(env, 'remove', {}, request='remove', project=project['project_id'], version=3))['duplicate']
         assert not (await env.store.list_work_projects())['projects']
+        with __import__('pytest').raises(ValueError, match='work_project_not_found'):
+            await op(env, 'set_text', {'title': 'Too late'}, request='after-remove', project=project['project_id'], version=4)
+        with __import__('pytest').raises(ValueError, match='work_project_idempotency_conflict'):
+            await op(env, 'create', {'title': 'Different', 'icon': 'key'})
     run(body)
 
 def test_project_reads_are_bounded_and_paged():
@@ -54,7 +59,7 @@ def test_project_reads_are_bounded_and_paged():
             conn.execute('UPDATE v2_work_projects SET title=?, lanes_json=? WHERE project_id=?', ('😀' * 60, json.dumps(lane_ids), pid))
             for i in range(150):
                 conn.execute('INSERT INTO v2_work_project_events VALUES (?,?,?,?,?,?,?,?,?,?)',
-                             (f'{i:03}' + 'x' * 197, pid, event['stream_id'], 'create', event['actor_stream_id'],
+                             (f'{i:03}' + '😀' * 197, pid, event['stream_id'], 'create', event['actor_stream_id'],
                               event['actor_generation'], None, payload, event['payload_digest'], f'9999-{i:03}'))
             conn.commit()
         await env.store.submit(seed)
@@ -214,7 +219,7 @@ def test_project_command_round_trip_through_daemon(tmp_path):
 
 def test_event_records_accepted_values_and_replay_after_removal():
     async def body(env):
-        payload = {'title': '  A   Product  ', 'icon': 'key'}
+        payload = {'title': ' ' * 2000 + 'A' + ' ' * 2000 + 'Product' + ' ' * 2000, 'icon': 'key'}
         created = await op(env, 'create', payload)
         pid = created['project']['project_id']
         assert created['event']['payload']['title'] == 'A Product'
@@ -290,7 +295,9 @@ def test_frame_rebuilds_after_project_writes_and_sends_only_changes(tmp_path):
                 await asyncio.wait_for(inv._task, 5)
                 frame = await asyncio.wait_for(next_inventory(), 5)
                 assert frame['projects'][0]['project_id'] == created['project']['project_id']
-                await op(env, 'create', {'title': 'Empty', 'icon': 'key'}, request='empty')
+                empty = await op(env, 'create', {'title': 'Empty', 'icon': 'key'}, request='empty')
+                await asyncio.wait_for(inv._task, 5)
+                await op(env, 'set_text', {'title': 'Still empty'}, request='empty-edit', project=empty['project']['project_id'], version=1)
                 await asyncio.wait_for(inv._task, 5)
                 with pytest.raises(asyncio.TimeoutError):
                     await asyncio.wait_for(next_inventory(), 0.1)

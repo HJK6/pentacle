@@ -20,7 +20,7 @@ def test_create_sends_title_icon_and_ordered_lanes(monkeypatch):
     assert 'project_id' not in sent[0] and 'expected_project_version' not in sent[0]
 
 
-@pytest.mark.parametrize('name,extra,payload', [('set-text', ['--title', 'New'], {'title': 'New'}), ('set-lanes', ['--lane', 'b', '--lane', 'a'], {'lanes': ['b', 'a']}), ('remove', [], {})])
+@pytest.mark.parametrize('name,extra,payload', [('set-text', ['--title', 'New'], {'title': 'New'}), ('set-lanes', ['--lane', 'b', '--lane', 'a'], {'lanes': ['b', 'a']}), ('set-lanes', [], {'lanes': []}), ('remove', [], {})])
 def test_existing_project_writers(monkeypatch, name, extra, payload):
     sent = []
     async def call(config, message, *, timeout):
@@ -84,3 +84,21 @@ def test_existing_project_writers_require_version_and_request_id(name):
         parser.parse_args(['work-project', name, 'wp-a', '--request-id', 'r'])
     with pytest.raises(SystemExit):
         parser.parse_args(['work-project', name, 'wp-a', '--expected-version', '1'])
+
+
+def test_create_requires_request_id_without_expected_version():
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(['work-project', 'create', '--title', 'Product', '--icon', 'key'])
+    args = parser.parse_args(['work-project', 'create', '--title', 'Product', '--icon', 'key', '--request-id', 'r'])
+    assert not hasattr(args, 'expected_version')
+
+
+def test_credential_failure_propagates(monkeypatch):
+    from agent_orch.send_boundary import OutboundIdentity, ServiceCredentialUnavailable
+    def unavailable(args, request):
+        raise ServiceCredentialUnavailable(OutboundIdentity('service', 'fixture:service'))
+    monkeypatch.setattr(work_project_cli, '_call', unavailable)
+    args = cli.build_parser().parse_args(['work-project', 'list'])
+    with pytest.raises(ServiceCredentialUnavailable):
+        args.func(args)

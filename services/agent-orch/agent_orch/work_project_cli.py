@@ -2,6 +2,7 @@
 import json
 import sys
 from .work_lane_cli import DEFAULT_COMPOSITE, _call, _finish
+from .send_boundary import ServiceCredentialUnavailable
 
 
 def run(args):
@@ -45,6 +46,8 @@ def run(args):
             for event in response['events']:
                 print(json.dumps(event, ensure_ascii=False))
         return 0
+    except ServiceCredentialUnavailable:
+        raise
     except Exception as exc:
         print(f'agent-orch work-project: {exc}', file=sys.stderr)
         return 1

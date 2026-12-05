@@ -310,6 +310,11 @@ test('projects normalize and grouping preserves every lane even when references 
   const disagreeGroups = workLaneProjectGroups(disagreement);
   assert.equal(disagreeGroups.filter(group => group.lanes.some(lane => lane.lane_id === a.lane_id)).length, 1);
   assert.equal(disagreeGroups.find(group => group.lanes.some(lane => lane.lane_id === a.lane_id))!.project, null);
+  const duplicated = structuredClone(raw);
+  duplicated.lanes.push(structuredClone(duplicated.lanes[2]));
+  duplicated.projects[0].lanes = [c.lane_id, c.lane_id, a.lane_id];
+  const duplicateInventory = normalizeWorkLanesInventory(duplicated)!;
+  assert.equal(workLaneProjectGroups(duplicateInventory).flatMap(group => group.lanes).length, duplicateInventory.lanes.length);
   raw.projects[0].lanes = null;
   const malformed = normalizeWorkLanesInventory(raw)!;
   assert.deepEqual(workLaneProjectGroups(malformed).flatMap(group => group.lanes.map(lane => lane.lane_id)), malformed.lanes.map(lane => lane.lane_id));

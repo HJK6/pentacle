@@ -689,7 +689,8 @@ export function laneUpdateFromEvent(event: { publish_kind?: unknown; raw?: unkno
 /** Group only mutually confirmed references; preserve every lane exactly once. */
 export function workLaneProjectGroups(inventory: WorkLanesInventory): { project: WorkProject | null; lanes: WorkLane[] }[] {
   const projects = new Map(inventory.projects.map((project) => [project.project_id, project]));
-  const lanes = new Map(inventory.lanes.map((lane) => [lane.lane_id, lane]));
+  const lanes = new Map<string, WorkLane[]>();
+  for (const lane of inventory.lanes) lanes.set(lane.lane_id, [...(lanes.get(lane.lane_id) ?? []), lane]);
   const emitted = new Set<string>();
   const groups: { project: WorkProject | null; lanes: WorkLane[] }[] = [];
   for (const lane of inventory.lanes) {
@@ -700,10 +701,9 @@ export function workLaneProjectGroups(inventory: WorkLanesInventory): { project:
       emitted.add(project.project_id);
       const used = new Set<string>();
       const members = project.lanes.flatMap((id) => {
-        const member = lanes.get(id);
-        if (!member || member.project_id !== project.project_id || used.has(id)) return [];
+        if (used.has(id)) return [];
         used.add(id);
-        return [member];
+        return (lanes.get(id) ?? []).filter((member) => member.project_id === project.project_id);
       });
       groups.push({ project, lanes: members });
     }
