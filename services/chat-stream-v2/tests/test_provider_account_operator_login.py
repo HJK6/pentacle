@@ -94,6 +94,43 @@ def test_missing_prompt_delivery_refuses(reply):
     with pytest.raises(AccountError): tool.publish_url(URL, "op", "message:fixture", command=command, verify=lambda: "fixture:assistant")
 
 
+@pytest.mark.parametrize(("frame_type", "reason"), [
+    ("assistant.publish.error", "assistant_publish_tags_required"),
+    ("assistant.publish.ok", "operator_delivery_failed"),
+    (None, "operator_delivery_failed"),
+])
+@pytest.mark.parametrize("alert_delivered", [True, False])
+def test_publish_refusal_alerts_front_desk_without_leaking_the_url(frame_type, reason, alert_delivered, capsys):
+    calls = []
+
+    def cli(argv, **kwargs):
+        calls.append(argv[1:])
+        if argv[1:3] == ["assistant", "publish"]:
+            body = {"error_code": "assistant_publish_tags_required", "error": URL}
+            if frame_type:
+                body["type"] = frame_type
+            return subprocess.CompletedProcess(argv, 1, json.dumps(body), URL)
+        if alert_delivered:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"type": "tell.ok", "delivery_status": "delivered"}), "")
+        return subprocess.CompletedProcess(argv, 1, json.dumps({"type": "tell.error"}), "")
+
+    with pytest.raises(AccountError, match=f"^{reason}$"):
+        tool.publish_url(URL, "op", "message:fixture", verify=lambda: "fixture:assistant",
+                         command=lambda args: tool._command(args, run=cli))
+    publish, alert = calls
+    assert publish[:2] == ["assistant", "publish"]
+    assert alert[:2] == ["tell", "assistant"]
+    assert reason in alert[2]
+    assert URL not in str(alert)
+    receipt = capsys.readouterr()
+    assert URL not in receipt.err and receipt.out == ""
+    assert json.loads(receipt.err) == {
+        "subsystem": "provider_account_operator_login",
+        "error_code": reason,
+        "front_desk_alert": "delivered" if alert_delivered else "unconfirmed",
+    }
+
+
 def test_remote_contract_uses_policy_paths_hashed_operation_and_private_fd():
     from machines import MachineConfig
     args = SimpleNamespace(host="host-target", provider="codex", account="ours", login_generation="old",

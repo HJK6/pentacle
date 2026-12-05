@@ -14,6 +14,7 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 ## 2026-12-05 (2)
 
 - Household due reminders and account login links publish when tags are required. Household reminder failure records include the daemon's refusal code when available.
+- The daemon records attempts refused for missing tags. Automated reminder and account-login publishers alert the front desk when a publication fails.
 
 ## 2026-12-05
 

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shlex
 import signal
@@ -37,11 +38,17 @@ def _command(arguments, *, run=subprocess.run):
     try:
         result = run(["agent-orch", *arguments], stdin=subprocess.DEVNULL, capture_output=True,
             text=True, timeout=30, start_new_session=True)
-        if result.returncode or len(result.stdout) > 65536: raise ValueError()
+        if len(result.stdout) > 65536: raise ValueError()
         value = json.loads(result.stdout)
         if not isinstance(value, dict): raise ValueError()
-        return value
     except Exception: raise AccountError("operator_delivery_failed") from None
+    if result.returncode == 0:
+        return value
+    if arguments[:2] == ["assistant", "publish"] and value.get("type") == "assistant.publish.error":
+        code = value.get("error_code")
+        if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", code):
+            raise AccountError(code)
+    raise AccountError("operator_delivery_failed")
 
 
 def verify_front_desk(*, command=_command):
@@ -69,11 +76,26 @@ def verify_front_desk(*, command=_command):
 def publish_url(url, operation_id, ref, *, command=_command, verify=verify_front_desk):
     authorization_url(url)
     composite = verify()
-    published = command(["assistant", "publish", "--proactive", "--request-id", operation_id + "-url",
-        "--composite-stream-id", composite, "--publish-kind", "prose", "--note-type", "problem",
-        "--ref", ref, "--tag", "none", "--message", url])
-    if published.get("type") != "assistant.publish.ok" or not published.get("publication_key"):
-        raise AccountError("operator_delivery_failed")
+    try:
+        published = command(["assistant", "publish", "--proactive", "--request-id", operation_id + "-url",
+            "--composite-stream-id", composite, "--publish-kind", "prose", "--note-type", "problem",
+            "--ref", ref, "--tag", "none", "--message", url])
+        if published.get("type") != "assistant.publish.ok" or not published.get("publication_key"):
+            raise AccountError("operator_delivery_failed")
+    except AccountError as exc:
+        code = str(exc)
+        digest = hashlib.sha256(f"{operation_id}\0{code}".encode()).hexdigest()
+        alert_status = "unconfirmed"
+        try:
+            alert = command(["tell", "assistant", f"BLOCKER Account login link publication failed: {code}",
+                             "--tell-id", "provider-account-login:blocker:" + digest])
+            if alert.get("type") == "tell.ok" and alert.get("delivery_status") == "delivered":
+                alert_status = "delivered"
+        except AccountError:
+            pass
+        print(json.dumps({"subsystem": "provider_account_operator_login", "error_code": code,
+                          "front_desk_alert": alert_status}), file=sys.stderr)
+        raise
     prompt = command(["prompt", "ask", "--title", "Complete Codex authorization",
         "--body", "Open the private authorization link just posted in this chat and complete sign-in in your routed browser. Select Done after authorization; Not yet leaves this step pending. Native completion determines login success.",
         "--question-id", operation_id + "-login", "--option", "Done", "--option", "Not yet"])
@@ -189,7 +211,6 @@ def main(argv=None):
     for name in ("policy", "host", "provider", "account", "login-generation", "new-generation", "operation-id"):
         parser.add_argument("--" + name, required=True)
     def reference(value):
-        import re
         if not re.fullmatch(r"(?:message|report|tell):\S+", value):
             raise argparse.ArgumentTypeError("expected message, report, or tell reference")
         return value

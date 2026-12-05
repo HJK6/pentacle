@@ -221,9 +221,15 @@ class Publisher:
         except (OSError, subprocess.TimeoutExpired, ValueError):
             raise Failure("rpc_unconfirmed") from None
         if child.returncode != 0 or not isinstance(body, dict):
-            code = body.get("error_code") if isinstance(body, dict) else None
-            if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", code):
-                raise Failure(code)
+            verb = args[0]
+            if verb == "assistant":
+                verb = ".".join(args[:2])
+            elif verb == "ledger":
+                verb = "_".join(args[:2])
+            if isinstance(body, dict) and body.get("type") == verb + ".error":
+                code = body.get("error_code")
+                if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", code):
+                    raise Failure(code)
             raise Failure("rpc_refused")
         return body
 
