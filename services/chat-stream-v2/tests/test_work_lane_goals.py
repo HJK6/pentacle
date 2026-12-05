@@ -284,6 +284,8 @@ def test_shared_goals_fixture_matches_inventory_and_show(cell_name):
 
 
 def test_maximum_goal_envelope_and_correlated_full_frame_budgets():
+    from test_work_projects import test_stored_projects_and_empty_rows_fit_actual_frame_budgets
+    test_stored_projects_and_empty_rows_fit_actual_frame_budgets()
     from server import _encode_frame
     from test_work_lane_spec_fields import _budget_frame
     maximum = {'goal_id': 'g_' + 'f' * 24, 'title': wire_title(('😀\\\"\n' * 100)),

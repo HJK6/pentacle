@@ -26,11 +26,15 @@ def test_create_assigns_a_stable_id_and_version_one():
         assert frame['projects'][0]['lanes'] == [lane['lane_id']]
         renamed = await op(env, 'set_text', {'title': 'Renamed'}, request='rename', project=project['project_id'], version=1)
         assert renamed['project']['version'] == 2 and renamed['project']['icon'] == 'pentacle'
+        with __import__('pytest').raises(ValueError, match='work_project_icon_invalid'):
+            await op(env, 'set_text', {'icon': None}, request='null-icon', project=project['project_id'], version=2)
+        reicon = await op(env, 'set_text', {'icon': 'shield'}, request='icon', project=project['project_id'], version=2)
+        assert reicon['project']['project_id'] == project['project_id'] and reicon['project']['version'] == 3
         retry = await op(env, 'create', payload)
         assert retry['duplicate'] and retry['project']['title'] == 'Renamed'
-        removed = await op(env, 'remove', {}, request='remove', project=project['project_id'], version=2)
+        removed = await op(env, 'remove', {}, request='remove', project=project['project_id'], version=3)
         assert removed['project']['removed_at'] and removed['project']['lanes'] == []
-        assert (await op(env, 'remove', {}, request='remove', project=project['project_id'], version=2))['duplicate']
+        assert (await op(env, 'remove', {}, request='remove', project=project['project_id'], version=3))['duplicate']
         assert not (await env.store.list_work_projects())['projects']
     run(body)
 
@@ -73,6 +77,8 @@ def test_titles_icons_membership_and_version_rules():
         for title in ('', 'x' * 61, 'bad\x01title'):
             with pytest.raises(ValueError, match='work_project_title_invalid'):
                 await op(env, 'create', {'title': title, 'icon': 'key'}, request='bad-title')
+        with pytest.raises(ValueError, match='work_project_icon_invalid'):
+            await op(env, 'create', {'title': 'Another'}, request='missing-icon')
         for icon in (None, 'unknown'):
             with pytest.raises(ValueError, match='work_project_icon_invalid'):
                 await op(env, 'create', {'title': 'Another', 'icon': icon}, request='bad-icon')
@@ -190,6 +196,10 @@ def test_project_command_round_trip_through_daemon(tmp_path):
             assert listed['projects'][0]['project_id'] == project_id
             shown = await cli_call(port, tmp_path, 'show', project_id, '--json', command='work-project')
             assert shown['project']['lanes'] == [lane['lane_id']]
+            lane_list = await cli_call(port, tmp_path, 'list', '--json')
+            lane_show = await cli_call(port, tmp_path, 'show', lane['lane_id'], '--json')
+            assert lane_list['lanes'][0]['project_id'] == project_id
+            assert lane_show['projection']['project_id'] == project_id
         finally:
             await server.close()
     run(body, str(tmp_path / 'projects.db'))
@@ -293,6 +303,10 @@ def test_title_whitespace_casefold_and_removed_title_reuse():
         first = (await op(env, 'create', {'title': 'J3', 'icon': 'shield'}, request='one'))['project']
         with pytest.raises(ValueError, match='work_project_title_conflict'):
             await op(env, 'create', {'title': 'J 3', 'icon': 'key'}, request='two')
+        def other_assistant(conn):
+            from store_work_projects import _title_unique
+            _title_unique(conn, 'J 3', 'other:assistant', None)
+        await env.store.submit(other_assistant)
         renamed = await op(env, 'set_text', {'title': ' j 3 '}, request='rename', project=first['project_id'], version=1)
         assert renamed['project']['project_id'] == first['project_id'] and renamed['project']['title'] == 'j 3'
         await op(env, 'remove', {}, request='remove', project=first['project_id'], version=2)
@@ -326,6 +340,10 @@ def test_done_lane_is_accepted_and_routing_or_foreign_lanes_are_refused():
     from test_work_lanes import seed_legacy_done
     async def body(env):
         lane = (await env.adopt(state='paused'))['lane']
+        from test_work_lanes_adoption import _admit_routing_lane
+        await _admit_routing_lane(env, 'routing-only', 'Routing', 'request')
+        with pytest.raises(ValueError, match='work_project_lane_not_found'):
+            await op(env, 'create', {'title': 'Routing', 'icon': 'key', 'lanes': ['routing-only']}, request='routing')
         await seed_legacy_done(env, lane)
         created = await op(env, 'create', {'title': 'Product', 'icon': 'key', 'lanes': [lane['lane_id']]})
         assert created['project']['lanes'] == [lane['lane_id']]
@@ -391,3 +409,49 @@ def test_frame_mixes_assistants_without_crossing_them():
         assert len(frame['projects']) == 2
         assert {p['title']: p['lanes'] for p in frame['projects']} == {'First': [lane['lane_id']], 'Second': ['wl-' + 'f' * 24]}
     run(body)
+
+
+def test_stored_projects_and_empty_rows_fit_actual_frame_budgets():
+    from server import _encode_frame
+    async def body(env):
+        for i in range(64):
+            lane = (await env.adopt(key=f'request:budget-{i}', state='paused'))['lane']
+            await op(env, 'create', {'title': '😀' * 58 + f'{i:02}', 'icon': 'briefcase', 'lanes': [lane['lane_id']]}, request=f'budget-{i}')
+        for i in range(48):
+            await op(env, 'create', {'title': f'Empty {i}', 'icon': 'key'}, request=f'empty-{i}')
+        rows, index = await env.store.work_lane_snapshot()
+        for count, limit in ((16, 320 * 1024), (64, 1310720)):
+            frame = build_frame(rows, {}, cap=count, work_index=index)
+            assert len(frame['lanes']) == len(frame['projects']) == count
+            assert all(len(p['title']) == 60 and p['icon'] == 'briefcase' for p in frame['projects'])
+            assert len(_encode_frame(frame).encode()) <= limit
+        assert len((await env.store.list_work_projects())['projects']) == 112
+    run(body)
+
+
+def test_existing_database_gains_the_project_tables(tmp_path):
+    """Open a database created by the frozen prior release, then write a project."""
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import tarfile
+    repo = Path(__file__).resolve().parents[3]
+    previous = tmp_path / 'prior'
+    previous.mkdir()
+    archive = subprocess.run(['git', '-C', str(repo), 'archive', '0ee4336a0825d08604c584b77b6b9875a551319a', 'services', 'pentacle-chat-core'], check=True, stdout=subprocess.PIPE).stdout
+    import io
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tf:
+        tf.extractall(previous, filter='data')
+    db = tmp_path / 'database' / 'state.db'
+    db.parent.mkdir()
+    old_service = previous / 'services' / 'chat-stream-v2'
+    code = '''from test_work_lanes import run\nasync def body(env):\n    await env.adopt(key="request:prior", state="paused")\nrun(body, DB)\n'''.replace('DB', repr(str(db)))
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(old_service), str(old_service / 'tests'), str(previous / 'services')])}
+    subprocess.run([sys.executable, '-c', code], cwd=old_service, env=env, check=True, capture_output=True, timeout=30)
+    async def body(env):
+        rows, index = await env.store.work_lane_snapshot()
+        assert len(rows) == 1 and len(build_frame(rows, {}, work_index=index)['lanes']) == 1
+        result = await op(env, 'create', {'title': 'Upgraded', 'icon': 'key', 'lanes': [rows[0]['lane_id']]})
+        assert result['project']['version'] == 1
+    run(body, str(db))
