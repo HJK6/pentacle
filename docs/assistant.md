@@ -444,6 +444,15 @@ batch into it. Never publish the same body twice.
 Publishing a member already closed by a batch under its own dispatch id returns
 `assistant_publication_idempotency_conflict`.
 
+### Publication tags
+
+`assistant publish` accepts repeatable `--tag goal:<epic-id>` or
+`--tag lane:<lane-id>`, or the single tag `--tag none`. When
+`thread.tags.required` is on, a new publication without tags returns
+`assistant_publish_tags_required`. The canonical direct acknowledgment
+receives a daemon-set none. The publishing receipt gives the live tags
+and unresolved targets, including on a retry. See the [thread ledger](thread-ledger.md).
+
 ## Direct-primary questions
 
 The current direct-primary seat asks with the ordinary durable `prompt ask`,

@@ -1861,7 +1861,7 @@ def tell(args: argparse.Namespace) -> int:
     return 2
 
 
-def _assistant_call(args: argparse.Namespace, payload: dict[str, object]) -> int:
+def _assistant_call(args: argparse.Namespace, payload: dict[str, object], *, plain_text=False) -> int:
     try:
         response = asyncio.run(assistant_once(
             load_config(), payload, timeout=float(getattr(args, "timeout", 30.0) or 30.0),
@@ -1875,8 +1875,19 @@ def _assistant_call(args: argparse.Namespace, payload: dict[str, object]) -> int
         _print_response(response)
         print(f"agent-orch assistant: {message}", file=sys.stderr)
         return exit_code
-    _print_response(response)
-    return 0 if str(response.get("type") or "").endswith(".ok") else 1
+    ok = str(response.get("type") or "").endswith(".ok")
+    if ok and plain_text and isinstance(response.get("text"), str):
+        print(response["text"])
+    else:
+        _print_response(response)
+    return 0 if ok else 1
+
+
+def thread_ledger(args):
+    from .thread_ledger_cli import FIELDS
+    payload = {"type": "thread_ledger." + args.ledger_action}
+    payload.update({key: getattr(args, key) for key in FIELDS if getattr(args, key, None) is not None})
+    return _assistant_call(args, payload, plain_text=not args.json)
 
 
 NOTE_TYPES = ("result", "problem", "reminder", "relay", "started", "change", "other")
@@ -1939,6 +1950,8 @@ def assistant_publish(args: argparse.Namespace) -> int:
     if getattr(args, "why", None) is not None:
         payload["note_reason"] = args.why
     payload.update({k: getattr(args,k) for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if getattr(args,k,None) is not None})
+    if getattr(args, "tags", None):
+        payload["tags"] = args.tags
     return _assistant_call(args, payload)
 
 
@@ -4657,6 +4670,7 @@ _SEND_IMAGE_BOUND_PUBLISHER_CODES = frozenset({
     "assistant_publish_reason_required", "assistant_publish_ref_not_found",
     "assistant_publish_ref_kind_not_allowed", "assistant_publish_duplicate_text",
     "assistant_publish_repeat", "publish_replay_conflict",
+    "assistant_publish_tags_required", "assistant_publish_tags_invalid",
 })
 
 
@@ -4706,7 +4720,7 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
         dispatch_id=None, reply_to_message_id=None, reply_to_question_id=None,
         dashboard_link=dashboard_link, expected_image_sha=getattr(args, "expected_image_sha", None),
         evidence_refs_json=None, publish_kind=None, request_id=request_id,
-        upload_request_id=request_id, response_state=None,
+        upload_request_id=request_id, response_state=None, tags=getattr(args, "tags", None),
     )
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
@@ -4787,7 +4801,8 @@ def send_design_link(args: argparse.Namespace) -> int:
         return 2
     return _send_local_image(argparse.Namespace(
         **{**vars(args), "path": path, "dashboard_link": link, "expected_image_sha": expected_sha,
-           "request_id": "send-design-link:" + (args.request_id or str(uuid.uuid4()))},
+           "request_id": "send-design-link:" + (args.request_id or str(uuid.uuid4())),
+           "tags": getattr(args, "tags", None)},
     ))
 
 
@@ -5819,6 +5834,9 @@ def build_parser() -> argparse.ArgumentParser:
     thread_parser.add_argument("--cursor")
     thread_parser.add_argument("--timeout", type=float, default=30.0)
     thread_parser.set_defaults(func=thread)
+
+    from . import thread_ledger_cli
+    thread_ledger_cli.register(subparsers, thread_ledger)
     spawn_parser.add_argument("--objective", help="One-line objective; derived from the brief when omitted and truncated to 120 code points")
     spawn_parser.add_argument(
         "--visibility", choices=["default", "nested", "hidden"],
@@ -6256,6 +6274,9 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_publish_parser.add_argument("--evidence-refs-json")
     assistant_publish_parser.add_argument("--timeout", type=float, default=30.0)
     assistant_publish_parser.add_argument("--message", required=True)
+    for publication in (assistant_publish_parser, send_file_parser, send_image_parser, design_link_parser):
+        publication.add_argument("--tag", dest="tags", action="append",
+                                 help="Publication goal:<id>, lane:<id>, or none (repeatable)")
     for owed_flags_parser in (assistant_publish_parser, send_file_parser):
         owed_flags_parser.add_argument("--owes")
         owed_flags_parser.add_argument("--owes-due")

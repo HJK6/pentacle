@@ -226,6 +226,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             payload['response_state'] = 'final'
         if evidence is not None:
             payload['evidence_refs'] = evidence
+        if getattr(args, 'tags', None):
+            payload['tags'] = args.tags
         response = asyncio.run(assistant_once(config, payload, timeout=args.timeout))
         # Never echo arbitrary server text or advisory receipt fields.
         if isinstance(response, dict) and response.get('type') == 'assistant.publish.ok':
@@ -242,6 +244,14 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             closed = response.get('closed_owed_ids')
             if isinstance(closed, list) and all(isinstance(i, str) and re.fullmatch(r'owed-[0-9a-f]{12}', i) for i in closed):
                 result['closed_owed_ids'] = closed
+            for field in ('tags', 'tags_unresolved'):
+                value = response.get(field)
+                if field == 'tags_unresolved' and field in response and value is None:
+                    result[field] = None
+                elif isinstance(value, list) and all(isinstance(item, str) and (
+                        item == 'none' or re.fullmatch(r'[^\x00-\x1f\x7f:,]+:[A-Za-z0-9_.:-]+', item))
+                        for item in value):
+                    result[field] = value
             _print(result)
             return 0
         code = response.get('error_code') if isinstance(response, dict) else None
@@ -254,8 +264,11 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             'assistant_publish_note_type_required', 'assistant_publish_ref_required',
             'assistant_publish_ref_not_found', 'assistant_publish_ref_kind_not_allowed',
             'assistant_publish_duplicate_text', 'assistant_publish_desk_dispatch',
-            'assistant_publish_reason_required', 'assistant_publish_repeat') else 'publish_failed'
+            'assistant_publish_reason_required', 'assistant_publish_repeat',
+            'assistant_publish_tags_required', 'assistant_publish_tags_invalid') else 'publish_failed'
         result = {'type': 'assistant.publish.error', 'error_code': safe, 'upload_id': upload_id}
+        if safe == 'assistant_publish_tags_required':
+            result['error'] = 'Use --tag goal:<id>, --tag lane:<id> or --tag none.'
         if code in ('assistant_publish_duplicate_text', 'assistant_publish_repeat') and isinstance(response.get('error'), str):
             prefix, _, event_id = response['error'].partition(':')
             if prefix == code and event_id.isdecimal():

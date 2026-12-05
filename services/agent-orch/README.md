@@ -361,6 +361,20 @@ agent-orch send-file --upload-id <id> --to home:assistant --proactive
 
 `send-file --proactive` uploads the path (printing the receipt first), then sends one `assistant.publish` with `attachment_ids=[<upload_id>]` and no dispatch or reply IDs. `--publish-kind` is `status` (default) or `prose`; `--request-id` defaults to `send-file:<upload_id>`. A retry with the same upload and caption returns `"duplicate": true`; a different caption on the same key is refused as `publish_replay_conflict`, so pass a fresh `--request-id` to post the same file twice. `--dispatch-id`, `--reply-to-message-id`, `--reply-to-question-id`, `--evidence-refs-json` and a `--publish-kind` other than `status`/`prose` are refused with `--proactive` before any network call (`proactive_fields_invalid`). Deploy the daemon before the CLI: an older daemon refuses proactive attachment publishes. The equivalent two-step form is `agent-orch assistant publish --proactive --publish-kind status --message "" --attachment-ids-json '["<upload_id>"]' …`. Any other seat gets `publish_not_authorized` and keeps its upload receipt; it hands that receipt to the front desk, which publishes it. Correlated dispatch replies are unchanged ([chat file delivery](../../docs/chat_file_delivery.md)).
 
+## Thread ledger
+
+Use repeatable `--tag goal:<epic-id>`, `--tag lane:<lane-id>` or
+`--tag none` with `assistant publish`, `send-file`, `send-image` and
+`send-design-link` when they publish into the assistant chat. The receipt
+returns the tags and unresolved targets.
+
+`agent-orch thread-ledger timeline --lane <lane-id>` lists a lane's activity.
+Use `thread-ledger tags` to read a subject's tag episodes and
+`thread-ledger tag add` or `tag remove` to correct them. See the
+[thread ledger guide](../../docs/thread-ledger.md) for settings, audit,
+rebuild and access. Use `agent-orch thread <child> --cursor <cursor>` for a
+child seat's chat history.
+
 ## Saved question answers
 
 A successful answer acknowledgment means the answer is saved. Delivery to the asking agent uses one durable notice identity and survives a client disconnect or daemon restart. A retry of the same answer reconciles that identity; a conflicting answer is rejected.

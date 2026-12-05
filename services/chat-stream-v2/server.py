@@ -46,6 +46,8 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 from pathlib import Path
+
+import thread_ledger
 from weakref import WeakValueDictionary
 
 try:
@@ -1100,6 +1102,7 @@ class Server:
             "assistant.brief": self._on_assistant_brief,
             **{"coordination.hold." + action: self._on_coordination_hold for action in ("acquire", "release", "list")},
             "assistant.publish": self._on_assistant_publish,
+            **{"thread_ledger." + action: self._on_thread_ledger for action in thread_ledger.ACTIONS},
             **{"assistant.owed." + action: self._on_assistant_owed for action in ("open", "close", "list", "show")},
             **{"assistant.priorities." + action: self._on_assistant_priorities for action in ("list", "add", "move", "remove", "owner")},
             "assistant.operation": self._on_assistant_operation,
@@ -5372,6 +5375,15 @@ class Server:
             return {"type": msg["type"] + ".ok", **result}
         except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+
+    async def _on_thread_ledger(self, msg: dict[str, Any]) -> dict[str, Any]:
+        ledger = thread_ledger.Ledger(self.store, self.assistant_composite, self)
+        action = msg["type"].removeprefix("thread_ledger.")
+        try:
+            result = await ledger.request(action, msg, msg.get("_auth_context") or {})
+        except ValueError as exc:
+            raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+        return {"type": msg["type"] + ".ok", **result}
 
     async def _on_assistant_publish(self, msg: dict[str, Any]) -> dict[str, Any]:
         composite = self._composite_for_message(msg)

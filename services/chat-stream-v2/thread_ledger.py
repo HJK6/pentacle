@@ -1,0 +1,370 @@
+"""Authorized reads, corrections and atomic reconstruction of the thread ledger."""
+
+from collections import Counter
+import json
+import sqlite3
+
+from retention import RetentionError, history_query
+from store_routing import _assistant_actor_conn
+from thread_filing import SOURCES
+import thread_tags as tags
+
+ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief",
+                     "setting.get", "setting.set", "rebuild"})
+WRITES = frozenset({"tag.add", "tag.remove", "setting.set"})
+UNAUTHORIZED = "thread_ledger_unauthorized"
+SOURCE_READ_ERRORS = (RetentionError, sqlite3.Error, OSError, KeyError, TypeError, ValueError)
+
+
+def _actor_role(conn, composite, server, auth):
+    if auth.get("scoped_principal") or auth.get("dot_principal"):
+        raise ValueError(UNAUTHORIZED)
+    principal = auth.get("operator_principal") or ""
+    if auth.get("operator_authenticated") is True and principal.startswith("operator:"):
+        return "operator", principal, None
+    stream, generation = auth.get("stream_id"), auth.get("session_generation")
+    if auth.get("token_verified") is not True or not stream or not generation:
+        raise ValueError(UNAUTHORIZED)
+    try:
+        _assistant_actor_conn(conn, stream, generation)
+    except ValueError as exc:
+        raise ValueError(UNAUTHORIZED) from exc
+    if composite is not None:
+        binding = composite.owed.binding(conn)
+        if (binding.get("stream_id"), binding.get("generation")) == (stream, generation):
+            return "desk", stream, generation
+    rulings = getattr(server, "lane_rulings", None)
+    if rulings is not None:
+        advisor = rulings.binding_conn(conn)
+        if (advisor.get("state") in {"ready", "same_primary"}
+                and (advisor.get("stream_id"), advisor.get("generation")) == (stream, generation)):
+            return "advisor", stream, generation
+    return "seat", stream, generation
+
+
+def _subject(args, role, actor):
+    identity = args.get("subject")
+    if not isinstance(identity, str):
+        raise ValueError("thread_subject_invalid")
+    kind, _, key = identity.partition(":")
+    stream = args.get("stream")
+    if kind not in tags.SUBJECT_KINDS or not key or (stream is not None and not isinstance(stream, str)):
+        raise ValueError("thread_subject_invalid")
+    if role == "seat":
+        if kind not in {"direct_message", "direct_reply"} or stream not in (None, actor):
+            raise ValueError(UNAUTHORIZED)
+        stream = actor
+    return kind, key, stream
+
+
+def _find_subject(conn, args, role, actor, *, correcting=False):
+    kind, key, stream = _subject(args, role, actor)
+    entry = tags.resolve(conn, kind, key, stream)
+    if entry is not None:
+        return entry if correcting else entry.subject
+    if not correcting:
+        params = (kind, key) if stream is None else (kind, key, stream)
+        scope = "" if stream is None else " AND subject_stream=?"
+        stored = conn.execute(
+            "SELECT DISTINCT subject_stream FROM v2_thread_tags WHERE subject_kind=? AND subject_id=?"
+            + scope + " LIMIT 2", params).fetchall()
+        if len(stored) > 1:
+            raise ValueError("thread_subject_ambiguous")
+        if stored:
+            return (kind, stored[0][0], key)
+    raise ValueError("thread_subject_not_found")
+
+
+def progress(conn):
+    positions = {row["source"]: row["happened_at"] for row in conn.execute(
+        "SELECT source,happened_at FROM v2_thread_filing_state WHERE subject_stream='' AND subject_id=''")}
+    paused = tags.setting(conn, tags.FILING) != "on"
+    return {source: positions.get(source) for source in SOURCES}, paused
+
+
+def progress_text(reached, paused):
+    status = " paused" if paused else ""
+    return "\n".join(f"{source} reached {when or 'none'}{status}" for source, when in reached.items())
+
+
+def _goal_lanes(state):
+    return {identity: (record.get("facts") or {}).get("lane_id")
+            for identity, record in state.get("goal_observations", {}).items()}
+
+
+def _target(args, *, stream_ok=True):
+    choices = ("goal", "lane", "stream") if stream_ok else ("goal", "lane")
+    selected = [(name, args[name]) for name in choices if args.get(name) is not None]
+    if len(selected) != 1 or not isinstance(selected[0][1], str) or not selected[0][1].strip():
+        raise ValueError("thread_target_invalid")
+    return selected[0]
+
+
+def _date(value):
+    try:
+        return tags.timestamp(tags.instant(value))
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("thread_time_invalid") from exc
+
+
+def _entry_out(row):
+    item = dict(row)
+    item["pointer"] = json.loads(item.pop("pointer_json"))
+    item["source_missing"] = bool(item["source_missing"])
+    return item
+
+
+def timeline_rows(conn, target, *, limit=50, before=None, kinds=None, goal_lanes=None):
+    kind, identity = target
+    if type(limit) is not int or not 0 < limit < 2**63:
+        raise ValueError("thread_limit_invalid")
+    params = []
+    where = []
+    if kind == "stream":
+        where.append("e.subject_stream=?")
+        params.append(identity)
+    else:
+        filter_sql = "(t.target_kind=? AND t.target_id=?)"
+        params.extend((kind, identity))
+        if kind == "lane":
+            if goal_lanes is None:
+                goal_lanes = _goal_lanes(tags._state_conn(conn))
+            goals = [goal for goal, lane in goal_lanes.items() if lane == identity]
+            if goals:
+                marks = ",".join("?" for _ in goals)
+                filter_sql += f" OR (t.target_kind='goal' AND t.target_id IN ({marks}))"
+                params.extend(goals)
+        where.append("""EXISTS (SELECT 1 FROM v2_thread_tags t
+            WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream AND t.subject_id=e.subject_id
+            AND t.retired_at IS NULL AND (""" + filter_sql + "))")
+    if before is not None:
+        where.append("e.happened_at<?")
+        params.append(_date(before))
+    if kinds:
+        where.append("e.entry_kind IN (" + ",".join("?" for _ in kinds) + ")")
+        params.extend(kinds)
+    return [_entry_out(row) for row in conn.execute(
+        "SELECT e.* FROM v2_thread_entries e WHERE " + " AND ".join(where) +
+        " ORDER BY e.happened_at DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT ?", (*params, limit))]
+
+
+def entry_line(row):
+    key = f"{row['subject_kind']}:{row['subject_id']}"
+    if row["subject_stream"]:
+        key += " " + row["subject_stream"]
+    detail = (" " + row["detail"]) if row["detail"] else ""
+    missing = " [source missing]" if row["source_missing"] else ""
+    return f"{row['happened_at']} {row['entry_kind']}{detail} {row['author']} {key} {row['opening_words']}{missing}".rstrip()
+
+
+def rollback_wait(conn):
+    """Frozen dispatches and notices close on different durable receipts."""
+    dispatches = history_query(conn, f"""SELECT r.dispatch_id FROM {tags.ROUTE_TABLE} r
+        WHERE r.dispatch_id IS NOT NULL
+        AND instr(json_extract(r.route_json,'$.direct_envelope.publish_command'),' --tag ')>0
+        AND NOT EXISTS (SELECT 1 FROM {tags.PUBLICATION_TABLE} p
+            WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id AND p.publish_kind='prose'
+            AND json_extract(p.canonical_payload_json,'$.response_state')='final')
+        ORDER BY r.dispatch_id""").fetchall()
+    notices = conn.execute("""SELECT notice_id,body FROM v2_outbound_notices
+        WHERE kind='dispatch_no_reply' AND delivered_at IS NULL AND terminal_at IS NULL
+        ORDER BY notice_id""")
+    tagged_notices = []
+    for row in notices:
+        _, found, tail = row["body"].rpartition("\nFinal: ")
+        if found and " --tag " in tail.partition("\n")[0]:
+            tagged_notices.append(row["notice_id"])
+    return {"dispatches": [row[0] for row in dispatches], "notices": tagged_notices}
+
+
+def _audit_category(conn, join, where, args, *, examples=True, extra=""):
+    source = "FROM v2_thread_entries e " + join + " WHERE " + where
+    counts = {row[0]: row[1] for row in conn.execute(
+        "SELECT e.entry_kind,count(*) " + source + " GROUP BY e.entry_kind", args)}
+    samples = [dict(row) for row in conn.execute(
+        "SELECT e.entry_kind,e.subject_kind,e.subject_stream,e.subject_id" + extra + " " + source
+        + " ORDER BY e.happened_at DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT 50", args)] if examples else []
+    return {"total": sum(counts.values()), "by_kind": counts, "examples": samples}
+
+
+def audit_rows(conn, since):
+    boundary, args = (" AND e.happened_at>=?", (_date(since),)) if since is not None else ("", ())
+    join_tags = """JOIN v2_thread_tags t ON t.subject_kind=e.subject_kind AND
+        t.subject_stream=e.subject_stream AND t.subject_id=e.subject_id AND t.retired_at IS NULL"""
+    join_replies = """JOIN v2_thread_filing_state f ON f.source='reply'
+        AND f.subject_stream=e.subject_stream AND f.subject_id=e.subject_id"""
+    known_goals = tuple(_goal_lanes(tags._state_conn(conn)))
+    unknown_goal = "t.target_kind='goal'"
+    if known_goals:
+        unknown_goal += " AND t.target_id NOT IN (" + ",".join("?" for _ in known_goals) + ")"
+    unknown_lane = """t.target_kind='lane' AND NOT EXISTS (
+        SELECT 1 FROM v2_assistant_composite_lanes l WHERE l.lane_id=t.target_id)"""
+    data = {
+        "none": _audit_category(conn, join_tags, "t.target_kind='none'" + boundary, args, examples=False),
+        "no_reply": _audit_category(conn, join_replies,
+                                    "e.entry_kind='direct_message' AND f.reply_state='no_reply'" + boundary, args),
+        "unknown_target": _audit_category(conn, join_tags,
+                                          f"(({unknown_goal}) OR ({unknown_lane}))" + boundary,
+                                          (*known_goals, *args), extra=",t.target_kind,t.target_id"),
+        "missing_source": _audit_category(conn, "", "e.source_missing=1" + boundary, args),
+    }
+    return data, rollback_wait(conn)
+
+
+def _audit_lines(categories, waiting):
+    lines = []
+    for label, category in categories.items():
+        detail = ", ".join(f"{kind} {count}" for kind, count in sorted(category["by_kind"].items()))
+        lines.append(f"{label} {category['total']}" + (f" ({detail})" if detail else ""))
+        for row in category["examples"]:
+            target = f" {row['target_kind']}:{row['target_id']}" if "target_kind" in row else ""
+            lines.append(f"  {row['entry_kind']} {row['subject_kind']}:{row['subject_id']} "
+                         f"{row['subject_stream']}{target}".rstrip())
+    for kind, identities in waiting.items():
+        lines.append(f"open tagged {kind} {len(identities)}")
+        lines.extend(f"  {identity}" for identity in identities)
+    return lines
+
+
+def _rebuild_rows(conn, cutoff):
+    tags.archived_event_table(conn)
+    subjects = conn.execute("""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_entries WHERE written_at<=?
+        UNION SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags WHERE set_at<=?""",
+                            (cutoff, cutoff)).fetchall()
+    writes = []
+    for kind, stream, identity in subjects:
+        subject = (kind, stream, identity)
+        entry = tags.resolve(conn, kind, identity, stream)
+        if entry is not None:
+            writes.append(entry.values(cutoff))
+            continue
+        old = conn.execute(
+            f"""SELECT subject_kind,subject_stream,subject_id,entry_kind,happened_at,author,
+                opening_words,detail,pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}""",
+            subject).fetchone()
+        if old is not None:
+            writes.append((*old, 1, cutoff))
+        else:
+            earliest = conn.execute(
+                f"SELECT set_at FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} ORDER BY set_at,id LIMIT 1",
+                subject).fetchone()[0]
+            writes.append(tags.Entry(subject, kind, earliest, "", "", {}, missing=True).values(cutoff))
+    return writes
+
+
+def _tag_line(row):
+    setter = row["set_by"] + ("@" + row["set_generation"] if row["set_generation"] else "")
+    label = tags.tag_text((row["target_kind"], row["target_id"]))
+    line = f"{label} {row['origin']} set by {setter} at {row['set_at']}"
+    if row["retired_at"] is not None:
+        retirer = row["retired_by"] + ("@" + row["retired_generation"] if row["retired_generation"] else "")
+        line += f" retired by {retirer} at {row['retired_at']}"
+    return line
+
+
+class Ledger:
+    def __init__(self, store, composite=None, server=None):
+        self.store, self.composite, self.server = store, composite, server
+
+    def _authorize(self, conn, action, auth):
+        role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+        if (role == "advisor" and (action in WRITES or action == "rebuild")
+                or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove"}):
+            raise ValueError(UNAUTHORIZED)
+        return role, actor, generation
+
+    async def request(self, action, args, auth):
+        if action not in ACTIONS:
+            raise ValueError("thread_action_invalid")
+        if action == "rebuild":
+            return await self._rebuild(auth)
+        if action == "brief":
+            from thread_brief import brief
+            return await brief(self, _target(args, stream_ok=False), auth)
+
+        def operation(conn):
+            role, actor, generation = self._authorize(conn, action, auth)
+            if action in {"tag.add", "tag.remove"}:
+                entry = _find_subject(conn, args, role, actor, correcting=True)
+                target = tags.parse_tag(args.get("tag"), tags.setting(conn, tags.KINDS).split(","))
+                row = tags.apply_tag(conn, entry, target, action.split(".")[1],
+                                     origin="correction", actor=actor, generation=generation)
+                return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
+            if action == "setting.set":
+                name = args.get("name")
+                value = tags.set_setting(conn, name, args.get("value"))
+                return {"name": name, "value": value, "text": f"{name} {value}"}
+            reached, paused = progress(conn)
+            heading = progress_text(reached, paused)
+            result = {"reached": reached, "paused": paused}
+            if action == "tags":
+                subject = _find_subject(conn, args, role, actor)
+                rows = tags.episodes(conn, subject)
+                result.update(subject=list(subject), episodes=rows)
+                lines = [_tag_line(row) for row in rows]
+            elif action == "timeline":
+                target = _target(args)
+                if role == "seat" and target != ("stream", actor):
+                    raise ValueError(UNAUTHORIZED)
+                entry_kind = args.get("kind")
+                if entry_kind is not None and (not isinstance(entry_kind, str)
+                                               or entry_kind not in tags.SUBJECT_KINDS | {"lane_update"}):
+                    raise ValueError("thread_entry_kind_invalid")
+                rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
+                                     kinds=(entry_kind,) if entry_kind else None)
+                result["entries"] = rows
+                lines = [entry_line(row) for row in rows]
+            elif action == "audit":
+                categories, waiting = audit_rows(conn, args.get("since"))
+                result.update(categories=categories, rollback_wait=waiting)
+                lines = _audit_lines(categories, waiting)
+            else:
+                name = args.get("name")
+                value = tags.setting(conn, name)
+                result.update(name=name, value=value)
+                lines = [f"{name} {value}"]
+            return result | {"text": "\n".join([heading, *lines])}
+
+        if action in WRITES:
+            def write(conn):
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    return operation(conn)
+            return await self.store.submit(write)
+        if action in {"tags", "audit"}:
+            return await self.store.read_history(operation, fenced=True)
+        return await self.store.read_feature(operation)
+
+    async def _rebuild(self, auth):
+        cutoff = tags.timestamp()
+
+        def prepare(conn):
+            self._authorize(conn, "rebuild", auth)
+            try:
+                return _rebuild_rows(conn, cutoff)
+            except SOURCE_READ_ERRORS as exc:
+                raise ValueError("thread_rebuild_source_unavailable") from exc
+
+        try:
+            rows = await self.store.read_history(prepare, fenced=True)
+        except (RetentionError, sqlite3.Error, OSError) as exc:
+            raise ValueError("thread_rebuild_source_unavailable") from exc
+
+        def swap(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._authorize(conn, "rebuild", auth)
+                conn.execute("DELETE FROM v2_thread_entries WHERE written_at<=?", (cutoff,))
+                conn.executemany(tags.INSERT_ENTRY + " ON CONFLICT DO NOTHING", rows)
+                entries = conn.execute(
+                    "SELECT entry_kind, source_missing, count(*) FROM v2_thread_entries GROUP BY 1,2").fetchall()
+                counts, missing = Counter(), Counter()
+                for kind, gone, count in entries:
+                    counts[kind] += count
+                    if gone:
+                        missing[kind] += count
+                lines = [f"cutoff {cutoff}"]
+                lines.extend(f"{kind} {count} ({missing[kind]} missing)" for kind, count in sorted(counts.items()))
+                return {"cutoff": cutoff, "counts": dict(counts), "missing": dict(missing), "text": "\n".join(lines)}
+
+        return await self.store.submit(swap)

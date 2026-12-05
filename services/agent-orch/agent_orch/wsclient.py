@@ -1766,7 +1766,8 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
     # in that hello, never as extra fields in the publication/operation body.
     from_stream_id = _resolved_rpc_from_stream_id()
     verb = str(payload.get("type") or "")
-    if verb not in {"assistant.priorities.list", "assistant.priorities.add", "assistant.priorities.move", "assistant.priorities.remove", "assistant.priorities.owner", "assistant.brief", "assistant.owed.open", "assistant.owed.close", "assistant.owed.list", "assistant.owed.show", "assistant.publish", "assistant.operation", "assistant.binding", "assistant.rebind",
+    from .thread_ledger_cli import VERBS as THREAD_LEDGER_VERBS
+    if verb not in THREAD_LEDGER_VERBS and verb not in {"assistant.priorities.list", "assistant.priorities.add", "assistant.priorities.move", "assistant.priorities.remove", "assistant.priorities.owner", "assistant.brief", "assistant.owed.open", "assistant.owed.close", "assistant.owed.list", "assistant.owed.show", "assistant.publish", "assistant.operation", "assistant.binding", "assistant.rebind",
                     "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",
                     # Work-lanes v1 read verbs (`agent-orch work-lane list|show|adopt --preview`);
                     # the mutators stay `assistant.operation` with `operation: work_lane.*`.
@@ -1777,7 +1778,14 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
                                  keep=False, from_stream_id=from_stream_id, identity_with_token=True)
     prefix = verb
     payload.setdefault("request_id", f"assistant-{uuid.uuid4()}")
-    if verb.startswith("assistant.priorities."):
+    if verb in THREAD_LEDGER_VERBS:
+        identity = resolve_outbound_identity(from_stream_id)
+        if identity.kind == "operator" and resolve_operator_token(config).form == "envelope":
+            return await _operator_envelope_rpc(config, payload, caller=None, prefix=prefix, timeout=timeout)
+        if identity.kind == "seat":
+            from dataclasses import replace
+            config = replace(config, token="", operator_token_source=None)
+    elif verb.startswith("assistant.priorities."):
         identity = resolve_outbound_identity(from_stream_id)
         if identity.kind not in {"service", "ambiguous"} and resolve_operator_token(config).form == "envelope":
             return await _operator_envelope_rpc(config, payload, caller=from_stream_id, prefix=prefix, timeout=timeout)
