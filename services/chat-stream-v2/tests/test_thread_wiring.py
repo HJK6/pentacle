@@ -256,7 +256,8 @@ async def _fixture_composite(server, store, generation):
 
 
 @pytest.mark.asyncio
-async def test_real_dispatch_leaves_reads_unlocked_and_fences_the_rebuild_swap(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rebuild_revocation", ["role", "actor"])
+async def test_real_dispatch_leaves_reads_unlocked_and_fences_the_rebuild_swap(tmp_path, monkeypatch, rebuild_revocation):
     async with fixture(tmp_path, host="fixture-host") as (_, _, comms, _, sessions, store):
         await store.update_session("fixture-host", "v2-test", pane_pid="4242")
         await sessions.refresh()
@@ -287,6 +288,15 @@ async def test_real_dispatch_leaves_reads_unlocked_and_fences_the_rebuild_swap(t
             assert lock.locked()
             return native_tag(*args, **kwargs)
 
+        async def close_actor():
+            await store.update_session("fixture-host", "v2-test", status="closed")
+
+        def unbind(conn):
+            with conn:
+                conn.execute("""INSERT INTO v2_assistant_direct_binding
+                    (name,stream_id,generation,revision,updated_at) VALUES ('assistant',?,?,1,?)""",
+                    ("fixture-host:replacement", "replacement", tags.timestamp()))
+
         try:
             async with _socket(url, seat=SEAT) as read_client, _socket(url, seat=SEAT) as send_client:
                 for action, function, native in (("timeline", "timeline_rows", native_timeline),
@@ -307,12 +317,10 @@ async def test_real_dispatch_leaves_reads_unlocked_and_fences_the_rebuild_swap(t
                                                                        text=f"Synthetic send during {action}"), 3)
                             assert send["type"] == "send.result", send
                             if action == "rebuild":
-                                def unbind(conn):
-                                    with conn:
-                                        conn.execute("""INSERT INTO v2_assistant_direct_binding
-                                            (name,stream_id,generation,revision,updated_at) VALUES ('assistant',?,?,1,?)""",
-                                            ("fixture-host:replacement", "replacement", tags.timestamp()))
-                                await store.submit(unbind)
+                                if rebuild_revocation == "actor":
+                                    await close_actor()
+                                else:
+                                    await store.submit(unbind)
                         finally:
                             release.set()
                             result = await request
@@ -323,8 +331,11 @@ async def test_real_dispatch_leaves_reads_unlocked_and_fences_the_rebuild_swap(t
                             assert (await send_client("thread_ledger.tag.add", "locked-correction",
                                 subject="spec_completion:sample", tag="goal:epic_example"))["type"] == "thread_ledger.tag.add.ok"
                     else:
-                        assert result.get("error_code") == "thread_ledger_unauthorized"
+                        expected = {"actor": "actor_generation_changed", "role": "thread_ledger_unauthorized"}
+                        assert result.get("error_code") == expected[rebuild_revocation], result
                         assert await store.submit(entry_snapshot) == before
+                if rebuild_revocation == "actor":
+                    return  # The rebuild assertion closed this seat.
                 parked, release = threading.Event(), threading.Event()
                 def final_hold(*parts, **kw):
                     parked.set()
@@ -334,7 +345,7 @@ async def test_real_dispatch_leaves_reads_unlocked_and_fences_the_rebuild_swap(t
                 request = asyncio.create_task(read_client("thread_ledger.timeline", "closed-read", stream=SEAT))
                 try:
                     assert await asyncio.to_thread(parked.wait, 3)
-                    await store.update_session("fixture-host", "v2-test", status="closed")
+                    await close_actor()
                 finally:
                     release.set()
                 result = await request
