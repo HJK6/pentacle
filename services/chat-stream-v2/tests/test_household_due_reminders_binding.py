@@ -29,6 +29,27 @@ def reply(config, **changes):
             "revision": 1, "composite_stream_id": config["composite_stream_id"], **changes}
 
 
+@pytest.mark.parametrize(("frame_type", "error_code", "expected"), [
+    ("assistant.publish.error", "assistant_publish_tags_required", "assistant_publish_tags_required"),
+    ("assistant.publish.error", "free-form private detail", "rpc_refused"),
+    ("assistant.publish.error", None, "rpc_refused"),
+    (None, "assistant_publish_tags_required", "rpc_refused"),
+    ("assistant.publish.ok", "assistant_publish_tags_required", "rpc_refused"),
+    ("tell.error", "assistant_publish_tags_required", "rpc_refused"),
+])
+def test_rpc_preserves_safe_daemon_refusal_codes(setup, monkeypatch, frame_type, error_code, expected):
+    def refused(command, **kwargs):
+        response = {"error_code": error_code, "error": "private diagnostic detail"}
+        if frame_type is not None:
+            response["type"] = frame_type
+        return subprocess.CompletedProcess(command, 1, json.dumps(response))
+
+    monkeypatch.setattr(tool.subprocess, "run", refused)
+    with pytest.raises(tool.Failure) as failure:
+        tool.Publisher(setup).rpc(["assistant", "publish"])
+    assert str(failure.value) == expected
+
+
 @pytest.mark.parametrize("changes", [{"stream_id": "fixture-host:desk-b"}, {"generation": "gen-b"},
                                       {"revision": 2}, {"composite_stream_id": "other:assistant"}])
 def test_hint_rpc_disagreement_refuses_every_outbound(setup, monkeypatch, changes):

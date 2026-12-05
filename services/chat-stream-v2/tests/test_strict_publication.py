@@ -289,26 +289,45 @@ def test_proactive_message_reference_resolves_archived_route(tmp_path):
 
 
 def test_provider_login_publish_accepted_with_caller_reference():
+    import subprocess
+    import sys
+
+    from tools.disposable_smoke import disposable_composite
+    from tools.proactive_note_probe import prepare
     from tools import provider_account_operator_login as login
-    async def body(h):
-        await h.route('login-request')
-        loop = asyncio.get_running_loop()
-        def command(argv):
-            if argv[:2] == ['prompt', 'ask']:
-                return {'type': 'prompt.ask.ok', 'question': {'question_id': 'q', 'notification_id': 'n'},
-                        'notification': {'surfaced_to_stream_id': ASSISTANT}}
-            words = argv[2:]
-            words.remove('--proactive')
-            payload = {words[i][2:].replace('-', '_'): words[i + 1] for i in range(0, len(words), 2)}
-            payload['_auth_context'] = {'token_verified': True, 'stream_id': ROOT, 'session_generation': h.generation}
-            return asyncio.run_coroutine_threadsafe(h.composite.publish(payload, actor_stream_id=ROOT), loop).result(timeout=5)
-        result = await asyncio.to_thread(login.publish_url, 'https://auth.openai.com/oauth/authorize?state=synthetic',
-                                         'login-op', 'message:login-request', command=command,
-                                         verify=lambda: ASSISTANT)
-        assert result['publication_id'] == 'login-op-url'
-        event = (await h.answers())[0]
-        assert event['note_type'] == 'problem' and event['ref'] == 'message:login-request'
-    run(body, strict=True)
+
+    async def body():
+        async with disposable_composite(operator_composite='operator-excluded:assistant') as harness:
+            composite = await prepare(harness)
+            ledger = harness['server'].thread_ledger
+            await ledger.initialize()
+            composite.thread_ledger = ledger
+            auth = {'operator_authenticated': True, 'operator_principal': 'operator:fixture'}
+            await ledger.request('setting.set', {'name': 'thread.tags.required', 'value': 'on'}, auth)
+            target = harness['target']
+
+            def cli(argv, **kwargs):
+                return subprocess.run([sys.executable, '-m', 'agent_orch.cli', *argv[1:]],
+                                      env=harness['cli_env'], **kwargs)
+
+            def command(argv):
+                if argv[:2] == ['prompt', 'ask']:
+                    return {'type': 'prompt.ask.ok', 'question': {'question_id': 'q', 'notification_id': 'n'},
+                            'notification': {'surfaced_to_stream_id': target}}
+                return login._command(argv, run=cli)
+
+            result = await asyncio.to_thread(
+                login.publish_url, 'https://auth.openai.com/oauth/authorize?state=synthetic',
+                'login-op', 'message:note-trigger', command=command, verify=lambda: target,
+            )
+            assert result['publication_id'] == 'login-op-url'
+            events = await harness['store'].fetch_session_event_tail(target, limit=10)
+            [event] = [row for row in events if row.get('message_id') == 'publication:login-op-url']
+            assert event['note_type'] == 'problem' and event['ref'] == 'message:note-trigger'
+            tagged = await ledger.request('tags', {'subject': 'publication:login-op-url'}, auth)
+            assert [episode['target_kind'] for episode in tagged['episodes']] == ['none']
+
+    asyncio.run(body())
 
 
 def test_proactive_note_validation_deduplication_and_replay():

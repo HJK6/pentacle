@@ -3,6 +3,7 @@
 Only credential storage and the FD pane sink are counterparts. No prompts/providers.
 """
 import asyncio
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -41,11 +42,18 @@ class DeskSink(Comms):
 def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypatch):
     original_run = tool.subprocess.run
     children = []
+    refuse_reminder = False
+
     def recorded_run(*args, **kwargs):
         children.append((args[0], kwargs["env"]))
+        command = args[0]
+        if refuse_reminder and command[2:4] == ["assistant", "publish"]:
+            start = command.index("--tag")
+            return original_run(command[:start] + command[start+2:], **kwargs)
         return original_run(*args, **kwargs)
     monkeypatch.setattr(tool.subprocess, "run", recorded_run)
     async def journey():
+        nonlocal refuse_reminder
         store = Store(str(tmp_path / "sessions.db")); store.start()
         sink = None; server = None; composite = None
         try:
@@ -86,6 +94,10 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             await sessions.refresh()
             server = assemble_server(host="127.0.0.1", port=0, store=store, sessions=sessions, comms=sink, ledger=Ledger(store, sessions, sink), local_host=host)
             server.assistant_composite = composite
+            await server.thread_ledger.initialize()
+            composite.thread_ledger = server.thread_ledger
+            await server.thread_ledger.request("setting.set", {"name": "thread.tags.required", "value": "on"},
+                {"operator_authenticated": True, "operator_principal": "operator:fixture"})
             port = await server.bind()
             # The real CLI authenticates only through these fixture seat token files.
             # Production credential bytes and HOME are never read or changed here.
@@ -100,6 +112,7 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             key = "household-due:2026-11-12"; text = "Due today · Thu, Nov 12\n• Synthetic filter"
             first_reply = await asyncio.to_thread(wrapper.publish, key, text)
             assert first_reply["type"] == "assistant.publish.ok" and not first_reply["duplicate"]
+            assert first_reply["tags"] == ["none"]
             replay = await asyncio.to_thread(wrapper.publish, key, text)
             assert replay["duplicate"] and replay["event_id"] == first_reply["event_id"]
             # Commit a real BLOCKER but simulate losing its local receipt before handoff.
@@ -131,6 +144,23 @@ def test_exact_cli_auth_publication_replay_rebind_and_blocker(tmp_path, monkeypa
             assert ledger_calls[0][1]["AGENT_ORCH_TOKEN"] == ""
             await asyncio.to_thread(wrapper.tell, "household-due:blocker:fixture", "BLOCKER Synthetic Cosmo failure")
             assert len(sink.calls) == 1
+            from test_household_due_reminders import population, row
+            config.update(enabled=True, not_before="2026-11-13", self_person="owner",
+                          state_root=str(tmp_path / "reminder-state"))
+            refuse_reminder = True
+            try:
+                outcome = await asyncio.to_thread(
+                    tool.run, config, datetime.fromisoformat("2026-11-13T08:00:00-06:00"),
+                    reader=population([row()]).__getitem__, publisher=wrapper,
+                )
+            finally:
+                refuse_reminder = False
+            assert outcome == {"status": "failed", "error": "assistant_publish_tags_required"}
+            delivery = json.loads((Path(config["state_root"]) / "delivery.json").read_text())
+            assert delivery["days"]["2026-11-13"]["status"] == "pending"
+            alert = delivery["alerts"]["household-due:blocker:2026-11-13:assistant_publish_tags_required"]
+            assert alert["receipt"]["delivery_status"] == "delivered"
+            assert len(sink.calls) == 2
             # Missing current-seat credentials refuse outbound publication and tell.
             (tmp_path / ".pentacle-stream-tokens" / (tool.digest(second)[:24] + ".token")).unlink()
             import pytest

@@ -1852,6 +1852,8 @@ class _RoutingStoreMixin:
         tags_present: bool = False,
     ) -> dict[str, Any]:
         """Append one assistant event and its idempotency receipt together."""
+        import thread_tags
+
         if not publication_key or (not dispatch_id and proactive_binding_name is None):
             raise ValueError("assistant_publication_identity_required")
         host, separator, session_name = stream_id.partition(":")
@@ -1894,7 +1896,6 @@ class _RoutingStoreMixin:
                 stored.update(publication_effects(conn,stream_id,publication_key,canonical_payload,
                     owed_flags or {},actor_stream_id,actor_generation,duplicate=stored.get("duplicate",False)))
                 if thread_tags_enabled:
-                    import thread_tags
                     stored.update(thread_tags.publication_effects(
                         conn, stored, tags, actor=actor_stream_id, generation=actor_generation,
                         is_ack=_direct_acknowledgment(
@@ -1903,6 +1904,17 @@ class _RoutingStoreMixin:
                     ))
                 conn.commit()
                 return stored
+            except thread_tags.PublicationTagsRequired:
+                # Roll back all publication effects. Keep the safe attempt record
+                # on this same writer turn before the caller receives the refusal.
+                conn.rollback()
+                with conn:
+                    thread_tags.record_publication_refusal(
+                        conn, publication_key=publication_key, stream_id=stream_id,
+                        actor_stream_id=actor_stream_id, actor_generation=actor_generation,
+                        dispatch_id=dispatch_id,
+                    )
+                raise
             except BaseException:
                 conn.rollback()
                 raise

@@ -11,6 +11,11 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+## 2026-12-05 (2)
+
+- Household due reminders and account login links publish when tags are required. Household reminder failure records include the daemon's refusal code when available.
+- The daemon records attempts refused for missing tags. Automated reminder and account-login publishers alert the front desk when a publication fails.
+
 ## 2026-12-05
 
 - Tag assistant publications with goals or lanes. Use `agent-orch thread-ledger` to correct tags, browse timelines, audit gaps, and read goal or lane briefs. [Thread ledger](docs/thread-ledger.md)

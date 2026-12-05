@@ -135,6 +135,38 @@ def test_tree_matches_the_pin():
     assert shrunk == []
 
 
+def test_refused_publication_keeps_an_attempt_receipt(tmp_path):
+    from test_thread_publish_tags import ASSISTANT, ROOT, note, require_tags, run
+
+    async def exercise(harness):
+        await require_tags(harness)
+        await harness.route("input")
+        request = note(harness, "publisher-attempt", ref="message:input")
+
+        for _ in range(2):
+            with pytest.raises(ValueError, match="^assistant_publish_tags_required:"):
+                await harness.composite.publish(request, actor_stream_id=ROOT)
+
+        def read_refusals(conn):
+            return [tuple(row) for row in conn.execute(
+                "SELECT request_id, stream_id, actor_stream_id, reason, dispatch_id "
+                "FROM v2_thread_publication_refusals ORDER BY id"
+            )]
+
+        recorded = [("publisher-attempt", ASSISTANT, ROOT, "assistant_publish_tags_required", None)] * 2
+        assert await harness.store.read_feature(read_refusals) == recorded
+        assert await harness.publications("") == []
+
+        with pytest.raises(ValueError, match="^assistant_publish_tags_invalid$"):
+            await harness.composite.publish({**request, "tags": []}, actor_stream_id=ROOT)
+        result = await harness.composite.publish({**request, "tags": ["none"]}, actor_stream_id=ROOT)
+        assert result["publication_key"] == "publisher-attempt"
+        assert (await harness.composite.publish(request, actor_stream_id=ROOT))["duplicate"]
+        assert await harness.store.read_feature(read_refusals) == recorded
+
+    run(tmp_path, exercise)
+
+
 def test_comms_guidelines_token_import_stays_at_the_target_fence():
     tree = ast.parse(daemon_files()["comms"].read_text())
     fence = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)

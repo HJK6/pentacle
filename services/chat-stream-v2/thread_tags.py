@@ -17,7 +17,8 @@ KINDS = "thread.tags.kinds"
 FILING = "thread.filing.enabled"
 DEFAULTS = {REQUIRED: "off", KINDS: "goal,lane", FILING: "off"}
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
-TAG_REQUIRED_ERROR = "assistant_publish_tags_required: use --tag goal:<id>, --tag lane:<id> or --tag none"
+TAG_REQUIRED_CODE = "assistant_publish_tags_required"
+TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "spec_completion"}
@@ -62,7 +63,19 @@ DDL = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_thread_filing_waiting
         ON v2_thread_filing_state(subject_stream,subject_id) WHERE reply_state='waiting'""",
+    """CREATE TABLE IF NOT EXISTS v2_thread_publication_refusals (
+        id INTEGER PRIMARY KEY, refused_at TEXT NOT NULL, request_id TEXT NOT NULL,
+        stream_id TEXT NOT NULL, actor_stream_id TEXT NOT NULL, actor_generation TEXT,
+        dispatch_id TEXT, reason TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_thread_publication_refusals_time
+        ON v2_thread_publication_refusals(refused_at,id)""",
 )
+
+
+class PublicationTagsRequired(ValueError):
+    def __init__(self):
+        super().__init__(TAG_REQUIRED_ERROR)
 
 
 def initialize(conn):
@@ -73,6 +86,15 @@ def initialize(conn):
 def timestamp(value=None):
     return (value or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(
         timespec="microseconds").replace("+00:00", "Z")
+
+
+def record_publication_refusal(conn, *, publication_key, stream_id, actor_stream_id,
+                               actor_generation, dispatch_id):
+    conn.execute("""INSERT INTO v2_thread_publication_refusals
+        (refused_at, request_id, stream_id, actor_stream_id, actor_generation, dispatch_id, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (timestamp(), publication_key, stream_id, actor_stream_id, actor_generation,
+         dispatch_id or None, TAG_REQUIRED_CODE))
 
 
 def instant(value):
@@ -403,7 +425,7 @@ def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_p
         if not tags_present:
             if setting(conn, REQUIRED) == "on":
                 if not is_ack:
-                    raise ValueError(TAG_REQUIRED_ERROR)
+                    raise PublicationTagsRequired()
                 add_tags(conn, publication_entry(conn, stored, event=stored["event"]), [NONE], origin="default")
         else:
             kinds = setting(conn, KINDS).split(",")

@@ -221,8 +221,15 @@ class Publisher:
         except (OSError, subprocess.TimeoutExpired, ValueError):
             raise Failure("rpc_unconfirmed") from None
         if child.returncode != 0 or not isinstance(body, dict):
-            if isinstance(body, dict) and body.get("type") == "tell.error" and body.get("error_code") == "tell_id_conflict":
-                raise Failure("tell_id_conflict")
+            verb = args[0]
+            if verb == "assistant":
+                verb = ".".join(args[:2])
+            elif verb == "ledger":
+                verb = "_".join(args[:2])
+            if isinstance(body, dict) and body.get("type") == verb + ".error":
+                code = body.get("error_code")
+                if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", code):
+                    raise Failure(code)
             raise Failure("rpc_refused")
         return body
 
@@ -271,7 +278,7 @@ class Publisher:
         binding = self.binding()  # resolve again on every attempt, never cache a seat across handoffs
         reply = self.rpc(["assistant", "publish", "--proactive", "--composite-stream-id",
                           self.config["composite_stream_id"], "--publish-kind", "prose", "--response-state", "final",
-                          "--note-type", "reminder", "--ref", ref,
+                          "--note-type", "reminder", "--ref", ref, "--tag", "none",
                           "--request-id", request_id, "--message", message], self.seat_env(binding))
         if reply.get("type") != "assistant.publish.ok":
             raise Failure("publish_unconfirmed")

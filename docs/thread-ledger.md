@@ -96,6 +96,33 @@ WHERE source IN ('publications', 'receipts', 'lane_events')
 
 The next pass rechecks the first-enabled second and skips existing subjects.
 
+## Required-tag refusals
+
+The daemon keeps one row in `v2_thread_publication_refusals` for each
+authenticated publication it refuses for missing required tags. The row has the
+UTC time, request, chat, publisher seat and generation, optional dispatch, and
+reason code. Retrying with tags can accept the same request key. The previous
+attempt stays in the audit. The row contains no message, attachment, or link.
+
+On the daemon host, a read-only audit can find those attempts and link them to
+a later delivery by request key. Bind the UTC interval when querying the live
+database.
+
+```sql
+SELECT r.refused_at, r.request_id, r.actor_stream_id, r.reason,
+       p.event_id AS delivered_event_id
+FROM v2_thread_publication_refusals AS r
+LEFT JOIN v2_assistant_composite_publications AS p
+  ON p.publication_key = r.request_id AND p.stream_id = r.stream_id
+WHERE r.refused_at >= :start_utc AND r.refused_at < :end_utc
+ORDER BY r.refused_at, r.id;
+```
+
+Household reminders and account login links explicitly publish with `--tag
+none`. A refusal is reported to the front desk and logs its error code. If a
+tagged retry cannot clear a live refusal, switch `thread.tags.required` off
+while the front desk investigates. Filing can continue.
+
 ## Rollback
 
 Switch off the requirement and filing first. Withdraw the instruction that
