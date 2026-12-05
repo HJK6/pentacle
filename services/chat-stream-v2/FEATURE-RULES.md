@@ -90,3 +90,8 @@ still writes or its remaining writer read is named under Reads, delete an import
 from the repository root and review the diff. It keeps each label and the token patterns. A diff
 that adds an entry, raises a residual or changes `CORE_MODULES` is a request to change these
 rules, not a routine edit.
+
+As an approved exception, a feature that stores records of its own and has no existing writer to
+extend adds one writer caller, labelled `feature_write`, through which it submits every write
+outside an existing writer transaction, and the same reviewed change names the caller here and
+adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.

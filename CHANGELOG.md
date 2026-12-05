@@ -11,6 +11,10 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+## 2026-12-05
+
+- Tag assistant publications with goals or lanes. Use `agent-orch thread-ledger` to correct tags, browse timelines, audit gaps, and read goal or lane briefs. [Thread ledger](docs/thread-ledger.md)
+
 ## 2026-12-03 (2)
 
 - Require a working item before a direct commission, assignment or attachment adds a seat.

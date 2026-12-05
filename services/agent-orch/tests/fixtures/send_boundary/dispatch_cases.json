@@ -79,6 +79,117 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger tag add",
+    "argv": [
+      "thread-ledger",
+      "tag",
+      "add",
+      "--subject",
+      "direct_message:fixture",
+      "--tag",
+      "none"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger tag remove",
+    "argv": [
+      "thread-ledger",
+      "tag",
+      "remove",
+      "--subject",
+      "direct_message:fixture",
+      "--tag",
+      "goal:epic_example"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger tags",
+    "argv": [
+      "thread-ledger",
+      "tags",
+      "--subject",
+      "direct_message:fixture"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger timeline",
+    "argv": [
+      "thread-ledger",
+      "timeline",
+      "--stream",
+      "fixture:child"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger audit",
+    "argv": [
+      "thread-ledger",
+      "audit"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger brief",
+    "argv": [
+      "thread-ledger",
+      "brief",
+      "--goal",
+      "epic_example"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger rebuild",
+    "argv": [
+      "thread-ledger",
+      "rebuild"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger setting get",
+    "argv": [
+      "thread-ledger",
+      "setting",
+      "get",
+      "thread.filing.enabled"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger setting set",
+    "argv": [
+      "thread-ledger",
+      "setting",
+      "set",
+      "thread.filing.enabled",
+      "off"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "spawn-cancel",
     "argv": [
       "spawn-cancel",

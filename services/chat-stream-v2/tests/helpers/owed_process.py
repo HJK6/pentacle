@@ -29,7 +29,9 @@ def write_json(path,value):
 
 
 async def run(root):
-    async with fixture(root,host='fixture-host') as (_,queue,comms,provider,sessions,store):
+    ledger_mode = '--ledger' in sys.argv
+    reuse = ledger_mode and (root/'sessions.db').exists()
+    async with fixture(root,host='fixture-host',reuse_session=reuse) as (notify,queue,comms,provider,sessions,store):
         target='fixture-host:v2-test';chat='fixture-host:assistant'
         generation=sessions.get(target)['session_generation']
         await store.update_session('fixture-host','v2-test',pane_pid='4242')
@@ -40,6 +42,12 @@ async def run(root):
         server.blobs=blobs;comms.blob_store=blobs;server.handlers.update(blobs.wire_handlers())
         composite=AssistantComposite(store,config=AssistantCompositeConfig(enabled=True,name='assistant',stream_id=chat,direct_primary_stream_id=target,direct_primary_generation=generation,strict_publication_default=True),dispatch=_production_dispatcher(comms),publication_attachments=server._assistant_publication_attachments)
         server.assistant_composite=composite;composite.owed.server=server;composite.owed.attach(queue)
+        if ledger_mode:
+            from thread_filing import ThreadLedgerFiling
+            await server.thread_ledger.initialize()
+            composite.thread_ledger = server.thread_ledger
+            queue.thread_filing = ThreadLedgerFiling(server.thread_ledger)
+            server.notify = notify
         server.operator_credential_registry=OperatorCredentialRegistry(root/'operator.json')
         credential=server.operator_credential_registry.issue('pentacle')[1]
         await composite.ensure_projection();await sessions.refresh()

@@ -356,6 +356,7 @@
   "store_work_lanes:_WorkLanesStoreMixin.work_lane_history_readable": "feature_write",
   "store_work_lanes:_WorkLanesStoreMixin.work_lane_preview_conflicts": "feature_write",
   "store_work_lanes:_WorkLanesStoreMixin.work_lane_rows": "feature_write",
+  "thread_ledger:ThreadLedger.write": "feature_write",
   "voice_answers:VoiceAnswersStoreMixin.get_voice_answer_binding": "feature_write",
   "voice_answers:VoiceAnswersStoreMixin.get_voice_answer_binding_for_input": "feature_write",
   "voice_answers:VoiceAnswersStoreMixin.record_voice_answer_ack": "feature_write",

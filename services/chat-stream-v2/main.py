@@ -581,6 +581,7 @@ def assemble_server(**kwargs) -> Server:
     from host_transfer import HostTransfer
     from household import Household
     from seat_token_telemetry import SeatTokenTelemetry
+    from thread_ledger import LOCK_FREE_READS, ThreadLedger
     from watch_wake import WatchWake
     server = Server(**kwargs)
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
@@ -598,6 +599,9 @@ def assemble_server(**kwargs) -> Server:
     server.work_projects = WorkProjects(server, server._work_lanes_reader)
     server.handlers.update(server.work_projects.wire_handlers())
     server.lock_free_reads.update({"work_projects.list", "work_projects.show"})
+    server.thread_ledger = ThreadLedger(server=server)
+    server.handlers.update(server.thread_ledger.wire_handlers())
+    server.lock_free_reads.update(LOCK_FREE_READS)
     _attach_server_reactions(server)
     return server
 
@@ -904,6 +908,7 @@ async def run(args: argparse.Namespace) -> int:
     assistant_composite = assistant_composites[primary_assistant_name()]
     assistant_config = assistant_configs[primary_assistant_name()]
     server.assistant_composite = assistant_composite
+    assistant_composite.thread_ledger = server.thread_ledger
     sessions.assistant.front_desk = assistant_composite
 
     async def _assistant_ingress_policy(*, target_stream_id, body, msg, verb):
@@ -1185,6 +1190,8 @@ async def run(args: argparse.Namespace) -> int:
     for composite in server.assistant_composites.values():
         composite.owed.server = server
         composite.owed.attach(outbound)
+    from thread_filing import ThreadLedgerFiling
+    outbound.thread_filing = ThreadLedgerFiling(server.thread_ledger)
     from screen_lease import ScreenLease
     screen_lease = ScreenLease(store, [args.local_host, *peers], env_binding=assistant_composite._env_binding)
     server.handlers.update(screen_lease.wire_handlers())
@@ -1328,6 +1335,7 @@ async def run(args: argparse.Namespace) -> int:
     watchdog.start(asyncio.get_running_loop())
     startup_phase_started = time.monotonic()
     store.start()
+    await server.thread_ledger.initialize()
     log.info("startup phase=store_start duration_s=%.6f", time.monotonic() - startup_phase_started)
     if server.authority_restore is not None:
         await server.authority_restore.initialize()
