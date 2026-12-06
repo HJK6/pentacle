@@ -2481,8 +2481,14 @@ async def approve_admission(server, pending, advisor):
 
 
 @pytest.mark.asyncio
-async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(admission_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", [
+    "parented", "top_level", "lead", "worker", "unauthenticated", "stale", "cap", "cutoff_hold",
+])
+async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(
+    admission_env, tmp_path, monkeypatch, caplog, mode,
+):
     import hashlib
+    import logging
     import os
     import shlex
     import sys
@@ -2494,9 +2500,12 @@ async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(adm
     from launch import local_machine
     from provider_cli_fixtures import seed_pin
     from store import STREAM_TOKEN_HASH_VERSION, effective_assignment
-    from test_account_pool_control import OPERATOR
-    from test_account_rotation import NOW, binding
+    from test_account_pool_control import OPERATOR, setter
+    from test_account_rotation import NOW, binding, observation
     from test_provider_cli_pin import artifact_executor
+    from test_work_lane_assignment import seat
+
+    caplog.set_level(logging.INFO)
 
     class StandbyPanes(test_spawn_wip_cap.CountingTmux):
         def __init__(self):
@@ -2531,7 +2540,7 @@ async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(adm
 
     monkeypatch.setattr(test_spawn_wip_cap, "CountingTmux", StandbyPanes)
     monkeypatch.setenv("HOME", str(tmp_path))
-    server, ctl, tmux, fd, advisor, _, _ = await admission_rig(admission_env, linked=False)
+    server, ctl, tmux, fd, advisor, home, _ = await admission_rig(admission_env, linked=False)
     host, fd_name = fd[0].split(":")
     store = admission_env.store
     token = "fixture-front-desk-token"
@@ -2551,11 +2560,19 @@ async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(adm
     await accounts.run(register_accounts)
     await seed_pin(accounts)
     await artifact_executor(accounts)
+    if mode in {"cap", "cutoff_hold"}:
+        selected = binding("example", host=host)
+        await accounts.record_observation(selected, observation(selected))
+        await accounts.operation(setter(pool_id="pool-example", blocked=mode == "cutoff_hold",
+            _auth_context={"token_verified": True, "stream_id": fd[0], "session_generation": fd[1]}))
+    pool_controls = await accounts.run(lambda ledger: ledger.readback(now=NOW))
 
     cli_dir = Path(__file__).resolve().parents[2] / "agent-orch"
     recipe = (cli_dir / "README.md").read_text().split("### Open an operator standby chat", 1)[1]
     executable, *args = shlex.split(recipe.split("```sh\n", 1)[1].split("```", 1)[0])
     assert executable == "agent-orch"
+    if mode != "parented":
+        args.append("--top-level")
     server.binds, server.port = ["127.0.0.1"], 0
     port = await server.bind()
     env = {
@@ -2564,6 +2581,22 @@ async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(adm
         "AGENT_ORCH_HOST_ID": host, "AGENT_ORCH_STREAM_ID": fd[0], "AGENT_ORCH_STREAM_TOKEN": token,
         "AGENT_ORCH_MEMORY_REPO": str(admission_env.root), "AGENT_ORCH_RUNTIME_DIR": str(tmp_path / "cli"),
     }
+    if mode in {"lead", "worker"}:
+        peer, _ = await seat(store, mode, home, assigned=home, role=mode, visibility="hidden")
+        peer_host, peer_name = peer.split(":")
+        token = "fixture-peer-token"
+        assert await store.grant_stream_token(peer_host, peer_name, hashlib.sha256(token.encode()).hexdigest(),
+                                              STREAM_TOKEN_HASH_VERSION) == "ok"
+        env.update(AGENT_ORCH_STREAM_ID=peer, AGENT_ORCH_STREAM_TOKEN=token)
+        args.extend(("--spec-id", home))
+    if mode == "unauthenticated":
+        env.pop("AGENT_ORCH_STREAM_TOKEN")
+        env.pop("AGENT_ORCH_STREAM_ID")
+    if mode == "stale":
+        await store.mark_closed(host, fd_name, closed_at="2026-01-01T00:00:00Z",
+                                pane_status="pane_gone", expected_generation=fd[1])
+        successor = await store.open_session(host, fd_name, provider="codex")
+        assert successor["session_generation"] != fd[1]
 
     async def cli(*argv, expected_exit=0):
         proc = await asyncio.create_subprocess_exec(
@@ -2576,11 +2609,27 @@ async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(adm
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
+        assert token.encode() not in stdout + stderr
         assert proc.returncode == expected_exit, (stdout, stderr)
         return json.loads(stdout)
 
     try:
         first = await cli(*args, expected_exit=1)
+        if mode in {"lead", "worker", "unauthenticated", "stale"}:
+            assert first["error_code"] == "account_control_unauthorized", first
+            assert tmux.created == 0
+            return
+        assert first["type"] == "spawn.pending_ruling", first
+        if mode in {"cap", "cutoff_hold"}:
+            await approve_admission(server, first, advisor)
+            ruling = await server.lane_rulings._fetch(first["ruling_request_id"])
+            assert ruling["state"] == "release_blocked", ruling["outcome_json"]
+            outcome = json.loads(ruling["outcome_json"])
+            expected = "account_pool_cap_reached" if mode == "cap" else "account_pool_blocked"
+            assert outcome["error"] == expected, outcome
+            assert tmux.created == 0
+            assert await accounts.run(lambda ledger: ledger.readback(now=NOW)) == pool_controls
+            return
         retry = await cli(*args, expected_exit=1)
         second_args = args.copy()
         second_args[args.index("--idempotency-key") + 1] = "request-example-chat-2"
@@ -2611,9 +2660,12 @@ async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(adm
             assert (session["provider"], session["effective_model"], session["effective_effort"]) == (
                 "codex", "gpt-6.2-astra", "high")
             assert session["account_binding"]["alias"] == "example"
-            assert session["parent_stream_id"] == fd[0] and session["role"] is None
+            expected_parent = fd[0] if mode == "parented" else None
+            assert session.get("parent_stream_id") == expected_parent
+            assert session["role"] is None
             assert effective_assignment(session) is None
             assert tmux.created == count
+        assert await accounts.run(lambda ledger: ledger.readback(now=NOW)) == pool_controls
         assert not any(tmux.panes.values())
         message = "Hello from the operator"
         reply = await server._on_send({"stream_id": first["stream_id"], "message": message,
@@ -2624,6 +2676,7 @@ async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(adm
     finally:
         await server.lane_rulings.stop()
         await server.close()
+        assert token not in caplog.text
 
 
 @pytest.mark.asyncio
