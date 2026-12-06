@@ -139,6 +139,190 @@ def test_wake_is_byte_identical_and_alone_while_digest_is_held(body,msg,tmp_path
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_ordinary_hold_rides_existing_notice_submission(mode, tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", mode)
+
+    async def run():
+        store = Store(str(tmp_path / "store.db"))
+        store.start()
+        try:
+            h = await _context_harness(store, parent=False)
+            target = f"{HOST}:child"
+            composite = _desk(store, target, h.sessions.get(target)["session_generation"])
+            digest = composite.front_desk_digest
+            h.comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+            h.comms.front_desk_digest = digest
+            h.comms.ingest = SimpleNamespace(local_host=HOST)
+            queue = OutboundNoticeQueue(store, h.comms)
+            queue.front_desk_digest = digest
+            submissions = []
+
+            async def paste(name, text, **kwargs):
+                submissions.append(text)
+                if kwargs.get("on_enter"):
+                    kwargs["on_enter"](time.monotonic())
+                await store.append_session_event(target, {
+                    "stream_id": target, "provider": "claude", "kind": "USER",
+                    "text": text, "timestamp": _iso(time.time()),
+                    "raw": {"jsonl_record_uuid": f"submission-{len(submissions)}"},
+                }, identity=f"submission-{len(submissions)}", limit=100)
+
+            monkeypatch.setattr(h.tmux, "paste", paste)
+            await h.comms.tell({
+                "stream_id": target, "message": "receipt: work ready", "tell_id": "routine",
+            })
+            assert submissions == []
+            await digest.tick()
+            notice = await queue.enqueue(
+                kind="wake", dedupe_key="immediate", recipient_stream_id=target,
+                body="Handle the immediate input first.", tell_id="immediate",
+            )
+            assert await queue.deliver_now(notice["notice_id"])
+            assert len(submissions) == 1
+            assert submissions[0].startswith(notice["body"])
+            if mode == "on":
+                assert "receipt: work ready" in submissions[0]
+                await digest.tick(now=time.time() + 3605)
+                assert not await store.list_outbound_notice_ids(force=True)
+            else:
+                assert submissions == [notice["body"]]
+                assert len(await digest._rows(target)) == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scenario", [
+    "timer_first", "trigger_first", "late_after_reopen", "formatter_fault", "not_started", "working",
+])
+def test_next_wake_reservation_keeps_one_owner(scenario, tmp_path, monkeypatch):
+    from notification_answer_fixture import fixture
+    from sessions import VerbError
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+
+    async def run():
+        async with fixture(tmp_path, host="fixture-host") as (_, queue, comms, provider, sessions, store):
+            target = "fixture-host:v2-test"
+            generation = sessions.get(target)["session_generation"]
+
+            def wire(bound=target, bound_generation=generation):
+                composite = _desk(store, bound, bound_generation)
+                comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+                comms.front_desk_digest = queue.front_desk_digest = composite.front_desk_digest
+                comms.ingest = SimpleNamespace(local_host="fixture-host")
+                return composite.front_desk_digest
+
+            digest = wire()
+            await comms.tell({"stream_id": target, "message": "receipt: retained", "tell_id": "held"})
+            await digest.tick()
+            batch_id = next(iter(digest.offers))
+            assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+            await queue.enqueue(kind="wake", dedupe_key="trigger", recipient_stream_id=target,
+                                body="Immediate input.", tell_id="trigger")
+            original_paste = provider.paste
+            due = time.time() + 3605
+            if scenario == "timer_first":
+                await digest.tick(now=due)
+            elif scenario == "working":
+                sessions.apply_live(target, working=True)
+            elif scenario == "formatter_fault":
+                digest.offers[batch_id]["body"] = "\x1b"
+            elif scenario == "not_started":
+                async def refuse(_name, _text):
+                    raise VerbError("test_refusal", "input did not start", phase="not_started")
+                provider.paste = refuse
+            elif scenario == "late_after_reopen":
+                async def paste_unobserved(_name, text):
+                    provider.pastes.append(text)
+                provider.paste = paste_unobserved
+
+            if scenario == "trigger_first":
+                provider.pause_before = True
+                trigger = asyncio.create_task(queue.deliver_now("trigger"))
+                try:
+                    await asyncio.wait_for(provider.entered.wait(), timeout=2)
+                    await digest.tick(now=due)
+                    assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+                finally:
+                    provider.release.set()
+                delivered = await trigger
+            else:
+                delivered = await queue.deliver_now("trigger")
+            provider.paste = original_paste
+            assert delivered is (scenario not in {"late_after_reopen", "not_started"})
+
+            if scenario in {"trigger_first", "late_after_reopen"}:
+                assert len(provider.pastes) == 1 and "receipt: retained" in provider.pastes[0]
+                if scenario == "late_after_reopen":
+                    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "off")
+                    store.stop()
+                    store.start()
+                    await sessions.open("fixture-host", "replacement", provider="codex", pane_status="pane_alive")
+                    replacement = "fixture-host:replacement"
+                    digest = wire(replacement, sessions.get(replacement)["session_generation"])
+                    await digest.tick(now=due)
+                    assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+                    await provider.user(provider.pastes[0])
+                await digest.tick(now=due)
+                row = await store.outbound_notice_for_dedupe(batch_id)
+                assert row["delivered_at"]
+                assert row["recipient_stream_id"] == target
+                assert json.loads(row["metadata"])["delivery_path"] == "genuine_wake"
+                assert len(provider.pastes) == 1
+            else:
+                if provider.pastes:
+                    assert "receipt: retained" not in provider.pastes[0]
+                await digest.tick(now=due)
+                assert await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True) == [batch_id]
+                assert await queue.deliver_now(batch_id)
+                assert "receipt: retained" in provider.pastes[-1]
+                assert len([text for text in provider.pastes if "receipt: retained" in text]) == 1
+                assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+
+    asyncio.run(run())
+
+
+def test_delivery_vocabulary_uses_the_same_subject_after_terminal_failure(tmp_path, monkeypatch, caplog):
+    from notification_answer_fixture import fixture
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_S", "0")
+    caplog.set_level("INFO", logger="chat_streamd_v2.front_desk_digest")
+
+    async def run():
+        async with fixture(tmp_path, host="fixture-host") as (_, queue, comms, _, sessions, store):
+            target = "fixture-host:v2-test"
+            composite = _desk(store, target, sessions.get(target)["session_generation"])
+            digest = composite.front_desk_digest
+            comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+            comms.front_desk_digest = queue.front_desk_digest = digest
+            dropped = {"stream_id": target, "message": "context_advisory: other seat", "tell_id": "drop"}
+            first = await comms.tell(dropped)
+            assert (await comms.tell(dropped))["duplicate"] is True
+            decision = (await store.get_tell_delivery(first["tell_id"]))["delivery"]["front_desk_delivery"]
+            assert decision["id"] != first["tell_id"] and decision["timing"] == "dropped"
+            await comms.tell({"stream_id": target, "message": "receipt: metadata", "tell_id": "held"})
+            await digest.tick()
+            batch_id, = await store.list_outbound_notice_ids(kinds={"lane_digest"})
+            for expected in ("retry", "terminal"):
+                row = await store.claim_outbound_notice(batch_id, owner=queue.owner, lease_s=5, force=True)
+                assert await queue._retry(row, "test definitive transport failure", "inspect") == expected
+                saved = await store.outbound_notice_for_dedupe(batch_id)
+                meta = json.loads(saved["metadata"])
+                assert (meta["event_kind"], meta["event_detail"]) == (
+                    ("delivery", "next_wake") if expected == "retry" else ("failure", "delivery"))
+            await queue._terminal(row, "test duplicate outcome", "inspect", undeliverable=True)
+            facts = [json.loads(record.getMessage().split(" event=", 1)[1])
+                     for record in caplog.records if " event=" in record.getMessage()]
+            assert [fact["id"] for fact in facts if fact["disposition"] == "drop"] == [decision["id"]]
+            assert [fact["id"] for fact in facts if fact["disposition"] == "failure"] == [batch_id]
+            assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('body,msg,dropped',[
     ('progress: begin',{},False),('progress: done',{},False),('receipt: landed',{},False),
     ('concur: proceed',{},False),('child inactivity threshold',{'_outbound_notice_kind':'watch'},False),
@@ -209,17 +393,30 @@ def test_successful_spawn_ruling_emits_no_frontdesk_notice_but_others_do():
     asyncio.run(run())
 
 
-def test_notification_answer_with_held_items_preserves_trusted_envelope(tmp_path):
+@pytest.mark.parametrize("mode", ["off", "observe", "on"])
+def test_notification_answer_with_held_items_preserves_trusted_envelope(tmp_path, monkeypatch, mode):
     from notification_answer_fixture import fixture
     from test_notify_answer_resolution import _seed_live_shaped_question
     from message_envelopes import match_message_envelope
+    from test_thread_filing import filed_entries, initialize_start
+    from thread_filing import ThreadLedgerFiling
+    from thread_ledger import ThreadLedger
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", mode)
     async def run():
         async with fixture(tmp_path,host='fixture-host') as (notify,queue,comms,provider,sessions,store):
             target='fixture-host:v2-test'
             composite=_desk(store,target,sessions.get(target)['session_generation'])
             comms.assistant_ingress_policy=composite.suppress_routine_backend_ingress
             comms.front_desk_digest=composite.front_desk_digest
+            queue.front_desk_digest=composite.front_desk_digest
+            comms.ingest=SimpleNamespace(local_host='fixture-host')
+            ledger = ThreadLedger(store, composite)
+            ledger.questions_path = tmp_path / "notifications.db"
+            await ledger.initialize()
+            await ledger.write(initialize_start)
+            queue.thread_filing = ThreadLedgerFiling(ledger)
             await comms.tell({'stream_id':target,'message':'receipt: finished','tell_id':'held-end'})
+            await composite.front_desk_digest.tick()
             question=await _seed_live_shaped_question(notify,producer_stream_id=target,question_id='q-digest-answer')
             await notify.notification({'type':'notification.resolve','request_id':'digest-answer',
                 'notification_id':question['notification_id'],'action_kind':'yes_no','choice':True,
@@ -230,8 +427,19 @@ def test_notification_answer_with_held_items_preserves_trusted_envelope(tmp_path
             answer=next(e for e in tail if e['kind']=='USER' and '[notification.answer]' in e.get('text',''))
             assert answer.get('raw',{}).get('daemon_notice',{}).get('kind')=='notification_answer'
             assert match_message_envelope(answer['text'])['kind']=='notification_answer'
-            assert '[Front desk held digest]' not in provider.pastes[0]
-            assert len(await composite.front_desk_digest._rows(target))==1
+            if mode == 'on':
+                assert provider.pastes[0].startswith(answer['text'])
+                assert 'receipt: finished' in provider.pastes[0]
+                await composite.front_desk_digest.tick()
+                assert not await composite.front_desk_digest._rows(target)
+            else:
+                assert provider.pastes == [answer['text']]
+                assert len(await composite.front_desk_digest._rows(target)) == 1
+            await queue.thread_filing.tick()
+            filed = await store.read_feature(lambda conn: filed_entries(conn, "answer"))
+            assert len(filed) == 1
+            await queue.thread_filing.tick()
+            assert await store.read_feature(lambda conn: filed_entries(conn, "answer")) == filed
     asyncio.run(run())
 
 
@@ -337,10 +545,12 @@ def _production_dispatcher(comms):
     return namespace[node.name]
 
 
-def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path):
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path, monkeypatch, mode):
     from notification_answer_fixture import fixture
     from server import Server
     from main import assemble_server
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", mode)
     async def run():
         async with fixture(tmp_path, host='fixture-host') as (_notify, _queue, comms, provider, sessions, store):
             target = 'fixture-host:v2-test'
@@ -376,6 +586,20 @@ def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path):
                 await ingest('user', text, 'dispatch-user')
             provider.user = user
             try:
+                if mode == "on":
+                    comms.ingest = SimpleNamespace(local_host='fixture-host',
+                        generation_of=lambda row: row['session_generation'], hint=lambda *_: False)
+                    original_paste = provider.paste
+
+                    async def paste(name, text, *, on_enter=None):
+                        if on_enter is not None:
+                            on_enter(time.monotonic())
+                        await original_paste(name, text)
+
+                    provider.paste = paste
+                    await comms.tell({'stream_id': target, 'message': 'receipt: candidate ready',
+                                      'tell_id': 'held-member'})
+                    await composite.front_desk_digest.tick()
                 await server._on_send({'stream_id':'fixture-host:assistant', 'text':'Original operator question',
                     'msg_id':'logical-direct', 'request_id':'transport-direct',
                     '_auth_context':{'operator_authenticated':True, 'operator_principal':'operator:fixture'}})
@@ -386,7 +610,17 @@ def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path):
                         break
                     await asyncio.sleep(.01)
                 envelope = json.loads(route['route_json'])['direct_envelope']
-                assert provider.pastes == [envelope['wire_body']]
+                assert len(provider.pastes) == 1
+                submission = provider.pastes[0]
+                if mode == "on":
+                    assert submission.startswith(envelope['wire_body'])
+                    assert 'receipt: candidate ready' in submission
+                    tail = await store.fetch_session_event_tail(target, limit=50)
+                    source = next(event for event in tail if event['kind'] == 'USER')
+                    assert source['raw']['input_provenance']['kind'] == 'operator'
+                    await composite.front_desk_digest.tick()
+                else:
+                    assert submission == envelope['wire_body']
                 assert route['delivery_state'] == 'landed'
                 assert not await composite.front_desk_digest._rows(target)
                 publication = await composite.publish({
@@ -413,7 +647,7 @@ def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path):
                     'message':envelope['wire_body'], 'from_stream_id':'fixture-host:peer',
                     '_assistant_composite_backend_dispatch':True}))
                 assert reply[0]['type'] == 'tell.ok', reply
-                assert provider.pastes == [envelope['wire_body']]
+                assert provider.pastes == [submission]
                 assert len(await composite.front_desk_digest._rows(target)) == 1
                 # The addressed-composite tell path introduces the same private
                 # marker itself. It still must not promote a peer's body.
@@ -421,7 +655,7 @@ def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path):
                     'tell_id':'peer-composite-copy', 'message':envelope['wire_body'],
                     '_auth_context':{'token_verified':True, 'stream_id':'fixture-host:peer'}})
                 assert reply['delivery_status'] == 'persisted'
-                assert provider.pastes == [envelope['wire_body']]
+                assert provider.pastes == [submission]
                 assert len(await composite.front_desk_digest._rows(target)) == 2
             finally:
                 await composite.stop()
@@ -569,10 +803,12 @@ def test_queue_marks_only_an_immediate_work_lane_alert_as_a_wake(tmp_path, famil
 
 
 @pytest.mark.parametrize('restart', [False, True])
-def test_rows_held_for_a_former_fd_seat_fold_once_for_the_new_binding(tmp_path, monkeypatch, restart):
+@pytest.mark.parametrize('pre_reserved', [False, True])
+def test_rows_held_for_a_former_fd_seat_fold_once_for_the_new_binding(tmp_path, monkeypatch, restart, pre_reserved):
     """Hold before rebind A -> B, deadline after the swap: B gets one digest with every member."""
     from notification_answer_fixture import fixture
     from message_envelopes import match_message_envelope
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on" if pre_reserved else "off")
     async def run():
         async with fixture(tmp_path, host='fixture-host') as (_notify, queue, comms, provider, sessions, store):
             new = 'fixture-host:v2-test'
@@ -584,6 +820,9 @@ def test_rows_held_for_a_former_fd_seat_fold_once_for_the_new_binding(tmp_path, 
             for i in range(2):
                 held = await comms.tell({'stream_id': old_id, 'message': f'receipt: held item {i}', 'tell_id': f'held-{i}'})
                 assert held['delivery_status'] == 'persisted'
+            if pre_reserved:
+                await composite.front_desk_digest.tick()
+                batch_id = next(iter(composite.front_desk_digest.offers))
             store.lifecycle_front_desk = {'name': 'assistant', 'env_binding': {'stream_id': old_id, 'generation': old_gen}}
             await store.recover_assistant_binding(name='assistant', target_stream_id=new,
                 target_generation=sessions.get(new)['session_generation'])
@@ -592,11 +831,16 @@ def test_rows_held_for_a_former_fd_seat_fold_once_for_the_new_binding(tmp_path, 
             composite = _desk(store, new, sessions.get(new)['session_generation'])
             comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
             comms.front_desk_digest = queue.front_desk_digest = composite.front_desk_digest
-            monkeypatch.setenv('PENTACLE_FRONT_DESK_DIGEST_S', '0')
+            if pre_reserved:
+                await composite.front_desk_digest.tick(now=time.time() + 3605)
+            else:
+                monkeypatch.setenv('PENTACLE_FRONT_DESK_DIGEST_S', '0')
             assert await queue.drain_once(force=True) == 1
             assert len(provider.pastes) == 1
             lanes = match_message_envelope(provider.pastes[0])['lanes']
             assert [lane['text'] for lane in lanes] == ['receipt: held item 0', 'receipt: held item 1']
+            if pre_reserved:
+                assert (await store.outbound_notice_for_dedupe(batch_id))['recipient_stream_id'] == new
             assert not await composite.front_desk_digest._rows(old_id)
             assert await queue.drain_once(force=True) == 0 and len(provider.pastes) == 1
     asyncio.run(run())
