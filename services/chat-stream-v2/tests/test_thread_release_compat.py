@@ -186,7 +186,7 @@ def _assert_file_publication_tags(tmp_path, monkeypatch, capsys, command, target
         assert asyncio.run(operator_send(state["port"], state["credential"], "attachment-ref"))["type"] == "send.result"
         wait_for_packet(tmp_path, "attachment-ref")
         subprocess_cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
-        if targets != ["none"]:
+        if targets != ["none"] or reason is not None:
             subprocess_cli("thread-ledger", "setting", "set", "thread.tags.kinds",
                            "goal,lane,management,idea,issue", "--json")
         monkeypatch.setattr(cli, "load_config", lambda: Config(f"ws://127.0.0.1:{state['port']}", "", "fixture-host",
