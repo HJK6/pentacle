@@ -2481,10 +2481,19 @@ async def approve_admission(server, pending, advisor):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [
-    "parented", "top_level", "lead", "worker", "unauthenticated", "stale", "cap", "cutoff_hold",
-])
 async def test_front_desk_opens_two_visible_standby_chats_from_public_recipe(
+    admission_env, tmp_path, monkeypatch, caplog,
+):
+    await _exercise_standby_spawn(admission_env, tmp_path, monkeypatch, caplog, "parented")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["top_level", "lead", "worker", "unauthenticated", "stale", "cap", "cutoff_hold"])
+async def test_front_desk_explicit_account_on_top_level_spawn(admission_env, tmp_path, monkeypatch, caplog, mode):
+    await _exercise_standby_spawn(admission_env, tmp_path, monkeypatch, caplog, mode)
+
+
+async def _exercise_standby_spawn(
     admission_env, tmp_path, monkeypatch, caplog, mode,
 ):
     import hashlib
