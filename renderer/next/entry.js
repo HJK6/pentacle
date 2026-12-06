@@ -12,7 +12,7 @@ const { Unicode11Addon } = require('@xterm/addon-unicode11');
 const { WebglAddon } = require('@xterm/addon-webgl');
 const layout = require('./layout');
 const pictures = require('./picture');
-const { createMelodyViewer } = require('./melody_viewer');
+const { createComposerViewer } = require('./composer_viewer');
 const { createForeclosureViewer } = require('./foreclosure_viewer');
 const { createDesignViewer } = require('./design_viewer');
 const { buildForgePath, initialForgeRoute, replaceForgeAddress } = require('./forge_location');
@@ -185,10 +185,10 @@ const designViewer = createDesignViewer(designCard, {
   onClose: closeDashboard,
 });
 designCard.querySelector('.design-bar').dataset.grab = 'dash';
-const melodyCard = node('section', 'card melody-card', stage);
-melodyCard.setAttribute('aria-label', 'Melody');
-melodyCard.dataset.pane = 'dash';
-melodyCard.hidden = true;
+const composerCard = node('section', 'card composer-card', stage);
+composerCard.setAttribute('aria-label', 'Composer');
+composerCard.dataset.pane = 'dash';
+composerCard.hidden = true;
 const forgeCard = node('section', 'card forge-card', stage);
 forgeCard.setAttribute('aria-label', 'Forge');
 forgeCard.dataset.pane = 'dash';
@@ -212,7 +212,7 @@ let foreclosureViewer;
 let forgeViewer;
 let forgeOpen = false;
 let lastForgeTarget = null;
-let melodyViewer;
+let composerViewer;
 let designOpen = false;
 let currentDesignPath = null;
 const pictureCard = node('section', 'card picture-card', stage);
@@ -794,7 +794,7 @@ function renderPopover() {
   if (state.popover === 'limits' && limitsControl) { limitsControl.update({ limits: store.getLimits(), hosts: state.hosts }); return; }
   popover.replaceChildren();
   if (state.popover === 'dashboards') {
-    const actions = { Design: openDesign, Forge: openForge, Foreclosure: openForeclosure, Melody: openMelody };
+    const actions = { Design: openDesign, Forge: openForge, Foreclosure: openForeclosure, Composer: openComposer };
     const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
     for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null, { foreclosure: foreclosureAvailable })) {
       const row = button(name, name, 'dashboard-choice');
@@ -907,15 +907,15 @@ function syncLayout(admitted = null) {
     card.setVisible(visible.cards.includes(key), state.layout.solo === key, overlay);
   }
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
-  const melodyVisible = visible.cards.includes('dash') && state.layout.dash === 'melody';
-  if (melodyVisible === melodyCard.hidden) {
-    melodyCard.hidden = !melodyVisible;
-    if (melodyVisible) {
-      melodyViewer ??= createMelodyViewer(melodyCard, { onFullScreen: toggleDashboardFullScreen, onClose: closeDashboard });
-      melodyViewer.show();
-      melodyCard.querySelector('.melody-head').dataset.grab = 'dash';
+  const composerVisible = visible.cards.includes('dash') && state.layout.dash === 'composer';
+  if (composerVisible === composerCard.hidden) {
+    composerCard.hidden = !composerVisible;
+    if (composerVisible) {
+      composerViewer ??= createComposerViewer(composerCard, { onFullScreen: toggleDashboardFullScreen, onClose: closeDashboard, loadFeatured: loadFeaturedMelody });
+      composerViewer.show();
+      composerCard.querySelector('.composer-head').dataset.grab = 'dash';
     } else {
-      melodyViewer?.hide();
+      composerViewer?.hide();
     }
   }
   const forgeSelected = state.layout.dash?.startsWith('forge:');
@@ -928,17 +928,17 @@ function syncLayout(admitted = null) {
       foreclosureViewer.show();
     } else foreclosureViewer?.hide();
   }
-  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || melodyVisible || foreclosureVisible;
+  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || composerVisible || foreclosureVisible;
   forgeViewer?.setFullScreen(state.layout.solo === 'dash');
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
   stage.classList.toggle('has-picture', !pictureCard.hidden);
   const full = designCard.querySelector('.design-full');
   const fullLabel = state.layout.solo === 'dash' ? 'Leave full screen' : 'Full screen';
-  const melodyFull = melodyCard.querySelector('[data-action="fullscreen"]');
-  if (melodyFull) {
-    melodyFull.setAttribute('aria-label', fullLabel);
-    melodyFull.title = fullLabel;
+  const composerFull = composerCard.querySelector('[data-action="fullscreen"]');
+  if (composerFull) {
+    composerFull.setAttribute('aria-label', fullLabel);
+    composerFull.title = fullLabel;
   }
   foreclosureFull.hidden = innerWidth < layout.PHONE_WIDTH;
   foreclosureFull.setAttribute('aria-label', fullLabel);
@@ -980,7 +980,7 @@ function syncLayout(admitted = null) {
     history.replaceState(history.state, '', '/');
   }
   if (state.popover === 'dashboards') renderPopover();
-  if (state.layout.dash !== 'melody' && location.hash === '#melody') {
+  if (state.layout.dash !== 'composer' && location.hash === '#composer') {
     history.replaceState(history.state, '', '/');
   }
   if (switchSeat && cards[switchSeat].element.hidden) closePopover();
@@ -1059,11 +1059,14 @@ function openForeclosure() {
   syncLayout();
 }
 
-function openMelody() {
+// The starter composition an authenticated host can offer; it is stored in Melody's one-voice format.
+const loadFeaturedMelody = () => fetch('/api/melody/featured', { cache: 'no-store' }).then(response => response.ok ? response.json() : null);
+
+function openComposer() {
   closePopover();
-  state.layout = layout.show(state.layout, 'dash', 'melody', innerWidth);
+  state.layout = layout.show(state.layout, 'dash', 'composer', innerWidth);
   syncLayout();
-  history.replaceState(history.state, '', '/#melody');
+  history.replaceState(history.state, '', '/#composer');
 }
 
 function closeDashboard() {
@@ -1073,7 +1076,7 @@ function closeDashboard() {
 
 const stageLayout = mountStageLayout({
   stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !melodyCard.hidden ? melodyCard : !foreclosureCard.hidden ? foreclosureCard : designCard, lanes: lanesCard }),
+    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !composerCard.hidden ? composerCard : !foreclosureCard.hidden ? foreclosureCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -1220,7 +1223,7 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, forgeCard, melodyCard, foreclosureCard]) {
+for (const dashboard of [designCard, forgeCard, composerCard, foreclosureCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
@@ -1294,7 +1297,7 @@ const designRoute = initialDesignRoute(window, 'workspace');
 const forgeRoute = initialForgeRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
 else if (forgeRoute) openForge(forgeRoute.target);
-else if (location.hash === '#melody') openMelody();
+else if (location.hash === '#composer' || location.hash === '#melody') openComposer();
 else syncLayout();
 document.addEventListener('visibilitychange', paintChatStatus);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });

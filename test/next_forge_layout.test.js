@@ -21,8 +21,8 @@ test('U7 shared dash placement, switching, full screen and close', () => {
 });
 
 test('U7 rail choices in order and active dashboard at desktop and phone width', () => {
-  for (const [width, names] of [[600, ['Design', 'Forge', 'Melody']], [599, ['Design', 'Forge']]]) {
-    for (const slot of [null, 'design:/next/design', 'forge:/next/forge', 'melody']) {
+  for (const [width, names] of [[600, ['Design', 'Forge', 'Composer']], [599, ['Design', 'Forge']]]) {
+    for (const slot of [null, 'design:/next/design', 'forge:/next/forge', 'composer']) {
       const rows = dashboardChoices(width, slot);
       assert.deepEqual(rows.map(row => row.name), names);
       assert.deepEqual(rows.filter(row => row.active).map(row => row.name), names.filter(name => slot?.startsWith(name.toLowerCase())));
