@@ -194,14 +194,60 @@ def test_ordinary_hold_rides_existing_notice_submission(mode, tmp_path, monkeypa
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_quiet_holds_share_the_oldest_deadline(mode, tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", mode)
+
+    async def run():
+        store = Store(str(tmp_path / "store.db"))
+        store.start()
+        try:
+            h = await _context_harness(store, parent=False)
+            target = f"{HOST}:child"
+            composite = _desk(store, target, h.sessions.get(target)["session_generation"])
+            digest = composite.front_desk_digest
+            h.comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+            h.comms.front_desk_digest = digest
+            start = time.time()
+            members = []
+            for offset, label in [(0, "first"), (20, "second"), (40, "third")]:
+                reply = await h.comms.tell({"stream_id": target, "message": f"receipt: {label}",
+                                            "tell_id": f"quiet-{label}"})
+                member = reply["front_desk_hold_id"]
+                members.append(member)
+                def stamp(conn):
+                    with conn:
+                        conn.execute("UPDATE v2_outbound_notices SET created_at=? WHERE notice_id=?",
+                                     (_iso(start + offset), member))
+                await store.submit(stamp)
+                await digest.tick(now=start + offset)
+            await digest.tick(now=start + 3599)
+            assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+            await digest.tick(now=start + 3600.01)
+            due = await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+            assert len(due) == 1
+            row = await store.submit(lambda conn: conn.execute(
+                "SELECT metadata,body FROM v2_outbound_notices WHERE notice_id=?", (due[0],)
+            ).fetchone())
+            assert json.loads(row["metadata"])["member_notice_ids"] == members
+            assert all(f"receipt: {label}" in row["body"] for label in ("first", "second", "third"))
+            await digest.tick(now=start + 3700)
+            assert await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True) == due
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("scenario", [
     "timer_first", "trigger_first", "late_after_reopen", "formatter_fault", "not_started", "working",
 ])
-def test_next_wake_reservation_keeps_one_owner(scenario, tmp_path, monkeypatch):
+def test_next_wake_reservation_keeps_one_owner(scenario, tmp_path, monkeypatch, caplog):
     from notification_answer_fixture import fixture
     from sessions import VerbError
 
     monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+    caplog.set_level("INFO", logger="chat_streamd_v2.front_desk_digest")
 
     async def run():
         async with fixture(tmp_path, host="fixture-host") as (_, queue, comms, provider, sessions, store):
@@ -272,6 +318,16 @@ def test_next_wake_reservation_keeps_one_owner(scenario, tmp_path, monkeypatch):
                 assert row["recipient_stream_id"] == target
                 assert json.loads(row["metadata"])["delivery_path"] == "genuine_wake"
                 assert len(provider.pastes) == 1
+                facts = [json.loads(message.split(" event=", 1)[1]) for message in caplog.messages
+                         if message.startswith("subsystem=front_desk_digest event=")]
+                lifecycle = [fact for fact in facts if fact["id"] == batch_id]
+                assert [fact["disposition"] for fact in lifecycle] == ["reserved", "attached", "settled"]
+                assert all(fact["member_ids"] == lifecycle[0]["member_ids"] for fact in lifecycle)
+                assert all(fact["generation"] == generation for fact in lifecycle)
+                assert lifecycle[1]["receipt_id"] == lifecycle[2]["receipt_id"] == "trigger"
+                assert lifecycle[1]["trigger_id"] == lifecycle[2]["trigger_id"]
+                assert lifecycle[2]["proof_event_id"]
+                assert lifecycle[2]["late_proof"]
             else:
                 if provider.pastes:
                     assert "receipt: retained" not in provider.pastes[0]
@@ -281,6 +337,49 @@ def test_next_wake_reservation_keeps_one_owner(scenario, tmp_path, monkeypatch):
                 assert "receipt: retained" in provider.pastes[-1]
                 assert len([text for text in provider.pastes if "receipt: retained" in text]) == 1
                 assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+
+    asyncio.run(run())
+
+
+def test_delivery_attributes_only_a_current_assignment_in_one_recorded_lane(tmp_path):
+    async def run():
+        store = Store(str(tmp_path / "store.db"))
+        store.start()
+        try:
+            sender, target = "fixture:sender", "fixture:desk"
+            item = "spec_fixture__lane_attribution"
+            digest = _desk(store, target, "desk-generation").front_desk_digest
+            digest.sessions = lambda: {sender: {"assigned_spec_id": item, "session_generation": "current"}}
+
+            async def add_lane(lane_id):
+                def insert(conn):
+                    with conn:
+                        conn.execute("INSERT OR IGNORE INTO v2_work_index_state VALUES (1,?)",
+                                     (json.dumps({"available": True}),))
+                        conn.execute("INSERT INTO v2_assistant_composite_lanes "
+                                     "(lane_id,stream_id,phase,created_at,updated_at,work_state,members_json) "
+                                     "VALUES (?,?,'execution',?,?,'active',?)",
+                                     (lane_id, "fixture:assistant", _iso(time.time()), _iso(time.time()),
+                                      json.dumps([item])))
+                await store.submit(insert)
+                await digest.tick()
+
+            def fact(generation):
+                return digest.delivery(target, {"_auth_context": {
+                    "token_verified": True, "stream_id": sender, "session_generation": generation,
+                }}, "tell", "sample")
+
+            await add_lane("first")
+            assert fact("current")["work_item"] == item
+            assert fact("current")["lane"] == "first"
+            assert fact("current")["attribution_basis"] == "sender_assignment_and_membership"
+            assert fact("stale")["work_item"] is None
+            await add_lane("second")
+            assert fact("current")["work_item"] == item
+            assert fact("current")["lane"] is None
+            assert fact("current")["attribution_basis"] == "unknown"
+        finally:
+            store.stop()
 
     asyncio.run(run())
 
