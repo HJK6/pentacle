@@ -16,6 +16,8 @@ GROUPS = {
     "Messages": ("operator_message", "publication", "direct_message", "direct_reply"),
     "Lane updates": ("lane_update",),
     "Completions": ("spec_completion",),
+    "Questions and answers": ("question", "answer"),
+    "Rulings": ("ruling",),
 }
 
 

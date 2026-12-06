@@ -44,9 +44,10 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         writer, feature, history = store.call_diag, store.feature_read_diag, store.history_read_diag
         await h.ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
         initial = _ledger_ops(writer)
-        assert await filing.tick() == {"publications": 0, "receipts": 0, "lane_events": 0, "replies": 0}
+        assert await filing.tick() == (dict.fromkeys(thread_filing.SOURCES, 0) | {"answers": 0, "replies": 0})
         assert _ledger_ops(writer) == initial
-        assert _ledger_ops(feature)["ThreadLedgerFiling._ask_source.locals.question"] == 2
+        assert _ledger_ops(feature)["ThreadLedgerFiling._ask_source.locals.question"] == 5
+        assert _ledger_ops(feature)["ThreadLedgerFiling._ask_answers.locals.question"] == 1
         assert _ledger_ops(history)["ThreadLedgerFiling._ask_source.locals.question"] == 1
         assert _ledger_ops(history)["ThreadLedgerFiling._ask_replies.locals.question"] == 1
 
@@ -179,6 +180,7 @@ def test_unvalidated_archive_is_unknown_and_late_rebuild_timeout_keeps_entries(t
                 insert_receipt(conn, rowid, request="direct")
                 pub_pos = conn.execute("SELECT max(rowid) FROM v2_assistant_composite_publications").fetchone()[0]
                 conn.execute("INSERT INTO v2_thread_filing_state(source,position) VALUES ('publications',?)", (pub_pos,))
+                conn.execute("INSERT INTO v2_thread_filing_state(source,position) VALUES ('routes',?)", (route["event_id"],))
         await h.store.submit(seed)
         exact = await h.ledger.request("timeline", {"stream": route["stream_id"]}, OPERATOR)
         binding = h.store._history_binding

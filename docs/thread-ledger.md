@@ -29,9 +29,11 @@ agent-orch thread-ledger tag remove --subject direct_message:<request-id> --stre
 ```
 
 The subject kinds are `operator_message`, `publication`, `direct_message`,
-`direct_reply` and `spec_completion`. For a lane update, use its publication
-key. For a completion, use the lane event ID. Supply `--stream` when a request
-ID exists in more than one stream. Removing the last real target gives the
+`direct_reply`, `spec_completion`, `question`, `answer` and `ruling`. Use the
+publication key for a lane update and the lane event ID for a completion.
+Use the question ID for both a card and its answer, and the ruling request
+ID for a verdict. Supply `--stream` when a request ID exists in more than
+one stream. Removing the last real target gives the
 subject a `none` tag. Re-adding a retired target preserves the previous
 episode and records a new setter and time.
 
@@ -47,9 +49,12 @@ agent-orch thread-ledger audit --since <timestamp>
 
 A lane timeline includes entries with a live lane tag and those with live
 goal tags for that lane. The brief shows member counts, open owed items,
-open question cards and recent entries from storage. The audit counts none
-tags, expired reply waits, unknown targets and sources marked missing. It
-also shows open dispatches and notices with frozen tagged instructions.
+open question cards and recent entries from storage. Its thread section
+includes up to five recent cards and answers and up to five ruling verdicts.
+The audit counts entries with no tag episodes under `never_tagged`. An
+explicit `none` is counted separately. The audit also counts expired reply
+waits, unknown targets and missing sources, and shows open dispatches and
+notices with frozen tagged instructions.
 
 Reads report each source's reached time and show `paused` when filing is off.
 An operator or current front desk can read, correct and administer the ledger.
@@ -71,18 +76,31 @@ defaults to `goal,lane` and accepts a comma-separated list. Custom kinds accept
 IDs of 1–128 letters, digits, underscores, hyphens, dots or colons.
 
 The outbox advances up to 200 raw records per source per pass and checks up
-to 200 messages waiting for replies. An idle pass checks on the reader and
-skips the writer. Reply checks proceed in stream and request ID order, starting
-from the beginning after a restart. Filing includes source records stamped in
-or after the first-enabled UTC second and resumes from stored positions after
-a pause. The cutoff applies to the first landed receipt, the lane update
-publication and the completion event. A qualifying direct message can have
-a reply from before the cutoff. Lane updates and spec completions
-are filed from existing lane and publication records. Rebuild reconstructs
-entries from the tag list and existing entries, using hot and retained
-sources. It swaps the entries in one transaction and keeps entries written
-after its cutoff. Missing records keep their existing entry and gain a
-missing marker. A failed source read leaves the earlier entries in place.
+to 200 waiting replies and 200 waiting answers. An idle pass checks on the
+reader and skips the writer. Filing includes records stamped in or after the
+first-enabled UTC second and resumes from stored positions after a pause.
+Qualifying direct messages can have replies from before the cutoff.
+
+Operator routes and visible publications in the primary assistant chat get
+entries when reached, whether tagged or untagged. Route positions use the
+durable event ID. Verdicts come from the append-only ruling audit, whose raw
+rows advance the position even when a page has no verdicts. A verdict shows
+the audit's author and time and the request's action and verdict.
+
+Cards and answers come from the configured notifications database. A card
+waits from its first filing until it is resolved. Waiting cards are checked
+in bounded rounds, with later arrivals joining the next round. A real answer
+inherits the card's live tags. Rounds start over after a restart, using the
+same durable waiting cards.
+
+Rebuild reconstructs entries from the tag list, existing entries and reached
+operator routes and visible publications, using hot and retained sources. It
+swaps the entries atomically and keeps entries written after its cutoff.
+Missing records keep their existing entry and gain a missing marker. A failed
+source read leaves the earlier entries in place. After upgrading from the
+initial ledger release, run `thread-ledger rebuild` once before reading the
+coverage audit. It fills entries for untagged publications already passed by
+the earlier cursor, without changing tags or filing positions.
 
 An offline compaction that renumbers source rowids must clear the three
 source positions before the daemon resumes. With the daemon stopped and the
@@ -95,6 +113,8 @@ WHERE source IN ('publications', 'receipts', 'lane_events')
 ```
 
 The next pass rechecks the first-enabled second and skips existing subjects.
+If offline maintenance renumbers question rowids, also clear the
+`questions` source position and its `question_wait` rows before resuming.
 
 ## Required-tag refusals
 

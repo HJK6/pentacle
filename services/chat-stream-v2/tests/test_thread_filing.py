@@ -192,7 +192,7 @@ def test_rowid_pages_preserve_same_time_boundaries_and_range_plans(tmp_path):
                 initialize_start(conn)
                 for n in range(401):
                     insert_lane_event(conn, str(n))
-                for source in thread_filing.SOURCES:
+                for source in thread_filing.SOURCES.keys() - {"questions"}:
                     sql = thread_filing.page_query(source)
                     if source == "receipts":
                         union = history_union_sql(conn, "v2_send_receipts", "receipt_archive")
@@ -523,3 +523,487 @@ def test_first_enable_uses_one_inclusive_second_for_every_source(tmp_path, monke
         await filing.tick(now=datetime.fromisoformat("2026-01-02T02:00:00Z"))
         assert (await h.ledger.request("timeline", {"lane": "wl-example"}, OPERATOR))["entries"] == lane
     run(tmp_path, body)
+
+
+def seed_ruling(conn, identity, *, spec="", requester=ROOT, action="spawn"):
+    conn.execute("""INSERT INTO v2_assistant_lane_rulings
+        (ruling_request_id,request_key,action,intent_digest,intent_json,requester_stream_id,
+         requester_generation,authority_stream_id,authority_generation,created_at,deadline,state,work_item)
+        VALUES (?,?,?,'digest','{}',?,'requester-generation','fixture:advisor','advisor-generation',0,1,'pending',?)""",
+                 (identity, "key-" + identity, action, requester, spec))
+
+
+def ruling_audit(conn, identity, *, verdict=None, reason="Proceed as scoped"):
+    from datetime import datetime
+    event = "ruling" if verdict else "requested"
+    if verdict:
+        conn.execute("UPDATE v2_assistant_lane_rulings SET ruling=?,reason=? WHERE ruling_request_id=?",
+                     (verdict, reason, identity))
+    return conn.execute("""INSERT INTO v2_assistant_lane_ruling_audit
+        (ruling_request_id,event,actor_stream_id,actor_generation,detail,created_at)
+        VALUES (?,?,'fixture:advisor','advisor-generation',?,?)""",
+                        (identity, event, verdict or "", datetime.fromisoformat(LANDING).timestamp())).lastrowid
+
+
+def seed_question(db, identity, *, spec="", producer=ROOT, when=LANDING, answer=None, state=None):
+    card = db.create_agent_question(envelope={
+        "question_id": identity, "dedup_key": "question-" + identity, "title": "Question " + identity,
+        "body": "Pick a path", "producer_stream_id": producer, "spec_id": spec,
+        "response_mode": "free_text",
+    }, now=when)
+    if state:
+        set_stored_answer(db, identity, answer, state=state)
+    return card
+
+
+def set_stored_answer(db, identity, answer=None, *, state="answered"):
+    # Exercise historical as well as current stored answer representations.
+    assert db._conn.execute("""UPDATE agent_questions SET state=?,answered_at=?,answer=?
+        WHERE question_id=?""", (state, LANDING, json.dumps(answer) if answer else None, identity)).rowcount == 1
+    db._conn.commit()
+
+
+def enable_event_filing(conn):
+    with conn:
+        initialize_start(conn)
+
+
+def run_with_questions(tmp_path, body):
+    from contextlib import closing
+    from _shared.notifications_store import NotificationStore
+
+    async def setup(h):
+        path = tmp_path / "notifications.db"
+        h.ledger.questions_path = str(path)
+        with closing(NotificationStore(str(path))) as db:
+            await h.store.submit(enable_event_filing)
+            await body(h, db)
+    run(tmp_path, setup)
+
+
+def filed_entries(conn, *kinds):
+    marks = ",".join("?" for _ in kinds)
+    return {row["subject_id"]: dict(row) for row in conn.execute(
+        f"SELECT * FROM v2_thread_entries WHERE entry_kind IN ({marks})", kinds)}
+
+
+def source_position(conn, name):
+    row = conn.execute("SELECT position FROM v2_thread_filing_state WHERE source=? AND subject_id=''",
+                       (name,)).fetchone()
+    return row[0] if row else None
+
+
+def test_route_cursor_survives_retention_and_restart(tmp_path):
+    from test_assistant_owed import ASSISTANT
+    from test_receipt_route_retention import move, OLD
+    from retention import ROUTE_TABLE
+    from store import Store
+    from thread_filing import ThreadLedgerFiling, page_query
+    from thread_ledger import ThreadLedger
+
+    async def admit(store, identity, actor):
+        return await store.admit_assistant_composite_input(
+            stream_id=ASSISTANT, input_identity=identity, input_request_id=identity, body=identity,
+            attachments=[], reply_to_message_id=None, reply_to_question_id=None, actor_stream_id=actor)
+
+    async def body(h):
+        await h.store.submit(enable_event_filing)
+        await admit(h.store, "first-message", "operator:fixture")
+        def intervening_event(conn):
+            with conn:
+                add_event(conn, "USER", LANDING)
+        await h.store.submit(intervening_event)
+        old = await admit(h.store, "archivable", None)
+
+        def settle(conn):
+            with conn:
+                conn.execute(f"""UPDATE {ROUTE_TABLE} SET routing_state='resolved',delivery_state='landed',
+                    created_at=?,updated_at=? WHERE route_id=?""", (OLD, OLD, old["route_id"]))
+            return conn.execute(f"SELECT max(rowid) FROM {ROUTE_TABLE}").fetchone()[0]
+
+        max_rowid = await h.store.submit(settle)
+        await ThreadLedgerFiling(h.ledger).tick()
+        assert await h.store.submit(lambda c: source_position(c, "routes")) == old["event_id"]
+        assert set(await h.store.submit(lambda c: filed_entries(c, "operator_message"))) == {"first-message"}
+        plan = await h.store.read_feature(lambda c: [
+            row[3] for row in c.execute("EXPLAIN QUERY PLAN " + page_query("routes"), (0, 200))])
+        assert any("SEARCH" in item and "event_id>?" in item for item in plan)
+        assert (await move(h.store, ROUTE_TABLE))["moved"] == 1
+        assert h.store.stop()
+        reopened = Store(str(tmp_path / "store.db"))
+        reopened.start()
+        try:
+            ledger = ThreadLedger(reopened)
+            await ledger.initialize()
+            next_route = await admit(reopened, "next-message", "operator:fixture")
+            assert next_route["event_id"] > old["event_id"]
+            assert await reopened.read_feature(lambda c: c.execute(
+                f"SELECT rowid FROM {ROUTE_TABLE} WHERE route_id=?", (next_route["route_id"],)).fetchone()[0]) == max_rowid
+            filing = ThreadLedgerFiling(ledger)
+            await filing.tick()
+            saved = await reopened.read_feature(lambda c: filed_entries(c, "operator_message"))
+            assert set(saved) == {"first-message", "next-message"}
+            await filing.tick()
+            assert await reopened.read_feature(lambda c: filed_entries(c, "operator_message")) == saved
+        finally:
+            reopened.stop()
+            h.store.start()
+    run(tmp_path, body)
+
+
+def test_rulings_page_raw_mixed_audit_rows(tmp_path, monkeypatch):
+    from store import Store
+    import thread_filing
+    from thread_ledger import ThreadLedger
+
+    async def body(h):
+        verdicts = {f"ruling-{i}" for i in range(201, 801, 3)}
+        read_page = thread_filing.read_page
+        pages = []
+
+        def observe(conn, source, position, **options):
+            rows = read_page(conn, source, position, **options)
+            if source == "rulings":
+                pages.append(len(rows))
+            return rows
+
+        monkeypatch.setattr(thread_filing, "read_page", observe)
+
+        def seed(conn):
+            with conn:
+                initialize_start(conn)
+                for i in range(1, 886):
+                    identity = f"ruling-{i}"
+                    if identity in verdicts:
+                        seed_ruling(conn, identity)
+                    ruling_audit(conn, identity, verdict="approve" if identity in verdicts else None)
+        await h.store.submit(seed)
+        filing = thread_filing.ThreadLedgerFiling(h.ledger)
+        for offset in (200, 400, 600, 800, 885):
+            pages.clear()
+            await filing.tick()
+            assert pages == [85 if offset == 885 else 200]
+            assert await h.store.read_feature(lambda c: source_position(c, "rulings")) == offset
+            rows = await h.store.read_feature(lambda c: filed_entries(c, "ruling"))
+            assert set(rows) == {key for key in verdicts if int(key.split("-")[1]) <= offset}
+        assert len(rows) == 200
+        assert h.store.stop()
+        reopened = Store(str(tmp_path / "store.db"))
+        reopened.start()
+        try:
+            ledger = ThreadLedger(reopened)
+            await ledger.initialize()
+            pages.clear()
+            await thread_filing.ThreadLedgerFiling(ledger).tick()
+            assert pages == []
+            assert await reopened.read_feature(lambda c: filed_entries(c, "ruling")) == rows
+            assert await reopened.read_feature(lambda c: c.execute(
+                "SELECT count(*) FROM v2_thread_tags WHERE subject_kind='ruling'").fetchone()[0]) == 200
+        finally:
+            reopened.stop()
+            h.store.start()
+    run(tmp_path, body)
+
+
+@pytest.mark.parametrize("all_answered", [False, True])
+def test_waiting_questions_rotate_with_oldest_or_all_answered(tmp_path, all_answered, monkeypatch):
+    import sqlite3
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        looked_up = set()
+        original = sqlite3.connect
+
+        def connect(path, *args, **kwargs):
+            conn = original(path, *args, **kwargs)
+            if "notifications.db" in str(path):
+                def observe(sql):
+                    if "FROM agent_questions WHERE question_id=" in sql:
+                        looked_up.add(sql)
+                conn.set_trace_callback(observe)
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        ids = {f"question-{i:03}" for i in range(201)}
+        for identity in sorted(ids):
+            seed_question(db, identity)
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        await filing.tick()
+        # This new card joins the wait list after the existing sweep has opened.
+        seed_question(db, "earlier-during-sweep")
+        await filing.tick()  # Poll the first 200 before any answer arrives.
+        assert len(await h.store.read_feature(lambda c: filed_entries(c, "question"))) == 202
+        expected = ids if all_answered else {"question-000"}
+        for identity in expected:
+            set_stored_answer(db, identity, {"text": "An answer"})
+        for i in range(2):
+            # A new ID sorts before the old ones and would extend an ID-ordered sweep.
+            seed_question(db, f"earlier-{i:03}")
+            looked_up.clear()
+            await filing.tick()
+            assert 0 < len(looked_up) <= 200
+            if i == 0:
+                assert len(looked_up) == 1 and "question-200" in next(iter(looked_up))
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "answer"))) == expected
+    run_with_questions(tmp_path, body)
+
+
+def test_open_question_and_pending_ruling_file_after_resolution(tmp_path):
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        seed_question(db, "open-card")
+
+        def pending(conn):
+            with conn:
+                seed_ruling(conn, "pending-request")
+                ruling_audit(conn, "pending-request")
+        await h.store.submit(pending)
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "question", "answer", "ruling"))) == {
+            "open-card"}
+        card = db.get_agent_question("open-card")
+        db.answer_agent_question_for_notification(card["notification_id"], {
+            "text": "Use the first path", "actor_class": "direct_operator",
+        }, now=LANDING)
+
+        def resolve(conn):
+            with conn:
+                for _ in range(200):
+                    ruling_audit(conn, "pending-request")
+                ruling_audit(conn, "pending-request", verdict="approve")
+        await h.store.submit(resolve)
+        await filing.tick()
+        read_resolutions = lambda c: filed_entries(c, "answer", "ruling")
+        assert set(await h.store.read_feature(read_resolutions)) == {"open-card"}
+        await filing.tick()
+        result = await h.store.read_feature(read_resolutions)
+        assert set(result) == {"open-card", "pending-request"}
+        assert result["pending-request"]["happened_at"] == "2026-01-02T00:00:00.000000Z"
+    run_with_questions(tmp_path, body)
+
+
+def test_pre_enable_question_cannot_file_late_answer(tmp_path):
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        seed_question(db, "before", when="2025-12-31T23:59:59.999999Z")
+        seed_question(db, "at-cutoff", when=START)
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        set_stored_answer(db, "before", {"text": "Too late"})
+        set_stored_answer(db, "at-cutoff", {"text": "Include me"})
+        await filing.tick()
+        for kind in ("question", "answer"):
+            assert set(await h.store.read_feature(lambda c: filed_entries(c, kind))) == {"at-cutoff"}
+    run_with_questions(tmp_path, body)
+
+
+@pytest.mark.parametrize("fail_once", [False, True])
+def test_last_question_in_page_queue_inherits_live_tags(tmp_path, fail_once, monkeypatch):
+    import sqlite3
+    from test_thread_brief import GOAL, MEMBER, OPERATOR, seed_brief
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        original = sqlite3.connect
+        failures = []
+
+        def connect(path, *args, **kwargs):
+            if fail_once and "notifications.db" in str(path) and len(failures) < 2:
+                failures.append(path)
+                raise sqlite3.OperationalError("fixture question source unavailable for this pass")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        await h.store.submit(seed_brief)
+        for i in range(200):
+            seed_question(db, f"open-{i:03}", spec=MEMBER)
+        seed_question(db, "last-card", spec=MEMBER, state="answered", answer={"text": "Last answer"})
+        filing = ThreadLedgerFiling(h.ledger)
+        if fail_once:
+            await filing.tick()
+            assert len(failures) == 2
+            assert await h.store.read_feature(lambda c: source_position(c, "questions")) is None
+        await filing.tick()
+        assert "last-card" not in await h.store.read_feature(lambda c: filed_entries(c, "question"))
+        await filing.tick()
+        assert "last-card" in await h.store.read_feature(lambda c: filed_entries(c, "question"))
+        assert not await h.store.read_feature(lambda c: filed_entries(c, "answer"))
+        await h.ledger.request("tag.add", {"subject": "question:last-card", "tag": "none"}, OPERATOR)
+        await h.ledger.request("tag.add", {"subject": "question:last-card", "tag": "goal:" + GOAL}, OPERATOR)
+        for _ in range(2):
+            await filing.tick()
+        answers = await h.ledger.request("tags", {"subject": "answer:last-card"}, OPERATOR)
+        assert [(r["target_kind"], r["target_id"], r["origin"], r["set_by"])
+                for r in answers["episodes"]] == [("goal", GOAL, "event", "daemon")]
+    run_with_questions(tmp_path, body)
+
+
+def test_lower_question_id_and_saved_positions_across_restart(tmp_path):
+    from store import Store
+    from thread_filing import ThreadLedgerFiling, page_query
+    from thread_ledger import ThreadLedger
+
+    async def body(h, db):
+        seed_question(db, "z-first")
+        await ThreadLedgerFiling(h.ledger).tick()
+        first = await h.store.read_feature(lambda c: filed_entries(c, "question"))
+        assert set(first) == {"z-first"}
+        plan = db._conn.execute("EXPLAIN QUERY PLAN " + page_query("questions"), (0, 200)).fetchall()
+        assert any("SEARCH" in row[3] and "rowid>?" in row[3] for row in plan)
+        assert await h.store.read_feature(lambda c: source_position(c, "questions")) == 1
+        seed_question(db, "a-second")
+        assert h.store.stop()
+        reopened = Store(str(tmp_path / "store.db"))
+        reopened.start()
+        try:
+            ledger = ThreadLedger(reopened)
+            ledger.questions_path = h.ledger.questions_path
+            await ledger.initialize()
+            filing = ThreadLedgerFiling(ledger)
+            await filing.tick()
+            rows = await reopened.read_feature(lambda c: filed_entries(c, "question"))
+            assert set(rows) == {"a-second", "z-first"} and rows["z-first"] == first["z-first"]
+            assert await reopened.read_feature(lambda c: source_position(c, "questions")) == 2
+            await filing.tick()
+            assert await reopened.read_feature(lambda c: filed_entries(c, "question")) == rows
+        finally:
+            reopened.stop()
+            h.store.start()
+    run_with_questions(tmp_path, body)
+
+
+def test_answer_words_author_and_terminal_states(tmp_path):
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        cases = {
+            "label": ({"label": "Display label", "choice": False, "actor_class": "direct_operator"},
+                      ("Display label", "operator", "")),
+            "custom": ({"custom_text": "Custom text", "label": "Ignored", "actor_class": "verified_agent_relay",
+                        "actor_stream_id": "fixture:relay"}, ("Custom text", "fixture:relay", "relay")),
+            "selections": ({"selections": ["one", "two", "three"], "label": "Only one",
+                            "actor_class": "unverified_direct_client"},
+                           ("one, two, three", "unknown", "unverified_direct_client")),
+            "unknown": ({"choice": 0}, ("0", "unknown", "unverified")),
+            "text": ({"text": "Typed words", "custom_text": "Ignored", "actor_class": "direct_operator"},
+                     ("Typed words", "operator", "")),
+        }
+        for key, (source, _) in cases.items():
+            seed_question(db, key, state="consumed" if key == "text" else "answered", answer=source)
+        seed_question(db, "dismissed-card", state="dismissed", answer={"state": "dismissed"})
+        seed_question(db, "expired-card", state="expired")
+        seed_question(db, "dismissed-payload", state="answered", answer={"state": "dismissed"})
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        await filing.tick()
+        answers = await h.store.read_feature(lambda c: filed_entries(c, "answer"))
+        assert {key: (r["opening_words"], r["author"], r["detail"]) for key, r in answers.items()} == {
+            key: expected for key, (_, expected) in cases.items()}
+    run_with_questions(tmp_path, body)
+
+
+def test_ruling_entry_uses_audit_metadata_and_request_scope(tmp_path):
+    from test_thread_brief import GOAL, LANE, MEMBER, OPERATOR, OTHER, SIBLING, seed_brief
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h):
+        await h.store.submit(seed_brief)
+        await h.store.open_session("fixture", "requester", provider="codex", spec_id=OTHER)
+
+        def seed(conn):
+            with conn:
+                initialize_start(conn)
+                seed_ruling(conn, "scoped", spec=MEMBER, requester="fixture:requester", action="session_close")
+                seed_ruling(conn, "seat-scope", requester="fixture:requester", action="advice")
+                seed_ruling(conn, "no-scope", requester="fixture:missing", action="question")
+                ruling_audit(conn, "scoped", verdict="deny", reason="Use  the  other lane")
+                ruling_audit(conn, "seat-scope", verdict="revise")
+                ruling_audit(conn, "no-scope", verdict="approve")
+
+        await h.store.submit(seed)
+        await ThreadLedgerFiling(h.ledger).tick()
+        entries = await h.store.read_feature(lambda c: filed_entries(c, "ruling"))
+        assert [(key, entries[key]["detail"]) for key in ("scoped", "seat-scope", "no-scope")] == [
+            ("scoped", "session_close:deny"), ("seat-scope", "advice:revise"), ("no-scope", "question:approve")]
+        assert entries["scoped"]["happened_at"] == "2026-01-02T00:00:00.000000Z"
+        assert entries["scoped"]["author"] == "fixture:advisor" and entries["scoped"]["subject_stream"] == ""
+        assert entries["scoped"]["opening_words"] == "Use the other lane"
+        for identity, expected in {
+            "scoped": {("goal", GOAL), ("lane", LANE)},
+            "seat-scope": {("goal", SIBLING), ("lane", LANE)},
+            "no-scope": {("none", "")},
+        }.items():
+            receipt = await h.ledger.request("tags", {"subject": "ruling:" + identity}, OPERATOR)
+            assert {(r["target_kind"], r["target_id"]) for r in receipt["episodes"]} == expected
+            assert {(r["origin"], r["set_by"]) for r in receipt["episodes"]} == {("event", "daemon")}
+    run(tmp_path, body)
+
+
+def test_question_producer_cannot_correct_question_tags(tmp_path):
+    from test_thread_brief import OPERATOR
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        asker = await h.store.open_session("fixture", "asker", provider="codex")
+        seed_question(db, "protected", producer="fixture:asker")
+        await ThreadLedgerFiling(h.ledger).tick()
+        args = {"subject": "question:protected", "tag": "goal:epic_example"}
+        with pytest.raises(ValueError, match="^thread_ledger_unauthorized$"):
+            await h.ledger.request("tag.add", args, {"stream_id": "fixture:asker", "token_verified": True,
+                                                      "session_generation": asker["session_generation"]})
+        assert (await h.ledger.request("tag.add", args, OPERATOR))["episode"]["origin"] == "correction"
+    run_with_questions(tmp_path, body)
+
+
+def test_question_store_unavailable_retries_without_dropping_waiters(tmp_path, monkeypatch):
+    from pathlib import Path
+    import sqlite3
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        seed_question(db, "pending-card")
+        seed_question(db, "gone-card")
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        set_stored_answer(db, "pending-card", {"text": "Saved answer"})
+        db._conn.execute("DELETE FROM agent_questions WHERE question_id='gone-card'")
+        db._conn.commit()
+
+        def independent_ruling(conn):
+            with conn:
+                seed_ruling(conn, "independent")
+                ruling_audit(conn, "independent", verdict="approve")
+
+        def question_state(conn):
+            return [(row["subject_id"], row["position"]) for row in conn.execute(
+                "SELECT * FROM v2_thread_filing_state WHERE source IN ('questions','question_wait') ORDER BY 1")]
+
+        await h.store.submit(independent_ruling)
+        saved = await h.store.read_feature(question_state)
+        assert len(saved) == 3
+        opens = []
+        original_connect = sqlite3.connect
+
+        def observe(path, *args, **kwargs):
+            if "notifications" in str(path):
+                opens.append((path, kwargs))
+            return original_connect(path, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", observe)
+        original_path = h.ledger.questions_path
+        h.ledger.questions_path = str(tmp_path / "notifications-missing.db")
+        await filing.tick()
+        assert not Path(h.ledger.questions_path).exists()
+        assert await h.store.read_feature(question_state) == saved
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "ruling"))) == {"independent"}
+        h.ledger.questions_path = original_path
+        await filing.tick()
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "answer"))) == {"pending-card"}
+        assert await h.store.read_feature(question_state) == [("", 2)]
+        assert opens and all(str(path).endswith("?mode=ro") and flags["timeout"] == 0 and flags["uri"]
+                             for path, flags in opens)
+    run_with_questions(tmp_path, body)

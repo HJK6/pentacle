@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -113,6 +114,10 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
         wire, first = dispatch(state, "legacy")
         assert "--tag" not in wire
         assert cli(*publish_args(first, "legacy", "Legacy final"))["tags"] == []
+        # Filing includes the entire first-enabled second. Keep this legacy
+        # pair before that boundary on both fast and slow test runners.
+        legacy_second = int(time.time())
+        eventually(lambda: int(time.time()) > legacy_second)
         for setting in ("thread.tags.required", "thread.filing.enabled"):
             assert cli("thread-ledger", "setting", "set", setting, "on", "--json")["value"] == "on"
         wire, second = dispatch(state, "tagged")

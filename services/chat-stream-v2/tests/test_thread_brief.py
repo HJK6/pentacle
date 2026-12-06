@@ -185,3 +185,37 @@ def test_each_goal_group_is_exact_and_gaps_follow_source_state(tmp_path):
         lane_brief = (await ledger.request("brief", {"lane": LANE}, OPERATOR))["text"]
         assert "lead fixture-root:lane-lead" in lane_brief and "Gap no live lead" not in lane_brief
     run(tmp_path, body)
+
+
+def test_brief_lists_five_recent_question_answers_and_rulings(tmp_path):
+    import re
+    import thread_tags as tags
+
+    async def body(h):
+        await h.store.submit(seed_brief)
+
+        def seed(conn):
+            with conn:
+                for index in range(7):
+                    stamp = f"2026-01-02T00:00:{index:02d}Z"
+                    q_kind = "answer" if index % 2 else "question"
+                    for kind in (q_kind, "ruling"):
+                        entry = tags.Entry((kind, "", f"current-{index}"), kind, stamp, "author", "Stored words", {})
+                        tags.add_tags(conn, entry, [("goal", GOAL)], origin="event")
+                for kind in ("answer", "ruling"):
+                    for identity, target in (("sibling", SIBLING), ("outside", "epic_unrelated")):
+                        entry = tags.Entry((kind, "", identity), kind, "2026-01-03T00:00:00Z",
+                                           "author", "Stored words", {})
+                        tags.add_tags(conn, entry, [("goal", target)], origin="event")
+
+        await h.store.submit(seed)
+        h.ledger.server = SimpleNamespace(notify=SimpleNamespace(_db=Questions()))
+        for target, expected in (({"goal": GOAL}, [f"current-{i}" for i in range(6, 1, -1)]),
+                                 ({"lane": LANE}, ["sibling", *[f"current-{i}" for i in range(6, 2, -1)]])):
+            result = await h.ledger.request("brief", target, OPERATOR)
+            text = result["text"]
+            assert "Questions and answers\n" in text and "Rulings\n" in text
+            assert re.findall(r"\b(?:question|answer):([\w-]+)", text) == expected
+            assert re.findall(r"\bruling:([\w-]+)", text) == expected
+            assert "outside" not in text
+    run(tmp_path, body)
