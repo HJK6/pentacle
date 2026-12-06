@@ -213,6 +213,35 @@ def test_failed_bootstrap_restores_the_original_plist_bytes(rollout, monkeypatch
     assert [command for command, _ in manager.events].count("bootstrap") == 2
 
 
+def test_rollback_unload_timeout_reports_redacted_candidate_and_preimage_argv(rollout, monkeypatch):
+    secret = "synthetic-login-keep-out-of-recovery-output"
+    rollout.original["ProgramArguments"].extend(["--allow-login", secret])
+    rollout.prior = plistlib.dumps(rollout.original, fmt=plistlib.FMT_BINARY)
+    for path in (rollout.plist, rollout.preimage):
+        path.write_bytes(rollout.prior)
+
+    manager = Manager(monkeypatch, rollout)
+    manager.reject_candidate = True
+
+    def process_start(pid, **kwargs):
+        if pid == 2345:
+            return "candidate start"
+        return manager.process_start(pid, **kwargs)
+
+    monkeypatch.setattr(activate_web, "process_start", process_start)
+    with pytest.raises(activate_web.ActivationError, match="Rollback could not bootstrap.*Timed out after 30s") as error:
+        activate(rollout)
+    message = str(error.value)
+    redacted_options = ["--profile", "<redacted>", "--allow-login", "<redacted>"]
+    candidate_args = ["/path/to/node", str(rollout.app / "server"), *redacted_options]
+    preimage_args = ["/path/to/node", rollout.original["ProgramArguments"][1], *redacted_options]
+    assert secret not in message
+    assert f"Installed argv {candidate_args!r}" in message
+    assert f"Staged argv {preimage_args!r}" in message
+    assert rollout.plist.read_bytes() == rollout.preimage.read_bytes() == rollout.prior
+    assert [command for command, _ in manager.events].count("bootstrap") == 1
+
+
 def test_failed_bootstrap_without_a_registered_job_requires_manual_recovery(rollout, monkeypatch):
     manager = Manager(monkeypatch, rollout)
     manager.reject_candidate = True

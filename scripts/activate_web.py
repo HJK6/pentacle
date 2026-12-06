@@ -216,7 +216,14 @@ def switch_web(label, path, preimage, *, app=None):
             unload_job(target, live_identity(target))
             bootstrap_job(target, path, prior)
         except (ActivationError, OSError) as recovery:
-            raise ActivationError(f"{error}. Rollback could not bootstrap the preimage ({recovery})") from None
+            message = f"{error}. Rollback could not bootstrap the preimage ({recovery})"
+            if (
+                isinstance(error, ActivationError)
+                and isinstance(recovery, ActivationError)
+                and str(recovery).startswith("Timed out after ")
+            ):
+                message += f". Installed argv {redacted_argv(contents)!r}. Staged argv {redacted_argv(prior)!r}"
+            raise ActivationError(message) from None
         raise ActivationError(f"{error}. Rollback bootstrapped the preimage") from None
 
 
