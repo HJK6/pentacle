@@ -1083,6 +1083,7 @@ class Comms:
             "original_to_stream_id": str(route["original_target"]),
             "route_hops": list(route.get("hops") or []),
             **self._logical_receipt(msg.get("_logical_front_desk")),
+            "outbound_notice": bool(durable_notice or msg.get("_outbound_notice_kind")),
             "text": body,
             "delivery_status": delivery_status,
             "delivery_attempts": attempts,
@@ -1133,6 +1134,8 @@ class Comms:
                      reconcile="tell_id_evidence_only", **watermark_fields(watermark))
         delivery = {"tell_id":tell_id, "to_stream_id":str(route["final_target"]), "text":body,
             **self._logical_receipt(msg.get("_logical_front_desk")),
+            "outbound_notice": bool(msg.get("_durable_notice_proof") or msg.get("_outbound_notice_kind")
+                                    or msg.get("_advisor_rule_dispatch")),
             "from_stream_id":str(msg.get("from_stream_id") or msg.get("actor_stream_id") or ""),
             **self._tell_sender_provenance(msg),
             "delivery_status":"proof_unavailable", "submission_confirmed":False, "submission_attempts":0,
@@ -1233,7 +1236,9 @@ class Comms:
         if not isinstance(logical, dict):
             return {}
         return {"logical_front_desk": logical["name"], "requested_to_stream_id": logical.get("requested"),
-                "binding_revision": logical.get("binding_revision")}
+                "binding_revision": logical.get("binding_revision"),
+                "front_desk_binding": {key: logical.get(key) for key in ("stream_id", "generation")}
+                | {"revision": logical.get("binding_revision")}}
 
     def _assert_same_payload(self, tell_id: str, digest: str, prior: dict[str, Any]) -> None:
         """A stored record that predates the envelope has no digest to compare,
@@ -2259,6 +2264,7 @@ class Comms:
             actor_stream_id=actor_stream_id,
             actor_trusted=actor_trusted,
             meta_json=json.dumps(plan.meta, separators=(",", ":"), sort_keys=True),
+            alias_binding=plan.message.get("_assistant_alias_binding"),
         )
 
     async def _send_result(
@@ -2423,7 +2429,8 @@ class Comms:
                 watermark = await self.submission_proof.watermark(target)
                 plan.meta["_input_proof"] = {
                     **self._tell_sender_provenance(plan.message),
-                    "from_stream_id": str(plan.message.get("from_stream_id") or ""),
+                    "from_stream_id": str(plan.message.get("from_stream_id")
+                                          or plan.message.get("actor_stream_id") or ""),
                     "to_stream_id": target, "proof_generation": current.get("session_generation"),
                     "proof_session_created_at": current.get("created_at"),
                     **watermark_fields(watermark),
