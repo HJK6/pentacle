@@ -159,8 +159,8 @@ def test_rebuild_readers_keep_existing_snapshot_and_late_entry(tmp_path, monkeyp
         await h.composite.publish(reply(h, first, tags=["goal:epic_example"]), actor_stream_id=ROOT)
         ready, release = threading.Event(), threading.Event()
         native = thread_ledger._rebuild_rows
-        def staging(conn, cutoff, after):
-            rows = native(conn, cutoff, after)
+        def staging(conn, cutoff, after, **kwargs):
+            rows = native(conn, cutoff, after, **kwargs)
             ready.set()
             assert release.wait(timeout=5), "fixture never released candidate swap"
             return rows
@@ -249,4 +249,141 @@ def test_rebuild_matches_full_snapshot_and_ignores_unreached_source(tmp_path):
         assert {row["subject_id"] for row in visible} == {"earlier", "publish:" + route["dispatch_id"], "filed-lane-update"}
         filtered = (await ledger.request("timeline", {"lane": LANE, "kind": "lane_update"}, OPERATOR))["entries"]
         assert [row["detail"] for row in filtered] == ["milestone"]
+    run(tmp_path, body)
+
+
+def test_rebuild_keeps_missing_never_tagged_route(tmp_path):
+    from test_thread_brief import OPERATOR
+    from test_thread_filing import enable_event_filing, filed_entries
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h):
+        await h.store.submit(enable_event_filing)
+        route = await h.route("lost-route")
+        await ThreadLedgerFiling(h.ledger).tick()
+        read = lambda c: filed_entries(c, "operator_message")
+        before = (await h.store.read_feature(read))["lost-route"]
+        def remove(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_assistant_composite_routes WHERE route_id=?", (route["route_id"],))
+        await h.store.submit(remove)
+        rebuilt = await h.ledger.request("rebuild", {}, OPERATOR)
+        assert rebuilt["missing"] == {"operator_message": 1}
+        after = (await h.store.read_feature(read))["lost-route"]
+        assert dict(before, source_missing=1, written_at=after["written_at"]) == after
+        audit = await h.ledger.request("audit", {}, OPERATOR)
+        assert audit["categories"]["never_tagged"]["by_kind"] == {"operator_message": 1}
+        assert audit["categories"]["missing_source"]["by_kind"] == {"operator_message": 1}
+    run(tmp_path, body)
+
+
+def test_rebuild_resolves_events_and_refuses_unavailable_questions(tmp_path):
+    import pytest
+    from test_thread_brief import MEMBER, OPERATOR, seed_brief
+    from test_thread_filing import ruling_audit, run_with_questions, seed_question, seed_ruling
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h, db):
+        await h.store.submit(seed_brief)
+        seed_question(db, "rebuild-card", spec=MEMBER, state="answered", answer={"text": "Recorded decision"})
+        def insert_ruling(conn):
+            with conn:
+                seed_ruling(conn, "rebuild-verdict", spec=MEMBER)
+                ruling_audit(conn, "rebuild-verdict", verdict="approve")
+        await h.store.submit(insert_ruling)
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        await filing.tick()
+
+        def snapshot(conn):
+            tables = ("v2_thread_entries", "v2_thread_tags", "v2_thread_filing_state")
+            return [sorted(tuple(row) for row in conn.execute("SELECT * FROM " + table)) for table in tables]
+
+        entries, episodes, positions = await h.store.read_feature(snapshot)
+        assert [row[0] for row in entries] == ["answer", "question", "ruling"]
+        result = await h.ledger.request("rebuild", {}, OPERATOR)
+        assert result["counts"] == {"answer": 1, "question": 1, "ruling": 1}
+        assert result["missing"] == {}
+        rebuilt = await h.store.read_feature(snapshot)
+        assert [row[:-1] for row in rebuilt[0]] == [row[:-1] for row in entries]
+        assert rebuilt[1:] == [episodes, positions]
+        h.ledger.questions_path = str(tmp_path / "unavailable.db")
+        with pytest.raises(ValueError, match="thread_rebuild_source_unavailable"):
+            await h.ledger.request("rebuild", {}, OPERATOR)
+        assert await h.store.read_feature(snapshot) == rebuilt
+    run_with_questions(tmp_path, body)
+
+
+def test_audit_counts_reached_never_tagged_messages(tmp_path):
+    from test_assistant_owed import ASSISTANT, ROOT, reply
+    from test_thread_brief import OPERATOR
+    from test_thread_filing import LANDING, enable_event_filing, filed_entries
+    from thread_filing import ThreadLedgerFiling
+
+    async def body(h):
+        await h.store.submit(enable_event_filing)
+        route = await h.route("untagged-route")
+        await h.composite.publish(reply(h, route), actor_stream_id=ROOT)
+        old_key = "publish:" + route["dispatch_id"]
+        other_stream = "fixture:secondary-composite"
+        await h.store.ensure_assistant_composite_projection(stream_id=other_stream)
+        await h.store.admit_assistant_composite_input(
+            stream_id=other_stream, input_identity="other-route", input_request_id="other-route", body="Separate chat",
+            attachments=[], reply_to_message_id=None, reply_to_question_id=None, actor_stream_id="operator:fixture")
+
+        def seed_upgrade(conn):
+            with conn:
+                conn.execute("""INSERT INTO v2_thread_filing_state(source,position,happened_at)
+                    SELECT 'publications',rowid,created_at FROM v2_assistant_composite_publications
+                    WHERE publication_key=?""", (old_key,))
+        await h.store.submit(seed_upgrade)
+        filing = ThreadLedgerFiling(h.ledger)
+        await filing.tick()
+        assert not await h.store.read_feature(lambda c: filed_entries(c, "publication"))
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "operator_message"))) == {"untagged-route"}
+
+        def add_publications(conn, keys):
+            event_id = conn.execute("SELECT event_id FROM v2_assistant_composite_publications "
+                                    "WHERE publication_key=?", (old_key,)).fetchone()[0]
+            with conn:
+                conn.executemany("""INSERT INTO v2_assistant_composite_publications
+                    (publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,
+                     event_id,created_at,merged_into_event_id)
+                    VALUES (?,?,'digest','{"message":"New filing sample"}','dispatch',?,?,?)""",
+                                 ((key, other_stream if key == "other-publication" else ASSISTANT,
+                                   event_id, happened, event_id if hidden else None)
+                                  for key, happened, hidden in keys))
+
+        sample = {f"publication-{i:03}" for i in range(51)}
+        await h.store.submit(lambda c: add_publications(c, [
+            ("hidden", LANDING, True), ("before-enable", "2025-12-31T23:59:59.999999Z", False),
+            ("other-publication", LANDING, False),
+            *[(key, LANDING, False) for key in sorted(sample)],
+        ]))
+        await filing.tick()
+        await h.store.submit(lambda c: add_publications(c, [("not-reached", LANDING, False)]))
+
+        def truth(conn):
+            def rows(table):
+                return list(map(tuple, conn.execute(f"SELECT * FROM {table} ORDER BY 1,2,3")))
+            return rows("v2_thread_tags"), rows("v2_thread_filing_state")
+
+        preserved = await h.store.read_feature(truth)
+        await h.ledger.request("rebuild", {}, OPERATOR)
+        assert await h.store.read_feature(truth) == preserved
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "publication"))) == sample | {old_key}
+        audit = await h.ledger.request("audit", {}, OPERATOR)
+        category = audit["categories"]["never_tagged"]
+        assert category["by_kind"] == {"operator_message": 1, "publication": 52}
+        assert category["total"] == 53 and len(category["examples"]) == 50
+        example_ids = [example["subject_id"] for example in category["examples"]]
+        assert example_ids[:2] == [old_key, "untagged-route"]
+        assert "never_tagged 53 (operator_message 1, publication 52)" in audit["text"]
+
+        for kind, keys in (("operator_message", {"untagged-route"}), ("publication", sample | {old_key})):
+            for key in keys:
+                await h.ledger.request("tag.add", {"subject": f"{kind}:{key}", "tag": "none"}, OPERATOR)
+        audit = await h.ledger.request("audit", {}, OPERATOR)
+        assert audit["categories"]["never_tagged"] == {"total": 0, "by_kind": {}, "examples": []}
+        assert "never_tagged 0" in audit["text"]
     run(tmp_path, body)

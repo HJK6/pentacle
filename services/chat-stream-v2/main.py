@@ -1018,6 +1018,7 @@ async def run(args: argparse.Namespace) -> int:
         assistant_stream_id=assistant_composite.config.stream_id if assistant_composite.enabled else "",
     )
     server.notify = notify
+    server.thread_ledger.questions_path = args.notifications_db
     work_lanes.open_questions = notify.open_questions_by_spec
     work_lanes.open_goal_questions = notify.open_goal_questions
 

@@ -15,31 +15,68 @@ SOURCES = {
     "publications": tags.PUBLICATION_TABLE,
     "receipts": tags.RECEIPT_TABLE,
     "lane_events": tags.LANE_EVENT_TABLE,
+    "routes": tags.ROUTE_TABLE,
+    "rulings": tags.RULING_AUDIT_TABLE,
+    "questions": tags.QUESTION_TABLE,
 }
+POSITION_COLUMNS = {"routes": "event_id", "rulings": "id"}
 REPLY_WINDOW = timedelta(hours=24)
 
 
-def page_query(source):
-    return f"SELECT rowid AS filing_rowid,* FROM {SOURCES[source]} WHERE rowid>? ORDER BY rowid LIMIT ?"
+def page_query(source, *, bounded=False):
+    key = POSITION_COLUMNS.get(source, "rowid")
+    upper = f" AND {key}<=?" if bounded else ""
+    return f"SELECT {key} AS filing_rowid,* FROM {SOURCES[source]} WHERE {key}>?{upper} ORDER BY {key} LIMIT ?"
 
 
-def read_page(conn, source, position, *, limit=PAGE_SIZE):
+def read_page(conn, source, position, *, limit=PAGE_SIZE, through=None):
     # Apply eligibility to the materialized page. Putting its predicate in
     # this range would let LIMIT 200 read arbitrarily many raw rows.
-    query = page_query(source)
-    params = (position, limit)
+    query = page_query(source, bounded=through is not None)
+    params = (position, limit) if through is None else (position, through, limit)
     if source == "receipts":
         return tags.history_query(conn, query, params).fetchall()
     return conn.execute(query, params).fetchall()
 
 
-def _file_publication(conn, row):
+def message_entry(conn, source, row, stream):
+    if stream is not None and row["stream_id"] != stream:
+        return None
+    return tags.operator_entry(row) if source == "routes" else tags.publication_entry(conn, row)
+
+
+def _file_publication(conn, row, stream):
     if row["publish_kind"] != "lane_update":
+        if entry := message_entry(conn, "publications", row, stream):
+            tags.ensure_entry(conn, entry)
         return
     entry = tags.publication_entry(conn, row)
     if entry is not None and not tags.live_tags(conn, entry.subject):
         target = json.loads(row["canonical_payload_json"])["lane_update"]["lane_id"]
         tags.add_tags(conn, entry, [("lane", target)], origin="event")
+
+
+def _file_event(conn, entry, spec, seat, snapshot, front_desk):
+    if tags.live_tags(conn, entry.subject):
+        return
+    targets = (tags.spec_targets(conn, spec, snapshot=snapshot) if spec else
+               tags.seat_targets(conn, seat or "", front_desk=front_desk, snapshot=snapshot))
+    tags.add_tags(conn, entry, targets, origin="event")
+
+
+def _file_question(conn, row, snapshot, front_desk):
+    entry = tags.question_entry(row)
+    _file_event(conn, entry, row["spec_id"], row["producer_stream_id"], snapshot, front_desk)
+    conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_id,position)
+        VALUES ('question_wait',?,?) ON CONFLICT DO NOTHING""", (row["question_id"], row["filing_rowid"]))
+
+
+def _file_ruling(conn, audit, snapshot, front_desk):
+    row = conn.execute(f"SELECT * FROM {tags.RULING_TABLE} WHERE ruling_request_id=?",
+                       (audit["ruling_request_id"],)).fetchone()
+    entry = tags.ruling_entry(row, audit)
+    if entry is not None:
+        _file_event(conn, entry, row["work_item"], row["requester_stream_id"], snapshot, front_desk)
 
 
 def _file_completion(conn, row, state):
@@ -148,6 +185,8 @@ class ThreadLedgerFiling:
         self.lock = asyncio.Lock()
         self.reply_start = None
         self.reply_end = None
+        self.question_start = 0
+        self.question_end = None
 
     def _source_decision(self, conn, source, *, probe=False):
         if tags.setting(conn, tags.FILING) != "on":
@@ -159,11 +198,25 @@ class ThreadLedgerFiling:
         saved = conn.execute("SELECT position,happened_at FROM v2_thread_filing_state WHERE source=?",
                              (source,)).fetchone()
         position, reached = tuple(saved) if saved is not None else (0, None)
-        rows = read_page(conn, source, position, limit=1) if probe else read_page(conn, source, position)
-        if not rows:
-            return None
         cutoff = tags.instant(start[0]).replace(microsecond=0)
-        return cutoff, reached, rows
+        if source == "rulings":
+            # The audit is append-only. The sequence probe leaves the entire
+            # raw audit-row allowance to the transaction that advances it.
+            high = conn.execute("SELECT seq FROM sqlite_sequence WHERE name=?",
+                                (tags.RULING_AUDIT_TABLE,)).fetchone()
+            if high is None or position >= high[0]:
+                return None
+            if probe:
+                return cutoff, reached, []
+        limit = 1 if probe else PAGE_SIZE
+        if source == "questions":
+            if self.ledger.questions_path is None:
+                return None
+            with tags.open_questions(self.ledger.questions_path) as db:
+                rows = read_page(db, source, position, limit=limit)
+        else:
+            rows = read_page(conn, source, position, limit=limit)
+        return (cutoff, reached, rows) if rows else None
 
     def _page(self, conn, source):
         with conn:
@@ -178,26 +231,40 @@ class ThreadLedgerFiling:
 
             ready = []
             for row in rows:
-                happened = tags.instant(row["created_at"])
+                created_at = row["created_at"]
+                if created_at is None:
+                    continue
+                happened = (datetime.fromtimestamp(created_at, timezone.utc) if source == "rulings"
+                            else tags.instant(created_at))
                 normalized = tags.timestamp(happened)
                 reached = max(reached or normalized, normalized)
                 if happened >= started:
                     ready.append(row)
+            stream = self.ledger.composite_stream if source in {"routes", "publications"} else None
             if source == "receipts":
                 ready = [row for row in ready if tags.direct_receipt(row)]
-                if ready:
-                    snapshot = effective_membership_ids_conn(conn)
-                    composite = self.ledger.composite
-                    front_desk = composite.owed.binding(conn).get("stream_id") if composite else None
+            elif source == "rulings":
+                ready = [row for row in ready if row["event"] == "ruling"]
+            if ready and source in {"receipts", "questions", "rulings"}:
+                snapshot = effective_membership_ids_conn(conn)
+                composite = self.ledger.composite
+                front_desk = composite.owed.binding(conn).get("stream_id") if composite else None
             elif source == "lane_events" and ready:
                 state = tags._state_conn(conn)
             for row in ready:
                 if source == "publications":
-                    _file_publication(conn, row)
+                    _file_publication(conn, row, stream)
                 elif source == "receipts":
                     _file_receipt(conn, row, started, front_desk, snapshot)
-                else:
+                elif source == "lane_events":
                     _file_completion(conn, row, state)
+                elif source == "routes":
+                    if entry := message_entry(conn, source, row, stream):
+                        tags.ensure_entry(conn, entry)
+                elif source == "questions":
+                    _file_question(conn, row, snapshot, front_desk)
+                elif source == "rulings":
+                    _file_ruling(conn, row, snapshot, front_desk)
             conn.execute("""INSERT INTO v2_thread_filing_state(source,position,happened_at) VALUES (?,?,?)
                 ON CONFLICT(source,subject_stream,subject_id) DO UPDATE
                 SET position=excluded.position,happened_at=excluded.happened_at""",
@@ -279,6 +346,57 @@ class ThreadLedgerFiling:
         count, self.reply_start, self.reply_end = result
         return count
 
+    def _answers_decision(self, conn, start, end, *, probe=False):
+        if self.ledger.questions_path is None or tags.setting(conn, tags.FILING) != "on":
+            return [], (0, 0, None)
+        if end is None:
+            end = conn.execute("SELECT max(position) FROM v2_thread_filing_state WHERE source='question_wait'").fetchone()[0]
+        if end is None:
+            return [], (0, 0, None)
+        rows = conn.execute("""SELECT subject_id,position FROM v2_thread_filing_state
+            WHERE source='question_wait' AND position>? AND position<=? ORDER BY position LIMIT ?""",
+                            (start, end, PAGE_SIZE)).fetchall()
+        changes = []
+        if rows:
+            with tags.open_questions(self.ledger.questions_path) as db:
+                for identity, _ in rows:
+                    row = tags.question_row(db, identity)
+                    if row is None or row["state"] != "open":
+                        changes.append((identity, tags.answer_entry(row)))
+                        if probe:
+                            break
+        if len(rows) == PAGE_SIZE and rows[-1][1] < end:
+            return changes, (len(rows), rows[-1][1], end)
+        return changes, (len(rows), 0, None)
+
+    async def _ask_answers(self):
+        start, end = self.question_start, self.question_end
+
+        def question(conn):
+            changes, result = self._answers_decision(conn, start, end, probe=True)
+            return bool(changes), result
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                changes, result = self._answers_decision(conn, start, end)
+                for identity, entry in changes:
+                    if entry is not None and not tags.live_tags(conn, entry.subject):
+                        targets = tags.live_tags(conn, ("question", "", identity))
+                        tags.add_tags(conn, entry, targets, origin="event")
+                    conn.execute("DELETE FROM v2_thread_filing_state WHERE source='question_wait' AND subject_id=?",
+                                 (identity,))
+                return result
+
+        try:
+            change, result = await self.ledger.store.read_feature(question)
+        except Exception:
+            change = True
+        if change:
+            result = await self.ledger.write(write)
+        count, self.question_start, self.question_end = result
+        return count
+
     async def tick(self, *, now=None):
         if not self.ledger.available:
             return {}
@@ -295,6 +413,11 @@ class ThreadLedgerFiling:
                 pass
             now = now or datetime.now(timezone.utc)
             checked = {}
+            # Answers may only use questions filed on an earlier pass.
+            try:
+                checked["answers"] = await self._ask_answers()
+            except Exception:
+                log.exception("subsystem=thread_filing source=answers action=page_failed")
             for source in SOURCES:
                 try:
                     checked[source] = await self._ask_source(source)

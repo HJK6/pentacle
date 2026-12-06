@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
 import sqlite3
 
@@ -21,13 +23,18 @@ TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "spec_completion"}
+QUESTION_KINDS = {"question", "answer"}
+SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "spec_completion",
+                 "ruling"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
 LANE_EVENT_TABLE = "v2_work_lane_events"
 PUBLICATION_TABLE = "v2_assistant_composite_publications"
 RECEIPT_TABLE = "v2_send_receipts"
 ROUTE_TABLE = "v2_assistant_composite_routes"
+RULING_TABLE = "v2_assistant_lane_rulings"
+RULING_AUDIT_TABLE = "v2_assistant_lane_ruling_audit"
+QUESTION_TABLE = "agent_questions"
 
 DDL = (
     """CREATE TABLE IF NOT EXISTS v2_thread_tags (
@@ -63,6 +70,11 @@ DDL = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_thread_filing_waiting
         ON v2_thread_filing_state(subject_stream,subject_id) WHERE reply_state='waiting'""",
+    """CREATE INDEX IF NOT EXISTS idx_thread_question_waiting
+        ON v2_thread_filing_state(position) WHERE source='question_wait'""",
+    f"CREATE INDEX IF NOT EXISTS idx_thread_route_position ON {ROUTE_TABLE}(event_id)",
+    f"""CREATE INDEX IF NOT EXISTS idx_thread_ruling_verdict
+        ON {RULING_AUDIT_TABLE}(ruling_request_id,id) WHERE event='ruling'""",
     """CREATE TABLE IF NOT EXISTS v2_thread_publication_refusals (
         id INTEGER PRIMARY KEY, refused_at TEXT NOT NULL, request_id TEXT NOT NULL,
         stream_id TEXT NOT NULL, actor_stream_id TEXT NOT NULL, actor_generation TEXT,
@@ -191,6 +203,10 @@ INSERT_ENTRY = """INSERT INTO v2_thread_entries (
 ) VALUES (?,?,?,?,?,?,?,?,?,?,?)"""
 
 
+def ensure_entry(conn, entry):
+    conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", entry.values(timestamp()))
+
+
 def apply_tag(conn, entry, target, action, *, origin, actor, generation=None):
     """Apply one action inside the caller's write transaction."""
     if action not in {"add", "remove"} or (action == "remove" and target == NONE):
@@ -277,6 +293,63 @@ def operator_entry(row):
         return None
     return Entry((kind, row["stream_id"], row["input_identity"]), kind, row["created_at"],
                  "operator", row["body"], {"route_id": row["route_id"]})
+
+
+def open_questions(path):
+    if path is None:
+        raise OSError("thread question store path unavailable")
+    db = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True, timeout=0)
+    db.row_factory = sqlite3.Row
+    return closing(db)
+
+
+def question_row(db, identity):
+    return db.execute(f"SELECT * FROM {QUESTION_TABLE} WHERE question_id=?", (identity,)).fetchone()
+
+
+def question_entry(row):
+    if row is None or not row["created_at"]:
+        return None
+    identity = row["question_id"]
+    envelope = json.loads(row["envelope"])
+    if not isinstance(envelope, dict):
+        envelope = {}
+    return Entry(("question", "", identity), "question", row["created_at"],
+                 row["producer_stream_id"] or "unknown", envelope.get("title") or envelope.get("body") or "",
+                 {"question_id": identity})
+
+
+def answer_entry(row):
+    if row is None or row["state"] not in {"answered", "consumed"} or not row["answered_at"]:
+        return None
+    answer = json.loads(row["answer"] or "null")
+    if not isinstance(answer, dict) or answer.get("state") == "dismissed":
+        return None
+    identity = row["question_id"]
+    actor_class, stream = answer.get("actor_class"), answer.get("actor_stream_id")
+    if actor_class == "direct_operator":
+        author, detail = "operator", ""
+    elif stream:
+        author, detail = stream, "relay"
+    else:
+        author, detail = "unknown", actor_class or "unverified"
+    selections = answer.get("selections") or []
+    multiple = ", ".join(str(value) for value in selections) if isinstance(selections, list) and len(selections) > 1 else ""
+    choice = answer.get("choice")
+    text = answer.get("text") or answer.get("custom_text") or multiple or answer.get("label")
+    if not text:
+        text = str(choice) if choice is not None else ""
+    return Entry(("answer", "", identity), "answer", row["answered_at"], author, text,
+                 {"question_id": identity}, detail)
+
+
+def ruling_entry(row, audit):
+    if row is None or audit is None or not row["ruling"]:
+        return None
+    identity = row["ruling_request_id"]
+    when = timestamp(datetime.fromtimestamp(audit["created_at"], timezone.utc))
+    return Entry(("ruling", "", identity), "ruling", when, audit["actor_stream_id"], row["reason"] or "",
+                 {"ruling_request_id": identity, "audit_id": audit["id"]}, f"{row['action']}:{row['ruling']}")
 
 
 def publication_entry(conn, row, *, event=None):
@@ -387,7 +460,7 @@ def receipt_rows(conn, request_id, stream=None):
         + restriction + " ORDER BY rowid", parameters, receipt_stream=stream)
 
 
-def resolve(conn, kind, identity, stream=None):
+def resolve(conn, kind, identity, stream=None, *, question_db=None):
     """Resolve via source identity. Return None only when the source is absent."""
     if kind == "direct_message":
         by_stream = {}
@@ -416,6 +489,14 @@ def resolve(conn, kind, identity, stream=None):
     if kind == "spec_completion" and stream in (None, ""):
         return completion_entry(conn.execute(
             f"SELECT * FROM {LANE_EVENT_TABLE} WHERE event_id=?", (identity,)).fetchone())
+    if kind in QUESTION_KINDS and stream in (None, ""):
+        row = question_row(question_db, identity)
+        return question_entry(row) if kind == "question" else answer_entry(row)
+    if kind == "ruling" and stream in (None, ""):
+        row = conn.execute(f"SELECT * FROM {RULING_TABLE} WHERE ruling_request_id=?", (identity,)).fetchone()
+        audit = conn.execute(f"""SELECT * FROM {RULING_AUDIT_TABLE}
+            WHERE ruling_request_id=? AND event='ruling' ORDER BY id LIMIT 1""", (identity,)).fetchone()
+        return ruling_entry(row, audit)
     return None
 
 
