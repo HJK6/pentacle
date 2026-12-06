@@ -86,6 +86,8 @@ def candidate_plist(descriptor, app):
         or Path(arguments[1]) != Path(previous) / "server"
     ):
         raise ActivationError("Expected a web LaunchAgent with the Node and server paths in the first two arguments")
+    if any(argument in ("--help", "-h") for argument in arguments[2:]):
+        raise ActivationError("Web LaunchAgent arguments cannot request help")
     arguments[1] = str(app / "server")
     descriptor["WorkingDirectory"] = str(app)
     replacement = plistlib.dumps(descriptor, sort_keys=False)
@@ -125,7 +127,7 @@ def reload_job(target, path, contents, loaded, processes):
     print(f"Bootstrapped LaunchAgent {target}", flush=True)
 
 
-def switch_web(label, path, preimage, *, app=None):
+def switch_web(label, path, preimage, *, app=None, previous_process=None):
     path = path.absolute()
     if path.resolve() == preimage.resolve():
         raise ActivationError("The LaunchAgent preimage must be a separate file")
@@ -141,7 +143,15 @@ def switch_web(label, path, preimage, *, app=None):
 
     target = f"gui/{os.getuid()}/{label}"
     loaded, pid = job_status(target)
+    if not loaded and previous_process is None:
+        raise ActivationError(
+            "LaunchAgent is already absent. Supply the previous process identity captured before bootout "
+            "with --previous-process PID LSTART"
+        )
     processes = {}
+    if previous_process is not None:
+        previous_pid, previous_start = previous_process
+        processes[previous_pid] = previous_start
     if pid is not None and (start := process_start(pid)) is not None:
         processes[pid] = start
     if path.read_bytes() != installed:
@@ -163,8 +173,8 @@ def switch_web(label, path, preimage, *, app=None):
                 processes[pid] = start
             reload_job(target, path, prior, loaded, processes)
         except (ActivationError, OSError) as recovery:
-            raise ActivationError(f"{error}; rollback could not bootstrap the preimage: {recovery}") from None
-        raise ActivationError(f"{error}; rollback bootstrapped the preimage") from None
+            raise ActivationError(f"{error}. Rollback could not bootstrap the preimage ({recovery})") from None
+        raise ActivationError(f"{error}. Rollback bootstrapped the preimage") from None
 
 
 def main():
@@ -172,12 +182,22 @@ def main():
     parser.add_argument("--label", required=True)
     parser.add_argument("--plist", type=Path, required=True)
     parser.add_argument("--preimage", type=Path, required=True)
+    parser.add_argument(
+        "--previous-process", nargs=2, metavar=("PID", "LSTART"),
+        help="process identity captured before bootout, required when retrying an absent label",
+    )
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--app", type=Path, help="activate this staged release")
     action.add_argument("--restore", action="store_true", help="reactivate the captured preimage")
     args = parser.parse_args()
     try:
-        switch_web(args.label, args.plist, args.preimage, app=args.app)
+        previous_process = None
+        if args.previous_process:
+            pid_text, start = args.previous_process
+            if not pid_text.isascii() or not pid_text.isdecimal() or int(pid_text) <= 0 or not start.strip():
+                raise ActivationError("--previous-process requires a positive PID and a nonempty start time")
+            previous_process = int(pid_text), start.strip()
+        switch_web(args.label, args.plist, args.preimage, app=args.app, previous_process=previous_process)
     except (ActivationError, OSError, ValueError, plistlib.InvalidFileException) as error:
         parser.exit(1, f"Web activation failed: {error}\n")
 

@@ -119,7 +119,7 @@ def test_bad_arguments_leave_the_job_and_descriptor_untouched(rollout, monkeypat
 def test_timeout_recovers_only_the_previous_descriptor(rollout, monkeypatch):
     manager = Manager(monkeypatch, rollout)
     manager.process_until = 30.5
-    with pytest.raises(activate_web.ActivationError, match="Timed out after 30s.*rollback bootstrapped the preimage"):
+    with pytest.raises(activate_web.ActivationError, match="Timed out after 30s.*Rollback bootstrapped the preimage"):
         activate(rollout)
     assert rollout.plist.read_bytes() == rollout.prior
     assert [event for event in manager.events if event[0] == "bootstrap"] == [("bootstrap", 30.5)]
@@ -128,7 +128,7 @@ def test_timeout_recovers_only_the_previous_descriptor(rollout, monkeypatch):
 def test_persistent_unload_timeout_does_not_bootstrap_or_retry_indefinitely(rollout, monkeypatch):
     manager = Manager(monkeypatch, rollout)
     manager.process_until = 500
-    with pytest.raises(activate_web.ActivationError, match="Timed out after 30s.*rollback could not bootstrap"):
+    with pytest.raises(activate_web.ActivationError, match="Timed out after 30s.*Rollback could not bootstrap"):
         activate(rollout)
     assert rollout.plist.read_bytes() == rollout.prior
     assert not any(command == "bootstrap" for command, _ in manager.events)
@@ -147,7 +147,7 @@ def test_unknown_launchd_state_refuses_bootstrap(rollout, monkeypatch):
 def test_failed_bootstrap_restores_the_original_plist_bytes(rollout, monkeypatch):
     manager = Manager(monkeypatch, rollout)
     manager.reject_candidate = True
-    with pytest.raises(activate_web.ActivationError, match="bootstrap failed \\(5\\).*rollback bootstrapped"):
+    with pytest.raises(activate_web.ActivationError, match="bootstrap failed \\(5\\).*Rollback bootstrapped"):
         activate(rollout)
     assert rollout.plist.read_bytes() == rollout.prior
     assert [command for command, _ in manager.events].count("bootstrap") == 2
@@ -162,3 +162,41 @@ def test_explicit_restore_uses_the_same_fence(rollout, monkeypatch):
     assert rollout.plist.read_bytes() == rollout.prior
     assert manager.events[-1] == ("bootstrap", 1.0)
     assert not rollout.probes
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["apply", "restore"])
+def test_fresh_retry_refuses_absent_label_without_process_identity(rollout, monkeypatch, restore):
+    manager = Manager(monkeypatch, rollout)
+    manager.process_until = 60.5
+    with pytest.raises(activate_web.ActivationError, match="Timed out after 30s"):
+        activate(rollout)
+    with pytest.raises(activate_web.ActivationError, match="already absent.*process identity"):
+        activate_web.switch_web(LABEL, rollout.plist, rollout.preimage, app=None if restore else rollout.app)
+    assert not any(command == "bootstrap" for command, _ in manager.events)
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["apply", "restore"])
+def test_fresh_retry_with_process_identity_waits_for_exit(rollout, monkeypatch, restore):
+    manager = Manager(monkeypatch, rollout)
+    manager.process_until = 60.5
+    with pytest.raises(activate_web.ActivationError, match="Timed out after 30s"):
+        activate(rollout)
+    activate_web.switch_web(
+        LABEL, rollout.plist, rollout.preimage, app=None if restore else rollout.app,
+        previous_process=(1234, "original start"),
+    )
+    assert [event for event in manager.events if event[0] == "bootstrap"] == [("bootstrap", 60.5)]
+    assert (rollout.plist.read_bytes() == rollout.prior) == restore
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_help_only_descriptor_never_stops_the_job(rollout, monkeypatch, flag):
+    rollout.original["ProgramArguments"].append(flag)
+    for path in (rollout.plist, rollout.preimage):
+        path.write_bytes(plistlib.dumps(rollout.original))
+    manager = Manager(monkeypatch, rollout)
+    with pytest.raises(activate_web.ActivationError, match="request help"):
+        activate(rollout)
+    assert manager.events == []
+    assert rollout.probes == []
+    assert rollout.plist.read_bytes() == rollout.preimage.read_bytes()

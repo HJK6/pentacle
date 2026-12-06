@@ -459,8 +459,9 @@ activation remains an owner-authorized transaction.
 ### Web activation sequencing
 
 The release owner stages and rehearses the immutable app, captures the artifact,
-config and plist preimages, and uses an authorized window. Run the checked-in
-macOS web activation step from the accepted checkout:
+config and plist preimages, and uses an authorized window. Record the running
+job's PID and its start time from `/bin/ps -p "$WEB_PID" -o lstart=` with the
+preimage. Run the checked-in macOS web activation step from the accepted checkout.
 
 ```sh
 python3 scripts/activate_web.py --label "$WEB_LABEL" --plist "$WEB_PLIST" \
@@ -472,6 +473,10 @@ server parser before stopping the job. It waits up to 30 seconds for launchd to
 remove the label and for the original process to exit before replacing the
 plist and bootstrapping. A failed activation exits nonzero and attempts one
 bounded recovery using the captured preimage.
+
+If a retry starts with the label already absent, pass the recorded identity as
+`--previous-process "$WEB_PID" "$WEB_START"`. The same timeout applies while
+that process is still alive.
 
 The owner verifies the listener, PID, served build and real web journey. If
 those checks fail, use the same command with `--restore` in place of
