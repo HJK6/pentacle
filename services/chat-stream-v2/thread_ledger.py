@@ -233,7 +233,7 @@ def _audit_lines(categories, waiting):
         lines.append(f"{label} {category['total']}" + (f" ({detail})" if detail else ""))
         for row in category["examples"]:
             target = f" {row['target_kind']}:{row['target_id']}" if "target_kind" in row else ""
-            reason = f" — {row['none_reason']}" if row.get("none_reason") else ""
+            reason = f" {row['set_at']} — {row['none_reason']}" if row.get("none_reason") else ""
             lines.append(f"  {row['entry_kind']} {row['subject_kind']}:{row['subject_id']} "
                          f"{row['subject_stream']}{target}{reason}".rstrip())
     for kind, identities in waiting.items():

@@ -1743,8 +1743,6 @@ class AssistantComposite:
             publish_fields.update(("tags", "none_reason"))
         if {str(key) for key in msg if not str(key).startswith("_")} - publish_fields:
             raise ValueError("assistant_publish_payload_invalid")
-        if "none_reason" in msg and msg["none_reason"] is None:
-            raise ValueError("assistant_publish_tags_invalid")
         if _optional_id(msg.get("composite_stream_id")) != self.config.stream_id:
             raise ValueError("assistant_publish_stream_unverified")
         publication_key = _optional_id(msg.get("request_id"))
@@ -1924,7 +1922,7 @@ class AssistantComposite:
             owed_flags={k: msg[k] for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if k in msg},
             owed_authorize=lambda conn: self.owed.authorize(conn,msg.get("_auth_context") or {},True),
             thread_tags_enabled=primary, tags=msg.get("tags"), tags_present="tags" in msg,
-            none_reason=msg.get("none_reason"),
+            none_reason=msg.get("none_reason"), none_reason_present="none_reason" in msg,
         )
         if not stored.get("duplicate"):
             self._advance_summary(stored["event"])

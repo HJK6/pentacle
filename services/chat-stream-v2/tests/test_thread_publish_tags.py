@@ -86,6 +86,13 @@ def test_missing_place_stays_on_one_publication_episode(tmp_path):
         audit = (await h.ledger.request("audit", {}, OPERATOR))["categories"]
         assert audit["none"]["total"] == 2
         assert audit["missing_place"]["total"] == 1
+        await h.ledger.request("tag.add", publication | {"tag": "lane:wl-example"}, OPERATOR)
+        corrected = (await h.ledger.request("tags", publication, OPERATOR))["episodes"]
+        for old_reason in (None, ["invalid metadata"], "Different"):
+            replay = await h.composite.publish(reply(h, route, tags=["none"], none_reason=old_reason),
+                                               actor_stream_id=ROOT)
+            assert replay["duplicate"] and replay["tags"] == ["lane:wl-example"]
+        assert (await h.ledger.request("tags", publication, OPERATOR))["episodes"] == corrected
 
     run(tmp_path, body)
 

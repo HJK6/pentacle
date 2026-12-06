@@ -442,11 +442,12 @@ def resolve(conn, kind, identity, stream=None):
     return None
 
 
-def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present, none_reason=None):
+def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present,
+                        none_reason=None, none_reason_present=False):
     subject = ("publication", stored["stream_id"], stored["publication_key"])
     if not stored["duplicate"]:
         if not tags_present:
-            if none_reason is not None:
+            if none_reason_present:
                 raise ValueError("assistant_publish_tags_invalid")
             if setting(conn, REQUIRED) == "on":
                 if not is_ack:
@@ -460,14 +461,15 @@ def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_p
                 targets = list(dict.fromkeys(parse_tag(value, kinds) for value in tags))
                 if NONE in targets and len(targets) > 1:
                     raise ValueError("thread_tag_invalid")
-                if none_reason is not None:
+                reason = None
+                if none_reason_present:
                     if targets != [NONE]:
                         raise ValueError("thread_tag_invalid")
-                    none_reason = normalize_none_reason(none_reason)
+                    reason = normalize_none_reason(none_reason)
             except ValueError as exc:
                 raise ValueError("assistant_publish_tags_invalid") from exc
             add_tags(conn, publication_entry(conn, stored, event=stored["event"]), targets,
-                     origin="publish", actor=actor, generation=generation, none_reason=none_reason)
+                     origin="publish", actor=actor, generation=generation, none_reason=reason)
             payload = json.loads(stored["canonical_payload_json"])
             inputs = [stored["reply_to_message_id"], *(payload.get("reply_to_message_ids") or [])]
             for identity in dict.fromkeys(filter(None, inputs)):

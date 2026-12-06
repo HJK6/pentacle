@@ -129,7 +129,7 @@ def test_missing_place_audit_counts_active_flags_at_flag_time(tmp_path, monkeypa
         assert {r["subject_id"] for r in flags["examples"]}.isdisjoint(
             {"request-1", "request-2", "request-3"})
         assert "missing_place 53 (direct_message 53)" in audit["text"]
-        assert flags["examples"][0]["none_reason"] in audit["text"]
+        assert f"{later} — {flags['examples'][0]['none_reason']}" in audit["text"]
         assert audit["categories"]["none"]["total"] == 0
         unbounded = (await ledger.request("audit", {}, OPERATOR))["categories"]
         assert unbounded["none"]["total"] == 55 and unbounded["missing_place"]["total"] == 54
