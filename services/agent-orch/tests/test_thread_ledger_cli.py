@@ -21,8 +21,6 @@ def test_publish_parser_supports_repeated_tag(tail):
 @pytest.mark.parametrize("tail,verb,fields", [
     (["tag", "add", "--subject", "direct_message:input", "--stream", "fixture:seat",
       "--tag", "none"], "tag.add", {"subject": "direct_message:input", "stream": "fixture:seat", "tag": "none"}),
-    (["tag", "add", "--subject", "direct_message:input", "--tag", "none", "--none-reason", "No intake lane"],
-     "tag.add", {"subject": "direct_message:input", "tag": "none", "none_reason": "No intake lane"}),
     (["tags", "--subject", "publication:key"], "tags", {"subject": "publication:key"}),
     (["timeline", "--goal", "epic_example", "--limit", "10"], "timeline", {"goal": "epic_example", "limit": 10}),
     (["setting", "set", "thread.filing.enabled", "on"], "setting.set",
@@ -30,6 +28,8 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["brief", "--lane", "wl-example"], "brief", {"lane": "wl-example"}),
     (["audit"], "audit", {}),
     (["rebuild"], "rebuild", {}),
+    (["tag", "add", "--subject", "direct_message:input", "--tag", "none", "--none-reason", "No intake lane"],
+     "tag.add", {"subject": "direct_message:input", "tag": "none", "none_reason": "No intake lane"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
@@ -43,11 +43,19 @@ def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     assert capsys.readouterr().out == "ledger output\n"
 
 
+def test_send_file_passes_daemon_tags_and_errors(monkeypatch, capsys):
+    _assert_send_file_receipt(monkeypatch, capsys, ["none"], ["none"])
+
+
 @pytest.mark.parametrize("reply_tags,valid_tags", [
-    (["none"], ["none"]), (["idea", "lane:wl-example"], ["idea", "lane:wl-example"]),
+    (["idea", "lane:wl-example"], ["idea", "lane:wl-example"]),
     (["issue", "unsafe\nvalue"], None), (["unrecognized"], None),
 ])
-def test_send_file_passes_daemon_tags_and_errors(monkeypatch, capsys, reply_tags, valid_tags):
+def test_send_file_sanitizes_new_tag_receipts(monkeypatch, capsys, reply_tags, valid_tags):
+    _assert_send_file_receipt(monkeypatch, capsys, reply_tags, valid_tags)
+
+
+def _assert_send_file_receipt(monkeypatch, capsys, reply_tags, valid_tags):
     seen = []
     async def rpc(_config, payload, **_options):
         seen.append(payload)
