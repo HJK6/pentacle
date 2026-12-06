@@ -2929,6 +2929,7 @@ class _RoutingStoreMixin:
                 "delivered_at IS NULL",
                 "terminal_at IS NULL",
                 "kind != 'front_desk_held'",
+                "COALESCE(json_extract(metadata,'$.front_desk_reserved'),0) != 1",
                 "(lease_until IS NULL OR lease_until <= ?)",
             ]
             params: list[Any] = [stamp]
@@ -2970,6 +2971,7 @@ class _RoutingStoreMixin:
                 """UPDATE v2_outbound_notices
                    SET lease_owner=?, lease_until=?, attempts=attempts+1
                    WHERE notice_id=? AND kind != 'front_desk_held' AND delivered_at IS NULL AND terminal_at IS NULL
+                     AND COALESCE(json_extract(metadata,'$.front_desk_reserved'),0) != 1
                      AND (lease_until IS NULL OR lease_until <= ?)""" + due_clause,
                 params,
             )
@@ -3024,16 +3026,37 @@ class _RoutingStoreMixin:
         stamp = _routing_iso_now()
 
         def _op(conn: sqlite3.Connection) -> bool:
-            cur = conn.execute(
+            row = conn.execute(
                 """UPDATE v2_outbound_notices
                    SET delivered_at=?, last_error=NULL, next_action=NULL,
                        lease_owner=NULL, lease_until=NULL
                    WHERE notice_id=? AND lease_owner=?
-                     AND delivered_at IS NULL AND terminal_at IS NULL""",
+                     AND delivered_at IS NULL AND terminal_at IS NULL
+                   RETURNING kind,metadata,tell_id,recipient_stream_id""",
                 (stamp, notice_id, owner),
-            )
+            ).fetchone()
+            if row is not None and row["kind"] == "lane_digest":
+                metadata = json.loads(row["metadata"])
+                if metadata.get("front_desk_digest") and metadata.get("delivery_path") == "deadline":
+                    proof = conn.execute(
+                        "SELECT json_extract(reply,'$.delivery.proof_event_id') FROM v2_tell_deliveries "
+                        "WHERE tell_id=? AND json_extract(reply,'$.delivery.to_stream_id')=? "
+                        "AND json_extract(reply,'$.delivery.proof_generation')=? "
+                        "AND json_extract(reply,'$.delivery.proof_state')='proven'",
+                        (row["tell_id"], row["recipient_stream_id"], metadata["root_generation"]),
+                    ).fetchone()
+                    if proof is not None and type(proof[0]) is int:
+                        conn.execute(
+                            "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.proof_event_id',?) "
+                            "WHERE notice_id=?", (proof[0], notice_id),
+                        )
+                        conn.executemany(
+                            "UPDATE v2_outbound_notices SET delivered_at=? WHERE notice_id=? "
+                            "AND json_extract(metadata,'$.folded_into_notice_id')=?",
+                            [(stamp, member, notice_id) for member in metadata["member_notice_ids"]],
+                        )
             conn.commit()
-            return cur.rowcount == 1
+            return row is not None
 
         return await self.submit(_op)
 
@@ -3044,6 +3067,7 @@ class _RoutingStoreMixin:
         owner: str,
         reason: str,
         next_action: str,
+        undeliverable: bool = False,
     ) -> bool:
         stamp = _routing_iso_now()
 
@@ -3051,10 +3075,15 @@ class _RoutingStoreMixin:
             cur = conn.execute(
                 """UPDATE v2_outbound_notices
                    SET terminal_at=?, terminal_reason=?, last_error=?, next_action=?,
+                       metadata=CASE WHEN kind='lane_digest'
+                         AND json_extract(metadata,'$.front_desk_digest')=1
+                         AND ?
+                         THEN json_set(metadata,'$.event_kind','failure','$.event_detail','delivery')
+                         ELSE metadata END,
                        lease_owner=NULL, lease_until=NULL
                    WHERE notice_id=? AND lease_owner=?
                      AND delivered_at IS NULL AND terminal_at IS NULL""",
-                (stamp, reason[:400], reason[:400], next_action[:400], notice_id, owner),
+                (stamp, reason[:400], reason[:400], next_action[:400], undeliverable, notice_id, owner),
             )
             conn.commit()
             return cur.rowcount == 1
@@ -3063,6 +3092,8 @@ class _RoutingStoreMixin:
 
     async def complete_answer_notice_from_proof(self, notice_id: str) -> bool:
         """Settle one bounded-unconfirmed answer from its same-intent USER proof."""
+        from tell_proof import trigger_wire
+
         def _op(conn: sqlite3.Connection) -> bool:
             with conn:
                 row = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone()
@@ -3076,7 +3107,7 @@ class _RoutingStoreMixin:
                 metadata = json.loads(row["metadata"])
                 if (reply.get("delivery_status") != "delivered" or delivery.get("delivery_status") != "delivered"
                         or delivery.get("proof_state") != "proven" or not delivery.get("proof_event_id")
-                        or delivery.get("text") != row["body"]
+                        or trigger_wire(delivery) != row["body"]
                         or delivery.get("to_stream_id") != row["recipient_stream_id"]
                         or delivery.get("notification_answer_generation") != metadata.get("producer_session_generation")):
                     return False

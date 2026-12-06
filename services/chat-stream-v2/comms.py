@@ -687,6 +687,12 @@ class Comms:
                     verb="tell",
                 )
                 if isinstance(suppressed, dict):
+                    feature = self.front_desk_digest
+                    fact = feature.delivery(str(route["final_target"]), msg, "tell", tell_id) if feature else None
+                    if fact is not None:
+                        fact["id"] = msg.get("_outbound_notice_id") or suppressed.get("front_desk_hold_id") or fact["id"]
+                        fact["timing"] = {"hold": "next_wake", "drop": "dropped"}.get(
+                            suppressed.get("front_desk_disposition"), "record_only")
                     reply = {**suppressed, "tell_id": tell_id}
                     ledger_row_id = await self.store.put_tell_delivery(tell_id, {
                         "payload_digest": digest,
@@ -703,11 +709,16 @@ class Comms:
                             "delivery_status": suppressed["delivery_status"],
                             "assistant_backend_ingress": suppressed.get("assistant_backend_ingress"),
                             "front_desk_hold_id": suppressed.get("front_desk_hold_id"),
+                            **({"front_desk_delivery": fact} if fact is not None else {}),
                             "submission_confirmed": False,
                             "delivered_at": None,
                         },
                     })
                     reply["ledger_row_id"] = ledger_row_id
+                    if fact is not None:
+                        disposition = suppressed.get("front_desk_disposition")
+                        feature.record(fact, disposition or "record_only",
+                            receipt_id=tell_id, member_id=suppressed.get("front_desk_hold_id"))
                     await self._stamp_milestone_status(msg, body)
                     outcome = ("ok", reply)
                     return reply
@@ -908,7 +919,7 @@ class Comms:
                             str(delivery.get("proof_watermark_reason") or ""),
                         )
                         observed = await self.submission_proof.lookup(
-                            target, expected_text=marked_body, watermark=watermark,
+                            target, expected_text=delivery.get("text") or marked_body, watermark=watermark,
                         )
                     else:
                         observed = EventProof(
@@ -1016,13 +1027,46 @@ class Comms:
         binding = await self.store.exchange_binding(str(msg.get("from_stream_id") or msg.get("actor_stream_id") or ""), str(route["final_target"]))
         original = await self.store.fetch_session(*self.sessions.split(str(route["final_target"]))) or {}
         prepared = False
+        attachment = None
+        wire = body
+        msg = dict(msg)
+        feature = self.front_desk_digest
+        fact = feature.delivery(str(route["final_target"]), msg, "tell", tell_id) if feature else None
+        if fact is not None:
+            msg["_front_desk_delivery"] = fact
+
+        def attach(watermark):
+            nonlocal attachment, wire
+            offered = self._take_front_desk_context(
+                route, original, watermark, body, strip_peer_delivery_envelope(body), msg, "tell", fact,
+            )
+            if offered is not None:
+                wire, attachment = offered
+                msg["_front_desk_attachment"] = attachment
+                msg["_front_desk_wire"] = wire
+            return wire
+
         async def before_paste(watermark):
             nonlocal prepared
-            await self._prepare_tell_input(msg, tell_id, route, body, digest, original, watermark)
+            await self._prepare_tell_input(msg, tell_id, route, wire, digest, original, watermark)
             prepared = True
-        confirmed, attempts, provider, proof, watermark, refusal_phase = await self._attempt_delivery(
-            msg, route, body, before_paste=before_paste, recovery_verb="tell",
-        )
+            if feature is not None:
+                feature.record(fact, "attempt", timing="immediate", receipt_id=tell_id,
+                               batches=attachment["batch_ids"] if attachment else [])
+        try:
+            confirmed, attempts, provider, proof, watermark, refusal_phase = await self._attempt_delivery(
+                msg, route, body, before_paste=before_paste, attach=attach, recovery_verb="tell",
+            )
+        except VerbError as exc:
+            if attachment is not None and exc.extra.get("phase") == "not_started":
+                await self.store.promote_tell_delivery(tell_id, digest, transport_not_started=True)
+            raise
+        finally:
+            if attachment is not None:
+                self.front_desk_digest.finish_context(attachment)
+        if feature is not None:
+            feature.record(fact, "delivered" if proof.proven else "pending", timing="immediate",
+                           receipt_id=tell_id, proof_event_id=proof.event_id)
         answer = None
         if msg.get("_notification_answer_generation"):
             answer = await self.reconcile_notification_answer(
@@ -1030,7 +1074,7 @@ class Comms:
             if answer is not None and (not refusal_phase or answer["reply"].get("submission_confirmed")):
                 return answer["reply"]
         durable_notice = (msg.get("_durable_notice_proof") is True
-                          or msg.get("_advisor_rule_dispatch") is not None)
+                          or msg.get("_advisor_rule_dispatch") is not None or attachment is not None)
         delivery_status = "delivered"
         reason = None
         if refusal_phase:
@@ -1083,7 +1127,9 @@ class Comms:
             "original_to_stream_id": str(route["original_target"]),
             "route_hops": list(route.get("hops") or []),
             **self._logical_receipt(msg.get("_logical_front_desk")),
-            "text": body,
+            "text": wire,
+            **({"front_desk_delivery": fact} if fact is not None else {}),
+            **({"front_desk_attachment": attachment} if attachment is not None else {}),
             "delivery_status": delivery_status,
             "delivery_attempts": attempts,
             "submission_attempts": attempts,
@@ -1139,6 +1185,10 @@ class Comms:
             "delivered_at":None, "request_payload_hash":digest,
             "proof_generation":original.get("session_generation"),
             "proof_session_created_at":original.get("created_at"), **watermark_fields(watermark)}
+        if attachment := msg.get("_front_desk_attachment"):
+            delivery["front_desk_attachment"] = attachment
+        if fact := msg.get("_front_desk_delivery"):
+            delivery["front_desk_delivery"] = fact
         envelope = {"payload_digest": digest, "reply": reply, "delivery": delivery}
         if msg.get("_advisor_rule_dispatch") is not None:
             delivery.update(original_to_stream_id=str(route["original_target"]),
@@ -1591,9 +1641,18 @@ class Comms:
                     raise VerbError("assistant_ruling_overdue_stale", "overdue ruling notice is no longer current")
                 raise VerbError("unknown_session", "ruling request no longer pending")
 
+    def _take_front_desk_context(self, route, session, watermark, wire, body, msg, verb, delivery):
+        digest = self.front_desk_digest
+        target = str(route["final_target"])
+        if (digest is None or watermark.state != "reachable" or not self._ingest_reads(target)
+                or session.get("provider") not in ("claude", "codex")
+                or (self.sessions.get(target) or {}).get("working") is True):
+            return None
+        return digest.take_context(target, session.get("session_generation"), wire, body, msg, verb, delivery)
+
     async def _attempt_delivery(
         self, msg: dict[str, Any], route: dict[str, Any], body: str,
-        *, before_paste=None, recovery_verb=None,
+        *, before_paste=None, attach=None, recovery_verb=None,
     ) -> tuple[bool, int, str, EventProof, EventWatermark, str | None]:
         """Deliver ``body`` and return proof, attempts, provider, and any refusal phase."""
         target = str(route["final_target"])
@@ -1614,6 +1673,9 @@ class Comms:
         async def prepare(watermark):
             if msg.get("_notification_answer_generation"):
                 await self._prepare_answer_input(msg, route, body, watermark)
+                if fact := msg.get("_front_desk_delivery"):
+                    self.front_desk_digest.record(fact, "attempt", timing="immediate",
+                                                  receipt_id=msg["tell_id"])
                 return
             if overdue:
                 await self._validate_assistant_request_target(msg, route, before_input=True)
@@ -1626,7 +1688,7 @@ class Comms:
             confirmed, attempts, proof, watermark, refusal_phase = await self._inject_body(
                 tmux, name, body, provider, bool(msg.get("urgent")), target,
                 durable_proof=msg.get("_durable_notice_proof") is True or advisor_rule,
-                before_paste=prepare if proof_provider or overdue else None,
+                before_paste=prepare if proof_provider or overdue else None, attach=attach,
                 preserve_newlines=advisor_rule, recovery_verb=recovery_verb,
             )
         finally: _POOL_INPUT_MESSAGE.reset(token)
@@ -1650,12 +1712,19 @@ class Comms:
         reply.update({"action_status": "indeterminate", "action_committed": False,
                       "confirmation_pending": True, "do_not_resubmit": True,
                       "reconcile": "tell_id_evidence_only", **watermark_fields(watermark)})
-        delivery = {"tell_id": tell_id, "to_stream_id": target, "text": body,
+        delivery = {"tell_id": tell_id, "to_stream_id": target, "text": msg.get("_front_desk_wire", body),
                     "notification_answer_generation": msg["_notification_answer_generation"],
                     "delivery_status": "proof_unavailable", "submission_confirmed": False,
                     "submission_attempts": 0, "delivered_at": None,
                     "request_payload_hash": payload_digest(target, body),
                     **watermark_fields(watermark)}
+        if attachment := msg.get("_front_desk_attachment"):
+            current = self.sessions.get(target) or {}
+            delivery.update(front_desk_attachment=attachment,
+                            proof_generation=msg["_notification_answer_generation"],
+                            proof_session_created_at=current.get("created_at"))
+        if fact := msg.get("_front_desk_delivery"):
+            delivery["front_desk_delivery"] = fact
         from outbound_notices import TRACKING_INPUT_TOKEN
         envelope = {"payload_digest": payload_digest(target, body), "reply": reply, "delivery": delivery}
         if msg.get("_tracking_input_token") is TRACKING_INPUT_TOKEN:
@@ -1672,7 +1741,7 @@ class Comms:
     async def _inject_body(
         self, tmux: Any, name: str, body: str, provider: str, urgent: bool, stream_id: str,
         *, durable_proof: bool = False, before_paste: Any = None, preserve_newlines: bool = False,
-            recovery_verb: str | None = None,
+        recovery_verb: str | None = None, attach=None,
     ) -> tuple[bool, int, EventProof, EventWatermark, str | None]:
         """Paste once; the paste's own Enter is the only submission."""
         # B6: `urgent` is SENDER-chosen — one Escape, then the message. The
@@ -1699,6 +1768,10 @@ class Comms:
         proof_provider = provider in SUBMIT_PREDICATES
         watermark = (await self._watermark_before_action(stream_id) if proof_provider
                      else EventWatermark(stream_id, 0, "not_required"))
+        if attach is not None:
+            wire = attach(watermark)
+            durable_proof = durable_proof or wire != body
+            body = wire
         if local_transcript and not durable_proof:
             # Tells that wait in _submission_evidence take the send path and
             # bound; durable_proof tells keep submission_proof.wait.
@@ -2421,6 +2494,13 @@ class Comms:
                 # native input. Public/client metadata never supplies this key.
                 current = (locked[0] if locked is not None else await self.store.fetch_session(host, name)) or {}
                 watermark = await self.submission_proof.watermark(target)
+                attachment = None
+                offered = self._take_front_desk_context(
+                    plan.route, current, watermark, plan.wire_text, plan.body, plan.message, "send",
+                    plan.meta.get("_front_desk_delivery"),
+                )
+                if offered is not None:
+                    plan.wire_text, attachment = offered
                 plan.meta["_input_proof"] = {
                     **self._tell_sender_provenance(plan.message),
                     "from_stream_id": str(plan.message.get("from_stream_id") or ""),
@@ -2430,17 +2510,27 @@ class Comms:
                     "wire_sha256": hashlib.sha256(plan.wire_text.encode("utf-8")).hexdigest(),
                     "wire_length": len(plan.wire_text), "wire_text": plan.wire_text,
                 }
-                await self._append_send_receipt(plan, request_id=request_id, receipt_id=receipt_id,
-                    state="accepted", delivery="accepted", submission_confirmed=False, attempts=0)
+                if attachment is not None:
+                    plan.meta["_input_proof"]["front_desk_attachment"] = attachment
+                    if plan.message.get("_assistant_composite_backend_dispatch") is True:
+                        plan.meta["_input_proof"]["front_desk_dispatch_id"] = request_id
                 # A holder, not the row: clearing it in `finally` also cuts off
                 # any context copied from this task (a paste worker thread).
                 held = [(target, locked[0])] if locked is not None else []
                 row_token = _LOCKED_ROW.set(held)
                 try:
+                    await self._append_send_receipt(plan, request_id=request_id, receipt_id=receipt_id,
+                        state="accepted", delivery="accepted", submission_confirmed=False, attempts=0)
+                    if self.front_desk_digest is not None:
+                        self.front_desk_digest.record(plan.meta.get("_front_desk_delivery"), "attempt",
+                            timing="immediate", receipt_id=receipt_id,
+                            batches=attachment["batch_ids"] if attachment else [])
                     confirmed, attempts, provider, pane_mode_reason = await self._attempt_send_delivery(plan)
                 finally:
                     held.clear()
                     _LOCKED_ROW.reset(row_token)
+                    if attachment is not None:
+                        self.front_desk_digest.finish_context(attachment)
                 # A local Claude seat's queue proof is its enqueue record; Codex
                 # writes none and a remote seat feeds no queue map, so they keep
                 # one capture after Enter (Queued Send now needs it).
@@ -2559,6 +2649,8 @@ class Comms:
             plan = replace(plan, meta=normalize_send_meta(own_receipt.get("meta")))
         if not winner_confirmed and winner.get("replay_source"):
             plan.meta["_replay_source"] = winner["replay_source"]
+        if fact := (winner.get("meta") or {}).get("_front_desk_delivery"):
+            plan.meta["_front_desk_delivery"] = fact
         winner_attempts = winner.get("attempts")
         winner_attempts = winner_attempts if isinstance(winner_attempts, int) else None
         # A replay of a send the provider holds in its native queue stays queued.
@@ -2695,6 +2787,10 @@ class Comms:
         # coalesced retry appends its OWN correlated receipt (so its request_id
         # still resolves) pointing at the winner's delivery, and never pastes.
         from_stream_id, actor_stream_id, actor_trusted = self._send_provenance(plan.message)
+        if self.front_desk_digest is not None:
+            fact = self.front_desk_digest.delivery(target, msg, "send", request_id)
+            if fact is not None:
+                plan.meta["_front_desk_delivery"] = fact
         claim = await self.store.claim_or_coalesce_send(
             to_stream_id=target,
             request_id=request_id,
@@ -2713,6 +2809,8 @@ class Comms:
             return await self._coalesced_send_result(
                 plan, request_id=request_id, receipt_id=receipt_id, winner=claim["winner"],
             )
+        if fact := claim.get("front_desk_delivery"):
+            plan.meta["_front_desk_delivery"] = fact
         runtime = getattr(self, "account_runtime", None)
         if runtime is not None and msg.get(_INGRESS_ROUTE) is True:
             # Only the fresh claim winner of an external send may signal.
@@ -2725,15 +2823,24 @@ class Comms:
             return await self._send_result(plan,request_id=request_id,receipt_id=receipt_id,
                 state="not_landed",delivery="not_landed",submission_confirmed=False,reason=exc.code,attempts=0)
         if self.front_desk_digest is not None:
+            fact = plan.meta.get("_front_desk_delivery")
             held = await self.front_desk_digest.ingress(
-                target_stream_id=target, body=plan.body, msg=msg, verb="send",
+                target_stream_id=target, body=plan.body,
+                msg={**msg, "_front_desk_hold_candidate": fact["id"]} if fact else msg, verb="send",
             )
             if held is not None:
-                return await self._send_result(
+                disposition = held.get("front_desk_disposition")
+                if fact:
+                    fact["id"] = held.get("front_desk_hold_id") or fact["id"]
+                    fact["timing"] = {"hold": "next_wake", "drop": "dropped"}.get(disposition, "record_only")
+                result = await self._send_result(
                     plan, request_id=request_id, receipt_id=receipt_id,
                     state="accepted", delivery="persisted", submission_confirmed=False,
                     reason="front_desk_held", action_committed=True,
                 )
+                self.front_desk_digest.record(fact, disposition or "record_only",
+                    receipt_id=receipt_id, member_id=held.get("front_desk_hold_id"))
+                return result
         try:
             materialized = await self._materialize_send_plan(plan)
         except asyncio.CancelledError:

@@ -208,6 +208,8 @@ def _project_daemon_notice_events_conn(
     broadcasts. Provider-supplied daemon_notice raw data never survives the
     first line of this function.
     """
+    from tell_proof import trigger_wire
+
     stripped = [_strip_reserved_daemon_notice(event) for event in events]
     event_ids_by_stream: dict[str, set[int]] = {}
     for event in stripped:
@@ -319,7 +321,7 @@ def _project_daemon_notice_events_conn(
                 or delivery.get("tell_id") != notice_id
                 or reply.get("to_stream_id") != stream_id
                 or delivery.get("to_stream_id") != stream_id
-                or delivery.get("text") != str(row["body"] or "")
+                or trigger_wire(delivery) != str(row["body"] or "")
                 or delivery.get("notification_answer_generation") != generation
                 or reply.get("delivery_status") != "delivered"
                 or delivery.get("delivery_status") != "delivered"
@@ -356,6 +358,9 @@ def _project_daemon_notice_events_conn(
                 "recipient_stream_id": stream_id,
                 "session_generation": generation,
             }
+            if delivery["text"] != row["body"]:
+                binding["submitted_sha256"] = hashlib.sha256(delivery["text"].encode()).hexdigest()
+                binding["trigger_text"] = row["body"]
             key = (stream_id, event_id)
             bindings[key] = binding if key not in bindings else None
 
@@ -375,7 +380,7 @@ def _project_daemon_notice_events_conn(
         body_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
         notice_id = str(binding["notice_id"])
         if (
-            body_sha256 != binding["body_sha256"]
+            body_sha256 != binding.get("submitted_sha256", binding["body_sha256"])
             or not body.startswith(f"[pentacle-notice:{notice_id}]\n")
         ):
             projected.append(event)
@@ -389,9 +394,9 @@ def _project_daemon_notice_events_conn(
             "stream_id": stream_id,
             "session_generation": binding["session_generation"],
             "event_id": event_id,
-            "body_sha256": body_sha256,
+            "body_sha256": binding["body_sha256"],
         }
-        projected.append({**event, "raw": clean_raw})
+        projected.append({**event, "raw": clean_raw, "text": binding.get("trigger_text", body)})
     return projected
 
 
@@ -746,6 +751,7 @@ def _project_session_events_conn(
     projected = _project_daemon_notice_events_conn(conn, events)
     from tell_proof import input_origin, delivery_wire
     for index, event in enumerate(projected):
+        submitted = str(event.get("text") or "")
         raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
         if event.get("kind") in {"USER", "TELL"}:
             if raw.get("daemon_notice"):
@@ -754,6 +760,7 @@ def _project_session_events_conn(
                 origin = input_origin(conn, event, event.get("daemon_seq"))
             else:
                 origin = input_origin(conn, event, event.get("daemon_seq"), deliveries=deliveries)
+            trigger = origin.pop("front_desk_trigger", None)
             event = {**event, "raw": {**raw, "input_provenance": origin}}
             if event.get("kind") == "TELL" and origin["kind"] != "peer":
                 event["raw"]["input_source_kind"] = "TELL"
@@ -765,6 +772,16 @@ def _project_session_events_conn(
                     event.pop("message_envelope", None)
                 if origin["kind"] == "unknown":
                     event["raw"].update(subsystem="mixed_input", bug_ref="unproven_input_origin")
+            if trigger is not None:
+                from message_envelopes import match_message_envelope, strip_peer_delivery
+                event["text"] = strip_peer_delivery(trigger) if origin["kind"] == "peer" else trigger
+                if origin["kind"] == "peer":
+                    event["raw"]["peer_payload"] = event["text"]
+                envelope = match_message_envelope(trigger)
+                if envelope is not None:
+                    event["message_envelope"] = envelope
+                else:
+                    event.pop("message_envelope", None)
             projected[index] = event
         request_id = str(event.get("request_id") or "")
         receipt_id = str(event.get("receipt_id") or "")
@@ -777,8 +794,7 @@ def _project_session_events_conn(
         ).fetchone()
         if row is None:
             continue
-        text = str(event.get("text") or "")
-        if text != str(row["display_text"] or "") and _send_wire_digest(text) != row["wire_digest"]:
+        if submitted != str(row["display_text"] or "") and _send_wire_digest(submitted) != row["wire_digest"]:
             continue
         meta = normalize_send_meta(_project_send_receipt_row(conn, row).get("meta"))
         copy = dict(event)
@@ -3019,7 +3035,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 continue
             if origin["kind"] != "operator":
                 return None
-            dispatch = operator_dispatch(conn, source_stream_id, delivery_wire(event), source_generation)
+            dispatch = operator_dispatch(
+                conn, source_stream_id, origin.get("front_desk_trigger") or delivery_wire(event),
+                source_generation,
+            )
             route = conn.execute(
                 "SELECT dispatch_id,input_identity,reply_to_question_id FROM v2_assistant_composite_routes "
                 "WHERE stream_id=? AND dispatch_id=? AND routing_state='resolved' "
@@ -3174,7 +3193,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 continue
             if origin["kind"] != "operator":
                 return
-            dispatch = operator_dispatch(conn, source_stream_id, wire, generation)
+            dispatch = operator_dispatch(conn, source_stream_id, origin.get("front_desk_trigger") or wire, generation)
             if dispatch is None:
                 return
             route = conn.execute(
@@ -5501,6 +5520,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "AND NOT EXISTS (SELECT 1 FROM v2_child_exchange e WHERE e.kind='tell' AND e.ref_id=v2_tell_deliveries.tell_id) "
                 "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id "
                 "AND (n.kind IN ('notification_answer','error_alert') OR (n.terminal_at IS NULL AND n.delivered_at IS NULL))) "
+                "AND NOT EXISTS (SELECT 1 FROM json_each(reply,'$.delivery.front_desk_attachment.batch_ids') a "
+                "JOIN v2_outbound_notices n ON n.notice_id=a.value WHERE n.delivered_at IS NULL "
+                "AND n.terminal_at IS NULL AND json_extract(n.metadata,'$.front_desk_reserved')=1) "
                 "AND tell_id NOT IN"
                 " (SELECT tell_id FROM v2_tell_deliveries ORDER BY created_at DESC LIMIT ?)",
                 (TELL_RETENTION,),
@@ -5524,6 +5546,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
         reconcile: bool = False,
         prepared_result: dict[str, Any] | None = None,
+        transport_not_started: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically promote one matching proof-pending tell.
 
@@ -5556,6 +5579,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 reply = payload.get("reply")
                 delivery = payload.get("delivery")
                 if not isinstance(reply, dict) or not isinstance(delivery, dict):
+                    conn.rollback()
+                    return None
+                if transport_not_started:
+                    if (not delivery.get("front_desk_attachment")
+                            or delivery.get("delivery_status") != "proof_unavailable"
+                            or delivery.get("submission_attempts") != 0):
+                        conn.rollback()
+                        return None
+                    delivery["front_desk_no_input"] = True
+                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    conn.commit()
+                    return payload
+                if delivery.get("front_desk_no_input"):
                     conn.rollback()
                     return None
                 if prepared_result is not None:
@@ -7721,6 +7758,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 and str(latest["delivery"]) != "not_landed"
             ):
                 return {"coalesced": True, "winner": _coalesced_winner(conn, latest, display_text, encoded_attachments)}
+            metadata = json.loads(meta_json) if '"_front_desk_delivery"' in meta_json else {}
+            delivery = metadata.get("_front_desk_delivery")
+            if delivery is not None and latest is not None:
+                prior = json.loads(latest["meta_json"]).get("_front_desk_delivery")
+                if prior is not None and prior["logical_recipient"] == delivery["logical_recipient"]:
+                    delivery["id"] = prior["id"]
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,
@@ -7729,9 +7772,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 submission_confirmed=False, reason=None, attempts=None,
                 created_at=timestamp, from_stream_id=from_stream_id,
                 actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
-                meta_json=meta_json,
+                meta_json=json.dumps(metadata) if delivery is not None else meta_json,
             )
-            return {"coalesced": False, "receipt": row}
+            result = {"coalesced": False, "receipt": row}
+            if delivery is not None:
+                result["front_desk_delivery"] = delivery
+            return result
 
         return await self.submit(_op)
 

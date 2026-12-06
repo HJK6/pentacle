@@ -21,14 +21,30 @@ The daemon's own [external-work reminder](../services/chat-stream-v2/docs/extern
 and a [lost-lead lane alert](../services/chat-stream-v2/docs/work-lanes.md#owner-loss-lead_lost-fault)
 (`lane_lead_lost`) also arrive immediately; a wire client cannot mint either.
 
-Other inputs, including START/END, receipts, concurs and watched-child inactivity,
-are held in the existing durable outbound-notice store. The oldest held item's
+Routine inputs admitted to the hold are stored in the durable outbound queue.
+The oldest held item's
 creation time sets the deadline: `PENTACLE_FRONT_DESK_DIGEST_S` defaults to 3600
 seconds. Later arrivals never reset it. At the deadline, all held items become
 one `lane_digest` notice through the existing outbound queue. No empty digest is
-sent. Wake inputs arrive alone and do not flush held items. The queue's normal
+sent. The queue's normal
 five-second sweep bounds scheduling precision; its existing transport and proof
 recovery govern the resulting notice. Held inputs survive daemon restarts.
+
+`PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE` defaults to `off`. In `off`, held
+items use their timed digest. In `observe`, the daemon keeps timed delivery and
+records which pending items could have accompanied an immediate input. In
+`on`, eligible plain held items can accompany an authenticated immediate input
+to the bound desk in one provider submission. The original input comes first.
+Typed held notices use their existing path. Compact, provider-only input,
+fleet snapshots and held digests supply no attachment opportunities.
+
+An unsupported or unavailable input path leaves members eligible at their
+original deadline. An attempted attachment stays fenced to its recorded
+recipient and generation until exact input proof or definitive no-input
+evidence. A binding change moves only work available for a new attempt. Changing
+the row setting to `off` returns unattempted work to its original deadline and
+continues reconciliation of attempts already in flight. The master switch below
+still controls ingress and its backlog drain.
 
 A tell from a seat the operator is working in also wakes the desk, with any
 prefix. The sender is the token-verified tell sender (a different claimed
@@ -81,7 +97,13 @@ when the seat remains over threshold, idle and has a proven-empty composer.
 Late proof prevents a repaste; a real draft still defers. A successful compact
 whose proof was missed can be repeated after the cooldown on an old high reading.
 
-To see what a seat actually received, read `v2_outbound_notices` in `sessions.db` (`sqlite3 -readonly`) by `recipient_stream_id`: kind `front_desk_held` with `delivered_at` NULL is still held; `terminal_reason='folded_into_digest'` means it arrived in a `lane_digest`.
+For readback, join the structured `front_desk_digest` daemon log to
+`v2_outbound_notices` in a read-only sessions database by delivery ID.
+`reserved_into_notice_id` and `folded_into_notice_id` link a held member to its
+batch. Use the batch's `delivery_path`, recipient generation and exact input
+proof to distinguish a deadline submission from an attachment. An attached
+batch joins to its trigger receipt and provider turn. A terminal undeliverable
+batch carries `failure:delivery` under the same ID.
 
 ## Advisor admission of new work
 
