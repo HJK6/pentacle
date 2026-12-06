@@ -12,7 +12,7 @@ Design and later dashboards use the layout module's `dash` card. The dashboard s
 
 The workspace addresses are `/next/design`, `/next/design/<project>/<design>` and `/next/design/<project>/<design>/<screen>`. The app's Design-only page uses the same forms under `/next/embed/design`. This page requires the web host's Tailscale identity mode, uses cosmic and phone controls at every width, and loads the catalog and media from that host. Both entries use the shared viewer and replace the current address as the reader navigates. The shared path builder comes from `HJK6/pentacle-chat-core` release `b486edfbcb7c03a8e847dd5097d9a5e7100af69b`. Prepared screens keep their opaque frame sandbox.
 
-The **Dashboards** menu lists Design, Forge, and on desktop, Melody. The
+The **Dashboards** menu lists Design, Forge, and on desktop, Composer. The
 active choice is marked and selecting it closes the dashboard. Forge uses
 the same card as Design. Home groups the model library by project and
 searches model and project names. Open a model to turn it, step between
@@ -27,9 +27,15 @@ in both entries. Forge uses the existing [model library read authorization](mode
 It checks the catalog every ten seconds while open and offers published
 revisions of an open model through **New version → Show**.
 
-On desktop, choose **Dashboards → Melody** to play a one-note-at-a-time piano. The piano and timelines show note names. Click a history note to append it to your composition, or drag across notes and append the selection to preserve its timing. After a pause of three default gaps, the next note starts one default gap after the previous note. Select a composition note to change its preceding gap, pitch or position, or to delete it.
+On desktop, choose **Dashboards → Composer** to play, build and arrange music. Times are in beats and follow the tempo.
 
-Save and Save As keep named compositions in this browser profile on this web origin. Close starts an empty board. An authenticated deployment can also offer a starter composition to every browser by setting `PENTACLE_MELODY_FEATURED_FILE` to a private JSON file. Its fields are `id`, `name`, `defaultGapMs` and `notes`. Each note has an integer MIDI pitch from 24 to 83, a positive `durationMs` and a nonnegative `gapMs` before it. The first gap is zero. Saving edits to the starter takes precedence for that browser.
+- **Play** is a piano for the mouse or the computer keyboard, using the letter shown on each key; hold several keys for a chord. Z and X shift the octave. **Note length** makes each press last a set number of beats instead of as long as you hold it. What you play collects under **Just played** until you keep it as a segment or clear it; a pause longer than two beats is shortened to two.
+- **Build** makes a note or chord from the keys you pick, with a sound, length, volume, fade in, fade out and reverb.
+- **Beat** is a step grid for kick, snare, hats, clap and tom.
+- **Segments** holds the phrases you kept or created. Drag one onto a track, or use its ＋ to place it after the last clip.
+- In **Composition**, drag a clip to move it in time or to another track, and click it to edit a copy of its notes, sound, pitch, volume, fades and reverb. Tracks have a volume, mute and solo. Click the ruler to choose where Play starts; Space plays and stops.
+
+Save and Save As keep named compositions in this browser profile on this web origin, under `pentacle.composer.project.`. Load also lists melodies saved by the earlier Melody dashboard and the host's starter composition, each marked Melody, and opens one as a new composition. An authenticated deployment offers the starter to every browser by setting `PENTACLE_MELODY_FEATURED_FILE` to a private JSON file. Its fields are `id`, `name`, `defaultGapMs` and `notes`. Each note has an integer MIDI pitch from 24 to 83, a positive `durationMs` and a nonnegative `gapMs` before it. The first gap is zero.
 
 Theme values are declared at the start of `renderer/next/style.css`. Dark is the default; the other themes are stored under `pentacle.next.theme`, separate from the current Web settings. The CSS after the token block uses those tokens.
 

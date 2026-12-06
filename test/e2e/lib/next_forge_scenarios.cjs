@@ -319,7 +319,7 @@ async function cardJourney({ page, origin, report }) {
     await goto(page, origin, '/');
     assert.equal(await page.evaluate(() => innerWidth), width);
     await click(page, dash);
-    assert.deepEqual(await page.locator('.popover .dashboard-choice').allTextContents(), ['Design', 'Forge', 'Melody']);
+    assert.deepEqual(await page.locator('.popover .dashboard-choice').allTextContents(), ['Design', 'Forge', 'Composer']);
     await click(page, choice('Design'));
     await visible(page, '.design-card');
     await click(page, dash);
@@ -344,14 +344,14 @@ async function cardJourney({ page, origin, report }) {
     assert.equal(await page.locator(dash).getAttribute('aria-pressed'), 'false');
     await selectDashboard(page, 'Forge');
     await ready(page);
-    await selectDashboard(page, 'Melody');
-    await visible(page, '.melody-card');
+    await selectDashboard(page, 'Composer');
+    await visible(page, '.composer-card');
     await hidden(page, card);
     assert.equal(await page.locator(dash).getAttribute('aria-pressed'), 'true');
     await click(page, dash);
-    assert.equal(await page.locator(choice('Melody')).getAttribute('aria-pressed'), 'true');
-    await click(page, choice('Melody'));
-    await hidden(page, '.melody-card');
+    assert.equal(await page.locator(choice('Composer')).getAttribute('aria-pressed'), 'true');
+    await click(page, choice('Composer'));
+    await hidden(page, '.composer-card');
     await selectDashboard(page, 'Design');
     await selectDashboard(page, 'Design');
     await hidden(page, '.design-card');
