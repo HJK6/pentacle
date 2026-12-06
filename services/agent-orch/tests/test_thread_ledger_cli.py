@@ -78,7 +78,8 @@ def test_legacy_child_thread_forwards_cursor_and_returns_thread_page(monkeypatch
     assert json.loads(capsys.readouterr().out) == wire
 
 
-def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path):
+@pytest.mark.parametrize("verb", ["thread_ledger.timeline", "heartbeat.status"])
+def test_ledger_and_heartbeat_seat_do_not_load_an_operator_credential(monkeypatch, tmp_path, verb):
     import asyncio
     from agent_orch.config import Config
     from agent_orch import send_boundary, wsclient
@@ -86,11 +87,11 @@ def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tm
     async def rpc(config, payload, *, prefix, timeout, from_stream_id):
         assert from_stream_id == "fixture:seat"
         assert send_boundary.resolve_operator_token(config).value == ""
-        assert prefix == payload["type"] == "thread_ledger.timeline"
-        return {"type": "thread_ledger.timeline.ok"}
+        assert prefix == payload["type"] == verb
+        return {"type": verb + ".ok"}
     monkeypatch.delenv("AGENT_ORCH_INTERNAL_LEADER_STREAM_ID", raising=False)
     monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "fixture:seat")
     monkeypatch.setattr(wsclient, "_one_shot_rpc", rpc)
     config = Config("ws://127.0.0.1:1", "fixture-operator-credential", "fixture", tmp_path)
-    result = asyncio.run(wsclient.assistant_once(config, {"type": "thread_ledger.timeline", "stream": "fixture:seat"}))
-    assert result["type"] == "thread_ledger.timeline.ok"
+    result = asyncio.run(wsclient.assistant_once(config, {"type": verb}))
+    assert result["type"] == verb + ".ok"

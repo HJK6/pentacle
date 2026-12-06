@@ -1890,6 +1890,40 @@ def thread_ledger(args):
     return _assistant_call(args, payload, plain_text=not args.json)
 
 
+def heartbeat(args):
+    if args.heartbeat_action == "status":
+        return _assistant_call(args, {"type": "heartbeat.status"})
+
+    import ipaddress
+    from urllib.parse import urlsplit
+    from uuid import uuid4
+    from websockets.asyncio.client import connect
+
+    async def ping():
+        url = args.url or load_config().ws_url
+        endpoint = urlsplit(url)
+        if endpoint.scheme != "ws" or not ipaddress.ip_address(endpoint.hostname).is_loopback:
+            raise ValueError("heartbeat ping requires a native loopback WebSocket URL")
+        current = json.loads(args.current.read_text())
+        request_id = str(uuid4())
+        async with asyncio.timeout(10):
+            async with connect(url, proxy=None, close_timeout=0.1) as socket:
+                await socket.send(json.dumps({"type": "heartbeat.ping", "request_id": request_id,
+                                              "current": current, "pending": [], "outage": None}))
+                while True:
+                    result = json.loads(await socket.recv())
+                    if result.get("request_id") == request_id:
+                        return result
+
+    try:
+        result = asyncio.run(ping())
+    except Exception as exc:
+        print(f"agent-orch heartbeat ping: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    _print_response(result)
+    return 0 if result.get("type") == "heartbeat.ping.ok" else 1
+
+
 NOTE_TYPES = ("result", "problem", "reminder", "relay", "started", "change", "other")
 
 
@@ -5846,6 +5880,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import thread_ledger_cli
     thread_ledger_cli.register(subparsers, thread_ledger)
+    heartbeat_parser = subparsers.add_parser("heartbeat", help="Read or record the outside timer heartbeat")
+    heartbeat_actions = heartbeat_parser.add_subparsers(dest="heartbeat_action", required=True)
+    heartbeat_actions.add_parser("status", help="Read heartbeat settings and receipts").set_defaults(func=heartbeat)
+    heartbeat_ping = heartbeat_actions.add_parser("ping", help="Submit a timer run over native loopback")
+    heartbeat_ping.add_argument("--current", required=True, type=Path, help="Timer run receipt as JSON")
+    heartbeat_ping.add_argument("--url", help="Override the configured native loopback URL")
+    heartbeat_ping.set_defaults(func=heartbeat)
     spawn_parser.add_argument("--objective", help="One-line objective; derived from the brief when omitted and truncated to 120 code points")
     spawn_parser.add_argument(
         "--visibility", choices=["default", "nested", "hidden"],

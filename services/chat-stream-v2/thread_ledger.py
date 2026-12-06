@@ -250,11 +250,12 @@ def _audit_lines(categories, waiting):
 
 def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
     tags.archived_event_table(conn)
-    subjects = conn.execute("""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_entries
+    subjects = conn.execute(f"""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_entries
         WHERE written_at<=? AND (subject_kind,subject_stream,subject_id)>(?,?,?)
         UNION SELECT subject_kind,subject_stream,subject_id FROM v2_thread_tags
         WHERE set_at<=? AND (subject_kind,subject_stream,subject_id)>(?,?,?)
-        ORDER BY 1,2,3 LIMIT ?""", (cutoff, *after, cutoff, *after, REBUILD_PAGE_SIZE)).fetchall()
+        {tags.HEARTBEAT_REBUILD_SUBJECTS}
+        ORDER BY 1,2,3 LIMIT ?""", ((cutoff, *after) * 4) + (REBUILD_PAGE_SIZE,)).fetchall()
     writes = []
     with ExitStack() as sources:
         question_db = None
@@ -418,7 +419,7 @@ class ThreadLedger:
                     raise ValueError(UNAUTHORIZED)
                 entry_kind = args.get("kind")
                 if entry_kind is not None and (not isinstance(entry_kind, str)
-                                               or entry_kind not in tags.SUBJECT_KINDS | {"lane_update"}):
+                                               or entry_kind not in tags.SUBJECT_KINDS | {"lane_update", "delivery", "failure"}):
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      kinds=(entry_kind,) if entry_kind else None)
