@@ -30,10 +30,10 @@ revisions of an open model through **New version → Show**.
 On desktop, choose **Dashboards → Composer** to play, build and arrange music. Times are in beats and follow the tempo.
 
 - **Play** is a piano for the mouse or the computer keyboard, using the letter shown on each key; hold several keys for a chord. Z and X shift the octave. **Note length** makes each press last a set number of beats instead of as long as you hold it. What you play collects under **Just played** until you keep it as a segment or clear it; a pause longer than two beats is shortened to two.
-- **Build** makes a note or chord from the keys you pick, with a sound, length, volume, fade in, fade out and reverb.
+- **Build** makes a note or chord from the keys you pick, with a sound, length, volume, fade in, fade out, reverb, echo, brightness and left/right position. The − and ＋ beside a length step through the common note lengths; type in the box for any other value.
 - **Beat** is a step grid for kick, snare, hats, clap and tom.
 - **Segments** holds the phrases you kept or created. Drag one onto a track, or use its ＋ to place it after the last clip.
-- In **Composition**, drag a clip to move it in time or to another track, and click it to edit a copy of its notes, sound, pitch, volume, fades and reverb. Tracks have a volume, mute and solo. Click the ruler to choose where Play starts; Space plays and stops.
+- In **Composition**, drag a clip to move it in time or to another track, and click it to edit a copy of its notes, sound, pitch and effects. An effect applies to the whole clip; **Split** cuts a clip at the playhead, or in the middle, so each part can have its own. Tracks have a volume, mute and solo. Click the ruler to choose where Play starts; Space plays and stops.
 
 Save and Save As keep named compositions in this browser profile on this web origin, under `pentacle.composer.project.`. Load also lists melodies saved by the earlier Melody dashboard and the host's starter composition, each marked Melody, and opens one as a new composition. An authenticated deployment offers the starter to every browser by setting `PENTACLE_MELODY_FEATURED_FILE` to a private JSON file. Its fields are `id`, `name`, `defaultGapMs` and `notes`. Each note has an integer MIDI pitch from 24 to 83, a positive `durationMs` and a nonnegative `gapMs` before it. The first gap is zero.
 
