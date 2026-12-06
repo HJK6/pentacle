@@ -458,9 +458,24 @@ activation remains an owner-authorized transaction.
 
 ### Web activation sequencing
 
-The product owner retains artifact/config/plist preimages, PID/listener/served-build
-checks and the exact rollback transaction. The old standalone activation helper
-is retired; activation needs an owner-reviewed plan for the current artifact.
+The release owner stages and rehearses the immutable app, captures the artifact,
+config and plist preimages, and uses an authorized window. Run the checked-in
+macOS web activation step from the accepted checkout:
+
+```sh
+python3 scripts/activate_web.py --label "$WEB_LABEL" --plist "$WEB_PLIST" \
+  --preimage "$WEB_PLIST_PREIMAGE" --app "$STAGED_WEB_APP"
+```
+
+The helper validates the rewritten LaunchAgent arguments with the candidate's
+server parser before stopping the job. It waits up to 30 seconds for launchd to
+remove the label and for the original process to exit before replacing the
+plist and bootstrapping. A failed activation exits nonzero and attempts one
+bounded recovery using the captured preimage.
+
+The owner verifies the listener, PID, served build and real web journey. If
+those checks fail, use the same command with `--restore` in place of
+`--app "$STAGED_WEB_APP"`, then verify the restored listener and build.
 
 Daemon summary inventories contain active sessions and omit persistence lifecycle fields. The host's `ChatStreamClient.snapshot()` materializes `status: 'open'` only when the wire row has no status property; explicit values, including `null` or `closed`, remain intact. Strict consumers such as microphone wake delivery can use that known active membership without treating bootstrap `state` as lifecycle or changing the daemon wire contract.
 # Mockups gallery
