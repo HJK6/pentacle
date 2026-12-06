@@ -35,6 +35,8 @@ items use their timed digest. In `observe`, the daemon keeps timed delivery and
 records which pending items could have accompanied an immediate input. In
 `on`, eligible plain held items can accompany an authenticated immediate input
 to the bound desk in one provider submission. The original input comes first.
+New plain holds join the unattempted batch at its oldest deadline. If the desk
+stays quiet, that batch goes out as one deadline notice.
 Typed held notices use their existing path. Compact, provider-only input,
 fleet snapshots and held digests supply no attachment opportunities.
 
@@ -102,7 +104,11 @@ For readback, join the structured `front_desk_digest` daemon log to
 `reserved_into_notice_id` and `folded_into_notice_id` link a held member to its
 batch. Use the batch's `delivery_path`, recipient generation and exact input
 proof to distinguish a deadline submission from an attachment. An attached
-batch joins to its trigger receipt and provider turn. A terminal undeliverable
+batch joins to its trigger receipt and provider turn. The same batch ID appears
+on reservation, attachment and settlement records. For an unsettled attachment,
+read the original receipt and its generation to identify who still holds it.
+An authenticated sender's current assignment identifies a lane when the work
+index records exactly one membership. A terminal undeliverable
 batch carries `failure:delivery` under the same ID.
 
 ## Advisor admission of new work

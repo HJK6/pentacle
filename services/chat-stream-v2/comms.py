@@ -1053,6 +1053,8 @@ class Comms:
             if feature is not None:
                 feature.record(fact, "attempt", timing="immediate", receipt_id=tell_id,
                                batches=attachment["batch_ids"] if attachment else [])
+                if attachment is not None:
+                    feature.record_attachment(attachment, tell_id, "tell")
         try:
             confirmed, attempts, provider, proof, watermark, refusal_phase = await self._attempt_delivery(
                 msg, route, body, before_paste=before_paste, attach=attach, recovery_verb="tell",
@@ -1676,6 +1678,8 @@ class Comms:
                 if fact := msg.get("_front_desk_delivery"):
                     self.front_desk_digest.record(fact, "attempt", timing="immediate",
                                                   receipt_id=msg["tell_id"])
+                if attachment := msg.get("_front_desk_attachment"):
+                    self.front_desk_digest.record_attachment(attachment, msg["tell_id"], "tell")
                 return
             if overdue:
                 await self._validate_assistant_request_target(msg, route, before_input=True)
@@ -2525,6 +2529,8 @@ class Comms:
                         self.front_desk_digest.record(plan.meta.get("_front_desk_delivery"), "attempt",
                             timing="immediate", receipt_id=receipt_id,
                             batches=attachment["batch_ids"] if attachment else [])
+                        if attachment is not None:
+                            self.front_desk_digest.record_attachment(attachment, receipt_id, "send")
                     confirmed, attempts, provider, pane_mode_reason = await self._attempt_send_delivery(plan)
                 finally:
                     held.clear()
