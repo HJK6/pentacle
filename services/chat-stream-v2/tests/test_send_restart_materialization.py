@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from comms import Comms
+from front_desk_digest import FrontDeskDigest
 from server import Server
 from main import assemble_server
 from sessions import Sessions
@@ -408,14 +409,17 @@ def test_server_close_materialization_cancellation(tmp_path: Path) -> None:
 
 
 def test_held_ingress_does_not_materialize_or_become_retryable(tmp_path: Path) -> None:
-    class HeldIngress:
+    class HeldIngress(FrontDeskDigest):
+        def binding(self):
+            return None
+
         async def ingress(self, **_kwargs):
             return {"held": True}
 
     async def go() -> None:
         remote = StagingBarrier()
         comms, store, sessions = _file_comms(tmp_path, remote)
-        comms.front_desk_digest = HeldIngress()
+        comms.front_desk_digest = HeldIngress(store, config=None)
         try:
             await sessions.open(REMOTE, NAME, provider="claude")
             held = await comms.send(_payload())
