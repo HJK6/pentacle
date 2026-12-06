@@ -1850,6 +1850,7 @@ class _RoutingStoreMixin:
         thread_tags_enabled: bool = False,
         tags=None,
         tags_present: bool = False,
+        none_reason=None,
     ) -> dict[str, Any]:
         """Append one assistant event and its idempotency receipt together."""
         import thread_tags
@@ -1900,7 +1901,7 @@ class _RoutingStoreMixin:
                         conn, stored, tags, actor=actor_stream_id, generation=actor_generation,
                         is_ack=_direct_acknowledgment(
                             direct_single_final, publish_kind, canonical_payload, publication_key, dispatch_id),
-                        tags_present=tags_present,
+                        tags_present=tags_present, none_reason=none_reason,
                     ))
                 conn.commit()
                 return stored

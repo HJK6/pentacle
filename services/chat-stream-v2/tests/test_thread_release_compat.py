@@ -136,8 +136,38 @@ def test_socket_publish_read_rebuild_and_switches_across_restart(tmp_path):
         assert cli("thread-ledger", "timeline", "--goal", "epic_example", "--json")["paused"]
 
 
+def test_text_publication_new_tags_and_reason_over_real_socket(tmp_path):
+    with daemon(tmp_path) as (state, cli):
+        cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
+        cli("thread-ledger", "setting", "set", "thread.tags.kinds", "goal,lane,management,idea,issue", "--json")
+        for number, targets in enumerate((
+            ["management"], ["idea"], ["issue"], ["issue", "goal:epic_example"], ["none"],
+        )):
+            identity = f"tagged-{number}"
+            assert asyncio.run(operator_send(state["port"], state["credential"], identity))["type"] == "send.result"
+            wire = wait_for_packet(tmp_path, identity)
+            dispatch = wire.split("dispatch_id: ", 1)[1].splitlines()[0]
+            args = [arg for tag in targets for arg in ("--tag", tag)]
+            if targets == ["none"]:
+                args += ["--none-reason", "An intake lane is missing"]
+            published = cli(*publish_args(dispatch, identity, "Tagged final"), *args)
+            assert published["tags"] == targets
+            assert "none_reason" not in published
+            subject = "publication:" + published["publication_key"]
+            episodes = cli("thread-ledger", "tags", "--subject", subject, "--json")["episodes"]
+            assert [row["none_reason"] for row in episodes] == (
+                ["An intake lane is missing"] if targets == ["none"] else [None] * len(targets)
+            )
+
+
 @pytest.mark.parametrize("command", ["send-file", "send-image", "send-design-link"])
-def test_file_publication_tags_over_real_socket(tmp_path, monkeypatch, capsys, command):
+@pytest.mark.parametrize("targets,reason", [
+    (["none"], None), (["management"], None), (["idea"], None), (["issue"], None),
+    (["issue", "lane:wl-example"], None), (["none"], "A documentation lane is missing"),
+])
+def test_file_publication_tags_over_real_socket(tmp_path, monkeypatch, capsys, command, targets, reason):
+    import sqlite3
+
     from agent_orch import cli
     from agent_orch.config import Config
     path = tmp_path / ("synthetic.pdf" if command == "send-file" else "synthetic.png")
@@ -147,6 +177,8 @@ def test_file_publication_tags_over_real_socket(tmp_path, monkeypatch, capsys, c
         assert asyncio.run(operator_send(state["port"], state["credential"], "attachment-ref"))["type"] == "send.result"
         wait_for_packet(tmp_path, "attachment-ref")
         subprocess_cli("thread-ledger", "setting", "set", "thread.tags.required", "on", "--json")
+        subprocess_cli("thread-ledger", "setting", "set", "thread.tags.kinds",
+                       "goal,lane,management,idea,issue", "--json")
         monkeypatch.setattr(cli, "load_config", lambda: Config(f"ws://127.0.0.1:{state['port']}", "", "fixture-host",
                                                               tmp_path / "cli-state"))
         monkeypatch.setattr("agent_orch.send_boundary.stream_token_from_env", lambda: state["token"])
@@ -174,10 +206,23 @@ def test_file_publication_tags_over_real_socket(tmp_path, monkeypatch, capsys, c
         assert args.func(args) == 1
         rejected = capsys.readouterr()
         assert "assistant_publish_tags_required" in rejected.out + rejected.err
-        args = cli.build_parser().parse_args([command, *tail, "--tag", "none"])
+        tag_args = [arg for target in targets for arg in ("--tag", target)]
+        if reason is not None:
+            tag_args += ["--none-reason", reason]
+        args = cli.build_parser().parse_args([command, *tail, *tag_args])
         assert args.func(args) == 0
-        receipt = json.loads(capsys.readouterr().out)
-        assert receipt["tags"] == ["none"] and receipt["tags_unresolved"] is None
+        output = capsys.readouterr().out
+        receipt = json.loads(output)
+        assert receipt["tags"] == targets and receipt["tags_unresolved"] is None
+        tags = subprocess_cli("thread-ledger", "tags", "--subject",
+                              "publication:" + receipt["request_id"], "--json")
+        if reason is not None:
+            assert tags["episodes"][0]["none_reason"] == reason
+            assert reason not in output and "none_reason" not in receipt
+            with sqlite3.connect((tmp_path / "sessions.db").as_uri() + "?mode=ro", uri=True) as conn:
+                event = conn.execute("SELECT event_json FROM session_event_tail WHERE event_id=?",
+                                     (receipt["event_id"],)).fetchone()[0]
+            assert reason not in event and "none_reason" not in event
 
 
 def test_primary_tags_switch_does_not_apply_to_secondary_composite(tmp_path):

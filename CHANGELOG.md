@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Enable bare management, idea and issue tags for assistant publications and direct-chat corrections. Flag a missing place with a one-line reason and find it in the [thread ledger audit](docs/thread-ledger.md).
+
 ## 2026-12-05 (3)
 
 - Read coordination token use, reply times, likely corrections and late promises for a UTC window with `agent-orch usage scorecard`.

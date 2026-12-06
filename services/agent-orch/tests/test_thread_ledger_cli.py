@@ -21,6 +21,8 @@ def test_publish_parser_supports_repeated_tag(tail):
 @pytest.mark.parametrize("tail,verb,fields", [
     (["tag", "add", "--subject", "direct_message:input", "--stream", "fixture:seat",
       "--tag", "none"], "tag.add", {"subject": "direct_message:input", "stream": "fixture:seat", "tag": "none"}),
+    (["tag", "add", "--subject", "direct_message:input", "--tag", "none", "--none-reason", "No intake lane"],
+     "tag.add", {"subject": "direct_message:input", "tag": "none", "none_reason": "No intake lane"}),
     (["tags", "--subject", "publication:key"], "tags", {"subject": "publication:key"}),
     (["timeline", "--goal", "epic_example", "--limit", "10"], "timeline", {"goal": "epic_example", "limit": 10}),
     (["setting", "set", "thread.filing.enabled", "on"], "setting.set",
@@ -41,12 +43,17 @@ def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     assert capsys.readouterr().out == "ledger output\n"
 
 
-def test_send_file_passes_daemon_tags_and_errors(monkeypatch, capsys):
+@pytest.mark.parametrize("reply_tags,valid_tags", [
+    (["none"], ["none"]), (["idea", "lane:wl-example"], ["idea", "lane:wl-example"]),
+    (["issue", "unsafe\nvalue"], None), (["unrecognized"], None),
+])
+def test_send_file_passes_daemon_tags_and_errors(monkeypatch, capsys, reply_tags, valid_tags):
     seen = []
     async def rpc(_config, payload, **_options):
         seen.append(payload)
         if payload.get("tags"):
-            return {"type": "assistant.publish.ok", "tags": ["none"], "tags_unresolved": None}
+            return {"type": "assistant.publish.ok", "tags": reply_tags, "tags_unresolved": None,
+                    "none_reason": "Private audit note"}
         return {"type": "assistant.publish.error", "error_code": "assistant_publish_tags_required"}
     monkeypatch.setattr(cli, "assistant_once", rpc)
     cmd = ["send-file", "--upload-id", "example", "--proactive", "--to", "fixture:assistant"]
@@ -54,7 +61,8 @@ def test_send_file_passes_daemon_tags_and_errors(monkeypatch, capsys):
     assert first.func(first) == 0
     assert seen[0]["tags"] == ["none"]
     row = json.loads(capsys.readouterr().out)
-    assert row["tags"] == ["none"] and row["tags_unresolved"] is None
+    assert row.get("tags") == valid_tags and row["tags_unresolved"] is None
+    assert "none_reason" not in row
     second = cli.build_parser().parse_args(cmd)
     assert second.func(second) == 1
     assert json.loads(capsys.readouterr().out)["error_code"] == "assistant_publish_tags_required"

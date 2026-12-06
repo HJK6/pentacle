@@ -1,5 +1,6 @@
 """Episode invariants, source scoping and current-generation authorization."""
 
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -7,10 +8,133 @@ import pytest
 from test_assistant_owed import ROOT, auth
 from test_thread_publish_tags import run
 from test_thread_brief import GOAL, LANE, MEMBER, OPERATOR, seed_brief
-from test_thread_filing import insert_receipt
+from test_thread_filing import add_event, insert_receipt
 
 OTHER = "fixture-root:other"
 ADVISOR = "fixture-root:advisor"
+
+
+def test_upgrade_adds_nullable_reason_and_keeps_existing_tags():
+    import thread_tags
+
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("""
+            CREATE TABLE v2_thread_tags (
+                id INTEGER PRIMARY KEY, subject_kind TEXT NOT NULL, subject_stream TEXT NOT NULL,
+                subject_id TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL,
+                origin TEXT NOT NULL, set_by TEXT NOT NULL, set_generation TEXT, set_at TEXT NOT NULL,
+                retired_by TEXT, retired_generation TEXT, retired_at TEXT
+            )
+        """)
+        conn.execute("""
+            INSERT INTO v2_thread_tags
+                (id,subject_kind,subject_stream,subject_id,target_kind,target_id,origin,set_by,set_at)
+                VALUES (17,'direct_message','fixture-root:other','input','none','','default','daemon',
+                        '2026-01-02T00:00:00Z')
+        """)
+        previous = dict(conn.execute("SELECT * FROM v2_thread_tags").fetchone())
+        for _ in range(2):
+            thread_tags.initialize(conn)
+            assert thread_tags.episodes(conn, ("direct_message", OTHER, "input")) == [
+                previous | {"none_reason": None}
+            ]
+
+
+def test_direct_seat_corrects_new_tags_and_flags_only_its_own_subjects(tmp_path):
+    async def body(h):
+        other = await h.store.open_session("fixture-root", "other", provider="codex", pane_pid="4243")
+        caller = {"token_verified": True, "stream_id": OTHER, "session_generation": other["session_generation"]}
+
+        def seed(conn):
+            with conn:
+                insert_receipt(conn, 1, request="owned")
+                insert_receipt(conn, 2, request="foreign")
+                conn.execute("UPDATE v2_send_receipts SET to_stream_id=? WHERE rowid=1", (OTHER,))
+                return add_event(conn, "ASSIST_TEXT", "2026-01-02T00:00:01Z", stream=OTHER,
+                                 transport="codex-rollout", phase="final_answer")
+
+        event_id = await h.store.submit(seed)
+        ledger = h.ledger
+        await ledger.request("setting.set", {"name": "thread.tags.kinds",
+                             "value": "goal,lane,management,idea,issue,custom"}, OPERATOR)
+        args = {"subject": "direct_message:owned"}
+        for tag in ("management", "idea", "issue"):
+            added = (await ledger.request("tag.add", args | {"tag": tag}, caller))["episode"]
+            assert (added["target_kind"], added["target_id"], added["set_by"]) == (tag, "", OTHER)
+        reply = {"subject": f"direct_reply:{event_id}"}
+        assert (await ledger.request("tag.add", reply | {"tag": "issue"}, caller))["episode"]["target_id"] == ""
+        assert (await ledger.request("tag.remove", args | {"tag": "idea"}, caller))["episode"]["retired_by"] == OTHER
+
+        flag = args | {"tag": "none", "none_reason": "Where do incoming requests go?"}
+        first = (await ledger.request("tag.add", flag, caller))["episode"]
+        assert first["none_reason"] == flag["none_reason"]
+        assert (await ledger.request("tag.add", flag, caller))["episode"] == first
+        assert (await ledger.request("tag.add", args | {"tag": "none"}, caller))["episode"] == first
+        second = (await ledger.request("tag.add", flag | {"none_reason": "An intake lane is missing"}, caller))["episode"]
+        assert second["id"] != first["id"] and second["none_reason"] == "An intake lane is missing"
+        with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+            await ledger.request("tag.add", flag | {"subject": "direct_message:foreign", "stream": ROOT}, caller)
+        with pytest.raises(ValueError, match="thread_tag_invalid"):
+            await ledger.request("tag.add", flag | {"tag": "issue"}, caller)
+        with pytest.raises(ValueError, match="thread_tag_invalid"):
+            await ledger.request("tag.remove", args | {"tag": "idea", "none_reason": "Ignored?"}, caller)
+        await ledger.request("tag.add", args | {"tag": "lane:wl-example"}, caller)
+        last = (await ledger.request("tag.remove", args | {"tag": "lane:wl-example"}, caller))["episode"]
+        assert last["target_kind"] == "none" and last["none_reason"] is None
+        history = (await ledger.request("tags", args, caller))["episodes"]
+        retired_flags = [row for row in history if row["none_reason"]]
+        assert [row["id"] for row in retired_flags] == [first["id"], second["id"]]
+        assert all(row["retired_by"] == OTHER for row in retired_flags)
+        assert not await h.store.submit(lambda conn: conn.execute(
+            "SELECT 1 FROM v2_thread_tags WHERE subject_id='foreign'").fetchone())
+
+    run(tmp_path, body)
+
+
+def test_missing_place_audit_counts_active_flags_at_flag_time(tmp_path, monkeypatch):
+    import thread_tags
+
+    async def body(h):
+        def seed(conn):
+            with conn:
+                for n in range(1, 57):
+                    insert_receipt(conn, n)
+
+        await h.store.submit(seed)
+        ledger = h.ledger
+        boundary = "2026-08-01T13:00:00.000000Z"
+        later = "2026-08-01T14:00:00.000000Z"
+        source_timestamp = thread_tags.timestamp
+        for n in range(1, 57):
+            flagged_at = {1: "2026-08-01T12:00:00.000000Z", 56: later}.get(n, boundary)
+            def timestamp(value=None):
+                return flagged_at if value is None else source_timestamp(value)
+            monkeypatch.setattr(thread_tags, "timestamp", timestamp)
+            args = {"tag": "none", "subject": f"direct_message:request-{n}"}
+            if n != 2:
+                args["none_reason"] = f"Missing place {n}"
+            await ledger.request("tag.add", args, OPERATOR)
+
+        await ledger.request("tag.add", {"subject": "direct_message:request-3", "tag": "lane:wl-example"},
+                             OPERATOR)
+        audit = await ledger.request("audit", {"since": boundary}, OPERATOR)
+        flags = audit["categories"]["missing_place"]
+        assert flags["total"] == 53 and flags["by_kind"] == {"direct_message": 53}
+        assert len(flags["examples"]) == 50
+        assert flags["examples"][0]["set_at"] == later
+        assert flags["examples"][0]["subject_id"] == "request-56"
+        assert all(row["set_at"] == boundary for row in flags["examples"][1:])
+        assert all(row["none_reason"].startswith("Missing place") for row in flags["examples"])
+        assert {r["subject_id"] for r in flags["examples"]}.isdisjoint(
+            {"request-1", "request-2", "request-3"})
+        assert "missing_place 53 (direct_message 53)" in audit["text"]
+        assert flags["examples"][0]["none_reason"] in audit["text"]
+        assert audit["categories"]["none"]["total"] == 0
+        unbounded = (await ledger.request("audit", {}, OPERATOR))["categories"]
+        assert unbounded["none"]["total"] == 55 and unbounded["missing_place"]["total"] == 54
+
+    run(tmp_path, body)
 
 
 def test_action_table_preserves_setter_and_retirement(tmp_path):
