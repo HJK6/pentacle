@@ -551,7 +551,7 @@ class OutboundNoticeQueue:
             row = completed
         else:
             committed = await self.store.complete_outbound_notice(str(row["notice_id"]), owner=self.owner)
-            if committed and self.front_desk_digest is not None:
+            if committed and kind == NOTICE_KIND_LANE_DIGEST and self.front_desk_digest is not None:
                 self.front_desk_digest.record_notice(row, "delivered", proof_event_id=reply.get("proof_event_id"))
         callback = self._delivered_callbacks.get(kind)
         if callback is not None:
@@ -652,7 +652,8 @@ class OutboundNoticeQueue:
             next_action=next_action or "inspect the outbound notice row",
             undeliverable=undeliverable,
         )
-        if committed and undeliverable and self.front_desk_digest is not None:
+        if (committed and undeliverable and row.get('kind') == NOTICE_KIND_LANE_DIGEST
+                and self.front_desk_digest is not None):
             self.front_desk_digest.record_notice(row, "failure", failure_detail="delivery")
         if committed and self.front_desk_digest is not None and disposition in {"hold", "drop"}:
             feature = self.front_desk_digest

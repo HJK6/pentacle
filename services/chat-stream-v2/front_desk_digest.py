@@ -164,18 +164,22 @@ class FrontDeskDigest:
         identity = str(msg.get('tell_id') or msg.get('request_id') or hashlib.sha256(body.encode()).hexdigest())
         nid = msg.get('_front_desk_hold_candidate') or 'frontdesk-held:' + secrets.token_hex(32)
         if decision == 'hold':
-            dedupe = self._held_id(self.config().stream_id, verb, identity)
+            dedupe = self._hold_dedupe(target_stream_id, verb, identity, msg)
+            metadata = {'root_generation': self.binding()[1]}
+            if notice_id := msg.get('_outbound_notice_id'):
+                metadata['logical_delivery_id'] = notice_id
             try:
                 await self.store.enqueue_outbound_notice(notice_id=nid, tell_id=nid,
                     kind=HELD_KIND, dedupe_key=dedupe, recipient_stream_id=target_stream_id,
-                    source_stream_id=msg.get('from_stream_id'), body=body,
-                    metadata={'root_generation': self.binding()[1],
-                              'logical_delivery_id': msg.get('_outbound_notice_id') or nid})
+                    source_stream_id=msg.get('from_stream_id'), body=body, metadata=metadata)
             except ValueError as exc:
                 if str(exc).startswith('outbound_notice_conflict'):
                     retained = await self._retained_tell_hold(target_stream_id, body, msg, identity, verb=verb)
                     if retained is not None:
                         return retained
+                    if tell_key:
+                        from comms import Comms
+                        raise Comms._conflict(tell_key) from None
                 raise
             self.signal.wake()
         log.info('subsystem=front_desk_digest bug_ref=front_desk_wake_reduction action=%s target=%s',
@@ -300,6 +304,13 @@ class FrontDeskDigest:
     def _held_id(target, verb, identity):
         return 'frontdesk-held:'+hashlib.sha256((target+'\0'+verb+'\0'+identity).encode()).hexdigest()
 
+    def _hold_dedupe(self, target, verb, identity, msg):
+        # Native sends are scoped to their resolved recipient. A readdressed
+        # send is a new operation. A durable outbox notice keeps its custody
+        # when its binding changes.
+        recipient = self.config().stream_id if msg.get('_outbound_notice_id') else target
+        return self._held_id(recipient, verb, identity)
+
     @staticmethod
     def _held_reply(verb, hold_id=None):
         # `front_desk_hold_id` names the durable held notice (absent for a drop),
@@ -312,9 +323,9 @@ class FrontDeskDigest:
         return reply
 
     async def _retained_tell_hold(self, target, body, msg, identity, *, verb='tell'):
-        """Recover a held input by logical desk or its retained legacy key."""
+        """Recover a held input by its existing admission scope or legacy key."""
         nid = self._held_id(target, verb, identity)
-        dedupe = self._held_id(self.config().stream_id, verb, identity)
+        dedupe = self._hold_dedupe(target, verb, identity, msg)
         row = await self.store.submit(lambda conn: conn.execute(
             "SELECT notice_id,body,source_stream_id FROM v2_outbound_notices "
             "WHERE kind=? AND (notice_id=? OR dedupe_key=?) ORDER BY notice_id=? DESC LIMIT 1",
@@ -323,8 +334,10 @@ class FrontDeskDigest:
             return None
         if (row['body'] not in (body, legacy_sanitize_source(msg, body))
                 or (row['source_stream_id'] or '') != (msg.get('from_stream_id') or '')):
-            from comms import Comms
-            raise Comms._conflict(identity)
+            if verb == 'tell' and msg.get('tell_id'):
+                from comms import Comms
+                raise Comms._conflict(identity)
+            return None
         return {**self._held_reply(verb, row['notice_id']), 'front_desk_disposition': 'hold'}
 
     async def _rows(self, target):
