@@ -62,7 +62,6 @@ class FrontDeskDigest:
         self.pass_lock = asyncio.Lock()
         self.offers = {}
         self.inflight = {}
-        self.lane_membership = {}
         self.offer_revision = 0
         self.last_binding = None
         self.observed = None
@@ -92,7 +91,6 @@ class FrontDeskDigest:
         session = sessions.get(sender) if sender and sessions is not None else None
         work_item = (session or {}).get('assigned_spec_id') if (session and auth.get('session_generation')
                      and session.get('session_generation') == auth['session_generation']) else None
-        lane = self.lane_membership.get(work_item)
         kind = msg.get('_outbound_notice_kind')
         return {
             'id': msg.get('_outbound_notice_id') or 'fd:' + secrets.token_hex(16),
@@ -101,8 +99,10 @@ class FrontDeskDigest:
             'source_detail': kind,
             'authenticated_sender': sender or ('operator' if auth.get('operator_authenticated') else None),
             'sender_generation': auth.get('session_generation') if sender else None,
-            'work_item': work_item, 'lane': lane,
-            'attribution_basis': 'sender_assignment_and_membership' if lane else 'unknown',
+            'work_item': work_item, 'lane': None,
+            'attribution_basis': 'unknown',
+            'attribution_reason': ('current_membership_unverified' if work_item
+                                   else 'no_current_authenticated_assignment'),
             'logical_recipient': self.config().stream_id,
             'recipient': target, 'generation': binding[1], 'mode': self.mode, 'timing': 'immediate',
         }
@@ -140,18 +140,6 @@ class FrontDeskDigest:
                                delivery_path='genuine_wake', receipt_id=receipt_id,
                                receipt_kind=receipt_kind,
                                trigger_id=attachment['trigger_id'], custody='original_input_receipt')
-
-    @staticmethod
-    def _unique_lane_membership(conn):
-        from store_work_index import effective_membership_ids_conn
-        snapshot = effective_membership_ids_conn(conn)
-        if snapshot['state'].get('available') is False:
-            return {}
-        by_spec = {}
-        for lane, members in snapshot['membership'].items():
-            for spec in members:
-                by_spec[spec] = lane if spec not in by_spec else None
-        return by_spec
 
     @staticmethod
     def enabled():
@@ -587,7 +575,6 @@ class FrontDeskDigest:
                          self.config().stream_id, binding, os.getpid(), self.served_revision)
             if not binding:
                 self.offers.clear()
-                self.lane_membership = {}
                 return
             now = time.time() if now is None else now
             deadline_s = self.deadline_s()
@@ -598,10 +585,8 @@ class FrontDeskDigest:
             revision = self.offer_revision
             inflight = frozenset(self.inflight)
             try:
-                plan, self.lane_membership = await self.store.read_feature(lambda conn: (
-                    self._tick_plan(conn, binding, now, deadline_s, inflight), self._unique_lane_membership(conn),
-                ))
-                typed, pending, ready, reservations, proved = plan
+                typed, pending, ready, reservations, proved = await self.store.read_feature(
+                    lambda conn: self._tick_plan(conn, binding, now, deadline_s, inflight))
                 if effective == 'observe':
                     self.observed = ((binding, [row['notice_id'] for row in pending], self._deadline(pending, deadline_s))
                                      if pending else None)
@@ -611,7 +596,7 @@ class FrontDeskDigest:
                         self.offers = ready
                     return
             except Exception:
-                self.lane_membership = {}
+                pass
 
             # Withdraw offers before the writer may amend a draft. A take
             # that already happened is in-flight or has a durable receipt.
