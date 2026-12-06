@@ -72,11 +72,13 @@ def seed(
         try:
             for name in open_names:
                 await store.open_session(
-                    HOST, name, created_at=CREATED_AT, visibility="visible"
+                    HOST, name, created_at=CREATED_AT, visibility="visible",
+                    session_generation=f"retention-fixture-{name}",
                 )
             for name in terminal_names:
                 await store.open_session(
-                    HOST, name, created_at=CREATED_AT, visibility="visible"
+                    HOST, name, created_at=CREATED_AT, visibility="visible",
+                    session_generation=f"retention-fixture-{name}",
                 )
                 await store.update_session(HOST, name, status="closed", closed_at=CREATED_AT)
         finally:
@@ -232,6 +234,14 @@ def test_pass_archives_terminal_rows_and_their_events(db: Path) -> None:
     assert hot_events == 10
 
 
+def _without_commissioner_columns(ddl: str) -> str:
+    for column in ("commissioner_stream_id", "commissioner_generation"):
+        definition = f"{column} TEXT,"
+        assert definition in ddl
+        ddl = ddl.replace(definition, "", 1)
+    return ddl
+
+
 def test_pass_migrates_legacy_additive_sessions_archive(db: Path) -> None:
     """A legacy archive gains every current additive session column."""
     source = sqlite3.connect(db)
@@ -242,7 +252,7 @@ def test_pass_migrates_legacy_additive_sessions_archive(db: Path) -> None:
         source_columns = [row[1] for row in source.execute("PRAGMA table_info(sessions)")]
     finally:
         source.close()
-    legacy_ddl = ddl.replace(" title TEXT,\n", "")
+    legacy_ddl = _without_commissioner_columns(ddl)
     archive = sqlite3.connect(db.parent / "sessions_archive.db")
     try:
         archive.execute(legacy_ddl)
@@ -282,7 +292,7 @@ def test_pass_migrates_sessions_archive_missing_additive_columns(db: Path) -> No
         f"{row[1]} {row[2]}" for row in missing_columns
     ) + ","
     assert tail_definition in ddl
-    legacy_ddl = ddl.replace(tail_definition, "", 1)
+    legacy_ddl = _without_commissioner_columns(ddl).replace(tail_definition, "", 1)
     assert "no_watch INTEGER NOT NULL DEFAULT 0," in legacy_ddl
     legacy_ddl = legacy_ddl.replace("no_watch INTEGER NOT NULL DEFAULT 0,", "", 1)
     # The lane work assignment is newer still; a legacy archive predates it too.
@@ -293,7 +303,7 @@ def test_pass_migrates_sessions_archive_missing_additive_columns(db: Path) -> No
     try:
         archive.execute(legacy_ddl)
         archive.commit()
-        assert len(list(archive.execute("PRAGMA table_info(sessions)"))) == len(source_columns) - 5
+        assert len(list(archive.execute("PRAGMA table_info(sessions)"))) == len(source_columns) - 7
     finally:
         archive.close()
 

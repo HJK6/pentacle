@@ -238,6 +238,7 @@ async def test_active_launch_sequence_and_disabled_idle_path(tmp_path, monkeypat
 @pytest.mark.asyncio
 async def test_summary_scripted_minute_excludes_sleep_and_counts_visits(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger=module.log.name)
+    monkeypatch.setattr(module, "process_time", lambda: 10.0)
     committed_at = datetime.fromisoformat("2026-09-09T16:20:02+00:00").timestamp()
     monkeypatch.setattr(store_module, "time", SimpleNamespace(time=lambda: committed_at, monotonic=time.monotonic))
     async with ready(tmp_path, monkeypatch) as s:
@@ -265,6 +266,7 @@ async def test_summary_scripted_minute_excludes_sleep_and_counts_visits(tmp_path
             "passes": 5, "pass_ms_median": 0, "pass_ms_max": 250, "seats_median": 1,
             "backoff_skips": 1, "idle_skips": 2, "proof_calls": warm_proofs + 2, "window_s": 60,
             "transcript_commit_ms_max": 2000, "transcript_commit_ms_median": 2000,
+            "fleet_open_seats": 1, "daemon_cpu_pct": 0.0,
         }
         _append_turn(s.path, "near", "2026-09-09T16:20:01Z")
         _append_turn(s.path, "far", "2026-09-09T16:19:59Z")
@@ -349,3 +351,23 @@ async def test_skip_preserves_failure_and_replay_bookkeeping(tmp_path, monkeypat
         assert s.state.__dict__ == before
         assert not s.reader._replay_backlog()
         assert not s.proofs
+
+@pytest.mark.asyncio
+async def test_minute_summary_has_fleet_open_seats_and_process_cpu(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=module.log.name)
+    cpu = [10.0]
+    monkeypatch.setattr(module, "process_time", lambda: cpu[0])
+    async with ready(tmp_path, monkeypatch) as s:
+        await s.reader.sessions.open("peer", "ordinary", provider="codex")
+        await s.reader.sessions.open("peer", "hub", provider="composite")
+        cpu[0] = 85.0
+        s.clock.now = 160
+        await s.reader.run_pass()
+        summary = json.loads(caplog.messages[-1].split(" ", 1)[1])
+        assert summary["fleet_open_seats"] == 2
+        assert summary["daemon_cpu_pct"] == 125.0
+        cpu[0] = 115.0
+        s.clock.now = 220
+        await s.reader.run_pass()
+        summary = json.loads(caplog.messages[-1].split(" ", 1)[1])
+        assert summary["daemon_cpu_pct"] == 50.0

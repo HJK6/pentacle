@@ -1934,6 +1934,17 @@ async def spawn_status_once(config: Config, payload: dict[str, Any], *, timeout:
     return await _one_shot_rpc(config, payload, prefix="spawn_status", timeout=timeout, from_stream_id=from_stream_id)
 
 
+async def spawn_capacity_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    caller = _resolved_rpc_from_stream_id()
+    identity = resolve_outbound_identity(caller)
+    payload = {"request_id": f"spawn-capacity-{uuid.uuid4()}", **payload}
+    if identity.kind == "operator" and resolve_operator_token(config).form == "envelope":
+        return await _operator_envelope_rpc(config, payload, caller=None, prefix="spawn.capacity", timeout=timeout)
+    if identity.kind == "seat":
+        config = seat_only_config(config)
+    return await _one_shot_rpc(config, payload, prefix="spawn.capacity", timeout=timeout, from_stream_id=caller)
+
+
 async def spawn_freeze_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
     from_stream_id = payload.get("from_stream_id") if isinstance(payload.get("from_stream_id"), str) else None
     payload = defer_stream_token(payload, enabled=bool((from_stream_id)), keep=True)

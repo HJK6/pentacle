@@ -424,6 +424,7 @@ class SpawnCtl:
         self.specs = specs
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
         self.hooks = SpawnCtlHooks()
+        self.commissioner_claim = None
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
         # sharing a key on this controller.
@@ -2575,6 +2576,13 @@ class SpawnCtl:
         # Reserve the stream and its creation identity before any pane exists.
         # The existing atomic claim still decides concurrent NEW same-key fires.
         nonce = uuid.uuid4().hex
+        restore_generation = assistant_restore.service_session_generation(msg)
+        commissioner_options = {}
+        if self.commissioner_claim is not None:
+            commissioner_options["commissioner_check"] = self.commissioner_claim(
+                msg, target_host=host, request_id=request_id, restore_generation=restore_generation,
+                target_role=visibility_fields.get("role"),
+            )
         # A claim interrupted after its commit and before it returns may hold
         # this fresh nonce's row. The settle matches that nonce, so a refused or
         # replayed claim, which wrote no row with it, is never touched.
@@ -2588,6 +2596,7 @@ class SpawnCtl:
                     request_id=request_id, nonce=nonce, owner_instance_id=self.instance_id,
                     refuse_if_held=True,
                     **({"qualification_message": qualification} if qualification is not None else {}),
+                    **commissioner_options,
                 )
                 status = claim["status"]
                 if status == "replay":
@@ -2609,6 +2618,7 @@ class SpawnCtl:
             elif not await self.store.reserve_stream_id(
                 host, name, ttl_s=RESERVATION_TTL_S, request_id=request_id,
                 nonce=nonce, owner_instance_id=self.instance_id, refuse_if_held=True,
+                **commissioner_options,
             ):
                 # Keyless NEW admission: the reservation is refused in-txn if held; a
                 # sticky hold re-read only picks the error (spawn_frozen vs unavailable).
@@ -2638,7 +2648,6 @@ class SpawnCtl:
         # (the live-row VANISH class: a stray close landing on a live successor).
         # The daemon's own assistant restore names the generation of the seat
         # it resumes, so it can later recognise that exact seat as its own.
-        restore_generation = assistant_restore.service_session_generation(msg)
         if restore_generation:
             open_flds["session_generation"] = restore_generation
         open_flds.setdefault("session_generation", uuid.uuid4().hex)

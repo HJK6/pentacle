@@ -234,6 +234,16 @@
     "not_applicable": null
   },
   {
+    "command": "spawn-capacity",
+    "argv": [
+      "spawn",
+      "capacity"
+    ],
+    "handler": "agent_orch.cli.spawn_capacity",
+    "network_entry": "spawn_capacity_once",
+    "not_applicable": null
+  },
+  {
     "command": "spawn-freeze",
     "argv": [
       "spawn-freeze",

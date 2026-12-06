@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "max_concurrent_boots": 3,
+  "max_live_seats_per_commissioner": 16,
   "spawn_queue_timeout_seconds": 180,
   "providers": {
     "claude": {

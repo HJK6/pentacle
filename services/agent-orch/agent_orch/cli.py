@@ -76,6 +76,7 @@ from .wsclient import (
     SPAWN_RPC_TIMEOUT_DEFAULT_S,
     spawn_once,
     spawn_cancel_once,
+    spawn_capacity_once,
     spawn_status_once,
     spawn_freeze_once,
     spawn_catalog_get_once,
@@ -1605,6 +1606,23 @@ def spawn_status(args: argparse.Namespace) -> int:
         return exit_code
     _print_response(response)
     return 0 if response.get("type") == "spawn_status.ok" else 1
+
+
+def spawn_capacity(args: argparse.Namespace) -> int:
+    payload: dict[str, object] = {"type": "spawn.capacity"}
+    if args.commissioner is not None:
+        payload["commissioner_stream_id"] = args.commissioner
+    try:
+        response = asyncio.run(spawn_capacity_once(load_config(), payload, timeout=args.timeout))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        response, exit_code, message = _direct_rpc_transport_error("spawn.capacity", None, exc)
+        _print_response(response)
+        print(f"agent-orch spawn capacity: {message}", file=sys.stderr)
+        return exit_code
+    _print_response(response)
+    return 0 if response.get("type") == "spawn.capacity.ok" else 1
 
 
 def spawn_freeze(args: argparse.Namespace) -> int:
@@ -5972,6 +5990,14 @@ def build_parser() -> argparse.ArgumentParser:
     spawn_status_parser.add_argument("--timeout", type=float, default=30.0)
     spawn_status_parser.set_defaults(func=spawn_status)
 
+    spawn_capacity_parser = subparsers.add_parser(
+        "spawn-capacity",
+        description="Read the live-seat count and ceiling for the calling seat.",
+    )
+    spawn_capacity_parser.add_argument("--commissioner", help="Direct operator only: inspect a host-qualified commissioner")
+    spawn_capacity_parser.add_argument("--timeout", type=float, default=30.0)
+    spawn_capacity_parser.set_defaults(func=spawn_capacity)
+
     spawn_freeze_parser = subparsers.add_parser(
         "spawn-freeze",
         description="Freeze daemon spawn admission for a deploy window (refuses new spawns with spawn_frozen).",
@@ -7242,11 +7268,11 @@ def main(argv: list[str] | None = None) -> int:
         return usage_rollup_passthrough(list(effective_argv[2:]))
     if list(effective_argv[:2]) == ["usage", "scorecard"]:
         return usage_scorecard_passthrough(list(effective_argv[2:]))
-    # `agent-orch spawn cancel|status <...>` is surfaced UX for the
-    # `spawn-cancel`/`spawn-status` sibling verbs (a flat `spawn` parser cannot
+    # `agent-orch spawn <subcommand>` is surfaced UX for the
+    # sibling verbs (a flat `spawn` parser cannot
     # host subcommands). Rewrite only the exact two-token prefix; `spawn --help`
     # and normal spawns are untouched.
-    if len(effective_argv) >= 2 and effective_argv[0] == "spawn" and effective_argv[1] in ("cancel", "status", "freeze", "unfreeze"):
+    if len(effective_argv) >= 2 and effective_argv[0] == "spawn" and effective_argv[1] in ("cancel", "status", "capacity", "freeze", "unfreeze"):
         rewritten = [f"spawn-{effective_argv[1]}", *effective_argv[2:]]
         parser = build_parser()
         args = parser.parse_args(rewritten)
