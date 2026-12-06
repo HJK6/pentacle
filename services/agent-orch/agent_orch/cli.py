@@ -40,6 +40,7 @@ from .wsclient import (
     drain_sessions_once,
     fetch_snapshot,
     grant_token_once,
+    heartbeat_ping_once,
     inbound_audit_once,
     inspect_stream_once,
     ledger_get_once,
@@ -1894,30 +1895,10 @@ def heartbeat(args):
     if args.heartbeat_action == "status":
         return _assistant_call(args, {"type": "heartbeat.status"})
 
-    import ipaddress
-    from urllib.parse import urlsplit
-    from uuid import uuid4
-    from websockets.asyncio.client import connect
-
-    async def ping():
-        url = args.url or load_config().ws_url
-        endpoint = urlsplit(url)
-        if endpoint.scheme != "ws" or not ipaddress.ip_address(endpoint.hostname).is_loopback:
-            raise ValueError("heartbeat ping requires a native loopback WebSocket URL")
-        current = json.loads(args.current.read_text())
-        request_id = str(uuid4())
-        async with asyncio.timeout(10):
-            async with connect(url, proxy=None, close_timeout=0.1) as socket:
-                await socket.send(json.dumps({"type": "heartbeat.ping", "request_id": request_id,
-                                              "current": current, "pending": [], "outage": None}))
-                while True:
-                    result = json.loads(await socket.recv())
-                    if result.get("request_id") == request_id:
-                        return result
-
     try:
-        result = asyncio.run(ping())
-    except Exception as exc:
+        result = asyncio.run(heartbeat_ping_once(args.url or load_config().ws_url,
+                                                 json.loads(args.current.read_text())))
+    except (OSError, ValueError) as exc:
         print(f"agent-orch heartbeat ping: {type(exc).__name__}", file=sys.stderr)
         return 2
     _print_response(result)

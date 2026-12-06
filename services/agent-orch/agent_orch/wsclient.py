@@ -5,6 +5,8 @@ import contextvars
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from inspect import signature
+import ipaddress
 import json
 import logging
 import os
@@ -12,6 +14,7 @@ import random
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 import uuid
 from pathlib import Path
 
@@ -1790,6 +1793,31 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
         if identity.kind not in {"service", "ambiguous"} and resolve_operator_token(config).form == "envelope":
             return await _operator_envelope_rpc(config, payload, caller=from_stream_id, prefix=prefix, timeout=timeout)
     return await _one_shot_rpc(config, payload, prefix=prefix, timeout=timeout, from_stream_id=from_stream_id)
+
+
+async def heartbeat_ping_once(url: str, current: dict[str, Any]) -> dict[str, Any]:
+    """Send one fixed, credential-free heartbeat on the native loopback transport."""
+    endpoint = urlsplit(url)
+    try:
+        loopback = ipaddress.ip_address(endpoint.hostname).is_loopback
+    except ValueError:
+        loopback = False
+    if endpoint.scheme != "ws" or not loopback or endpoint.username is not None:
+        raise ValueError("heartbeat ping requires a native loopback WebSocket URL")
+
+    request_id = str(uuid.uuid4())
+    # Only newer websockets versions support proxies. Disable them when the
+    # option exists so native loopback always means the local process.
+    connection = {"proxy": None} if "proxy" in signature(websockets.connect).parameters else {}
+    try:
+        async with asyncio.timeout(10):
+            async with websockets.connect(url, close_timeout=0.1, **connection) as socket:
+                await send_uncredentialed(socket, {"type": "heartbeat.ping", "request_id": request_id,
+                                                   "current": current, "pending": [], "outage": None})
+                return await _read_rpc_response(socket, request_id, prefix="heartbeat.ping",
+                                                deadline=time.monotonic() + 10)
+    except websockets.exceptions.WebSocketException as exc:
+        raise OSError("heartbeat ping transport failed") from exc
 
 
 async def screen_lease_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
