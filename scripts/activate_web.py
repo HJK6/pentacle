@@ -50,21 +50,49 @@ def process_start(pid, *, timeout=10):
     raise ActivationError(f"Cannot determine process start time for PID {pid}")
 
 
-def wait_for_unload(target, processes, *, timeout=30):
+def live_identity(target):
+    loaded, pid = job_status(target)
+    if not loaded:
+        raise ActivationError(f"LaunchAgent {target} is already absent. Recovery requires manual inspection.")
+    if pid is None or (start := process_start(pid)) is None:
+        raise ActivationError(f"Cannot verify the live process for LaunchAgent {target}")
+    return pid, start
+
+
+def wait_for_unload(target, pid, original_start, *, timeout=30):
     deadline = time.monotonic() + timeout
+    label_state = "unknown"
+    observed_start = original_start
+    identity = f"PID {pid} started {original_start}"
     while (remaining := deadline - time.monotonic()) > 0:
-        loaded, _ = job_status(target, timeout=remaining)
-        if not loaded:
-            for pid, original_start in processes.items():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or process_start(pid, timeout=remaining) == original_start:
-                    break
-            else:
-                if time.monotonic() < deadline:
-                    print(f"LaunchAgent {target} is absent and its original processes have exited", flush=True)
-                    return
+        try:
+            loaded, observed_pid = job_status(target, timeout=remaining)
+        except ActivationError as error:
+            raise ActivationError(f"{error}. Expected {identity}. Last observed label {label_state}") from None
+        label_state = f"loaded (PID {observed_pid})" if loaded else "absent"
+        if loaded and observed_pid not in (None, pid):
+            raise ActivationError(f"LaunchAgent {target} changed PID during unload. Expected {identity}. Label {label_state}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            observed_start = process_start(pid, timeout=remaining)
+        except ActivationError as error:
+            raise ActivationError(f"{error}. Expected {identity}. Last observed label {label_state}") from None
+        if observed_start not in (None, original_start):
+            raise ActivationError(
+                f"LaunchAgent {target} changed process identity during unload. Expected {identity}. "
+                f"Label {label_state}. PID {pid} now started {observed_start}"
+            )
+        if not loaded and observed_start is None and time.monotonic() < deadline:
+            print(f"LaunchAgent {target} is absent and {identity} has exited", flush=True)
+            return
         time.sleep(max(0, min(0.25, deadline - time.monotonic())))
-    raise ActivationError(f"Timed out after {timeout:g}s waiting for {target} and its original processes to unload")
+    process_state = "exited" if observed_start is None else "still running"
+    raise ActivationError(
+        f"Timed out after {timeout:g}s waiting for {target} and {identity} to unload. "
+        f"Last observed label {label_state}, process {process_state}"
+    )
 
 
 def checked_launchctl(*args):
@@ -117,17 +145,35 @@ def replace_plist(path, contents):
             staged.unlink(missing_ok=True)
 
 
-def reload_job(target, path, contents, loaded, processes):
-    if loaded:
+def unload_job(target, identity):
+    pid, start = identity
+    try:
         checked_launchctl("bootout", target)
-    wait_for_unload(target, processes)
+    except ActivationError as error:
+        raise ActivationError(f"{error}. Last observed label loaded, PID {pid} started {start}") from None
+    wait_for_unload(target, pid, start)
+
+
+def bootstrap_job(target, path, contents):
     if path.read_bytes() != contents:
         replace_plist(path, contents)
     checked_launchctl("bootstrap", target.rsplit("/", 1)[0], str(path))
     print(f"Bootstrapped LaunchAgent {target}", flush=True)
 
 
-def switch_web(label, path, preimage, *, app=None, previous_process=None):
+def redacted_argv(contents):
+    arguments = plistlib.loads(contents).get("ProgramArguments")
+    if not isinstance(arguments, list):
+        return "<unavailable>"
+    switches = {"--profile", "--port", "--bind", "--token-file", "--token-path",
+                "--auth", "--allow-login", "--operator-login", "--origin", "--help", "-h"}
+    # Executable and server paths identify the release. Profile paths, login
+    # names, tokens and other operands stay out of the recovery diagnostic.
+    return [*arguments[:2], *(arg if isinstance(arg, str) and arg in switches else "<redacted>"
+                            for arg in arguments[2:])]
+
+
+def switch_web(label, path, preimage, *, app=None):
     path = path.absolute()
     if path.resolve() == preimage.resolve():
         raise ActivationError("The LaunchAgent preimage must be a separate file")
@@ -142,36 +188,33 @@ def switch_web(label, path, preimage, *, app=None, previous_process=None):
     contents = prior if app is None else candidate_plist(original, app.resolve(strict=True))
 
     target = f"gui/{os.getuid()}/{label}"
-    loaded, pid = job_status(target)
-    if not loaded and previous_process is None:
-        raise ActivationError(
-            "LaunchAgent is already absent. Supply the previous process identity captured before bootout "
-            "with --previous-process PID LSTART"
-        )
-    processes = {}
-    if previous_process is not None:
-        previous_pid, previous_start = previous_process
-        processes[previous_pid] = previous_start
-    if pid is not None and (start := process_start(pid)) is not None:
-        processes[pid] = start
+    identity = live_identity(target)
     if path.read_bytes() != installed:
         raise ActivationError("The installed LaunchAgent changed during activation preflight")
     try:
-        reload_job(target, path, contents, loaded, processes)
+        unload_job(target, identity)
     except (ActivationError, OSError) as error:
-        # Restore the descriptor even if the manager is unhealthy. Bootstrap
-        # the preimage only once and only after fenced recovery.
+        # Keep the preimage on disk and leave an uncertain unload for manual recovery.
+        if path.read_bytes() != prior:
+            replace_plist(path, prior)
+        raise ActivationError(
+            f"{error}. Installed argv {redacted_argv(installed)!r}. Staged argv {redacted_argv(contents)!r}. "
+            "Recovery requires manual inspection"
+        ) from None
+
+    try:
+        bootstrap_job(target, path, contents)
+    except (ActivationError, OSError) as error:
+        if path.read_bytes() != prior:
+            replace_plist(path, prior)
         if app is None:
-            if path.read_bytes() != prior:
-                replace_plist(path, prior)
             raise
         try:
-            if path.read_bytes() != prior:
-                replace_plist(path, prior)
-            loaded, pid = job_status(target)
-            if pid is not None and (start := process_start(pid)) is not None:
-                processes[pid] = start
-            reload_job(target, path, prior, loaded, processes)
+            # Keep one in-process rollback when a failed bootstrap left a
+            # registered process we can identify and fence. An absent or
+            # unknown job requires manual inspection.
+            unload_job(target, live_identity(target))
+            bootstrap_job(target, path, prior)
         except (ActivationError, OSError) as recovery:
             raise ActivationError(f"{error}. Rollback could not bootstrap the preimage ({recovery})") from None
         raise ActivationError(f"{error}. Rollback bootstrapped the preimage") from None
@@ -182,22 +225,12 @@ def main():
     parser.add_argument("--label", required=True)
     parser.add_argument("--plist", type=Path, required=True)
     parser.add_argument("--preimage", type=Path, required=True)
-    parser.add_argument(
-        "--previous-process", nargs=2, metavar=("PID", "LSTART"),
-        help="process identity captured before bootout, required when retrying an absent label",
-    )
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--app", type=Path, help="activate this staged release")
     action.add_argument("--restore", action="store_true", help="reactivate the captured preimage")
     args = parser.parse_args()
     try:
-        previous_process = None
-        if args.previous_process:
-            pid_text, start = args.previous_process
-            if not pid_text.isascii() or not pid_text.isdecimal() or int(pid_text) <= 0 or not start.strip():
-                raise ActivationError("--previous-process requires a positive PID and a nonempty start time")
-            previous_process = int(pid_text), start.strip()
-        switch_web(args.label, args.plist, args.preimage, app=args.app, previous_process=previous_process)
+        switch_web(args.label, args.plist, args.preimage, app=args.app)
     except (ActivationError, OSError, ValueError, plistlib.InvalidFileException) as error:
         parser.exit(1, f"Web activation failed: {error}\n")
 
