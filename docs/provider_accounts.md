@@ -11,7 +11,11 @@ Authenticated operator clients and current token/generation-verified seats can
 choose an account within their existing spawn authority, including planner SPEC
 QA and evaluator commissions. Ordinary lineage, spec and phase checks still
 apply. A role name, claimed stream ID, watcher or generic service token grants
-no launch authority. Default changes, login, enrollment and repin remain limited
+no launch authority. For a fresh `agent-orch spawn --top-level --account ALIAS`,
+the CLI checks the primary front-desk binding using the caller's seat credential.
+A matching caller carries that credential to spawn while leaving the seat
+parentless. The daemon applies normal admission, pin and pool checks.
+Default changes, login, enrollment and repin remain limited
 to the authenticated front-desk binding and its existing successor authority.
 Authenticated operators can also read the inventory used by the pickers. Inventory
 authorization failures remain visible instead of presenting an empty account list.
