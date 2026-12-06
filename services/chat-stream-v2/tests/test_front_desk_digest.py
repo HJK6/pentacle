@@ -393,8 +393,16 @@ def test_successful_spawn_ruling_emits_no_frontdesk_notice_but_others_do():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["off", "observe", "on"])
-def test_notification_answer_with_held_items_preserves_trusted_envelope(tmp_path, monkeypatch, mode):
+def test_notification_answer_with_held_items_preserves_trusted_envelope(tmp_path, monkeypatch):
+    _notification_answer_with_held_items(tmp_path, monkeypatch, "off")
+
+
+@pytest.mark.parametrize("mode", ["observe", "on"])
+def test_notification_answer_on_next_wake(tmp_path, monkeypatch, mode):
+    _notification_answer_with_held_items(tmp_path, monkeypatch, mode)
+
+
+def _notification_answer_with_held_items(tmp_path, monkeypatch, mode):
     from notification_answer_fixture import fixture
     from test_notify_answer_resolution import _seed_live_shaped_question
     from message_envelopes import match_message_envelope
@@ -545,8 +553,15 @@ def _production_dispatcher(comms):
     return namespace[node.name]
 
 
-@pytest.mark.parametrize("mode", ["off", "on"])
-def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path, monkeypatch, mode):
+def test_canonical_composite_dispatch_reaches_front_desk_end_to_end(tmp_path, monkeypatch):
+    _canonical_composite_dispatch(tmp_path, monkeypatch, "off")
+
+
+def test_canonical_composite_dispatch_carries_held_items(tmp_path, monkeypatch):
+    _canonical_composite_dispatch(tmp_path, monkeypatch, "on")
+
+
+def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
     from notification_answer_fixture import fixture
     from server import Server
     from main import assemble_server
@@ -802,9 +817,17 @@ def test_queue_marks_only_an_immediate_work_lane_alert_as_a_wake(tmp_path, famil
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('restart', [False, True])
-@pytest.mark.parametrize('pre_reserved', [False, True])
-def test_rows_held_for_a_former_fd_seat_fold_once_for_the_new_binding(tmp_path, monkeypatch, restart, pre_reserved):
+@pytest.mark.parametrize("restart", [False, True])
+def test_rows_held_for_a_former_fd_seat_fold_once_for_the_new_binding(tmp_path, monkeypatch, restart):
+    _rows_held_for_a_former_fd_seat(tmp_path, monkeypatch, restart, pre_reserved=False)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_reserved_batch_keeps_its_id_for_the_replacement_binding(tmp_path, monkeypatch, restart):
+    _rows_held_for_a_former_fd_seat(tmp_path, monkeypatch, restart, pre_reserved=True)
+
+
+def _rows_held_for_a_former_fd_seat(tmp_path, monkeypatch, restart, pre_reserved):
     """Hold before rebind A -> B, deadline after the swap: B gets one digest with every member."""
     from notification_answer_fixture import fixture
     from message_envelopes import match_message_envelope
