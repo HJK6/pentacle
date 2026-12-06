@@ -107,8 +107,9 @@ proof to distinguish a deadline submission from an attachment. An attached
 batch joins to its trigger receipt and provider turn. The same batch ID appears
 on reservation, attachment and settlement records. For an unsettled attachment,
 read the original receipt and its generation to identify who still holds it.
-An authenticated sender's current assignment identifies a lane when the work
-index records exactly one membership. A terminal undeliverable
+Admission records a current authenticated work item assignment when available.
+Lane attribution is unknown with a reason when current membership cannot be
+verified. A terminal undeliverable
 batch carries `failure:delivery` under the same ID.
 
 ## Advisor admission of new work

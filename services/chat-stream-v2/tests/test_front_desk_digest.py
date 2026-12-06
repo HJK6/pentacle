@@ -341,7 +341,7 @@ def test_next_wake_reservation_keeps_one_owner(scenario, tmp_path, monkeypatch, 
     asyncio.run(run())
 
 
-def test_delivery_attributes_only_a_current_assignment_in_one_recorded_lane(tmp_path):
+def test_delivery_does_not_claim_lane_from_a_previous_membership(tmp_path):
     async def run():
         store = Store(str(tmp_path / "store.db"))
         store.start()
@@ -362,7 +362,6 @@ def test_delivery_attributes_only_a_current_assignment_in_one_recorded_lane(tmp_
                                      (lane_id, "fixture:assistant", _iso(time.time()), _iso(time.time()),
                                       json.dumps([item])))
                 await store.submit(insert)
-                await digest.tick()
 
             def fact(generation):
                 return digest.delivery(target, {"_auth_context": {
@@ -370,14 +369,20 @@ def test_delivery_attributes_only_a_current_assignment_in_one_recorded_lane(tmp_
                 }}, "tell", "sample")
 
             await add_lane("first")
-            assert fact("current")["work_item"] == item
-            assert fact("current")["lane"] == "first"
-            assert fact("current")["attribution_basis"] == "sender_assignment_and_membership"
-            assert fact("stale")["work_item"] is None
+            await digest.tick()
+            initial = fact("current")
             await add_lane("second")
-            assert fact("current")["work_item"] == item
-            assert fact("current")["lane"] is None
-            assert fact("current")["attribution_basis"] == "unknown"
+            before_next_tick = fact("current")
+            assert before_next_tick["lane"] is None
+            await digest.tick()
+            for observed in (initial, before_next_tick, fact("current")):
+                assert observed["work_item"] == item
+                assert observed["lane"] is None
+                assert observed["attribution_basis"] == "unknown"
+                assert observed["attribution_reason"] == "current_membership_unverified"
+            stale = fact("stale")
+            assert stale["work_item"] is None and stale["lane"] is None
+            assert stale["attribution_reason"] == "no_current_authenticated_assignment"
         finally:
             store.stop()
 
