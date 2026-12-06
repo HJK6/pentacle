@@ -3590,6 +3590,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         **({"birth": intent["pane_birth"]} if "pane_birth" in intent else {}),
                         **({"cursor": dict(observer["cursor"])} if cols.get("provider") == "cursor"
                            and isinstance(observer.get("cursor"), dict) else {}),
+                        **({"account_alias": "ours"} if cols.get("provider") == "gemini"
+                           and observer.get("account_alias") == "ours" else {}),
                     }
             stream_id = f"{host}:{session_name}"
             existing = conn.execute(
@@ -3622,7 +3624,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     } | {"generation": generation} | (
                         {"birth": observer["birth"]} if "birth" in observer else {}) | (
                         {"cursor": dict(observer["cursor"])} if cols.get("provider") == "cursor"
-                        and isinstance(observer.get("cursor"), dict) else {})
+                        and isinstance(observer.get("cursor"), dict) else {}) | (
+                        {"account_alias": "ours"} if cols.get("provider") == "gemini"
+                        and observer.get("account_alias") == "ours" else {})
                     cols["observer_binding"]["pane_pid"] = str(
                         cols["observer_binding"].get("pane_pid") or cols.get("pane_pid") or "")
                 else:
