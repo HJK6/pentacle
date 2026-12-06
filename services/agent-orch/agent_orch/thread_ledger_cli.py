@@ -2,8 +2,10 @@
 
 VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
+    "subscription.get", "subscription.set", "subscription.remove",
 ))
-FIELDS = ("subject", "stream", "tag", "goal", "lane", "kind", "before", "since", "limit", "name", "value")
+FIELDS = ("subject", "stream", "tag", "goal", "lane", "kind", "before", "since", "limit", "name", "value",
+          "timing", "event_id")
 
 
 def register(subparsers, handler):
@@ -44,3 +46,12 @@ def register(subparsers, handler):
     setter = verb(settings, "set", "Change a setting", "setting.set")
     setter.add_argument("name")
     setter.add_argument("value")
+
+    subscriptions = actions.add_parser("subscription", help="Manage the primary desk's completion subscription")
+    commands = subscriptions.add_subparsers(required=True)
+    get = verb(commands, "get", "Read the preference or one completion's delivery decision", "subscription.get")
+    get.add_argument("--event-id")
+    set_preference = verb(commands, "set", "Choose a lane and delivery timing", "subscription.set")
+    set_preference.add_argument("--lane", required=True)
+    set_preference.add_argument("--timing", required=True, choices=("immediate", "next_wake"))
+    verb(commands, "remove", "Remove the completion subscription", "subscription.remove")

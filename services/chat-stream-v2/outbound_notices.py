@@ -417,7 +417,7 @@ class OutboundNoticeQueue:
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
-            if kind in {"work_item_tracking", "operator_close_children"}:
+            if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]

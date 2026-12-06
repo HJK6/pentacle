@@ -341,6 +341,11 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
     row = dict(row)
     metadata = json.loads(row.get("metadata") or "{}")
     tracking = row["kind"] == "work_item_tracking"
+    completion = row["kind"] == "spec_completion_subscription"
+    if completion and not front_desk:
+        # A retained pre-input receipt still belongs to the original seat.
+        attempted = conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone()
+        return None if attempted else "defer"
     if tracking:
         from work_item_tracking import active
         if not active(conn):
@@ -358,7 +363,7 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
             return "defer"
     elif not front_desk:
         return None
-    if not (tracking or row["kind"] in {"report", "assistant_lane_ruling_result", "operator_close_children"}
+    if not (tracking or completion or row["kind"] in {"report", "assistant_lane_ruling_result", "operator_close_children"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
     if not tracking and (row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk)
