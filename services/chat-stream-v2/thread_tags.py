@@ -9,9 +9,13 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
+
+import yaml
 
 from retention import RetentionError, history_query as _history_query
 from store_work_index import _state_conn, effective_membership_ids_conn
+from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
 REQUIRED = "thread.tags.required"
@@ -28,7 +32,7 @@ GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
-                 "ruling"} | QUESTION_KINDS
+                 "ruling", "spec_change"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
 BARE_KINDS = frozenset({"management", "idea", "issue"})
@@ -39,6 +43,11 @@ ROUTE_TABLE = "v2_assistant_composite_routes"
 RULING_TABLE = "v2_assistant_lane_rulings"
 RULING_AUDIT_TABLE = "v2_assistant_lane_ruling_audit"
 QUESTION_TABLE = "agent_questions"
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+STAMP_TRAILER_FORMAT = (
+    "%H%x00%ct%x00%(trailers:key=Memory-Request-Id,valueonly)"
+    "%x00%(trailers:key=Memory-Spec-Change,valueonly,separator=%x1e)"
+)
 
 DDL = (
     """CREATE TABLE IF NOT EXISTS v2_thread_tags (
@@ -596,13 +605,89 @@ def receipt_rows(conn, request_id, stream=None):
         + restriction + " ORDER BY rowid", parameters, receipt_stream=stream)
 
 
-def resolve(conn, kind, identity, stream=None, *, question_db=None):
+def memory_git(root, *args, input=None):
+    if root is None or not (root / ".git").exists():
+        raise OSError("memory Git repository unavailable")
+    try:
+        return subprocess.run(
+            ["git", *args], cwd=root, input=input, capture_output=True, check=True,
+            text=True, encoding="utf-8", timeout=5,
+        ).stdout
+    except (subprocess.SubprocessError, UnicodeError) as exc:
+        raise OSError(f"memory Git {args[0]} failed") from exc
+
+
+def memory_commits(root, *revisions):
+    raw = memory_git(root, "log", "--first-parent", "-z", f"--format={STAMP_TRAILER_FORMAT}",
+                     *revisions, "--")
+    fields = raw.split("\0")[:-1]
+    return [
+        (sha, int(seconds), request.strip(), stamps.split("\x1e") if stamps else [])
+        for sha, seconds, request, stamps in (
+            fields[i:i + 4] for i in range(0, len(fields), 4)
+        )
+    ]
+
+
+def spec_change_entry(root, commit):
+    sha, seconds, request, trailers = commit
+    if not trailers or "error" in trailers:
+        return None
+    try:
+        stamps = [json.loads(trailer) for trailer in trailers]
+        first = stamps[0]
+        item, path = first["item"], first["path"]
+        path_parts = path.split("/")
+        if (not request or not item.startswith("spec_")
+                or len(path_parts) != 4 or path_parts[0] != "work"
+                or any(part in {"", ".", ".."} for part in path_parts)
+                or path_parts[-1] not in {"log.md", "spec.md"}
+                or any(stamp["item"] != item or stamp["path"] != path for stamp in stamps)):
+            raise ValueError("inconsistent publisher stamp")
+        progress = (path_parts[-1] == "log.md" and len(stamps) == 1
+                    and first["part"] == "log" and first["kind"] == "append")
+        if path_parts[-1] == "log.md" and not progress:
+            raise ValueError("invalid progress stamp")
+        tracking = next((stamp for stamp in stamps
+                         if stamp["part"] == "tracking" and stamp["kind"] == "append"), None)
+        detail = "track" if progress or (len(stamps) == 1 and tracking is not None) else "save"
+        words = (tracking or first)["words"]
+        path_parts[-1] = "spec.md"
+        meta = load_frontmatter(memory_git(root, "show", f"{sha}:{'/'.join(path_parts)}"))
+        if meta.get("id") != item or not isinstance(words, str):
+            raise ValueError("publisher stamp does not match spec")
+        goal = meta.get("epic")
+        target = ("goal", goal) if isinstance(goal, str) and EPIC_ID.fullmatch(goal) else NONE
+        entry = Entry(
+            ("spec_change", "", f"{item}@{sha}"), "spec_change",
+            timestamp(datetime.fromtimestamp(seconds, timezone.utc)), first.get("seat") or "unknown",
+            words, {"commit": sha, "path": path, "request_id": request, "stamps": stamps},
+            detail=detail,
+        )
+        return entry, target
+    except (AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise OSError("invalid memory publisher stamp or spec frontmatter") from exc
+
+
+def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=None):
     """Resolve via source identity. Return None only when the source is absent."""
     if kind in HEARTBEAT_SUBJECTS and stream is not None:
         return heartbeat_entry(conn, (kind, stream, identity))
     if kind == "tell":
         from thread_peer_ingress import resolve as resolve_peer
         return resolve_peer(conn, identity, stream)
+    if kind == "spec_change" and stream in (None, ""):
+        item, _, sha = identity.rpartition("@")
+        if not item.startswith("spec_") or not COMMIT_SHA.fullmatch(sha):
+            return None
+        object_type = memory_git(memory_root, "cat-file", "--batch-check=%(objecttype)", input=sha + "\n")
+        if object_type.strip() != "commit":
+            return None
+        commit, = memory_commits(memory_root, "--max-count=1", sha)
+        result = spec_change_entry(memory_root, commit)
+        if result is not None and result[0].subject[2] == identity:
+            return result[0]
+        return None
     if kind == "direct_message":
         by_stream = {}
         for row in receipt_rows(conn, identity, stream):

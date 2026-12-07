@@ -12,7 +12,10 @@ from server import VerbError
 from store import FeatureReadTimeout
 import store_host_transfer
 from store_routing import _assistant_actor_conn
-from thread_filing import SOURCES, message_entry, read_page
+from thread_filing import (
+    SOURCES, SPEC_CHANGES, message_entry, read_page, spec_change_cursor, unread_spec_changes,
+)
+from _shared.specs_service import _resolve_specs_memory_root
 import thread_peer_ingress as peer
 import thread_tags as tags
 
@@ -69,7 +72,7 @@ def _subject(args, role, actor):
     return kind, key, stream
 
 
-def _find_subject(conn, args, role, actor, *, correcting=False, questions_path=None):
+def _find_subject(conn, args, role, actor, *, correcting=False, questions_path=None, memory_root=None):
     kind, key, stream = _subject(args, role, actor)
     if kind in tags.QUESTION_KINDS and stream in (None, ""):
         try:
@@ -77,8 +80,20 @@ def _find_subject(conn, args, role, actor, *, correcting=False, questions_path=N
                 entry = tags.resolve(conn, kind, key, stream, question_db=db)
         except (sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
+    elif kind == "spec_change" and correcting:
+        # The filing transaction has already materialized the subject. Keep
+        # corrections on the stored entry under the existing actor/writer lock.
+        entry = None
+        if stream in (None, ""):
+            subject = (kind, "", key)
+            row = conn.execute(f"SELECT * FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}", subject).fetchone()
+            if row is not None:
+                entry = tags.Entry(
+                    subject, kind, row["happened_at"], row["author"], row["opening_words"],
+                    json.loads(row["pointer_json"]), detail=row["detail"], missing=bool(row["source_missing"]),
+                )
     else:
-        entry = tags.resolve(conn, kind, key, stream)
+        entry = tags.resolve(conn, kind, key, stream, memory_root=memory_root)
     if entry is not None:
         return entry if correcting else entry.subject
     if not correcting:
@@ -100,7 +115,9 @@ def progress(conn):
         "SELECT source,happened_at FROM v2_thread_filing_state WHERE subject_stream='' AND subject_id=''")}
     paused = tags.setting(conn, tags.FILING) != "on"
     sources = (*SOURCES, peer.TELL_CURSOR) if peer.TELL_CURSOR in positions else SOURCES
-    return {source: positions.get(source) for source in sources}, paused
+    reached = {source: positions.get(source) for source in sources}
+    reached[SPEC_CHANGES] = spec_change_cursor(conn)[2]
+    return reached, paused
 
 
 def progress_text(reached, paused):
@@ -278,11 +295,14 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
         WHERE set_at<=? AND (subject_kind,subject_stream,subject_id)>(?,?,?)
         {tags.HEARTBEAT_REBUILD_SUBJECTS}
         ORDER BY 1,2,3 LIMIT ?""", ((cutoff, *after) * 4) + (REBUILD_PAGE_SIZE,)).fetchall()
-    writes = []
+    writes, memory_subjects = [], []
     with ExitStack() as sources:
         question_db = None
         for kind, stream, identity in subjects:
             subject = (kind, stream, identity)
+            if kind == "spec_change":
+                memory_subjects.append(subject)
+                continue
             if kind in tags.QUESTION_KINDS and question_db is None:
                 question_db = sources.enter_context(tags.open_questions(questions_path))
             entry = tags.resolve(conn, kind, identity, stream, question_db=question_db)
@@ -302,6 +322,21 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
                     f"SELECT set_at FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} ORDER BY set_at,id LIMIT 1",
                     subject).fetchone()[0]
                 writes.append(tags.Entry(subject, kind, earliest, "", "", {}, missing=True).values(cutoff))
+    return writes, memory_subjects, [tuple(subject) for subject in subjects]
+
+
+def _rebuild_spec_changes(root, subjects, cutoff):
+    by_sha = {subject[2].rpartition("@")[2]: subject for subject in subjects}
+    if len(by_sha) != len(subjects) or any(not tags.COMMIT_SHA.fullmatch(sha) for sha in by_sha):
+        raise OSError("invalid retained spec change subject")
+    writes = []
+    for commit in tags.memory_commits(root, "--no-walk=unsorted", *by_sha):
+        result = tags.spec_change_entry(root, commit)
+        if result is None or result[0].subject != by_sha.get(commit[0]):
+            raise OSError("retained spec change does not match its commit")
+        writes.append(result[0].values(cutoff))
+    if len(writes) != len(subjects):
+        raise OSError("incomplete spec change rebuild page")
     return writes
 
 
@@ -335,6 +370,7 @@ class ThreadLedger:
     def __init__(self, store=None, composite=None, server=None):
         self._store, self._composite, self.server = store, composite, server
         self.questions_path = None
+        self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
         self.available = False
 
@@ -422,7 +458,8 @@ class ThreadLedger:
         def operation(conn):
             role, actor, generation = self._authorize(conn, action, auth)
             if action in {"tag.add", "tag.remove"}:
-                entry = _find_subject(conn, args, role, actor, correcting=True, questions_path=self.questions_path)
+                entry = _find_subject(conn, args, role, actor, correcting=True,
+                                      questions_path=self.questions_path)
                 target = tags.parse_tag(args.get("tag"), tags.setting(conn, tags.KINDS).split(","))
                 none_reason = None
                 if "none_reason" in args:
@@ -441,7 +478,8 @@ class ThreadLedger:
             heading = progress_text(reached, paused)
             result = {"reached": reached, "paused": paused}
             if action == "tags":
-                subject = _find_subject(conn, args, role, actor, questions_path=self.questions_path)
+                subject = _find_subject(conn, args, role, actor,
+                                        questions_path=self.questions_path, memory_root=self.memory_root)
                 rows = tags.episodes(conn, subject)
                 result.update(subject=list(subject), episodes=rows)
                 lines = [_tag_line(row) for row in rows]
@@ -461,7 +499,8 @@ class ThreadLedger:
                 since = args.get("since")
                 categories, waiting = audit_rows(conn, since)
                 placement = peer.audit(conn, since)
-                result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement)
+                result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement,
+                              memory_cursor=spec_change_cursor(conn))
                 lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
             else:
                 name = args.get("name")
@@ -483,7 +522,13 @@ class ThreadLedger:
             except RetentionError as exc:
                 raise ValueError("thread_ledger_source_unavailable") from exc
         try:
-            return await self.store.read_feature(operation, slow=action in {"tags", "audit"})
+            result = await self.store.read_feature(operation, slow=action in {"tags", "audit"})
+            if action == "audit":
+                unread = await asyncio.to_thread(unread_spec_changes, self.memory_root, result.pop("memory_cursor"))
+                result["commits_not_yet_read"] = unread
+                coverage = unread if unread is not None else "unavailable"
+                result["text"] += f"\ncommits not yet read {coverage}"
+            return result
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("thread_ledger_source_unavailable") from exc
 
@@ -516,11 +561,15 @@ class ThreadLedger:
         try:
             reached = await self.store.read_feature(bounds)
             while True:
-                page = await self.store.read_feature(prepare, slow=True)
+                page, memory_subjects, subjects = await self.store.read_feature(prepare, slow=True)
                 rows.extend(page)
-                if len(page) < REBUILD_PAGE_SIZE:
+                if memory_subjects:
+                    rows.extend(await asyncio.to_thread(
+                        _rebuild_spec_changes, self.memory_root, memory_subjects, cutoff,
+                    ))
+                if len(subjects) < REBUILD_PAGE_SIZE:
                     break
-                after = page[-1][:3]
+                after = subjects[-1]
             if "started" in reached:
                 start = tags.instant(reached["started"][1]).replace(microsecond=0)
                 for source in ("routes", "publications"):

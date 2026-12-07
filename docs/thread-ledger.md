@@ -39,10 +39,13 @@ agent-orch thread-ledger tag remove --subject direct_message:<request-id> --stre
 ```
 
 The subject kinds are `operator_message`, `publication`, `direct_message`,
-`direct_reply`, `spec_completion`, `question`, `answer`, `ruling` and `tell`. Use the
+`direct_reply`, `spec_completion`, `question`, `answer`, `ruling`, `tell` and `spec_change`.
+Use the
 publication key for a lane update and the lane event ID for a completion.
 Use the question ID for both a card and its answer, and the ruling request
-ID for a verdict. Supply `--stream` when a request ID exists in more than
+ID for a verdict and `<spec-id>@<full-commit-sha>` for a spec change. Correct
+spec change tags after the entry has been filed. Supply
+`--stream` when a request ID exists in more than
 one stream. Removing the last real target gives the
 subject a `none` tag. Re-adding a retired target preserves the previous
 episode and records a new setter and time.
@@ -55,6 +58,7 @@ resolves the flag, and removing the last real target gives plain `none`.
 
 ```sh
 agent-orch thread-ledger timeline --goal <epic-id>
+agent-orch thread-ledger timeline --goal <epic-id> --kind spec_change
 agent-orch thread-ledger timeline --lane <lane-id> --kind lane_update --limit 20
 agent-orch thread-ledger timeline --stream <stream-id> --before <timestamp>
 agent-orch thread-ledger brief --lane <lane-id>
@@ -76,6 +80,8 @@ approval.
 
 The audit also counts expired reply waits, unknown targets and missing
 sources, and shows open dispatches and notices with frozen tagged instructions.
+The unread commit count measures memory filing backlog and shows unavailable
+when the Git position cannot be verified.
 
 Reads report each source's reached time and show `paused` when filing is off.
 An operator or current front desk can read, correct and administer the ledger.
@@ -151,6 +157,14 @@ in bounded rounds, with later arrivals joining the next round. A real answer
 inherits the card's live tags. Rounds start over after a restart, using the
 same durable waiting cards.
 
+Spec changes come from publisher stamps on the accepted local `main` branch
+at `PENTACLE_MEMORY_ROOT`. Each stamped save produces one `spec_change` entry,
+tagged with the goal in the committed spec or explicit `none`. Progress saves
+and Tracking-only appends have detail `track`. Other edits have detail `save`.
+The cursor holds the last first-parent position and SHA. Each pass reads at
+most 200 raw commits, including unstamped and pre-cutoff commits. A read
+failure leaves the cursor in place for retry while the other sources continue.
+
 Rebuild reconstructs entries from the tag list, existing entries and reached
 operator routes and visible publications, using hot and retained sources. It
 swaps the entries atomically and keeps entries written after its cutoff.
@@ -159,6 +173,18 @@ source read leaves the earlier entries in place. After upgrading from the
 initial ledger release, run `thread-ledger rebuild` once before reading the
 coverage audit. It fills entries for untagged publications already passed by
 the earlier cursor, without changing tags or filing positions.
+
+Rebuild recovers spec change entries from their commits using the retained
+subjects and tag episodes. If both an entry and its tags are lost, stop the
+daemon and back up the ledger database, then clear only the memory cursor:
+
+```sql
+DELETE FROM v2_thread_filing_state
+WHERE source='spec_changes' AND subject_stream='';
+```
+
+On restart, enabled filing replays accepted memory history from the original
+cutoff and keeps surviving tag corrections.
 
 An offline compaction that renumbers source rowids must clear the three
 source positions before the daemon resumes. With the daemon stopped and the
