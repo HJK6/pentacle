@@ -5445,6 +5445,25 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
         return await self.submit(_op)
 
+    @staticmethod
+    def _front_desk_receipt_binding(conn, target, *, alias=None):
+        """Capture the primary binding in the existing receipt writer turn."""
+        config = lifecycle_authority.configured(conn)
+        if not config:
+            return None
+        if isinstance(alias, dict):
+            if alias.get("name") != config["name"]:
+                return None
+            binding = alias  # The send path already checked it under the binding fence.
+        else:
+            try:
+                binding = _binding_conn(conn, config["env_binding"], name=config["name"], include_target=False)
+            except (sqlite3.Error, ValueError):
+                return None
+            if binding["stream_id"] != target:
+                return None
+        return {key: binding.get(key) for key in ("stream_id", "generation", "revision")}
+
     async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None, goal_questions=None) -> int:
         """Remember a tell delivery envelope so a retry replays it instead of
         injecting again, and return its ledger row id — the row's `rowid`, which
@@ -5459,10 +5478,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         here; the digest and delivered text are opaque to the store."""
 
         def _op(conn: sqlite3.Connection) -> int:
+            payload = envelope
+            delivery = envelope.get("delivery")
+            if (isinstance(delivery, dict) and not delivery.get("logical_front_desk")
+                    and not delivery.get("outbound_notice") and delivery.get("proof_generation")
+                    and delivery.get("sender_kind") in {"peer", "unknown"}):
+                binding = self._front_desk_receipt_binding(conn, delivery.get("to_stream_id"))
+                if binding is not None:
+                    payload = {**envelope, "delivery": {**delivery, "front_desk_binding": binding}}
             conn.execute(
                 "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"
                 " ON CONFLICT(tell_id) DO NOTHING",
-                (tell_id, json.dumps(envelope, separators=(",", ":")), time.time()),
+                (tell_id, json.dumps(payload, separators=(",", ":")), time.time()),
             )
             stored = conn.execute(
                 "SELECT rowid AS ledger_row_id, reply FROM v2_tell_deliveries WHERE tell_id=?",
@@ -5566,6 +5593,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return None
                     completed.pop("advisor_rule_intent", None)
                     completed.pop("advisor_rule_tombstone", None)
+                    if "front_desk_binding" in delivery:
+                        completed["delivery"]["front_desk_binding"] = delivery["front_desk_binding"]
                     if "advisor_rule_intent" in payload:
                         from tell_proof import retained_proof
                         completed["advisor_rule_intent"] = payload["advisor_rule_intent"]
@@ -7327,6 +7356,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         actor_stream_id: str | None = None,
         actor_trusted: bool = False,
         meta_json: str = "{}",
+        alias_binding: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append one immutable send receipt and return its safe wire shape.
 
@@ -7368,6 +7398,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if state == "landed":
                     _log_late_proof_after_sweep(target, request)
                 return _send_receipt_row(swept, include_rowid=True)
+            metadata = meta_json
+            if state == delivery == "accepted" and '"_input_proof"' in meta_json:
+                try:
+                    decoded = json.loads(meta_json)
+                except ValueError:
+                    decoded = {}
+                proof = decoded.get("_input_proof") if isinstance(decoded, dict) else None
+                if isinstance(proof, dict) and proof.get("sender_kind") in {"peer", "unknown"}:
+                    binding = self._front_desk_receipt_binding(conn, target, alias=alias_binding)
+                    if binding is not None:
+                        proof["front_desk_binding"] = binding
+                        metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
             return _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state=state, optimistic_id=optimistic_id, wire_digest=wire_digest,
@@ -7376,7 +7418,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 submission_confirmed=submission_confirmed, reason=reason,
                 attempts=attempts, created_at=timestamp, from_stream_id=from_stream_id,
                 actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
-                meta_json=meta_json,
+                meta_json=metadata,
             )
 
         receipt = await self.submit(_op)

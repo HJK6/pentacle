@@ -29,7 +29,7 @@ KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
-SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "spec_completion",
+SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
                  "ruling", "spec_change"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
@@ -289,19 +289,29 @@ def spec_targets(conn, spec, *, snapshot=None):
     if snapshot is None:
         snapshot = effective_membership_ids_conn(conn)
     goal = _goal_for_spec(conn, spec, snapshot["state"])
-    lanes = [lane for lane, members in snapshot["membership"].items() if spec in members]
+    lanes = member_lanes(spec, snapshot)
     return ([("goal", goal)] if goal else []) + ([("lane", lanes[0])] if len(lanes) == 1 else []) or [NONE]
+
+
+def member_lanes(spec, snapshot):
+    return [lane for lane, members in snapshot["membership"].items() if spec in members]
+
+
+def seat_assignment(conn, stream):
+    host, _, name = stream.partition(":")
+    return conn.execute(
+        """SELECT COALESCE(assigned_spec_id, CASE WHEN json_valid(spec_ids) AND
+            json_array_length(spec_ids)=1 THEN spec_id END) AS work_item, g.generation
+        FROM sessions s LEFT JOIN v2_session_generations g
+        ON g.host=s.host AND g.session_name=s.session_name
+        WHERE s.host=? AND s.session_name=?""", (host, name)).fetchone()
 
 
 def seat_targets(conn, stream, *, front_desk, snapshot=None):
     if stream == front_desk:
         return [NONE]
-    host, _, name = stream.partition(":")
-    row = conn.execute(
-        """SELECT COALESCE(assigned_spec_id, CASE WHEN json_valid(spec_ids) AND
-            json_array_length(spec_ids)=1 THEN spec_id END) FROM sessions WHERE host=? AND session_name=?""",
-        (host, name)).fetchone()
-    return spec_targets(conn, row[0] if row else None, snapshot=snapshot)
+    row = seat_assignment(conn, stream)
+    return spec_targets(conn, row["work_item"] if row else None, snapshot=snapshot)
 
 
 def unresolved(conn, targets):
@@ -558,6 +568,9 @@ def spec_change_entry(root, commit):
 
 def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=None):
     """Resolve via source identity. Return None only when the source is absent."""
+    if kind == "tell":
+        from thread_peer_ingress import resolve as resolve_peer
+        return resolve_peer(conn, identity, stream)
     if kind == "spec_change" and stream in (None, ""):
         item, _, sha = identity.rpartition("@")
         if not item.startswith("spec_") or not COMMIT_SHA.fullmatch(sha):

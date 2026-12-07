@@ -4732,6 +4732,7 @@ class Server:
             verified = str((auth or {}).get("stream_id") or "") if (auth or {}).get("token_verified") else ""
             logical = {"name": composite.config.name, "requested": requested_to or composite_stream_id,
                        "binding_revision": binding.get("revision"), "sender": verified or from_stream_id,
+                       "stream_id": target, "generation": generation,
                        "aliases": await self.store.front_desk_aliases()}
         if ingress and getattr(self, "account_runtime", None) is not None:
             # Only the fresh external route, never a queue flush or notice.
