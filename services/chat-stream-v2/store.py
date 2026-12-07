@@ -8480,7 +8480,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if display_text != text:
             payload["provider_text_digest"] = provider_text_digest(text)
         payload["text"] = display_text
-        if kind == "USER" and display_text != text and isinstance(raw, dict):
+        materialized = (
+            "receipt_id" not in receipt
+            or (receipt.get("attachments") and text.startswith("Look at the image file"))
+            or ("\n<voice-context-v1>\n" in text and receipt.get("meta", {}).get("voice", {}).get("context_v1"))
+        )
+        if kind == "USER" and display_text != text and materialized and isinstance(raw, dict):
             payload["raw"] = {**raw, **{
                 key: display_text for key in ("provider_content", "envelope_source")
                 if isinstance(raw.get(key), str) and text in raw[key]
