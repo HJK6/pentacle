@@ -267,19 +267,22 @@ function createCcHandlers({
       ]);
       return { catalog: accounts ? { ...catalog, account_status: accounts } : catalog };
     }));
-    target.handle('chat-stream:spawn', async (_event, request, legacyHostId) => {
+    async function spawnChat(request, legacyHostId, manual = false) {
       const input = request && typeof request === 'object' ? request : { provider: request, host: legacyHostId };
       const spawnProfile = input.spawnProfile || input.spawn_profile;
       if (spawnProfile === 'desktop_manual' && (!input.model || !input.effort)) return resultError('A model and effort are required');
       return command(async () => {
-        const response = await chatStreamClient.spawnSession({ ...input, host: input.hostId || input.host || 'local', spawnProfile });
+        const response = await chatStreamClient.spawnSession(
+          { ...input, host: input.hostId || input.host || 'local', spawnProfile }, { manual });
         if (response?.state === 'queued') return { ...response, streamId: response.stream_id };
         const session = response.session || response;
         return { ...response, session, streamId: response.stream_id || session?.stream_id,
           requested: session?.requested_launch_tuple, resolved: session?.resolved_launch_tuple,
           actualLaunch: session?.actual_launch_tuple };
       });
-    });
+    }
+    target.handle('chat-stream:spawn', (_event, request, legacyHostId) => spawnChat(request, legacyHostId));
+    target.handle('chat-stream:spawn-manual', (_event, request) => spawnChat(request, null, true));
     target.handle('chat-stream:send', (_event, host, sessionName, text, requestId, optimisticId, attachments, reply = {}) =>
       command(async () => {
         // Operator IPC always uses ordinary intake, including requests from stale tabs.

@@ -50,9 +50,22 @@ def _component(value: str) -> str:
 
 
 def validate_policy_scope(policy: dict) -> None:
-    """An explicit provider scope must name its complete host/provider matrix."""
+    """Validate private provider scope and launch restrictions."""
     if not isinstance(policy, dict) or type(policy.get("enabled")) is not bool:
         raise AccountError("account_policy_invalid")
+    restrictions = policy.get("launch_access", {})
+    if not isinstance(restrictions, dict):
+        raise AccountError("account_policy_invalid")
+    for provider, accounts in restrictions.items():
+        if provider not in {"claude", "codex"} or not isinstance(accounts, dict):
+            raise AccountError("account_policy_invalid")
+        for alias, mode in accounts.items():
+            try:
+                _component(alias)
+            except AccountError:
+                raise AccountError("account_policy_invalid") from None
+            if mode != "blocked" and not (provider == "claude" and mode == "operator_new_chat"):
+                raise AccountError("account_policy_invalid")
     hosts = policy.get("managed_hosts")
     if "managed_hosts" in policy:
         if not isinstance(hosts, list): raise AccountError("account_policy_invalid")

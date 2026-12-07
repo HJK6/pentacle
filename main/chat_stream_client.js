@@ -724,8 +724,8 @@ try {
     });
   }
 
-  spawnSession({ host, provider, account, model, effort, spawnProfile, catalogVersion, resolutionSource, openedByHostId, objective, initialPrompt, idempotencyKey } = {}) {
-    const payload = { type: 'spawn', host, provider };
+  spawnSession({ host, provider, account, model, effort, spawnProfile, catalogVersion, resolutionSource, openedByHostId, objective, initialPrompt, idempotencyKey } = {}, { manual = false } = {}) {
+    const payload = { type: manual ? 'spawn.manual' : 'spawn', host, provider };
     // A desktop manual spawn is always a complete, daemon-validated tuple.
     // Keep legacy agent-orch callers working by only adding the V2 fields when
     // the caller supplies the desktop profile.
