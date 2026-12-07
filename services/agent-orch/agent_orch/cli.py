@@ -40,6 +40,7 @@ from .wsclient import (
     drain_sessions_once,
     fetch_snapshot,
     grant_token_once,
+    heartbeat_ping_once,
     inbound_audit_once,
     inspect_stream_once,
     ledger_get_once,
@@ -1888,6 +1889,20 @@ def thread_ledger(args):
     payload = {"type": "thread_ledger." + args.ledger_action}
     payload.update({key: getattr(args, key) for key in FIELDS if getattr(args, key, None) is not None})
     return _assistant_call(args, payload, plain_text=not args.json)
+
+
+def heartbeat(args):
+    if args.heartbeat_action == "status":
+        return _assistant_call(args, {"type": "heartbeat.status"})
+
+    try:
+        result = asyncio.run(heartbeat_ping_once(args.url or load_config().ws_url,
+                                                 json.loads(args.current.read_text())))
+    except (OSError, ValueError) as exc:
+        print(f"agent-orch heartbeat ping: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    _print_response(result)
+    return 0 if result.get("type") == "heartbeat.ping.ok" else 1
 
 
 NOTE_TYPES = ("result", "problem", "reminder", "relay", "started", "change", "other")
@@ -5849,6 +5864,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import thread_ledger_cli
     thread_ledger_cli.register(subparsers, thread_ledger)
+    heartbeat_parser = subparsers.add_parser("heartbeat", help="Read or record the outside timer heartbeat")
+    heartbeat_actions = heartbeat_parser.add_subparsers(dest="heartbeat_action", required=True)
+    heartbeat_actions.add_parser("status", help="Read heartbeat settings and receipts").set_defaults(func=heartbeat)
+    heartbeat_ping = heartbeat_actions.add_parser("ping", help="Submit a timer run over native loopback")
+    heartbeat_ping.add_argument("--current", required=True, type=Path, help="Timer run receipt as JSON")
+    heartbeat_ping.add_argument("--url", help="Override the configured native loopback URL")
+    heartbeat_ping.set_defaults(func=heartbeat)
     spawn_parser.add_argument("--objective", help="One-line objective; derived from the brief when omitted and truncated to 120 code points")
     spawn_parser.add_argument(
         "--visibility", choices=["default", "nested", "hidden"],

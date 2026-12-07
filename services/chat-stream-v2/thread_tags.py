@@ -9,15 +9,21 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
+
+import yaml
 
 from retention import RetentionError, history_query as _history_query
 from store_work_index import _state_conn, effective_membership_ids_conn
+from _shared.specs_parser import load_frontmatter
 from _shared.work_goals import EPIC_ID, LANE_ID
 
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 FILING = "thread.filing.enabled"
-DEFAULTS = {REQUIRED: "off", KINDS: "goal,lane", FILING: "off"}
+HEARTBEAT_MODE = "heartbeat.mode"
+HEARTBEAT_IDLE = "heartbeat.idle_minutes"
+DEFAULTS = {REQUIRED: "off", KINDS: "goal,lane", FILING: "off", HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60"}
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
@@ -26,7 +32,7 @@ GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
-                 "ruling"} | QUESTION_KINDS
+                 "ruling", "spec_change"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
 BARE_KINDS = frozenset({"management", "idea", "issue"})
@@ -37,6 +43,11 @@ ROUTE_TABLE = "v2_assistant_composite_routes"
 RULING_TABLE = "v2_assistant_lane_rulings"
 RULING_AUDIT_TABLE = "v2_assistant_lane_ruling_audit"
 QUESTION_TABLE = "agent_questions"
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+STAMP_TRAILER_FORMAT = (
+    "%H%x00%ct%x00%(trailers:key=Memory-Request-Id,valueonly)"
+    "%x00%(trailers:key=Memory-Spec-Change,valueonly,separator=%x1e)"
+)
 
 DDL = (
     """CREATE TABLE IF NOT EXISTS v2_thread_tags (
@@ -64,6 +75,18 @@ DDL = (
         ON v2_thread_entries(happened_at DESC,subject_id,subject_kind,subject_stream)""",
     """CREATE INDEX IF NOT EXISTS idx_thread_entries_stream
         ON v2_thread_entries(subject_stream,happened_at DESC,subject_id)""",
+    """CREATE TABLE IF NOT EXISTS v2_heartbeat_runs (
+        id TEXT PRIMARY KEY, stream TEXT NOT NULL, outcome TEXT NOT NULL, happened_at REAL NOT NULL,
+        received_at REAL NOT NULL, live_at REAL, payload_json TEXT NOT NULL, outage_json TEXT NOT NULL,
+        written_at TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_heartbeat_last_live ON v2_heartbeat_runs(live_at DESC)
+        WHERE live_at IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_heartbeat_recent ON v2_heartbeat_runs(received_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS v2_heartbeat_failures (
+        id TEXT PRIMARY KEY, stream TEXT NOT NULL, first_at REAL NOT NULL, reason TEXT NOT NULL,
+        version INTEGER NOT NULL, mail TEXT NOT NULL, written_at TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS v2_thread_filing_state (
         source TEXT NOT NULL, subject_stream TEXT NOT NULL DEFAULT '',
         subject_id TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
@@ -122,6 +145,10 @@ def instant(value):
 def setting_value(name, value):
     if not isinstance(name, str) or name not in DEFAULTS or not isinstance(value, str):
         raise ValueError("thread_setting_invalid")
+    if name == HEARTBEAT_IDLE:
+        if re.fullmatch(r"[1-9][0-9]{0,3}", value) and int(value) <= 1440:
+            return value
+        raise ValueError("thread_setting_invalid")
     if name != KINDS:
         if value in {"on", "off"}:
             return value
@@ -150,6 +177,10 @@ def set_setting(conn, name, value):
                  (name, value))
     if name == FILING and value == "on":
         ensure_filing_started(conn)
+    if name == HEARTBEAT_MODE and value == "off":
+        conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='heartbeat_off'
+                        WHERE kind='heartbeat_silence' AND delivered_at IS NULL AND terminal_at IS NULL
+                          AND (lease_until IS NULL OR lease_until <= unixepoch('now'))""", (timestamp(),))
     return value
 
 
@@ -224,6 +255,87 @@ INSERT_ENTRY = """INSERT INTO v2_thread_entries (
 
 def ensure_entry(conn, entry):
     conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", entry.values(timestamp()))
+
+
+HEARTBEAT_SUBJECTS = {"heartbeat_run", "heartbeat_failure"}
+HEARTBEAT_REBUILD_SUBJECTS = """
+        UNION SELECT 'heartbeat_run',stream,id FROM v2_heartbeat_runs
+        WHERE written_at<=? AND outcome IN ('confirmed','uncertain') AND ('heartbeat_run',stream,id)>(?,?,?)
+        UNION SELECT 'heartbeat_failure',stream,id FROM v2_heartbeat_failures
+        WHERE written_at<=? AND ('heartbeat_failure',stream,id)>(?,?,?)"""
+
+
+def heartbeat_settings(conn):
+    return {"mode": setting(conn, HEARTBEAT_MODE), "idle_minutes": int(setting(conn, HEARTBEAT_IDLE))}
+
+
+def heartbeat_last_ping(conn):
+    return conn.execute(
+        "SELECT id,live_at,outage_json FROM v2_heartbeat_runs WHERE live_at IS NOT NULL "
+        "ORDER BY live_at DESC,rowid DESC LIMIT 1"
+    ).fetchone()
+
+
+def heartbeat_entry(conn, subject):
+    kind, stream, identity = subject
+    if kind == "heartbeat_run":
+        row = conn.execute("SELECT * FROM v2_heartbeat_runs WHERE id=? AND stream=?", (identity, stream)).fetchone()
+        if row is None or row["outcome"] not in {"confirmed", "uncertain"}:
+            return None
+        outcome = row["outcome"]
+        pointer = {"source": "heartbeat_run", "id": identity, "marker": identity[-8:],
+                   "placement": "unknown", "placement_reason": "seatless_timer",
+                   "proposed_timing": "immediate", "outcome": outcome}
+        happened = timestamp(datetime.fromtimestamp(row["happened_at"], timezone.utc))
+        return Entry(subject, "delivery", happened, "heartbeat", "Heartbeat delivery", pointer,
+                     detail="immediate" if outcome == "confirmed" else "record_only")
+    row = conn.execute("SELECT * FROM v2_heartbeat_failures WHERE id=? AND stream=?", (identity, stream)).fetchone()
+    if row is None:
+        return None
+    happened = timestamp(datetime.fromtimestamp(row["first_at"], timezone.utc))
+    pointer = {"source": "heartbeat_failure", "id": identity, "placement": "unknown",
+               "placement_reason": "seatless_timer", "reason": row["reason"], "mail": row["mail"]}
+    return Entry(subject, "failure", happened, "heartbeat", "Heartbeat could not reach the desk", pointer,
+                 detail="heartbeat")
+
+
+def record_heartbeat_run(conn, run, now, *, live, outage=None):
+    identity, stream = run["id"], run.get("stream") or ""
+    payload = json.dumps(run, sort_keys=True, separators=(",", ":"))
+    prior = conn.execute("SELECT payload_json FROM v2_heartbeat_runs WHERE id=?", (identity,)).fetchone()
+    if prior:
+        if prior["payload_json"] != payload:
+            raise ValueError("heartbeat_run_conflict")
+        return
+    written_at = timestamp()
+    conn.execute("""INSERT INTO v2_heartbeat_runs VALUES (?,?,?,?,?,?,?,?,?)""",
+                 (identity, stream, run["outcome"], run["at"], now, now if live else None,
+                  payload, json.dumps(outage), written_at))
+    if run["outcome"] in {"confirmed", "uncertain"}:
+        entry = heartbeat_entry(conn, ("heartbeat_run", stream, identity))
+        conn.execute(INSERT_ENTRY, entry.values(written_at))
+    if failure := run.get("failure"):
+        record_heartbeat_failure(conn, failure, written_at)
+
+
+def record_heartbeat_failure(conn, failure, written_at):
+    identity, stream = failure["id"], failure["stream"] or ""
+    first_at, reason, version, mail = (failure[k] for k in ("first_at", "reason", "version", "mail"))
+    prior = conn.execute("SELECT * FROM v2_heartbeat_failures WHERE id=?", (identity,)).fetchone()
+    if prior:
+        if (prior["stream"], prior["first_at"], prior["reason"]) != (stream, first_at, reason):
+            raise ValueError("heartbeat_episode_conflict")
+        if prior["version"] >= version:
+            if prior["version"] == version and prior["mail"] != mail:
+                raise ValueError("heartbeat_episode_conflict")
+            return
+    conn.execute("""INSERT INTO v2_heartbeat_failures VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET version=excluded.version,
+                    mail=excluded.mail,written_at=excluded.written_at""",
+                 (identity, stream, first_at, reason, version, mail, written_at))
+    entry = heartbeat_entry(conn, ("heartbeat_failure", stream, identity))
+    conn.execute(INSERT_ENTRY + """ ON CONFLICT(subject_kind,subject_stream,subject_id) DO UPDATE SET
+                  pointer_json=excluded.pointer_json,written_at=excluded.written_at""", entry.values(written_at))
 
 
 def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None):
@@ -493,11 +605,89 @@ def receipt_rows(conn, request_id, stream=None):
         + restriction + " ORDER BY rowid", parameters, receipt_stream=stream)
 
 
-def resolve(conn, kind, identity, stream=None, *, question_db=None):
+def memory_git(root, *args, input=None):
+    if root is None or not (root / ".git").exists():
+        raise OSError("memory Git repository unavailable")
+    try:
+        return subprocess.run(
+            ["git", *args], cwd=root, input=input, capture_output=True, check=True,
+            text=True, encoding="utf-8", timeout=5,
+        ).stdout
+    except (subprocess.SubprocessError, UnicodeError) as exc:
+        raise OSError(f"memory Git {args[0]} failed") from exc
+
+
+def memory_commits(root, *revisions):
+    raw = memory_git(root, "log", "--first-parent", "-z", f"--format={STAMP_TRAILER_FORMAT}",
+                     *revisions, "--")
+    fields = raw.split("\0")[:-1]
+    return [
+        (sha, int(seconds), request.strip(), stamps.split("\x1e") if stamps else [])
+        for sha, seconds, request, stamps in (
+            fields[i:i + 4] for i in range(0, len(fields), 4)
+        )
+    ]
+
+
+def spec_change_entry(root, commit):
+    sha, seconds, request, trailers = commit
+    if not trailers or "error" in trailers:
+        return None
+    try:
+        stamps = [json.loads(trailer) for trailer in trailers]
+        first = stamps[0]
+        item, path = first["item"], first["path"]
+        path_parts = path.split("/")
+        if (not request or not item.startswith("spec_")
+                or len(path_parts) != 4 or path_parts[0] != "work"
+                or any(part in {"", ".", ".."} for part in path_parts)
+                or path_parts[-1] not in {"log.md", "spec.md"}
+                or any(stamp["item"] != item or stamp["path"] != path for stamp in stamps)):
+            raise ValueError("inconsistent publisher stamp")
+        progress = (path_parts[-1] == "log.md" and len(stamps) == 1
+                    and first["part"] == "log" and first["kind"] == "append")
+        if path_parts[-1] == "log.md" and not progress:
+            raise ValueError("invalid progress stamp")
+        tracking = next((stamp for stamp in stamps
+                         if stamp["part"] == "tracking" and stamp["kind"] == "append"), None)
+        detail = "track" if progress or (len(stamps) == 1 and tracking is not None) else "save"
+        words = (tracking or first)["words"]
+        path_parts[-1] = "spec.md"
+        meta = load_frontmatter(memory_git(root, "show", f"{sha}:{'/'.join(path_parts)}"))
+        if meta.get("id") != item or not isinstance(words, str):
+            raise ValueError("publisher stamp does not match spec")
+        goal = meta.get("epic")
+        target = ("goal", goal) if isinstance(goal, str) and EPIC_ID.fullmatch(goal) else NONE
+        entry = Entry(
+            ("spec_change", "", f"{item}@{sha}"), "spec_change",
+            timestamp(datetime.fromtimestamp(seconds, timezone.utc)), first.get("seat") or "unknown",
+            words, {"commit": sha, "path": path, "request_id": request, "stamps": stamps},
+            detail=detail,
+        )
+        return entry, target
+    except (AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise OSError("invalid memory publisher stamp or spec frontmatter") from exc
+
+
+def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=None):
     """Resolve via source identity. Return None only when the source is absent."""
+    if kind in HEARTBEAT_SUBJECTS and stream is not None:
+        return heartbeat_entry(conn, (kind, stream, identity))
     if kind == "tell":
         from thread_peer_ingress import resolve as resolve_peer
         return resolve_peer(conn, identity, stream)
+    if kind == "spec_change" and stream in (None, ""):
+        item, _, sha = identity.rpartition("@")
+        if not item.startswith("spec_") or not COMMIT_SHA.fullmatch(sha):
+            return None
+        object_type = memory_git(memory_root, "cat-file", "--batch-check=%(objecttype)", input=sha + "\n")
+        if object_type.strip() != "commit":
+            return None
+        commit, = memory_commits(memory_root, "--max-count=1", sha)
+        result = spec_change_entry(memory_root, commit)
+        if result is not None and result[0].subject[2] == identity:
+            return result[0]
+        return None
     if kind == "direct_message":
         by_stream = {}
         for row in receipt_rows(conn, identity, stream):

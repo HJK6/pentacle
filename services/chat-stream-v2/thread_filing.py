@@ -14,6 +14,7 @@ from store_work_index import effective_membership_ids_conn
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 200
+SPEC_CHANGES = "spec_changes"
 SOURCES = {
     "publications": tags.PUBLICATION_TABLE,
     "receipts": tags.RECEIPT_TABLE,
@@ -24,6 +25,56 @@ SOURCES = {
 }
 POSITION_COLUMNS = {"routes": "event_id", "rulings": "id"}
 REPLY_WINDOW = timedelta(hours=24)
+
+
+def spec_change_cursor(conn):
+    rows = conn.execute(
+        "SELECT position,subject_id,happened_at FROM v2_thread_filing_state WHERE source=? AND subject_stream=''",
+        (SPEC_CHANGES,),
+    ).fetchall()
+    if len(rows) > 1:
+        raise OSError("multiple memory filing cursors")
+    return tuple(rows[0]) if rows else (0, "", None)
+
+
+def _spec_change_frontier(root, cursor):
+    position, saved_sha, _ = cursor
+    head = tags.memory_git(root, "rev-parse", "--verify", "refs/heads/main^{commit}").strip()
+    count = int(tags.memory_git(root, "rev-list", "--first-parent", "--count", head))
+    if position > count or (position and tags.memory_git(
+        root, "rev-parse", "--verify", f"{head}~{count - position}",
+    ).strip() != saved_sha):
+        raise OSError("memory filing cursor diverged from accepted history")
+    return head, count
+
+
+def unread_spec_changes(root, cursor):
+    if root is None:
+        return None
+    try:
+        return _spec_change_frontier(root, cursor)[1] - cursor[0]
+    except OSError:
+        return None
+
+
+def _spec_change_page(root, cursor, cutoff):
+    head, count = _spec_change_frontier(root, cursor)
+    position, saved_sha, _ = cursor
+    size = min(PAGE_SIZE, count - position)
+    if not size:
+        return None
+    end = f"{head}~{count - position - size}"
+    exclude = [f"^{saved_sha}"] if saved_sha else []
+    commits = tags.memory_commits(root, "--reverse", f"--max-count={size}", end, *exclude)
+    if len(commits) != size:
+        raise OSError("incomplete memory filing page")
+    entries = []
+    for commit in commits:
+        if commit[1] >= cutoff and (result := tags.spec_change_entry(root, commit)):
+            entries.append(result)
+    last_sha, seconds, _, _ = commits[-1]
+    reached = tags.timestamp(datetime.fromtimestamp(seconds, timezone.utc))
+    return (position + size, last_sha, reached), entries
 
 
 def page_query(source, *, bounded=False):
@@ -342,6 +393,44 @@ class ThreadLedgerFiling:
             change = True
         return await self.ledger.write(write) if change else 0
 
+    @staticmethod
+    def _spec_change_decision(conn):
+        if tags.setting(conn, tags.FILING) != "on":
+            return None
+        start = conn.execute(
+            "SELECT happened_at FROM v2_thread_filing_state WHERE source='started'",
+        ).fetchone()
+        if start is None:
+            return None
+        return spec_change_cursor(conn), int(tags.instant(start[0]).replace(microsecond=0).timestamp())
+
+    async def _ask_spec_changes(self):
+        decision = await self.ledger.store.read_feature(self._spec_change_decision)
+        if decision is None:
+            return 0
+        page = await asyncio.to_thread(_spec_change_page, self.ledger.memory_root, *decision)
+        if page is None:
+            return 0
+        (position, sha, reached), entries = page
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if self._spec_change_decision(conn) != decision:
+                    return 0
+                for entry, target in entries:
+                    if tags.live_tags(conn, entry.subject):
+                        tags.ensure_entry(conn, entry)
+                    else:
+                        tags.add_tags(conn, entry, [target], origin="event")
+                conn.execute("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream=''",
+                             (SPEC_CHANGES,))
+                conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_id,position,happened_at)
+                    VALUES (?,?,?,?)""", (SPEC_CHANGES, sha, position, reached))
+                return position - decision[0][0]
+
+        return await self.ledger.write(write)
+
     async def _ask_replies(self, now):
         start, end = self.reply_start, self.reply_end
 
@@ -511,6 +600,11 @@ class ThreadLedgerFiling:
                     checked[source] = await self._ask_source(source)
                 except Exception:
                     log.exception("subsystem=thread_filing source=%s action=page_failed", source)
+            if self.ledger.memory_root is not None:
+                try:
+                    checked[SPEC_CHANGES] = await self._ask_spec_changes()
+                except Exception:
+                    log.exception("subsystem=thread_filing source=%s action=page_failed", SPEC_CHANGES)
             try:
                 checked["replies"] = await self._ask_replies(now)
             except Exception:

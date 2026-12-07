@@ -60,6 +60,7 @@
   "assistant_owed:OwedItems.request": "feature_write",
   "assistant_owed:OwedItems.tick": "feature_write",
   "assistant_priorities:Priorities.request": "feature_write",
+  "desk_heartbeat:DeskHeartbeat.write": "feature_write",
   "capacity_retry:CapacityRetry._transaction": "feature_write",
   "capacity_retry:CapacityRetry.notice_guard": "feature_write",
   "comms:Comms._validate_assistant_request_target": "core",

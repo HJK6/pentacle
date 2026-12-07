@@ -227,6 +227,30 @@
     "not_applicable": null
   },
   {
+    "command": "heartbeat status",
+    "argv": [
+      "heartbeat",
+      "status"
+    ],
+    "handler": "agent_orch.cli.heartbeat",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "heartbeat ping",
+    "argv": [
+      "heartbeat",
+      "ping",
+      "--current",
+      "__JSON__",
+      "--url",
+      "ws://127.0.0.1:1"
+    ],
+    "handler": "agent_orch.cli.heartbeat",
+    "network_entry": "heartbeat_ping_once",
+    "not_applicable": null
+  },
+  {
     "command": "spawn-cancel",
     "argv": [
       "spawn-cancel",
