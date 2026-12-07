@@ -1328,6 +1328,19 @@ class Comms:
                     if row is not None: await runtime.maintenance_input(row)
             except AccountError as exc:
                 raise VerbError(str(exc),str(exc),**exc.context) from None
+        if row and row.get("status") == "closed" and row.get("close_kind") == "account_control":
+            binding = row.get("account_binding") or {}
+            provider, alias = binding.get("provider"), binding.get("alias")
+            reason = row.get("close_reason")
+            if runtime is not None:
+                await runtime.record_closed_input_refusal(msg, target, row)
+            raise VerbError(
+                "seat_closed_by_account_control",
+                f"{target} was closed by account control on {provider}/{alias}. Reason: {reason}. Do not retry.",
+                provider=provider, account=alias, reason=reason, retryable=False, nonretryable=True,
+                do_not_retry=True, queued_for_redelivery=False, submission_confirmed=False,
+                delivery="not_landed", attempts=0,
+            )
         if row is not None and str(row.get("status") or "") == "open":
             raw_body = msg.get("message") if "message" in msg else msg.get("text")
             await self._assert_codex_input_allowed(
@@ -2182,10 +2195,12 @@ class Comms:
             if reason=="direct_operator_order": message["_pool_input_reason"]=reason
             return reason
         except AccountError as exc:
-            raise VerbError(str(exc),str(exc),phase="not_started",**exc.context) from None
+            if str(exc) in {"pool_blocked", "pool_at_cap"}:
+                await runtime.record_pool_input_refusal(message, exc)
+            raise VerbError(str(exc), exc.detail, phase="not_started", **exc.context) from None
 
     async def _pool_tell_refusal(self,msg,tell_id,route,digest,exc):
-        reply={"type":"tell.error","error_code":exc.code,"error":exc.code,"tell_id":tell_id,
+        reply={"type":"tell.error","error_code":exc.code,"error":str(exc),"tell_id":tell_id,
                "to_stream_id":route["final_target"],"delivery_status":"not_landed",**exc.extra}
         await self.store.put_tell_delivery(tell_id,{"payload_digest":digest,"reply":reply,
             "delivery":{"tell_id":tell_id,"to_stream_id":route["final_target"],"text":"",
@@ -2213,10 +2228,12 @@ class Comms:
             async with account_guard, (self.sessions._graph_lock if execution else nullcontext()):
                 yield
         except AccountError as exc:
+            if runtime is not None and str(exc) in {"pool_blocked", "pool_at_cap"}:
+                await runtime.record_pool_input_refusal(_POOL_INPUT_MESSAGE.get() or {}, exc)
             if str(exc)=="provider_cli_input_maintenance" and phase!="not_started":
                 exc.context.update(delivery="pasted_unsubmitted",attempts=1,action_committed=True,
                                    confirmation_pending=True,do_not_resubmit=True)
-            raise VerbError(str(exc),str(exc),phase=phase,**exc.context) from None
+            raise VerbError(str(exc), exc.detail, phase=phase, **exc.context) from None
 
     async def _attempt_send_delivery(self, plan: SendPlan) -> tuple[bool, int, str, str | None]:
         token=_POOL_INPUT_MESSAGE.set(plan.message)
@@ -2582,7 +2599,8 @@ class Comms:
             if phase == "not_started":
                 plan.meta['pool_input_not_started']=True
                 from account_pool_control import POOL_ERRORS
-                if exc.code in POOL_ERRORS: plan.meta["pool_refusal"]=exc.extra
+                if exc.code in POOL_ERRORS:
+                    plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
                 return await self._send_result(
                     plan, request_id=request_id, receipt_id=receipt_id,
                     state="not_landed", delivery="not_landed", submission_confirmed=False,
@@ -2833,7 +2851,7 @@ class Comms:
         except VerbError as exc:
             from account_pool_control import POOL_ERRORS
             if exc.code not in POOL_ERRORS: raise
-            plan.meta["pool_refusal"]=exc.extra
+            plan.meta["pool_refusal"] = {**exc.extra, "error": str(exc)}
             return await self._send_result(plan,request_id=request_id,receipt_id=receipt_id,
                 state="not_landed",delivery="not_landed",submission_confirmed=False,reason=exc.code,attempts=0)
         if self.front_desk_digest is not None:

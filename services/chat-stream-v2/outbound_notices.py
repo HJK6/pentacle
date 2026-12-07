@@ -19,6 +19,7 @@ import time
 from typing import Any, Awaitable, Callable, Iterable
 import uuid
 
+from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES, PROOF_TERMINAL_BOUND_S
 from message_envelopes import build_message_envelope, build_notice_body
 from v2_runtime import env_number
@@ -57,6 +58,7 @@ _TERMINAL_CODES = frozenset({
     "pool_notice_stale",
     "bad_request",
     "from_stream_id_forbidden",
+    "seat_closed_by_account_control",
     "tell_id_conflict",
     "unsupported_host",
     "unknown_session",
@@ -411,6 +413,27 @@ class OutboundNoticeQueue:
                 from front_desk_digest import WAKE_TOKEN
                 message.update(_pool_notice_token=NOTICE_TOKEN,_pool_notice_metadata=metadata,
                                _pool_notice_kind=kind,_front_desk_wake_token=WAKE_TOKEN)
+            if kind in ACCOUNT_NOTICE_KINDS:
+                from account_pool_control import NOTICE_TOKEN
+
+                message.update(_pool_notice_token=NOTICE_TOKEN, _pool_notice_metadata=metadata,
+                               _pool_notice_kind=kind, _notification_answer_generation=metadata["recipient_generation"])
+                if metadata.get("pending_recipient"):
+                    from account_notices import recipient_launch_pending
+
+                    pending = await self.store.read_feature(lambda conn: recipient_launch_pending(
+                        conn, message["stream_id"], metadata["recipient_generation"],
+                    ))
+                    if pending:
+                        await self.store.fail_outbound_notice(
+                            str(row["notice_id"]), owner=self.owner, error="account_notice_recipient_pending",
+                            next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                            next_action="wait for the admitted recipient generation to open", count_attempt=False,
+                        )
+                        return "retry"
+                if kind in ACCOUNT_PRIMARY_NOTICE_KINDS:
+                    from front_desk_digest import WAKE_TOKEN
+                    message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == NOTICE_KIND_LANE_DIGEST or metadata.get('front_desk_digest'):
                 from front_desk_digest import DIGEST_TOKEN
                 message['_front_desk_digest_token'] = DIGEST_TOKEN

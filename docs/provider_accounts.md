@@ -20,26 +20,11 @@ to the authenticated front-desk binding and its existing successor authority.
 Authenticated operators can also read the inventory used by the pickers. Inventory
 authorization failures remain visible instead of presenting an empty account list.
 
-An account can be blocked for new launches or reserved for direct operator New
-Chat through the private policy below. These restrictions apply to the resolved
-account, including a saved default, a scheduled launch, a handoff or a native
-resume. They take effect before native session creation and apply independently
-of pool overrides. A previous launch receipt can be replayed without starting a
-second session. Existing session input uses the usual input policy.
-
-Both interactive New Chat pickers use `spawn.manual` when the daemon advertises
-an operator-only account and the operator explicitly selects it. The route
-requires a direct operator credential and a fresh top-level manual launch
-profile. The daemon assigns the origin. Ordinary spawn, voice delivery, agent
-tokens and terminal creation cannot confer this origin. The account status
-inventory retains the rows and includes `launch_access` on restricted rows.
-`operator_new_chat` offers that choice to the authenticated operator when the
-current account checks pass. `blocked` keeps it out of the launch pickers.
-The daemon rechecks eligibility before creation.
-
-An accepted restricted launch records `launch_origin: operator_new_chat` in
-its existing account admission receipt alongside the binding key. The receipt
-key includes the stream and session generation.
+Pool controls are the authority for restrictions and percentage limits. Both
+New Chat pickers label accounts with a restricted, at-limit or unavailable
+usage reading. Selecting one explicitly uses the ordinary spawn request.
+The daemon decides whether that launch is allowed using the resolved binding
+and authenticated caller. A saved default can require a manual account choice.
 
 ```sh
 agent-orch account status --host host-a --provider codex
@@ -91,14 +76,16 @@ example, the front desk can explicitly launch three agents on one permitted
 account and two on another. There is no ratio scheduler, fixed account priority,
 percentage reservation ledger or automatic quota/auth migration.
 
-## Pool ceilings and exact-seat exceptions
+## Pool restrictions, ceilings and exact-seat exceptions
 
 `account status` is the source for current pool controls and eligibility.
 `cap` is the revisioned runtime control or null. Deployment does not import old caps.
 
-The current authenticated primary assistant or an operator credential can replace
-a pool control through the existing account RPC. Use the verified pool ID and
-exact observed window key from status; an alias is not a write target.
+The current authenticated primary assistant or an operator credential can
+replace a pool control through the account RPC. Use the verified pool ID or
+`--account ALIAS`. The CLI resolves the provider and alias against account
+status and requires a single verified pool. For a ceiling, use the exact
+observed window key from status.
 
 ```sh
 agent-orch account pool-control-set --provider codex --pool-id VERIFIED_POOL \
@@ -107,15 +94,20 @@ agent-orch account pool-control-set --provider codex --pool-id VERIFIED_POOL \
   --authority-ref OPERATOR_RECEIPT
 ```
 
-`blocked=true` refuses without a meter. Otherwise a configured ceiling refuses
+`blocked=true` restricts a pool without a meter. Otherwise a configured ceiling refuses
 at equality, including 100%. A capped pool needs a fresh successful observation
 of its configured window with a future reset and reset identity; UNKNOWN is
 distinct from exhaustion. Uncapped pools gain no meter prerequisite. Controls
 persist across resets; a fresh below-cap observation restores eligibility.
-Selection and the serialized final launch admission both check the control,
-including scheduled and delayed launches. Already-admitted receipts replay
-without another cap decision. Health, identity, pin, cancellation and host holds
-remain independent checks.
+Selection and serialized final launch admission both check the control,
+including scheduled and delayed launches. A direct operator credential can
+start a chat on an ineligible account by explicitly naming it, or resume a
+chat on its retained account. An ineligible default is refused. A trusted
+handoff, restore or transfer of the current primary or advisor can keep its
+account when the daemon has a matching source generation and binding.
+Ordinary agent and scheduled launches remain subject to the pool control.
+Receipt-only replay starts no process. Health, identity, pin, cancellation and
+host holds remain independent checks.
 
 Every write includes an expected revision, stable operation ID, reason and
 authority reference. Repeat the identical operation after a lost reply. The
@@ -132,14 +124,18 @@ known refusal after reset. Inspect status and choose a new request ID for a
 later attempt. Already-pasted input keeps its existing uncertain/Enter-only
 recovery; it is never relabeled as untouched input.
 
-The current primary and configured advisor are exempt as both sender and
-recipient. Operator-credential input passes the cap without a manual flag.
-Role names, elevated stream tokens and former generations confer no exemption.
-Their child spawns still need ordinary eligibility. For one immediate spawn the
-primary/operator can supply `--pool-override-reason` and `--pool-authority-ref`;
-the receipt binds that exception to its payload, pool and control revision.
-It grants no continuing seat exception. A control revision change before final
-admission makes that one-spawn exception stale.
+The current primary and configured advisor are exempt as sender and recipient.
+Operator-credential input also passes. Agents receive a terminal next-step
+message and can ask the primary for an exact-seat exception when their work
+needs the chat. Their child spawns still need ordinary eligibility. For one
+immediate spawn the primary or operator can supply `--pool-override-reason`
+and `--pool-authority-ref`. That exception is bound to the payload, pool and
+control revision. A revision change before final admission makes it stale.
+
+When an ineligible launch uses the direct operator pass or one-spawn override,
+admission creates an enabled exact-seat override for that new generation.
+Existing chats acquire no override from a pool edit. The override is visible
+in status, applies from the first turn and ends with the seat generation.
 
 ```sh
 agent-orch account seat-override-set --stream host-a:worker \
@@ -162,10 +158,38 @@ in status. No process is killed, and lag or already-admitted work can overshoot:
 this is admission/input throttling, not a hard spending limit.
 
 Rollback to an older daemon requires the release owner to hold affected new
-admissions and settle pending starts first. Preserve pool/seat controls and
-receipts. Record explicitly that the old daemon no longer refuses cap-restricted
-input; postpone rollback if that behavior is unacceptable. Restore controls only
-through current revisioned mutations, preserving other owners' holds.
+admissions and settle pending starts first. Preserve pool and seat controls and
+their receipts. Roll back the paired daemon and renderer. Verify the previous
+daemon's behavior against the existing controls before clearing the window.
+
+## Close seats on an account
+
+The current primary assistant or an authenticated operator can preview or
+close the open seats bound to a provider pool across hosts.
+
+```sh
+agent-orch account close-seats --provider claude --account example \
+  --reason 'Retire work on this account' --keep host-a:review --dry-run
+```
+
+Each keep entry must be an open seat on that account. The command skips those
+seats and the bound primary and advisor. It closes targets leaf first, transfers
+surviving children to the front desk and returns one outcome per seat. Pending
+child spawns or failed target descendants keep the affected ancestors open. A
+failed row exits nonzero. Repeating the command after the failure settles closes
+remaining targets. The command leaves the pool control unchanged.
+
+A send to a seat closed by account control gets a terminal explanation with
+the account and reason, including when the host is unreachable. Open parents
+and transferred children receive the relevant notice. When someone else ran
+the close, the primary gets the command summary.
+
+The primary gets one alert for an exempt seat on a restricted pool per seat
+generation and control revision, and one at the measured ceiling per control
+revision and reset identity. Three distinct refused attempts from the same
+verified sender generation alert the primary for restricted or capped launches,
+messages to an ineligible seat, and messages to an account-closed seat. A replay
+counts once. Missing usage readings do not add to the refusal counters.
 
 ## Revalidate an identity-conflict flag
 
@@ -256,23 +280,6 @@ Missing entries in `cells` are not invented accounts. Configured but unenrolled
 entries appear as unconfigured. Defaults live in the daemon's transactional
 store, survive restart and carry a revision. Selection reads a complete
 account/default revision once before launch.
-
-The optional `launch_access` object maps each provider and account alias to a
-restriction across managed hosts. An absent entry preserves ordinary admission.
-Use `blocked` for either provider and `operator_new_chat` for Claude:
-
-```json
-{
-  "launch_access": {
-    "claude": {"personal": "operator_new_chat"},
-    "codex": {"paused": "blocked"}
-  }
-}
-```
-
-Stage the settings in the existing private policy and activate them with the
-supporting daemon before updating the renderer. Keep the policy and a supporting
-daemon paired during rollback. Older daemons ignore the restrictions.
 
 To manage only selected providers on a host, add an explicit provider scope:
 

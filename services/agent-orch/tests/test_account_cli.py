@@ -25,6 +25,46 @@ def test_fixed_pool_and_generation_override_fields_use_existing_account_rpc(monk
     assert seen[-1]['expected_generation']=='worker-one' and 'login_generation' not in seen[-1]
 
 
+@pytest.mark.parametrize("action", ["pool-control-set", "close-seats"])
+@pytest.mark.parametrize("pools", [("shared", "shared"), (), ("first", "second")])
+def test_pool_action_resolves_a_unique_verified_alias(monkeypatch, capsys, action, pools):
+    from agent_orch import config, stream_id, wsclient
+
+    monkeypatch.setattr(config, "load_config", object)
+    monkeypatch.setattr(stream_id, "discover_leader_stream_id_short", lambda _: "fixture:front-desk")
+    calls = []
+
+    async def rpc(config, payload, **kwargs):
+        calls.append(payload)
+        if payload["action"] == "status":
+            return {"type": "account.ok", "accounts": [
+                {"provider": "claude", "alias": "restricted", "pool_id": pool} for pool in pools
+            ] + [{"provider": "claude", "alias": "restricted", "pool_id": None}]}
+        return {"type": "account.ok", "failed": action == "close-seats"}
+
+    monkeypatch.setattr(wsclient, "account_once", rpc)
+    extra = (["--keep", "fixture:first", "--keep", "fixture:second", "--dry-run"] if action == "close-seats" else [
+        "--expected-revision", "0", "--operation-id", "fixture-operation", "--blocked", "true",
+        "--stop-pct", "none", "--window", "none", "--authority-ref", "fixture-order",
+    ])
+    args = cli.build_parser().parse_args([
+        "account", action, "--provider", "claude", "--account", "restricted", "--reason", "Fixture control", *extra,
+    ])
+    result = args.func(args)
+    assert calls[0]["action"] == "status" and calls[0]["account"] == "restricted"
+    if pools and len(set(pools)) == 1:
+        assert len(calls) == 2 and calls[1]["pool_id"] == "shared" and "account" not in calls[1]
+        if action == "close-seats":
+            assert calls[1]["keep"] == ["fixture:first", "fixture:second"] and calls[1]["dry_run"] is True
+            assert result == 1
+        else:
+            assert result == 0
+    else:
+        assert result == 1 and len(calls) == 1
+        expected = "account_pool_alias_ambiguous" if pools else "account_pool_unknown"
+        assert json.loads(capsys.readouterr().out)["error_code"] == expected
+
+
 @pytest.mark.parametrize('pct',['nan','inf','-1','101'])
 def test_pool_cli_rejects_nonfinite_and_out_of_range_before_transport(pct,monkeypatch):
     from agent_orch import config,stream_id,wsclient

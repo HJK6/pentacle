@@ -1,5 +1,7 @@
 'use strict';
 
+const { accountPoolLabel } = require('../spawn_catalog_loader');
+
 const ACCOUNT_PROVIDERS = new Set(['claude', 'codex']);
 const SPAWN_PROFILE = 'desktop_manual';
 const DEFAULT_FAILURE = 'Failed to start chat';
@@ -144,11 +146,12 @@ function createNewChatForm(options = {}) {
     return rows.flatMap((account) => {
       if (account?.host !== machineId || account?.provider !== provider
         || !account.active || !account.enabled || account.health !== 'healthy') return [];
-      if (account.launch_access && account.launch_access !== 'operator_new_chat') return [];
       const alias = String(account.alias || '');
-      const label = accountDisplayName(account, accountLabels, provider);
-      if (!alias || !label) return [];
-      return [{ id: alias, label }];
+      const name = accountDisplayName(account, accountLabels, provider);
+      if (!alias || !name) return [];
+      return [account.pool_ineligible
+        ? { id: alias, label: `${name} (${accountPoolLabel(account.pool_ineligible)})` }
+        : { id: alias, label: name }];
     });
   }
 
@@ -159,16 +162,16 @@ function createNewChatForm(options = {}) {
       : undefined;
   }
 
-  function launchAccess(alias, provider = state.provider, machineId = state.machine) {
+  function poolIneligible(alias, provider = state.provider, machineId = state.machine) {
     const rows = catalog.account_status?.accounts;
     return Array.isArray(rows) && alias
-      ? rows.find(row => row?.active && row.host === machineId && row.provider === provider && row.alias === alias)?.launch_access
+      ? rows.find(row => row?.active && row.host === machineId && row.provider === provider && row.alias === alias)?.pool_ineligible
       : undefined;
   }
 
   function defaultAccountAlias(provider = state.provider, machineId = state.machine) {
     const alias = savedDefaultAlias(provider, machineId);
-    return alias && !launchAccess(alias, provider, machineId) && accountsFor(provider, machineId).some(account => account.id === alias)
+    return alias && !poolIneligible(alias, provider, machineId) && accountsFor(provider, machineId).some(account => account.id === alias)
       ? String(alias) : null;
   }
 
@@ -191,7 +194,7 @@ function createNewChatForm(options = {}) {
       && !!state.machine
       && modelIds().includes(state.model)
       && effortsFor().includes(state.effort)
-      && (state.account || !launchAccess(savedDefaultAlias()))
+      && (state.account || !poolIneligible(savedDefaultAlias()))
       && (!state.account || accountsFor().some(account => account.id === state.account))
       && machines.some(machine => machine.id === state.machine);
   }
@@ -264,6 +267,7 @@ function createNewChatForm(options = {}) {
       state.machine = selected;
       const nextAccounts = accountsFor(state.provider, selected);
       state.account = previousAccount && previousAccount !== previousDefault
+        && !poolIneligible(previousAccount, state.provider, selected)
         && nextAccounts.some(account => account.id === previousAccount)
         ? previousAccount
         : defaultAccountAlias(state.provider, selected);
@@ -290,7 +294,7 @@ function createNewChatForm(options = {}) {
         ? 'profile_default'
         : 'explicit_override',
     };
-    if (state.account && (state.account !== savedDefaultAlias() || launchAccess(state.account))) {
+    if (state.account && (state.account !== savedDefaultAlias() || poolIneligible(state.account))) {
       request.account = state.account;
     }
     return request;
@@ -361,7 +365,7 @@ function createNewChatForm(options = {}) {
   async function start() {
     if (state.phase === 'waiting' || state.phase === 'started' || !canStart()) return getState();
     const request = spawnRequest();
-    const spawn = launchAccess(state.account) === 'operator_new_chat' ? options.spawnManual : options.spawn;
+    const { spawn } = options;
     state.phase = 'waiting';
     state.error = '';
     state.session = null;

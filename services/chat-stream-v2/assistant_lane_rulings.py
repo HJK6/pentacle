@@ -1995,6 +1995,12 @@ class AssistantLaneRulings:
         return True
 
     async def _mark(self, rid: str, state: str, outcome: dict[str, Any]) -> None:
+        code = outcome.get("error_code")
+        if state == "release_blocked" and code in {
+            "account_pool_blocked", "account_pool_cap_reached", "account_pool_meter_unavailable",
+        }:
+            outcome = {**outcome, "error": code, "error_detail": outcome.get("error")}
+
         def op(conn: sqlite3.Connection) -> None:
             with conn:
                 conn.execute(

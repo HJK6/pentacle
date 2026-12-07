@@ -234,8 +234,8 @@ def test_primary_does_not_implicitly_override_children_and_one_spawn_override_is
             with pytest.raises(AccountError,match='override_stale'): await runtime.admit_launch(row,message=message)
             await seed(runtime)
             await runtime.admit_launch(row,message=message)
-            with pytest.raises(AccountError,match='pool_at_cap'):
-                async with runtime.input_guard(row,message={'_auth_context':PEER}): pass
+            async with runtime.input_guard(row, message={'_auth_context': PEER}):
+                pass
             with pytest.raises(AccountError,match='account_control_unauthorized'):
                 await runtime.choose_launch(**args,message=dict(message,_auth_context=PEER))
         finally: store.stop()

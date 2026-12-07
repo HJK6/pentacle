@@ -8,7 +8,9 @@ const root = path.resolve(__dirname, '..');
 function harness(client, config = {}) {
   const collector = createCollector();
   createCcHandlers({ CONFIG: config, chatStreamClient: client, harness: true }).register(collector);
-  return (name, ...args) => collector.table[name].handler({ sender: { id: 1 } }, ...args);
+  const invoke = (name, ...args) => collector.table[name].handler({ sender: { id: 1 } }, ...args);
+  invoke.has = name => Object.hasOwn(collector.table, name);
+  return invoke;
 }
 test('real shared handler returns the renderer catalog and preserves spawn host and tuple', async () => {
   const calls = [];
@@ -52,7 +54,7 @@ test('account inventory authorization failures remain visible to the picker', as
   assert.equal(result.code, 'account_control_unauthorized');
   assert.equal(result.error, 'account_control_unauthorized');
 });
-test('manual New Chat IPC keeps provenance separate from ordinary spawn', async () => {
+test('New Chat IPC carries the explicit account on the ordinary spawn verb', async () => {
   const streamClient = require('../main/chat_stream_client');
   const requests = [];
   const client = {
@@ -65,11 +67,9 @@ test('manual New Chat IPC keeps provenance separate from ordinary spawn', async 
     model: 'claude-fixture', effort: 'high', spawnProfile: 'desktop_manual',
     catalogVersion: 'fixture', resolutionSource: 'explicit_override',
   };
-  assert.equal((await invoke('chat-stream:spawn', { ...request, manual: true })).ok, true);
-  assert.equal((await invoke('chat-stream:spawn-manual', request)).ok, true);
-  assert.deepEqual(requests.map(payload => [payload.type, payload.account]), [
-    ['spawn', 'restricted'], ['spawn.manual', 'restricted'],
-  ]);
+  assert.equal((await invoke('chat-stream:spawn', request)).ok, true);
+  assert.equal(invoke.has('chat-stream:spawn-manual'), false);
+  assert.deepEqual(requests.map(payload => [payload.type, payload.account]), [['spawn', 'restricted']]);
 });
 
 test('signed operator RPC inventory reaches the real account picker', async () => {
