@@ -1643,7 +1643,8 @@ def _construct_public_provider_event(internal, presented, exposure):
         if has_receipt:
             public.update({key: value for key, value in presented.items()
                            if key in _PUBLIC_RECEIPT_SNAPSHOT and _safe_provider_scalar(value, private_spans)})
-        if meta and (has_receipt or normalize_send_meta(presented.get("meta")) == meta):
+        # Retained occurrences recover approved voice fields from the scoped physical preparation.
+        if meta:
             public["meta"] = meta
         digest = internal.get("provider_text_digest")
         if isinstance(digest, str) and any(provider_text_digest(wire) == digest for wire in wires):

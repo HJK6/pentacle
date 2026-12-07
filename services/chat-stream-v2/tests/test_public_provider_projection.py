@@ -757,3 +757,83 @@ def test_incomplete_materialization_lookup_omits_mixed_tool_payload(ledger, monk
         assert len(ledger.tmux.pastes) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("media", ["voice", "combined"])
+@pytest.mark.parametrize("placement", ["H", "A", "S"])
+def test_admitted_voice_metadata_survives_reread(ledger, media, placement):
+    from send_metadata import normalize_send_meta
+
+    async def run():
+        _, send, wire, _ = await prepare_send(ledger, media)
+        inputs, kinds = normalized_events("G1", wire, uid="voice-metadata-parity")
+        assert kinds == ["USER"]
+        event, = inputs
+        fragments = _private_fragments(media, wire, ledger)
+        frames = []
+
+        async def publish(frame):
+            if frame["type"] == "chat.event":
+                frames.append(json.loads(json.dumps(frame))["event"])
+
+        async def append(original):
+            return await append_ingested_event(ledger.store, publish, original, recent_limit=100)
+
+        async def observe(seq, broadcast):
+            point = await ledger.store.fetch_projected_session_event(STREAM, seq)
+            tail = await ledger.store.fetch_session_event_tail(STREAM, limit=100)
+            views = {"broadcast": broadcast, "point": point, "tail": tail[-1]}
+            for view in views.values():
+                assert (view["daemon_seq"], view["kind"], view["text"]) == (seq, "USER", CAPTION)
+                assert view.get("attachments", []) == ([VALID] if media == "combined" else [])
+                _assert_safe_event(view, fragments)
+            return {route: (view.get("meta") or {}).get("voice") for route, view in views.items()}
+
+        original_id = await append(event)
+        first, = frames
+        admitted = normalize_send_meta(FIXTURE)["voice"]
+        assert first["meta"]["voice"] == admitted
+        expected = {route: admitted for route in ("broadcast", "point", "tail")}
+        assert await observe(original_id, first) == expected
+        stored = await ledger.row(original_id)
+        before = await ledger.store.get_send_receipt(STREAM, REQUEST)
+        assert (before["receipt_id"], before["attempts"], before["submission_confirmed"]) == (
+            send["receipt_id"], 1, True,
+        )
+
+        if placement != "H":
+            rows = await ledger.archive(original_id, prune=placement == "A")
+            assert rows == [stored]
+        ledger.reopen()
+        after_reopen = await ledger.store.get_send_receipt(STREAM, REQUEST)
+        assert after_reopen == before
+
+        if placement == "H":
+            assert await ledger.row(original_id) == stored
+            assert await append(event) is None and frames == [first]
+            assert await observe(original_id, first) == expected
+        else:
+            if placement == "S":
+                assert await observe(original_id, first) == expected
+                neighbor, = normalize_claude_jsonl_records([
+                    _claude([_tool("voice-metadata-neighbor", TOOL_TEXT)], "voice-metadata-neighbor")
+                ], host=HOST, session_name=NAME)
+                neighbor_id = await append(neighbor)
+
+                def prune_original(conn):
+                    with conn:
+                        conn.execute("DELETE FROM session_event_tail WHERE event_id=?", (original_id,))
+
+                await ledger.store.submit(prune_original)
+                assert (await ledger.store.fetch_projected_session_event(STREAM, neighbor_id))["text"] == TOOL_TEXT
+            else:
+                assert not await ledger.store.fetch_session_event_tail(STREAM, limit=100)
+            assert await ledger.store.fetch_projected_session_event(STREAM, original_id) is None
+            reread_id = await append(event)
+            assert reread_id > original_id
+            assert await observe(reread_id, frames[-1]) == expected
+
+        assert await ledger.store.get_send_receipt(STREAM, REQUEST) == before
+        assert len(ledger.tmux.pastes) == 1
+
+    asyncio.run(run())
