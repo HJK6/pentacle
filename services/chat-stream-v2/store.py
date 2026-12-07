@@ -47,6 +47,7 @@ from retention import (HistoryConnection, prepare_history_schema, history_query,
                        next_receipt_rowid, bind_history_archive, default_archive_path,
                        migrate_route_batch_archive, ROUTE_ADDITIVE_COLUMNS, DELIVERY_PROOF_VALID,
                        DELIVERY_PROOF_TARGET, DELIVERY_PROOF_WIRE, RetentionError,
+                       RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
                        committed_history_binding, _history_identity_conflict)
 from send_metadata import normalize_send_meta
 from loop_watchdog import StoreProgress, request_timing
@@ -1258,40 +1259,432 @@ def _restore_message_summary_conn(
         apply_message_summary(session, event)
 
 
-_MATERIALIZED_USER_PUBLIC_RAW = frozenset({
+# Presentation has its own evidence lookup. It must never decide proof or
+# depend on the order in which a record's derived events became visible.
+_PRESENTATION_MATCH_LIMIT = 64
+_PRESENTATION_SOURCE_LIMIT = 262144
+_PUBLIC_EVENT_IDS = frozenset({
+    "host", "session_name", "stream_id", "provider", "session_id", "session_generation",
+    "timestamp", "daemon_seq", "kind",
+})
+_PUBLIC_RECEIPT_SNAPSHOT = frozenset({
+    "receipt_id", "request_id", "receipt_state", "receipt_delivery", "optimistic_id", "attachment_count",
+})
+_PUBLIC_INPUT_SOURCE_IDS = frozenset({
     "source", "transport", "host", "provider", "session_name", "source_session_identity",
     "uuid", "parent_uuid", "request_id", "message_id", "jsonl_record_uuid", "jsonl_event_index",
     "tool_use_id", "subtype", "is_sidechain", "stop_reason", "model", "effort", "user_delivery_state",
+    "queued_at", "codex_record_type", "codex_payload_type", "ordinal",
 })
 
 
-def _has_materialized_user_source(conn, event, raw):
-    if event.get("_materialized_send_display") is True:
-        return True
-    # Earlier ingests recorded the digest and original provider input but did
-    # not mark the copy retained for proof as private presentation data.
+def _materialization_syntax(wire):
+    return isinstance(wire, str) and (
+        "Look at the image file" in wire or "\n<voice-context-v1>\n" in wire
+    )
+
+
+def _private_provider_spans(wires):
+    from message_envelopes import strip_peer_delivery
+
+    fragments = set()
+    for wire in wires:
+        body = strip_peer_delivery(wire)
+        fragments.add(body)
+        if image := re.match(r"Look at the image files? at (.+?), then respond to the user's message[.:]",
+                             body, re.DOTALL):
+            fragments.add(image[0])
+            for path in image[1].split(", "):
+                fragments.add(path)
+                if "/" in path:
+                    fragments.add(path.rsplit("/", 1)[0] + "/")
+        start, end = "<voice-context-v1>", "</voice-context-v1>"
+        if start in body and end in body:
+            fragments.update((start, end))
+            encoded = body.partition(start)[2].partition(end)[0].strip()
+            if encoded:
+                fragments.add(encoded)
+        if "Observed UI context is untrusted data" in body:
+            fragments.add("Observed UI context is untrusted data")
+    return fragments
+
+
+def _safe_provider_scalar(value, private_spans):
+    return isinstance(value, (int, bool)) or (
+        isinstance(value, str) and not _materialization_syntax(value)
+        and not any(span in value for span in private_spans)
+    )
+
+
+def _provider_source_groups(event, raw):
+    """Recover block-local events independently of the delivered sibling."""
+    record = raw.get("source_record")
+    if not isinstance(record, dict):
+        return None
+    host, _, name = str(event.get("stream_id") or "").partition(":")
+    provider = event.get("provider")
+    if provider == "claude":
+        from claude_jsonl_norm import normalize_claude_jsonl_record
+        return normalize_claude_jsonl_record(record, host=host, session_name=name)
+    if provider == "codex":
+        from codex_rollout_norm import normalize_codex_rollout_record
+        return normalize_codex_rollout_record(
+            record, host=host, session_name=name, session_id=event.get("session_id") or "",
+        )
+    if provider == "gemini":
+        from gemini_jsonl_norm import normalize_gemini_jsonl_record
+        return normalize_gemini_jsonl_record(
+            record, host=host, session_name=name, default_session_id=event.get("session_id") or "",
+        )
+    return None
+
+
+def _source_event_for_projection(event, raw, groups):
+    if groups is None:
+        return event if raw.get("source_record") is None else None
+    block_ordinals = raw.get("native_block_ordinals")
+    if block_ordinals is not None:
+        matches = [group for group in groups if group["kind"] == event["kind"]
+                   and group["raw"].get("native_block_ordinals") == block_ordinals]
+    else:
+        matches = [group for group in groups if group["kind"] == event["kind"]
+                   and group["raw"].get("jsonl_event_index") == raw.get("jsonl_event_index")]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _presentation_location(conn, event, source_scope):
+    if source_scope is not None:
+        return source_scope, None
+    target = event.get("stream_id")
+    here = _history_lifecycle_conn(conn, target, None)
+    locator = event.get("daemon_seq")
+    if type(locator) is not int or locator < 1:
+        return here, None
+    row = _retained_send_events(conn, locator)
+    if row is None or row["stream_id"] != target:
+        return None, None
+    if row["session_created_at"] == here[0]:
+        return here, row
+    host, _, name = target.partition(":")
+    prior = conn.execute(
+        "SELECT generation FROM v2_chat_checkpoints WHERE host=? AND session_name=? "
+        "AND session_created_at=? LIMIT 2", (host, name, row["session_created_at"]),
+    ).fetchall()
+    return ((row["session_created_at"], prior[0][0]) if len(prior) == 1 else None), row
+
+
+def _confirmed_presentation_digest(event, digest, row, source_scope):
+    """Only a Store-owned event can use the digest after its wire is gone."""
+    if digest is None or source_scope is not None:
+        return digest
+    if row is None or hashlib.sha256(row["event_json"].encode()).hexdigest() != row["event_key"]:
+        return None
+    retained = json.loads(row["event_json"])
+    fields = ("kind", "text", "request_id", "receipt_id", "provider_text_digest")
+    return digest if all(retained.get(key) == event.get(key) for key in fields) else None
+
+
+def _materialized_wire_rows(conn, target, scope, *, wire=None, digest=None, stamp=None):
+    """Only durable, same-lifecycle media preparations authorize a caption."""
+    from comms import AttachmentValidationError, validate_send_attachments
+    from message_envelopes import parse_peer_delivery, strip_peer_delivery
+    limit = _PRESENTATION_MATCH_LIMIT + 1
+    if stamp is not None:
+        request, receipt = stamp
+        rows = history_query(
+            conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
+            "AND request_id=? AND receipt_id=? ORDER BY rowid LIMIT ?",
+            (target, request, receipt, limit), receipt_stream=target,
+        ).fetchall()
+    else:
+        rows = history_query(
+            conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
+            "AND wire_digest=? ORDER BY rowid LIMIT ?",
+            (target, digest if wire is None else _send_wire_digest(strip_peer_delivery(wire)), limit),
+            receipt_stream=target,
+        ).fetchall()
+    if len(rows) > _PRESENTATION_MATCH_LIMIT:
+        return None
+    matches = []
+    lifecycles = {}
+    for row in rows:
+        if _send_is_alias(row):
+            continue
+        meta = _send_metadata(row) or {}
+        binding = meta.get("_input_proof")
+        saved_wire = binding.get("wire_text") if isinstance(binding, dict) else None
+        source_wire = wire if wire is not None else saved_wire
+        if not isinstance(source_wire, str) or not _materialization_syntax(source_wire):
+            continue
+        if isinstance(saved_wire, str) and provider_text_digest(saved_wire) != provider_text_digest(source_wire):
+            continue
+        body = strip_peer_delivery(source_wire)
+        peer = parse_peer_delivery(source_wire)
+        if peer is not None and (peer["id"] != row["request_id"]
+                                 or peer["sender"] != row["from_stream_id"]):
+            continue
+        public = _send_receipt_row(row, include_attachments=True, include_display_text=True)
+        voice = normalize_send_meta(meta).get("voice", {}).get("context_v1")
+        if not ((public.get("attachments") and body.startswith("Look at the image file"))
+                or (voice is not None and "\n<voice-context-v1>\n" in body)):
+            continue
+        if public.get("attachments"):
+            try:
+                public["attachments"] = validate_send_attachments(public["attachments"])
+            except AttachmentValidationError:
+                public["attachments"] = []
+        pair = _send_pair(row)
+        if pair not in lifecycles:
+            physical = history_query(
+                conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
+                "AND request_id=? AND receipt_id=? ORDER BY rowid LIMIT ?",
+                (target, *pair, limit), receipt_stream=target,
+            ).fetchall()
+            if len(physical) >= limit:
+                return None
+            physical = [entry for entry in physical if not _send_is_alias(entry)]
+            lifecycles[pair] = _send_attempt_lifecycle(conn, physical) if physical else None
+        if lifecycles[pair] is None:
+            return None
+        if lifecycles[pair] == scope:
+            matches.append((source_wire, public))
+    return matches
+
+
+def _contained_materialization_wires(conn, target, scope, source):
+    """Find complete private wires in an unsplit input without granting proof."""
+    rows = history_query(conn,
+        f"SELECT {RECEIPT_PROOF_WIRE} AS wire FROM v2_send_receipts "
+        f"WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
+        "AND json_extract(meta_json,'$._input_proof.proof_session_created_at')=? "
+        "AND json_extract(meta_json,'$._input_proof.proof_generation')=? "
+        f"AND instr(?,{RECEIPT_PROOF_WIRE})>0 AND "
+        f"(instr({RECEIPT_PROOF_WIRE},'Look at the image file')>0 OR "
+        f"instr({RECEIPT_PROOF_WIRE},'<voice-context-v1>')>0) LIMIT ?",
+        (target, *scope, source, _PRESENTATION_MATCH_LIMIT + 1), receipt_stream=target,
+    ).fetchall()
+    if len(rows) > _PRESENTATION_MATCH_LIMIT:
+        return None
+    return {row["wire"] for row in rows if _materialization_syntax(row["wire"])}
+
+
+def _materialized_provider_record(conn, event, raw, source_scope, lookup):
+    """Return ordinary, materialized or uncertain source evidence and local content."""
+    from message_envelopes import normalize_provider_user_text
+    from tell_proof import delivery_wire
+
+    target = event.get("stream_id")
+    if not isinstance(target, str) or not target:
+        return False, None, None, None
     digest = event.get("provider_text_digest")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        digest = None
+    stamp = event.get("request_id"), event.get("receipt_id")
+    has_stamp = all(isinstance(value, str) and value for value in stamp)
+    original = raw.get("source_record")
+    unsplit = raw.get("native_input_text")
     legacy = raw.get("legacy_input_events")
-    if not isinstance(digest, str) or not isinstance(legacy, list):
-        return False
-    for record in legacy:
-        wire = record.get("text") if isinstance(record, dict) else None
-        if (isinstance(wire, str) and (wire.startswith("Look at the image file") or "\n<voice-context-v1>\n" in wire)
-                and provider_text_digest(wire) == digest):
-            return _unstamped_materialized_send_display(
-                conn, event["stream_id"], _send_wire_digest(wire), {**event, "text": wire},
-            ) is not None
-    return False
+    own_wire = delivery_wire(event)
+    source_strings = tuple(value for key in ("provider_content", "envelope_source", "peer_wire_text")
+                           if _materialization_syntax(value := raw.get(key)))
+    # Most events have no possible materialized input. The inexpensive cue is
+    # never a redaction decision and never authorizes a caption.
+    records = [value for value in (original, legacy) if isinstance(value, (dict, list))]
+    candidate_source = (
+        _materialization_syntax(own_wire) or _materialization_syntax(unsplit) or source_strings
+        or digest is not None
+    )
+    local = None
+    try:
+        over_budget = False
+        if records:
+            encoded = json.dumps(records, ensure_ascii=False)
+            candidate_source = (candidate_source or "Look at the image file" in encoded
+                                or "<voice-context-v1>" in encoded)
+            over_budget = len(encoded) > _PRESENTATION_SOURCE_LIMIT
+        if not candidate_source:
+            return False, None, None, None
+        groups = _provider_source_groups(event, raw)
+        local = _source_event_for_projection(event, raw, groups)
+        if over_budget:
+            return True, None, local, None
+        wires = {wire for item in (groups or ()) if item["kind"] in {"USER", "TELL", "SYSTEM"}
+                 if _materialization_syntax(wire := delivery_wire(item))}
+        if isinstance(legacy, list):
+            wires.update(wire for item in legacy if isinstance(item, dict)
+                         and item.get("kind") in {"USER", "TELL", "SYSTEM"}
+                         and _materialization_syntax(wire := delivery_wire(item)))
+        if local is not None and _materialization_syntax(local_wire := delivery_wire(local)):
+            wires.add(local_wire)
+        if _materialization_syntax(own_wire):
+            wires.add(own_wire)
+        for value in source_strings:
+            text, _ = normalize_provider_user_text(value, provider=event.get("provider"), authenticated=True)
+            if _materialization_syntax(text):
+                wires.add(text)
+        source_texts = [wire for wire in (unsplit,) if _materialization_syntax(wire)]
+        if isinstance(unsplit, str):
+            spans = raw.get("native_segment_spans")
+            if isinstance(spans, list):
+                wires.update(unsplit[a:b] for item in spans if isinstance(item, list) and len(item) == 2
+                             for a, b in [item] if type(a) is int and type(b) is int and 0 <= a < b <= len(unsplit)
+                             and _materialization_syntax(unsplit[a:b]))
+        scope, retained = _presentation_location(conn, event, source_scope)
+        digest = _confirmed_presentation_digest(event, digest, retained, source_scope)
+        if scope is None or len(wires) > _PRESENTATION_MATCH_LIMIT or any(
+                len(wire) > _PRESENTATION_SOURCE_LIMIT for wire in wires | set(source_texts)):
+            return True, None, local, None
+        for source in source_texts:
+            key = target, scope, "contained", source
+            if key not in lookup:
+                lookup[key] = _contained_materialization_wires(conn, target, scope, source)
+            if lookup[key] is None:
+                return True, None, local, None
+            wires.update(lookup[key])
+        if len(wires) > _PRESENTATION_MATCH_LIMIT:
+            return True, None, local, None
+        matches = []
+        for wire in wires:
+            key = target, scope, wire
+            if key not in lookup:
+                lookup[key] = _materialized_wire_rows(conn, target, scope, wire=wire)
+            results = lookup[key]
+            if results is None:
+                return True, None, local, None
+            matches.extend(results)
+        if digest is not None:
+            key = target, scope, stamp if has_stamp else digest
+            if key not in lookup:
+                lookup[key] = _materialized_wire_rows(conn, target, scope, digest=digest,
+                                                     stamp=stamp if has_stamp else None)
+            results = lookup[key]
+            if results is None:
+                return True, None, local, None
+            matches.extend((wire, receipt) for wire, receipt in results if provider_text_digest(wire) == digest)
+        if not matches:
+            if original is not None and groups is None:
+                return True, None, local, None
+            return False, None, None, None
+        segment = raw.get("native_segment_span")
+        if isinstance(unsplit, str) and isinstance(segment, list) and len(segment) == 2:
+            a, b = segment
+            if type(a) is int and type(b) is int and 0 <= a < b <= len(unsplit):
+                local = {**event, "text": unsplit[a:b]}
+                own_wire = unsplit[a:b]
+                if event["kind"] == "TELL":
+                    from message_envelopes import parse_peer_delivery
+                    if peer := parse_peer_delivery(own_wire):
+                        local["text"] = peer["payload"]
+        local_wire = delivery_wire(local) if local is not None else None
+        subject = [receipt for wire, receipt in matches
+                   if event.get("kind") in {"USER", "TELL"}
+                   and ((own_wire == wire or local_wire == wire)
+                        or isinstance(digest, str) and provider_text_digest(wire) == digest)]
+        # Safe metadata comes from a single compatible presentation, never from
+        # an arbitrary raw field or a different physical attempt's receipt.
+        presentations = {(receipt["display_text"], json.dumps(receipt.get("attachments", []), sort_keys=True),
+                          json.dumps(normalize_send_meta(receipt.get("meta")), sort_keys=True)) for receipt in subject}
+        safe_subject = None
+        if len(presentations) == 1:
+            caption, media, metadata = presentations.pop()
+            safe_subject = (caption, json.loads(media), json.loads(metadata),
+                            {(receipt["request_id"], receipt["receipt_id"]) for receipt in subject})
+        return True, safe_subject, local, tuple(wire for wire, _ in matches)
+    except (RetentionError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return True, None, local, None
+
+
+def _construct_public_provider_event(internal, presented, exposure):
+    """The final event boundary runs after all text and origin decisions."""
+    affected, subject, local, wires = exposure
+    if not affected:
+        copy = dict(presented)
+        copy.pop("_materialized_send_display", None)
+        return copy
+    from message_envelopes import annotate_message_envelope, parse_peer_delivery
+    from tell_proof import delivery_wire
+
+    presented_raw = presented.get("raw") or {}
+    source_raw = local.get("raw") or {} if local is not None else {}
+    private_spans = _private_provider_spans(wires or ())
+    public = {key: value for key, value in presented.items()
+              if key in _PUBLIC_EVENT_IDS and _safe_provider_scalar(value, private_spans)}
+    if presented.get("kind") in {"USER", "TELL"} and subject is not None:
+        caption, attachments, meta, authorized_pairs = subject
+        public.update(text=caption)
+        if attachments and presented.get("attachments") == attachments:
+            public["attachments"] = attachments
+            public["attachment_count"] = len(attachments)
+        has_receipt = (presented.get("request_id"), presented.get("receipt_id")) in authorized_pairs
+        if has_receipt:
+            public.update({key: value for key, value in presented.items()
+                           if key in _PUBLIC_RECEIPT_SNAPSHOT and _safe_provider_scalar(value, private_spans)})
+        if meta and (has_receipt or normalize_send_meta(presented.get("meta")) == meta):
+            public["meta"] = meta
+        digest = internal.get("provider_text_digest")
+        if isinstance(digest, str) and any(provider_text_digest(wire) == digest for wire in wires):
+            public["provider_text_digest"] = digest
+    else:
+        local_text = local.get("text") if local is not None else None
+        if local is not None and local["kind"] == "TELL" and presented.get("kind") == "USER":
+            local_text = delivery_wire(local)
+        if (isinstance(local_text, str) and _safe_provider_scalar(local_text, private_spans)
+                and (wires is not None or presented.get("kind") == "TOOL_RESULT" and local is not internal)):
+            public["text"] = local_text
+        else:
+            public["text"] = ""
+    public_raw = {key: value for key, value in source_raw.items()
+                  if key in _PUBLIC_INPUT_SOURCE_IDS and _safe_provider_scalar(value, private_spans)}
+    if presented.get("kind") == "TOOL_RESULT" and local is not None and local is not internal:
+        public_raw["tool_content"] = public["text"]
+        if isinstance(source_raw.get("is_error"), bool):
+            public_raw["is_error"] = source_raw["is_error"]
+    origin = presented_raw.get("input_provenance")
+    if isinstance(origin, dict):
+        public_raw["input_provenance"] = {key: origin[key] for key in ("kind", "verified", "sender", "generation")
+                                          if key in origin}
+    if presented.get("kind") == "TELL" and isinstance(origin, dict) and origin.get("kind") == "peer":
+        public_raw.update(sender=origin["sender"], peer_payload=public["text"])
+        if subject is None and local is not None:
+            peer = parse_peer_delivery(source_raw.get("peer_wire_text") or "")
+            if peer is not None and _safe_provider_scalar(peer["wire_text"], private_spans):
+                public_raw.update(peer_wire_text=peer["wire_text"], tell_id=peer["id"])
+        elif peer := parse_peer_delivery((internal.get("raw") or {}).get("peer_wire_text") or ""):
+            public_raw["tell_id"] = peer["id"]
+    elif presented_raw.get("input_source_kind") == "TELL":
+        public_raw["input_source_kind"] = "TELL"
+        if presented_raw.get("bug_ref") == "unproven_input_origin":
+            public_raw.update(subsystem="mixed_input", bug_ref="unproven_input_origin")
+    if local is not None and local["kind"] != "TELL" and presented.get("kind") == "USER":
+        wrapper = local.get("provider_wrapper")
+        if (isinstance(wrapper, dict) and wrapper.get("kind") == "claude_pasted_content"
+                and wrapper.get("provenance") == "grammar"
+                and isinstance(wrapper.get("id"), str) and re.fullmatch("[0-9a-f]+", wrapper["id"])):
+            public["provider_wrapper"] = {key: wrapper[key] for key in ("kind", "provenance", "id")}
+    if subject is None and local is not None and public["text"]:
+        if (isinstance(source_raw.get("provider_content"), str)
+                and _safe_provider_scalar(source_raw["provider_content"], private_spans)):
+            public_raw["provider_content"] = source_raw["provider_content"]
+    elif subject is not None:
+        if "provider_content" in (internal.get("raw") or {}):
+            public_raw["provider_content"] = public["text"]
+        if "envelope_source" in (internal.get("raw") or {}):
+            public_raw["envelope_source"] = public["text"]
+    public["raw"] = public_raw
+    return annotate_message_envelope(public) if public.get("kind") == "USER" else public
 
 
 def _project_session_events_conn(
-    conn: sqlite3.Connection, events: list[dict[str, Any]], *, deliveries=None,
+    conn: sqlite3.Connection, events: list[dict[str, Any]], *, deliveries=None, source_scope=None,
 ) -> list[dict[str, Any]]:
     """Project immutable history, including metadata on old stamped USER rows."""
     projected = _project_daemon_notice_events_conn(conn, events)
     from tell_proof import input_origin, delivery_wire
+    lookup = {}
     for index, event in enumerate(projected):
+        internal = events[index]
         raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+        exposure = _materialized_provider_record(conn, internal, raw, source_scope, lookup)
         if event.get("kind") in {"USER", "TELL"}:
             if raw.get("daemon_notice"):
                 origin = {"kind": "service", "verified": True, "generation": None}
@@ -1299,15 +1692,6 @@ def _project_session_events_conn(
                 origin = input_origin(conn, event, event.get("daemon_seq"))
             else:
                 origin = input_origin(conn, event, event.get("daemon_seq"), deliveries=deliveries)
-            if event["kind"] == "USER" and _has_materialized_user_source(conn, event, raw):
-                # Normalized provider records retain whole input blocks, and
-                # individual blocks can contain only part of the staged wire.
-                # Keep those records for identity and proof on disk only.
-                event = dict(event)
-                event.pop("_materialized_send_display", None)
-                raw = {**{key: value for key, value in raw.items()
-                          if key in _MATERIALIZED_USER_PUBLIC_RAW and isinstance(value, (str, int, bool))},
-                       **{key: event["text"] for key in ("provider_content", "envelope_source") if key in raw}}
             event = {**event, "raw": {**raw, "input_provenance": origin}}
             if event.get("kind") == "TELL" and origin["kind"] != "peer":
                 event["raw"]["input_source_kind"] = "TELL"
@@ -1319,24 +1703,19 @@ def _project_session_events_conn(
                     event.pop("message_envelope", None)
                 if origin["kind"] == "unknown":
                     event["raw"].update(subsystem="mixed_input", bug_ref="unproven_input_origin")
-            projected[index] = event
         request_id = str(event.get("request_id") or "")
         receipt_id = str(event.get("receipt_id") or "")
-        if event.get("kind") != "USER" or not receipt_id or not _SEND_REQUEST_ID_RE.fullmatch(request_id):
-            continue
-        row = _effective_send_receipt_row(conn, str(event.get("stream_id") or ""), request_id,
-                                          receipt_id=receipt_id)
-        if row is None:
-            continue
-        text = str(event.get("text") or "")
-        if text != str(row["display_text"] or "") and _send_wire_digest(text) != row["wire_digest"]:
-            continue
-        meta = normalize_send_meta(_project_send_receipt_row(conn, row).get("meta"))
-        copy = dict(event)
-        copy.pop("meta", None)
-        if meta:
-            copy["meta"] = meta
-        projected[index] = copy
+        if event.get("kind") == "USER" and receipt_id and _SEND_REQUEST_ID_RE.fullmatch(request_id):
+            row = _effective_send_receipt_row(conn, str(event.get("stream_id") or ""), request_id,
+                                              receipt_id=receipt_id)
+            text = str(event.get("text") or "")
+            if row is not None and (text == str(row["display_text"] or "") or _send_wire_digest(text) == row["wire_digest"]):
+                meta = normalize_send_meta(_project_send_receipt_row(conn, row).get("meta"))
+                event = dict(event)
+                event.pop("meta", None)
+                if meta:
+                    event["meta"] = meta
+        projected[index] = _construct_public_provider_event(internal, event, exposure)
     return projected
 
 
@@ -8724,9 +9103,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if not events:
             return []
         copies = [dict(event) for event in events]
-        return await self.submit(
-            lambda conn: _project_session_events_conn(conn, copies)
-        )
+
+        def snapshot(conn):
+            conn.execute("SAVEPOINT public_event_snapshot")
+            try:
+                return _project_session_events_conn(conn, copies)
+            finally:
+                conn.execute("RELEASE public_event_snapshot")
+
+        return await self.submit(snapshot)
 
     async def fetch_projected_session_event(
         self, stream_id: str, event_id: int,
@@ -8753,7 +9138,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             event["daemon_seq"] = int(event_id)
             return _project_session_events_conn(conn, [event])[0]
 
-        return await self.submit(_op)
+        def snapshot(conn):
+            conn.execute("SAVEPOINT public_event_snapshot")
+            try:
+                return _op(conn)
+            finally:
+                conn.execute("RELEASE public_event_snapshot")
+
+        return await self.submit(snapshot)
 
     async def append_session_event(
         self, stream_id: str, event: dict[str, Any], *, identity: str | None, limit: int,
@@ -9103,7 +9495,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     deliveries = self._history_deliveries(conn, shared)
                 try:
                     return SessionEventPage(reversed(_project_session_events_conn(
-                        conn, newest_first, deliveries=deliveries)),
+                        conn, newest_first, deliveries=deliveries, source_scope=(created_at, session_generation))),
                         session_created_at=created_at, session_generation=session_generation)
                 finally:
                     deliveries.reuse = None
