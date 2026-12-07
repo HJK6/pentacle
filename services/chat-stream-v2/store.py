@@ -744,13 +744,13 @@ def _witnessed_alias_recovery(conn, history, scope, identity):
     return True
 
 
-def _eligible_send_receipt_rows(conn, rows):
+def _eligible_send_receipt_rows(conn, rows, *, validate_landing=True):
     """Ignore unsupported alias snapshots and obsolete pre-input bindings."""
     attempts = {}
     failures = {}
     for row in rows:
         if not _send_is_alias(row):
-            if _retained_send_landing_is_valid(conn, row):
+            if not validate_landing or _retained_send_landing_is_valid(conn, row):
                 yield row
             continue
         source = _send_replay_source(row)
@@ -793,20 +793,34 @@ def _select_send_receipt_row(conn, target, rows):
     return prior if prior is not None else rows[-1]
 
 
-def _current_send_receipts_for_wire(conn, target, digest):
+def _current_send_receipts_for_wire(conn, target, digest, *, validate_landing=True, through_rowid=None):
     """Visit current receipt heads matching a wire digest, newest first."""
     heads = {}
     matches = history_query(conn,
         "SELECT rowid AS receipt_rowid,request_id FROM v2_send_receipts "
         "WHERE to_stream_id=? AND wire_digest=? ORDER BY rowid DESC", (target, digest), receipt_stream=target)
     for match in matches:
+        if through_rowid is not None and match["receipt_rowid"] > through_rowid:
+            continue
         request = match["request_id"]
         if request not in heads:
-            heads[request] = _effective_send_receipt_row(
-                conn, target, request, receipt_stream=target)
+            history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            if through_rowid is not None:
+                history = [row for row in history if row["receipt_rowid"] <= through_rowid]
+            heads[request] = _select_send_receipt_row(conn, target, list(
+                _eligible_send_receipt_rows(conn, history, validate_landing=validate_landing)))
         head = heads[request]
         if head is not None and head["receipt_rowid"] == match["receipt_rowid"]:
             yield head
+
+
+def _legacy_send_has_unique_owner(conn, row, birth, *, through_rowid=None):
+    # An inherited result uses the contenders visible at its write. Checking
+    # those heads must not recursively revalidate the result being read.
+    peers = _current_send_receipts_for_wire(conn, row["to_stream_id"], row["wire_digest"],
+                                            validate_landing=through_rowid is None, through_rowid=through_rowid)
+    return {_send_replay_source(peer) or _send_pair(peer) for peer in peers
+            if peer["state"] != "not_landed" and peer["created_at"] >= birth} == {_send_pair(row)}
 
 
 def _send_user_stamp_row(conn, target, digest, event):
@@ -1105,7 +1119,8 @@ def _retained_legacy_send_landing(conn, row, physical, scope):
     immutable = immutable_identity(row)
     if (claim is None or born is None or born >= claim
             or not all(_legacy_send_enrichment_agrees(record, birth, generation)
-                       and immutable_identity(record) == immutable for record in physical)):
+                       and immutable_identity(record) == immutable for record in physical)
+            or not _legacy_send_has_unique_owner(conn, row, birth, through_rowid=row["receipt_rowid"])):
         return False
     tables = [("session_event_tail", HOT_ROW_LIMIT)]
     if has_retained_event_tail(conn):
@@ -1243,6 +1258,32 @@ def _restore_message_summary_conn(
         apply_message_summary(session, event)
 
 
+_MATERIALIZED_USER_PUBLIC_RAW = frozenset({
+    "source", "transport", "host", "provider", "session_name", "source_session_identity",
+    "uuid", "parent_uuid", "request_id", "message_id", "jsonl_record_uuid", "jsonl_event_index",
+    "tool_use_id", "subtype", "is_sidechain", "stop_reason", "model", "effort", "user_delivery_state",
+})
+
+
+def _has_materialized_user_source(conn, event, raw):
+    if event.get("_materialized_send_display") is True:
+        return True
+    # Earlier ingests recorded the digest and original provider input but did
+    # not mark the copy retained for proof as private presentation data.
+    digest = event.get("provider_text_digest")
+    legacy = raw.get("legacy_input_events")
+    if not isinstance(digest, str) or not isinstance(legacy, list):
+        return False
+    for record in legacy:
+        wire = record.get("text") if isinstance(record, dict) else None
+        if (isinstance(wire, str) and (wire.startswith("Look at the image file") or "\n<voice-context-v1>\n" in wire)
+                and provider_text_digest(wire) == digest):
+            return _unstamped_materialized_send_display(
+                conn, event["stream_id"], _send_wire_digest(wire), {**event, "text": wire},
+            ) is not None
+    return False
+
+
 def _project_session_events_conn(
     conn: sqlite3.Connection, events: list[dict[str, Any]], *, deliveries=None,
 ) -> list[dict[str, Any]]:
@@ -1258,6 +1299,15 @@ def _project_session_events_conn(
                 origin = input_origin(conn, event, event.get("daemon_seq"))
             else:
                 origin = input_origin(conn, event, event.get("daemon_seq"), deliveries=deliveries)
+            if event["kind"] == "USER" and _has_materialized_user_source(conn, event, raw):
+                # Normalized provider records retain whole input blocks, and
+                # individual blocks can contain only part of the staged wire.
+                # Keep those records for identity and proof on disk only.
+                event = dict(event)
+                event.pop("_materialized_send_display", None)
+                raw = {**{key: value for key, value in raw.items()
+                          if key in _MATERIALIZED_USER_PUBLIC_RAW and isinstance(value, (str, int, bool))},
+                       **{key: event["text"] for key in ("provider_content", "envelope_source") if key in raw}}
             event = {**event, "raw": {**raw, "input_provenance": origin}}
             if event.get("kind") == "TELL" and origin["kind"] != "peer":
                 event["raw"]["input_source_kind"] = "TELL"
@@ -8069,11 +8119,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "SELECT seq FROM sqlite_sequence WHERE name='session_event_tail'").fetchone()
             return int(row[0]) if row else 0
 
-        def peers(conn, row, birth):
-            return len({_send_replay_source(r) or _send_pair(r)
-                        for r in _current_send_receipts_for_wire(conn, target, row["wire_digest"])
-                        if r["state"] != "not_landed" and r["created_at"] >= birth})
-
         def observe(conn):
             rows = rows_for(conn)
             if not rows:
@@ -8105,7 +8150,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # Only USER inference needs unique text and a claim-time search window.
                 scan_users = (legacy_times and all(
                     _legacy_send_enrichment_agrees(row, birth, original_generation) for row in rows)
-                              and peers(conn, latest, birth) == 1)
+                              and _legacy_send_has_unique_owner(conn, latest, birth))
                 overflow = scan_users and conn.execute(
                     "SELECT 1 FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
                     "LIMIT 1 OFFSET ?", (target, birth, proof.HOT_ROW_LIMIT)).fetchone()
@@ -8158,7 +8203,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                           and all(_legacy_send_enrichment_agrees(row, observed["birth"], original_generation)
                                   for row in rows)
                           and not any(row.get("event_kind") == "TELL" for row in archive)
-                          and peers(conn, latest, observed["birth"]) == 1)
+                          and _legacy_send_has_unique_owner(conn, latest, observed["birth"]))
             anchor = observed["anchor"]
             if not scan_users and anchor is None:
                 return result
@@ -8405,6 +8450,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         payload = dict(event)
         # This proof field is owned by ingress, never trusted from a producer.
         payload.pop("provider_text_digest", None)
+        payload.pop("_materialized_send_display", None)
         kind = str(payload.get("kind") or "")
         stream_id = str(payload.get("stream_id") or "").strip()
         text = str(payload.get("text") or "")
@@ -8485,11 +8531,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             or (receipt.get("attachments") and text.startswith("Look at the image file"))
             or ("\n<voice-context-v1>\n" in text and receipt.get("meta", {}).get("voice", {}).get("context_v1"))
         )
-        if kind == "USER" and display_text != text and materialized and isinstance(raw, dict):
-            payload["raw"] = {**raw, **{
-                key: display_text for key in ("provider_content", "envelope_source")
-                if isinstance(raw.get(key), str) and text in raw[key]
-            }}
+        if kind == "USER" and display_text != text and materialized:
+            payload["_materialized_send_display"] = True
         if "receipt_id" not in receipt:
             if receipt.get("attachments"):
                 payload["attachments"] = receipt["attachments"]

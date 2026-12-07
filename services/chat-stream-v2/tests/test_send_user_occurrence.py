@@ -473,3 +473,56 @@ def test_output_trigger_reconciles_only_eligible_retained_user(ledger, variant):
         await ledger.receipt(receipt, eligible)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("media", ["attachment", "voice"])
+def test_normalized_materialized_send_projects_safe_raw_after_archive(ledger, media):
+    from claude_jsonl_norm import normalize_claude_jsonl_records
+    from test_send_idempotency_dedupe import VALID
+    from test_voice_context import FIXTURE
+    from v2_runtime import iso_now
+
+    async def run():
+        await _open(ledger.comms, ledger.sessions)
+        message = _message(REQUEST, optimistic=REQUEST)
+        if media == "attachment":
+            message["attachments"] = [VALID]
+        else:
+            message["meta"] = FIXTURE
+        original = await ledger.comms.send(message)
+        wire, = ledger.tmux.pastes
+        body = f'<pasted_content id="bd91">\n{wire}\n</pasted_content id="bd91">'
+        event, = normalize_claude_jsonl_records([{"type": "user", "uuid": "materialized-input",
+            "timestamp": iso_now(), "message": {"content": body}}], host=HOST, session_name=NAME)
+        broadcasts = []
+
+        async def record(frame):
+            broadcasts.append(frame["event"])
+
+        for reread in (False, True):
+            seq = await append_ingested_event(ledger.store, record, event, recent_limit=100)
+            stored = json.loads((await ledger.row(seq))["event_json"])
+            assert stored["raw"]["source_record"]["message"]["content"] == body
+            history = (await ledger.store.fetch_session_event_tail(STREAM, limit=10))[-1]
+            # Also project a retained representation written before the display marker existed.
+            stored.pop("_materialized_send_display", None)
+            old_view, = await ledger.store.project_session_events([{**stored, "daemon_seq": seq}])
+            for view in (broadcasts[-1], history, old_view):
+                assert view["text"] == "same caption"
+                assert view.get("receipt_id") == (None if reread else original["receipt_id"])
+                assert "_materialized_send_display" not in view
+                assert view["raw"]["provider_content"] == view["raw"]["envelope_source"] == "same caption"
+                assert not {"source_record", "legacy_input_events", "peer_wire_text"} & view["raw"].keys()
+                if media == "attachment":
+                    assert view["attachments"] == [VALID]
+                elif not reread:
+                    assert view["meta"] == FIXTURE
+            plain = await ledger.store.get_send_receipt(STREAM, REQUEST)
+            assert (plain["receipt_id"], plain["submission_confirmed"], plain["attempts"]) == (
+                original["receipt_id"], True, 1)
+            assert len(ledger.tmux.pastes) == 1
+            if not reread:
+                await ledger.archive(seq)
+                ledger.reopen()
+
+    asyncio.run(run())

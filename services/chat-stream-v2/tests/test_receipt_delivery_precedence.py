@@ -173,3 +173,36 @@ def test_enriched_legacy_landing_is_readable_after_reopen(tmp_path, conflicting,
             store.stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("rival", ["none", "pre-existing", "later"])
+def test_enriched_legacy_receipt_uses_physical_owners_at_landing(tmp_path, rival):
+    from test_send_receipt_late_proof import EVENT_TIME
+
+    async def run():
+        store, _, _ = await setup_voice_store(tmp_path)
+        try:
+            key, original = voice_intent()
+            await append(store, key)
+            await append(store, key, meta=ENRICHED)
+            if rival == "pre-existing":
+                await append(store, "send-rival", receipt_id="receipt-other")
+            event = {"kind": "USER", "stream_id": TARGET, "provider": "claude",
+                     "session_generation": GENERATION, "timestamp": EVENT_TIME, "text": BODY}
+            await store.append_session_event(TARGET, event, identity="legacy-user", limit=100)
+            before = await read_receipt(store, key, original)
+            assert before["submission_confirmed"] is (rival != "pre-existing")
+            if rival == "pre-existing":
+                await append(store, key, "landed", meta=ENRICHED, reason="late_user_proof")
+            elif rival == "later":
+                await append(store, "send-rival", receipt_id="receipt-other")
+            store.stop()
+            store = Store(str(tmp_path / "sessions.db"))
+            store.start()
+            after = await store.get_send_receipt(TARGET, key)
+            assert after["receipt_id"] == "synthetic-receipt" and after["attempts"] == 1
+            assert after["submission_confirmed"] is (rival != "pre-existing")
+        finally:
+            store.stop()
+
+    asyncio.run(run())
