@@ -122,6 +122,38 @@ against retained sources and reports visible gaps under `unfiled`, with send
 coverage marked unavailable if the receipt history cannot be validated.
 Read reason counts and representative IDs on demand.
 
+## Desk heartbeat
+
+The external heartbeat timer runs every five minutes. The operator or
+primary desk can inspect the last live ping and up to 20 recent receipts
+and change the persistent settings.
+
+```sh
+agent-orch heartbeat status
+agent-orch thread-ledger setting set heartbeat.mode on
+agent-orch thread-ledger setting set heartbeat.idle_minutes 60
+```
+
+The mode defaults to `off`, and the idle threshold accepts 1–1440 minutes
+with a default of 60. The daemon stops creating silence notices when mode
+is off. The timer applies settings in its next successful native loopback
+reply. A receipt describes the evaluation before that reply, so the first
+ping from a fresh timer can have reason `off` while the daemon mode is `on`.
+
+`heartbeat.ping` records the current run and replays pending runs by UUID.
+Only a unique live ping refreshes liveness. Rebuild uses
+`v2_heartbeat_runs` for delivery entries and `v2_heartbeat_failures` for
+failure entries. A confirmed paste files `delivery` with detail
+`immediate`. An uncertain paste uses `record_only`. Both point to the beat
+marker and use unknown placement for the seatless timer. Two consecutive
+definite refusals for a due beat open one `failure:heartbeat` keyed by the
+timer's failure ID. Mail results update that entry.
+
+After 15 minutes since the later of daemon boot and the last unique live
+ping, the daemon can queue one urgent silence notice per last ping while
+mode is on. The silence path queues a desk notice independently of the
+paste failure and its email.
+
 ## Settings and rebuild
 
 ```sh
