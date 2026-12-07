@@ -267,6 +267,8 @@ function createCcHandlers({
       ]);
       return { catalog: accounts ? { ...catalog, account_status: accounts } : catalog };
     }));
+    target.handle('chat-stream:spawn', (_event, request, legacyHostId) => spawnChat(request, legacyHostId));
+    target.handle('chat-stream:spawn-manual', (_event, request) => spawnChat(request, null, true));
     async function spawnChat(request, legacyHostId, manual = false) {
       const input = request && typeof request === 'object' ? request : { provider: request, host: legacyHostId };
       const spawnProfile = input.spawnProfile || input.spawn_profile;
@@ -281,8 +283,6 @@ function createCcHandlers({
           actualLaunch: session?.actual_launch_tuple };
       });
     }
-    target.handle('chat-stream:spawn', (_event, request, legacyHostId) => spawnChat(request, legacyHostId));
-    target.handle('chat-stream:spawn-manual', (_event, request) => spawnChat(request, null, true));
     target.handle('chat-stream:send', (_event, host, sessionName, text, requestId, optimisticId, attachments, reply = {}) =>
       command(async () => {
         // Operator IPC always uses ordinary intake, including requests from stale tabs.
