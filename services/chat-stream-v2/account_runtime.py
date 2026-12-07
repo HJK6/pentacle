@@ -133,7 +133,7 @@ def load_policy(path=None):
     return value
 
 
-def direct_operator(auth):
+def _direct_operator(auth):
     """Require the connection credential, without a seat or service identity."""
     from account_pool_control import operator
     return operator(auth) and not (auth.get("token_verified") or auth.get("service_authenticated")
@@ -250,6 +250,18 @@ class AccountRuntime:
         self.server,self.spawnctl,self.comms=server,spawnctl,comms
         server.account_runtime=spawnctl.account_runtime=comms.account_runtime=self
         server.handlers["account"]=self.operation
+        server.handlers["spawn.manual"] = self.manual_spawn
+
+    async def manual_spawn(self, message):
+        if not _direct_operator(message.get("_auth_context") or {}):
+            raise VerbError("manual_spawn_operator_required", "New Chat requires a direct operator credential")
+        fields = {"type", "request_id", "idempotency_key", "schema", "host", "provider",
+                  "model", "effort", "spawn_profile", "catalog_version", "resolution_source",
+                  "account", "_auth_context"}
+        if (message.keys() - fields or message.get("schema") != "SpawnRequestV2"
+                or message.get("spawn_profile") != "desktop_manual" or "account" not in message):
+            raise VerbError("manual_spawn_invalid", "New Chat requires an explicit account and manual launch profile")
+        return await self.server._on_spawn({**message, "type": "spawn", "_operator_new_chat": True})
 
     async def run(self,function,*,settle_on_cancel=False):
         function=self._tracking_registrations(function)
@@ -424,7 +436,7 @@ class AccountRuntime:
         if mode is None:
             return None
         if (mode == "operator_new_chat" and message.get("_operator_new_chat") is True
-                and message.get("account") == alias and direct_operator(message.get("_auth_context") or {})):
+                and message.get("account") == alias and _direct_operator(message.get("_auth_context") or {})):
             return mode
         raise AccountError("account_launch_restricted", provider=provider, account=alias)
 

@@ -1083,7 +1083,6 @@ class Server:
             "set_visibility": self._on_set_visibility,
             "status_card": self._on_status_card,
             "spawn": self._on_spawn,
-            "spawn.manual": self._on_manual_spawn,
             "assistant.lifecycle": self._on_assistant_lifecycle,
             **{f"consent.{verb}": self._on_consent for verb in ("request", "open", "approve", "deny", "cancel", "status", "push_register", "push_unregister")},
             **{f"consent_key.{verb}": self._on_consent for verb in ("offer", "devices", "open", "accept", "status", "host_status", "decline", "cancel", "revoke", "list")},
@@ -4421,18 +4420,6 @@ class Server:
 
     async def _on_qa_issue(self, msg):
         return await qa_dispatch.issue(self.store, msg)
-
-    async def _on_manual_spawn(self, msg: dict[str, Any]) -> dict[str, Any]:
-        from account_runtime import direct_operator
-        if not direct_operator(msg.get("_auth_context") or {}):
-            raise VerbError("manual_spawn_operator_required", "New Chat requires a direct operator credential")
-        fields = {"type", "request_id", "idempotency_key", "schema", "host", "provider",
-                  "model", "effort", "spawn_profile", "catalog_version", "resolution_source",
-                  "account", "_auth_context"}
-        if (msg.keys() - fields or msg.get("schema") != "SpawnRequestV2"
-                or msg.get("spawn_profile") != "desktop_manual" or "account" not in msg):
-            raise VerbError("manual_spawn_invalid", "New Chat requires an explicit account and manual launch profile")
-        return await self._on_spawn({**msg, "type": "spawn", "_operator_new_chat": True})
 
     async def _on_spawn(self, msg: dict[str, Any]) -> dict[str, Any]:
         from provider_accounts import AccountError, reject_overrides
