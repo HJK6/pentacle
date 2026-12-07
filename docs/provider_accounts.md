@@ -20,6 +20,27 @@ to the authenticated front-desk binding and its existing successor authority.
 Authenticated operators can also read the inventory used by the pickers. Inventory
 authorization failures remain visible instead of presenting an empty account list.
 
+An account can be blocked for new launches or reserved for direct operator New
+Chat through the private policy below. These restrictions apply to the resolved
+account, including a saved default, a scheduled launch, a handoff or a native
+resume. They take effect before native session creation and apply independently
+of pool overrides. A previous launch receipt can be replayed without starting a
+second session. Existing session input uses the usual input policy.
+
+Both interactive New Chat pickers use `spawn.manual` when the daemon advertises
+an operator-only account and the operator explicitly selects it. The route
+requires a direct operator credential and a fresh top-level manual launch
+profile. The daemon assigns the origin. Ordinary spawn, voice delivery, agent
+tokens and terminal creation cannot confer this origin. The account status
+inventory retains the rows and includes `launch_access` on restricted rows.
+`operator_new_chat` offers that choice to the authenticated operator when the
+current account checks pass. `blocked` keeps it out of the launch pickers.
+The daemon rechecks eligibility before creation.
+
+An accepted restricted launch records `launch_origin: operator_new_chat` in
+its existing account admission receipt alongside the binding key. The receipt
+key includes the stream and session generation.
+
 ```sh
 agent-orch account status --host host-a --provider codex
 agent-orch account default set --host host-a --provider codex --account primary
@@ -231,10 +252,27 @@ launch path. While policy is enabled, removing a previously managed host from
 that list refuses new launches there. Disabling the whole policy restores the
 legacy path for ordinary new launches even when account rows remain; explicit
 account choices and resumes of bound named-home conversations still refuse.
-Missing entries in `cells` are not
-invented accounts; configured but unenrolled entries appear as unconfigured.
-Defaults live in the daemon's transactional store, survive restart and carry a
-revision. Selection reads a complete account/default revision once before launch.
+Missing entries in `cells` are not invented accounts. Configured but unenrolled
+entries appear as unconfigured. Defaults live in the daemon's transactional
+store, survive restart and carry a revision. Selection reads a complete
+account/default revision once before launch.
+
+The optional `launch_access` object maps each provider and account alias to a
+restriction across managed hosts. An absent entry preserves ordinary admission.
+Use `blocked` for either provider and `operator_new_chat` for Claude:
+
+```json
+{
+  "launch_access": {
+    "claude": {"personal": "operator_new_chat"},
+    "codex": {"paused": "blocked"}
+  }
+}
+```
+
+Stage the settings in the existing private policy and activate them with the
+supporting daemon before updating the renderer. Keep the policy and a supporting
+daemon paired during rollback. Older daemons ignore the restrictions.
 
 To manage only selected providers on a host, add an explicit provider scope:
 

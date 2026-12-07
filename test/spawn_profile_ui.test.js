@@ -70,12 +70,17 @@ function renderProfileForTest(selection, models, emissions, catalogOverride = nu
     `const CONFIG = { chatStream: { accountLabels } };
      let newSessionSubmitting = false; let newSessionSubmitToken = 0;
      const state = { slots: [null] };
-     const window = { cc: { chatSpawnV2: async request => { submissions.push(request); return { ok: true }; } } };
+     const window = { cc: {
+       chatSpawnV2: async request => { submissions.push(request); return { ok: true }; },
+       chatSpawnManual: async request => { submissions.push({ ...request, manual: true }); return { ok: true }; },
+     } };
      const waitForNewSessionSpawn = promise => promise; const NEW_SESSION_LONG_WAIT_MS = 100;
      const hideNewSessionModal = () => {};
      ${extractFunction('spawnAccountControl')}; ${extractFunction('renderSpawnProfileOptions')};
+     ${extractFunction('spawnAccountAccess')};
      ${extractFunction('newSession')};
-     return { render: renderSpawnProfileOptions, selection: () => newSessionSelection, submit: () => newSession() };`,
+     return { render: renderSpawnProfileOptions, selection: () => newSessionSelection, submit: () => newSession(),
+       terminalOptions: () => spawnAccountControl(newSessionSelection.provider, newSessionLocation, undefined, 'terminal-account') };`,
   )(
     dom.window.document,
     String,
@@ -106,7 +111,7 @@ function renderProfileForTest(selection, models, emissions, catalogOverride = nu
   );
   const container = dom.window.document.getElementById('profile');
   controller.render(container);
-  return { dom, container, selection: controller.selection, submit: controller.submit };
+  return { dom, container, selection: controller.selection, submit: controller.submit, terminalOptions: controller.terminalOptions };
 }
 
 function lateCatalogPicker(previousAccount) {
@@ -137,7 +142,7 @@ function lateCatalogPicker(previousAccount) {
     const providerLabelForHero = value => value, waitForNewSessionSpawn = promise => promise;
     const renderNewSessionModal = () => renderSpawnProfileOptions(document.getElementById('profile'));
     ${['catalogForNewSession', 'catalogTuple', 'catalogProviders', 'selectionForProvider',
-      'spawnAccountControl', 'renderSpawnProfileOptions', 'loadSpawnCatalog', 'warmSpawnCatalog', 'newSession']
+      'spawnAccountControl', 'spawnAccountAccess', 'renderSpawnProfileOptions', 'loadSpawnCatalog', 'warmSpawnCatalog', 'newSession']
       .map(extractFunction).join('\n')}
     renderNewSessionModal();
     return { loadSpawnCatalog, warmSpawnCatalog, selection: () => newSessionSelection, submit: () => newSession() };
@@ -186,6 +191,30 @@ function labelledAccountCatalog(defaultAlias = 'primary', provider = 'codex') {
         cell('disabled', { enabled: false }), cell('retired', { active: false }),
         cell('foreign', { host: 'other-host' }), cell('other-provider', { provider: provider === 'codex' ? 'claude' : 'codex' })] } };
 }
+
+test('legacy Chat requires selection of an operator-only default and terminal excludes it', async () => {
+  const catalog = labelledAccountCatalog('primary', 'claude');
+  const primary = catalog.account_status.accounts.find(account => account.alias === 'primary');
+  const spare = catalog.account_status.accounts.find(account => account.alias === 'spare');
+  primary.launch_access = 'operator_new_chat';
+  spare.launch_access = 'blocked';
+  const model = catalog.profiles.desktop_manual.claude[0];
+  const submissions = [];
+  const ui = renderProfileForTest({ provider: 'claude', model, effort: 'high' },
+    catalog.models.claude, [], catalog, [], submissions);
+  const select = ui.container.querySelector('#spawn-account');
+  assert.deepEqual([...select.options].map(option => option.value), ['', 'primary']);
+  assert.equal(select.value, '');
+  await ui.submit();
+  assert.deepEqual(submissions, []);
+  select.value = 'primary';
+  select.dispatchEvent(new ui.dom.window.Event('change'));
+  await ui.submit();
+  assert.equal(submissions[0].account, 'primary');
+  assert.equal(submissions[0].manual, true);
+  const form = new JSDOM(ui.terminalOptions());
+  assert.deepEqual([...form.window.document.querySelectorAll('option')].map(option => option.value), ['']);
+});
 
 for (const provider of ['codex', 'claude']) {
   test(`account labels list only eligible aliases and preselect the actual default (${provider})`, () => {

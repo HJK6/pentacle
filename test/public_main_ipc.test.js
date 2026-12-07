@@ -52,6 +52,26 @@ test('account inventory authorization failures remain visible to the picker', as
   assert.equal(result.code, 'account_control_unauthorized');
   assert.equal(result.error, 'account_control_unauthorized');
 });
+test('manual New Chat IPC keeps provenance separate from ordinary spawn', async () => {
+  const streamClient = require('../main/chat_stream_client');
+  const requests = [];
+  const client = {
+    spawnSession: streamClient.spawnSession,
+    async sendCommand(payload) { requests.push(payload); return { stream_id: 'fixture:chat' }; },
+  };
+  const invoke = harness(client);
+  const request = {
+    hostId: 'fixture-host', provider: 'claude', account: 'restricted',
+    model: 'claude-fixture', effort: 'high', spawnProfile: 'desktop_manual',
+    catalogVersion: 'fixture', resolutionSource: 'explicit_override',
+  };
+  assert.equal((await invoke('chat-stream:spawn', { ...request, manual: true })).ok, true);
+  assert.equal((await invoke('chat-stream:spawn-manual', request)).ok, true);
+  assert.deepEqual(requests.map(payload => [payload.type, payload.account]), [
+    ['spawn', 'restricted'], ['spawn.manual', 'restricted'],
+  ]);
+});
+
 test('signed operator RPC inventory reaches the real account picker', async () => {
   const os = require('node:os');
   const { promisify } = require('node:util');

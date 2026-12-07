@@ -7089,12 +7089,15 @@ function renderNewSessionAgentOptions(container) {
 function spawnAccountControl(provider, host, selected, id = 'spawn-account') {
   if (!['codex', 'claude'].includes(provider)) return '';
   const status = newSessionCatalog?.account_status;
-  const aliases = (status?.accounts || []).filter(row => row.host === host && row.provider === provider
-    && row.active && row.enabled && row.health === 'healthy');
+  const active = (status?.accounts || []).filter(row => row.host === host && row.provider === provider && row.active);
+  const aliases = active.filter(row => row.enabled && row.health === 'healthy'
+    && (!row.launch_access || (id === 'spawn-account' && row.launch_access === 'operator_new_chat')));
   const defaultAlias = (status?.defaults || []).find(row => row.host === host && row.provider === provider)?.alias;
-  const value = selected ?? defaultAlias ?? '';
+  const restrictedDefault = active.find(row => row.alias === defaultAlias)?.launch_access;
+  const value = selected ?? (restrictedDefault ? '' : defaultAlias ?? '');
   const labels = typeof CONFIG === 'undefined' ? {} : (CONFIG.chatStream?.accountLabels?.[provider] || {});
   return `<div class="spawn-profile-row"><label for="${esc(id)}">Account</label><select id="${esc(id)}" class="spawn-profile-control" aria-label="Account" data-account-selection="${esc(value)}"${aliases.length ? '' : ' disabled'}>
+    ${restrictedDefault ? '<option value="" disabled>Choose an account</option>' : ''}
     ${aliases.map(row => {
       const label = typeof labels[row.alias] === 'string' && labels[row.alias].trim()
         ? labels[row.alias].trim().split('@')[0] : row.alias;
@@ -7165,6 +7168,7 @@ function renderSpawnProfileOptions(container) {
   container.querySelector('#spawn-account')?.addEventListener('change', (event) => {
     const selection = newSessionSelection;
     newSessionSelection = { ...selection, account: event.target.value || undefined };
+    renderNewSessionModal();
     updateNewSessionStatus(`Account: ${event.target.value || 'host default'}.`);
   });
   updateNewSessionStatus(newSessionError || `${selection.provider} ${modelLabel(selection.model)} ${selection.effort}.`, !!newSessionError);
@@ -7207,6 +7211,15 @@ function newSessionModalIsOpen() {
   return document.getElementById('new-session-overlay')?.style.display !== 'none';
 }
 
+function spawnAccountAccess(provider, host, account) {
+  const status = newSessionCatalog?.account_status;
+  const defaultAlias = status?.defaults?.find(row => row.host === host && row.provider === provider)?.alias;
+  const alias = account ?? defaultAlias;
+  const access = status?.accounts?.find(row => row.active && row.host === host
+    && row.provider === provider && row.alias === alias)?.launch_access;
+  return { defaultAlias, access, needsSelection: !!access && (!account || access !== 'operator_new_chat') };
+}
+
 // On the disconnect→connect edge the WS rejected every in-flight command
 // (spawn_catalog_get included), so no stale 'loading'/'inFlight' survives the
 // socket cycle. If the New Chat dialog is parked on the profile step without a
@@ -7236,7 +7249,8 @@ function renderNewSessionModal() {
     if (back) back.style.display = '';
     if (spawn) {
       spawn.style.display = '';
-      spawn.disabled = !newSessionSelection || newSessionSubmitting;
+      spawn.disabled = !newSessionSelection || newSessionSubmitting
+        || spawnAccountAccess(newSessionSelection.provider, newSessionLocation, newSessionSelection.account).needsSelection;
       spawn.textContent = newSessionSubmitting ? 'Spawning…' : 'Spawn';
       spawn.classList.toggle('is-spawning', newSessionSubmitting);
     }
@@ -7296,8 +7310,13 @@ async function newSession(options = {}, locationOverride = null) {
     : (newSessionSelection || selectionForProvider(input.provider || spawnPreferences().defaultProvider || 'codex'));
   const selection = selected && { ...selected, ...(input.account !== undefined ? { account: input.account } : {}) };
   if (!selection) return null;
-  const defaultAlias = newSessionCatalog?.account_status?.defaults?.find(row => row.host === location && row.provider === selection.provider)?.alias;
-  const account = selection.account === defaultAlias ? undefined : selection.account;
+  const { defaultAlias, access, needsSelection } = spawnAccountAccess(selection.provider, location, selection.account);
+  if (needsSelection) {
+    updateNewSessionStatus('Choose an available account.', true);
+    return null;
+  }
+  const account = selection.account === defaultAlias && !access ? undefined : selection.account;
+  const start = access === 'operator_new_chat' ? window.cc.chatSpawnManual : window.cc.chatSpawnV2;
   const profileDefault = newSessionCatalog.profiles?.desktop_manual?.[selection.provider] || [];
   const myToken = ++newSessionSubmitToken;
   newSessionSubmitting = true;
@@ -7312,7 +7331,7 @@ async function newSession(options = {}, locationOverride = null) {
   let result;
   try {
     result = await waitForNewSessionSpawn(
-      window.cc.chatSpawnV2({
+      start({
         hostId: location,
         provider: selection.provider,
         model: selection.model,

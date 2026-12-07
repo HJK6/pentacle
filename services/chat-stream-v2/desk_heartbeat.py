@@ -131,8 +131,11 @@ class DeskHeartbeat:
             observer = json.loads(raw) if isinstance(raw, str) and raw else raw
         except ValueError:
             return None
-        if (not isinstance(observer, dict) or observer.get("generation") != row["session_generation"]
-                or not row.get("jsonl_path") or observer.get("transcript_path") != row["jsonl_path"]
+        if not isinstance(observer, dict):
+            return None
+        transcript = observer.get("transcript")
+        if (observer.get("generation") != row["session_generation"] or not isinstance(transcript, dict)
+                or not row.get("jsonl_path") or transcript.get("path") != row["jsonl_path"]
                 or not observer.get("pane_pid") or not observer.get("pane_started_at")):
             return None
         result = {key: row[key] for key in

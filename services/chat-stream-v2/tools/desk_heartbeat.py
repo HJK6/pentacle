@@ -274,7 +274,7 @@ def activity(binding):
     waiting = list(children.get(pid, ()))
     for pid, started in waiting:
         # ps truncates the process start time to the second.
-        if time.mktime(time.strptime(started, "%a %b %d %H:%M:%S %Y")) >= int(st.st_mtime):
+        if time.mktime(time.strptime(started.strip(), "%a %b %d %H:%M:%S %Y")) >= int(st.st_mtime):
             return st.st_mtime, True
         waiting.extend(children.get(pid, ()))
     return st.st_mtime, False

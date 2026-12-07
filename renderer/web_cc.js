@@ -362,6 +362,7 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
 
     chatSpawn: (provider, hostId) => call('chat-stream:spawn', provider, hostId || 'local'),
     chatSpawnV2: (options) => call('chat-stream:spawn', options || {}),
+    chatSpawnManual: (options) => call('chat-stream:spawn-manual', options || {}),
     chatSpawnCatalog: () => call('chat-stream:spawn-catalog'),
     chatSend: (hostId, sessionName, text) => call('chat-stream:send', hostId || 'local', sessionName, text),
     chatSendReceipt: (streamId, requestId, originalRequest) => call('chat-stream:send-receipt', streamId, requestId, originalRequest),
