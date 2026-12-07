@@ -7,15 +7,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from outbound_notices import OutboundNoticeQueue
+from outbound_notices import OutboundNoticeQueue, ensure_notice_marker
+from sessions import VerbError
 from store import Store
 from store_lifecycle_authority import front_desk_spec
 from test_front_desk_digest import HOST, _context_harness, _desk, _iso
 from test_thread_brief import OPERATOR
 from test_thread_filing import insert_lane_event
 from test_work_observation_apply_bounds import fresh, scan
+from submission_events import EventWatermark
 from thread_filing import ThreadLedgerFiling
 from thread_ledger import ThreadLedger
+from thread_subscription import NOTICE_KIND
 
 LANE = "wl-subscription-fixture"
 OTHER_LANE = "wl-other-fixture"
@@ -128,9 +131,26 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
                                       update_kind="milestone", publication=31, happened=_iso(now + 1))
 
             await store.submit(add_wrong_kind)
-            for label in ("same lane wrong kind", "other lane same kind"):
-                await fixture.comms.tell({"stream_id": target, "tell_id": label, "message": f"GATE {label}"})
-            assert submissions == ["GATE same lane wrong kind", "GATE other lane same kind"]
+
+            def event_ids(conn):
+                return dict(conn.execute("SELECT lane_id,event_id FROM v2_work_lane_events "
+                    "WHERE operation='item_change' AND json_extract(payload_json,'$.next.status')='completed' "
+                    "AND event_id != 'prior-completion'"))
+
+            source_ids = await store.submit(event_ids)
+            event_id = source_ids[LANE]
+            other_id = source_ids[OTHER_LANE]
+            if expected == "immediate":
+                await ledger.request("tag.add", {"subject": f"spec_completion:{event_id}",
+                    "tag": f"lane:{LANE}"}, OPERATOR)
+            default_inputs = [f"GATE {identity}" for identity in ("milestone", other_id)]
+            for identity, body in zip(("milestone", other_id), default_inputs, strict=True):
+                reply = await fixture.comms.tell({"stream_id": target, "tell_id": f"default:{identity}",
+                                                  "message": body})
+                assert reply["submission_confirmed"]
+                receipt = await store.get_tell_delivery(f"default:{identity}")
+                assert receipt["delivery"]["text"] == body
+            assert submissions == default_inputs
             await queue.drain_once()
             matching = (await ledger.request("timeline", {"lane": LANE}, OPERATOR))["entries"]
             assert {row["entry_kind"] for row in matching} == {"spec_completion", "lane_update"}
@@ -141,11 +161,30 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
             async def decision(identity):
                 return await ledger.request("subscription.get", {"event_id": identity}, OPERATOR)
 
-            event_id = completion["subject_id"]
+            assert completion["subject_id"] == event_id and other["subject_id"] == other_id
             assert (await decision("prior-completion"))["decision"] == "default"
-            assert (await decision(other["subject_id"]))["decision"] == "default"
+            assert (await decision(other_id))["decision"] == "default"
             admitted = await decision(event_id)
             assert admitted["decision"] == ("subscription" if expected else "default")
+
+            def notices(conn):
+                return list(conn.execute("SELECT notice_id, kind, json_extract(metadata,'$.lane_event_id') "
+                    "FROM v2_outbound_notices WHERE kind IN (?, 'front_desk_held')", (NOTICE_KIND,)))
+
+            original = [tuple(row) for row in await store.submit(notices)]
+            assert original == ([(admitted["notice_id"],
+                "front_desk_held" if expected == "next_wake" else NOTICE_KIND, event_id)] if expected else [])
+
+            def replay_lane_events(conn):
+                with conn:
+                    return conn.execute("UPDATE v2_thread_filing_state SET position=0 WHERE source='lane_events' "
+                                        "AND position>0").rowcount
+
+            assert await store.submit(replay_lane_events) == 1
+            await queue.drain_once()
+            assert (await decision(event_id)) == admitted
+            assert [tuple(row) for row in await store.submit(notices)] == original
+            assert len(submissions) == (3 if expected == "immediate" else 2)
 
             # Removal owns future events only. An admitted held member still rides its next wake.
             assert (await ledger.request("subscription.remove", {}, OPERATOR))["effective_timing"] is None
@@ -166,7 +205,7 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
                 extra = submissions[2:]
                 assert len(extra) == 1, "one new primary desk provider input for the matching completion"
                 assert event_id in extra[0]
-                assert other["subject_id"] not in extra[0] and "Synthetic milestone" not in extra[0]
+                assert other_id not in extra[0] and "milestone" not in extra[0]
                 await desk.front_desk_digest.tick(now=time.time() + 3601)
 
             def add_after_removal(conn):
@@ -181,5 +220,111 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
             assert (await decision(event_id)) == admitted
         finally:
             store.stop()
+
+    asyncio.run(run())
+
+
+async def _immediate_fixture(queue, sessions, store):
+    target = f"{HOST}:v2-test"
+    generation = sessions.get(target)["session_generation"]
+    desk = _desk(store, target, generation)
+    store.lifecycle_front_desk = front_desk_spec(desk)
+    notice = await queue.enqueue(kind=NOTICE_KIND, dedupe_key="completion-binding",
+        recipient_stream_id=target, body="Completion receipt", tell_id="completion-binding",
+        metadata={"root_generation": generation, "lane_event_id": "completion-source"})
+    return desk, target, generation, notice
+
+
+async def _replace_primary(desk, target, sessions, store):
+    await sessions.open(HOST, "replacement", provider="codex", visibility="visible")
+    replacement = f"{HOST}:replacement"
+    generation = sessions.get(replacement)["session_generation"]
+
+    def retain_bindings(conn):
+        with conn:
+            conn.executemany("INSERT INTO v2_assistant_direct_binding "
+                "(name,stream_id,generation,revision,updated_at) VALUES (?,?,?,1,?)",
+                [(desk.config.name, replacement, generation, _iso(time.time())),
+                 ("secondary", target, sessions.get(target)["session_generation"], _iso(time.time()))])
+
+    await store.submit(retain_bindings)
+    return replacement, generation
+
+
+def test_subscription_claim_follows_current_primary(tmp_path):
+    from notification_answer_fixture import fixture
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, _, _, sessions, store):
+            desk, target, _, notice = await _immediate_fixture(queue, sessions, store)
+            replacement, generation = await _replace_primary(desk, target, sessions, store)
+            claim = await store.claim_outbound_notice(notice["notice_id"], owner=queue.owner, lease_s=1)
+            assert (claim["recipient_stream_id"], json.loads(claim["metadata"])["root_generation"]) == (
+                replacement, generation)
+
+    asyncio.run(run())
+
+
+async def _reopen_primary(sessions, store, generation):
+    await store.mark_closed(HOST, "v2-test", closed_at=_iso(time.time()),
+                            pane_status="pane_dead", expected_generation=generation)
+    await sessions.open(HOST, "v2-test", provider="codex", visibility="visible")
+
+
+@pytest.mark.parametrize("binding_change", ["replace", "reopen"])
+def test_subscription_first_input_intent_requires_current_primary(tmp_path, binding_change):
+    from notification_answer_fixture import fixture
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, comms, _, sessions, store):
+            desk, target, generation, notice = await _immediate_fixture(queue, sessions, store)
+            claim = await store.claim_outbound_notice(notice["notice_id"], owner=queue.owner, lease_s=1)
+            assert claim["recipient_stream_id"] == target
+            route, body = await comms._route({"stream_id": target, "message": claim["body"]})
+            if binding_change == "replace":
+                await _replace_primary(desk, target, sessions, store)
+            else:
+                await _reopen_primary(sessions, store, generation)
+            with pytest.raises(VerbError, match="current primary"):
+                await comms._prepare_answer_input({"tell_id": claim["tell_id"],
+                    "_outbound_notice_kind": NOTICE_KIND, "_outbound_notice_id": claim["notice_id"],
+                    "_notification_answer_generation": generation},
+                    route, body, EventWatermark(target, 0, "reachable"))
+            assert await store.get_tell_delivery(claim["tell_id"]) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("original_evidence", [True, False])
+def test_subscription_original_proof_settles_after_recipient_generation_changes(tmp_path, original_evidence):
+    from notification_answer_fixture import fixture
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, comms, provider, sessions, store):
+            _, target, generation, notice = await _immediate_fixture(queue, sessions, store)
+            claim = await store.claim_outbound_notice(notice["notice_id"], owner=queue.owner, lease_s=1)
+            birth = (await store.fetch_session(HOST, "v2-test"))["created_at"]
+            route, body = await comms._route({"stream_id": target, "message": claim["body"]})
+            body = ensure_notice_marker(claim["tell_id"], body)
+            await comms._prepare_answer_input({"tell_id": claim["tell_id"],
+                "_outbound_notice_kind": NOTICE_KIND, "_outbound_notice_id": claim["notice_id"],
+                "_notification_answer_generation": generation},
+                route, body, EventWatermark(target, 0, "reachable"))
+            if original_evidence:
+                await provider.user(body)
+            await _reopen_primary(sessions, store, generation)
+            assert sessions.get(target)["session_generation"] != generation
+            assert (await store.fetch_session(HOST, "v2-test"))["created_at"] != birth
+            if not original_evidence:
+                await provider.user(body)
+            assert await store.fail_outbound_notice(notice["notice_id"], owner=queue.owner, error="fixture retry",
+                next_attempt_at=time.time(), next_action="read proof", count_attempt=False)
+            assert await queue.deliver_now(notice["notice_id"]) is original_evidence
+            reply = await store.get_tell_delivery(claim["tell_id"])
+            assert reply["reply"]["submission_confirmed"] is original_evidence
+            assert reply["reply"]["submission_attempts"] == int(original_evidence)
+            assert reply["delivery"]["proof_generation"] == generation
+            assert reply["delivery"]["proof_session_created_at"] == birth
+            assert provider.pastes == []
 
     asyncio.run(run())

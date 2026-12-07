@@ -1009,6 +1009,9 @@ class Comms:
         host, name = self.sessions.split(target)
         current = await self.store.fetch_session(host, name)
         if current is None or current.get("session_generation") != generation:
+            if delivery.get("subscription_notice_id"):
+                return await self.store.promote_tell_delivery(
+                    tell_id, str(prior["payload_digest"]), reconcile=True) or prior
             return prior
         watermark = EventWatermark(target, int(delivery.get("proof_watermark") or 0),
             str(delivery.get("proof_watermark_state") or "unreachable"),
@@ -1728,6 +1731,9 @@ class Comms:
                     "submission_attempts": 0, "delivered_at": None,
                     "request_payload_hash": payload_digest(target, body),
                     **watermark_fields(watermark)}
+        if msg.get("_outbound_notice_kind") == "spec_completion_subscription":
+            delivery.update(subscription_notice_id=msg["_outbound_notice_id"], outbound_notice=True,
+                            proof_generation=msg["_notification_answer_generation"])
         if attachment := msg.get("_front_desk_attachment"):
             current = self.sessions.get(target) or {}
             delivery.update(front_desk_attachment=attachment,

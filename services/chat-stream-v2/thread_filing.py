@@ -141,8 +141,7 @@ def _file_completion(conn, row, state):
         if goal:
             targets.append(("goal", goal))
         tags.add_tags(conn, entry, targets, origin="event")
-        return entry
-    return None
+    return entry
 
 
 def _file_receipt(conn, row, start, front_desk, snapshot):

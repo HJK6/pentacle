@@ -366,7 +366,7 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
     if not (tracking or completion or row["kind"] in {"report", "assistant_lane_ruling_result", "operator_close_children"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
-    if not tracking and (row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk)
+    if not tracking and ((not completion and row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk))
             or conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone()):
         return None
     try:
@@ -1025,6 +1025,31 @@ def _activity_summary_conn(conn, stream_id, *, strict):
 
 
 class _RoutingStoreMixin:
+    @staticmethod
+    def _checked_subscription_birth(conn, tell_id, delivery):
+        """Fence the subscription's first intent in the transaction that records it."""
+        import store_lifecycle_authority as authority
+        from sessions import VerbError
+
+        target = delivery["to_stream_id"]
+        generation = delivery["notification_answer_generation"]
+        notice = conn.execute("""SELECT recipient_stream_id, json_extract(metadata,'$.root_generation')
+            FROM v2_outbound_notices WHERE notice_id=? AND tell_id=? AND kind='spec_completion_subscription'
+            AND delivered_at IS NULL AND terminal_at IS NULL""",
+            (delivery["subscription_notice_id"], tell_id)).fetchone()
+        try:
+            desk = authority.front_desk_principal(conn, authority.configured(conn)) or {}
+        except ValueError:
+            desk = {}
+        if (notice is None or tuple(notice) != (target, generation)
+                or (desk.get("stream_id"), desk.get("session_generation")) != (target, generation)
+                or conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,)).fetchone()):
+            raise VerbError("subscription_binding_changed", "subscription input no longer belongs to the current primary")
+        host, name = target.split(":", 1)
+        birth = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?",
+                             (host, name)).fetchone()[0]
+        return birth
+
     async def preflight_assistant_composite_question_operation(
         self, *, stream_id: str, lane_id: str, expected_lane_version: int, operation_id: str,
         operation: str, dispatch_id: str, payload: dict[str, Any], evidence_refs: list[str],

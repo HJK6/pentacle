@@ -500,8 +500,15 @@ def retained_proof(conn, payload, *, deliveries=None):
         "SELECT s.created_at,g.generation FROM sessions s JOIN v2_session_generations g "
         "ON g.host=s.host AND g.session_name=s.session_name "
         "WHERE s.host=? AND s.session_name=?", (host, name)).fetchone()
+    original_subscription = False
     if current is None or (current["created_at"], current["generation"]) != (birth, generation):
-        return None
+        # Only this receipt pins the birth in the same transaction that checks
+        # both the queued recipient and the current primary generation.
+        original_subscription = bool(
+            delivery.get("subscription_notice_id") and delivery.get("notification_answer_generation") == generation
+            and current is not None and current["created_at"] != birth and current["generation"] != generation)
+        if not original_subscription:
+            return None
     matches = []
     # Per-CALL input digests: each distinct representation of `text` is hashed at
     # most once, and only if a comparison below actually needs it.
@@ -534,6 +541,11 @@ def retained_proof(conn, payload, *, deliveries=None):
     for tail in tails:
         try:
             event = tail.event()
+            if original_subscription:
+                raw = event.get("raw") or {}
+                if (event.get("kind") != "USER" or raw.get("is_sidechain")
+                        or raw.get("subtype") in {"queued-command", "synthetic-user"}):
+                    continue
             candidate_wire = delivery_wire(event)
             if (delivery.get("proof_event_id") is None and event.get("kind") in {"USER", "TELL"}
                     and isinstance(candidate_wire, str) and candidate_wire != text and text in candidate_wire
