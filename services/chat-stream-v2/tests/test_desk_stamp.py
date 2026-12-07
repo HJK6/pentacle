@@ -199,12 +199,11 @@ def test_plain_seat_desk_send_receipt_landed_and_duplicate_request_id_one_delive
     assert len(pastes) == 1 and STAMPED in pastes[0]
     assert first["delivery"] == "landed" and first["submission_confirmed"] is True
     assert second["coalesced"] is True and second["do_not_resubmit"] is True and second["delivery"] == "landed"
-    # Append-only rows: every row for the request carries the exact stamped display text;
-    # exactly one is the physical landed delivery, later rows are coalesced replays of it.
+    # Every row carries the exact stamped text. Exact replay writes no receipt.
     assert {r["display_text"] for r in rows} == {STAMPED}
     physical = [r for r in rows if r["state"] == "landed" and not str(r["reason"] or "").startswith("coalesced_replay:")]
     assert len(physical) == 1
-    assert [r["reason"] for r in rows if str(r["reason"] or "").startswith("coalesced_replay:")] == ["coalesced_replay:desk-r1"]
+    assert not any(str(r["reason"] or "").startswith("coalesced_replay:") for r in rows)
     assert receipt["state"] == "landed" and receipt["delivery"] == "landed"
     assert _PEER_TELL_RE.search(STAMPED) is None
 

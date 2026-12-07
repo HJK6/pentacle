@@ -7,6 +7,7 @@ Server's real drain, then reopens the database; it is not a process-kill proof.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
@@ -136,9 +137,12 @@ async def _assert_not_landed(store: Store, claim: dict) -> list[dict]:
     assert rows[1]["receipt_rowid"] > rows[0]["receipt_rowid"]
     for field in (
         "receipt_id", "request_id", "to_stream_id", "wire_digest",
-        "display_text", "attachments_json", "optimistic_id", "meta_json",
+        "display_text", "attachments_json", "optimistic_id",
     ):
         assert rows[1][field] == claim[field]
+    admitted_meta = json.loads(claim["meta_json"])
+    admitted_meta.pop("_send_lifecycle")
+    assert json.loads(rows[1]["meta_json"]) == admitted_meta
     assert rows[1]["attempts"] is None
     return rows
 
@@ -170,9 +174,8 @@ async def _retry_once_and_coalesce(comms: Comms, store: Store, remote: FakeTmux,
     assert duplicate["receipt_id"] == landed["receipt_id"]
     assert len(remote.pastes) == 1 and remote.enters == 0
     final = await _history(store)
-    assert len(final) == 7 and final[:6] == rows
+    assert final == rows
     assert final[-1]["state"] == final[-1]["delivery"] == "landed"
-    assert final[-1]["reason"] == f"coalesced_replay:{REQUEST}"
     assert all(row["request_id"] == REQUEST for row in final)
     assert [row["receipt_rowid"] for row in final] == sorted({row["receipt_rowid"] for row in final})
 
@@ -257,7 +260,7 @@ def test_cancellation_after_paste_keeps_receipt_uncertain(tmp_path: Path) -> Non
             assert duplicate["do_not_resubmit"] is True
             assert len(remote.pastes) == 1 and remote.enters == 0
             final = await _history(store)
-            assert len(final) == 4 and final[:3] == rows
+            assert final == rows
             assert all(row["state"] == row["delivery"] == "accepted" for row in final)
             assert all(row["reason"] != REASON for row in final)
         finally:
@@ -432,7 +435,7 @@ def test_held_ingress_does_not_materialize_or_become_retryable(tmp_path: Path) -
             duplicate = await comms.send(_payload())
             assert duplicate["coalesced"] is True
             assert duplicate["delivery"] == "persisted"
-            assert len(await _history(store)) == 3
+            assert await _history(store) == rows
             _no_input(comms, remote)
         finally:
             store.stop()

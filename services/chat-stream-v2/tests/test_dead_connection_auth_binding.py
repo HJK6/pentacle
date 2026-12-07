@@ -261,15 +261,9 @@ def test_repeated_disconnected_sends_land_once_without_stale_bindings(tmp_path, 
                 assert queried["found"] is True
                 assert len(queried["receipts"]) == 1
                 assert queried["receipts"][0]["state"] == "landed"
-                # Existing replay semantics append one mirrored landed row,
-                # without a second logical claim or a second delivery.
                 replay_rows = await receipts(request_id)
-                assert replay_rows[:3] == rows
-                assert len(replay_rows) == 4
-                assert replay_rows[3]["state"] == replay_rows[3]["delivery"] == "landed"
-                assert replay_rows[3]["submission_confirmed"] == 1
-                assert replay_rows[3]["reason"] == f"coalesced_replay:{request_id}"
-                assert queried["receipts"][0]["receipt_id"] == replay_rows[3]["receipt_id"]
+                assert replay_rows == rows
+                assert queried["receipts"][0]["receipt_id"] == rows[-1]["receipt_id"]
                 assert len(provider.pastes) == cycle + 1
                 assert provider.enters == enters_before_replay
                 await reconnected.close()

@@ -7,6 +7,7 @@ import logging
 import sqlite3
 from bisect import bisect_right
 from contextlib import closing
+from dataclasses import dataclass
 
 from submission_events import EventProof, provider_text_digest
 from retention import (history_query, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE,
@@ -480,6 +481,209 @@ def _exact_tail_event(conn, target, birth, watermark, anchor):
     return () if row is None else (_TailEvent(row["event_id"], row["event_json"]),)
 
 
+def _retained_send_tail(conn, target, birth, watermark, anchor):
+    """Merge hot and retained send occurrences when the archive covers this window."""
+    from receipt_proof import ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT, has_retained_event_tail
+
+    if not has_retained_event_tail(conn):
+        return None
+    where = "WHERE stream_id=? AND session_created_at=? AND event_id>?"
+    params = (target, birth, watermark)
+    if anchor is not None:
+        if type(anchor) is not int or not watermark < anchor <= _SQLITE_MAX_INTEGER:
+            return ()
+        where += " AND event_id=?"
+        params += (anchor,)
+    sql = "SELECT event_id,event_json,event_key,identity FROM {} " + where + " ORDER BY event_id LIMIT ?"
+    archived = conn.execute(
+        sql.format("receipt_archive.session_event_tail"), (*params, ARCHIVE_USER_LIMIT + 1),
+    ).fetchall()
+    if not archived:
+        return None
+    hot = conn.execute(sql.format("session_event_tail"), (*params, HOT_ROW_LIMIT + 1)).fetchall()
+    if len(archived) > ARCHIVE_USER_LIMIT or len(hot) > HOT_ROW_LIMIT:
+        return ()
+    occurrences = {}
+    for row in hot + archived:
+        event_id, payload, event_key, identity = row
+        saved = (payload, event_key, identity)
+        if occurrences.setdefault(event_id, saved) != saved:
+            return ()
+    return tuple(_TailEvent(event_id, values[0]) for event_id, values in sorted(occurrences.items()))
+
+
+@dataclass(frozen=True)
+class SendUserOccurrence:
+    anchor: int
+    first_id: int
+    member_ids: frozenset[int]
+    timestamp: str
+
+    def proof(self, delivery):
+        return EventProof("proven", delivery["to_stream_id"], delivery["proof_watermark"],
+                          event_id=self.anchor, event_ts=self.timestamp).audit_fields()
+
+
+_SEND_EVENT_FIELDS = "event_id,stream_id,session_created_at,identity,event_key,event_json"
+
+
+def _send_event_copies(conn, tables, event_id):
+    return [row for table, _ in tables if (row := conn.execute(
+        f"SELECT {_SEND_EVENT_FIELDS} FROM {table} WHERE event_id=?", (event_id,),
+    ).fetchone()) is not None]
+
+
+def _send_occurrence_group(conn, tables, target, birth, identity):
+    """Check both representations of every local locator, even outside the tail window."""
+    members = {}
+    for table, limit in tables:
+        rows = conn.execute(
+            f"SELECT {_SEND_EVENT_FIELDS} FROM {table} "
+            "WHERE stream_id=? AND session_created_at=? AND identity=? LIMIT ?",
+            (target, birth, identity, limit + 1),
+        ).fetchall()
+        if len(rows) > limit:
+            return None
+        for row in rows:
+            event_id = row["event_id"]
+            if event_id not in members:
+                if len(tables) > 1 and any(
+                        tuple(copy) != tuple(row) for copy in _send_event_copies(conn, tables, event_id)):
+                    return None
+                members[event_id] = row
+    return members
+
+
+def _send_user_candidate(event, wire, digests):
+    return (delivery_wire(event) == wire or
+            isinstance(event.get("provider_text_digest"), str) and event["provider_text_digest"] in digests)
+
+
+def _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor):
+    from receipt_proof import epoch
+
+    target, wire = delivery["to_stream_id"], delivery["text"]
+    generation = delivery["proof_generation"]
+    stamp, stamped, occurrence = None, {}, None
+    for local_id, row in members.items():
+        encoded = row["event_json"]
+        if hashlib.sha256(encoded.encode("utf-8")).hexdigest() != row["event_key"]:
+            return None
+        event = json.loads(encoded)
+        raw = event.get("raw")
+        raw = raw if isinstance(raw, dict) else {}
+        at = epoch(event.get("timestamp"))
+        digest = event.get("provider_text_digest")
+        provider = event.get("provider")
+        if (event.get("kind") != "USER" or event.get("stream_id") != target
+                or not isinstance(provider, str) or not provider
+                or event.get("session_generation", generation) != generation
+                or at is None or at < claim_time
+                or ("peer_wire_text" in raw and raw["peer_wire_text"] != wire)
+                or (delivery_wire(event) != wire
+                    and (event.get("text") != caption or not _send_user_candidate(event, wire, digests)))
+                or ("provider_text_digest" in event and (not isinstance(digest, str) or digest not in digests))
+                or raw.get("subtype") == "queued-command" or raw.get("daemon_notice")
+                or raw.get("bug_ref") == "ambiguous_delivery_span"):
+            return None
+        description = (provider, at)
+        if occurrence is not None and occurrence != description:
+            return None
+        occurrence = description
+        owner = (event.get("request_id"), event.get("receipt_id"))
+        if owner == (None, None):
+            continue
+        if (not all(isinstance(key, str) and key for key in owner) or not owns(event)
+                or (stamp is not None and owner != stamp)):
+            return None
+        stamp = owner
+        stamped[local_id] = event["timestamp"]
+    if not stamped:
+        return None
+    chosen = min(stamped) if anchor is None else anchor
+    if chosen not in stamped:
+        return None
+    return SendUserOccurrence(chosen, min(members), frozenset(members), stamped[chosen])
+
+
+def send_user_occurrence(conn, delivery, claim_time, caption, owns):
+    """Find the unique durable provider occurrence for an ordinary physical send."""
+    from receipt_proof import ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT, has_retained_event_tail
+
+    target = delivery.get("to_stream_id")
+    birth = delivery.get("proof_session_created_at")
+    generation = delivery.get("proof_generation")
+    watermark = delivery.get("proof_watermark")
+    wire = delivery.get("text")
+    anchor = delivery.get("proof_event_id")
+    if (claim_time is None or not birth or not generation or not isinstance(wire, str)
+            or type(watermark) is not int or not 0 <= watermark <= _SQLITE_MAX_INTEGER
+            or delivery.get("proof_watermark_state") != "reachable"
+            or (anchor is not None and (type(anchor) is not int or not watermark < anchor <= _SQLITE_MAX_INTEGER))):
+        return None
+    if operator_dispatch(conn, target, wire, generation):
+        return None
+    tables = [("session_event_tail", HOT_ROW_LIMIT)]
+    if has_retained_event_tail(conn):
+        tables.append(("receipt_archive.session_event_tail", ARCHIVE_USER_LIMIT))
+    digests = {provider_text_digest(wire), provider_text_digest(strip_peer_delivery(wire))}
+    try:
+        identities = set()
+        if anchor is not None:
+            copies = _send_event_copies(conn, tables, anchor)
+            if (not copies or any(tuple(copy) != tuple(copies[0]) for copy in copies[1:])
+                    or copies[0]["stream_id"] != target or copies[0]["session_created_at"] != birth
+                    or not copies[0]["identity"]):
+                return None
+            identities.add(copies[0]["identity"])
+        else:
+            for table, limit in tables:
+                tail = conn.execute(
+                    f"SELECT event_json,identity FROM {table} "
+                    "WHERE stream_id=? AND session_created_at=? AND event_id>? ORDER BY event_id LIMIT ?",
+                    (target, birth, watermark, limit + 1),
+                ).fetchall()
+                if len(tail) > limit:
+                    return None
+                for row in tail:
+                    event = json.loads(row["event_json"])
+                    if event.get("kind") not in {"USER", "TELL"}:
+                        continue
+                    candidate_wire = delivery_wire(event)
+                    if _send_user_candidate(event, wire, digests):
+                        if event.get("kind") != "USER" or not row["identity"]:
+                            return None
+                        identities.add(row["identity"])
+                    elif (isinstance(candidate_wire, str) and wire in candidate_wire
+                          and not operator_dispatch(conn, target, candidate_wire, generation)):
+                        return None  # Preserve the unsplit ambiguous-span barrier.
+        winner = None
+        for identity in identities:
+            members = _send_occurrence_group(conn, tables, target, birth, identity)
+            if not members:
+                return None
+            first_id = min(members)
+            if first_id <= watermark or any(conn.execute(
+                    f"SELECT 1 FROM {table} WHERE stream_id=? AND session_created_at<>? "
+                    "AND identity=? AND (event_id<? OR julianday(session_created_at)<julianday(?)) LIMIT 1",
+                    (target, birth, identity, first_id, birth),
+            ).fetchone() for table, _ in tables):
+                if anchor is not None:
+                    return None
+                continue
+            if winner is not None:
+                return None
+            winner = _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor)
+            if winner is None:
+                return None
+    except (TypeError, ValueError, AttributeError, sqlite3.Error):
+        return None
+    if winner is not None and not _has_rival_tell(
+            conn, delivery, winner.first_id, provider_text_digest(wire), deliveries=None):
+        return winner
+    return None
+
+
 def retained_proof(conn, payload, *, deliveries=None):
     """Run inside the promotion transaction; never infer missing original anchors."""
     delivery = payload.get("delivery") or {}
@@ -520,8 +724,9 @@ def retained_proof(conn, payload, *, deliveries=None):
     # The retained history may be older than the current 500-event live tail.
     reuse = deliveries.reuse if deliveries is not None else None
     anchor = delivery.get("proof_event_id")
-    tails = None
-    if (reuse is not None and reuse.exact_anchors and type(anchor) is int
+    tails = (_retained_send_tail(conn, target, birth, watermark, anchor)
+             if "_send_receipt_id" in delivery else None)
+    if (tails is None and reuse is not None and reuse.exact_anchors and type(anchor) is int
             and _SQLITE_MIN_INTEGER <= anchor <= _SQLITE_MAX_INTEGER
             and watermark <= _SQLITE_MAX_INTEGER and _lookup_string(birth)
             and reuse.dispatch_contains(conn, target, text, generation) is not None):
@@ -541,7 +746,9 @@ def retained_proof(conn, payload, *, deliveries=None):
             if (event.get("stream_id", target) == target
                     and (event.get("kind") == "USER" or (event.get("kind") == "TELL"
                          and isinstance((event.get("raw") or {}).get("peer_wire_text"), str)))
-                    and delivery_wire(event) == text
+                    and (delivery_wire(event) == text or (
+                        "_send_receipt_id" in delivery and event.get("provider_text_digest") == raw_input_digest()
+                    ))
                     and ("provider_text_digest" not in event or event["provider_text_digest"] in accepted_input_digests())
                     and not _has_operator_dispatch(conn, target, text, generation, reuse)
                     and (delivery.get("proof_event_id") is None or delivery["proof_event_id"] == tail.event_id)):
@@ -551,8 +758,15 @@ def retained_proof(conn, payload, *, deliveries=None):
     if len(matches) != 1:
         return None
     event_id, timestamp = matches[0]
-    # Bare operator/system text lacks the unique peer tell-id envelope. Another
-    # overlapping identical input makes ownership ambiguous, even with one USER.
+    if _has_rival_tell(conn, delivery, event_id, raw_input_digest(), deliveries=deliveries):
+        return None
+    return EventProof("proven", target, watermark, event_id=event_id,
+                      event_ts=str(timestamp) if timestamp else None).audit_fields()
+
+
+def _has_rival_tell(conn, delivery, event_id, digest, *, deliveries):
+    target, text = delivery['to_stream_id'], delivery['text']
+    generation, watermark = delivery['proof_generation'], delivery['proof_watermark']
     rows = deliveries.rows_for(conn, target, text) if deliveries is not None else None
     for row in (rows if rows is not None else conn.execute("SELECT tell_id,reply FROM v2_tell_deliveries")):
         if row["tell_id"] == delivery.get("tell_id"):
@@ -567,23 +781,33 @@ def retained_proof(conn, payload, *, deliveries=None):
                     and not (type(upper) is int and upper <= watermark)
                     and (deliveries.text_digest(conn, row) if rows is not None
                          else provider_text_digest(other.get("text")))
-                    == raw_input_digest()):
-                return None
+                    == digest):
+                return True
         except (TypeError, ValueError, AttributeError):
-            return None  # Unverifiable ownership never establishes delivery.
-    return EventProof("proven", target, watermark, event_id=event_id,
-                      event_ts=str(timestamp) if timestamp else None).audit_fields()
+            return True  # Unverifiable ownership never establishes delivery.
+    return False
 
 
-def send_proofs(conn, target, text):
+
+def send_proofs(conn, target, text, *, scope=None, watermark_before=None):
     """Read only daemon pre-input receipt JSON; public meta is voice-only."""
     attempts = {}
     no_input = set()
+    filters = ""
+    parameters = [target, text]
+    if scope is not None:
+        filters += (" AND json_extract(meta_json,'$._input_proof.proof_session_created_at')=?"
+                    " AND json_extract(meta_json,'$._input_proof.proof_generation')=?")
+        parameters.extend(scope)
+    if watermark_before is not None:
+        filters += " AND json_extract(meta_json,'$._input_proof.proof_watermark')<?"
+        parameters.append(watermark_before)
     rows = history_query(conn,
         "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
+        "AND COALESCE(reason,'') NOT LIKE 'coalesced_replay:%' "
         f"AND {RECEIPT_PROOF_PREDICATE} "
-        f"AND instr(?,{RECEIPT_PROOF_WIRE})>0 ORDER BY rowid LIMIT 513",
-        (target, text)).fetchall()
+        f"AND instr(?,{RECEIPT_PROOF_WIRE})>0{filters} ORDER BY rowid LIMIT 513",
+        parameters, receipt_stream=target).fetchall()
     if len(rows) > 512:
         return  # Unbounded/ambiguous history is never an origin grant.
     for row in rows:
@@ -592,7 +816,7 @@ def send_proofs(conn, target, text):
             proof = meta.get("_input_proof")
         except (TypeError, ValueError):
             continue
-        key = row["receipt_id"]
+        key = row["request_id"], row["receipt_id"]
         # A durable not_started outcome disqualifies the earlier pre-input
         # anchor. Other not_landed outcomes can still have physically pasted.
         if meta.get("pool_input_not_started") is True:
@@ -604,8 +828,8 @@ def send_proofs(conn, target, text):
         # Later completion may not overwrite an already-consumed occurrence.
         if previous is None or proof.get("proof_event_id") is not None:
             attempts[key] = (row, proof)
-    for row, proof in attempts.values():
-        if row["receipt_id"] in no_input:
+    for key, (row, proof) in attempts.items():
+        if key in no_input:
             continue
         length = proof.get("wire_length")
         if type(length) is not int or length <= 0 or not isinstance(text, str):
@@ -619,6 +843,7 @@ def send_proofs(conn, target, text):
             wire = positions[0]
             yield {"payload_digest": proof["wire_sha256"], "delivery": {
                 **proof, "tell_id": f"send:{row['receipt_id']}", "text": wire,
+                "_send_request_id": row["request_id"],
                 "request_payload_hash": proof["wire_sha256"], "_send_receipt_id": row["receipt_id"],
             }}, row
 

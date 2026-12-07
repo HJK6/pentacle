@@ -277,16 +277,31 @@ def test_other_assistant_keeps_original_ingress_behavior():
 
 
 def test_operator_send_stays_alone_and_peer_send_is_held(tmp_path):
+    from ingest import append_ingested_event
     from notification_answer_fixture import fixture
+    from v2_runtime import iso_now
+
     async def run():
         async with fixture(tmp_path,host='fixture-host') as (_notify,_queue,comms,provider,sessions,store):
             target='fixture-host:v2-test'
+            async def discard(_frame):
+                pass
+
+            async def user(text):
+                await append_ingested_event(store, discard, {
+                    "kind": "USER", "stream_id": target, "provider": "codex", "text": text,
+                    "timestamp": iso_now(), "raw": {"record_id": f"front-desk-{len(provider.pastes)}"},
+                }, recent_limit=500)
+
+            provider.user = user
             composite=_desk(store,target,sessions.get(target)['session_generation'])
             comms.front_desk_digest=composite.front_desk_digest
             first=await comms.send({'stream_id':target,'text':'START: peer','request_id':'peer-send'})
             assert first['delivery']=='persisted' and provider.pastes==[]
+            await user('START: peer')
             again=await comms.send({'stream_id':target,'text':'START: peer','request_id':'peer-send'})
             assert again['delivery']=='persisted' and len(await composite.front_desk_digest._rows(target))==1
+            assert not (await store.get_send_receipt(target, 'peer-send'))["submission_confirmed"]
             result=await comms.send({'stream_id':target,'text':'operator command','request_id':'operator-send',
                 '_auth_context':{'operator_authenticated':True}})
             assert result['delivery']=='landed' and provider.pastes==['operator command']

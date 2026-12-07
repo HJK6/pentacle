@@ -528,9 +528,33 @@ async def _bound_close_journey(tmp_path, monkeypatch, requests, *, between=None,
                 assert echo["kind"] == "TELL"
                 event_ids.append(await append_ingested_event(store, broadcast, echo, recent_limit=500))
         else:
+            # Recreate the older binder's partial commit. The current native
+            # USER path normally settles before the close gets this far.
             echo = {"kind": "USER", "stream_id": target, "provider": "claude", "uuid": "echo-bound",
                     "text": tmux.pastes[0], "timestamp": event_time}
-            event_id = await store.append_session_event(target, echo, identity="echo-bound", limit=500)
+            first = await store.get_send_receipt(target, requests[0])
+            echo.update(request_id=requests[0], receipt_id=first["receipt_id"])
+
+            def record_bound_echo(conn):
+                event_id = store._insert_session_event_conn(conn, target, birth, echo, "echo-bound")
+                conn.commit()
+                return event_id
+
+            event_id = await store.submit(record_bound_echo)
+            for request in requests:
+                previous = await store.submit(lambda conn: conn.execute(
+                    "SELECT * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? ORDER BY rowid DESC LIMIT 1",
+                    (target, request)).fetchone())
+                meta = json.loads(previous["meta_json"])
+                meta["_input_proof"].update(proof_state="proven", proof_event_id=event_id)
+                await store.append_send_receipt(
+                    to_stream_id=target, request_id=request, receipt_id=previous["receipt_id"],
+                    state="accepted", delivery=previous["delivery"], submission_confirmed=False,
+                    wire_text=tmux.pastes[0], display_text=previous["display_text"], attachments=[],
+                    reason=previous["reason"], attempts=previous["attempts"], from_stream_id=previous["from_stream_id"],
+                    actor_stream_id=previous["actor_stream_id"], actor_trusted=bool(previous["actor_trusted"]),
+                    meta_json=json.dumps(meta),
+                )
             event_ids = [event_id] * len(requests)
         for request, event_id in zip(requests, event_ids, strict=True):
             assert event_id is not None
@@ -758,8 +782,7 @@ def test_close_revalidates_the_bound_tell_after_archive_read(tmp_path, monkeypat
 
 
 def test_one_echo_for_two_identical_sends_promotes_neither_and_sweeps_both(tmp_path, monkeypatch):
-    """Review re-read R1: one echo binds every identical pending send; the
-    existing transition refuses (peers == 2), so both are swept with notices."""
+    """An inherited binding cannot credit the same echo to either rival window."""
     async def go():
         receipts, notices = await _bound_close_journey(tmp_path, monkeypatch, ["send-a", "send-b"])
         assert all(_swept(receipt) for receipt in receipts.values()), receipts

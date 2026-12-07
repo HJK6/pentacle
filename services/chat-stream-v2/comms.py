@@ -367,6 +367,7 @@ class SendPlan:
     wire_text: str
     optimistic_id: str | None
     meta: dict[str, Any] = field(default_factory=dict)
+    lifecycle: tuple[str | None, str] | None = None
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
 
@@ -1942,10 +1943,14 @@ class Comms:
         """Preserved non-item4 general send/tell event receipt seam."""
         if not stream_id:
             return False
+        send_proof = {}
         if isinstance(timing := request_timing.get(), SendAttempt):
             timing.proof_polls += 1
+            source = getattr(timing, "physical_send", None)
+            if source is not None:
+                send_proof["physical_send"] = (*source, body)
         tail = await self.store.fetch_session_event_tail_for_proof(
-            stream_id, limit=500, after_daemon_seq=watermark,
+            stream_id, limit=500, after_daemon_seq=watermark, **send_proof,
         )
         matches = [event for event in tail
             if self._daemon_seq(event) > watermark
@@ -1953,6 +1958,11 @@ class Comms:
         system_matches = [event for event in matches if event.get("kind") == "SYSTEM"]
         if system_matches:
             return len(system_matches) == 1
+        if send_proof:
+            for event in matches:
+                if event.get("kind") == "USER" and (event.get("raw") or {}).get("subtype") != "queued-command":
+                    timing.owned_user_anchor = event["daemon_seq"]
+                    break
         return bool(matches)
 
 
@@ -2027,7 +2037,7 @@ class Comms:
             display_text=display_text,
             attachments=attachments,
             wire_text=self._peer_delivery_wire(msg, "send", send_anchor, wire_body),
-            optimistic_id=str(msg.get("optimistic_id") or "") or None,
+            optimistic_id=str(msg.get("optimistic_id") or "").strip() or None,
             meta=meta,
         )
 
@@ -2064,6 +2074,7 @@ class Comms:
             wire_text=wire_text,
             optimistic_id=plan.optimistic_id,
             meta=plan.meta,
+            lifecycle=plan.lifecycle,
         )
 
     async def _send_enter(self, tmux: Any, name: str) -> str | None:
@@ -2282,22 +2293,26 @@ class Comms:
         confirmation_pending: bool = False,
         provider_queued: bool = False,
         phase: str | None = None,
+        projection: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        projection = await self._append_send_receipt(
-            plan,
-            request_id=request_id,
-            receipt_id=receipt_id,
-            state=state,
-            delivery=delivery,
-            submission_confirmed=submission_confirmed,
-            reason=reason,
-            attempts=attempts,
-        )
+        if projection is None:
+            projection = await self._append_send_receipt(
+                plan, request_id=request_id, receipt_id=receipt_id, state=state, delivery=delivery,
+                submission_confirmed=submission_confirmed, reason=reason, attempts=attempts,
+            )
         if projection.get("reason") == SWEPT_REASON:
             # The seat closed in the proof window and the sweep already told the sender.
             state = delivery = "not_landed"
             submission_confirmed, reason, provider_queued = False, SWEPT_REASON, False
             confirmation_pending = False
+        elif delivery == COMMITTED_PENDING_PROOF and projection.get("submission_confirmed"):
+            state = delivery = "landed"
+            submission_confirmed, reason = True, projection.get("reason")
+            confirmation_pending = False
+        elif delivery == "landed" and projection.get("delivery") == COMMITTED_PENDING_PROOF:
+            state, delivery = "accepted", COMMITTED_PENDING_PROOF
+            submission_confirmed, reason = False, projection.get("reason")
+            action_committed = confirmation_pending = True
         target = str(plan.route["final_target"])
         host, name = self.sessions.split(target)
         result: dict[str, Any] = {
@@ -2421,11 +2436,13 @@ class Comms:
                         recovery_verb="send", message=plan.message)
                     except AccountError as exc:
                         raise VerbError(str(exc),str(exc),phase="not_started",**exc.context) from None
+                current = (locked[0] if locked is not None else await self.store.fetch_session(host, name)) or {}
+                lifecycle = (current.get("created_at"), current.get("session_generation") or "")
+                if plan.lifecycle is not None and plan.lifecycle != lifecycle:
+                    raise VerbError("stale_session_generation", "target changed before input", phase="not_started")
                 if self.capacity_retry is not None:
                     await self.capacity_retry.cancel_input(target)
-                # Persist the actual winning attempt's final-wire anchors before
-                # native input. Public/client metadata never supplies this key.
-                current = (locked[0] if locked is not None else await self.store.fetch_session(host, name)) or {}
+                # Persist the actual winning attempt's final-wire anchors before native input.
                 watermark = await self.submission_proof.watermark(target)
                 plan.meta["_input_proof"] = {
                     **self._tell_sender_provenance(plan.message),
@@ -2487,6 +2504,9 @@ class Comms:
 
         reason = pane_mode_reason or "submit_unconfirmed"
         if confirmed:
+            anchor = getattr(request_timing.get(), "owned_user_anchor", None)
+            if anchor is not None and not provider_queued:
+                plan.meta["_input_proof"].update(proof_state="proven", proof_event_id=anchor)
             # A prompt held in the provider's native queue is delivered (the TUI
             # owns it and will submit it when the running turn ends) but is not a
             # turn yet. ``delivery`` stays ``landed`` for every existing consumer;
@@ -2544,46 +2564,27 @@ class Comms:
     async def _coalesced_send_result(
         self, plan: SendPlan, *, request_id: str, receipt_id: str, winner: dict[str, Any],
     ) -> dict[str, Any]:
-        """Resolve a retry that coalesced onto an already-claimed logical send.
-
-        Appends THIS request_id's own correlated receipt mirroring the winner's
-        delivery (so a client polling this request_id reconciles from
-        retry-eligible to the winner's state) with a ``coalesced_replay:<winner>``
-        reason pointing at the replayed delivery, and returns a do-not-resubmit
-        result. No pane paste is issued — the physical delivery already happened
-        (or is in flight) under the winner's request_id.
-        """
+        """Return the observed owner after Store admission has resolved the key."""
         winner_state = str(winner.get("state") or "accepted")
         winner_delivery = str(winner.get("delivery") or winner_state)
         winner_confirmed = bool(winner.get("submission_confirmed"))
         winner_request_id = str(winner.get("request_id") or request_id)
-        # Replaying this physical request retains its original validated meta.
-        # A rotated request owns its own meta, even when its delivery coalesces.
-        own_receipt = await self.store.get_send_receipt(
-            str(plan.route["final_target"]), request_id,
-        )
-        if own_receipt is not None:
-            plan = replace(plan, meta=normalize_send_meta(own_receipt.get("meta")))
-        if not winner_confirmed and winner.get("replay_source"):
-            plan.meta["_replay_source"] = winner["replay_source"]
+        winner_receipt_id = str(winner.get("receipt_id") or receipt_id)
+        source = winner.get("replay_source")
+        if source:
+            winner_request_id, winner_receipt_id = source
         winner_attempts = winner.get("attempts")
-        winner_attempts = winner_attempts if isinstance(winner_attempts, int) else None
-        # A replay of a send the provider holds in its native queue stays queued.
-        # The winner may itself be a replay ("coalesced_replay:<id>;provider_queued").
         winner_reason = str(winner.get("reason") or "")
         from account_pool_control import POOL_ERRORS
         if winner_reason in POOL_ERRORS:
-            plan.meta['pool_refusal']=(winner.get('meta') or {}).get('pool_refusal') or {'reason':winner_reason}
-            return await self._send_result(plan,request_id=request_id,receipt_id=receipt_id,
-                state='not_landed',delivery='not_landed',submission_confirmed=False,reason=winner_reason,attempts=0)
-        winner_queued = winner_reason == "provider_queued" or winner_reason.endswith(";provider_queued")
-        await self._append_send_receipt(
-            plan, request_id=request_id, receipt_id=receipt_id,
-            state=winner_state, delivery=winner_delivery,
-            submission_confirmed=winner_confirmed,
-            reason=f"coalesced_replay:{winner_request_id}" + (";provider_queued" if winner_queued else ""),
-            attempts=winner_attempts,
-        )
+            pool_refusal = (winner.get("meta") or {}).get("pool_refusal") or {"reason": winner_reason}
+            return await self._send_result(
+                replace(plan, meta={"pool_refusal": pool_refusal}),
+                request_id=request_id, receipt_id=winner_receipt_id, state="not_landed",
+                delivery="not_landed", submission_confirmed=False, reason=winner_reason, attempts=0,
+                projection=winner,
+            )
+        winner_queued = winner_confirmed and winner_reason == "provider_queued"
         target = str(plan.route["final_target"])
         host, name = self.sessions.split(target)
         result: dict[str, Any] = {
@@ -2591,7 +2592,7 @@ class Comms:
             "msg_id": plan.message.get("msg_id"), "to_stream_id": target,
             "original_target": plan.route["original_target"],
             "forwarded": plan.route["forwarded"], "hops": plan.route["hops"],
-            "receipt_id": str(winner.get("receipt_id") or receipt_id),
+            "receipt_id": winner_receipt_id,
             "delivery": winner_delivery,
             "submission_confirmed": winner_confirmed,
             "coalesced": True,
@@ -2695,12 +2696,10 @@ class Comms:
             )
         receipt_id = f"receipt-{uuid.uuid4()}"
         request_timing.get().physical_receipt = receipt_id
-        # Atomic idempotency claim: collapse retries of ONE logical send (the
-        # client keeps optimistic_id stable and rotates only request_id) into a
-        # single physical delivery. The check + 'accepted' claim run in one
-        # serialized store op so two concurrent retries cannot both win. A
-        # coalesced retry appends its OWN correlated receipt (so its request_id
-        # still resolves) pointing at the winner's delivery, and never pastes.
+        if not msg.get("_assistant_composite_backend_dispatch"):
+            # Composite sends prove the registered route's dispatch envelope.
+            request_timing.get().physical_send = (request_id, receipt_id)
+        # Store binds a new alias or claims input in the same serialized decision.
         from_stream_id, actor_stream_id, actor_trusted = self._send_provenance(plan.message)
         claim = await self.store.claim_or_coalesce_send(
             to_stream_id=target,
@@ -2720,6 +2719,7 @@ class Comms:
             return await self._coalesced_send_result(
                 plan, request_id=request_id, receipt_id=receipt_id, winner=claim["winner"],
             )
+        plan.lifecycle = claim["lifecycle"]
         runtime = getattr(self, "account_runtime", None)
         if runtime is not None and msg.get(_INGRESS_ROUTE) is True:
             # Only the fresh claim winner of an external send may signal.

@@ -118,7 +118,7 @@ from store_specs import (
     normalize_spec_ids,
 )
 from claude_jsonl_norm import strip_peer_delivery_envelope
-from submission_events import COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
+from submission_events import COMMITTED_PENDING_PROOF, COMMITTED_PENDING_PROOF_STATUSES, provider_text_digest
 from receipt_proof import SWEPT_REASON
 from v2_runtime import iso_now, primary_assistant_name
 
@@ -579,16 +579,205 @@ def _upsert_spawn_outcome(
     return True
 
 
+_ATTACHMENT_PREINPUT_FAILURES = frozenset({"attachment_fetch_failed", "attachment_stage_failed"})
+
+
+def _send_is_alias(row):
+    return (row["reason"] or "").startswith("coalesced_replay:")
+
+
+def _send_metadata(row):
+    try:
+        meta = json.loads(row["meta_json"])
+    except (TypeError, ValueError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _send_replay_source(row):
+    if not _send_is_alias(row):
+        return None
+    source = (_send_metadata(row) or {}).get("_replay_source")
+    if isinstance(source, list) and len(source) == 2 and all(isinstance(key, str) and key for key in source):
+        return tuple(source)
+    return None
+
+
+def _send_logical_identity(row):
+    return (row["to_stream_id"], row["actor_stream_id"], bool(row["actor_trusted"]), row["optimistic_id"],
+            row["display_text"], row["attachments_json"])
+
+
+def _send_pair(row):
+    return row["request_id"], row["receipt_id"]
+
+
+def _send_receipt_history(conn, target, request, *, receipt_id=None, receipt_stream=None):
+    by_receipt = " AND receipt_id=?" if receipt_id is not None else ""
+    parameters = (target, request) if receipt_id is None else (target, request, receipt_id)
+    return history_query(conn,
+        "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=?"
+        f"{by_receipt} ORDER BY rowid", parameters, receipt_stream=receipt_stream).fetchall()
+
+
+def _physical_send_rows(conn, target, source):
+    return [row for row in _send_receipt_history(conn, target, source[0], receipt_id=source[1],
+                                                receipt_stream=target) if not _send_is_alias(row)]
+
+
+def _send_lifecycle_marker(meta):
+    scope = meta.get("_send_lifecycle")
+    if (isinstance(scope, list) and len(scope) == 2
+            and (scope[0] is None or isinstance(scope[0], str)) and isinstance(scope[1], str)):
+        return tuple(scope)
+    return None
+
+
+def _send_attempt_lifecycle(conn, physical):
+    """Use the claim's scope or the pre-input anchor written by an older daemon."""
+    from receipt_proof import epoch
+
+    claim = physical[0]
+    meta = _send_metadata(claim) or {}
+    if "_send_lifecycle" in meta:
+        return _send_lifecycle_marker(meta)
+    scopes = set()
+    for row in physical:
+        proof = (_send_metadata(row) or {}).get("_input_proof")
+        if isinstance(proof, dict):
+            birth, generation = proof.get("proof_session_created_at"), proof.get("proof_generation")
+            if isinstance(birth, str) and isinstance(generation, str):
+                scopes.add((birth, generation))
+    if scopes:
+        return next(iter(scopes)) if len(scopes) == 1 else None
+    birth, generation = _history_lifecycle_conn(conn, claim["to_stream_id"], None)
+    if birth is None:
+        return birth, generation
+    # Older receipt rows have second precision. Use the lifecycle's birth,
+    # including receipts admitted during its first second.
+    born, admitted = epoch(birth), epoch(claim["created_at"])
+    if born is not None and admitted is not None and admitted >= int(born):
+        host, _, name = claim["to_stream_id"].partition(":")
+        overlap = conn.execute(
+            "SELECT 1 FROM v2_session_generation_history WHERE host=? AND session_name=? AND generation<>? "
+            "AND (closed_at IS NULL OR CAST(strftime('%s',closed_at) AS INTEGER)>=?) LIMIT 1",
+            (host, name, generation, admitted),
+        ).fetchone()
+        if overlap is None:
+            return birth, generation
+    return None
+
+
+def _valid_send_alias(conn, row, source, physical):
+    """Validate the stamped alias row itself against the linked physical claim."""
+    from receipt_proof import epoch
+
+    if (not physical or row["receipt_rowid"] <= physical[0]["receipt_rowid"]
+            or _send_logical_identity(row) != _send_logical_identity(physical[0])):
+        return False
+    if not row["optimistic_id"] and row["request_id"] != source[0]:
+        return False
+    scope = _send_attempt_lifecycle(conn, physical)
+    meta = _send_metadata(row)
+    if scope is None or meta is None or "_input_proof" in meta:
+        return False
+    if "_send_lifecycle" in meta:
+        return _send_lifecycle_marker(meta) == scope
+    birth, generation = scope
+    if birth is None:  # Legacy rows without a materialized session.
+        return True
+    born, stamped = epoch(birth), epoch(row["created_at"])
+    if born is None or stamped is None or stamped < int(born):
+        return False
+    current_birth, current_generation = _history_lifecycle_conn(conn, row["to_stream_id"], None)
+    if scope == (current_birth, current_generation):
+        return True
+    # An older unmarked alias can belong to a closed generation, but a row
+    # written after that generation closed cannot establish that lineage.
+    host, _, name = row["to_stream_id"].partition(":")
+    boundary = conn.execute(
+        "SELECT closed_at FROM v2_session_generation_history WHERE host=? AND session_name=? AND generation=?",
+        (host, name, generation),
+    ).fetchone()
+    closed = epoch(boundary[0]) if boundary else None
+    return closed is not None and stamped < int(closed)
+
+
+def _attachment_failure_identity(physical):
+    """Identify a physical attempt with an unambiguous pre-input failure."""
+    if not physical or physical[0]["state"] != "accepted":
+        return None
+    latest = physical[-1]
+    if (latest["state"] != "not_landed" or latest["delivery"] != "not_landed"
+            or latest["reason"] not in _ATTACHMENT_PREINPUT_FAILURES):
+        return None
+    identity = _send_logical_identity(physical[0])
+    for row in physical:
+        meta = _send_metadata(row)
+        if (meta is None or "_input_proof" in meta or _send_logical_identity(row) != identity
+                or row["submission_confirmed"] or row["attempts"] not in (None, 0)
+                or (row["state"], row["delivery"]) not in {("accepted", "accepted"), ("not_landed", "not_landed")}
+                or (row["state"] == "not_landed" and row["reason"] not in _ATTACHMENT_PREINPUT_FAILURES)):
+            return None
+    return identity
+
+
+def _witnessed_alias_recovery(conn, history, scope, identity):
+    """Allow a recovery when every superseded binding names a proved pre-input failure."""
+    from receipt_proof import PENDING_DELIVERIES
+
+    attempts = {}
+    for row in history:
+        source = _send_replay_source(row)
+        if (source is None or row["state"] != "accepted" or row["delivery"] not in PENDING_DELIVERIES
+                or row["submission_confirmed"]):
+            return False
+        if source not in attempts:
+            physical = _physical_send_rows(conn, row["to_stream_id"], source)
+            if (not physical or _send_attempt_lifecycle(conn, physical) != scope
+                    or _attachment_failure_identity(physical) != identity):
+                return False
+            attempts[source] = physical
+        if not _valid_send_alias(conn, row, source, attempts[source]):
+            return False
+    return True
+
+
+def _eligible_send_receipt_rows(conn, rows):
+    """Ignore unsupported alias snapshots and obsolete pre-input bindings."""
+    attempts = {}
+    failures = {}
+    for row in rows:
+        if not _send_is_alias(row):
+            if _retained_send_landing_is_valid(conn, row):
+                yield row
+            continue
+        source = _send_replay_source(row)
+        if source is None or source[0] == row["request_id"]:
+            continue
+        target = row["to_stream_id"]
+        key = (target, *source)
+        if key not in attempts:
+            attempts[key] = _physical_send_rows(conn, target, source)
+        if not _valid_send_alias(conn, row, source, attempts[key]):
+            continue
+        if key not in failures:
+            failures[key] = _attachment_failure_identity(attempts[key])
+        if failures[key] is None:
+            yield row
+
+
 def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: str, *,
-                                receipt_stream: str | None = None) -> sqlite3.Row | None:
+                                receipt_stream: str | None = None, receipt_id: str | None = None) -> sqlite3.Row | None:
     """Canonical retained receipt row, shared by readers and transactional drain."""
+    history = _send_receipt_history(conn, target, request, receipt_id=receipt_id, receipt_stream=receipt_stream)
+    rows = list(_eligible_send_receipt_rows(conn, history))
+    return _select_send_receipt_row(conn, target, rows)
+
+
+def _select_send_receipt_row(conn, target, rows):
     from receipt_proof import epoch, proved_pending_precedence
-    rows = history_query(conn,
-        """SELECT rowid AS receipt_rowid, * FROM v2_send_receipts
-           WHERE to_stream_id=? AND request_id=?
-           ORDER BY rowid""",
-        (target, request), receipt_stream=receipt_stream,
-    ).fetchall()
+
     if not rows:
         return None
     prior, _conflict = proved_pending_precedence(rows)
@@ -600,8 +789,57 @@ def _effective_send_receipt_row(conn: sqlite3.Connection, target: str, request: 
             birth, claim = epoch(current["created_at"]), epoch(rows[0]["created_at"])
             if birth is None or claim is None or birth >= claim:
                 prior = None
-    row = prior if prior is not None else rows[-1]
-    return row
+    return prior if prior is not None else rows[-1]
+
+
+def _current_send_receipts_for_wire(conn, target, digest):
+    """Visit current receipt heads matching a wire digest, newest first."""
+    heads = {}
+    matches = history_query(conn,
+        "SELECT rowid AS receipt_rowid,request_id FROM v2_send_receipts "
+        "WHERE to_stream_id=? AND wire_digest=? ORDER BY rowid DESC", (target, digest), receipt_stream=target)
+    for match in matches:
+        request = match["request_id"]
+        if request not in heads:
+            heads[request] = _effective_send_receipt_row(
+                conn, target, request, receipt_stream=target)
+        head = heads[request]
+        if head is not None and head["receipt_rowid"] == match["receipt_rowid"]:
+            yield head
+
+
+def _send_user_stamp_row(conn, target, digest, event):
+    from receipt_proof import epoch
+
+    live = _history_lifecycle_conn(conn, target, None)
+    event_at = epoch(event.get("timestamp"))
+    candidates, historical, visited = [], [], set()
+    for row in _current_send_receipts_for_wire(conn, target, digest):
+        source = _send_replay_source(row) or _send_pair(row)
+        if source in visited:
+            continue
+        visited.add(source)
+        physical = _physical_send_rows(conn, target, source)
+        if _send_attempt_lifecycle(conn, physical) != live:
+            continue
+        head = _select_send_receipt_row(conn, target, [
+            record for record in physical if _retained_send_landing_is_valid(conn, record)
+        ])
+        if head is None or head["state"] == "not_landed" or head["reason"] == "front_desk_held":
+            continue
+        anchor = (_send_metadata(head) or {}).get("_input_proof")
+        if not isinstance(anchor, dict):
+            historical.append(row)
+        elif (anchor.get("proof_event_id") is None and
+                (event_at is None or event_at >= (epoch(physical[0]["created_at"]) or 0))):
+            candidates.append(row)
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates and len(historical) == 1:
+        # Preserve presentation for legacy rows without a terminal proof anchor.
+        # Such a projection alone never establishes a USER occurrence.
+        return historical[0]
+    return None
 
 
 def _send_receipt_row(
@@ -658,21 +896,31 @@ def _send_receipt_row(
     return result
 
 
-def _coalesced_winner(conn, row, display_text, attachments):
+def _unconfirmed_send_projection(result):
+    result.update(state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False)
+    result.pop("attempts", None)
+    return result
+
+
+def _coalesced_winner(conn, row):
     import receipt_proof
     from tell_proof import delivery_wire, RECEIPT_PROOF_PREDICATE, RECEIPT_PROOF_WIRE
 
-    winner = _send_receipt_row(row, include_rowid=True)
-    if (row["state"] != "accepted" or row["delivery"] not in receipt_proof.PENDING_DELIVERIES
-            or row["display_text"] != display_text or row["attachments_json"] != attachments):
+    target, selected = row["to_stream_id"], _send_pair(row)
+    source = _send_replay_source(row) or selected
+    if source != selected:
+        physical = _physical_send_rows(conn, target, source)
+        original = _select_send_receipt_row(conn, target, [r for r in physical if _retained_send_landing_is_valid(conn, r)])
+        if original is None or "not_landed" in (original["state"], original["delivery"]):
+            result = _unconfirmed_send_projection(_project_send_receipt_row(conn, row, include_rowid=True))
+            result["replay_source"] = list(source)
+            return result
+        row = original
+    winner = _project_send_receipt_row(conn, row, include_rowid=True)
+    winner["replay_source"] = list(source)
+    pending = row["state"] == "accepted" and row["delivery"] in receipt_proof.PENDING_DELIVERIES
+    if not pending:
         return winner
-    target, reason = row["to_stream_id"], row["reason"] or ""
-    source = [row["request_id"], row["receipt_id"]]
-    if reason.startswith("coalesced_replay:"):
-        source = (winner.get("meta") or {}).get("_replay_source")
-        if not isinstance(source, list) or len(source) != 2 or not all(isinstance(k, str) for k in source):
-            return winner
-    winner["replay_source"] = source
     # Any refused or conflicting physical claim makes this lookup inconclusive.
     bound = history_query(conn,
         "SELECT r.*,e.event_json,e.session_created_at AS birth FROM v2_send_receipts r JOIN session_event_tail e "
@@ -680,24 +928,22 @@ def _coalesced_winner(conn, row, display_text, attachments):
         "WHERE r.to_stream_id=?1 AND r.request_id=?2 AND r.receipt_id=?3 AND NOT EXISTS "
         "(SELECT 1 FROM v2_send_receipts x WHERE x.to_stream_id=?1 AND x.request_id=?2 AND "
         "(x.state='not_landed' OR x.reason='front_desk_held' OR x.display_text!=?4 OR x.attachments_json!=?5)) "
-        "ORDER BY r.rowid DESC LIMIT 1", (target, *source, display_text, attachments)).fetchone()
+        "ORDER BY r.rowid DESC LIMIT 1", (target, *source, row["display_text"], row["attachments_json"])).fetchone()
     if bound is None:
         return winner
     birth, generation = _history_lifecycle_conn(conn, target, None)
     proof = receipt_proof.bound_input_proof(bound, birth, generation)
     event = json.loads(bound["event_json"])
     wire = delivery_wire(event)
-    if (not proof or bound["birth"] != birth or event.get("kind") not in {"TELL", "USER"}
+    # USER anchors can be retained even when attribution fails. Only ingest
+    # settles them, using the full occurrence and lifecycle checks.
+    if (not proof or bound["birth"] != birth or event.get("kind") != "TELL"
             or event.get("stream_id") != target or not isinstance(wire, str) or wire != proof.get("wire_text")
             or hashlib.sha256(wire.encode()).hexdigest() != proof.get("wire_sha256")
             or isinstance(event.get("raw"), dict) and event["raw"].get("bug_ref") == "ambiguous_delivery_span"):
         return winner
-    if [event.get("request_id"), event.get("receipt_id")] != source:
-        mirror = history_query(conn, "SELECT meta_json FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
-            "AND receipt_id=? AND reason LIKE 'coalesced_replay:%' ORDER BY rowid DESC LIMIT 1",
-            (target, event.get("request_id"), event.get("receipt_id"))).fetchone()
-        if not mirror or json.loads(mirror["meta_json"]).get("_replay_source") != source:
-            return winner
+    if not _send_event_matches_source(conn, target, event, source):
+        return winner
     rival = history_query(conn, f"SELECT 1 FROM v2_send_receipts WHERE to_stream_id=? AND {RECEIPT_PROOF_PREDICATE} "
         f"AND {RECEIPT_PROOF_WIRE}=? AND receipt_id!=? LIMIT 1", (target, wire, source[1])).fetchone()
     if not rival:
@@ -705,15 +951,127 @@ def _coalesced_winner(conn, row, display_text, attachments):
     return winner
 
 
+def _send_event_matches_source(conn, target, event, source):
+    stamp = (event.get("request_id"), event.get("receipt_id"))
+    if stamp == tuple(source):
+        return True
+    if not all(isinstance(key, str) and key for key in stamp):
+        return False
+    physical = _physical_send_rows(conn, target, source)
+    stamped = _send_receipt_history(conn, target, stamp[0], receipt_id=stamp[1], receipt_stream=target)
+    return bool(stamped) and all(
+        _send_replay_source(row) == tuple(source) and _valid_send_alias(conn, row, source, physical)
+        for row in stamped
+    )
+
+
+def _retained_send_events(conn, anchor):
+    """Read one occurrence across hot and retained history without counting copies twice."""
+    from receipt_proof import find_bound_event, has_retained_event_tail
+
+    hot = find_bound_event(conn, anchor)
+    archived = None
+    if has_retained_event_tail(conn):
+        archived = find_bound_event(conn, anchor, retained=True)
+    fields = ("stream_id", "session_created_at", "event_key", "event_json", "identity")
+    if hot is not None and archived is not None and any(hot[k] != archived[k] for k in fields):
+        return None
+    return hot if hot is not None else archived
+
+
+def _proved_send_user_conn(conn, claim, delivery, candidates):
+    """A provider occurrence can settle exactly one physical send's proof window."""
+    from receipt_proof import epoch
+    from tell_proof import send_user_occurrence
+
+    source = _send_pair(claim)
+    target = claim["to_stream_id"]
+    occurrence = send_user_occurrence(
+        conn, delivery, epoch(claim["created_at"]), claim["display_text"],
+        lambda event: _send_event_matches_source(conn, target, event, source),
+    )
+    if occurrence is None:
+        return None
+    for other in candidates:
+        watermark = other.get("proof_watermark")
+        if ((other["_send_request_id"], other["_send_receipt_id"]) != source
+                and other["text"] == delivery["text"]
+                and other.get("proof_generation") == delivery["proof_generation"]
+                and other.get("proof_session_created_at") == delivery["proof_session_created_at"]
+                and type(watermark) is int and watermark < occurrence.first_id
+                and (other.get("proof_event_id") is None or other["proof_event_id"] in occurrence.member_ids)):
+            return None
+    return occurrence
+
+
+def _retained_send_landing_is_valid(conn, row):
+    """An inherited USER-derived landing is authoritative only with its original proof."""
+    from receipt_proof import _exact_bound_tell, bound_input_proof
+
+    if row["reason"] != "late_user_proof":
+        return True
+    meta = _send_metadata(row)
+    if meta is None:
+        return False
+    if "_input_proof" not in meta:
+        # The legacy opt-in receipt reconciliation has its own retained USER
+        # preimage and uses this reason without an ingest-owned anchor.
+        return True
+    physical = _physical_send_rows(conn, row["to_stream_id"], _send_pair(row))
+    scope = _send_attempt_lifecycle(conn, physical)
+    binding = bound_input_proof(row, *scope) if scope is not None else None
+    if not binding or not isinstance(binding.get("wire_text"), str):
+        return False
+    anchor = _retained_send_events(conn, binding["proof_event_id"])
+    if anchor is not None and anchor["event_kind"] == "TELL":
+        return _exact_bound_tell([anchor], row, binding)
+    return _bound_send_user_is_valid(conn, physical[0], binding)
+
+
+def _bound_send_user_is_valid(conn, claim, binding):
+    from tell_proof import send_proofs
+
+    wire = binding.get("wire_text")
+    if not isinstance(wire, str):
+        return False
+    scope = (binding["proof_session_created_at"], binding["proof_generation"])
+    deliveries = [data["delivery"] for data, _ in send_proofs(
+        conn, claim["to_stream_id"], wire, scope=scope, watermark_before=binding["proof_event_id"],
+    )]
+    original = next((d for d in deliveries
+                     if (d["_send_request_id"], d["_send_receipt_id"]) == _send_pair(claim)), None)
+    return bool(original and _proved_send_user_conn(
+        conn, claim, {**original, "proof_event_id": binding["proof_event_id"]}, deliveries,
+    ))
+
+
+def _foreground_send_user(conn, target, source, wire):
+    from tell_proof import send_proofs
+
+    physical = _physical_send_rows(conn, target, source)
+    if not physical:
+        return None
+    scope = _history_lifecycle_conn(conn, target, None)
+    if _send_attempt_lifecycle(conn, physical) != scope:
+        return None
+    candidates = [payload for payload, _ in send_proofs(conn, target, wire, scope=scope)]
+    for payload in candidates:
+        delivery = payload["delivery"]
+        if (delivery["_send_request_id"], delivery["_send_receipt_id"]) != source:
+            continue
+        return _proved_send_user_conn(conn, physical[0], delivery, (data["delivery"] for data in candidates))
+    return None
+
+
 def _project_send_receipt_row(
     conn: sqlite3.Connection, row: sqlite3.Row, **options: bool,
 ) -> dict[str, Any]:
-    """Keep latest outcome fields, but bind meta to the request's first row."""
+    """Bind metadata to admission of this physical attempt or alias."""
     result = _send_receipt_row(row, **options)
     original = history_query(conn,
         "SELECT meta_json FROM v2_send_receipts "
-        "WHERE to_stream_id=? AND request_id=? ORDER BY rowid ASC LIMIT 1",
-        (row["to_stream_id"], row["request_id"]),
+        "WHERE to_stream_id=? AND request_id=? AND receipt_id=? ORDER BY rowid ASC LIMIT 1",
+        (row["to_stream_id"], row["request_id"], row["receipt_id"]),
     ).fetchone()
     try:
         raw = json.loads(str(original["meta_json"] or "{}")) if original is not None else {}
@@ -728,6 +1086,19 @@ def _project_send_receipt_row(
     if meta:
         result["meta"] = meta
     return result
+
+
+def _read_send_receipt(conn, target, request, **options):
+    history = _send_receipt_history(conn, target, request, receipt_stream=target)
+    current = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
+    row = current if current is not None else history[-1] if history else None
+    if row is None:
+        return None, None
+    result = _project_send_receipt_row(conn, row, **options)
+    if current is None or (_send_is_alias(row) and result["submission_confirmed"]
+                           and not _coalesced_winner(conn, row)["submission_confirmed"]):
+        _unconfirmed_send_projection(result)
+    return row, result
 
 
 def _restore_message_summary_conn(
@@ -782,11 +1153,8 @@ def _project_session_events_conn(
         receipt_id = str(event.get("receipt_id") or "")
         if event.get("kind") != "USER" or not receipt_id or not _SEND_REQUEST_ID_RE.fullmatch(request_id):
             continue
-        row = history_query(conn,
-            "SELECT * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
-            "AND receipt_id=? ORDER BY rowid DESC LIMIT 1",
-            (str(event.get("stream_id") or ""), request_id, receipt_id),
-        ).fetchone()
+        row = _effective_send_receipt_row(conn, str(event.get("stream_id") or ""), request_id,
+                                          receipt_id=receipt_id)
         if row is None:
             continue
         text = str(event.get("text") or "")
@@ -813,13 +1181,15 @@ SWEEP_NOTICE_KIND = "send_swept"
 SWEEP_NOTICE_TEXT = ("Send {request} to {target} was not delivered: the seat closed before delivery "
                "was proven; the message may or may not have been read.")
 
-# Requests to this stream whose latest row is still pending and was pasted
-# into this generation (`_input_proof`); newest first.
+# Possible pasted requests in this generation. Check the authoritative head
+# before counting a request against the sweep limit.
 _SWEEP_CANDIDATES = (
-    "FROM v2_send_receipts r JOIN (SELECT request_id, MAX(rowid) AS rid FROM v2_send_receipts "
-    "WHERE to_stream_id=? GROUP BY request_id) x ON x.rid=r.rowid "
-    "WHERE r.state='accepted' AND json_valid(r.meta_json) "
-    "AND json_extract(r.meta_json,'$._input_proof.proof_generation')=?")
+    "SELECT r.request_id FROM v2_send_receipts r WHERE r.to_stream_id=? AND r.state='accepted' "
+    "AND CASE WHEN json_valid(r.meta_json) THEN json_extract(r.meta_json,'$._input_proof.proof_generation') END=? "
+    "AND NOT EXISTS (SELECT 1 FROM v2_send_receipts newer WHERE newer.to_stream_id=r.to_stream_id "
+    "AND newer.request_id=r.request_id AND newer.rowid>r.rowid "
+    "AND COALESCE(newer.reason,'') NOT LIKE 'coalesced_replay:%') "
+    "GROUP BY r.request_id ORDER BY MAX(r.rowid) DESC")
 
 
 def _sweep_agent_sender(conn: sqlite3.Connection, row: sqlite3.Row) -> str | None:
@@ -902,16 +1272,17 @@ def _sweep_unproven_sends_conn(conn: sqlite3.Connection, host: str, session_name
     swept, bound = 0, []
     conn.execute("SAVEPOINT receipt_sweep")
     try:
-        requests = [r[0] for r in conn.execute(
-            f"SELECT r.request_id {_SWEEP_CANDIDATES} ORDER BY r.rowid DESC LIMIT ?",
-            (target, generation, limit + 1)).fetchall()]
-        if len(requests) > limit:
-            total = conn.execute(f"SELECT COUNT(*) {_SWEEP_CANDIDATES}", (target, generation)).fetchone()[0]
-            log.warning("receipt_sweep_overflow stream=%s generation=%s count=%d", target, generation, total - limit)
-            requests = requests[:limit]
-        for request in requests:
-            if (candidate := _sweep_candidate_conn(conn, target, request, generation, born[0])) is None:
-                continue
+        requests, overflow = [], 0
+        for (request,) in conn.execute(_SWEEP_CANDIDATES, (target, generation)):
+            candidate = _sweep_candidate_conn(conn, target, request, generation, born[0])
+            if candidate is not None:
+                if len(requests) < limit:
+                    requests.append((request, candidate))
+                else:
+                    overflow += 1
+        if overflow:
+            log.warning("receipt_sweep_overflow stream=%s generation=%s count=%d", target, generation, overflow)
+        for request, candidate in requests:
             row, proof = candidate
             if proof.get("proof_event_id") is not None:
                 bound.append(request)
@@ -7464,6 +7835,37 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     _log_late_proof_after_sweep(target, request)
                 return _send_receipt_row(swept, include_rowid=True)
             metadata = meta_json
+            outcome = state, delivery, submission_confirmed, reason
+            receipt_attempts = attempts
+            if state == delivery == "landed" and submission_confirmed and reason is None:
+                decoded = _send_metadata({"meta_json": meta_json})
+                binding = decoded.get("_input_proof") if decoded else None
+                if isinstance(binding, dict) and binding.get("proof_event_id") is not None:
+                    wire = binding["wire_text"]
+                    proof = _foreground_send_user(conn, target, (request, receipt), wire)
+                    if proof is not None and binding["proof_event_id"] in proof.member_ids:
+                        binding.update(proof_event_id=proof.anchor, proof_event_at=proof.timestamp)
+                        metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
+                        outcome = "landed", "landed", True, "late_user_proof"
+                    else:
+                        binding.pop("proof_state", None)
+                        binding.pop("proof_event_id", None)
+                        metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
+                        outcome = "accepted", COMMITTED_PENDING_PROOF, False, "submit_unconfirmed"
+            if delivery == COMMITTED_PENDING_PROOF and '"_input_proof"' in meta_json:
+                latest = _effective_send_receipt_row(conn, target, request, receipt_id=receipt)
+                if latest is not None and latest["reason"] == "late_user_proof" and latest["submission_confirmed"]:
+                    from receipt_proof import bound_input_proof
+
+                    # Ingest settled after the last fast-proof poll. Keep its
+                    # proof and this write's actual attempt count.
+                    birth, generation = _history_lifecycle_conn(conn, target, None)
+                    proved = bound_input_proof(latest, birth, generation)
+                    original = json.loads(meta_json)["_input_proof"]
+                    if proved and isinstance(original, dict) and all(proved[key] == original.get(key) for key in (
+                            "proof_generation", "proof_session_created_at", "proof_watermark", "wire_sha256")):
+                        outcome = "landed", "landed", True, latest["reason"]
+                        metadata = latest["meta_json"]
             if state == delivery == "accepted" and '"_input_proof"' in meta_json:
                 try:
                     decoded = json.loads(meta_json)
@@ -7475,13 +7877,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     if binding is not None:
                         proof["front_desk_binding"] = binding
                         metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
+            receipt_state, receipt_delivery, confirmed, receipt_reason = outcome
             return _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
-                state=state, optimistic_id=optimistic_id, wire_digest=wire_digest,
+                state=receipt_state, optimistic_id=optimistic_id, wire_digest=wire_digest,
                 display_text=display_text, content_kind=kind,
-                attachments_json=encoded_attachments, delivery=delivery,
-                submission_confirmed=submission_confirmed, reason=reason,
-                attempts=attempts, created_at=timestamp, from_stream_id=from_stream_id,
+                attachments_json=encoded_attachments, delivery=receipt_delivery,
+                submission_confirmed=confirmed, reason=receipt_reason,
+                attempts=receipt_attempts, created_at=timestamp, from_stream_id=from_stream_id,
                 actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
                 meta_json=metadata,
             )
@@ -7497,12 +7900,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return None
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = _effective_send_receipt_row(conn, target, request)
+            row, result = _read_send_receipt(conn, target, request, include_display_text=include_display_text)
             if row is None:
                 return None
-            result = _project_send_receipt_row(conn, row, include_display_text=include_display_text)
             if include_submission_identity:
-                first = history_query(conn, "SELECT created_at FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? ORDER BY rowid LIMIT 1", (target, request)).fetchone()
+                first = history_query(conn,
+                    "SELECT created_at FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
+                    "AND receipt_id=? ORDER BY rowid LIMIT 1", (target, request, row["receipt_id"]),
+                    receipt_stream=target).fetchone()
                 result["wire_digest"] = row["wire_digest"]
                 result["first_created_at"] = first[0] if first else None
             return result
@@ -7523,10 +7928,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return await self.get_send_receipt(target, request)
 
         def rows_for(conn):
-            return history_query(conn,
-                "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
-                "WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
-                (target, request)).fetchall()
+            history = _send_receipt_history(conn, target, request)
+            rows = list(_eligible_send_receipt_rows(conn, history))
+            if not rows or _send_is_alias(rows[-1]):
+                return []
+            return [row for row in rows if not _send_is_alias(row)]
 
         def lifecycle(conn):
             if ":" not in target:
@@ -7543,17 +7949,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return int(row[0]) if row else 0
 
         def peers(conn, row, birth):
-            return history_query(conn,
-                "SELECT COUNT(*) FROM v2_send_receipts r JOIN "
-                "(SELECT request_id,MAX(rowid) AS rid FROM v2_send_receipts "
-                "WHERE to_stream_id=? GROUP BY request_id) x ON x.rid=r.rowid "
-                "WHERE r.to_stream_id=? AND r.state!='not_landed' AND r.wire_digest=? AND r.created_at>=?",
-                (target, target, row["wire_digest"], birth), receipt_stream=target).fetchone()[0]
+            return len({_send_replay_source(r) or _send_pair(r)
+                        for r in _current_send_receipts_for_wire(conn, target, row["wire_digest"])
+                        if r["state"] != "not_landed" and r["created_at"] >= birth})
 
         def observe(conn):
             rows = rows_for(conn)
             if not rows:
-                return {"ready": False, "result": None}
+                return {"ready": False, "result": _read_send_receipt(conn, target, request)[1]}
             latest, current = rows[-1], lifecycle(conn)
             result = _project_send_receipt_row(conn, latest)
             if (current is None or current["generation"] != original_generation or
@@ -7579,7 +7982,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             try:
                 hot_bound = proof.find_bound_event(conn, anchor) if anchor is not None else None
                 # Only USER inference needs unique text and a claim-time search window.
-                scan_users = (legacy_times and (hot_bound is None or hot_bound["event_kind"] != "TELL")
+                scan_users = (legacy_times and not (_send_metadata(latest) or {}).get("_input_proof")
                               and peers(conn, latest, birth) == 1)
                 overflow = scan_users and conn.execute(
                     "SELECT 1 FROM session_event_tail WHERE stream_id=? AND session_created_at=? "
@@ -7617,7 +8020,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def finish(conn):
             rows = rows_for(conn)
             if not rows:
-                return None
+                return _read_send_receipt(conn, target, request)[1]
             latest, current = rows[-1], lifecycle(conn)
             result = _project_send_receipt_row(conn, latest)
             if latest["state"] == "landed":
@@ -7643,11 +8046,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                for r in rows):
                 return result
             binding = proof.bound_input_proof(latest, observed["birth"], original_generation) if anchor is not None else None
-            valid = (binding is not None and binding == observed["binding"] and proof.revalidate_bound_tell(
-                conn, observed["hot_bound"], archive, latest, binding))
+            valid = (binding is not None and binding == observed["binding"] and (
+                proof.revalidate_bound_tell(conn, observed["hot_bound"], archive, latest, binding)
+                or (_send_attempt_lifecycle(conn, rows) == (observed["birth"], original_generation)
+                    and _bound_send_user_is_valid(conn, rows[0], binding))
+            ))
             if not valid and scan_users:
                 valid, _reason = proof.decide(
-                    observed["hot"] + archive, latest, observed["birth"], observed["claim"], _send_wire_digest)
+                    observed["hot"] + archive, latest, observed["birth"], observed["claim"], _send_wire_digest,
+                    generation=original_generation,
+                )
             if not valid:
                 return result
             inserted = _insert_send_receipt_row(
@@ -7711,10 +8119,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return None
 
         def _op(conn):
-            rows = history_query(conn,
-                "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
-                "WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
-                (target, request)).fetchall()
+            rows = [row for row in _eligible_send_receipt_rows(conn, _send_receipt_history(conn, target, request))
+                    if not _send_is_alias(row)]
             if not rows:
                 return None
             latest = rows[-1]
@@ -7723,7 +8129,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             prior, conflict = proof.proved_pending_precedence(rows)
             if (latest["state"] != "accepted" or latest["delivery"] not in proof.PENDING_DELIVERIES
                     or latest["reason"] == "front_desk_held" or prior is not None or conflict
-                    or len({r["receipt_id"] for r in rows}) != 1):
+                    or len({r["receipt_id"] for r in rows}) != 1
+                    or _send_attempt_lifecycle(conn, rows) != _history_lifecycle_conn(conn, target, None)):
                 return None
             inserted = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
@@ -7757,23 +8164,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         created_at: str | None = None,
         meta_json: str = "{}",
     ) -> dict[str, Any]:
-        """Atomically decide winner-vs-coalesced for one logical send, in ONE
-        serialized op so concurrent retries cannot both race past the check.
-
-        Returns ``{"coalesced": True, "winner": <existing receipt>}`` when a prior
-        NON-failed receipt already carries this send's delivery, else
-        ``{"coalesced": False, "receipt": <the freshly appended 'accepted' claim>}``.
-
-        A prior receipt matches when it shares this EXACT ``request_id`` (a
-        reconnect replay reuses it — collapse at any age) OR the client's logical
-        identity (same ``to_stream_id`` + ``actor_stream_id`` + ``optimistic_id`` +
-        ``display_text`` + canonical ``attachments_json``) and was created
-        at/after ``window_floor``. The logical payload stays stable through
-        materialization; ``wire_digest`` separately correlates provider events.
-        Failed (``not_landed``) receipts never match, so a genuinely failed attempt stays
-        retryable; and an empty ``optimistic_id`` disables the logical-identity arm
-        (direct in-process callers keep today's request_id-only behavior).
-        """
+        """Observe an exact key, or atomically bind a new alias or physical claim."""
         target = str(to_stream_id or "").strip()
         request = str(request_id or "").strip()
         receipt = str(receipt_id or "").strip()
@@ -7793,41 +8184,74 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         timestamp = created_at or iso_now()
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
-            # Select the NEWEST receipt for this send's identity regardless of
-            # state, so the latest outcome is authoritative: a later not_landed
-            # supersedes an earlier 'accepted' preclaim (the claim is appended
-            # before materialization/paste). Coalescing then requires that latest
-            # outcome to be a live/landed delivery, so a send that actually FAILED
-            # stays retryable (a rotated retry re-delivers instead of coalescing
-            # onto its own stale accepted claim). A prior attempt that truly landed
-            # would already have made THIS attempt coalesce and append a mirrored
-            # landed row, so 'newest is not_landed' reliably means not-yet-landed.
-            # A policy refusal is a terminal result for this exact request ID.
-            # A sender-chosen new ID retains ordinary failed-send recovery.
             from account_pool_control import POOL_ERRORS
-            exact=history_query(conn,"SELECT rowid AS receipt_rowid,* FROM v2_send_receipts "
-                "WHERE to_stream_id=? AND request_id=? ORDER BY rowid DESC LIMIT 1",(target,request)).fetchone()
-            if exact is not None and exact['reason'] in POOL_ERRORS:
-                return {"coalesced":True,"winner":_send_receipt_row(exact,include_rowid=True)}
-            latest = history_query(conn,
-                """SELECT rowid AS receipt_rowid, * FROM v2_send_receipts
-                   WHERE to_stream_id=?
-                     AND (
-                           request_id=?
-                        OR (? != '' AND optimistic_id=? AND display_text=?
-                            AND attachments_json=?
-                            AND actor_stream_id IS ? AND created_at >= ?)
-                     )
-                   ORDER BY rowid DESC LIMIT 1""",
-                (target, request, opt, opt, str(display_text or ""),
-                 encoded_attachments, actor, window_floor),
-            ).fetchone()
-            if (
-                latest is not None
-                and str(latest["state"]) != "not_landed"
-                and str(latest["delivery"]) != "not_landed"
-            ):
-                return {"coalesced": True, "winner": _coalesced_winner(conn, latest, display_text, encoded_attachments)}
+
+            scope = _history_lifecycle_conn(conn, target, None)
+            identity = (target, actor, actor_trusted, opt or None, str(display_text or ""), encoded_attachments)
+            history = _send_receipt_history(conn, target, request, receipt_stream=target)
+            exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
+            if exact is not None:
+                if exact["reason"] in POOL_ERRORS:
+                    return {"coalesced": True, "winner": _send_receipt_row(exact, include_rowid=True)}
+                if _send_is_alias(exact) or "not_landed" not in (exact["state"], exact["delivery"]):
+                    return {"coalesced": True, "winner": _coalesced_winner(conn, exact)}
+            elif history and not _witnessed_alias_recovery(conn, history, scope, identity):
+                # Discarded history still occupies the exact key. Only a
+                # consistent witnessed pre-input failure admits an explicit retry.
+                latest = _project_send_receipt_row(conn, history[-1], include_rowid=True)
+                return {"coalesced": True, "winner": _unconfirmed_send_projection(latest)}
+
+            meta = _send_metadata({"meta_json": meta_json}) or {}
+            meta["_send_lifecycle"] = list(scope)
+            if opt:
+                matches = history_query(conn,
+                    "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE to_stream_id=? "
+                    "AND optimistic_id=? AND display_text=? AND attachments_json=? AND actor_stream_id IS ? "
+                    "AND actor_trusted=? AND created_at>=? ORDER BY rowid DESC",
+                    (target, opt, str(display_text or ""), encoded_attachments, actor, bool(actor_trusted), window_floor),
+                    receipt_stream=target,
+                )
+                visited = set()
+                for match in _eligible_send_receipt_rows(conn, matches):
+                    source = _send_replay_source(match) or _send_pair(match)
+                    if source in visited:
+                        continue
+                    physical = _physical_send_rows(conn, target, source)
+                    admission = physical[0]
+                    if _send_is_alias(match):
+                        admission = _send_receipt_history(
+                            conn, target, match["request_id"], receipt_id=match["receipt_id"], receipt_stream=target,
+                        )[0]
+                    if (match["receipt_rowid"] != admission["receipt_rowid"]
+                            or _send_logical_identity(physical[0]) != identity
+                            or _send_attempt_lifecycle(conn, physical) != scope):
+                        continue
+                    visited.add(source)
+                    current = _select_send_receipt_row(conn, target, [
+                        row for row in physical if _retained_send_landing_is_valid(conn, row)
+                    ])
+                    if current is None or current["reason"] in POOL_ERRORS:
+                        continue
+                    if "not_landed" in (current["state"], current["delivery"]):
+                        if _send_is_alias(match):
+                            return {"coalesced": True, "winner": _coalesced_winner(conn, match)}
+                        continue
+                    winner = _coalesced_winner(conn, current)
+                    meta["_replay_source"] = list(source)
+                    reason = f"coalesced_replay:{source[0]}"
+                    if winner.get("reason") == "provider_queued":
+                        reason += ";provider_queued"
+                    _insert_send_receipt_row(
+                        conn, to_stream_id=target, request_id=request, receipt_id=receipt,
+                        state=winner["state"], optimistic_id=opt, wire_digest=wire_digest,
+                        display_text=display_text, content_kind=kind, attachments_json=encoded_attachments,
+                        delivery=winner["delivery"], submission_confirmed=winner["submission_confirmed"],
+                        reason=reason, attempts=winner.get("attempts"), created_at=timestamp,
+                        from_stream_id=from_stream_id, actor_stream_id=actor, actor_trusted=actor_trusted,
+                        meta_json=json.dumps(meta, separators=(",", ":"), sort_keys=True),
+                    )
+                    return {"coalesced": True, "winner": winner}
+
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,
@@ -7836,9 +8260,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 submission_confirmed=False, reason=None, attempts=None,
                 created_at=timestamp, from_stream_id=from_stream_id,
                 actor_stream_id=actor_stream_id, actor_trusted=actor_trusted,
-                meta_json=meta_json,
+                meta_json=json.dumps(meta, separators=(",", ":"), sort_keys=True),
             )
-            return {"coalesced": False, "receipt": row}
+            row["meta"].pop("_send_lifecycle")
+            if not row["meta"]:
+                row.pop("meta")
+            return {"coalesced": False, "receipt": row, "lifecycle": scope}
 
         return await self.submit(_op)
 
@@ -7858,6 +8285,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         stream_id = str(payload.get("stream_id") or "").strip()
         text = str(payload.get("text") or "")
         request_id = str(payload.get("request_id") or "").strip()
+        receipt_id = payload.get("receipt_id")
         # A peer delivery (tell/send) carries its receipt identity as the
         # envelope anchor (raw.tell_id). Peer traffic correlates ONLY by that
         # anchor; the text-digest fallback below must never see it, or two
@@ -7877,12 +8305,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if kind == "TELL":
                 if not peer_anchor:
                     return None
-                anchored = history_query(conn,
-                    """SELECT rowid AS receipt_rowid, * FROM v2_send_receipts
-                       WHERE to_stream_id=? AND request_id=?
-                       ORDER BY rowid DESC LIMIT 1""",
-                    (stream_id, peer_anchor),
-                ).fetchone()
+                anchored = _effective_send_receipt_row(conn, stream_id, peer_anchor)
                 if (
                     anchored is not None
                     and str(anchored["wire_digest"] or "") == _send_wire_digest(text)
@@ -7895,12 +8318,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # An event already stamped with a client-minted request ID must
             # stay bound to that durable attempt when it is replayed.
             if _SEND_REQUEST_ID_RE.fullmatch(request_id):
-                exact = history_query(conn,
-                    """SELECT rowid AS receipt_rowid, * FROM v2_send_receipts
-                       WHERE to_stream_id=? AND request_id=?
-                       ORDER BY rowid DESC LIMIT 1""",
-                    (stream_id, request_id),
-                ).fetchone()
+                exact = _effective_send_receipt_row(
+                    conn, stream_id, request_id,
+                    receipt_id=receipt_id if isinstance(receipt_id, str) and receipt_id else None)
                 if (
                     exact is not None
                     and str(exact["wire_digest"] or "") == _send_wire_digest(text)
@@ -7918,19 +8338,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             digest = _send_wire_digest(text)
             if not digest:
                 return None
-            row = history_query(conn,
-                """SELECT r.rowid AS receipt_rowid, r.*
-                   FROM v2_send_receipts AS r
-                   JOIN (
-                       SELECT request_id, MAX(rowid) AS receipt_rowid
-                       FROM v2_send_receipts
-                       WHERE to_stream_id=?
-                       GROUP BY request_id
-                   ) AS current ON current.receipt_rowid=r.rowid
-                   WHERE r.to_stream_id=? AND r.wire_digest=?
-                   ORDER BY r.rowid DESC LIMIT 1""",
-                (stream_id, stream_id, digest), receipt_stream=stream_id,
-            ).fetchone()
+            if receipt_id:
+                return None
+            row = _send_user_stamp_row(conn, stream_id, digest, payload)
             if row is not None:
                 return _project_send_receipt_row(
                     conn, row, include_attachments=True, include_display_text=True,
@@ -8223,7 +8633,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return event_id
 
     async def _reconcile_ingested_tell(self, event: dict[str, Any]) -> None:
-        """Late native peer input uses the existing same-ID proof transition.
+        """Bind late native input to the send or tell that submitted it.
 
         Run on durable replays too, so a crash after append cannot strand proof.
         The promotion rechecks original text, digest, watermark and generation;
@@ -8233,34 +8643,94 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
         def bind_send_occurrence(conn):
-            for payload, row in send_proofs(conn, target, wire):
-                if payload["delivery"].get("proof_event_id") is not None:
+            from receipt_proof import PENDING_DELIVERIES
+
+            occurrence_wire = wire
+            if event.get("kind") == "USER" and event.get("provider_text_digest"):
+                request, receipt = event.get("request_id"), event.get("receipt_id")
+                stamp = _effective_send_receipt_row(conn, target, request, receipt_id=receipt)
+                if stamp is None:
+                    return
+                source = _send_replay_source(stamp) or _send_pair(stamp)
+                for row in reversed(_physical_send_rows(conn, target, source)):
+                    anchor = (_send_metadata(row) or {}).get("_input_proof")
+                    if isinstance(anchor, dict) and isinstance(anchor.get("wire_text"), str):
+                        candidate = anchor["wire_text"]
+                        if provider_text_digest(candidate) == event["provider_text_digest"]:
+                            occurrence_wire = candidate
+                            break
+            scope = _history_lifecycle_conn(conn, target, None)
+            candidates = list(send_proofs(conn, target, occurrence_wire, scope=scope))
+            deliveries = [payload["delivery"] for payload, _ in candidates]
+            for payload, row in candidates:
+                delivery = payload["delivery"]
+                already_bound = delivery.get("proof_event_id") is not None
+                if already_bound and event.get("kind") != "USER":
                     continue
-                proof = retained_proof(conn, payload)
-                if proof is None:
-                    continue
-                # The echo can arrive after the send already landed (S2 PR 2
-                # proves a queued send from its enqueue first): bind the
-                # occurrence onto that landed row, never back to the anchor's
-                # pending state.
-                latest = history_query(conn,
-                    "SELECT rowid,* FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? "
-                    "ORDER BY rowid DESC LIMIT 1", (row["to_stream_id"], row["request_id"]),
-                    receipt_stream=row["to_stream_id"]).fetchone()
+                # The anchor owns the proof fields. The latest row of the same
+                # attempt owns state, delivery and attempts, including a fast
+                # native-queue landing or a pending result written before us.
+                latest = _effective_send_receipt_row(
+                    conn, target, row["request_id"], receipt_stream=target)
+                if latest is not None and latest["receipt_id"] != row["receipt_id"]:
+                    # Older daemons wrote an alias even for an exact replay.
+                    # Only its durable source link can lead back to this send.
+                    if not _send_event_matches_source(conn, target, dict(latest), [row["request_id"], row["receipt_id"]]):
+                        continue
+                    latest = _effective_send_receipt_row(
+                        conn, target, row["request_id"], receipt_id=row["receipt_id"],
+                        receipt_stream=target)
                 if latest is not None and latest["reason"] == SWEPT_REASON:
                     _log_late_proof_after_sweep(row["to_stream_id"], row["request_id"])
                     continue
-                if (latest is not None and latest["receipt_id"] == row["receipt_id"]
-                        and latest["state"] == "landed" and latest["submission_confirmed"]):
-                    row = latest
-                meta = json.loads(row["meta_json"])
-                meta.setdefault("_input_proof", {}).update(proof)
+                if latest is None or latest["receipt_id"] != row["receipt_id"]:
+                    continue
+                pending = (latest["state"] == "accepted" and latest["delivery"] in PENDING_DELIVERIES
+                           and latest["reason"] != "front_desk_held")
+                if already_bound and not pending:
+                    continue
+                key = (target, row["request_id"], row["receipt_id"])
+                physical = _physical_send_rows(conn, target, (row["request_id"], row["receipt_id"]))
+                if not physical or _send_attempt_lifecycle(conn, physical) != (
+                        delivery["proof_session_created_at"], delivery["proof_generation"]):
+                    continue
+                native = event.get("kind") == "USER"
+                if native:
+                    occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
+                    proof = occurrence.proof(delivery) if occurrence is not None else None
+                else:
+                    proof = retained_proof(conn, payload)
+                if proof is None:
+                    continue
+                settled = pending and native
+                if already_bound and not settled:
+                    continue
+                attempts = latest["attempts"]
+                if already_bound and latest["delivery"] == "accepted":
+                    # The old binder copied its zero-attempt claim over the
+                    # actual pending result. Recover that same attempt's count.
+                    finish = history_query(conn,
+                        "SELECT attempts FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND receipt_id=? "
+                        "AND state='accepted' AND delivery=? ORDER BY rowid DESC LIMIT 1",
+                        (*key, COMMITTED_PENDING_PROOF), receipt_stream=target).fetchone()
+                    if finish is not None:
+                        attempts = finish["attempts"]
+                original_meta = json.loads(row["meta_json"])
+                try:
+                    meta = json.loads(latest["meta_json"])
+                except (TypeError, ValueError):
+                    meta = None
+                if not isinstance(meta, dict):
+                    meta = original_meta
+                meta["_input_proof"] = {**original_meta["_input_proof"], **proof}
+                row = latest
                 _insert_send_receipt_row(conn, to_stream_id=row["to_stream_id"], request_id=row["request_id"],
-                    receipt_id=row["receipt_id"], state=row["state"], optimistic_id=row["optimistic_id"],
+                    receipt_id=row["receipt_id"], state="landed" if settled else row["state"], optimistic_id=row["optimistic_id"],
                     wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],
-                    attachments_json=row["attachments_json"], delivery=row["delivery"],
-                    submission_confirmed=bool(row["submission_confirmed"]), reason=row["reason"],
-                    attempts=row["attempts"], created_at=iso_now(), from_stream_id=row["from_stream_id"],
+                    attachments_json=row["attachments_json"], delivery="landed" if settled else row["delivery"],
+                    submission_confirmed=settled or bool(row["submission_confirmed"]),
+                    reason="late_user_proof" if settled else row["reason"],
+                    attempts=attempts, created_at=iso_now(), from_stream_id=row["from_stream_id"],
                     actor_stream_id=row["actor_stream_id"], actor_trusted=bool(row["actor_trusted"]),
                     meta_json=json.dumps(meta, separators=(",", ":")))
         if isinstance(wire, str):
@@ -8527,6 +8997,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
 
     async def fetch_session_event_tail_for_proof(
         self, stream_id: str, *, after_daemon_seq: int, limit: int, generation: str | None = None,
+        physical_send: tuple[str, str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Read bounded proof rows in the current or requested lifecycle."""
         from tell_proof import delivery_wire, input_origin
@@ -8544,8 +9015,22 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.execute("SAVEPOINT session_history_snapshot")
             try:
                 events = []
+                native_user = None
                 for row in read(conn) or []:
                     event = _strip_reserved_daemon_notice(row)
+                    if physical_send is not None and event.get("kind") == "USER":
+                        request, receipt, wire = physical_send
+                        raw = event.get("raw") or {}
+                        if raw.get("subtype") == "queued-command":
+                            if (event.get("receipt_id") and not _send_event_matches_source(
+                                    conn, stream_id, event, (request, receipt))):
+                                continue
+                        else:
+                            if native_user is None:
+                                occurrence = _foreground_send_user(conn, stream_id, (request, receipt), wire)
+                                native_user = occurrence.member_ids if occurrence is not None else frozenset()
+                            if event["daemon_seq"] not in native_user:
+                                continue
                     if event.get("kind") == "TELL":
                         # History uses the full wire for non-peer native TELLs.
                         wire = delivery_wire(event)

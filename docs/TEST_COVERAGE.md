@@ -307,9 +307,12 @@ never run elsewhere. Other filename similarities do not establish gaps.
 
 Keep the existing test module, node names and shared fixtures. A text send uses
 real `Comms.send` → `Store.claim_or_coalesce_send` → fake paste → durable receipt.
-An optimistic ID identifies one logical message within recency; request IDs
-identify attempts. Retries may mirror another replay's receipt, so the contract
-does not require a direct link to the first request. Read-only contract sources:
+An optimistic ID participates in rotated-key admission within the recency
+window. Each alias records a direct link to the physical request and receipt
+IDs. Exact replays observe that link without writing a new row.
+[`test_send_replay_identity.py`](../services/chat-stream-v2/tests/test_send_replay_identity.py)
+exercises actor, lifecycle, recency, and persisted USER proof ownership.
+Read-only contract sources:
 [`comms.py`](../services/chat-stream-v2/comms.py) (`send`,
 `_coalesced_send_result`) and [`store.py`](../services/chat-stream-v2/store.py)
 (`claim_or_coalesce_send`, `get_send_receipt`).

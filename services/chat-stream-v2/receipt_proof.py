@@ -69,14 +69,14 @@ def epoch(value):
 
 
 def immutable_identity(row):
-    # Admission owns client metadata. Delivery may later add these two private
-    # provenance records; keep every other field, including unknown client keys.
+    # Admission owns client metadata. Delivery may add private proof and replay
+    # provenance. Keep every other field, including unknown client keys.
     meta = row["meta_json"]
     try:
         decoded = json.loads(meta)
         if isinstance(decoded, dict):
             meta = json.dumps({k: v for k, v in decoded.items()
-                               if k not in {"_input_proof", "pool_input"}},
+                               if k not in {"_input_proof", "_replay_source", "_send_lifecycle", "pool_input"}},
                               sort_keys=True, separators=(",", ":"))
     except (ValueError, TypeError):
         pass
@@ -162,6 +162,12 @@ def find_bound_event(conn, anchor, *, retained=False):
         (anchor,)).fetchone()
 
 
+def has_retained_event_tail(conn):
+    return bool(conn.execute("SELECT 1 FROM pragma_database_list WHERE name='receipt_archive'").fetchone()
+                and conn.execute("SELECT 1 FROM receipt_archive.sqlite_schema "
+                                 "WHERE type='table' AND name='session_event_tail'").fetchone())
+
+
 def revalidate_bound_tell(conn, hot, archive, receipt, binding):
     """Recheck a TELL at the writer decision against the current hot and retained rows."""
     anchor = binding["proof_event_id"]
@@ -214,7 +220,7 @@ def scan_archive(path: Path, target: str, birth: str, claim: float | None, *,
         return [], False
 
 
-def decide(rows, receipt, birth, claim, digest):
+def decide(rows, receipt, birth, claim, digest, *, generation):
     groups = {}
     for row in rows:
         try:
@@ -238,14 +244,18 @@ def decide(rows, receipt, birth, claim, digest):
             wire = digest(text)
             match = text == receipt["display_text"] or wire == receipt["wire_digest"]
             candidate |= match
+            event_generation = event.get("session_generation", generation)
+            if not isinstance(event_generation, str):
+                return False, "lifecycle_unproven"
             signatures.append((wire, when, row["session_created_at"], event.get("stream_id"),
-                               event.get("request_id"), event.get("receipt_id")))
+                               event.get("request_id"), event.get("receipt_id"),
+                               event_generation))
         if not candidate:
             continue
         if len(set(signatures)) != 1:
             return False, "conflicting_copies"
-        _, when, lifecycle, target, request_id, receipt_id = signatures[0]
-        if lifecycle != birth or target != receipt["to_stream_id"]:
+        _, when, lifecycle, target, request_id, receipt_id, event_generation = signatures[0]
+        if lifecycle != birth or target != receipt["to_stream_id"] or event_generation != generation:
             return False, "lifecycle_unproven"
         if when is None or int(when) < claim:
             return False, "event_time_unproven"

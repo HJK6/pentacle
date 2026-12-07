@@ -81,6 +81,111 @@ async def read_receipt(store, key, proof, comms=None):
     return reply["receipts"][0]
 
 
+@pytest.mark.parametrize("case", ["exact", "coalesced", "legacy_replay", "rival", "wrong_receipt",
+                                  "old_generation", "replayed"])
+def test_native_user_settles_only_its_original_send(tmp_path, case):
+    """Exercise the native append and ordinary receipt lookup without a provider process."""
+    async def run():
+        store = Store(str(tmp_path / "sessions.db"))
+        store.start()
+        host, name = TARGET.split(":", 1)
+        receipt = dict(to_stream_id=TARGET, request_id="send-native", receipt_id="receipt-native",
+                       optimistic_id="native-one",
+                       state="accepted", delivery="committed_pending_proof", attempts=1,
+                       wire_text=BODY, display_text=BODY, attachments=[], submission_confirmed=False,
+                       created_at=CLAIM)
+        event = dict(kind="USER", stream_id=TARGET, provider="claude", text=BODY,
+                     timestamp=EVENT_TIME, request_id=receipt["request_id"], receipt_id=receipt["receipt_id"])
+        proof = dict(to_stream_id=TARGET, proof_session_created_at=BIRTH,
+                     proof_generation=GENERATION if case != "old_generation" else "previous-generation",
+                     proof_watermark=0, proof_watermark_state="reachable", wire_text=BODY,
+                     wire_length=len(BODY), wire_sha256=hashlib.sha256(BODY.encode()).hexdigest())
+        try:
+            if case == "replayed":
+                await store.open_session(host, name, created_at="2026-10-04T09:00:00Z",
+                                         session_generation="previous-generation")
+                assert await store.append_session_event(TARGET, event, identity="native-user", limit=100)
+                # The resumed lifecycle can retain this record in history, but
+                # ingest must not credit it to a new send in that lifecycle.
+            await store.open_session(host, name, created_at=BIRTH, session_generation=GENERATION)
+            await store.append_send_receipt(**receipt, meta_json=json.dumps({"_input_proof": proof}))
+            if case in {"rival", "coalesced", "legacy_replay"}:
+                other = {**receipt, "request_id": "send-other", "receipt_id": "receipt-other"}
+                if case == "rival":
+                    await store.append_send_receipt(**other, meta_json=json.dumps({"_input_proof": proof}))
+                else:
+                    source = [receipt["request_id"], receipt["receipt_id"]]
+                    if case == "legacy_replay":
+                        other["request_id"] = source[0]
+                    await store.append_send_receipt(**other, reason=f"coalesced_replay:{source[0]}",
+                                                    meta_json=json.dumps({"_replay_source": source}))
+                event.update(request_id=other["request_id"], receipt_id=other["receipt_id"])
+            elif case == "wrong_receipt":
+                event["receipt_id"] = "unrelated-receipt"
+            event_id = await store.append_session_event(TARGET, event, identity="native-user", limit=100)
+            assert (event_id is None) == (case == "replayed")
+            original = await read_receipt(store, receipt["request_id"], None)
+            settled = case in {"exact", "coalesced", "legacy_replay"}
+            assert (original["receipt_id"], original["submission_confirmed"], original["attempts"]) == (
+                receipt["receipt_id"], settled, 1,
+            )
+            assert original["delivery"] == ("landed" if settled else "committed_pending_proof")
+            if case in {"rival", "coalesced"}:
+                other_result = await read_receipt(store, other["request_id"], None)
+                assert not other_result["submission_confirmed"]
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_transcript_replay_settles_legacy_bound_pending_receipt(tmp_path):
+    """Reopen the three receipt rows written by the prior native-input binder."""
+    async def run():
+        path = str(tmp_path / "sessions.db")
+        event = dict(kind="USER", stream_id=TARGET, provider="claude", text=BODY,
+                     timestamp=EVENT_TIME, request_id="send-legacy", receipt_id="receipt-legacy")
+        proof = dict(to_stream_id=TARGET, proof_session_created_at=BIRTH, proof_generation=GENERATION,
+                     proof_watermark=0, proof_watermark_state="reachable", wire_text=BODY,
+                     wire_length=len(BODY), wire_sha256=hashlib.sha256(BODY.encode()).hexdigest())
+        row = dict(to_stream_id=TARGET, request_id=event["request_id"], receipt_id=event["receipt_id"],
+                   state="accepted", wire_text=BODY, display_text=BODY, attachments=[], submission_confirmed=False)
+        store = Store(path)
+        store.start()
+        try:
+            await store.open_session(*TARGET.split(":"), created_at=BIRTH, session_generation=GENERATION)
+            event_id = await store.append_session_event(TARGET, event, identity="legacy-user", limit=100)
+            assert event_id is not None
+            await store.append_send_receipt(**row, delivery="accepted", attempts=0, created_at=CLAIM,
+                                            meta_json=json.dumps({"_input_proof": proof}))
+            await store.append_send_receipt(**row, delivery="committed_pending_proof", attempts=1,
+                                            created_at=CLAIM, meta_json=json.dumps({"_input_proof": proof}))
+            bound = {**proof, "proof_state": "proven", "proof_event_id": event_id}
+            await store.append_send_receipt(**row, delivery="accepted", attempts=0,
+                                            created_at="2026-10-05T10:00:15Z",
+                                            meta_json=json.dumps({"_input_proof": bound}))
+        finally:
+            store.stop()
+
+        store = Store(path)
+        store.start()
+        try:
+            for _ in range(2):
+                assert await store.append_session_event(TARGET, event, identity="legacy-user", limit=100) is None
+                receipt = await read_receipt(store, row["request_id"], None)
+                assert (receipt["receipt_id"], receipt["delivery"], receipt["attempts"]) == (
+                    row["receipt_id"], "landed", 1,
+                )
+            landed_count = await store.submit(lambda conn: conn.execute(
+                "SELECT COUNT(*) FROM v2_send_receipts WHERE request_id=? AND state='landed'",
+                (row["request_id"],)).fetchone()[0])
+            assert landed_count == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("archive_only", [False, True])
 def test_late_provider_proof_promotes_without_resending(tmp_path, archive_only):
     async def run():
@@ -103,6 +208,32 @@ def test_late_provider_proof_promotes_without_resending(tmp_path, archive_only):
             assert count == 2
         finally:
             store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("event_generation", [GENERATION, "earlier-generation"])
+def test_original_request_lookup_requires_matching_explicit_user_generation(tmp_path, event_generation):
+    from ingest import append_ingested_event
+
+    async def run():
+        store, key, proof = await setup_receipt(tmp_path)
+
+        async def discard(_frame):
+            pass
+
+        try:
+            event = dict(kind="USER", provider="claude", stream_id=TARGET, text=BODY,
+                         timestamp=EVENT_TIME, request_id=key, receipt_id="synthetic-receipt",
+                         session_generation=event_generation,
+                         raw={"jsonl_record_uuid": "legacy-user", "jsonl_event_index": 0})
+            await append_ingested_event(store, discard, event, recent_limit=100)
+            assert not (await read_receipt(store, key, None))["submission_confirmed"]
+            read = await read_receipt(store, key, proof)
+            assert read["submission_confirmed"] is (event_generation == GENERATION)
+            assert (await read_receipt(store, key, None)) == read
+        finally:
+            store.stop()
+
     asyncio.run(run())
 
 
@@ -511,7 +642,7 @@ def test_empty_identity_different_events_stay_ambiguous(difference, tmp_path):
                 "SELECT * FROM v2_send_receipts WHERE request_id=?", (key,)).fetchone()))
             claim = receipt_proof.epoch(CLAIM)
             digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
-            assert receipt_proof.decide(rows, stored, BIRTH, claim, digest) == (
+            assert receipt_proof.decide(rows, stored, BIRTH, claim, digest, generation=GENERATION) == (
                 False, "ambiguous_identities")
         finally:
             store.stop()
