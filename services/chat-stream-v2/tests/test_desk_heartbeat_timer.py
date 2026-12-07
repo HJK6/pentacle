@@ -1,10 +1,11 @@
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.desk_heartbeat import Timer, read_json, save_json
+from tools.desk_heartbeat import Timer, activity, read_json, save_json
 
 
 class Interrupted(BaseException):
@@ -63,6 +64,17 @@ def start(tmp_path):
     f = Fixture()
     f.timer(tmp_path).run()
     return f
+
+
+def test_activity_detects_busy_child_with_padded_process_start(tmp_path, monkeypatch):
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.touch()
+    modified = transcript.stat().st_mtime
+    started = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(int(modified) + 1))
+    monkeypatch.setattr("tools.desk_heartbeat.subprocess.check_output",
+                        lambda *args, **kwargs: f"10 1 {started}    \n11 10 {started}    \n")
+
+    assert activity({"jsonl_path": str(transcript), "pane_pid": "10"}) == (modified, True)
 
 
 def test_lost_ping_retains_outcome_and_hourly_fence(tmp_path):
