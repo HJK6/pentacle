@@ -15,10 +15,15 @@ ADVISOR = "fixture-root:advisor"
 
 
 def test_upgrade_adds_nullable_reason_and_keeps_existing_tags():
+    from assistant_lane_rulings import RULING_AUDIT_DDL
+    from store_routing import ASSISTANT_COMPOSITE_ROUTES_DDL
     import thread_tags
 
     with sqlite3.connect(":memory:") as conn:
         conn.row_factory = sqlite3.Row
+        # The daemon's store creates both source tables before the ledger initializes.
+        conn.execute(ASSISTANT_COMPOSITE_ROUTES_DDL)
+        conn.execute(RULING_AUDIT_DDL)
         conn.execute("""
             CREATE TABLE v2_thread_tags (
                 id INTEGER PRIMARY KEY, subject_kind TEXT NOT NULL, subject_stream TEXT NOT NULL,

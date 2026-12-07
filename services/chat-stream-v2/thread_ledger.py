@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter
+from contextlib import ExitStack
 import json
 import logging
 import sqlite3
@@ -11,7 +12,7 @@ from server import VerbError
 from store import FeatureReadTimeout
 import store_host_transfer
 from store_routing import _assistant_actor_conn
-from thread_filing import SOURCES
+from thread_filing import SOURCES, message_entry, read_page
 import thread_tags as tags
 
 ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief",
@@ -67,17 +68,25 @@ def _subject(args, role, actor):
     return kind, key, stream
 
 
-def _find_subject(conn, args, role, actor, *, correcting=False):
+def _find_subject(conn, args, role, actor, *, correcting=False, questions_path=None):
     kind, key, stream = _subject(args, role, actor)
-    entry = tags.resolve(conn, kind, key, stream)
+    if kind in tags.QUESTION_KINDS and stream in (None, ""):
+        try:
+            with tags.open_questions(questions_path) as db:
+                entry = tags.resolve(conn, kind, key, stream, question_db=db)
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError("thread_ledger_source_unavailable") from exc
+    else:
+        entry = tags.resolve(conn, kind, key, stream)
     if entry is not None:
         return entry if correcting else entry.subject
     if not correcting:
         params = (kind, key) if stream is None else (kind, key, stream)
         scope = "" if stream is None else " AND subject_stream=?"
-        stored = conn.execute(
-            "SELECT DISTINCT subject_stream FROM v2_thread_tags WHERE subject_kind=? AND subject_id=?"
-            + scope + " LIMIT 2", params).fetchall()
+        where = " WHERE subject_kind=? AND subject_id=?" + scope
+        stored = conn.execute("SELECT subject_stream FROM v2_thread_tags" + where +
+                              " UNION SELECT subject_stream FROM v2_thread_entries" + where +
+                              " LIMIT 2", (*params, *params)).fetchall()
         if len(stored) > 1:
             raise ValueError("thread_subject_ambiguous")
         if stored:
@@ -216,6 +225,9 @@ def audit_rows(conn, since):
         "missing_place": _audit_category(conn, join_tags,
                                          "t.target_kind='none' AND t.none_reason IS NOT NULL" + flag_boundary,
                                          args, extra=",t.none_reason,t.set_at", sample_time="t.set_at"),
+        "never_tagged": _audit_category(conn, "", """NOT EXISTS (SELECT 1 FROM v2_thread_tags t
+            WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream
+            AND t.subject_id=e.subject_id)""" + boundary, args),
         "no_reply": _audit_category(conn, join_replies,
                                     "e.entry_kind='direct_message' AND f.reply_state='no_reply'" + boundary, args),
         "unknown_target": _audit_category(conn, join_tags,
@@ -242,7 +254,7 @@ def _audit_lines(categories, waiting):
     return lines
 
 
-def _rebuild_rows(conn, cutoff, after):
+def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
     tags.archived_event_table(conn)
     subjects = conn.execute("""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_entries
         WHERE written_at<=? AND (subject_kind,subject_stream,subject_id)>(?,?,?)
@@ -250,24 +262,42 @@ def _rebuild_rows(conn, cutoff, after):
         WHERE set_at<=? AND (subject_kind,subject_stream,subject_id)>(?,?,?)
         ORDER BY 1,2,3 LIMIT ?""", (cutoff, *after, cutoff, *after, REBUILD_PAGE_SIZE)).fetchall()
     writes = []
-    for kind, stream, identity in subjects:
-        subject = (kind, stream, identity)
-        entry = tags.resolve(conn, kind, identity, stream)
-        if entry is not None:
-            writes.append(entry.values(cutoff))
-            continue
-        old = conn.execute(
-            f"""SELECT subject_kind,subject_stream,subject_id,entry_kind,happened_at,author,
-                opening_words,detail,pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}""",
-            subject).fetchone()
-        if old is not None:
-            writes.append((*old, 1, cutoff))
-        else:
-            earliest = conn.execute(
-                f"SELECT set_at FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} ORDER BY set_at,id LIMIT 1",
-                subject).fetchone()[0]
-            writes.append(tags.Entry(subject, kind, earliest, "", "", {}, missing=True).values(cutoff))
+    with ExitStack() as sources:
+        question_db = None
+        for kind, stream, identity in subjects:
+            subject = (kind, stream, identity)
+            if kind in tags.QUESTION_KINDS and question_db is None:
+                question_db = sources.enter_context(tags.open_questions(questions_path))
+            entry = tags.resolve(conn, kind, identity, stream, question_db=question_db)
+            if entry is not None:
+                writes.append(entry.values(cutoff))
+                continue
+            old = conn.execute(
+                f"""SELECT subject_kind,subject_stream,subject_id,entry_kind,happened_at,author,
+                    opening_words,detail,pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}""",
+                subject).fetchone()
+            if old is not None:
+                writes.append((*old, 1, cutoff))
+            else:
+                earliest = conn.execute(
+                    f"SELECT set_at FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} ORDER BY set_at,id LIMIT 1",
+                    subject).fetchone()[0]
+                writes.append(tags.Entry(subject, kind, earliest, "", "", {}, missing=True).values(cutoff))
     return writes
+
+
+def _rebuild_reached_page(conn, source, after, through, start, cutoff, stream):
+    page = read_page(conn, source, after, through=through, limit=REBUILD_PAGE_SIZE)
+    entries = []
+    cutoff_time = tags.instant(cutoff)
+    for row in page:
+        if not start <= tags.instant(row["created_at"]) <= cutoff_time:
+            continue
+        entry = message_entry(conn, source, row, stream)
+        if entry is not None:
+            entries.append(entry.values(cutoff))
+    next_position = page[-1]["filing_rowid"] if len(page) == REBUILD_PAGE_SIZE else through
+    return entries, next_position
 
 
 def _tag_line(row):
@@ -285,6 +315,7 @@ def _tag_line(row):
 class ThreadLedger:
     def __init__(self, store=None, composite=None, server=None):
         self._store, self._composite, self.server = store, composite, server
+        self.questions_path = None
         self._ready = asyncio.Event()
         self.available = False
 
@@ -295,6 +326,11 @@ class ThreadLedger:
     @property
     def composite(self):
         return self._composite if self._composite is not None else getattr(self.server, "assistant_composite", None)
+
+    @property
+    def composite_stream(self):
+        composite = self.composite
+        return composite.config.stream_id if composite is not None else None
 
     async def write(self, fn):
         return await self.store.submit(fn)
@@ -367,7 +403,7 @@ class ThreadLedger:
         def operation(conn):
             role, actor, generation = self._authorize(conn, action, auth)
             if action in {"tag.add", "tag.remove"}:
-                entry = _find_subject(conn, args, role, actor, correcting=True)
+                entry = _find_subject(conn, args, role, actor, correcting=True, questions_path=self.questions_path)
                 target = tags.parse_tag(args.get("tag"), tags.setting(conn, tags.KINDS).split(","))
                 none_reason = None
                 if "none_reason" in args:
@@ -386,7 +422,7 @@ class ThreadLedger:
             heading = progress_text(reached, paused)
             result = {"reached": reached, "paused": paused}
             if action == "tags":
-                subject = _find_subject(conn, args, role, actor)
+                subject = _find_subject(conn, args, role, actor, questions_path=self.questions_path)
                 rows = tags.episodes(conn, subject)
                 result.update(subject=list(subject), episodes=rows)
                 lines = [_tag_line(row) for row in rows]
@@ -432,23 +468,46 @@ class ThreadLedger:
 
     async def _rebuild(self, auth):
         cutoff = tags.timestamp()
+        stream = self.composite_stream
+
+        def bounds(conn):
+            self._authorize(conn, "rebuild", auth)
+            return {row["source"]: (row["position"], row["happened_at"]) for row in conn.execute(
+                "SELECT source,position,happened_at FROM v2_thread_filing_state "
+                "WHERE source IN ('started','routes','publications') AND subject_stream='' AND subject_id=''")}
 
         def prepare(conn):
             self._authorize(conn, "rebuild", auth)
             try:
-                return _rebuild_rows(conn, cutoff, after)
+                return _rebuild_rows(conn, cutoff, after, questions_path=self.questions_path)
+            except SOURCE_READ_ERRORS as exc:
+                raise ValueError("thread_rebuild_source_unavailable") from exc
+
+        def prepare_reached(conn):
+            self._authorize(conn, "rebuild", auth)
+            try:
+                return _rebuild_reached_page(conn, source, position, through, start, cutoff, stream)
             except SOURCE_READ_ERRORS as exc:
                 raise ValueError("thread_rebuild_source_unavailable") from exc
 
         rows = []
         after = ("", "", "")
         try:
+            reached = await self.store.read_feature(bounds)
             while True:
                 page = await self.store.read_feature(prepare, slow=True)
                 rows.extend(page)
                 if len(page) < REBUILD_PAGE_SIZE:
                     break
                 after = page[-1][:3]
+            if "started" in reached:
+                start = tags.instant(reached["started"][1]).replace(microsecond=0)
+                for source in ("routes", "publications"):
+                    through = reached.get(source, (0, None))[0]
+                    position = 0
+                    while position < through:
+                        page, position = await self.store.read_feature(prepare_reached, slow=True)
+                        rows.extend(page)
         except (FeatureReadTimeout, RetentionError, sqlite3.Error, OSError) as exc:
             raise ValueError("thread_rebuild_source_unavailable") from exc
 
