@@ -25,6 +25,96 @@ async def require_tags(h):
                            {"operator_authenticated": True, "operator_principal": "operator:fixture"})
 
 
+@pytest.mark.parametrize("targets", [
+    ["management"], ["idea"], ["issue"], ["issue", "lane:wl-example"],
+    ["goal:epic_example", "issue"], ["management:legacy"],
+])
+def test_configured_live_kinds_round_trip_through_route(tmp_path, targets):
+    from test_thread_brief import OPERATOR
+
+    async def body(h):
+        await require_tags(h)
+        route = await h.route("input")
+        message = reply(h, route, tags=targets)
+        with pytest.raises(ValueError, match="^assistant_publish_tags_invalid"):
+            await h.composite.publish(message, actor_stream_id=ROOT)
+        assert not await h.publications(route["dispatch_id"])
+
+        await h.ledger.request("setting.set", {
+            "name": "thread.tags.kinds", "value": "goal,lane,management,idea,issue",
+        }, OPERATOR)
+        publication = await h.composite.publish(message, actor_stream_id=ROOT)
+        assert publication["tags"] == targets
+        for subject, origin in (
+            ("publication:" + publication["publication_key"], "publish"),
+            ("operator_message:input", "reply"),
+        ):
+            episodes = (await h.ledger.request("tags", {"subject": subject}, OPERATOR))["episodes"]
+            assert [(row["target_kind"], row["target_id"], row["origin"]) for row in episodes] == [
+                (tag.split(":")[0], tag.partition(":")[2], origin) for tag in targets
+            ]
+
+    run(tmp_path, body)
+
+
+def test_missing_place_stays_on_one_publication_episode(tmp_path):
+    from test_thread_brief import OPERATOR
+
+    async def body(h):
+        await require_tags(h)
+        route = await h.route("input")
+        reason = "Where should access requests go?"
+        published = await h.composite.publish(
+            reply(h, route, tags=["none"], none_reason=" " + reason + " "), actor_stream_id=ROOT)
+        assert published["tags"] == ["none"]
+        publication = {"subject": "publication:" + published["publication_key"]}
+        first, = (await h.ledger.request("tags", publication, OPERATOR))["episodes"]
+        assert first["none_reason"] == reason
+        inherited, = (await h.ledger.request("tags", {"subject": "operator_message:input"},
+                                             OPERATOR))["episodes"]
+        assert inherited["none_reason"] is None
+        stored, = await h.publications(route["dispatch_id"])
+        assert "none_reason" not in json.loads(stored["canonical_payload_json"])
+        event = await h.store.submit(lambda c: c.execute(
+            "SELECT event_json FROM session_event_tail WHERE event_id=?", (published["event_id"],)
+        ).fetchone()[0])
+        assert reason not in event and "none_reason" not in event
+        replay = await h.composite.publish(reply(h, route, tags=["none"], none_reason="Replayed"),
+                                           actor_stream_id=ROOT)
+        assert replay["duplicate"] and replay["tags"] == ["none"]
+        assert (await h.ledger.request("tags", publication, OPERATOR))["episodes"] == [first]
+        audit = (await h.ledger.request("audit", {}, OPERATOR))["categories"]
+        assert audit["none"]["total"] == 2
+        assert audit["missing_place"]["total"] == 1
+        await h.ledger.request("tag.add", publication | {"tag": "lane:wl-example"}, OPERATOR)
+        corrected = (await h.ledger.request("tags", publication, OPERATOR))["episodes"]
+        for old_reason in (None, ["invalid metadata"], "Different"):
+            replay = await h.composite.publish(reply(h, route, tags=["none"], none_reason=old_reason),
+                                               actor_stream_id=ROOT)
+            assert replay["duplicate"] and replay["tags"] == ["lane:wl-example"]
+        assert (await h.ledger.request("tags", publication, OPERATOR))["episodes"] == corrected
+
+    run(tmp_path, body)
+
+
+@pytest.mark.parametrize("tags,reason", [
+    (["none"], None), (["none"], []), (["none"], "   "),
+    (["none"], "one\u2028two"), (["none"], "line\n"), (["none"], "line\x00"),
+    (["none"], "x" * 201), (["lane:wl-example"], "A missing place"), (None, "A missing place"),
+])
+def test_bad_missing_place_is_atomic(tmp_path, tags, reason):
+    async def body(h):
+        await require_tags(h)
+        route = await h.route("input")
+        fields = {"tags": tags} if tags is not None else {}
+        with pytest.raises(ValueError, match="^assistant_publish_tags_invalid"):
+            await h.composite.publish(reply(h, route, none_reason=reason, **fields), actor_stream_id=ROOT)
+        assert not await h.publications(route["dispatch_id"])
+        assert not await h.answers()
+
+    run(tmp_path, body)
+
+
 @pytest.mark.parametrize("form", ["final", "prose", "status", "proactive_ack"])
 def test_tags_required_is_atomic(tmp_path, form):
     async def body(h):

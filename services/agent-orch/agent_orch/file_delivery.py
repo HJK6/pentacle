@@ -228,6 +228,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
             payload['evidence_refs'] = evidence
         if getattr(args, 'tags', None):
             payload['tags'] = args.tags
+        if getattr(args, 'none_reason', None) is not None:
+            payload['none_reason'] = args.none_reason
         response = asyncio.run(assistant_once(config, payload, timeout=args.timeout))
         # Never echo arbitrary server text or advisory receipt fields.
         if isinstance(response, dict) and response.get('type') == 'assistant.publish.ok':
@@ -249,7 +251,8 @@ def run(args, *, load_config, upload_blob_once, assistant_once):
                 if field == 'tags_unresolved' and field in response and value is None:
                     result[field] = None
                 elif isinstance(value, list) and all(isinstance(item, str) and (
-                        item == 'none' or re.fullmatch(r'[^\x00-\x1f\x7f:,]+:[A-Za-z0-9_.:-]+', item))
+                        item in {'none', 'management', 'idea', 'issue'}
+                        or re.fullmatch(r'[^\x00-\x1f\x7f:,]+:[A-Za-z0-9_.:-]+', item))
                         for item in value):
                     result[field] = value
             _print(result)

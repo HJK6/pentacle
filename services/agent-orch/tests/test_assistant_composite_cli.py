@@ -235,3 +235,18 @@ def test_assistant_publish_omits_reason_without_why(monkeypatch):
     monkeypatch.setattr(cli, '_assistant_call', lambda args, payload: captured.update(payload) or 0)
     assert args.func(args) == 0
     assert 'note_reason' not in captured
+    assert 'none_reason' not in captured
+
+
+def test_assistant_publish_forwards_missing_place_outside_note_reason(monkeypatch):
+    args = cli.build_parser().parse_args([
+        "assistant", "publish", "--dispatch-id", "dispatch-1", "--reply-to-message-id", "input-1",
+        "--request-id", "pub-1", "--composite-stream-id", "fixture:assistant", "--publish-kind", "prose",
+        "--message", "done", "--tag", "none", "--none-reason", "No intake lane",
+    ])
+    captured = {}
+    monkeypatch.setattr(cli, "_assistant_call", lambda _, payload: captured.update(payload) or 0)
+    assert args.func(args) == 0
+    assert captured["tags"] == ["none"]
+    assert captured["none_reason"] == "No intake lane"
+    assert "note_reason" not in captured
