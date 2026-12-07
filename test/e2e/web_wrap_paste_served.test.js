@@ -30,7 +30,7 @@ test('served adapter uses actual shortened source and refuses a dirty chat befor
         const proof = { phase: 'rehearsal', fixtureId: 'synthetic-served-rehearsal', streamId: targetId,
           expectedBuildId: freezeWebDist(path.join(__dirname, '../../renderer/dist/web')).buildId,
           sourceSha: '0'.repeat(40) };
-        const args = { ...parseArgs(['--scenario', 'web-wrap-paste']), servedUrl: host.url, wrapProof: proof };
+        const args = { ...parseArgs(['--scenario', 'web-wrap-paste']), servedUrl: new URL('/legacy/', host.url).href, wrapProof: proof };
         assert.equal(await run(args), 0, 'real served UI/host with synthetic provider counterpart');
         const replies = daemon.events.filter(row => row.kind === 'ASSIST_TEXT');
         assert.equal(replies[0].text, seeded.text, 'source differs from requested 600-character strings');

@@ -269,6 +269,13 @@ if (require.main === module) {
     if (code) throw new Error('served wrap/paste proof failed; retain the gate verdict');
     result.status = 'PASS';
   };
-  run().then(() => console.log(JSON.stringify({ status: result.status, evidence: out })))
-    .catch(error => { console.error(error); process.exitCode = 1; });
+  const runWithReport = async () => {
+    await run();
+    console.log(JSON.stringify({ status: result.status, evidence: out }));
+  };
+  if (process.env.NODE_TEST_CONTEXT) {
+    require('node:test')('legacy composer wraps text and supports image paste', runWithReport);
+  } else {
+    runWithReport().catch(error => { console.error(error); process.exitCode = 1; });
+  }
 }

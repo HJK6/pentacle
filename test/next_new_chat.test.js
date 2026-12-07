@@ -584,3 +584,33 @@ test('store list frames drive a queued form to ready without a new daemon client
   assert.equal(started[0].session.title, 'Store chat');
   view.destroy();
 });
+
+test('New Chat omits blocked accounts and requires deliberate selection of a restricted default', async () => {
+  const catalog = structuredClone(formOptions().catalog);
+  const account = (alias, launchAccess) => ({
+    host: 'host-a', provider: 'claude', alias, active: true, enabled: true, health: 'healthy',
+    launch_access: launchAccess,
+  });
+  catalog.account_status = {
+    accounts: [account('restricted', 'operator_new_chat'), account('paused', 'blocked')],
+    defaults: [{ host: 'host-a', provider: 'claude', alias: 'restricted' }],
+  };
+  const requests = [];
+  const form = createNewChatForm(formOptions({
+    catalog,
+    spawn: async request => { requests.push(['ordinary', request]); return { ok: false }; },
+    spawnManual: async request => { requests.push(['manual', request]); return { ok: false }; },
+  }));
+  assert.equal(form.select('provider', 'claude'), true);
+  assert.equal(form.select('model', 'claude-default'), true);
+  assert.deepEqual(form.getChoices().accounts.map(option => option.id), ['restricted']);
+  assert.equal(form.getState().account, null);
+  assert.equal(form.getState().canStart, false);
+  await form.start();
+  assert.equal(requests.length, 0);
+  form.select('account', 'restricted');
+  await form.start();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], 'manual');
+  assert.equal(requests[0][1].account, 'restricted');
+});

@@ -133,6 +133,13 @@ def load_policy(path=None):
     return value
 
 
+def _direct_operator(auth):
+    """Require the connection credential, without a seat or service identity."""
+    from account_pool_control import operator
+    return operator(auth) and not (auth.get("token_verified") or auth.get("service_authenticated")
+                                   or auth.get("scoped_principal"))
+
+
 class _PinInputBarrier:
     """Concurrent physical input; pin writes wait only for in-flight physical actions."""
     def __init__(self):
@@ -243,6 +250,18 @@ class AccountRuntime:
         self.server,self.spawnctl,self.comms=server,spawnctl,comms
         server.account_runtime=spawnctl.account_runtime=comms.account_runtime=self
         server.handlers["account"]=self.operation
+        server.handlers["spawn.manual"] = self.manual_spawn
+
+    async def manual_spawn(self, message):
+        if not _direct_operator(message.get("_auth_context") or {}):
+            raise VerbError("manual_spawn_operator_required", "New Chat requires a direct operator credential")
+        fields = {"type", "request_id", "idempotency_key", "schema", "host", "provider",
+                  "model", "effort", "spawn_profile", "catalog_version", "resolution_source",
+                  "account", "_auth_context"}
+        if (message.keys() - fields or message.get("schema") != "SpawnRequestV2"
+                or message.get("spawn_profile") != "desktop_manual" or "account" not in message):
+            raise VerbError("manual_spawn_invalid", "New Chat requires an explicit account and manual launch profile")
+        return await self.server._on_spawn({**message, "type": "spawn", "_operator_new_chat": True})
 
     async def run(self,function,*,settle_on_cancel=False):
         function=self._tracking_registrations(function)
@@ -412,6 +431,39 @@ class AccountRuntime:
     async def enrolled(self,host,provider=None):
         return await self.run(lambda a:_enrolled_conn(a.conn,host,provider))
 
+    def _launch_access(self, provider, alias, message):
+        mode = self.policy.get("launch_access", {}).get(provider, {}).get(alias)
+        if mode is None:
+            return None
+        if (mode == "operator_new_chat" and message.get("_operator_new_chat") is True
+                and message.get("account") == alias and _direct_operator(message.get("_auth_context") or {})):
+            return mode
+        raise AccountError("account_launch_restricted", provider=provider, account=alias)
+
+    def _picker_access(self, accounts, row, auth, now):
+        host, provider, alias = row["host"], row["provider"], row["alias"]
+        if alias not in self.policy.get("launch_access", {}).get(provider, {}):
+            return
+        row["launch_access"] = "blocked"
+        try:
+            access = self._launch_access(provider, alias, {
+                "_operator_new_chat": True, "account": alias, "_auth_context": auth,
+            })
+            if not row["active"] or not self.manages(host, provider):
+                return
+            if accounts.conn.execute("SELECT 1 FROM v2_spawn_admission_hold "
+                                     "WHERE host=? AND held_until>?", (host, now)).fetchone():
+                return
+            from provider_cli_pin import check, consumer_current
+            from account_pool_control import assert_eligible
+            binding = accounts._available(accounts._cell(host, provider, alias))
+            check(accounts, binding)
+            consumer_current(accounts, host, self.sessions.local_host, now)
+            assert_eligible(accounts, binding, now=now)
+        except AccountError:
+            return
+        row["launch_access"] = access
+
     async def choose_launch(self,*,host,provider,model,effort,message):
         await self.authorize_choice(message)
         if await self.enrolled(host,provider) and not self.manages(host,provider):
@@ -426,8 +478,15 @@ class AccountRuntime:
             if managed: raise AccountError("account_feature_off")
             return None
         if message.get("command"): raise AccountError("managed_command_forbidden")
+        def authorize(alias):
+            # A retained receipt can be read without starting a process. The
+            # final admission check below never exempts a new native effect.
+            if message.get("_account_admitted_replay") is not True:
+                self._launch_access(provider, alias, message)
+
         if message.get("resume_session_id") and message.get("_account_resume_binding"):
             from account_repin import resume_binding
+            authorize(Binding.from_public(message["_account_resume_binding"]).alias)
             binding=await self.run(lambda a:resume_binding(a,message["_account_resume_binding"]))
             if binding.host!=host or binding.provider!=provider or message.get("account",binding.alias)!=binding.alias:
                 raise AccountError("account_resume_cross_home_forbidden")
@@ -438,7 +497,8 @@ class AccountRuntime:
         if message.get("resume_session_id"):
             raise AccountError("account_resume_cross_home_forbidden")
         # A refusal keeps its private snapshot; only the spawn route publishes.
-        binding=await self.run(lambda accounts:accounts.select(host=host,provider=provider,alias=message.get("account")))
+        binding=await self.run(lambda accounts:accounts.select(
+            host=host,provider=provider,alias=message.get("account"),authorize=authorize))
         from provider_cli_pin import check
         await self.run(lambda a:check(a,binding))
         await self._pool_launch(binding,message)
@@ -524,6 +584,7 @@ class AccountRuntime:
         if not row.get("account_binding"): return
         from provider_cli_pin import check, digest, canonical,consumer_current
         binding=Binding.from_public(row["account_binding"])
+        self._launch_access(binding.provider, binding.alias, message or {})
         pin=await self.run(lambda a:check(a,binding))
         proof=None
         if pin is not None:
@@ -535,6 +596,7 @@ class AccountRuntime:
                 from account_store import transaction
                 with transaction(a.conn):
                     from account_pool_control import assert_eligible
+                    access = self._launch_access(binding.provider, binding.alias, message or {})
                     current=check(a,binding)
                     hold=a.conn.execute("SELECT held_until FROM v2_spawn_admission_hold WHERE host=?",(binding.host,)).fetchone()
                     if hold and hold[0]>self.clock():
@@ -574,6 +636,8 @@ class AccountRuntime:
                         historical=json.loads(prior[0])
                         if historical.get("mode")=="pre_enforcement" and historical.get("binding_key")==binding.key:
                             data=historical  # Recheck now; retain its original creator epoch.
+                    if access is not None:
+                        data["launch_origin"] = access
                     if prior and json.loads(prior[0])!=data: raise AccountError("provider_cli_pin_stale")
                     a.conn.execute("INSERT OR IGNORE INTO kv VALUES (?,?)",(key,canonical(data)))
                     if proof is not None:
@@ -932,7 +996,14 @@ class AccountRuntime:
                 result.update(candidate_pin=message["pin"],initial_readiness=readiness)
             return result
         if action=="status":
-            result=await self.run(lambda a:a.readback(now=self.clock()))
+            def inventory(accounts):
+                now = self.clock()
+                result = accounts.readback(now=now)
+                if self.policy.get("launch_access"):
+                    for row in result["accounts"]:
+                        self._picker_access(accounts, row, auth, now)
+                return result
+            result=await self.run(inventory)
             def seats(a):
                 from store_assistant_binding import _seat_conn
                 values=[]

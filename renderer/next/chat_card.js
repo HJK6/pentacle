@@ -307,7 +307,8 @@ function mountChatCard(stage, { key, slot, icons, node, button, sessions, store,
       newChatControl = mountNewChatForm(newChatMount, {
         catalog: response.catalog, machineOptions: hosts.map(id => ({ id, label: hostPresentation.hostLabel(config, id) })),
         localHostId: config.chatStream?.localHost || config.localHostId || 'local', accountLabels: config.chatStream?.accountLabels || {},
-        spawn: request => cc.chatSpawnV2(request), store,
+        spawn: request => cc.chatSpawnV2(request),
+        spawnManual: request => cc.chatSpawnManual(request), store,
         onStarted: ({ streamId, session }) => { if (generation === selection) onStarted(key, streamId, session); },
       });
     } catch (error) {
