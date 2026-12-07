@@ -33,7 +33,9 @@ def test_ping_round_trip_projection_replay_and_rebuild(tmp_path):
         def seed_observer(conn):
             host, name = ROOT.split(":", 1)
             observer = {"generation": h.generation, "pane_pid": "4242", "pane_started_at": "fixture",
-                        "transcript_path": "/fixture", "extra": "private fixture"}
+                        "transcript": {"path": "/fixture", "provider": "claude",
+                                       "session_id": "fixture", "file_id": [1, 2]},
+                        "extra": "private fixture"}
             with conn:
                 conn.execute("UPDATE sessions SET observer_binding=?,jsonl_path=? WHERE host=? AND session_name=?",
                              (json.dumps(observer), "/fixture", host, name))
