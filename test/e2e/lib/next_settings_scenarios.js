@@ -247,6 +247,49 @@ async function sample(ctx, name, box, gutter, y, inset=0) {
   return {...thumbSample(readPng(fs.readFileSync(file)),box,gutter,y,inset),captureStart,capturedAt};
 }
 
+// Screencast metadata timestamps identify the frame whose PNG is delivered later.
+async function scrollFrame(ctx, name, box, near, trigger) {
+  const s = ctx.session, frames = [];
+  let notify = () => {};
+  const onMessage = raw => {
+    let message;
+    try { message = JSON.parse(raw); } catch { return; }
+    if (message.method !== 'Page.screencastFrame') return;
+    const frame = message.params;
+    frames.push({ data: frame.data, frameAt: frame.metadata.timestamp * 1000, deliveredAt: Date.now() });
+    s.send('Page.screencastFrameAck', {sessionId: frame.sessionId}).catch(() => {});
+    notify();
+  };
+  s.ws.on('message', onMessage);
+  try {
+    await s.send('Page.startScreencast', {format: 'png', everyNthFrame: 1});
+    const scrollAt = await trigger();
+    const deadline = Date.now() + 5000;
+    let selected, pixels, index = 0;
+    while (true) {
+      while (index < frames.length) {
+        const frame = frames[index++];
+        if (frame.frameAt < scrollAt) continue;
+        selected = frame;
+        pixels = thumbSample(readPng(Buffer.from(frame.data, 'base64')), box, 14, 23);
+        if (delta(pixels.color, near.color) <= 2 || frame.frameAt - scrollAt >= 300) break;
+      }
+      if (selected && (delta(pixels.color, near.color) <= 2 || selected.frameAt - scrollAt >= 300)) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        if (!selected) throw new Error('no post-scroll screencast frame delivered');
+        break;
+      }
+      await new Promise(resolve => { const timer = setTimeout(resolve, remaining); notify = () => { clearTimeout(timer); resolve(); }; });
+    }
+    fs.writeFileSync(path.join(ctx.report.dir, name + '.png'), Buffer.from(selected.data, 'base64'));
+    return {...pixels, scrollAt, frameAt: selected.frameAt, deliveredAt: selected.deliveredAt};
+  } finally {
+    s.ws.removeListener('message', onMessage);
+    await s.send('Page.stopScreencast');
+  }
+}
+
 async function scrollbars(ctx) {
   const s=ctx.session;
   await withNext(ctx,1440,async () => {
@@ -277,18 +320,21 @@ async function scrollbars(ctx) {
       await mouse(s,'mouseReleased',rest.x,rest.y);
       await mouse(s,'mouseMoved',2,2);
       await wait(ctx,`!${q(thread)}.classList.contains('next-scroll-near')`,'pointer leaving resets area hover');
-      const scrollAt=await s.eval(`new Promise((resolve,reject) => {
-        const thread=${q(thread)};
-        const timeout=setTimeout(()=>reject(Error('no real scroll event')),1000);
-        thread.addEventListener('scroll',()=>{clearTimeout(timeout);resolve(Date.now());},{once:true});
-        thread.scrollTop=100;
-      })`);
-      requireProof(ctx,theme+' scroll event marked the actual area',
-        await s.eval(`${q(thread)}.classList.contains('next-scrolling')`));
-      const recent=await sample(ctx,'next-scroll-'+theme+'-recent',long,14,23);
-      ctx.report.note('scroll capture timing '+JSON.stringify({scrollAt,captureStart:recent.captureStart,capturedAt:recent.capturedAt,eventToStart:recent.captureStart-scrollAt,captureDuration:recent.capturedAt-recent.captureStart}));
+      const recent=await scrollFrame(ctx,'next-scroll-'+theme+'-recent',long,near,async () => {
+        const scrollAt=await s.eval(`new Promise((resolve,reject) => {
+          const thread=${q(thread)};
+          const timeout=setTimeout(()=>reject(Error('no real scroll event')),1000);
+          thread.addEventListener('scroll',()=>{clearTimeout(timeout);resolve(Date.now());},{once:true});
+          thread.scrollTop=100;
+        })`);
+        requireProof(ctx,theme+' scroll event marked the actual area',
+          await s.eval(`${q(thread)}.classList.contains('next-scrolling')`));
+        return scrollAt;
+      });
+      ctx.report.note('scroll frame timing '+JSON.stringify({scrollAt:recent.scrollAt,frameAt:recent.frameAt,
+        frameDelay:recent.frameAt-recent.scrollAt,deliveryDuration:recent.deliveredAt-recent.frameAt}));
       requireProof(ctx,theme+' recent scroll matches pointer-near strength within 300 ms',
-        recent.capturedAt-scrollAt<300 && delta(recent.color,near.color)<=2,{recent,near});
+        recent.frameAt-recent.scrollAt<300 && delta(recent.color,near.color)<=2,{recent,near});
       await sleep(1220);
       const calm=await sample(ctx,'next-scroll-'+theme+'-calm',long,14,23);
       requireProof(ctx,theme+' thumb returns to rest after inactivity',delta(calm.color,rest.color)<=2,{calm,rest});
