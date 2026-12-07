@@ -94,11 +94,22 @@ def test_legacy_child_thread_forwards_cursor_and_returns_thread_page(monkeypatch
     assert json.loads(capsys.readouterr().out) == wire
 
 
-@pytest.mark.parametrize("verb", ["thread_ledger.timeline", "heartbeat.status"])
-def test_ledger_and_heartbeat_seat_do_not_load_an_operator_credential(monkeypatch, tmp_path, verb):
+def test_thread_ledger_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path):
+    _assert_no_operator_credential(monkeypatch, tmp_path, {
+        "type": "thread_ledger.timeline", "stream": "fixture:seat",
+    })
+
+
+def test_heartbeat_seat_does_not_load_an_operator_credential(monkeypatch, tmp_path):
+    _assert_no_operator_credential(monkeypatch, tmp_path, {"type": "heartbeat.status"})
+
+
+def _assert_no_operator_credential(monkeypatch, tmp_path, request):
     import asyncio
     from agent_orch.config import Config
     from agent_orch import send_boundary, wsclient
+
+    verb = request["type"]
 
     async def rpc(config, payload, *, prefix, timeout, from_stream_id):
         assert from_stream_id == "fixture:seat"
@@ -109,5 +120,5 @@ def test_ledger_and_heartbeat_seat_do_not_load_an_operator_credential(monkeypatc
     monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "fixture:seat")
     monkeypatch.setattr(wsclient, "_one_shot_rpc", rpc)
     config = Config("ws://127.0.0.1:1", "fixture-operator-credential", "fixture", tmp_path)
-    result = asyncio.run(wsclient.assistant_once(config, {"type": verb}))
+    result = asyncio.run(wsclient.assistant_once(config, request))
     assert result["type"] == verb + ".ok"
