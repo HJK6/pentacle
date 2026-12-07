@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from test_send_semantics import FakeTmux, FakeBlobStore, VALID, PNG, _new_comms, _run, HOST, NAME
+from v2_runtime import iso_now
 
 STREAM = f"{HOST}:{NAME}"
 AUTH = {"operator_principal": "operator:op-1", "operator_authenticated": True}
@@ -195,7 +196,7 @@ def test_attachment_ingest_confirms_real_durable_submission(
                 await append_ingested_event(store, broadcast, {
                     "kind": "USER", "stream_id": STREAM, "host": HOST,
                     "session_name": NAME, "provider": "claude", "text": native_text,
-                    "timestamp": "2026-09-14T19:41:38.757265+00:00",
+                    "timestamp": iso_now(),
                     "raw": {"source": "structured", "transport": "claude-jsonl",
                             "jsonl_record_uuid": "provider-photo-user", "jsonl_event_index": 0,
                             "user_delivery_state": "sent", "envelope_source": native_text},
@@ -356,9 +357,9 @@ def test_equivalent_attachment_captions_keep_receipt_display_and_latest_binding(
                 )
             stamped = await store.stamp_event_with_send_receipt(
                 {"kind": "USER", "stream_id": STREAM, "text": wire})
-            # Existing same-wire semantics still select the newest receipt.
-            assert stamped["request_id"] == "send-caption-nfc"
-            assert stamped["attachments"][0]["key"] == VALID["key"]
+            # Ambiguous input can render the caption without acquiring either receipt.
+            assert "request_id" not in stamped and "receipt_id" not in stamped
+            assert stamped["text"] == "café" and not stamped.get("attachments")
             # The public receipt getter intentionally omits display_text;
             # replay through its authoritative explicit-request projection.
             for request, caption in [("send-caption-nfd", "cafe\u0301"),

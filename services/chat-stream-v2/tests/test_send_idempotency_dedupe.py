@@ -267,9 +267,36 @@ def test_failed_preclaim_superseded_by_not_landed_allows_retry(tmp_path: Path) -
     _run(go())
 
 
+def test_attachment_failure_then_recovery_retry_delivers(tmp_path: Path) -> None:
+    """End-to-end regression: an attachment send whose blob fetch fails records a
+    not_landed receipt (no paste); after the blob recovers, a rotated-request_id
+    retry of the same logical send must produce a fresh delivery, not coalesce."""
+    async def go() -> None:
+        tmux = FakeTmux()
+        blobs = FakeBlobStore(error=ValueError("missing blob"))
+        comms, store, sessions = _new_comms(tmux, tmp_path, blob_store=blobs)
+        try:
+            await _open(comms, sessions)  # claude provider
+            base = {"stream_id": STREAM, "message": "caption", "attachments": [VALID],
+                    "optimistic_id": "optimistic_att_1", "_auth_context": AUTH}
+            r1 = await comms.send({**base, "request_id": "retry-att-1"})
+            assert r1["delivery"] == "not_landed"
+            assert tmux.pastes == [], "failed fetch must not paste"
+            # Blob becomes available; operator retries the same logical message.
+            blobs.error = None
+            r2 = await comms.send({**base, "request_id": "retry-att-2"})
+            assert not r2.get("coalesced"), "retry after failure must not coalesce"
+            assert r2["delivery"] == "landed"
+            assert len(tmux.pastes) == 1, "recovered retry must deliver exactly once"
+        finally:
+            store.stop()
+
+    _run(go())
+
+
 @pytest.mark.parametrize("overlap", [False, True], ids=["after-failure", "coalesced-before-failure"])
 @pytest.mark.parametrize("failure", ["fetch", "stage"])
-def test_attachment_failure_then_recovery_retry_delivers(tmp_path: Path, overlap: bool, failure: str) -> None:
+def test_attachment_failure_then_recovery_retry_variants(tmp_path: Path, overlap: bool, failure: str) -> None:
     """Case 07: a known pre-input failure permits one fresh physical attempt."""
     from comms import AttachmentStageError
 

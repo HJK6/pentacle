@@ -396,3 +396,80 @@ def test_b10_explicit_wire_cannot_be_overridden_by_projection(ledger, bound, wir
         assert plain["attempts"] == 1
         assert plain["submission_confirmed"] is replay["submission_confirmed"] is (wire_copy != "contradictory")
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("variant", ["archive", "pre-claim", "lookalike"])
+def test_attachment_projection_is_independent_of_proof_ownership(ledger, variant):
+    from test_send_idempotency_dedupe import VALID
+
+    async def run():
+        await _open(ledger.comms, ledger.sessions)
+        message = {**_message(REQUEST, optimistic=REQUEST), "attachments": [VALID]}
+        result = await ledger.comms.send(message)
+        receipt = result["receipt_id"]
+        assert result["delivery"] == "committed_pending_proof"
+        wire = ledger.tmux.pastes[0]
+        event = {**native(receipt, stamp=False), "text": wire}
+        event["raw"]["provider_content"] = wire
+        broadcasts = []
+
+        async def record(frame):
+            broadcasts.append(frame["event"])
+
+        if variant == "archive":
+            first = await append_ingested_event(ledger.store, record, event, recent_limit=100)
+            assert broadcasts[-1]["receipt_id"] == receipt
+            await ledger.archive(first)
+            ledger.reopen()
+        elif variant == "pre-claim":
+            event["timestamp"] = "2026-01-01T00:00:00Z"
+        else:
+            event["text"] = wire.replace("same caption", "unrelated user message")
+            event["raw"]["provider_content"] = event["text"]
+        await append_ingested_event(ledger.store, record, event, recent_limit=100)
+        history = (await ledger.store.fetch_session_event_tail(STREAM, limit=10))[-1]
+        for view in (broadcasts[-1], history):
+            assert "receipt_id" not in view
+            assert view["text"] == (event["text"] if variant == "lookalike" else "same caption")
+            if variant != "lookalike":
+                assert wire not in json.dumps(view)
+            if variant == "archive":
+                assert view["attachments"] == [VALID]
+            else:
+                assert not view.get("attachments")
+        plain = await ledger.store.get_send_receipt(STREAM, REQUEST)
+        assert (plain["receipt_id"], plain["submission_confirmed"], plain["attempts"]) == (
+            receipt, variant == "archive", 1)
+        assert len(ledger.tmux.pastes) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("variant", ["current-stamped", "pre-claim-partial", "current-unstamped"])
+def test_output_trigger_reconciles_only_eligible_retained_user(ledger, variant):
+    async def run():
+        eligible = variant == "current-stamped"
+        await _open(ledger.comms, ledger.sessions)
+        receipt = await ledger.pending()
+        event = native(receipt)
+        unrelated = native(receipt, uuid="other-user", stamp=variant != "current-unstamped")
+        if variant != "current-unstamped":
+            unrelated["timestamp"] = "2026-01-01T00:00:00Z"
+            unrelated.pop("receipt_id")
+        with patch.object(ledger.store, "_reconcile_ingested_tell", AsyncMock()):
+            other_id = await ledger.store.append_session_event(
+                STREAM, unrelated, identity=_identity_key(unrelated), limit=100)
+            first = await ledger.store.append_session_event(
+                STREAM, event, identity=_identity_key(event), limit=100) if eligible else None
+        assert other_id and (first is None or first > other_id)
+        assert not (await ledger.store.get_send_receipt(STREAM, REQUEST))["submission_confirmed"]
+        ledger.reopen()
+        assert await ledger.ingest({**event, "kind": "ASSIST_TEXT", "text": "quoted: same caption"})
+        bound = await ledger.store.submit(lambda c: c.execute(
+            "SELECT json_extract(meta_json, '$._input_proof.proof_event_id') "
+            "FROM v2_send_receipts WHERE request_id=? ORDER BY rowid DESC LIMIT 1", (REQUEST,),
+        ).fetchone()[0])
+        assert bound == (first if eligible else None)
+        await ledger.receipt(receipt, eligible)
+
+    asyncio.run(run())

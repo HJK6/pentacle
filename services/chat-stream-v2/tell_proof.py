@@ -608,7 +608,7 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
 
 def send_user_occurrence(conn, delivery, claim_time, caption, owns):
     """Find the unique durable provider occurrence for an ordinary physical send."""
-    from receipt_proof import ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT, has_retained_event_tail
+    from receipt_proof import ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT, epoch, has_retained_event_tail
 
     target = delivery.get("to_stream_id")
     birth = delivery.get("proof_session_created_at")
@@ -670,6 +670,10 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns):
             ).fetchone() for table, _ in tables):
                 if anchor is not None:
                     return None
+                continue
+            if anchor is None and all(
+                    (at := epoch(json.loads(member["event_json"]).get("timestamp"))) is not None
+                    and at < claim_time for member in members.values()):
                 continue
             if winner is not None:
                 return None
@@ -841,11 +845,13 @@ def send_proofs(conn, target, text, *, scope=None, watermark_before=None):
         positions = [expected] if expected in text else []
         if positions:
             wire = positions[0]
-            yield {"payload_digest": proof["wire_sha256"], "delivery": {
+            delivery = {
                 **proof, "tell_id": f"send:{row['receipt_id']}", "text": wire,
-                "_send_request_id": row["request_id"],
                 "request_payload_hash": proof["wire_sha256"], "_send_receipt_id": row["receipt_id"],
-            }}, row
+            }
+            if scope is not None:
+                delivery["_send_request_id"] = row["request_id"]
+            yield {"payload_digest": proof["wire_sha256"], "delivery": delivery}, row
 
 
 def operator_dispatch(conn, target, text, generation):

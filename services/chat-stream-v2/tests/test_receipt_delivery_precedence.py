@@ -146,3 +146,30 @@ def test_newest_confirmed_row_wins_equal_timestamps(tmp_path):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+@pytest.mark.parametrize("archive_only", [False, True])
+def test_enriched_legacy_landing_is_readable_after_reopen(tmp_path, conflicting, archive_only):
+    async def run():
+        store, _, _ = await setup_voice_store(tmp_path)
+        try:
+            key, _ = voice_intent()
+            enrichment = {**ENRICHED, "_input_proof": {**ENRICHED["_input_proof"]}}
+            if conflicting:
+                enrichment["_input_proof"]["proof_generation"] = "prior-generation"
+            await append(store, key)
+            await append(store, key, meta=enrichment)
+            await add_proof(store, key, archive_only=archive_only)
+            await append(store, key, "landed", meta=enrichment, reason="late_user_proof")
+            store.stop()
+            store = Store(str(tmp_path / "sessions.db"))
+            store.start()
+            receipt = await store.get_send_receipt(TARGET, key)
+            assert receipt["submission_confirmed"] is (not conflicting)
+            assert receipt["receipt_id"] == "synthetic-receipt" and receipt["meta"] == META
+            assert await count(store) == 3
+        finally:
+            store.stop()
+
+    asyncio.run(run())

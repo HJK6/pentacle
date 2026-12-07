@@ -63,6 +63,7 @@ async def run(root):
             nonlocal counter
             counter+=1;identity=f'provider-{counter}'
             event=normalize_codex_rollout_record({'type':'response_item','timestamp':iso_now(),'payload':{'type':'message','id':identity,'role':'user','content':[{'type':'input_text','text':text}]}},host='fixture-host',session_name='v2-test',session_id='synthetic-transcript')[0]
+            event = await store.stamp_event_with_send_receipt(event)
             await store.append_session_events_lifecycle_cas([{'stream_id':target,'event':event,'identity':identity,'lifecycle':await store.fetch_open_session_lifecycle(target,pane_pid='4242')}],limit=100)
             write_json(root/'pastes.json',provider.pastes)
         provider.user=user

@@ -72,7 +72,13 @@ def test_legacy_receipt_stamp_digests_once_and_matches_reference(monkeypatch) ->
                                 lambda value: calls.append(1) or real(value))
             event = {"stream_id": TARGET, "kind": "USER", "text": body, "request_id": ""}
             stamped = await store.stamp_event_with_send_receipt(event)
-            assert stamped["text"] == "shown target-new"
+            assert stamped == event  # Two current matches cannot assign a receipt.
+            assert len(calls) == 1
+
+            await _receipt(store, "target-new", "superseding wire")
+            calls.clear()
+            unique = await store.stamp_event_with_send_receipt(event)
+            assert unique["request_id"] == "target-old" and unique["text"] == "shown target-old"
             assert len(calls) == 1
 
             calls.clear()

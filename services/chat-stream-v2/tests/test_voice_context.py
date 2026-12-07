@@ -276,6 +276,7 @@ def test_composite_context_is_frozen_across_restart_route_updates_and_changed_re
 def test_attachment_materialization_keeps_context_once_and_projection_hides_wire_block(tmp_path):
     from ingest import append_ingested_event
     from test_send_semantics import FakeBlobStore, SHA
+    from v2_runtime import iso_now
     async def run():
         tmux = FakeTmux()
         comms, store, sessions = _new_comms(tmux, tmp_path, blob_store=FakeBlobStore())
@@ -288,7 +289,7 @@ def test_attachment_materialization_keeps_context_once_and_projection_hides_wire
             assert read_recipient_context(tmux.pastes[0]) == CONTEXT
             event = {'kind': 'USER', 'stream_id': f'{HOST}:{NAME}', 'provider': 'claude',
                      'text': tmux.pastes[0], 'request_id': 'rpc-image',
-                     'timestamp': '2026-10-12T00:00:00Z',
+                     'timestamp': iso_now(),
                      'raw': {'jsonl_record_uuid': 'voice-context-event', 'jsonl_event_index': 0}}
             async def broadcast(_frame):
                 pass

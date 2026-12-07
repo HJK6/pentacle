@@ -698,8 +698,10 @@ async def _contract_daemon(env, tmp_path, *, interleaved=None):
 
     from _shared import operator_auth
     from comms import Comms
+    from ingest import _identity_key
     from notification_answer_fixture import Provider
     from spawnctl import SpawnCtl
+    from v2_runtime import iso_now
     from work_lanes_projection import WorkLanesInventory
 
     store = env.store
@@ -708,9 +710,13 @@ async def _contract_daemon(env, tmp_path, *, interleaved=None):
     stream = f"{host}:{name}"
     pastes = []
 
-    async def append(identity, text, kind="USER"):
+    async def append(identity, text, kind="USER", *, provider_echo=False):
         event = _ev(identity, text, stream_id=stream)
         event.update(kind=kind, provider="codex", session_id=target["session_generation"])
+        if provider_echo:
+            event["timestamp"] = iso_now()
+            identity = _identity_key(event)
+            event = await store.stamp_event_with_send_receipt(event)
         seq = await store.append_session_event(stream, event, identity=identity, limit=100)
         assert type(seq) is int
         await server.broadcast({"type": "chat.event", "event": {**event, "daemon_seq": seq}})
@@ -724,7 +730,7 @@ async def _contract_daemon(env, tmp_path, *, interleaved=None):
                 # The provider is reached after both history pages and before
                 # the durable echo; append() also sends the real live push.
                 interleaved.append(await append("interleaved", "synthetic live event", "ASSIST_TEXT"))
-            await append("echo:" + str(len(pastes)), text)
+            await append("echo:" + str(len(pastes)), text, provider_echo=True)
 
     provider = ContractProvider(store, host=host)
     sessions = assemble_sessions(store, tmux=provider, local_host=host)
