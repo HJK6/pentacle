@@ -7,9 +7,19 @@ The timeline is a derived readout of subjects that have been tagged.
 
 ## Publish and correct tags
 
-Use repeatable `--tag goal:<epic-id>`, `--tag lane:<lane-id>` or `--tag none`
-with `assistant publish`, `send-file`, `send-image` and `send-design-link`.
-`none` is exclusive. The daemon stores well-formed targets and reports
+Use repeatable `--tag` with `assistant publish`, `send-file`, `send-image` and
+`send-design-link`. Use `goal:<epic-id>` for a goal's work or `lane:<lane-id>`
+for work about a lane. A lane can stand alone. When enabled, `management`
+means assistant or fleet operations, `idea` means a new idea without a lane,
+and `issue` means an operator-reported problem with a product or delivered
+work. These three tags take no ID and can join other tags. Follow-up messages
+use the places they continue.
+
+`none` is exclusive. Use `--tag none --none-reason "Missing an intake lane"`
+to flag a missing place with a single line of at most 200 characters. Plain
+`none` is still valid. The reason stays in the explicitly tagged episode,
+so the publication and its inherited operator tags count as one flag.
+The daemon stores well-formed targets and reports
 unresolved goals and lanes. An unavailable work index makes
 `tags_unresolved` null. A retry returns the current live tags for that
 publication, including any corrections, and keeps the original publish key
@@ -36,6 +46,10 @@ ID for a verdict. Supply `--stream` when a request ID exists in more than
 one stream. Removing the last real target gives the
 subject a `none` tag. Re-adding a retired target preserves the previous
 episode and records a new setter and time.
+Direct corrections accept the same enabled tag kinds. A corrective
+`tag add --tag none --none-reason TEXT` can create or update a flag. A changed
+reason retires the old episode and keeps its history. Adding a real tag
+resolves the flag, and removing the last real target gives plain `none`.
 
 ## Read the ledger
 
@@ -51,10 +65,17 @@ A lane timeline includes entries with a live lane tag and those with live
 goal tags for that lane. The brief shows member counts, open owed items,
 open question cards and recent entries from storage. Its thread section
 includes up to five recent cards and answers and up to five ruling verdicts.
-The audit counts entries with no tag episodes under `never_tagged`. An
-explicit `none` is counted separately. The audit also counts expired reply
-waits, unknown targets and missing sources, and shows open dispatches and
-notices with frozen tagged instructions.
+
+The audit counts entries with no tag episodes under `never_tagged`, with
+explicit `none` counted separately. `missing_place` counts current flagged
+episodes and shows up to 50 recent examples and their reasons. For this
+count, `--since` uses the UTC flag time, so a recent correction to an older
+message appears in the audit. Read these examples periodically to propose
+additions or merges when a gap repeats. A proposed change requires operator
+approval.
+
+The audit also counts expired reply waits, unknown targets and missing
+sources, and shows open dispatches and notices with frozen tagged instructions.
 
 Reads report each source's reached time and show `paused` when filing is off.
 An operator or current front desk can read, correct and administer the ledger.
@@ -107,6 +128,10 @@ agent-orch thread-ledger rebuild
 on the next request. Settings persist across restarts. `thread.tags.kinds`
 defaults to `goal,lane` and accepts a comma-separated list. Custom kinds accept
 IDs of 1–128 letters, digits, underscores, hyphens, dots or colons.
+To enable bare kinds, read the existing value and append `management,idea,issue`
+without dropping any other configured kinds. Existing explicit ID forms
+continue to work. Install compatible daemon and CLI releases and verify the
+current front desk has the updated help before delivering the new instruction.
 
 The outbox advances up to 200 raw records per source per pass and checks up
 to 200 waiting replies and 200 waiting answers. An idle pass checks on the
@@ -181,6 +206,14 @@ tagged retry cannot clear a live refusal, switch `thread.tags.required` off
 while the front desk investigates. Filing can continue.
 
 ## Rollback
+
+If the new tags cause a publication refusal, the front desk can use existing
+goal, lane or plain `none` tags and use the requirement switch as needed.
+Keep the compatible daemon, CLI and enabled kinds in place until a reviewed
+restoration of the prior tagging instruction is confirmed delivered to the
+current front desk binding. Confirm its help and the daemon's guideline
+delivery record for that same binding before restoring earlier settings or
+binaries. The additive tag data stays in the ledger.
 
 Switch off the requirement and filing first. Withdraw the instruction that
 asks the front desk to tag publications. Wait for both lists in the audit to
