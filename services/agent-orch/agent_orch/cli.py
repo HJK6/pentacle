@@ -1952,6 +1952,8 @@ def assistant_publish(args: argparse.Namespace) -> int:
     payload.update({k: getattr(args,k) for k in ("owes", "owes_due", "owes_spec", "owes_lane", "closes") if getattr(args,k,None) is not None})
     if getattr(args, "tags", None):
         payload["tags"] = args.tags
+    if getattr(args, "none_reason", None) is not None:
+        payload["none_reason"] = args.none_reason
     return _assistant_call(args, payload)
 
 
@@ -4721,6 +4723,7 @@ def _send_image_to_composite(args: argparse.Namespace, path: Path, caption: str,
         dashboard_link=dashboard_link, expected_image_sha=getattr(args, "expected_image_sha", None),
         evidence_refs_json=None, publish_kind=None, request_id=request_id,
         upload_request_id=request_id, response_state=None, tags=getattr(args, "tags", None),
+        none_reason=getattr(args, "none_reason", None),
     )
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
@@ -6285,7 +6288,8 @@ def build_parser() -> argparse.ArgumentParser:
     assistant_publish_parser.add_argument("--message", required=True)
     for publication in (assistant_publish_parser, send_file_parser, send_image_parser, design_link_parser):
         publication.add_argument("--tag", dest="tags", action="append",
-                                 help="Publication goal:<id>, lane:<id>, or none (repeatable)")
+                                 help="Publication goal:<id>, lane:<id>, management, idea, issue, or none (repeatable)")
+        publication.add_argument("--none-reason", help="One missing-place line with --tag none")
     for owed_flags_parser in (assistant_publish_parser, send_file_parser):
         owed_flags_parser.add_argument("--owes")
         owed_flags_parser.add_argument("--owes-due")
