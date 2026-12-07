@@ -23,11 +23,13 @@ TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
 KIND_NAME = re.compile(r"[^\x00-\x1f\x7f,:]+")
 GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "spec_completion",
                  "ruling"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
+BARE_KINDS = frozenset({"management", "idea", "issue"})
 LANE_EVENT_TABLE = "v2_work_lane_events"
 PUBLICATION_TABLE = "v2_assistant_composite_publications"
 RECEIPT_TABLE = "v2_send_receipts"
@@ -41,7 +43,7 @@ DDL = (
         id INTEGER PRIMARY KEY, subject_kind TEXT NOT NULL, subject_stream TEXT NOT NULL,
         subject_id TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL,
         origin TEXT NOT NULL, set_by TEXT NOT NULL, set_generation TEXT, set_at TEXT NOT NULL,
-        retired_by TEXT, retired_generation TEXT, retired_at TEXT
+        retired_by TEXT, retired_generation TEXT, retired_at TEXT, none_reason TEXT
     )""",
     """CREATE INDEX IF NOT EXISTS idx_thread_tags_subject
         ON v2_thread_tags(subject_kind,subject_stream,subject_id,id)""",
@@ -93,6 +95,9 @@ class PublicationTagsRequired(ValueError):
 def initialize(conn):
     for statement in DDL:
         conn.execute(statement)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_thread_tags)")}
+    if "none_reason" not in columns:
+        conn.execute("ALTER TABLE v2_thread_tags ADD COLUMN none_reason TEXT")
 
 
 def timestamp(value=None):
@@ -158,6 +163,8 @@ def parse_tag(value, kinds):
     if value == "none":
         return NONE
     if isinstance(value, str):
+        if value in BARE_KINDS and value in kinds:
+            return value, ""
         kind, separator, identity = value.partition(":")
         pattern = {"goal": EPIC_ID, "lane": LANE_ID}.get(kind, GENERIC_ID)
         if separator and kind in kinds and pattern.fullmatch(identity):
@@ -166,7 +173,19 @@ def parse_tag(value, kinds):
 
 
 def tag_text(target):
-    return "none" if target == NONE else ":".join(target)
+    kind, identity = target
+    if not identity and (kind == "none" or kind in BARE_KINDS):
+        return kind
+    return ":".join(target)
+
+
+def normalize_none_reason(value):
+    if not isinstance(value, str) or REASON_CONTROL.search(value):
+        raise ValueError("thread_tag_invalid")
+    reason = value.strip()
+    if not 1 <= len(reason) <= 200:
+        raise ValueError("thread_tag_invalid")
+    return reason
 
 
 def episodes(conn, subject):
@@ -207,14 +226,15 @@ def ensure_entry(conn, entry):
     conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", entry.values(timestamp()))
 
 
-def apply_tag(conn, entry, target, action, *, origin, actor, generation=None):
+def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None):
     """Apply one action inside the caller's write transaction."""
     if action not in {"add", "remove"} or (action == "remove" and target == NONE):
         raise ValueError("thread_tag_invalid")
     live = {(row["target_kind"], row["target_id"]): row for row in conn.execute(
         f"SELECT * FROM v2_thread_tags WHERE {SUBJECT_MATCH} AND retired_at IS NULL", entry.subject)}
     selected = live.get(target)
-    if action == "add" and selected is not None:
+    if action == "add" and selected is not None and (
+            none_reason is None or selected["none_reason"] == none_reason):
         return dict(selected)
     if action == "remove" and selected is None:
         return None
@@ -232,14 +252,17 @@ def apply_tag(conn, entry, target, action, *, origin, actor, generation=None):
         conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", entry.values(now))
     tag_id = conn.execute(
         """INSERT INTO v2_thread_tags (
-            subject_kind,subject_stream,subject_id,target_kind,target_id,origin,set_by,set_generation,set_at
-        ) VALUES (?,?,?,?,?,?,?,?,?)""", (*entry.subject, *target, origin, actor, generation, now)).lastrowid
+            subject_kind,subject_stream,subject_id,target_kind,target_id,origin,set_by,set_generation,set_at,
+            none_reason
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (*entry.subject, *target, origin, actor, generation, now, none_reason)).lastrowid
     return dict(conn.execute("SELECT * FROM v2_thread_tags WHERE id=?", (tag_id,)).fetchone())
 
 
-def add_tags(conn, entry, targets, *, origin, actor="daemon", generation=None):
+def add_tags(conn, entry, targets, *, origin, actor="daemon", generation=None, none_reason=None):
     for target in targets:
-        apply_tag(conn, entry, target, "add", origin=origin, actor=actor, generation=generation)
+        apply_tag(conn, entry, target, "add", origin=origin, actor=actor, generation=generation,
+                  none_reason=none_reason)
 
 
 def _goal_for_spec(conn, spec, state):
@@ -500,10 +523,13 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None):
     return None
 
 
-def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present):
+def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_present,
+                        none_reason=None, none_reason_present=False):
     subject = ("publication", stored["stream_id"], stored["publication_key"])
     if not stored["duplicate"]:
         if not tags_present:
+            if none_reason_present:
+                raise ValueError("assistant_publish_tags_invalid")
             if setting(conn, REQUIRED) == "on":
                 if not is_ack:
                     raise PublicationTagsRequired()
@@ -516,10 +542,15 @@ def publication_effects(conn, stored, tags, *, actor, generation, is_ack, tags_p
                 targets = list(dict.fromkeys(parse_tag(value, kinds) for value in tags))
                 if NONE in targets and len(targets) > 1:
                     raise ValueError("thread_tag_invalid")
+                reason = None
+                if none_reason_present:
+                    if targets != [NONE]:
+                        raise ValueError("thread_tag_invalid")
+                    reason = normalize_none_reason(none_reason)
             except ValueError as exc:
                 raise ValueError("assistant_publish_tags_invalid") from exc
             add_tags(conn, publication_entry(conn, stored, event=stored["event"]), targets,
-                     origin="publish", actor=actor, generation=generation)
+                     origin="publish", actor=actor, generation=generation, none_reason=reason)
             payload = json.loads(stored["canonical_payload_json"])
             inputs = [stored["reply_to_message_id"], *(payload.get("reply_to_message_ids") or [])]
             for identity in dict.fromkeys(filter(None, inputs)):
