@@ -1,0 +1,285 @@
+"""First placement of delivered peer messages on the existing thread ledger."""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
+import json
+import re
+
+from claude_jsonl_norm import strip_peer_delivery_envelope
+from retention import RetentionError
+from store_work_index import effective_membership_ids_conn
+from submission_events import COMMITTED_PENDING_PROOF_STATUSES
+import thread_tags as tags
+
+TELL_TABLE = "v2_tell_deliveries"
+ACTIVATION = "peer_ingress_started"
+TELL_CURSOR = "peer_tells"
+TELL_WAIT = "peer_tell_pending"
+TELL_LABEL = re.compile(r"^(START|GATE|BLOCKER|END)\b")
+
+
+@dataclass(frozen=True)
+class Activation:
+    time: str
+    receipt_position: int
+
+    @property
+    def second(self):
+        # Receipt/proof clocks report whole seconds. The custody positions (sends)
+        # and full-precision tell creation time fence input within the first second.
+        return tags.instant(self.time).replace(microsecond=0)
+
+
+@dataclass(frozen=True)
+class PeerMessage:
+    entry: tags.Entry
+    sender_generation: str | None
+    unknown: str | None
+
+
+def activation(conn):
+    row = conn.execute("""SELECT happened_at,position FROM v2_thread_filing_state
+        WHERE source=? AND subject_stream='' AND subject_id=''""", (ACTIVATION,)).fetchone()
+    return Activation(*row) if row else None
+
+
+def activate(conn, when):
+    floor = conn.execute(f"""SELECT max(
+        coalesce((SELECT high_water FROM v2_send_receipt_sequence WHERE singleton=1),0),
+        coalesce((SELECT max(rowid) FROM {tags.RECEIPT_TABLE}),0),
+        coalesce((SELECT position FROM v2_thread_filing_state WHERE source='receipts'
+                  AND subject_stream='' AND subject_id=''),0))""").fetchone()[0]
+    conn.execute("INSERT INTO v2_thread_filing_state(source,happened_at,position) VALUES (?,?,?)",
+                 (ACTIVATION, tags.timestamp(when), floor))
+    conn.execute(f"""INSERT INTO v2_thread_filing_state(source,position)
+        SELECT ?,coalesce(max(rowid),0) FROM {TELL_TABLE}""", (TELL_CURSOR,))
+
+
+def _object(value):
+    if not isinstance(value, dict):
+        return {}
+    return value
+
+
+def _decode(value):
+    try:
+        return _object(json.loads(value))
+    except (TypeError, ValueError):
+        return {}
+
+
+def _instant(value):
+    try:
+        return tags.instant(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _message(verb, native, target, time, text, detail, source, *, sender, trusted, pointer):
+    binding = _object(source.get("front_desk_binding"))
+    generation = source.get("proof_generation")
+    sender_generation = source.get("sender_generation")
+    if source.get("sender_kind") in {"operator", "service"} or (trusted and sender == target):
+        return None
+    verified_sender = (trusted and source.get("sender_kind") == "peer"
+                       and isinstance(sender, str) and bool(sender)
+                       and isinstance(sender_generation, str) and bool(sender_generation))
+    unknown = None
+    if (not isinstance(generation, str) or not generation
+            or binding.get("generation") != generation or binding.get("stream_id") != target
+            or type(binding.get("revision")) is not int):
+        unknown = "recipient_unverified"
+    elif not verified_sender:
+        unknown = "sender_unauthenticated"
+    entry = tags.Entry(
+        ("tell", target, f"{verb}:{native}"), "tell", tags.timestamp(time),
+        sender if verified_sender else "", text,
+        {**pointer, "recipient_stream_id": target, "recipient_generation": generation,
+         "sender_generation": sender_generation if verified_sender else None}, detail,
+    )
+    return PeerMessage(entry, sender_generation if verified_sender else None, unknown)
+
+
+def tell_status(row, start):
+    """Return a message or a pending indicator. Terminal exclusions return neither."""
+    if row is None or row["created_at"] < tags.instant(start.time).timestamp():
+        return None, False
+    payload = _decode(row["reply"])
+    source = _object(payload.get("delivery"))
+    reply = _object(payload.get("reply"))
+    native, target, sender = row["tell_id"], source.get("to_stream_id"), source.get("from_stream_id")
+    trusted = source.get("sender_verified") is True and source.get("sender_kind") == "peer"
+    if (not isinstance(target, str) or not target or source.get("tell_id") != native
+            or reply.get("tell_id") != native or reply.get("to_stream_id") != target
+            or not (source.get("logical_front_desk") or source.get("front_desk_binding"))
+            or source.get("outbound_notice") or source.get("notification_answer_generation")
+            or source.get("front_desk_hold_id") or payload.get("advisor_rule_intent")
+            or source.get("sender_kind") in {"operator", "service"} or (trusted and target == sender)):
+        return None, False
+    status = source.get("delivery_status")
+    if status != "delivered" or source.get("submission_confirmed") is not True:
+        return None, status in COMMITTED_PENDING_PROOF_STATUSES | {"delivered"}
+    if reply.get("delivery_status") != "delivered" or reply.get("submission_confirmed") is not True:
+        return None, False
+    time = (_instant(source.get("proof_event_at")) or _instant(source.get("delivery_ack_at"))
+            or _instant(source.get("delivered_at")))
+    if time is None or time < start.second:
+        return None, False
+    body = strip_peer_delivery_envelope(source.get("text") or "")
+    label = TELL_LABEL.match(body)
+    return _message("tell", native, target, time, body, label[1].lower() if label else "none",
+                    source, sender=sender, trusted=trusted,
+                    pointer={"tell_id": native, "tell_rowid": row["filing_rowid"]}), False
+
+
+def landed_send(row):
+    return (row["state"] == row["delivery"] == "landed" and row["submission_confirmed"] == 1
+            and not (row["reason"] or "").startswith("coalesced_replay:"))
+
+
+def _send_message(rows, start):
+    if not rows or rows[0]["receipt_rowid"] <= start.receipt_position:
+        return None
+    landed = next((row for row in rows if landed_send(row)), None)
+    if landed is None:
+        return None
+    time = _instant(landed["created_at"])
+    if time is None or time < start.second:
+        return None
+    target, native, attempt = (landed[key] for key in ("to_stream_id", "request_id", "receipt_id"))
+    for row in rows:
+        if row["receipt_id"] != attempt or row["receipt_rowid"] > landed["receipt_rowid"]:
+            continue
+        source = _object(_decode(row["meta_json"]).get("_input_proof"))
+        if source.get("front_desk_binding"):
+            sender = source.get("from_stream_id")
+            trusted = (source.get("sender_verified") is True and landed["actor_trusted"] == 1
+                       and sender == landed["actor_stream_id"] == landed["from_stream_id"])
+            if source.get("to_stream_id") != target:
+                source = {**source, "proof_generation": None}
+            return _message("send", native, target, time, landed["display_text"], "none", source,
+                            sender=sender, trusted=trusted,
+                            pointer={"request_id": native, "receipt_rowid": landed["receipt_rowid"]})
+    return None
+
+
+def send_message(conn, row, start):
+    if (row["filing_rowid"] <= start.receipt_position or not landed_send(row)
+            or (row["actor_stream_id"] or "").startswith("operator:")):
+        return None
+    rows = tags.receipt_rows(conn, row["request_id"], row["to_stream_id"]).fetchall()
+    message = _send_message(rows, start)
+    if message and message.entry.pointer["receipt_rowid"] == row["filing_rowid"]:
+        return message
+    return None
+
+
+def resolve(conn, identity, stream):
+    start = activation(conn)
+    verb, _, native = identity.partition(":")
+    if start is None or not native:
+        return None
+    if verb == "tell":
+        row = conn.execute(f"SELECT rowid AS filing_rowid,* FROM {TELL_TABLE} WHERE tell_id=?",
+                           (native,)).fetchone()
+        message, _ = tell_status(row, start)
+        if message and stream in (None, message.entry.subject[1]):
+            return message.entry
+    if verb == "send":
+        groups = defaultdict(list)
+        for row in tags.receipt_rows(conn, native, stream):
+            groups[row["to_stream_id"]].append(row)
+        entries = [message.entry for rows in groups.values() if (message := _send_message(rows, start))]
+        if len(entries) > 1:
+            raise ValueError("thread_subject_ambiguous")
+        return entries[0] if entries else None
+    return None
+
+
+def _placement(conn, message, snapshot):
+    work = goal = lane = None
+    unknown = message.unknown
+    if message.sender_generation:
+        actor = tags.seat_assignment(conn, message.entry.author)
+        if actor is None or actor["generation"] != message.sender_generation:
+            unknown = unknown or "sender_not_found"
+        elif not (work := actor["work_item"]):
+            unknown = unknown or "no_assignment"
+        else:
+            goal = tags._goal_for_spec(conn, work, snapshot["state"])
+    if unknown is None:
+        if not snapshot["state"].get("available"):
+            unknown = "membership_unavailable"
+        elif not conn.execute("SELECT 1 FROM v2_work_item_observations WHERE spec_id=?", (work,)).fetchone():
+            unknown = "work_item_not_observed"
+        else:
+            lanes = tags.member_lanes(work, snapshot)
+            if len(lanes) == 1:
+                lane = lanes[0]
+            else:
+                unknown = "several_lanes" if lanes else "no_member_lane"
+    return {"work_item": work, "goal": goal, "lane": lane,
+            "basis": "observed_at_first_filing", "unknown": unknown}
+
+
+def file_messages(conn, messages, *, snapshot=None):
+    for message in messages:
+        entry = message.entry
+        existing = conn.execute(f"SELECT pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}",
+                                entry.subject).fetchone()
+        if existing and "placement" in _decode(existing["pointer_json"]):
+            continue
+        if snapshot is None:
+            snapshot = effective_membership_ids_conn(conn)
+        placement = _placement(conn, message, snapshot)
+        entry = replace(entry, pointer={**entry.pointer, "placement": placement})
+        conn.execute(tags.INSERT_ENTRY + """ ON CONFLICT DO UPDATE SET
+            pointer_json=excluded.pointer_json, detail=excluded.detail,
+            source_missing=0, written_at=excluded.written_at""",
+                     entry.values(tags.timestamp()))
+        if not tags.live_tags(conn, entry.subject):
+            targets = [(kind, placement[kind]) for kind in ("goal", "lane") if placement[kind]]
+            tags.add_tags(conn, entry, targets or [tags.NONE], origin="default")
+
+
+def audit(conn, since):
+    start = activation(conn)
+    result = {"activation": start.time if start else None, "total": 0, "placed": 0, "by_reason": {},
+              "unfiled": 0, "examples": {}, "tell_coverage": "retained_only", "send_coverage": "retained"}
+    if start is None:
+        return result
+    after = max(tags.instant(since), start.second) if since is not None else start.second
+    entries = {}
+    for row in conn.execute("""SELECT subject_stream,subject_id,pointer_json FROM v2_thread_entries
+            WHERE subject_kind='tell' AND happened_at>=?""", (tags.timestamp(after),)):
+        if placement := _decode(row["pointer_json"]).get("placement"):
+            entries[("tell", row["subject_stream"], row["subject_id"])] = placement
+    missing = set()
+    for row in conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {TELL_TABLE}
+            WHERE created_at>=?""", (tags.instant(start.time).timestamp(),)):
+        message, _ = tell_status(row, start)
+        if message and tags.instant(message.entry.happened_at) >= after and message.entry.subject not in entries:
+            missing.add(message.entry.subject)
+    try:
+        rows = tags.history_query(conn, f"""SELECT rowid AS filing_rowid,* FROM {tags.RECEIPT_TABLE}
+            WHERE rowid>? AND created_at>=? AND state='landed' AND delivery='landed'
+            AND submission_confirmed=1""", (start.receipt_position, tags.timestamp(after)[:19])).fetchall()
+        for row in rows:
+            message = send_message(conn, row, start)
+            if message and tags.instant(message.entry.happened_at) >= after and message.entry.subject not in entries:
+                missing.add(message.entry.subject)
+    except RetentionError:
+        result["send_coverage"] = "unavailable"
+    examples = defaultdict(list)
+    counts = Counter()
+    for subject, placement in entries.items():
+        if placement["lane"]:
+            result["placed"] += 1
+        else:
+            reason = placement["unknown"]
+            counts[reason] += 1
+            if len(examples[reason]) < 3:
+                examples[reason].append(list(subject))
+    result.update(total=len(entries) + len(missing), by_reason=dict(counts),
+                  unfiled=len(missing), examples=dict(examples))
+    return result
