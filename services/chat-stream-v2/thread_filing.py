@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 
+import store_lifecycle_authority
+import thread_peer_ingress as peer
 import thread_subscription
 import thread_tags as tags
 from receipt_proof import find_bound_event
@@ -190,6 +192,7 @@ class ThreadLedgerFiling:
         self.reply_end = None
         self.question_start = 0
         self.question_end = None
+        self.tell_wait_after = self.tell_wait_end = None
 
     def _source_decision(self, conn, source, *, probe=False):
         if tags.setting(conn, tags.FILING) != "on":
@@ -244,7 +247,11 @@ class ThreadLedgerFiling:
                 if happened >= started:
                     ready.append(row)
             stream = self.ledger.composite_stream if source in {"routes", "publications"} else None
+            snapshot = None
+            peer_messages = []
             if source == "receipts":
+                if start := peer.activation(conn):
+                    peer_messages = [message for row in rows if (message := peer.send_message(conn, row, start))]
                 ready = [row for row in ready if tags.direct_receipt(row)]
             elif source == "rulings":
                 ready = [row for row in ready if row["event"] == "ruling"]
@@ -270,6 +277,8 @@ class ThreadLedgerFiling:
                     _file_question(conn, row, snapshot, front_desk)
                 elif source == "rulings":
                     _file_ruling(conn, row, snapshot, front_desk)
+            if peer_messages:
+                peer.file_messages(conn, peer_messages, snapshot=snapshot)
             conn.execute("""INSERT INTO v2_thread_filing_state(source,position,happened_at) VALUES (?,?,?)
                 ON CONFLICT(source,subject_stream,subject_id) DO UPDATE
                 SET position=excluded.position,happened_at=excluded.happened_at""",
@@ -402,6 +411,76 @@ class ThreadLedgerFiling:
         count, self.question_start, self.question_end = result
         return count
 
+    def _peer_ingress_page(self, conn, now, after, end, *, probe=False):
+        if tags.setting(conn, tags.FILING) != "on" or not store_lifecycle_authority.configured(conn):
+            return False, after, end
+        start = peer.activation(conn)
+        if start is None:
+            if not probe:
+                peer.activate(conn, now)
+            return True, None, None
+
+        cursor = conn.execute("SELECT position FROM v2_thread_filing_state WHERE source=?",
+                              (peer.TELL_CURSOR,)).fetchone()[0]
+        if probe and conn.execute(f"SELECT 1 FROM {peer.TELL_TABLE} WHERE rowid>? LIMIT 1",
+                                  (cursor,)).fetchone():
+            return True, after, end
+        if end is None:
+            end = conn.execute("SELECT max(subject_id) FROM v2_thread_filing_state WHERE source=?",
+                               (peer.TELL_WAIT,)).fetchone()[0]
+        waiting = conn.execute(f"""SELECT p.subject_id AS waiting_id,t.rowid AS filing_rowid,t.*
+            FROM v2_thread_filing_state p LEFT JOIN {peer.TELL_TABLE} t ON t.tell_id=p.subject_id
+            WHERE p.source=? AND p.subject_stream='' AND p.subject_id>? AND p.subject_id<=?
+            ORDER BY p.subject_id LIMIT ?""", (peer.TELL_WAIT, after or "", end, PAGE_SIZE)).fetchall()
+        messages, finished = [], []
+        for row in waiting:
+            message, pending = peer.tell_status(row if row["filing_rowid"] is not None else None, start)
+            if message:
+                messages.append(message)
+            if not pending:
+                finished.append((peer.TELL_WAIT, row["waiting_id"]))
+        after = waiting[-1]["waiting_id"] if len(waiting) == PAGE_SIZE and waiting[-1]["waiting_id"] < end else None
+        end = end if after else None
+        if probe:
+            return bool(finished), after, end
+
+        rows = conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {peer.TELL_TABLE}
+            WHERE rowid>? ORDER BY rowid LIMIT ?""", (cursor, PAGE_SIZE)).fetchall()
+        for row in rows:
+            message, pending = peer.tell_status(row, start)
+            if message:
+                messages.append(message)
+            if pending:
+                conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,subject_id)
+                    VALUES (?,?)""", (peer.TELL_WAIT, row["tell_id"]))
+        peer.file_messages(conn, messages)
+        conn.executemany("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream='' AND subject_id=?",
+                         finished)
+        if rows:
+            conn.execute("UPDATE v2_thread_filing_state SET position=?,happened_at=? WHERE source=?",
+                         (rows[-1]["filing_rowid"], tags.timestamp(datetime.fromtimestamp(
+                             rows[-1]["created_at"], timezone.utc)), peer.TELL_CURSOR))
+        return bool(rows or finished), after, end
+
+    async def _ask_peer_ingress(self, now):
+        after, end = self.tell_wait_after, self.tell_wait_end
+
+        def question(conn):
+            return self._peer_ingress_page(conn, now, after, end, probe=True)
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return self._peer_ingress_page(conn, now, after, end)
+
+        try:
+            result = await self.ledger.store.read_feature(question)
+        except Exception:
+            result = True, after, end
+        if result[0]:
+            result = await self.ledger.write(write)
+        _, self.tell_wait_after, self.tell_wait_end = result
+
     async def tick(self, *, now=None):
         if not self.ledger.available:
             return {}
@@ -423,6 +502,10 @@ class ThreadLedgerFiling:
                 checked["answers"] = await self._ask_answers()
             except Exception:
                 log.exception("subsystem=thread_filing source=answers action=page_failed")
+            try:
+                await self._ask_peer_ingress(now)
+            except Exception:
+                log.exception("subsystem=thread_filing source=peer_ingress action=page_failed")
             for source in SOURCES:
                 try:
                     checked[source] = await self._ask_source(source)

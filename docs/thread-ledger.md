@@ -39,7 +39,7 @@ agent-orch thread-ledger tag remove --subject direct_message:<request-id> --stre
 ```
 
 The subject kinds are `operator_message`, `publication`, `direct_message`,
-`direct_reply`, `spec_completion`, `question`, `answer` and `ruling`. Use the
+`direct_reply`, `spec_completion`, `question`, `answer`, `ruling` and `tell`. Use the
 publication key for a lane update and the lane event ID for a completion.
 Use the question ID for both a card and its answer, and the ruling request
 ID for a verdict. Supply `--stream` when a request ID exists in more than
@@ -82,6 +82,39 @@ An operator or current front desk can read, correct and administer the ledger.
 The current ruling advisor can read. A verified seat can read its own stream
 timeline and read or correct its own direct message and reply tags. Scoped
 and external restricted credentials have no ledger access.
+
+## Peer ingress placement
+
+The first enabled filing tick records when peer ingress begins. Filing reads
+confirmed tells from `v2_tell_deliveries` and the first proved send delivery
+from the winning request in `v2_send_receipts`. Pending tells are rechecked
+by ID in bounded rounds because confirmation can update the same source row.
+Holds, drops, notice wrappers, self-input and pre-activation history stay in
+their existing records.
+
+Both verbs use the `tell` kind. A tell's leading START, GATE, BLOCKER or END
+becomes its detail. An unlabelled tell or a send has detail `none`. The
+subject stream is the physical recipient recorded in the source. Use the tell
+ID or the winning send request ID in its own namespace.
+
+```sh
+agent-orch thread-ledger tags --subject tell:tell:<tell-id> --stream <recipient-stream>
+agent-orch thread-ledger tags --subject tell:send:<request-id> --stream <recipient-stream>
+agent-orch thread-ledger audit --since <timestamp>
+```
+
+The entry pointer records source identity, recipient generation and placement
+as observed at first filing. It keeps the sender's work item and goal when
+known, one lane when proved, and an explicit reason when the lane is unknown.
+A known goal can stand alone. The front desk or operator can replace a lane
+by removing its tag and adding the desired one. Rebuild preserves the first
+placement and flags a source that has aged out.
+
+The audit's peer ingress section counts unique delivery subjects. Its placed
+share and reason counts use the first stamp. The audit compares the ledger
+against retained sources and reports visible gaps under `unfiled`, with send
+coverage marked unavailable if the receipt history cannot be validated.
+Read reason counts and representative IDs on demand.
 
 ## Completion subscription
 
@@ -166,6 +199,10 @@ WHERE source IN ('publications', 'receipts', 'lane_events')
 The next pass rechecks the first-enabled second and skips existing subjects.
 If offline maintenance renumbers question rowids, also clear the
 `questions` source position and its `question_wait` rows before resuming.
+If it renumbers tell rowids, reset the `peer_tells` position to zero while
+preserving the ingress activation and pending tell IDs. The next pass uses
+native tell IDs to skip already stamped subjects. Preserve the durable send
+receipt IDs used by receipt retention and the peer activation frontier.
 
 ## Required-tag refusals
 
