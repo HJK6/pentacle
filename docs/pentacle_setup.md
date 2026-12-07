@@ -122,6 +122,33 @@ terminal transports. See
 and [daemon setup](../services/chat-stream-v2/README.md) before adding remote
 machines. A display label alone does not configure a terminal transport.
 
+## Live seats per commissioner
+
+The daemon allows each ordinary commissioner 16 live seats across hosts, providers,
+accounts and visibility settings. A seat stays charged while its session is open
+or its spawn reservation still holds. Reporting done leaves an open seat charged.
+A confirmed close or safe reservation settlement frees its slot. The charge follows
+the recorded commissioner through reparenting and restart. Direct operators and
+currently bound protected callers are exempt from refusal.
+
+Run `agent-orch spawn capacity` from the commissioning seat to see its count and
+limit. Direct operators can use `agent-orch spawn capacity --commissioner HOST:SEAT`.
+When a new spawn returns `commissioner_live_seat_limit`, wait for the count to fall
+below the limit and retry with the same idempotency key.
+
+Set `max_live_seats_per_commissioner` as a top-level nonnegative integer in the
+deployment-local `services/_shared/spawn_defaults.local.json`. A valid edit applies
+to new admissions without restarting the daemon. Zero turns off refusal and keeps
+recording charges. Lowering the setting leaves existing seats open. During upgrade,
+settle or safely expire legacy bare reservations whose commissioner is unknown
+before turning on the ceiling. The count is rebuilt directly from the session and
+reservation rows, with overlapping host and session names counted once.
+
+The daemon logs refusals with the requested host, commissioner, count and limit.
+The existing minute summary also logs `fleet_open_seats` and `daemon_cpu_pct`.
+One saturated core reads 100%. Compare windows with similar work as the seat
+count changes.
+
 ## Choosing which models the picker offers
 
 The New Chat model picker — on both the web client and the mobile app — offers,

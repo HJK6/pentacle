@@ -23,6 +23,7 @@ KNOWN_PROVIDERS = ("cursor", "claude", "gemini", "codex")
 SPAWN_PROFILES = ("agent_orch", "desktop_manual")
 DEFAULT_MAX_CONCURRENT_BOOTS = 3
 DEFAULT_SPAWN_QUEUE_TIMEOUT_SECONDS = 180
+DEFAULT_MAX_LIVE_SEATS_PER_COMMISSIONER = 16
 SPAWN_DEFAULTS_PATH = Path(__file__).resolve().with_name("spawn_defaults.json")
 # spawn_defaults.json owns model IDs, aliases and intentional omissions.
 # Aliases follow the selected generation; older full IDs remain compatible.
@@ -107,6 +108,8 @@ def _load_spawn_config() -> dict[str, Any]:
                           if isinstance(entry, dict) and entry.get("spawnable") is False}
                for provider, entries in (shipped_models if isinstance(shipped_models, dict) else {}).items()
                if isinstance(entries, dict)}
+    limit_key = "max_live_seats_per_commissioner"
+    raw.setdefault(limit_key, DEFAULT_MAX_LIVE_SEATS_PER_COMMISSIONER)
     local_path = SPAWN_DEFAULTS_PATH.with_name("spawn_defaults.local.json")
     if local_path.exists():
         try:
@@ -116,11 +119,14 @@ def _load_spawn_config() -> dict[str, Any]:
         if (
             not isinstance(local, dict)
             or local.get("schema_version") != 1
-            or set(local) - {"schema_version", "host_overrides", "available_models", "profiles", "models", "intentionally_unspawnable"}
+            or set(local) - {"schema_version", "host_overrides", "available_models", "profiles", "models",
+                                 "intentionally_unspawnable", limit_key}
             or not isinstance(local.get("host_overrides", {}), dict)
         ):
             raise _config_error("unsupported local spawn defaults")
         raw["host_overrides"] = {**raw.get("host_overrides", {}), **local.get("host_overrides", {})}
+        if limit_key in local:
+            raw[limit_key] = local[limit_key]
         for key in ("available_models", "models", "intentionally_unspawnable"):
             if key not in local:
                 continue
@@ -163,6 +169,8 @@ def _load_spawn_config() -> dict[str, Any]:
         if provider in {"gemini", "cursor"} and provider not in providers:
             continue  # Older deployment policies remain two-provider policies.
         _config_tuple(provider, providers.get(provider), model_catalog)
+    if type(raw[limit_key]) is not int or raw[limit_key] < 0:
+        raise _config_error(f"{limit_key} must be a nonnegative integer")
     _positive_int(raw.get("max_concurrent_boots"), "max_concurrent_boots")
     _positive_int(raw.get("spawn_queue_timeout_seconds"), "spawn_queue_timeout_seconds")
     overrides = raw.get("host_overrides", {})
@@ -425,6 +433,10 @@ def _default_tuple(provider: str, host: str | None, config=None) -> tuple[str, s
         if isinstance(override, dict):
             values.update(override)
     return _config_tuple(provider, values, config["models"])
+
+
+def max_live_seats_per_commissioner() -> int:
+    return load_spawn_config()["max_live_seats_per_commissioner"]
 
 
 def boot_limits(host: str | None = None) -> tuple[int, int]:

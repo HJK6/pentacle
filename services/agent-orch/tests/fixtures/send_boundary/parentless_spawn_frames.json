@@ -1,0 +1,58 @@
+{
+  "spawn-once/SEAT/F1/both": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"FILE-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"CALLER-stream-sentinel\",\"identity_token\":\"CALLER-identity-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ],
+  "spawn-once/SEAT/F1/identity_token": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"FILE-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"identity_token\":\"CALLER-identity-sentinel\",\"stream_token\":\"FILE-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ],
+  "spawn-once/SEAT/F1/none": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"FILE-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"FILE-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ],
+  "spawn-once/SEAT/F1/stream_token": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"FILE-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"CALLER-stream-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ],
+  "spawn-once/SEAT/F6/both": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"LEGACY-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"CALLER-stream-sentinel\",\"identity_token\":\"CALLER-identity-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ],
+  "spawn-once/SEAT/F6/identity_token": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"LEGACY-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"identity_token\":\"CALLER-identity-sentinel\",\"stream_token\":\"LEGACY-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ],
+  "spawn-once/SEAT/F6/none": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"LEGACY-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"LEGACY-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ],
+  "spawn-once/SEAT/F6/stream_token": [
+    [
+      "{\"type\":\"hello\",\"client\":\"agent-orch\",\"subscribe\":{\"snapshot\":false,\"mode\":\"rpc\",\"events_mode\":\"summary\",\"exclude_event_types\":[\"codex.usage\",\"claude.usage\",\"machine.stats\",\"machine.stats.inventory\"],\"opened_by_host_ids\":[\"__agent_orch_rpc__\"],\"include_subagents\":false},\"host\":\"fixture\",\"agent_orch_capabilities\":{\"version\":\"1.1.0\",\"flags\":[\"spec_id\",\"stream_token\",\"status\"]},\"token\":\"OPERATOR-sentinel\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"LEGACY-sentinel\"}",
+      "{\"type\":\"spawn\",\"request_id\":\"fixture-request\",\"from_stream_id\":\"fixture:seat\",\"stream_token\":\"CALLER-stream-sentinel\",\"idempotency_key\":\"fixture-request\"}",
+      "{\"type\":\"pong\"}"
+    ]
+  ]
+}

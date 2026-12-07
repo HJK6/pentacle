@@ -1865,3 +1865,23 @@ def test_delegated_freeze_flags_forward_pair_and_document_help(monkeypatch, tmp_
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
     assert "--delegation-dispatch" in help_text and "--delegation-ruling" in help_text
+
+
+def test_spawn_capacity_cli_reads_self_or_explicit_commissioner(monkeypatch, tmp_path: Path, capsys):
+    requests = []
+    monkeypatch.setattr(cli, "load_config", lambda: _config(tmp_path))
+
+    async def capacity(_config, payload, timeout):
+        requests.append(payload)
+        return {"type": "spawn.capacity.ok", "commissioner_stream_id": "hosta:seat",
+                "live_count": 2, "limit": 16}
+
+    monkeypatch.setattr(cli, "spawn_capacity_once", capacity, raising=False)
+    assert cli.main(["spawn", "capacity"]) == 0
+    assert _printed_json(capsys)["live_count"] == 2
+    assert cli.main(["spawn", "capacity", "--commissioner", "hosta:seat"]) == 0
+    assert _printed_json(capsys)["limit"] == 16
+    assert requests == [
+        {"type": "spawn.capacity"},
+        {"type": "spawn.capacity", "commissioner_stream_id": "hosta:seat"},
+    ]

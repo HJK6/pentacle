@@ -491,22 +491,34 @@ def _initial_admission_paused(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM kv WHERE k=?",("provider_cli.initial_admission_pause",)).fetchone() is not None
 
 
+SpawnCommissionerCheck = Callable[[sqlite3.Connection, float], str]
+
+
 def _insert_stream_reservation(
     conn: sqlite3.Connection, *, host: str, session_name: str, request_id: str,
     expires_at: float, nonce: str, owner_instance_id: str,
-    idempotency_key: str, request_payload_hash: str,
+    idempotency_key: str, request_payload_hash: str, now: float,
+    commissioner_check: SpawnCommissionerCheck | None,
 ) -> None:
     """Write the one canonical stream-reservation row for both claim paths."""
     if _spawn_cancelled(conn, host, session_name, request_id):
         raise sqlite3.IntegrityError("spawn request was cancelled")
+    commissioner = None
+    if commissioner_check is not None:
+        if conn.execute(
+            "SELECT 1 FROM v2_stream_reservations WHERE host=? AND session_name=?",
+            (host, session_name),
+        ).fetchone():
+            raise sqlite3.IntegrityError("stream is already reserved")
+        commissioner = commissioner_check(conn, now)
     conn.execute(
         "INSERT INTO v2_stream_reservations "
         "(host, session_name, request_id, expires_at, nonce, owner_instance_id, "
-        "idempotency_key, request_payload_hash) "
-        "VALUES (?,?,?,?,?,?,?,?)",
+        "idempotency_key, request_payload_hash, commissioner_stream_id) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
         (host, session_name, request_id, expires_at, nonce or None,
          owner_instance_id or None, idempotency_key or None,
-         request_payload_hash or None),
+         request_payload_hash or None, commissioner),
     )
 
 
@@ -1048,6 +1060,7 @@ CREATE TABLE IF NOT EXISTS v2_stream_reservations (
     pane_started_at TEXT,
     idempotency_key TEXT,
     request_payload_hash TEXT,
+    commissioner_stream_id TEXT,
     PRIMARY KEY (host, session_name)
 )
 """
@@ -2444,6 +2457,39 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             account_store.migrate(conn)
             if "assigned_spec_id" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
                 conn.execute("ALTER TABLE sessions ADD COLUMN assigned_spec_id TEXT")
+            # Append after existing session columns so an older archive stays a prefix.
+            for table, columns in (("sessions", ("commissioner_stream_id", "commissioner_generation")),
+                                   ("v2_stream_reservations", ("commissioner_stream_id",))):
+                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for column in columns:
+                    if column not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            # A rollback daemon can reopen a name without updating the new
+            # columns. Treat its fresh generation as legacy on the next boot.
+            conn.execute("""
+                WITH open_generations AS (
+                    SELECT s.host, s.session_name, COALESCE(g.generation, '') AS generation
+                    FROM sessions s LEFT JOIN v2_session_generations g USING (host, session_name)
+                    WHERE s.status='open'
+                )
+                UPDATE sessions AS seat
+                SET commissioner_stream_id=COALESCE(seat.parent_stream_id, ''),
+                    commissioner_generation=source.generation
+                FROM open_generations AS source
+                WHERE (seat.host, seat.session_name)=(source.host, source.session_name)
+                  AND (seat.commissioner_stream_id IS NULL
+                       OR seat.commissioner_generation IS NOT source.generation)
+            """)
+            conn.execute("""
+                UPDATE v2_stream_reservations
+                SET commissioner_stream_id=COALESCE(json_extract(payload, '$.open_fields.parent_stream_id'), '')
+                WHERE commissioner_stream_id IS NULL
+                  AND CASE WHEN json_valid(payload) THEN json_type(payload, '$.open_fields') END='object'
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_open_commissioner "
+                         "ON sessions(commissioner_stream_id) WHERE status='open'")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_stream_reservations_commissioner "
+                         "ON v2_stream_reservations(commissioner_stream_id)")
             # The explicit work assignment of a single-spec seat is its only spec. Idempotent;
             # multi-spec legacy seats stay unassigned until `spec assign` (spec R6).
             conn.execute("UPDATE sessions SET assigned_spec_id=spec_id WHERE assigned_spec_id IS NULL"
@@ -3558,6 +3604,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         fields = _normalize_session_fields(fields)
         generation = str(fields.pop("session_generation", "") or uuid.uuid4().hex)
         cols = self._known(fields)
+        cols.pop("commissioner_stream_id", None)
+        cols.pop("commissioner_generation", None)
         cols.setdefault("visibility", "default")
         cols.setdefault("created_at", iso_now())
         cols["status"] = "open"
@@ -3572,12 +3620,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 # Includes exhausted intents: automatic adoption must never
                 # undo the operator's close, even after retries stop.
                 return None
+            commissioner = None
             if spawn_request_id is not None:
                 reservation = _spawn_reservation(conn, host, session_name, spawn_request_id)
                 if reservation is None:
                     return None
                 intent = json.loads(reservation.get("payload") or "{}")
                 expected = (intent.get("open_fields") or {}).get("session_generation")
+                commissioner = reservation["commissioner_stream_id"]
                 if expected and expected != generation:
                     return None
                 observer = cols.get("observer_binding")
@@ -3613,6 +3663,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 prior_account = conn.execute("SELECT account_binding FROM sessions WHERE host=? AND session_name=?", (host, session_name)).fetchone()
                 if prior_account and prior_account[0] != _enc("account_binding", cols["account_binding"]):
                     raise ValueError("account_binding is immutable within a session generation")
+            if generation_changed or existing is None or existing["status"] == "closed":
+                cols["commissioner_stream_id"] = (
+                    commissioner if commissioner is not None else cols.get("parent_stream_id") or ""
+                )
+                cols["commissioner_generation"] = generation
             if generation_changed:
                 observer = cols.get("observer_binding")
                 if isinstance(observer, dict):
@@ -4810,6 +4865,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         nonce: str = "", owner_instance_id: str = "",
         idempotency_key: str = "", request_payload_hash: str = "",
         refuse_if_held: bool = False,
+        commissioner_check: SpawnCommissionerCheck | None = None,
     ) -> bool:
         """Atomically claim `host:session_name`. False if a live session holds
         it, an unexpired reservation exists, OR (with `refuse_if_held`, the
@@ -4858,11 +4914,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     expires_at=now + ttl_s, nonce=nonce,
                     owner_instance_id=owner_instance_id,
                     idempotency_key=idempotency_key,
-                    request_payload_hash=request_payload_hash,
+                    request_payload_hash=request_payload_hash, now=now,
+                    commissioner_check=commissioner_check,
                 )
             except sqlite3.IntegrityError:
                 conn.commit()
                 return False
+            except BaseException:
+                conn.rollback()
+                raise
             conn.commit()
             return True
 
@@ -5985,6 +6045,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         request_payload_hash: str, ttl_s: float, request_id: str = "",
         nonce: str = "", owner_instance_id: str = "", refuse_if_held: bool = False,
         qualification_message: dict[str, Any] | None = None,
+        commissioner_check: SpawnCommissionerCheck | None = None,
     ) -> dict[str, Any]:
         """Atomically resolve a keyed spawn in ONE single-writer op — closing the
         lookup-then-reserve race that let concurrent / re-fired same-key spawns
@@ -6070,11 +6131,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     expires_at=now + ttl_s, nonce=nonce,
                     owner_instance_id=owner_instance_id,
                     idempotency_key=idempotency_key,
-                    request_payload_hash=request_payload_hash,
+                    request_payload_hash=request_payload_hash, now=now,
+                    commissioner_check=commissioner_check,
                 )
             except sqlite3.IntegrityError:
                 conn.commit()
                 return {"status": "unavailable"}
+            except BaseException:
+                conn.rollback()
+                raise
             if qualification is not None:
                 qualification_admission.claim(conn, qualification, qualification_message)
             conn.commit()

@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from statistics import median
-from time import monotonic
+from time import monotonic, process_time
 from typing import Any, Awaitable, Callable
 
 from claude_jsonl_norm import normalize_claude_jsonl_records_grouped
@@ -515,6 +515,7 @@ class Ingest:
             log.warning("invalid PENTACLE_INGEST_IDLE_PROOF_S; using 30 seconds")
         self._proof_calls = 0
         self._pass_window_started = monotonic()
+        self._pass_window_cpu_started = process_time()
         self._pass_durations: list[float] = []
         self._pass_commit_gaps_ms: list[float] = []
         self._pass_seats: list[int] = []
@@ -905,10 +906,10 @@ class Ingest:
         writer_before = self._writer_ops()
         seats = backoff_skips = idle_skips = 0
         cfg = self.config
+        fleet_rows = self.sessions.list_open()
         rows = [
-            r for r in self.sessions.list_open()
-            if str(r.get("host") or "") == self.local_host
-            and str(r.get("provider") or "") != "composite"
+            r for r in fleet_rows
+            if r.get("host") == self.local_host and r.get("provider") != "composite"
         ]
         open_ids = {r["stream_id"] for r in rows}
         # Forget tail state for streams no longer open (membership follows the
@@ -995,6 +996,7 @@ class Ingest:
         self._pass_proof_calls += self._proof_calls - proof_calls_before
         window_s = finished - self._pass_window_started
         if window_s >= 60:
+            cpu_now = process_time()
             log.info("ingest_pass_summary %s", json.dumps({
                 "passes": len(self._pass_durations),
                 "pass_ms_median": median(self._pass_durations),
@@ -1006,8 +1008,11 @@ class Ingest:
                 "idle_skips": self._pass_idle_skips,
                 "proof_calls": self._pass_proof_calls,
                 "window_s": window_s,
+                "fleet_open_seats": sum(row.get("provider") != "composite" for row in fleet_rows),
+                "daemon_cpu_pct": 100 * (cpu_now - self._pass_window_cpu_started) / window_s,
             }, separators=(",", ":")))
             self._pass_window_started = finished
+            self._pass_window_cpu_started = cpu_now
             self._pass_durations.clear()
             self._pass_commit_gaps_ms.clear()
             self._pass_seats.clear()

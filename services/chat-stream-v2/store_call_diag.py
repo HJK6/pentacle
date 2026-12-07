@@ -68,6 +68,7 @@ FEATURE_GROUPS = (
     ("desk_child_transfer", ("Store._children_for_desk_transfer.",)),
     ("overdue_reminders", ("AssistantLaneRulings._overdue_unchanged.",)),
     ("work_projects", ("WorkProjects.",)),
+    ("commissioner_capacity", ("CommissionerCapacity.",)),
 )
 _GROUPED = tuple(prefix for _, prefixes in GROUPS + FEATURE_GROUPS for prefix in prefixes)
 #: The chat core (see FEATURE-RULES.md). A call from any other module that matches

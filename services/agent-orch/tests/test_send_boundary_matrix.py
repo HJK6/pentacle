@@ -7,7 +7,9 @@ import pytest
 
 from send_boundary_capture import CALLERS, PATHS, cell_key, run_cell
 
-FIXTURE = json.loads((Path(__file__).parent / "fixtures/send_boundary/base_frames_889ca9db.json").read_text())
+FIXTURE_DIR = Path(__file__).parent / "fixtures/send_boundary"
+FIXTURE = json.loads((FIXTURE_DIR / "base_frames_889ca9db.json").read_text())
+PARENTLESS_SPAWN_FRAMES = json.loads((FIXTURE_DIR / "parentless_spawn_frames.json").read_text())
 
 
 @pytest.mark.parametrize("key,expected", FIXTURE["cells"].items())
@@ -22,6 +24,8 @@ def test_base_wire_parity(key, expected):
     # Parity concerns transmitted bytes, not a socket opened then closed
     # before admission. Dashboard's stronger no-connect rule is tested below.
     actual["frames"] = [frames for frames in actual["frames"] if frames]
+    if key in PARENTLESS_SPAWN_FRAMES:
+        expected = {**expected, "frames": PARENTLESS_SPAWN_FRAMES[key]}
     assert actual == expected
 
 

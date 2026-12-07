@@ -737,27 +737,24 @@ class AccountRuntime:
         """Current open generations of the primary and existing advisor binding."""
         return await self.run(lambda a:self._cap_exemptions_conn(a.conn))
 
+    def _primary_pair_conn(self, conn):
+        from store_assistant_binding import _binding_conn, _seat_conn
+        composite = self.server.assistant_composite if self.server else None
+        if not composite or not composite.enabled or not composite.env_config.direct_primary:
+            return None
+        value = _binding_conn(conn, composite._env_binding(), name=composite.env_config.name)
+        row = _seat_conn(conn, value["stream_id"]) if value.get("stream_id") else None
+        if row and row["status"] == "open" and row["session_generation"] == value["generation"]:
+            return value["stream_id"], value["generation"]
+        return None
+
     async def primary_pair(self):
-        def current(a):
-            from store_assistant_binding import _binding_conn,_seat_conn
-            composite=self.server.assistant_composite if self.server else None
-            if not composite or not composite.enabled or not composite.env_config.direct_primary: return None
-            value=_binding_conn(a.conn,composite._env_binding(),name=composite.env_config.name)
-            row=_seat_conn(a.conn,value['stream_id'])
-            if row and row['status']=='open' and row['session_generation']==value['generation']:
-                return value['stream_id'],value['generation']
-        return await self.run(current)
+        return await self.run(lambda accounts: self._primary_pair_conn(accounts.conn))
 
     def _cap_exemptions_conn(self,conn):
-        from store_assistant_binding import _binding_conn,_seat_conn
-        result=set()
-        composite=self.server.assistant_composite if self.server else None
-        if composite and composite.enabled and composite.env_config.direct_primary:
-            current=_binding_conn(conn,composite._env_binding(),name=composite.env_config.name)
-            if current.get("stream_id"):
-                row=_seat_conn(conn,current["stream_id"])
-                if row and row.get("status")=="open" and row.get("session_generation")==current["generation"]:
-                    result.add((current["stream_id"],current["generation"]))
+        from store_assistant_binding import _seat_conn
+        primary = AccountRuntime._primary_pair_conn(self, conn)
+        result = {primary} if primary else set()
         advisor=getattr(self.server,"lane_rulings",None)
         if advisor:
             current=advisor.binding_conn(conn)

@@ -424,6 +424,8 @@ class SpawnCtl:
         self.specs = specs
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
         self.hooks = SpawnCtlHooks()
+        self.commissioner_claim = None
+        self.commissioner_refusal = None
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
         # sharing a key on this controller.
@@ -2348,6 +2350,14 @@ class SpawnCtl:
             + (f": {reason}" if reason else "")
         )
 
+    @staticmethod
+    def _untracked_pane_error(host: str, name: str) -> VerbError:
+        return VerbError(
+            "stream_id_unavailable",
+            f"{host}:{name} already has a live tmux session with no open row; "
+            "v2 never kills a pane it did not create",
+        )
+
     async def _spawn_impl(
         self,
         msg: dict[str, Any],
@@ -2575,6 +2585,13 @@ class SpawnCtl:
         # Reserve the stream and its creation identity before any pane exists.
         # The existing atomic claim still decides concurrent NEW same-key fires.
         nonce = uuid.uuid4().hex
+        restore_generation = assistant_restore.service_session_generation(msg)
+        commissioner_options = {}
+        if self.commissioner_claim is not None:
+            commissioner_options["commissioner_check"] = self.commissioner_claim(
+                msg, restore_generation=restore_generation,
+                target_role=visibility_fields.get("role"),
+            )
         # A claim interrupted after its commit and before it returns may hold
         # this fresh nonce's row. The settle matches that nonce, so a refused or
         # replayed claim, which wrote no row with it, is never touched.
@@ -2588,6 +2605,7 @@ class SpawnCtl:
                     request_id=request_id, nonce=nonce, owner_instance_id=self.instance_id,
                     refuse_if_held=True,
                     **({"qualification_message": qualification} if qualification is not None else {}),
+                    **commissioner_options,
                 )
                 status = claim["status"]
                 if status == "replay":
@@ -2609,14 +2627,19 @@ class SpawnCtl:
             elif not await self.store.reserve_stream_id(
                 host, name, ttl_s=RESERVATION_TTL_S, request_id=request_id,
                 nonce=nonce, owner_instance_id=self.instance_id, refuse_if_held=True,
+                **commissioner_options,
             ):
                 # Keyless NEW admission: the reservation is refused in-txn if held; a
                 # sticky hold re-read only picks the error (spawn_frozen vs unavailable).
                 if await self.store.get_spawn_admission_hold(host) is not None:
                     raise VerbError("spawn_frozen", self._frozen_reason(host, None))
                 raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
-        except BaseException:
+        except BaseException as exc:
             await self._settle_unresolved_spawn(host, name, request_id, nonce)
+            if self.commissioner_refusal is not None and await self.commissioner_refusal(
+                exc, tmux=tmux, host=host, name=name, request_id=request_id,
+            ):
+                raise self._untracked_pane_error(host, name) from None
             raise
 
         # A reservation does not prove tmux ownership; never kill an ambiguous pane.
@@ -2638,7 +2661,6 @@ class SpawnCtl:
         # (the live-row VANISH class: a stray close landing on a live successor).
         # The daemon's own assistant restore names the generation of the seat
         # it resumes, so it can later recognise that exact seat as its own.
-        restore_generation = assistant_restore.service_session_generation(msg)
         if restore_generation:
             open_flds["session_generation"] = restore_generation
         open_flds.setdefault("session_generation", uuid.uuid4().hex)
@@ -2671,11 +2693,7 @@ class SpawnCtl:
                                     generation=spawn_generation, msg_id=0,
                                     handoff=bool(msg.get("handoff") and open_flds.get("handoff_from_stream_id")))
             if await tmux.has_session(name):
-                raise VerbError(
-                    "stream_id_unavailable",
-                    f"{host}:{name} already has a live tmux session with no open row; "
-                    "v2 never kills a pane it did not create",
-                )
+                raise self._untracked_pane_error(host, name)
             if isinstance(deferred_launch_plan, launch.LaunchPlan):
                 await self._stage_launch_token(
                     deferred_launch_plan,

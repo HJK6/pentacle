@@ -578,6 +578,7 @@ def assemble_server(**kwargs) -> Server:
     A bare `Server(...)` has no telemetry fallback, lane rulings, host
     transfer, watch/wake or household verbs."""
     from assistant_lane_rulings import AssistantLaneRulings
+    from commissioner_capacity import CommissionerCapacity, VERB as CAPACITY_VERB
     from desk_heartbeat import DeskHeartbeat
     from host_transfer import HostTransfer
     from household import Household
@@ -606,6 +607,12 @@ def assemble_server(**kwargs) -> Server:
     server.desk_heartbeat = DeskHeartbeat(server)
     server.handlers.update(server.desk_heartbeat.wire_handlers())
     server.lock_free_reads.add("heartbeat.status")
+    capacity = CommissionerCapacity(server)
+    server.handlers[CAPACITY_VERB] = capacity.capacity
+    server.lock_free_reads.add(CAPACITY_VERB)
+    if isinstance(server.spawnctl, SpawnCtl):
+        server.spawnctl.commissioner_claim = capacity.prepare_claim
+        server.spawnctl.commissioner_refusal = capacity.pane_collision_before_refusal
     _attach_server_reactions(server)
     return server
 

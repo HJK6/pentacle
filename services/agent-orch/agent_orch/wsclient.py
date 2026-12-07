@@ -1934,6 +1934,17 @@ async def spawn_status_once(config: Config, payload: dict[str, Any], *, timeout:
     return await _one_shot_rpc(config, payload, prefix="spawn_status", timeout=timeout, from_stream_id=from_stream_id)
 
 
+async def spawn_capacity_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    caller = _resolved_rpc_from_stream_id()
+    identity = resolve_outbound_identity(caller)
+    payload = {"request_id": f"spawn-capacity-{uuid.uuid4()}", **payload}
+    if identity.kind == "operator" and resolve_operator_token(config).form == "envelope":
+        return await _operator_envelope_rpc(config, payload, caller=None, prefix="spawn.capacity", timeout=timeout)
+    if identity.kind == "seat":
+        config = seat_only_config(config)
+    return await _one_shot_rpc(config, payload, prefix="spawn.capacity", timeout=timeout, from_stream_id=caller)
+
+
 async def spawn_freeze_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
     from_stream_id = payload.get("from_stream_id") if isinstance(payload.get("from_stream_id"), str) else None
     payload = defer_stream_token(payload, enabled=bool((from_stream_id)), keep=True)
@@ -2376,25 +2387,27 @@ async def spawn_once(
     handoff_from_stream_id = (
         payload.get("handoff_from_stream_id") if isinstance(payload.get("handoff_from_stream_id"), str) else None
     )
-    asserted_stream_id = handoff_from_stream_id or parent_stream_id
-    if asserted_stream_id is None and "account" in payload and not payload.get("resume_session_id"):
-        caller = resolve_outbound_identity()
-        if caller.kind == "seat":
-            # Lineage and caller identity are separate for front-desk launches.
-            # Use a seat-authenticated binding read to preserve the original
-            # parentless wire behavior for every other caller.
-            try:
-                binding = await assistant_once(
-                    seat_only_config(config), {"type": "assistant.binding"}, timeout=timeout,
-                )
-            except (PermissionError, TimeoutError):
-                binding = {}
-            if binding.get("type") == "assistant.binding.ok" and binding.get("stream_id") == caller.stream_id:
-                asserted_stream_id = caller.stream_id
-    payload = defer_stream_token(payload, enabled=bool((asserted_stream_id)), keep=True)
+    # Authenticate the caller separately from lineage. Older callers can still
+    # supply lineage as their identity when they lack a seat environment.
+    caller = resolve_outbound_identity()
+    lineage = handoff_from_stream_id or parent_stream_id
+    asserted_stream_id = caller.stream_id or lineage
+    payload = defer_stream_token(payload, enabled=bool(asserted_stream_id), keep=True)
     payload["type"] = "spawn"
     request_id = payload.setdefault("request_id", f"spawn-{uuid.uuid4()}")
     payload.setdefault("idempotency_key", request_id)
+    if caller.kind == "seat" and not lineage and "account" in payload and not payload.get("resume_session_id"):
+        # A seat needs the front-desk binding for fresh parentless account selection.
+        # Refuse before spawn so ordinary seat authentication cannot confer it.
+        try:
+            binding = await assistant_once(
+                seat_only_config(config), {"type": "assistant.binding"}, timeout=timeout,
+            )
+        except (PermissionError, TimeoutError):
+            binding = {}
+        if binding.get("type") != "assistant.binding.ok" or binding.get("stream_id") != caller.stream_id:
+            return {"type": "spawn.error", "ok": False, "request_id": request_id,
+                    "error_code": "account_control_unauthorized", "error": "account_control_unauthorized"}
     response = await _one_shot_rpc(
         config,
         payload,

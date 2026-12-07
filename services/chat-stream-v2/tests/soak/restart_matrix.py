@@ -81,6 +81,7 @@ class RestartDaemon:
         self.pids: list[int] = []
         self.ports: list[int] = []
         self.extra_env: dict[str, str] = {}
+        self.entrypoint = "main.py"
 
     @property
     def url(self) -> str:
@@ -100,7 +101,7 @@ class RestartDaemon:
         argv = [
             # First boot picks a free port; a restart rebinds the same one so a
             # client configured with the URL can reconnect (as on 7791).
-            sys.executable, "main.py", "--port", str(self.port or 0), "--db", self.db,
+            sys.executable, self.entrypoint, "--port", str(self.port or 0), "--db", self.db,
             "--local-host", LOCAL_HOST, "--tmux-bin", str(self.tmux_bin),
             "--notifications-db", str(self.root / "notifications.db"),
             "--assets-db", str(self.root / "assets.db"), "--blob-root", str(self.root / "blobs"),

@@ -113,3 +113,23 @@ def test_unauthenticated_wire_cannot_recover_approval(tmp_path,monkeypatch):
             assert spawned.calls==1
             assert (await server.lane_rulings._fetch(rid))['state']=='release_blocked'
     asyncio.run(go())
+
+
+@pytest.mark.asyncio
+async def test_approved_ceiling_refusal_readback_keeps_retry_fields(tmp_path, monkeypatch):
+    async with fixture(tmp_path, monkeypatch) as (_store, server, spawned, msg, _rid, rule):
+        fields = {"commissioner_stream_id": "fixture:primary", "live_count": 16, "limit": 16, "retryable": True}
+
+        async def at_capacity(message, host):
+            assert message["_auth_context"]["stream_id"] == "fixture:primary"
+            assert message["_auth_context"]["ruled_release"]
+            raise VerbError("commissioner_live_seat_limit", "Wait until a seat closes.", **fields)
+
+        monkeypatch.setattr(spawned, "spawn", at_capacity)
+        assert (await rule())["state"] == "release_blocked"
+        by_request = await server._on_await_spawn({"spawn_request_id": msg["request_id"]})
+        repeated = await server._on_spawn(msg)
+        for reply in (by_request, repeated):
+            assert reply["error_code"] == "commissioner_live_seat_limit"
+            assert reply["error"] == "Wait until a seat closes."
+            assert {key: reply[key] for key in fields} == fields

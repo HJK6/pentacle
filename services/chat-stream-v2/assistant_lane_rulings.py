@@ -957,8 +957,9 @@ class AssistantLaneRulings:
             return {**json.loads(request["outcome_json"]), "ruling_request_id": request["ruling_request_id"],
                     "unruled": request["ruling"] is None}
         if request["state"] in {"denied", "revised", "release_blocked"}:
+            from commissioner_capacity import refusal_readback
             return {"type": "spawn.ruling_refused", "ruling_request_id": request["ruling_request_id"],
-                    "state": request["state"], "reason": request["reason"]}
+                    "state": request["state"], "reason": request["reason"], **refusal_readback(request)}
         await self._enqueue_notice(request)
         self._ensure_worker()
         return {"type": "spawn.pending_ruling", "ruling_request_id": request["ruling_request_id"],
@@ -1367,11 +1368,12 @@ class AssistantLaneRulings:
         row = await self.store.submit(op)
         if row is None or row["state"] == "done":
             return None
+        from commissioner_capacity import refusal_readback
         return {"type": "await_spawn.ok", "ok": row["state"] not in {"denied", "revised", "release_blocked"},
                 "state": "pending_ruling" if row["state"] == "pending" else row["state"],
                 "ruling_request_id": row["ruling_request_id"], "stream_id": row["target_stream_id"],
                 "spawn_request_id": json.loads(row["intent_json"]).get("request_id"),
-                "reason": row["reason"]}
+                "reason": row["reason"], **refusal_readback(row)}
 
     async def _enqueue_notice(self, request: dict[str, Any]) -> None:
         rid = request["ruling_request_id"]
