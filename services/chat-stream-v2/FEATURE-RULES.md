@@ -95,3 +95,5 @@ As an approved exception, a feature that stores records of its own and has no ex
 extend adds one writer caller, labelled `feature_write`, through which it submits every write
 outside an existing writer transaction, and the same reviewed change names the caller here and
 adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.
+
+The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts and the silence notice.

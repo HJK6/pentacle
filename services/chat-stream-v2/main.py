@@ -578,6 +578,7 @@ def assemble_server(**kwargs) -> Server:
     A bare `Server(...)` has no telemetry fallback, lane rulings, host
     transfer, watch/wake or household verbs."""
     from assistant_lane_rulings import AssistantLaneRulings
+    from desk_heartbeat import DeskHeartbeat
     from host_transfer import HostTransfer
     from household import Household
     from seat_token_telemetry import SeatTokenTelemetry
@@ -602,6 +603,9 @@ def assemble_server(**kwargs) -> Server:
     server.thread_ledger = ThreadLedger(server=server)
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
+    server.desk_heartbeat = DeskHeartbeat(server)
+    server.handlers.update(server.desk_heartbeat.wire_handlers())
+    server.lock_free_reads.add("heartbeat.status")
     _attach_server_reactions(server)
     return server
 
@@ -1440,6 +1444,7 @@ async def run(args: argparse.Namespace) -> int:
     # 3. Background tasks start last, each under the loop rules
     #    (cadence, per-pass cap, backoff, kill switch).
     tasks: list[asyncio.Task] = [asyncio.create_task(watchdog.run_consumer(), name="stall-handoff")]
+    tasks.append(asyncio.create_task(server.desk_heartbeat.run_forever(), name="heartbeat-silence"))
     if restart_task is not None:
         tasks.append(restart_task)
     try:
