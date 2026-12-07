@@ -59,7 +59,7 @@ class CommissionerCapacity:
     def __init__(self, server):
         self.server = server
 
-    def prepare_claim(self, msg, *, target_host, request_id, target_role, restore_generation):
+    def prepare_claim(self, msg, *, target_role, restore_generation):
         auth = msg.get("_auth_context") or {}
         scheduled = auth.get("service_authenticated") and auth.get("service_actor") == "daemon:scheduler"
         verified = auth.get("token_verified") and bool(auth.get("session_generation"))
@@ -83,11 +83,6 @@ class CommissionerCapacity:
             count = _live_count(conn, commissioner, now)
             if count >= limit:
                 fields = {"commissioner_stream_id": commissioner, "live_count": count, "limit": limit}
-                log.info("%s %s", LIMIT_CODE, json.dumps({
-                    "timestamp": datetime.fromtimestamp(now, timezone.utc).isoformat(),
-                    "code": LIMIT_CODE, "request_id": request_id, "target_host": target_host,
-                    **fields,
-                }, separators=(",", ":")))
                 raise VerbError(
                     LIMIT_CODE,
                     f"{commissioner} has {count} live seats (limit {limit}). "
@@ -97,6 +92,24 @@ class CommissionerCapacity:
             return commissioner
 
         return check
+
+    async def pane_collision_before_refusal(self, exc, *, tmux, host, name, request_id):
+        if not isinstance(exc, VerbError) or exc.code != LIMIT_CODE:
+            return False
+        # A full bucket denies the writer claim without proving that tmux has
+        # no older pane of this name. Only a confirmed collision takes priority.
+        try:
+            if await tmux.has_session(name):
+                return True
+        except VerbError:
+            pass
+        log.info("%s %s", LIMIT_CODE, json.dumps({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "code": LIMIT_CODE, "request_id": request_id, "target_host": host,
+            "commissioner_stream_id": exc.extra["commissioner_stream_id"],
+            "live_count": exc.extra["live_count"], "limit": exc.extra["limit"],
+        }, separators=(",", ":")))
+        return False
 
     def _protected_handoff(self, conn, runtime, predecessor, commissioner, generation, direct_operator, role):
         source = _seat_conn(conn, predecessor)

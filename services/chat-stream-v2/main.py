@@ -612,6 +612,7 @@ def assemble_server(**kwargs) -> Server:
     server.lock_free_reads.add(CAPACITY_VERB)
     if isinstance(server.spawnctl, SpawnCtl):
         server.spawnctl.commissioner_claim = capacity.prepare_claim
+        server.spawnctl.commissioner_refusal = capacity.pane_collision_before_refusal
     _attach_server_reactions(server)
     return server
 

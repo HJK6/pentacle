@@ -3169,3 +3169,47 @@ def test_assistant_rpc_authenticates_hello_without_expanding_closed_command(monk
     assert hello["stream_token"] == "backend-test-secret"
     assert command == expected
     assert payload == expected
+
+
+@pytest.mark.parametrize(
+    ("seat", "parent"),
+    [(True, None), (True, "hostc:lineage"), (False, None)],
+    ids=["parentless-seat", "seat-with-other-parent", "standalone-operator"],
+)
+def test_spawn_keeps_transport_identity_independent_of_lineage(monkeypatch, tmp_path, seat, parent):
+    for name in ("AGENT_ORCH_INTERNAL_LEADER_STREAM_ID", "AGENT_ORCH_STREAM_ID", "PENTACLE_STREAM_ID",
+                 "AGENT_ORCH_STREAM_TOKEN", "AGENT_ORCH_STREAM_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    if seat:
+        monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "hostc:commissioner")
+        monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN", "fixture-seat-token")
+
+    captured = Queue()
+
+    async def handler(ws):
+        hello = json.loads(await ws.recv())
+        await ws.send(json.dumps({"type": "snapshot", "hosts": ["hostc"], "sessions": []}))
+        message = json.loads(await ws.recv())
+        captured.put((hello, message))
+        await ws.send(json.dumps({
+            "type": "spawn.ok", "request_id": message["request_id"],
+            "session": {"stream_id": "hostc:worker"},
+        }))
+
+    with StubServer(handler) as server:
+        config = Config(server.url, "" if seat else "fixture-operator-token", "hostc", tmp_path)
+        payload = {"objective": "Commissioner identity fixture"}
+        if parent is not None:
+            payload["parent_stream_id"] = parent
+        reply = asyncio.run(spawn_once(config, payload, timeout=2))
+
+    hello, spawn = captured.get(timeout=2)
+    assert reply["type"] == "spawn.ok"
+    assert spawn.get("parent_stream_id") == parent
+    if seat:
+        assert hello["from_stream_id"] == "hostc:commissioner"
+        assert hello["stream_token"] == spawn["stream_token"] == "fixture-seat-token"
+    else:
+        assert "from_stream_id" not in hello
+        assert "stream_token" not in hello and "stream_token" not in spawn
+        assert hello["token"] == "fixture-operator-token"

@@ -425,6 +425,7 @@ class SpawnCtl:
         self.token_telemetry = token_telemetry or SeatTokenTelemetry()
         self.hooks = SpawnCtlHooks()
         self.commissioner_claim = None
+        self.commissioner_refusal = None
         # Per-reserved-stream submit-key count used to make failure evidence
         # truthful. Stream reservations prevent two live confirmations from
         # sharing a key on this controller.
@@ -2349,6 +2350,14 @@ class SpawnCtl:
             + (f": {reason}" if reason else "")
         )
 
+    @staticmethod
+    def _untracked_pane_error(host: str, name: str) -> VerbError:
+        return VerbError(
+            "stream_id_unavailable",
+            f"{host}:{name} already has a live tmux session with no open row; "
+            "v2 never kills a pane it did not create",
+        )
+
     async def _spawn_impl(
         self,
         msg: dict[str, Any],
@@ -2580,7 +2589,7 @@ class SpawnCtl:
         commissioner_options = {}
         if self.commissioner_claim is not None:
             commissioner_options["commissioner_check"] = self.commissioner_claim(
-                msg, target_host=host, request_id=request_id, restore_generation=restore_generation,
+                msg, restore_generation=restore_generation,
                 target_role=visibility_fields.get("role"),
             )
         # A claim interrupted after its commit and before it returns may hold
@@ -2625,8 +2634,12 @@ class SpawnCtl:
                 if await self.store.get_spawn_admission_hold(host) is not None:
                     raise VerbError("spawn_frozen", self._frozen_reason(host, None))
                 raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
-        except BaseException:
+        except BaseException as exc:
             await self._settle_unresolved_spawn(host, name, request_id, nonce)
+            if self.commissioner_refusal is not None and await self.commissioner_refusal(
+                exc, tmux=tmux, host=host, name=name, request_id=request_id,
+            ):
+                raise self._untracked_pane_error(host, name) from None
             raise
 
         # A reservation does not prove tmux ownership; never kill an ambiguous pane.
@@ -2680,11 +2693,7 @@ class SpawnCtl:
                                     generation=spawn_generation, msg_id=0,
                                     handoff=bool(msg.get("handoff") and open_flds.get("handoff_from_stream_id")))
             if await tmux.has_session(name):
-                raise VerbError(
-                    "stream_id_unavailable",
-                    f"{host}:{name} already has a live tmux session with no open row; "
-                    "v2 never kills a pane it did not create",
-                )
+                raise self._untracked_pane_error(host, name)
             if isinstance(deferred_launch_plan, launch.LaunchPlan):
                 await self._stage_launch_token(
                     deferred_launch_plan,

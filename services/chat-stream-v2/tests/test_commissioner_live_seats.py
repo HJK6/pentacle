@@ -28,9 +28,7 @@ def _defaults(tmp_path, monkeypatch, limit):
     return defaults
 
 
-def test_done_child_still_counts_and_refused_key_retries_after_close(tmp_path, monkeypatch):
-    defaults = _defaults(tmp_path, monkeypatch, 2)
-    evidence = Path(os.environ.get("PENTACLE_GATE_EVIDENCE_DIR", str(tmp_path / "evidence")))
+def _daemon_entry(tmp_path, defaults):
     entry = tmp_path / "spawn_ceiling_daemon.py"
     entry.write_text(
         "import runpy, sys\nfrom pathlib import Path\n"
@@ -40,6 +38,13 @@ def test_done_child_still_counts_and_refused_key_retries_after_close(tmp_path, m
         f"spawn_profiles.SPAWN_DEFAULTS_PATH = Path({str(defaults)!r})\n"
         "runpy.run_path('main.py', run_name='__main__')\n"
     )
+    return entry
+
+
+def test_done_child_still_counts_and_refused_key_retries_after_close(tmp_path, monkeypatch):
+    defaults = _defaults(tmp_path, monkeypatch, 2)
+    evidence = Path(os.environ.get("PENTACLE_GATE_EVIDENCE_DIR", str(tmp_path / "evidence")))
+    entry = _daemon_entry(tmp_path, defaults)
     with rm.cell_env(tmp_path / "ceiling", evidence / "commissioner-ceiling") as cell:
         cell.daemon.entrypoint = str(entry)
         cell.daemon.start()
@@ -323,8 +328,7 @@ async def test_reservations_opening_legacy_restart_and_cancel_settlement(tmp_pat
     try:
         ctl, server, _ = admission(store)
         check = ctl.commissioner_claim(
-            {"parent_stream_id": commissioner}, target_host="local",
-            request_id="retained", target_role=None, restore_generation="",
+            {"parent_stream_id": commissioner}, target_role=None, restore_generation="",
         )
         assert await store.reserve_stream_id("local", "retained", request_id="retained", nonce="n",
                                              ttl_s=60, commissioner_check=check)
@@ -476,7 +480,7 @@ async def test_protected_handoff_reservation_does_not_use_an_ordinary_slot(
             source = f"local:{name}"
             return ctl.commissioner_claim(
                 {"_auth_context": _actor(source), "handoff": True, "handoff_from_stream_id": source},
-                target_host="local", request_id=f"replace-{name}", target_role=target_role, restore_generation="",
+                target_role=target_role, restore_generation="",
             )
 
         with pytest.raises(VerbError) as denied:
@@ -488,5 +492,69 @@ async def test_protected_handoff_reservation_does_not_use_an_ordinary_slot(
         assert (await _read_capacity(server, "local:protected"))["live_count"] == 1
         [reservation] = await store.reservations()
         assert reservation["commissioner_stream_id"] == ""
+    finally:
+        store.stop()
+
+
+def test_parentless_cli_spawn_charges_its_authenticated_seat(tmp_path, monkeypatch):
+    defaults = _defaults(tmp_path, monkeypatch, 2)
+    entry = _daemon_entry(tmp_path, defaults)
+    evidence = Path(os.environ.get("PENTACLE_GATE_EVIDENCE_DIR", str(tmp_path / "evidence")))
+    with rm.cell_env(tmp_path / "parentless", evidence / "commissioner-parentless") as cell:
+        cell.daemon.entrypoint = str(entry)
+        rm.commission_work(cell)
+        cell.daemon.start()
+        rm.link_commission_lane(cell)
+        rm.seed_seats(cell, "commissioner", spec_id=rm.COMMISSION_SPEC)
+        caller = f"{rm.LOCAL_HOST}:commissioner"
+        arguments = (
+            "spawn", "--provider", "claude", "--model", "claude-opus-5-5", "--effort", "high",
+            "--top-level", "--role", "worker", "--spec-id", rm.COMMISSION_SPEC,
+            "--objective", "Spawn a parentless child as the authenticated test seat",
+            "--request-id", "parentless-fixture", "--idempotency-key", "parentless-fixture",
+        )
+
+        result = rm.finish(rm.cli(cell, "commissioner", *arguments), 30)
+        assert result["rc"] == 0, result
+        reply = json.loads(result["stdout"])
+        _, name = reply["stream_id"].split(":", 1)
+        rows = cell.sql(
+            "SELECT parent_stream_id, commissioner_stream_id FROM sessions WHERE session_name=?",
+            (name,),
+        )
+        capacity = rm.finish(rm.cli(cell, "commissioner", "spawn", "capacity"), 20)
+        assert capacity["rc"] == 0, capacity
+        readback = json.loads(capacity["stdout"])
+        cell.note("parentless-commission", rows=rows, capacity=readback)
+        assert rows == [{"parent_stream_id": None, "commissioner_stream_id": caller}]
+        assert (readback["commissioner_stream_id"], readback["live_count"], readback["limit"]) == (caller, 1, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim", [{}, {"idempotency_key": "pane-collision"}], ids=["keyless", "keyed"])
+async def test_existing_pane_name_takes_precedence_over_full_commissioner(
+    tmp_path, monkeypatch, caplog, admission, claim,
+):
+    from commissioner_capacity import log
+
+    _defaults(tmp_path, monkeypatch, 1)
+    caplog.set_level("INFO", logger=log.name)
+    store = Store(":memory:")
+    store.start()
+    try:
+        ctl, server, pane = admission(store)
+        caller = "local:commissioner"
+        await ctl.sessions.open("local", "commissioner")
+        await ctl.sessions.open("local", "existing", parent_stream_id=caller)
+        pane.live.add("pane-only")
+        assert (await _read_capacity(server, caller))["live_count"] == 1
+        assert await store.fetch_session("local", "pane-only") is None
+
+        with pytest.raises(VerbError) as collision:
+            await ctl.spawn(_fixture_spawn("pane-only", parent_stream_id=caller, **claim), "local")
+        assert collision.value.code == "stream_id_unavailable"
+        assert pane.live == {"pane-only"} and pane.created == 0
+        assert await store.reservations() == []
+        assert not any(record.message.startswith(LIMIT_CODE) for record in caplog.records)
     finally:
         store.stop()
