@@ -48,7 +48,7 @@ def test_busy_below_threshold_self_compact_is_bare_ordinary_input(tmp_path, prov
                 from v2_runtime import primary_assistant_name
                 server.comms.front_desk_digest = FrontDeskDigest(store, lambda: SimpleNamespace(
                     enabled=True, name=primary_assistant_name(), direct_primary=True,
-                    stream_id=f"bart:{primary_assistant_name()}",
+                    stream_id=f"{HOST}:{primary_assistant_name()}",
                     direct_primary_stream_id=SID,
                     direct_primary_generation=sessions.get(SID)["session_generation"],
                 ))
