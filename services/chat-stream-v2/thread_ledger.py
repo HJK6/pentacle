@@ -13,6 +13,7 @@ from store import FeatureReadTimeout
 import store_host_transfer
 from store_routing import _assistant_actor_conn
 from thread_filing import SOURCES, message_entry, read_page
+import thread_peer_ingress as peer
 import thread_tags as tags
 
 ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief",
@@ -98,7 +99,8 @@ def progress(conn):
     positions = {row["source"]: row["happened_at"] for row in conn.execute(
         "SELECT source,happened_at FROM v2_thread_filing_state WHERE subject_stream='' AND subject_id=''")}
     paused = tags.setting(conn, tags.FILING) != "on"
-    return {source: positions.get(source) for source in SOURCES}, paused
+    sources = (*SOURCES, peer.TELL_CURSOR) if peer.TELL_CURSOR in positions else SOURCES
+    return {source: positions.get(source) for source in sources}, paused
 
 
 def progress_text(reached, paused):
@@ -254,6 +256,20 @@ def _audit_lines(categories, waiting):
     return lines
 
 
+def _peer_audit_lines(placement):
+    if placement["activation"] is None:
+        return ["peer ingress slice 1 waiting for activation"]
+    placed, total = placement["placed"], placement["total"]
+    share = f" ({placed / total:.1%})" if total else ""
+    lines = [f"peer ingress slice 1 placed {placed} of {total}{share}; unfiled {placement['unfiled']}"]
+    for reason, count in sorted(placement["by_reason"].items()):
+        lines.append(f"  {reason} {count}")
+        lines.extend(f"    {kind}:{identity} {stream}"
+                     for kind, stream, identity in placement["examples"][reason])
+    lines.append("  tell witness: retained source rows; send witness: " + placement["send_coverage"])
+    return lines
+
+
 def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
     tags.archived_event_table(conn)
     subjects = conn.execute("""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_entries
@@ -269,15 +285,17 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
             if kind in tags.QUESTION_KINDS and question_db is None:
                 question_db = sources.enter_context(tags.open_questions(questions_path))
             entry = tags.resolve(conn, kind, identity, stream, question_db=question_db)
-            if entry is not None:
+            if entry is not None and kind != "tell":
                 writes.append(entry.values(cutoff))
                 continue
             old = conn.execute(
                 f"""SELECT subject_kind,subject_stream,subject_id,entry_kind,happened_at,author,
                     opening_words,detail,pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}""",
                 subject).fetchone()
-            if old is not None:
-                writes.append((*old, 1, cutoff))
+            if old is not None and (entry is None or "placement" in json.loads(old["pointer_json"])):
+                writes.append((*old, int(entry is None), cutoff))
+            elif entry is not None:
+                writes.append(entry.values(cutoff))
             else:
                 earliest = conn.execute(
                     f"SELECT set_at FROM v2_thread_tags WHERE {tags.SUBJECT_MATCH} ORDER BY set_at,id LIMIT 1",
@@ -439,9 +457,11 @@ class ThreadLedger:
                 result["entries"] = rows
                 lines = [entry_line(row) for row in rows]
             elif action == "audit":
-                categories, waiting = audit_rows(conn, args.get("since"))
-                result.update(categories=categories, rollback_wait=waiting)
-                lines = _audit_lines(categories, waiting)
+                since = args.get("since")
+                categories, waiting = audit_rows(conn, since)
+                placement = peer.audit(conn, since)
+                result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement)
+                lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
             else:
                 name = args.get("name")
                 value = tags.setting(conn, name)
