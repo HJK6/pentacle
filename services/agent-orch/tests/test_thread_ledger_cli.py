@@ -25,15 +25,15 @@ def test_publish_parser_supports_repeated_tag(tail):
     (["timeline", "--goal", "epic_example", "--limit", "10"], "timeline", {"goal": "epic_example", "limit": 10}),
     (["setting", "set", "thread.filing.enabled", "on"], "setting.set",
      {"name": "thread.filing.enabled", "value": "on"}),
-    (["subscription", "set", "--lane", "wl-example", "--timing", "immediate"], "subscription.set",
-     {"lane": "wl-example", "timing": "immediate"}),
-    (["subscription", "get", "--event-id", "lane-event"], "subscription.get", {"event_id": "lane-event"}),
-    (["subscription", "remove"], "subscription.remove", {}),
     (["brief", "--lane", "wl-example"], "brief", {"lane": "wl-example"}),
     (["audit"], "audit", {}),
     (["rebuild"], "rebuild", {}),
     (["tag", "add", "--subject", "direct_message:input", "--tag", "none", "--none-reason", "No intake lane"],
      "tag.add", {"subject": "direct_message:input", "tag": "none", "none_reason": "No intake lane"}),
+    (["subscription", "set", "--lane", "wl-example", "--timing", "immediate"], "subscription.set",
+     {"lane": "wl-example", "timing": "immediate"}),
+    (["subscription", "get", "--event-id", "lane-event"], "subscription.get", {"event_id": "lane-event"}),
+    (["subscription", "remove"], "subscription.remove", {}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
