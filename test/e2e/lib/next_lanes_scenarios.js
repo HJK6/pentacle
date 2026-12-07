@@ -1035,12 +1035,21 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
     await ctx.session.click('.rail [aria-label="Lanes"]');
   }
   await ctx.session.eval(`(() => {
-    const trace = window.__stopLayoutTrace = {clicks: [], fullReads: []};
-    const describe = el => el && ({tag:el.localName, className:el.getAttribute('class'),
-      laneId:el.closest('[data-lane-id]')?.dataset.laneId || null});
-    document.addEventListener('click', event => {
-      if (event.isTrusted) trace.clicks.push({target:describe(event.target),
-        hit:describe(document.elementFromPoint(event.clientX,event.clientY)), x:event.clientX, y:event.clientY});
+    const trace = window.__stopLayoutTrace = {intendedTarget: null, pointers: [], clicks: [], fullReads: []};
+    const describe = el => {
+      if (!el) return null;
+      const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
+      return {tag:el.localName, className:el.getAttribute('class'),
+        laneId:el.closest('[data-lane-id]')?.dataset.laneId || null, rect:rect.toJSON(),
+        visible:rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility === 'visible',
+        enabled:!el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true'};
+    };
+    trace.describe = describe;
+    for (const type of ['pointerdown', 'pointerup', 'click']) document.addEventListener(type, event => {
+      if (!event.isTrusted) return;
+      const entry = {type, target:describe(event.target),
+        hit:describe(document.elementFromPoint(event.clientX,event.clientY)), x:event.clientX, y:event.clientY};
+      (type === 'click' ? trace.clicks : trace.pointers).push(entry);
     }, {capture:true});
     const show = window.cc.workLanesShow;
     window.cc.workLanesShow = async (laneId, options) => {
@@ -1052,6 +1061,7 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
   })()`);
   try {
     await wait(ctx, `!!document.querySelector(${sel(rowSelector(F.L11_ID))})`, 'synthetic lane listed');
+    await ctx.session.eval(`window.__stopLayoutTrace.intendedTarget = window.__stopLayoutTrace.describe(document.querySelector(${sel(rowSelector(F.L11_ID))}))`);
     await realPointerClick(ctx, rowSelector(F.L11_ID));
     await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'lane' &&
       document.querySelectorAll('.next-lanes-stop span.next-lanes-stop-blocked').length >= 2`,
@@ -1081,7 +1091,8 @@ async function nextLanesStopLayout(ctx, _ownedIds, hooks) {
   } catch (error) {
     try {
       const evidence = await ctx.session.eval(`(() => ({
-        clicks:window.__stopLayoutTrace?.clicks || [],
+        intendedTarget:window.__stopLayoutTrace?.intendedTarget || null,
+        pointers:window.__stopLayoutTrace?.pointers || [], clicks:window.__stopLayoutTrace?.clicks || [],
         viewLevel:document.querySelector('.next-lanes-scroll')?.dataset.level || null,
         firstFullRead:window.__stopLayoutTrace?.fullReads[0] || null,
         badges:[...document.querySelectorAll('.next-lanes-stop span.next-lanes-stop-blocked')].map(badge => ({
