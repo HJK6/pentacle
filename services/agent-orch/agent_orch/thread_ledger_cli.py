@@ -4,8 +4,8 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
     "subscription.get", "subscription.set", "subscription.remove",
 ))
-FIELDS = ("subject", "stream", "tag", "goal", "lane", "kind", "before", "since", "limit", "name", "value",
-          "timing", "event_id")
+FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "since",
+          "limit", "name", "value", "timing", "event_id")
 
 
 def register(subparsers, handler):
@@ -24,7 +24,9 @@ def register(subparsers, handler):
         command = verb(correction, action, f"{action.capitalize()} a target", "tag." + action)
         command.add_argument("--subject", required=True, help="Subject kind and source ID")
         command.add_argument("--stream", help="Stream containing the source record")
-        command.add_argument("--tag", required=True, help="Target kind and ID, or none when adding")
+        command.add_argument("--tag", required=True, help="Target kind and ID, or enabled bare kind")
+        if action == "add":
+            command.add_argument("--none-reason", help="One missing-place line with --tag none")
 
     tags = verb(actions, "tags", "List a subject's live and retired tag episodes")
     tags.add_argument("--subject", required=True, help="Subject kind and source ID")

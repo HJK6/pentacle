@@ -197,18 +197,20 @@ def rollback_wait(conn):
     return {"dispatches": [row[0] for row in dispatches], "notices": tagged_notices}
 
 
-def _audit_category(conn, join, where, args, *, examples=True, extra=""):
+def _audit_category(conn, join, where, args, *, examples=True, extra="", sample_time="e.happened_at"):
     source = "FROM v2_thread_entries e " + join + " WHERE " + where
     counts = {row[0]: row[1] for row in conn.execute(
         "SELECT e.entry_kind,count(*) " + source + " GROUP BY e.entry_kind", args)}
     samples = [dict(row) for row in conn.execute(
         "SELECT e.entry_kind,e.subject_kind,e.subject_stream,e.subject_id" + extra + " " + source
-        + " ORDER BY e.happened_at DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT 50", args)] if examples else []
+        + f" ORDER BY {sample_time} DESC,e.subject_id,e.subject_kind,e.subject_stream LIMIT 50",
+        args)] if examples else []
     return {"total": sum(counts.values()), "by_kind": counts, "examples": samples}
 
 
 def audit_rows(conn, since):
     boundary, args = (" AND e.happened_at>=?", (_date(since),)) if since is not None else ("", ())
+    flag_boundary = " AND t.set_at>=?" if since is not None else ""
     join_tags = """JOIN v2_thread_tags t ON t.subject_kind=e.subject_kind AND
         t.subject_stream=e.subject_stream AND t.subject_id=e.subject_id AND t.retired_at IS NULL"""
     join_replies = """JOIN v2_thread_filing_state f ON f.source='reply'
@@ -221,6 +223,9 @@ def audit_rows(conn, since):
         SELECT 1 FROM v2_assistant_composite_lanes l WHERE l.lane_id=t.target_id)"""
     data = {
         "none": _audit_category(conn, join_tags, "t.target_kind='none'" + boundary, args, examples=False),
+        "missing_place": _audit_category(conn, join_tags,
+                                         "t.target_kind='none' AND t.none_reason IS NOT NULL" + flag_boundary,
+                                         args, extra=",t.none_reason,t.set_at", sample_time="t.set_at"),
         "never_tagged": _audit_category(conn, "", """NOT EXISTS (SELECT 1 FROM v2_thread_tags t
             WHERE t.subject_kind=e.subject_kind AND t.subject_stream=e.subject_stream
             AND t.subject_id=e.subject_id)""" + boundary, args),
@@ -241,8 +246,9 @@ def _audit_lines(categories, waiting):
         lines.append(f"{label} {category['total']}" + (f" ({detail})" if detail else ""))
         for row in category["examples"]:
             target = f" {row['target_kind']}:{row['target_id']}" if "target_kind" in row else ""
+            reason = f" {row['set_at']} — {row['none_reason']}" if row.get("none_reason") else ""
             lines.append(f"  {row['entry_kind']} {row['subject_kind']}:{row['subject_id']} "
-                         f"{row['subject_stream']}{target}".rstrip())
+                         f"{row['subject_stream']}{target}{reason}".rstrip())
     for kind, identities in waiting.items():
         lines.append(f"open tagged {kind} {len(identities)}")
         lines.extend(f"  {identity}" for identity in identities)
@@ -299,6 +305,8 @@ def _tag_line(row):
     setter = row["set_by"] + ("@" + row["set_generation"] if row["set_generation"] else "")
     label = tags.tag_text((row["target_kind"], row["target_id"]))
     line = f"{label} {row['origin']} set by {setter} at {row['set_at']}"
+    if row.get("none_reason"):
+        line += f" — {row['none_reason']}"
     if row["retired_at"] is not None:
         retirer = row["retired_by"] + ("@" + row["retired_generation"] if row["retired_generation"] else "")
         line += f" retired by {retirer} at {row['retired_at']}"
@@ -402,8 +410,14 @@ class ThreadLedger:
             if action in {"tag.add", "tag.remove"}:
                 entry = _find_subject(conn, args, role, actor, correcting=True, questions_path=self.questions_path)
                 target = tags.parse_tag(args.get("tag"), tags.setting(conn, tags.KINDS).split(","))
+                none_reason = None
+                if "none_reason" in args:
+                    if action != "tag.add" or target != tags.NONE:
+                        raise ValueError("thread_tag_invalid")
+                    none_reason = tags.normalize_none_reason(args["none_reason"])
                 row = tags.apply_tag(conn, entry, target, action.split(".")[1],
-                                     origin="correction", actor=actor, generation=generation)
+                                     origin="correction", actor=actor, generation=generation,
+                                     none_reason=none_reason)
                 return {"episode": row, "text": _tag_line(row) if row else "No live tag matched."}
             if action == "setting.set":
                 name = args.get("name")

@@ -7,17 +7,22 @@ from test_thread_publish_tags import require_tags
 
 
 def test_rebuild_keeps_tags_and_filing_state(tmp_path):
+    from test_thread_brief import OPERATOR
+
     async def body(h):
-        route = await h.route("input")
-        await h.composite.publish(reply(h, route, tags=["none"]), actor_stream_id=ROOT)
         ledger = h.ledger
+        await ledger.request("setting.set", {"name": "thread.tags.kinds", "value": "goal,lane,issue"}, OPERATOR)
+        route = await h.route("input")
+        await h.composite.publish(reply(h, route, tags=["none"], none_reason="A documentation lane is missing"),
+                                  actor_stream_id=ROOT)
+        issue = await h.route("issue")
+        await h.composite.publish(reply(h, issue, tags=["issue"]), actor_stream_id=ROOT)
         def rows(conn, table):
             return [tuple(r) for r in conn.execute(f"SELECT * FROM {table}")]
         before = [await h.store.submit(lambda c: rows(c, table))
                   for table in ("v2_thread_tags", "v2_thread_entries", "v2_thread_filing_state")]
-        result = await ledger.request("rebuild", {}, {
-            "operator_authenticated": True, "operator_principal": "operator:fixture"})
-        assert result["counts"] == {"publication": 1, "operator_message": 1}
+        result = await ledger.request("rebuild", {}, OPERATOR)
+        assert result["counts"] == {"publication": 2, "operator_message": 2}
         after = [await h.store.submit(lambda c: rows(c, table))
                  for table in ("v2_thread_tags", "v2_thread_entries", "v2_thread_filing_state")]
         assert after[0] == before[0]
