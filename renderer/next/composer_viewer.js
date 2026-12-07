@@ -486,7 +486,15 @@ ${rollHtml(item)}
   // Leaving a field by pressing something else commits it mid-press; the redraw waits for the press to end.
   let gesture = false, pending = false;
   root.addEventListener('pointerdown', () => { gesture = true; }, true);
-  const endGesture = () => setTimeout(() => { gesture = false; if (pending) { pending = false; render(); } refocus(); });
+  const endGesture = () => {
+    // A release can reach the window after a press anywhere on the page.
+    if (!gesture) return;
+    setTimeout(() => {
+      gesture = false;
+      if (pending) { pending = false; render(); }
+      refocus();
+    });
+  };
   window.addEventListener('pointerup', endGesture);
   window.addEventListener('pointercancel', endGesture);
 

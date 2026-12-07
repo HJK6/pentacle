@@ -1008,8 +1008,11 @@ module.exports.fluidTwoChats = isolated(async ctx => {
   await closeFluid(s,'chat');
   await chooseComposer(s);
   await useFluid(s,'.assistant-head');
+  // Allow deferred pointer-release work to run before admitting the chat.
+  await s.eval("new Promise(resolve => setTimeout(resolve, 0))");
   await chooseChat(s,fluidA);
-  fluidCheck(ctx,'Assistant-used admission replaces dashboard', (await fluidRead(s)).keys.join() === 'assistant,chat');
+  const admission = await fluidRead(s);
+  fluidCheck(ctx,'Assistant-used admission replaces dashboard', admission.keys.join() === 'assistant,chat', admission);
 });
 
 module.exports.fluidMove = isolated(async ctx => {
