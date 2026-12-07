@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import asynccontextmanager, closing, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from contextvars import ContextVar
 import copy
 from datetime import datetime, timedelta, timezone
@@ -1698,49 +1698,63 @@ def _construct_public_provider_event(internal, presented, exposure):
     return annotate_message_envelope(public) if public.get("kind") == "USER" else public
 
 
+@contextmanager
+def _public_event_snapshot(conn: sqlite3.Connection):
+    """Use the caller's snapshot, or open one for a live projection."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("SAVEPOINT public_event_snapshot")
+    try:
+        yield
+    finally:
+        conn.execute("RELEASE public_event_snapshot")
+
+
 def _project_session_events_conn(
     conn: sqlite3.Connection, events: list[dict[str, Any]], *, deliveries=None, source_scope=None,
 ) -> list[dict[str, Any]]:
     """Project immutable history, including metadata on old stamped USER rows."""
-    projected = _project_daemon_notice_events_conn(conn, events)
-    from tell_proof import input_origin, delivery_wire
-    lookup = {}
-    for index, event in enumerate(projected):
-        internal = events[index]
-        raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
-        exposure = _materialized_provider_record(conn, internal, raw, source_scope, lookup)
-        if event.get("kind") in {"USER", "TELL"}:
-            if raw.get("daemon_notice"):
-                origin = {"kind": "service", "verified": True, "generation": None}
-            elif deliveries is None:
-                origin = input_origin(conn, event, event.get("daemon_seq"))
-            else:
-                origin = input_origin(conn, event, event.get("daemon_seq"), deliveries=deliveries)
-            event = {**event, "raw": {**raw, "input_provenance": origin}}
-            if event.get("kind") == "TELL" and origin["kind"] != "peer":
-                event["raw"]["input_source_kind"] = "TELL"
-                event["text"] = delivery_wire(event)
-                event["kind"] = "USER"
-                for key in ("sender", "peer_payload"):
-                    event["raw"].pop(key, None)
-                if (event.get("message_envelope") or {}).get("kind") == "peer_delivery":
-                    event.pop("message_envelope", None)
-                if origin["kind"] == "unknown":
-                    event["raw"].update(subsystem="mixed_input", bug_ref="unproven_input_origin")
-        request_id = str(event.get("request_id") or "")
-        receipt_id = str(event.get("receipt_id") or "")
-        if event.get("kind") == "USER" and receipt_id and _SEND_REQUEST_ID_RE.fullmatch(request_id):
-            row = _effective_send_receipt_row(conn, str(event.get("stream_id") or ""), request_id,
-                                              receipt_id=receipt_id)
-            text = str(event.get("text") or "")
-            if row is not None and (text == str(row["display_text"] or "") or _send_wire_digest(text) == row["wire_digest"]):
-                meta = normalize_send_meta(_project_send_receipt_row(conn, row).get("meta"))
-                event = dict(event)
-                event.pop("meta", None)
-                if meta:
-                    event["meta"] = meta
-        projected[index] = _construct_public_provider_event(internal, event, exposure)
-    return projected
+    with _public_event_snapshot(conn):
+        projected = _project_daemon_notice_events_conn(conn, events)
+        from tell_proof import input_origin, delivery_wire
+        lookup = {}
+        for index, event in enumerate(projected):
+            internal = events[index]
+            raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+            exposure = _materialized_provider_record(conn, internal, raw, source_scope, lookup)
+            if event.get("kind") in {"USER", "TELL"}:
+                if raw.get("daemon_notice"):
+                    origin = {"kind": "service", "verified": True, "generation": None}
+                elif deliveries is None:
+                    origin = input_origin(conn, event, event.get("daemon_seq"))
+                else:
+                    origin = input_origin(conn, event, event.get("daemon_seq"), deliveries=deliveries)
+                event = {**event, "raw": {**raw, "input_provenance": origin}}
+                if event.get("kind") == "TELL" and origin["kind"] != "peer":
+                    event["raw"]["input_source_kind"] = "TELL"
+                    event["text"] = delivery_wire(event)
+                    event["kind"] = "USER"
+                    for key in ("sender", "peer_payload"):
+                        event["raw"].pop(key, None)
+                    if (event.get("message_envelope") or {}).get("kind") == "peer_delivery":
+                        event.pop("message_envelope", None)
+                    if origin["kind"] == "unknown":
+                        event["raw"].update(subsystem="mixed_input", bug_ref="unproven_input_origin")
+            request_id = str(event.get("request_id") or "")
+            receipt_id = str(event.get("receipt_id") or "")
+            if event.get("kind") == "USER" and receipt_id and _SEND_REQUEST_ID_RE.fullmatch(request_id):
+                row = _effective_send_receipt_row(conn, str(event.get("stream_id") or ""), request_id,
+                                                  receipt_id=receipt_id)
+                text = str(event.get("text") or "")
+                if row is not None and (text == str(row["display_text"] or "") or _send_wire_digest(text) == row["wire_digest"]):
+                    meta = normalize_send_meta(_project_send_receipt_row(conn, row).get("meta"))
+                    event = dict(event)
+                    event.pop("meta", None)
+                    if meta:
+                        event["meta"] = meta
+            projected[index] = _construct_public_provider_event(internal, event, exposure)
+        return projected
 
 
 # -- S3 sweep (S2 PR 3) --------------------------------------------------------
@@ -9127,49 +9141,37 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         if not events:
             return []
         copies = [dict(event) for event in events]
-
-        def snapshot(conn):
-            conn.execute("SAVEPOINT public_event_snapshot")
-            try:
-                return _project_session_events_conn(conn, copies)
-            finally:
-                conn.execute("RELEASE public_event_snapshot")
-
-        return await self.submit(snapshot)
+        return await self.submit(
+            lambda conn: _project_session_events_conn(conn, copies)
+        )
 
     async def fetch_projected_session_event(
         self, stream_id: str, event_id: int,
     ) -> dict[str, Any] | None:
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            host, separator, session_name = str(stream_id or "").partition(":")
-            if not separator or not host or not session_name:
-                return None
-            row = conn.execute(
-                """SELECT t.event_json FROM session_event_tail t
-                   JOIN sessions s ON s.host=? AND s.session_name=?
-                   WHERE t.stream_id=? AND t.session_created_at=s.created_at
-                     AND t.event_id=?""",
-                (host, session_name, stream_id, int(event_id)),
-            ).fetchone()
-            if row is None:
-                return None
-            try:
-                event = json.loads(row["event_json"])
-            except (TypeError, ValueError):
-                return None
-            if not isinstance(event, dict):
-                return None
-            event["daemon_seq"] = int(event_id)
-            return _project_session_events_conn(conn, [event])[0]
+            with _public_event_snapshot(conn):
+                host, separator, session_name = str(stream_id or "").partition(":")
+                if not separator or not host or not session_name:
+                    return None
+                row = conn.execute(
+                    """SELECT t.event_json FROM session_event_tail t
+                       JOIN sessions s ON s.host=? AND s.session_name=?
+                       WHERE t.stream_id=? AND t.session_created_at=s.created_at
+                         AND t.event_id=?""",
+                    (host, session_name, stream_id, int(event_id)),
+                ).fetchone()
+                if row is None:
+                    return None
+                try:
+                    event = json.loads(row["event_json"])
+                except (TypeError, ValueError):
+                    return None
+                if not isinstance(event, dict):
+                    return None
+                event["daemon_seq"] = int(event_id)
+                return _project_session_events_conn(conn, [event])[0]
 
-        def snapshot(conn):
-            conn.execute("SAVEPOINT public_event_snapshot")
-            try:
-                return _op(conn)
-            finally:
-                conn.execute("RELEASE public_event_snapshot")
-
-        return await self.submit(snapshot)
+        return await self.submit(_op)
 
     async def append_session_event(
         self, stream_id: str, event: dict[str, Any], *, identity: str | None, limit: int,
