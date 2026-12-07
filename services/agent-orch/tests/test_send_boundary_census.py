@@ -13,7 +13,7 @@ BOUNDARY = "send_boundary"
 KEYS = {"stream_token", "identity_token", "token"}
 ENV = {"AGENT_ORCH_TOKEN", "AGENT_ORCH_STREAM_TOKEN", "AGENT_ORCH_STREAM_TOKEN_FILE", "PENTACLE_WORK_REPORT_READER_TOKEN"}
 READS = {"stream_token_from_env", "_stream_token_from_env", "_stream_token_from_file", "_file_token", "_token_path", "decode_envelope"}
-CONNECTS = {("wsclient", name) for name in ("WebsocketClient._connect_and_read", "_fetch_snapshot_async", "_connect_ready", "_connect_rpc_ready", "_operator_envelope_rpc")}
+CONNECTS = {("wsclient", name) for name in ("WebsocketClient._connect_and_read", "_fetch_snapshot_async", "_connect_ready", "_connect_rpc_ready", "_operator_envelope_rpc", "heartbeat_ping_once")}
 CONNECTS.add(("work_report_cli", "_read"))
 UNCREDED = {
     ("wsclient", "WebsocketClient._handle_message", "pong"),
@@ -22,10 +22,10 @@ UNCREDED = {
     ("wsclient", "upload_blob_once", "upload_blob_chunk"),
     ("wsclient", "upload_prompt_blob_once", "upload_prompt_blob_chunk"),
     ("wsclient", "_fetch_blob_once_attempt", "fetch_blob"),
+    ("wsclient", "heartbeat_ping_once", "heartbeat.ping"),
 }
-# Each tuple stands for one of the 30 base send sites. The path is a real
-# fake-socket journey, not a unit invocation of the new boundary.
-BASE_ROUTING = [
+# Each tuple names a package send site and its fake-socket journey.
+PACKAGE_ROUTING = [
     ("wsclient", "WebsocketClient._connect_and_read", "hello", "persistent"),
     ("wsclient", "WebsocketClient._handle_message", "pong", "persistent"),
     ("wsclient", "WebsocketClient._send_pending_payload", "request", "persistent-request"),
@@ -56,6 +56,7 @@ BASE_ROUTING = [
     ("wsclient", "_fetch_blob_once_attempt", "fetch_blob", "fetch"),
     ("work_report_cli", "_read", "hello", "reader"),
     ("work_report_cli", "_read", "request", "reader"),
+    ("wsclient", "heartbeat_ping_once", "heartbeat.ping", "heartbeat ping"),
 ]
 
 
@@ -162,8 +163,8 @@ def test_package_egress_inventory():
     assert not errors, "\n".join(errors)
     assert Counter(sends) == Counter({(BOUNDARY, "send_frame"): 1, (BOUNDARY, "send_uncredentialed"): 1})
     assert Counter(connects) == Counter(CONNECTS)
-    assert len(BASE_ROUTING) == len(set(row[:3] for row in BASE_ROUTING)) == 30
-    expected = Counter((module, function, "send_uncredentialed" if (module, function, kind) in UNCREDED else "send_frame") for module, function, kind, _ in BASE_ROUTING)
+    assert len(PACKAGE_ROUTING) == len(set(row[:3] for row in PACKAGE_ROUTING)) == 31
+    expected = Counter((module, function, "send_uncredentialed" if (module, function, kind) in UNCREDED else "send_frame") for module, function, kind, _ in PACKAGE_ROUTING)
     assert Counter(routes) == expected
 
 

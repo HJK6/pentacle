@@ -85,6 +85,7 @@ def test_every_network_dispatch_translates_only_service_error(monkeypatch, tmp_p
     # Imported boundary references in both real transport modules are patched,
     # rather than replacing any command, dispatcher, or RPC entry function.
     monkeypatch.setattr(w, "send_frame", boundary)
+    monkeypatch.setattr(w, "send_uncredentialed", boundary)
     from agent_orch import work_report_cli
     monkeypatch.setattr(work_report_cli, "send_frame", boundary)
     def connect(*a, **kw):
@@ -132,3 +133,30 @@ def test_service_error_diagnostic_is_one_sanitized_line(monkeypatch, capsys):
     monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN_FILE", "fixture\npath\r")
     assert cli._service_credential_error(b.ServiceCredentialUnavailable(b.OutboundIdentity("service", "altum-bot-cd"))) == 2
     assert len(capsys.readouterr().err.splitlines()) == 1
+
+
+def test_heartbeat_ping_uses_only_native_loopback_without_credentials(monkeypatch, tmp_path, capsys):
+    socket = Socket()
+    destinations = []
+
+    def connect(url, **kwargs):
+        destinations.append(url)
+        return Connection(socket)
+
+    monkeypatch.setattr(w.websockets, "connect", connect)
+    monkeypatch.setenv("AGENT_ORCH_TOKEN", "fixture-operator-secret")
+    monkeypatch.setenv("AGENT_ORCH_STREAM_TOKEN", "fixture-seat-secret")
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "fixture:lead")
+    receipt = tmp_path / "run.json"
+    current = {"id": "fixture", "at": 1, "outcome": "not_due", "reason": "off"}
+    receipt.write_text(json.dumps(current))
+    args = ["heartbeat", "ping", "--current", str(receipt), "--url"]
+    assert cli.main([*args, "ws://example.invalid:1"]) == 2
+    assert cli.main([*args, "ws://fixture:credential@127.0.0.1:1"]) == 2
+    assert destinations == []
+    assert cli.main([*args, "ws://127.0.0.1:1"]) == 0
+    assert destinations == ["ws://127.0.0.1:1"]
+    wire, = map(json.loads, socket.raw)
+    assert wire == {"type": "heartbeat.ping", "request_id": wire["request_id"],
+                    "current": current, "pending": [], "outage": None}
+    assert json.loads(capsys.readouterr().out)["type"] == "heartbeat.ping.ok"

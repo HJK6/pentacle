@@ -21,7 +21,9 @@ from _shared.work_goals import EPIC_ID, LANE_ID
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 FILING = "thread.filing.enabled"
-DEFAULTS = {REQUIRED: "off", KINDS: "goal,lane", FILING: "off"}
+HEARTBEAT_MODE = "heartbeat.mode"
+HEARTBEAT_IDLE = "heartbeat.idle_minutes"
+DEFAULTS = {REQUIRED: "off", KINDS: "goal,lane", FILING: "off", HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60"}
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
@@ -73,6 +75,18 @@ DDL = (
         ON v2_thread_entries(happened_at DESC,subject_id,subject_kind,subject_stream)""",
     """CREATE INDEX IF NOT EXISTS idx_thread_entries_stream
         ON v2_thread_entries(subject_stream,happened_at DESC,subject_id)""",
+    """CREATE TABLE IF NOT EXISTS v2_heartbeat_runs (
+        id TEXT PRIMARY KEY, stream TEXT NOT NULL, outcome TEXT NOT NULL, happened_at REAL NOT NULL,
+        received_at REAL NOT NULL, live_at REAL, payload_json TEXT NOT NULL, outage_json TEXT NOT NULL,
+        written_at TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_heartbeat_last_live ON v2_heartbeat_runs(live_at DESC)
+        WHERE live_at IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_heartbeat_recent ON v2_heartbeat_runs(received_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS v2_heartbeat_failures (
+        id TEXT PRIMARY KEY, stream TEXT NOT NULL, first_at REAL NOT NULL, reason TEXT NOT NULL,
+        version INTEGER NOT NULL, mail TEXT NOT NULL, written_at TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS v2_thread_filing_state (
         source TEXT NOT NULL, subject_stream TEXT NOT NULL DEFAULT '',
         subject_id TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
@@ -131,6 +145,10 @@ def instant(value):
 def setting_value(name, value):
     if not isinstance(name, str) or name not in DEFAULTS or not isinstance(value, str):
         raise ValueError("thread_setting_invalid")
+    if name == HEARTBEAT_IDLE:
+        if re.fullmatch(r"[1-9][0-9]{0,3}", value) and int(value) <= 1440:
+            return value
+        raise ValueError("thread_setting_invalid")
     if name != KINDS:
         if value in {"on", "off"}:
             return value
@@ -159,6 +177,10 @@ def set_setting(conn, name, value):
                  (name, value))
     if name == FILING and value == "on":
         ensure_filing_started(conn)
+    if name == HEARTBEAT_MODE and value == "off":
+        conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='heartbeat_off'
+                        WHERE kind='heartbeat_silence' AND delivered_at IS NULL AND terminal_at IS NULL
+                          AND (lease_until IS NULL OR lease_until <= unixepoch('now'))""", (timestamp(),))
     return value
 
 
@@ -233,6 +255,87 @@ INSERT_ENTRY = """INSERT INTO v2_thread_entries (
 
 def ensure_entry(conn, entry):
     conn.execute(INSERT_ENTRY + " ON CONFLICT DO NOTHING", entry.values(timestamp()))
+
+
+HEARTBEAT_SUBJECTS = {"heartbeat_run", "heartbeat_failure"}
+HEARTBEAT_REBUILD_SUBJECTS = """
+        UNION SELECT 'heartbeat_run',stream,id FROM v2_heartbeat_runs
+        WHERE written_at<=? AND outcome IN ('confirmed','uncertain') AND ('heartbeat_run',stream,id)>(?,?,?)
+        UNION SELECT 'heartbeat_failure',stream,id FROM v2_heartbeat_failures
+        WHERE written_at<=? AND ('heartbeat_failure',stream,id)>(?,?,?)"""
+
+
+def heartbeat_settings(conn):
+    return {"mode": setting(conn, HEARTBEAT_MODE), "idle_minutes": int(setting(conn, HEARTBEAT_IDLE))}
+
+
+def heartbeat_last_ping(conn):
+    return conn.execute(
+        "SELECT id,live_at,outage_json FROM v2_heartbeat_runs WHERE live_at IS NOT NULL "
+        "ORDER BY live_at DESC,rowid DESC LIMIT 1"
+    ).fetchone()
+
+
+def heartbeat_entry(conn, subject):
+    kind, stream, identity = subject
+    if kind == "heartbeat_run":
+        row = conn.execute("SELECT * FROM v2_heartbeat_runs WHERE id=? AND stream=?", (identity, stream)).fetchone()
+        if row is None or row["outcome"] not in {"confirmed", "uncertain"}:
+            return None
+        outcome = row["outcome"]
+        pointer = {"source": "heartbeat_run", "id": identity, "marker": identity[-8:],
+                   "placement": "unknown", "placement_reason": "seatless_timer",
+                   "proposed_timing": "immediate", "outcome": outcome}
+        happened = timestamp(datetime.fromtimestamp(row["happened_at"], timezone.utc))
+        return Entry(subject, "delivery", happened, "heartbeat", "Heartbeat delivery", pointer,
+                     detail="immediate" if outcome == "confirmed" else "record_only")
+    row = conn.execute("SELECT * FROM v2_heartbeat_failures WHERE id=? AND stream=?", (identity, stream)).fetchone()
+    if row is None:
+        return None
+    happened = timestamp(datetime.fromtimestamp(row["first_at"], timezone.utc))
+    pointer = {"source": "heartbeat_failure", "id": identity, "placement": "unknown",
+               "placement_reason": "seatless_timer", "reason": row["reason"], "mail": row["mail"]}
+    return Entry(subject, "failure", happened, "heartbeat", "Heartbeat could not reach the desk", pointer,
+                 detail="heartbeat")
+
+
+def record_heartbeat_run(conn, run, now, *, live, outage=None):
+    identity, stream = run["id"], run.get("stream") or ""
+    payload = json.dumps(run, sort_keys=True, separators=(",", ":"))
+    prior = conn.execute("SELECT payload_json FROM v2_heartbeat_runs WHERE id=?", (identity,)).fetchone()
+    if prior:
+        if prior["payload_json"] != payload:
+            raise ValueError("heartbeat_run_conflict")
+        return
+    written_at = timestamp()
+    conn.execute("""INSERT INTO v2_heartbeat_runs VALUES (?,?,?,?,?,?,?,?,?)""",
+                 (identity, stream, run["outcome"], run["at"], now, now if live else None,
+                  payload, json.dumps(outage), written_at))
+    if run["outcome"] in {"confirmed", "uncertain"}:
+        entry = heartbeat_entry(conn, ("heartbeat_run", stream, identity))
+        conn.execute(INSERT_ENTRY, entry.values(written_at))
+    if failure := run.get("failure"):
+        record_heartbeat_failure(conn, failure, written_at)
+
+
+def record_heartbeat_failure(conn, failure, written_at):
+    identity, stream = failure["id"], failure["stream"] or ""
+    first_at, reason, version, mail = (failure[k] for k in ("first_at", "reason", "version", "mail"))
+    prior = conn.execute("SELECT * FROM v2_heartbeat_failures WHERE id=?", (identity,)).fetchone()
+    if prior:
+        if (prior["stream"], prior["first_at"], prior["reason"]) != (stream, first_at, reason):
+            raise ValueError("heartbeat_episode_conflict")
+        if prior["version"] >= version:
+            if prior["version"] == version and prior["mail"] != mail:
+                raise ValueError("heartbeat_episode_conflict")
+            return
+    conn.execute("""INSERT INTO v2_heartbeat_failures VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET version=excluded.version,
+                    mail=excluded.mail,written_at=excluded.written_at""",
+                 (identity, stream, first_at, reason, version, mail, written_at))
+    entry = heartbeat_entry(conn, ("heartbeat_failure", stream, identity))
+    conn.execute(INSERT_ENTRY + """ ON CONFLICT(subject_kind,subject_stream,subject_id) DO UPDATE SET
+                  pointer_json=excluded.pointer_json,written_at=excluded.written_at""", entry.values(written_at))
 
 
 def apply_tag(conn, entry, target, action, *, origin, actor, generation=None, none_reason=None):
@@ -568,6 +671,8 @@ def spec_change_entry(root, commit):
 
 def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=None):
     """Resolve via source identity. Return None only when the source is absent."""
+    if kind in HEARTBEAT_SUBJECTS and stream is not None:
+        return heartbeat_entry(conn, (kind, stream, identity))
     if kind == "tell":
         from thread_peer_ingress import resolve as resolve_peer
         return resolve_peer(conn, identity, stream)

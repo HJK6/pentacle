@@ -47,6 +47,7 @@ GROUPS = (
 #: Reported apart from `groups`, so `feature_total` keeps its earlier sum.
 FEATURE_GROUPS = (
     ("thread_ledger", ("ThreadLedger",)),
+    ("desk_heartbeat", ("DeskHeartbeat.",)),
     ("mirror_lookup", ("Store.assistant_mirror_event",)),
     ("lane_lifecycle", ("_WorkLanesStoreMixin.reconcile_lane_lifecycle",)),
     ("watch_wake", ("_WatchWakeStoreMixin.evaluate_watch_wake", "_WatchWakeStoreMixin.missed_wake_alarm")),

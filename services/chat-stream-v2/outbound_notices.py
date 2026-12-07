@@ -48,7 +48,8 @@ ASSISTANT_AUTHORITY_REQUEST_TOKEN = object()
 TRACKING_INPUT_TOKEN = object()
 
 # Only kinds explicitly intended to interrupt an active turn belong here.
-_URGENT_KINDS = frozenset({"wake_urgent", "screen_lease_revoked"})
+HEARTBEAT_SILENCE = "heartbeat_silence"
+_URGENT_KINDS = frozenset({"wake_urgent", "screen_lease_revoked", HEARTBEAT_SILENCE})
 
 _TERMINAL_CODES = frozenset({
     "assistant_ruling_overdue_stale",
@@ -420,6 +421,8 @@ class OutboundNoticeQueue:
             if kind == "dispatch_no_reply":
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
+            if kind == HEARTBEAT_SILENCE:
+                message["_notification_answer_generation"] = metadata["recipient_generation"]
             if kind == "spawn_delivery_failed" and metadata.get("parent_generation"):
                 message["_notification_answer_generation"] = metadata["parent_generation"]
             if kind == "error_alert":
