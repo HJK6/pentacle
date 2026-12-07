@@ -190,6 +190,43 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger subscription get",
+    "argv": [
+      "thread-ledger",
+      "subscription",
+      "get"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger subscription remove",
+    "argv": [
+      "thread-ledger",
+      "subscription",
+      "remove"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger subscription set",
+    "argv": [
+      "thread-ledger",
+      "subscription",
+      "set",
+      "--lane",
+      "wl-example",
+      "--timing",
+      "immediate"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "spawn-cancel",
     "argv": [
       "spawn-cancel",
