@@ -729,3 +729,31 @@ def test_materialized_projection_is_independent_of_staging_location(tmp_path, mo
         assert short == long
 
     asyncio.run(run())
+
+
+def test_incomplete_materialization_lookup_omits_mixed_tool_payload(ledger, monkeypatch):
+    import store as store_module
+
+    async def run():
+        staged = ledger.path / "private-β" / "attachments"
+        ledger.comms.attachment_materializer.root = staged
+        _, sent, wire, _ = await prepare_send(ledger, "attachment")
+        assert str(staged) in wire
+        record = _claude([
+            _tool("mixed-tool", {"echo": str(staged)}),
+            _text(wire),
+            _tool("safe-tool", TOOL_TEXT),
+        ], "uncertain-materialization")
+        inputs = normalize_claude_jsonl_records([record], host=HOST, session_name=NAME)
+        assert r"\u03b2" in inputs[0]["text"]
+        monkeypatch.setattr(store_module, "_PRESENTATION_MATCH_LIMIT", 1)
+        mixed, user, safe = await ledger.store.project_session_events(inputs)
+        assert (mixed["text"], mixed["raw"]["tool_use_id"]) == ("", "mixed-tool")
+        assert (safe["text"], safe["raw"]["tool_use_id"]) == (TOOL_TEXT, "safe-tool")
+        assert user["text"] == "" and "receipt_id" not in user
+        _assert_safe_event([mixed, user, safe], (wire, str(staged), json.dumps(str(staged))[1:-1]))
+        receipt = await ledger.store.get_send_receipt(STREAM, REQUEST)
+        assert receipt["receipt_id"] == sent["receipt_id"] and not receipt["submission_confirmed"]
+        assert len(ledger.tmux.pastes) == 1
+
+    asyncio.run(run())

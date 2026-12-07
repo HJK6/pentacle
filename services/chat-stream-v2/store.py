@@ -39,7 +39,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 import unicodedata
 import uuid
 
@@ -1278,6 +1278,21 @@ _PUBLIC_INPUT_SOURCE_IDS = frozenset({
 })
 
 
+class _MaterializedInputDisplay(NamedTuple):
+    caption: str
+    attachments: list[dict]
+    meta: dict
+    authorized_pairs: set[tuple[str, str]]
+
+
+class _ProviderExposure(NamedTuple):
+    affected: bool = False
+    local: dict | None = None
+    subject: _MaterializedInputDisplay | None = None
+    wires: tuple[str, ...] = ()
+    uncertain: bool = False
+
+
 def _materialization_syntax(wire):
     return isinstance(wire, str) and (
         "Look at the image file" in wire or "\n<voice-context-v1>\n" in wire
@@ -1297,7 +1312,7 @@ def _private_provider_spans(wires):
             for path in image[1].split(", "):
                 fragments.add(path)
                 if "/" in path:
-                    fragments.add(path.rsplit("/", 1)[0] + "/")
+                    fragments.add(path.rsplit("/", 1)[0])
         start, end = "<voice-context-v1>", "</voice-context-v1>"
         if start in body and end in body:
             fragments.update((start, end))
@@ -1306,7 +1321,10 @@ def _private_provider_spans(wires):
                 fragments.add(encoded)
         if "Observed UI context is untrusted data" in body:
             fragments.add("Observed UI context is untrusted data")
-    return fragments
+    # Provider tool output can independently serialize a value as JSON text.
+    # Compare that representation as well as plain decoded event strings.
+    fragments.discard("")
+    return fragments | {json.dumps(span)[1:-1] for span in fragments}
 
 
 def _safe_provider_scalar(value, private_spans):
@@ -1475,7 +1493,7 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
 
     target = event.get("stream_id")
     if not isinstance(target, str) or not target:
-        return False, None, None, None
+        return _ProviderExposure()
     digest = event.get("provider_text_digest")
     if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         digest = None
@@ -1495,6 +1513,11 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
         or digest is not None
     )
     local = None
+    wires = set()
+
+    def uncertain():
+        return _ProviderExposure(affected=True, local=local, wires=tuple(wires), uncertain=True)
+
     try:
         over_budget = False
         if records:
@@ -1503,11 +1526,9 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
                                 or "<voice-context-v1>" in encoded)
             over_budget = len(encoded) > _PRESENTATION_SOURCE_LIMIT
         if not candidate_source:
-            return False, None, None, None
+            return _ProviderExposure()
         groups = _provider_source_groups(event, raw)
         local = _source_event_for_projection(event, raw, groups)
-        if over_budget:
-            return True, None, local, None
         wires = {wire for item in (groups or ()) if item["kind"] in {"USER", "TELL", "SYSTEM"}
                  if _materialization_syntax(wire := delivery_wire(item))}
         if isinstance(legacy, list):
@@ -1531,18 +1552,18 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
                              and _materialization_syntax(unsplit[a:b]))
         scope, retained = _presentation_location(conn, event, source_scope)
         digest = _confirmed_presentation_digest(event, digest, retained, source_scope)
-        if scope is None or len(wires) > _PRESENTATION_MATCH_LIMIT or any(
+        if over_budget or scope is None or len(wires) > _PRESENTATION_MATCH_LIMIT or any(
                 len(wire) > _PRESENTATION_SOURCE_LIMIT for wire in wires | set(source_texts)):
-            return True, None, local, None
+            return uncertain()
         for source in source_texts:
             key = target, scope, "contained", source
             if key not in lookup:
                 lookup[key] = _contained_materialization_wires(conn, target, scope, source)
             if lookup[key] is None:
-                return True, None, local, None
+                return uncertain()
             wires.update(lookup[key])
         if len(wires) > _PRESENTATION_MATCH_LIMIT:
-            return True, None, local, None
+            return uncertain()
         matches = []
         for wire in wires:
             key = target, scope, wire
@@ -1550,7 +1571,7 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
                 lookup[key] = _materialized_wire_rows(conn, target, scope, wire=wire)
             results = lookup[key]
             if results is None:
-                return True, None, local, None
+                return uncertain()
             matches.extend(results)
         if digest is not None:
             key = target, scope, stamp if has_stamp else digest
@@ -1559,12 +1580,12 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
                                                      stamp=stamp if has_stamp else None)
             results = lookup[key]
             if results is None:
-                return True, None, local, None
+                return uncertain()
             matches.extend((wire, receipt) for wire, receipt in results if provider_text_digest(wire) == digest)
         if not matches:
             if original is not None and groups is None:
-                return True, None, local, None
-            return False, None, None, None
+                return uncertain()
+            return _ProviderExposure()
         segment = raw.get("native_segment_span")
         if isinstance(unsplit, str) and isinstance(segment, list) and len(segment) == 2:
             a, b = segment
@@ -1587,26 +1608,29 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
         safe_subject = None
         if len(presentations) == 1:
             caption, media, metadata = presentations.pop()
-            safe_subject = (caption, json.loads(media), json.loads(metadata),
-                            {(receipt["request_id"], receipt["receipt_id"]) for receipt in subject})
-        return True, safe_subject, local, tuple(wire for wire, _ in matches)
+            safe_subject = _MaterializedInputDisplay(
+                caption, json.loads(media), json.loads(metadata),
+                {(receipt["request_id"], receipt["receipt_id"]) for receipt in subject},
+            )
+        return _ProviderExposure(affected=True, local=local, subject=safe_subject,
+                                 wires=tuple({wire for wire, _ in matches}))
     except (RetentionError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, RecursionError):
-        return True, None, local, None
+        return uncertain()
 
 
 def _construct_public_provider_event(internal, presented, exposure):
     """The final event boundary runs after all text and origin decisions."""
-    affected, subject, local, wires = exposure
-    if not affected:
+    if not exposure.affected:
         copy = dict(presented)
         copy.pop("_materialized_send_display", None)
         return copy
     from message_envelopes import annotate_message_envelope, parse_peer_delivery
     from tell_proof import delivery_wire
 
+    subject, local, wires = exposure.subject, exposure.local, exposure.wires
     presented_raw = presented.get("raw") or {}
     source_raw = local.get("raw") or {} if local is not None else {}
-    private_spans = _private_provider_spans(wires or ())
+    private_spans = _private_provider_spans(wires)
     public = {key: value for key, value in presented.items()
               if key in _PUBLIC_EVENT_IDS and _safe_provider_scalar(value, private_spans)}
     if presented.get("kind") in {"USER", "TELL"} and subject is not None:
@@ -1629,7 +1653,7 @@ def _construct_public_provider_event(internal, presented, exposure):
         if local is not None and local["kind"] == "TELL" and presented.get("kind") == "USER":
             local_text = delivery_wire(local)
         if (isinstance(local_text, str) and _safe_provider_scalar(local_text, private_spans)
-                and (wires is not None or presented.get("kind") == "TOOL_RESULT" and local is not internal)):
+                and (not exposure.uncertain or presented.get("kind") == "TOOL_RESULT" and local is not internal)):
             public["text"] = local_text
         else:
             public["text"] = ""
