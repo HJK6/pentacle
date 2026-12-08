@@ -1741,6 +1741,15 @@ order. `report --discharges <obligation_id>` discharges open obligations owned
 by the reporting stream. Open obligations do not gate session closure;
 `--disposition-waived` is a compatibility no-op.
 
+### Gate runner
+
+Use `agent-orch gate run --spec ID --commit SHA --expect-seconds N [--max-seconds N] -- COMMAND`
+to queue and run a command on the daemon host. Use `gate status [--json]`
+to inspect the line. The front desk and operator can use `gate move`,
+`gate hold`, `gate resume`, `gate approve`, `gate cancel`,
+`gate quiet add` and `gate quiet remove`. See the [gate runner guide](../../docs/gate_queue.md)
+for the full syntax, lease behavior and exit codes.
+
 ### Obligation expiry and the spec-issue flag
 
 `oblige <stream> <text> [--spec-id <id>] [--expires-in <seconds>]` attaches an optional deadline. The daemon's 30s coordination sweep stamps an open obligation once when the deadline passes: it sets a persisted **spec-issue flag** on the target session (`session_spec_issues` row, surfaced as the `spec_issues` list on session summaries; card rendering ships with the session status card lane) and tells the target with urgency. The obligation itself stays `open` — still dischargeable via `report --discharges`, still waivable; it does not gate close. Waiving an obligation auto-clears the flag its expiry set; a discharge does **not** clear it — the flag asserts "finding not yet re-validated clean", so it clears only via `spec-issue clear --stream <id> --spec-id <id>` (restricted to server-derived internal service actors and the operator surface) or a waive.

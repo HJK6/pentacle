@@ -10,6 +10,8 @@ def initialize(conn):
         released_at TEXT, release_cause TEXT)""")
     conn.execute('CREATE INDEX IF NOT EXISTS holds_resource_live ON holds(resource, released_at, expires_at)')
     conn.execute('CREATE INDEX IF NOT EXISTS holds_owner_live ON holds(owner_stream, released_at, expires_at)')
+    from gate_queue import initialize as initialize_gate_queue
+    initialize_gate_queue(conn)
 
 
 def instant(value):
