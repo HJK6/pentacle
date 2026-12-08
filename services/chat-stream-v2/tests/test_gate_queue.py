@@ -256,6 +256,9 @@ def test_explicit_cancel_maintains_lease_until_child_stops(tmp_path):
 @pytest.mark.parametrize("force,cause", [(False, "released"), (True, "forced")])
 def test_existing_hold_release_ends_request(tmp_path, force, cause):
     async def scenario(h):
+        # Holds' clock is real: align the queue fixture clock with it.
+        h.now = datetime.now(timezone.utc).timestamp()
+        h.sample()
         a, b = [await h.ask(pid) for pid in (101, 102)]
         hold = (await h.poll(a))["hold_id"]
         actor = OP if force else h.worker
