@@ -7,6 +7,7 @@ import logging
 
 import store_lifecycle_authority
 import thread_peer_ingress as peer
+import thread_subscription
 import thread_tags as tags
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
@@ -140,6 +141,7 @@ def _file_completion(conn, row, state):
         if goal:
             targets.append(("goal", goal))
         tags.add_tags(conn, entry, targets, origin="event")
+    return entry
 
 
 def _file_receipt(conn, row, start, front_desk, snapshot):
@@ -309,13 +311,15 @@ class ThreadLedgerFiling:
                 front_desk = composite.owed.binding(conn).get("stream_id") if composite else None
             elif source == "lane_events" and ready:
                 state = tags._state_conn(conn)
+                selected = thread_subscription.preference(conn)
             for row in ready:
                 if source == "publications":
                     _file_publication(conn, row, stream)
                 elif source == "receipts":
                     _file_receipt(conn, row, started, front_desk, snapshot)
                 elif source == "lane_events":
-                    _file_completion(conn, row, state)
+                    if entry := _file_completion(conn, row, state):
+                        thread_subscription.admit(conn, self.ledger.composite, row, entry, selected)
                 elif source == "routes":
                     if entry := message_entry(conn, source, row, stream):
                         tags.ensure_entry(conn, entry)

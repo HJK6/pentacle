@@ -122,6 +122,32 @@ against retained sources and reports visible gaps under `unfiled`, with send
 coverage marked unavailable if the receipt history cannot be validated.
 Read reason counts and representative IDs on demand.
 
+## Completion subscription
+
+The current front desk or operator can opt the primary desk into
+`spec_completion` entries for one exact lane.
+
+```sh
+agent-orch thread-ledger subscription set --lane <lane-id> --timing immediate
+agent-orch thread-ledger subscription get
+agent-orch thread-ledger subscription get --event-id <lane-event-id>
+agent-orch thread-ledger subscription remove
+```
+
+`next_wake` is effective with the front desk digest enabled, next-wake mode
+set to `on`, and its one-hour fallback configured. The preference is durable.
+A new subscription starts after the latest existing lane event. Edits affect
+future admissions, and removal leaves previously admitted deliveries in the
+outbox at their selected timing. The lane owner's existing route takes
+precedence when the desk is responsible for the completion.
+
+The ledger's incremental filing transaction records the decision and enqueues
+any subscription delivery. An event read returns `pending` until filing
+reaches it, `default` if its existing route applies, or `subscription` with
+the durable notice ID. A coordinated advisory relay can use this decision to
+avoid sending a second copy. Rebuilding the ledger leaves delivery decisions
+and their outbox records intact.
+
 ## Desk heartbeat
 
 The external heartbeat timer runs every five minutes. The operator or

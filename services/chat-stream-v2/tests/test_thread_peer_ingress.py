@@ -314,3 +314,45 @@ def test_activation_fences_history_and_excludes_non_peer_delivery(tmp_path):
         assert (summary["total"], summary["placed"], summary["unfiled"]) == (2, 2, 0)
         assert before_schema == await h.store.submit(schema)
     _run(tmp_path, body, digest=True, front_desk=True)
+
+
+def test_genuine_peer_tell_files_without_its_held_context(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+
+        async def paste(name, text, *, on_enter=None):
+            assert name == SEAT_A.split(":", 1)[1]
+            if on_enter:
+                on_enter(time.monotonic())
+            await h.store.append_session_event(SEAT_A, {
+                "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": "peer-held-context"},
+            }, identity="peer-held-context", limit=100)
+
+        monkeypatch.setattr(h.tmux, "paste", paste)
+        held = await h.tell(tell_id="held-for-peer", text="Quiet context")
+        assert held["delivery_status"] == "persisted"
+        await h.composite.front_desk_digest.tick()
+        received = await h.tell(tell_id="trigger-with-context", text="GATE Keep the trigger")
+        assert received["submission_confirmed"]
+
+        def delivery(conn):
+            row = conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id=?",
+                               ("trigger-with-context",)).fetchone()
+            return json.loads(row[0])["delivery"]
+
+        receipt = await h.store.read_feature(delivery)
+        assert receipt["front_desk_attachment"]["batch_ids"]
+        assert "Quiet context" in receipt["text"]
+        await filing.tick()
+        [entry] = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
+        assert entry["subject_id"] == "tell:trigger-with-context"
+        assert entry["opening_words"] == "GATE Keep the trigger"
+        assert entry["detail"] == "gate"
+
+    _run(tmp_path, body, digest=True, front_desk=True)

@@ -17,14 +17,15 @@ from thread_filing import (
 )
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_peer_ingress as peer
+import thread_subscription
 import thread_tags as tags
 
 ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief",
-                     "setting.get", "setting.set", "rebuild"})
-WRITES = frozenset({"tag.add", "tag.remove", "setting.set"})
+                     "setting.get", "setting.set", "rebuild"}) | thread_subscription.ACTIONS
+WRITES = frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
-                            ("tags", "timeline", "audit", "brief", "setting.get", "rebuild"))
+                            ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get", "rebuild"))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 log = logging.getLogger(__name__)
@@ -434,6 +435,8 @@ class ThreadLedger:
 
     def _authorize(self, conn, action, auth):
         role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
+        if action in thread_subscription.ACTIONS and role not in {"operator", "desk"}:
+            raise ValueError(UNAUTHORIZED)
         if (role == "advisor" and (action in WRITES or action == "rebuild")
                 or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove"}):
             raise ValueError(UNAUTHORIZED)
@@ -457,6 +460,8 @@ class ThreadLedger:
 
         def operation(conn):
             role, actor, generation = self._authorize(conn, action, auth)
+            if action in thread_subscription.ACTIONS:
+                return thread_subscription.request(conn, self.composite, action, args)
             if action in {"tag.add", "tag.remove"}:
                 entry = _find_subject(conn, args, role, actor, correcting=True,
                                       questions_path=self.questions_path)
