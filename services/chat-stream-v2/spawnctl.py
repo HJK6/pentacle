@@ -3481,6 +3481,9 @@ class SpawnCtl:
     ) -> dict[str, Any]:
         if not await self.store.owns_spawn_intent(host, name, request_id, nonce):
             raise VerbError("spawn_fence_lost", "spawn no longer owns its creation intent")
+        # Keep the retained generation private while preserving it for a retry.
+        resolution = dict(resolution)
+        resume_source = resolution.pop("_account_resume_source", None)
         provider = str((resolution.get("resolved_launch_tuple") or {}).get("provider") or "")
         promptless_codex = provider == "codex" and not brief
         if provider == "codex":
@@ -3498,7 +3501,6 @@ class SpawnCtl:
                 override=resolution.get("pool_override")
                 if override and override["payload_hash"]!=self._spawn_payload_hash(msg):
                     raise AccountError("account_pool_override_stale")
-                resume_source = resolution.get("_account_resume_source")
                 admission_message = {
                     **msg, **({"_pool_spawn_override": override} if override else {}),
                     **({"_account_resume_source": resume_source} if resume_source else {}),

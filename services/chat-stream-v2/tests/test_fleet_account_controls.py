@@ -731,13 +731,18 @@ async def retained_chat(server, runtime, tmp_path, provider, name):
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("at_ceiling", [False, True], ids=["blocked", "ceiling"])
-def test_direct_operator_resume_admits_retained_account(daemon, tmp_path, provider, at_ceiling):
+@pytest.mark.parametrize("request_v2", [False, True], ids=["ready-reply", "starting-reply"])
+def test_direct_operator_resume_admits_retained_account(daemon, tmp_path, provider, at_ceiling, request_v2):
     async def run():
         async with account_daemon(daemon, tmp_path) as (runtime, native), operator(daemon) as socket:
             old, native_id = await retained_chat(daemon, runtime, tmp_path, provider, "retained")
             await restrict(socket, runtime, provider, at_ceiling=at_ceiling)
-            reply = await socket.rpc({"type": "spawn", "host": HOST, "provider": provider, "resume_session_id": native_id})
+            request = spawn_request(provider) if request_v2 else {"type": "spawn", "host": HOST, "provider": provider}
+            request.pop("account", None)
+            reply = await socket.rpc({**request, "resume_session_id": native_id})
             assert reply["type"] == "spawn.ok", (reply, native.created)
+            assert reply["state"] == ("starting" if request_v2 else "ready")
+            assert "_account_resume_source" not in reply["session"]
             assert native.created == 1 and reply["stream_id"] == old["stream_id"]
             row = await daemon.store.fetch_session(HOST, "retained")
             assert row["account_binding"]["alias"] == "restricted"
