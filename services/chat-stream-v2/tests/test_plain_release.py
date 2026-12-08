@@ -36,6 +36,7 @@ def executable(path, body):
 def rig(tmp_path):
     origin, src, rt = (tmp_path / x for x in ("origin.git", "source", "runtime checkout"))
     git(tmp_path, "init", "--bare", "--initial-branch=main", str(origin))
+    git(origin, "config", "maintenance.auto", "false")
     git(tmp_path, "init", "--initial-branch=main", str(src))
     requirements = "services/chat-stream-v2/requirements.txt"
     service = DEPLOY.parent
