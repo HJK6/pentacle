@@ -9,13 +9,22 @@ import native_input_legacy as legacy
 import tell_proof
 from store import Store
 from test_native_input_lookup import seat, source, proof, with_store, TARGET, WIRE_A, WIRE_B
+from test_store_latency_round3 import BIRTH, GEN, _seed_stream
 
 
 @pytest.mark.parametrize("bound", [None, 0, 7])
 def test_bound_receipt_does_not_recompute_discarded_proof(monkeypatch, bound):
-    calls = []
-    payload = {"delivery": {"proof_event_id": bound}}
-    monkeypatch.setattr(tell_proof, "send_proofs", lambda *args: iter([(payload, {})]))
+    calls, candidates = [], []
+    read_proofs = tell_proof.send_proofs
+
+    def scoped(conn, target, wire, *, scope):
+        assert scope == (BIRTH, GEN)
+        for payload, row in read_proofs(conn, target, wire, scope=scope):
+            payload["delivery"]["proof_event_id"] = bound
+            candidates.append((payload, deepcopy(payload)))
+            yield payload, row
+
+    monkeypatch.setattr(tell_proof, "send_proofs", scoped)
     def retained(*args):
         calls.append(True)
         return None
@@ -24,9 +33,15 @@ def test_bound_receipt_does_not_recompute_discarded_proof(monkeypatch, bound):
         store = Store()
         store.start()
         try:
-            await store._reconcile_ingested_tell({"stream_id": TARGET, "kind": "ASSIST_TEXT", "text": "quoted wire"})
+            def seed(conn):
+                _seed_stream(conn, stream=TARGET, n=1)
+                conn.execute("DELETE FROM session_event_tail")
+                conn.commit()
+            await store.submit(seed)
+            await store._reconcile_ingested_tell({"stream_id": TARGET, "kind": "ASSIST_TEXT",
+                                                 "text": f"Quoted: msg 0 for {TARGET}"})
             assert len(calls) == (1 if bound is None else 0)
-            assert payload == {"delivery": {"proof_event_id": bound}}
+            assert len(candidates) == 1 and candidates[0][0] == candidates[0][1]
         finally:
             store.stop()
     asyncio.run(run())
@@ -86,7 +101,7 @@ def test_notice_lookup_preserves_first_equal_wire_and_skips_malformed(monkeypatc
             selected.append(tell_id)
             return None
         store.get_tell_delivery = selected_delivery
-        monkeypatch.setattr(tell_proof, "send_proofs", lambda *args: iter(()))
+        monkeypatch.setattr(tell_proof, "send_proofs", lambda *args, scope: iter(()))
         try:
             def seed(conn):
                 conn.execute("INSERT INTO v2_tell_deliveries VALUES('malformed','{',1)")

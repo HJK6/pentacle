@@ -260,7 +260,8 @@ async def _fixture_composite(server, store, generation):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rebuild_revocation", ["role", "actor"])
 async def test_real_dispatch_leaves_reads_unlocked_and_fences_the_rebuild_swap(tmp_path, monkeypatch, rebuild_revocation):
-    async with fixture(tmp_path, host="fixture-host") as (_, _, comms, _, sessions, store):
+    async with fixture(tmp_path, host="fixture-host") as (_, _, comms, provider, sessions, store):
+        provider.stamp_send_echo = True
         await store.update_session("fixture-host", "v2-test", pane_pid="4242")
         await sessions.refresh()
         generation = sessions.get(SEAT)["session_generation"]

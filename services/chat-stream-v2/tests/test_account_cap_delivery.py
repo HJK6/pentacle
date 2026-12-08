@@ -57,6 +57,51 @@ def test_cap_refusal_never_inputs_queues_or_silently_redelivers_the_same_id(tmp_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+def test_fresh_key_after_refused_owner_evaluates_recovered_capacity(tmp_path, monkeypatch, overlap):
+    async def run():
+        store, _, comms, tmux, worker, meter = await fixture(tmp_path)
+        entered, release = asyncio.Event(), asyncio.Event()
+        ingress = comms._pool_ingress
+        target = worker["stream_id"]
+
+        async def hold_original(target, message):
+            if message["request_id"] == "send-refused":
+                entered.set()
+                await release.wait()
+            return await ingress(target, message)
+
+        async def send(request):
+            return await comms.send({
+                "stream_id": target, "text": "owned peer work", "from_stream_id": PEER["stream_id"],
+                "_auth_context": PEER, "request_id": request, "optimistic_id": "capacity-recovery",
+            })
+
+        monkeypatch.setattr(comms, "_pool_ingress", hold_original)
+        original = asyncio.create_task(send("send-refused"))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            if overlap:
+                assert (await send("send-alias"))["coalesced"]
+            release.set()
+            refused = await original
+            assert refused["error_code"] == "pool_at_cap" and not tmux.pastes
+            await meter(20)
+            replay = await send("send-refused")
+            assert replay["receipt_id"] == refused["receipt_id"] and replay["error_code"] == "pool_at_cap"
+            fresh = await send("send-fresh")
+            read = await store.get_send_receipt(target, "send-fresh")
+            assert read is not None and read["state"] == "landed", (fresh, read, tmux.pastes)
+            assert read["receipt_id"] == fresh["receipt_id"] != refused["receipt_id"]
+            assert fresh["submission_confirmed"] and len(tmux.pastes) == 1
+        finally:
+            release.set()
+            await asyncio.gather(original, return_exceptions=True)
+            store.stop()
+
+    asyncio.run(run())
+
+
 def test_primary_operator_and_exact_seat_override_deliver_then_revoke_refuses(tmp_path):
     async def run():
         store,runtime,comms,tmux,worker,meter=await fixture(tmp_path)

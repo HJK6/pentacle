@@ -22,6 +22,7 @@ from sessions import Sessions  # noqa: E402
 from main import assemble_sessions
 from spawnctl import SpawnCtl  # noqa: E402
 from store import Store  # noqa: E402
+from v2_runtime import iso_now
 
 HOST = "localhost"
 NAME = "v2-target"
@@ -133,18 +134,10 @@ class StoreTailProofCodex:
         self.pastes.append(text)
         if not self.append_on_paste:
             return
-        await self.store.append_session_event(
-            self.stream_id,
-            {
-                "stream_id": self.stream_id,
-                "provider": "codex",
-                "kind": "USER",
-                "text": text,
-                "timestamp": "2026-08-14T02:45:00Z",
-            },
-            identity=f"proof:{text}",
-            limit=500,
-        )
+        event = {"stream_id": self.stream_id, "provider": "codex", "kind": "USER",
+                 "text": text, "timestamp": iso_now()}
+        stamped = await self.store.stamp_event_with_send_receipt(event)
+        await self.store.append_session_event(self.stream_id, stamped, identity=f"proof:{text}", limit=500)
 
     async def send_enter(self, name: str) -> None:
         self.enter_only += 1

@@ -254,6 +254,7 @@ def test_native_intake_ahead_of_ingest_never_dispatches_a_late_shortcut():
 def test_codex_generation_close_cannot_enter_during_queued_input():
     async def run():
         h = await setup(provider='codex', account=RETIRED_CODEX_PIN)
+        h.stamp_send_echo = True
         at_paste, release_paste, close_attempted, close_entered = (asyncio.Event() for _ in range(4))
         send_task = close_task = None
         try:
@@ -290,6 +291,7 @@ def test_codex_generation_close_cannot_enter_during_queued_input():
 def test_retired_codex_control_leaves_ordinary_queued_delivery_intact(tmp_path):
     async def run():
         h = await setup(str(tmp_path / 'sessions.db'), provider='codex', account=RETIRED_CODEX_PIN)
+        h.stamp_send_echo = True
         try:
             key = h.controller.operation_key(SID, GEN, 'selected')
             finished_key = h.controller.operation_key(SID, GEN, 'finished')

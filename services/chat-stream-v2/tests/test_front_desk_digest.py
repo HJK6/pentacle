@@ -597,16 +597,31 @@ def test_other_assistant_keeps_original_ingress_behavior():
 
 
 def test_operator_send_stays_alone_and_peer_send_is_held(tmp_path):
+    from ingest import append_ingested_event
     from notification_answer_fixture import fixture
+    from v2_runtime import iso_now
+
     async def run():
         async with fixture(tmp_path,host='fixture-host') as (_notify,_queue,comms,provider,sessions,store):
             target='fixture-host:v2-test'
+            async def discard(_frame):
+                pass
+
+            async def user(text):
+                await append_ingested_event(store, discard, {
+                    "kind": "USER", "stream_id": target, "provider": "codex", "text": text,
+                    "timestamp": iso_now(), "raw": {"record_id": f"front-desk-{len(provider.pastes)}"},
+                }, recent_limit=500)
+
+            provider.user = user
             composite=_desk(store,target,sessions.get(target)['session_generation'])
             comms.front_desk_digest=composite.front_desk_digest
             first=await comms.send({'stream_id':target,'text':'START: peer','request_id':'peer-send'})
             assert first['delivery']=='persisted' and provider.pastes==[]
+            await user('START: peer')
             again=await comms.send({'stream_id':target,'text':'START: peer','request_id':'peer-send'})
             assert again['delivery']=='persisted' and len(await composite.front_desk_digest._rows(target))==1
+            assert not (await store.get_send_receipt(target, 'peer-send'))["submission_confirmed"]
             result=await comms.send({'stream_id':target,'text':'operator command','request_id':'operator-send',
                 '_auth_context':{'operator_authenticated':True}})
             assert result['delivery']=='landed' and provider.pastes==['operator command']
@@ -626,10 +641,15 @@ def test_held_sends_preserve_rotated_request_dedupe_and_correlated_receipts(tmp_
             retry=await comms.send({**common,'request_id':'r2'})
             assert len(await composite.front_desk_digest._rows(target))==1
             assert retry['coalesced'] is True and retry['delivery']=='persisted'
+            delivery_ids = []
             for request in ['r1','r2']:
                 rows=await store.submit(lambda conn, request=request: [dict(r) for r in conn.execute(
-                    'SELECT * FROM v2_send_receipts WHERE request_id=?',(request,))])
+                    'SELECT * FROM v2_send_receipts WHERE request_id=? ORDER BY rowid',(request,))])
                 assert rows and rows[-1]['delivery']=='persisted'
+                delivery_ids.append(json.loads(rows[-1]['meta_json'])['_front_desk_delivery']['id'])
+                public = await store.get_send_receipt(target, request)
+                assert '_front_desk_delivery' not in (public.get('meta') or {})
+            assert delivery_ids[0] == delivery_ids[1]
             assert provider.pastes==[]
             # The existing 60-second identity window still admits a new send.
             await store.submit(lambda conn: (conn.execute('UPDATE v2_send_receipts SET created_at=?',

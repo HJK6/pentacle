@@ -18,6 +18,7 @@ from comms import Comms
 import ingest as ingest_module
 from ingest import Ingest, IngestConfig, _StreamIngest, append_ingested_event
 from queue_map import QueueMap
+from test_send_idempotency_dedupe import _append_legacy_mirror
 from test_send_semantics import HOST, NAME, FakeTmux, _new_comms
 import tmux_transport
 
@@ -610,10 +611,12 @@ def _counted_world(tmp_path):
     """The round-trip journey (`test_send_round_trips`) on a local Claude seat
     read by an ingest. The seat's user record lands from another task during
     the paste, as ingest appends it, so only the send's own submits count."""
-    from claude_jsonl_norm import strip_peer_delivery_envelope
+    from claude_jsonl_norm import normalize_claude_jsonl_record
     from test_send_round_trips import world
 
     async def build():
+        from v2_runtime import iso_now
+
         tmux = SilentTmux()
         store, server, worker = await world(tmp_path, tmux)
         comms = server.comms
@@ -624,10 +627,17 @@ def _counted_world(tmp_path):
         async def paste_and_record(name, text, *, on_enter=None):
             await paste(name, text, on_enter=on_enter)
             stream_id = worker["stream_id"]
-            event = {"kind": "USER", "stream_id": stream_id, "provider": "claude", "uuid": "echo-" + name,
-                     "text": strip_peer_delivery_envelope(text), "timestamp": "2026-11-30T02:00:00Z"}
-            await asyncio.ensure_future(store.append_session_event(stream_id, event, identity="echo-" + name,
-                                                                   limit=500))
+            host, session_name = stream_id.split(":", 1)
+            (event,) = normalize_claude_jsonl_record(
+                {"type": "user", "uuid": "echo-" + name, "timestamp": iso_now(), "message": {"content": text}},
+                host=host, session_name=session_name,
+            )
+
+            async def record():
+                corrected = await store.stamp_event_with_send_receipt(event)
+                await store.append_session_event(stream_id, corrected, identity="echo-" + name, limit=500)
+
+            await asyncio.ensure_future(record())
         tmux.paste = paste_and_record
         return tmux, store, server, worker
     return build
@@ -1207,18 +1217,19 @@ def test_codex_send_with_readable_input_and_a_residual_pass(tmp_path, busy_pass)
                 original = await comms.send(message)
                 replied_at = time.monotonic()
                 mirror_claimed, finish_mirror = asyncio.Event(), asyncio.Event()
-                append = comms._append_send_receipt
+                reply = comms._coalesced_send_result
 
                 async def delayed_mirror(plan, **kw):
                     if kw["request_id"] == "send-early-replay":
                         mirror_claimed.set()
                         await finish_mirror.wait()
-                    return await append(plan, **kw)
+                        await _append_legacy_mirror(comms, plan, **kw)
+                    return await reply(plan, **kw)
 
                 if busy_pass:
                     first_mirror = await comms.send({**message, "request_id": "send-first-mirror"})
                     assert first_mirror["coalesced"] and not first_mirror["submission_confirmed"]
-                    comms._append_send_receipt = delayed_mirror
+                    comms._coalesced_send_result = delayed_mirror
                     early = asyncio.create_task(comms.send({**message, "request_id": "send-early-replay"}))
                     await mirror_claimed.wait()
                 release.set()
@@ -1261,7 +1272,7 @@ async def test_cancelled_body_cannot_borrow_replacement_proof(tmp_path):
     original = _send(comms, "send-reused", "cancelled first body", optimistic_id="first",
                      _auth_context={"operator_authenticated": True})
     mirror = {**original, "request_id": "send-old-mirror"}
-    materialize, append = comms._materialize_send_plan, comms._append_send_receipt
+    materialize, reply = comms._materialize_send_plan, comms._coalesced_send_result
 
     async def park_original(plan):
         if plan.message["message"] == original["message"]:
@@ -1273,10 +1284,11 @@ async def test_cancelled_body_cannot_borrow_replacement_proof(tmp_path):
         if kwargs["request_id"] == mirror["request_id"]:
             mirroring.set()
             await release.wait()
-        return await append(plan, **kwargs)
+            await _append_legacy_mirror(comms, plan, **kwargs)
+        return await reply(plan, **kwargs)
 
     comms._materialize_send_plan = park_original
-    comms._append_send_receipt = park_mirror
+    comms._coalesced_send_result = park_mirror
     tasks = []
     try:
         async with asyncio.timeout(5):

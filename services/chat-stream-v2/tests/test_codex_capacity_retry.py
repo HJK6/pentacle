@@ -61,7 +61,7 @@ class Tmux:
         self.pastes.append(text)
         if self.fail:
             raise RuntimeError('synthetic crash after possible input')
-        await self.harness.message('user', text)
+        await self.harness.message('user', text, send_echo=self.harness.stamp_send_echo)
 
 
 class Hosts:
@@ -89,6 +89,7 @@ class Harness:
         self.controller = CapacityRetry(self.store, self.sessions, self.comms, self.hosts,
                                         clock=lambda: self.now, probe=self.native_proof)
         self.native_valid = True
+        self.stamp_send_echo = False
         self.index = 0
 
     async def native_proof(self, row, state):
@@ -105,11 +106,11 @@ class Harness:
         self.sessions.apply_live(SID, working=False, online=True, pane_status='pane_alive',
             capture_generation=row['session_generation'], capture_liveness='idle')
 
-    async def append(self, event):
+    async def append(self, event, *, identity=None):
         lifecycle = await self.store.fetch_open_session_lifecycle(SID, pane_pid='8123')
         with patch('store.time.time', lambda: self.now):
             return await self.store.append_session_events_lifecycle_cas([
-                {'stream_id': SID, 'event': event, 'identity': _identity_key(event), 'lifecycle': lifecycle}
+                {'stream_id': SID, 'event': event, 'identity': identity or _identity_key(event), 'lifecycle': lifecycle}
             ], limit=500)
 
     async def error(self, turn, code='server_overloaded'):
@@ -118,12 +119,15 @@ class Harness:
         await self.append(event)
         return event
 
-    async def message(self, role, text):
+    async def message(self, role, text, *, send_echo=False):
         self.index += 1
         event = normalized({'type': 'message', 'id': f'message-{self.index}', 'role': role,
                             'content': [{'type': 'input_text' if role == 'user' else 'output_text', 'text': text}]},
-                           self.now, record_type='response_item')
-        await self.append(event)
+                           time.time() if send_echo else self.now, record_type='response_item')
+        identity = _identity_key(event)
+        if send_echo:
+            event = await self.store.stamp_event_with_send_receipt(event)
+        await self.append(event, identity=identity)
         return event
 
     async def state(self):
