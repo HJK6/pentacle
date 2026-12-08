@@ -418,7 +418,7 @@ class OutboundNoticeQueue:
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
-            if kind in {"work_item_tracking", "operator_close_children"}:
+            if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription"}:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
                 message["_notification_answer_generation"] = metadata["root_generation"]
@@ -489,6 +489,13 @@ class OutboundNoticeQueue:
         except Exception as exc:  # noqa: BLE001 - durable failure state below
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
+            if kind == "spec_completion_subscription" and code in {"subscription_binding_changed", "unknown_session"}:
+                await self.store.fail_outbound_notice(
+                    str(row["notice_id"]), owner=self.owner, error=code,
+                    next_attempt_at=time.time() + NOTICE_INTERVAL_S,
+                    next_action="recheck current front desk", count_attempt=False,
+                )
+                return "retry"
             if code=="pool_notice_deferred":
                 await self.store.fail_outbound_notice(str(row['notice_id']),owner=self.owner,error=code,
                     next_attempt_at=time.time()+NOTICE_INTERVAL_S,next_action='wait for fresh autonomous evidence',count_attempt=False)

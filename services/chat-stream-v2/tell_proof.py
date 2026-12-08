@@ -696,11 +696,13 @@ def retained_proof(conn, payload, *, deliveries=None):
     birth = delivery.get("proof_session_created_at")
     watermark = delivery.get("proof_watermark")
     text = delivery.get("text")
+    subscription = bool(delivery.get("subscription_notice_id"))
     if (delivery.get("front_desk_no_input") or not isinstance(target, str)
             or ":" not in target or not generation or not birth
             or type(watermark) is not int or watermark < 0
             or delivery.get("proof_watermark_state") != "reachable"
             or not isinstance(text, str) or not text
+            or (subscription and delivery.get("notification_answer_generation") != generation)
             or delivery.get("request_payload_hash") != payload.get("payload_digest")):
         return None
     host, name = target.split(":", 1)
@@ -709,7 +711,11 @@ def retained_proof(conn, payload, *, deliveries=None):
         "ON g.host=s.host AND g.session_name=s.session_name "
         "WHERE s.host=? AND s.session_name=?", (host, name)).fetchone()
     if current is None or (current["created_at"], current["generation"]) != (birth, generation):
-        return None
+        # Only this receipt pins the birth in the same transaction that checks
+        # both the queued recipient and the current primary generation.
+        if not (subscription and current is not None
+                and current["created_at"] != birth and current["generation"] != generation):
+            return None
     matches = []
     # Per-CALL input digests: each distinct representation of `text` is hashed at
     # most once, and only if a comparison below actually needs it.
@@ -743,6 +749,15 @@ def retained_proof(conn, payload, *, deliveries=None):
     for tail in tails:
         try:
             event = tail.event()
+            if subscription:
+                raw = event.get("raw") or {}
+                if (event.get("kind") != "USER" or raw.get("is_sidechain")
+                        or raw.get("subtype") == "synthetic-user"):
+                    continue
+                if raw.get("subtype") == "queued-command" and (
+                        event.get("provider") != "claude" or raw.get("source") != "structured"
+                        or raw.get("transport") != "claude-jsonl"):
+                    continue
             candidate_wire = delivery_wire(event)
             if (delivery.get("proof_event_id") is None and event.get("kind") in {"USER", "TELL"}
                     and isinstance(candidate_wire, str) and candidate_wire != text and text in candidate_wire

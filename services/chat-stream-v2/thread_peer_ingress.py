@@ -9,6 +9,7 @@ from claude_jsonl_norm import strip_peer_delivery_envelope
 from retention import RetentionError
 from store_work_index import effective_membership_ids_conn
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
+from tell_proof import trigger_wire
 import thread_tags as tags
 
 TELL_TABLE = "v2_tell_deliveries"
@@ -125,7 +126,7 @@ def tell_status(row, start):
             or _instant(source.get("delivered_at")))
     if time is None or time < start.second:
         return None, False
-    body = strip_peer_delivery_envelope(source.get("text") or "")
+    body = strip_peer_delivery_envelope(trigger_wire(source) or "")
     label = TELL_LABEL.match(body)
     return _message("tell", native, target, time, body, label[1].lower() if label else "none",
                     source, sender=sender, trusted=trusted,

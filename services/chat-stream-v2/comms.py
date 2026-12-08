@@ -993,11 +993,7 @@ class Comms:
     async def reconcile_notification_answer(
         self, tell_id: str, target: str, generation: str,
     ) -> dict[str, Any] | None:
-        """Read original-generation USER evidence; caller holds lifecycle lock.
-
-        Queue dispatch and Notify's late recovery both keep that ownership
-        through lookup and promotion. This method cannot input.
-        """
+        """Reconcile evidence without input; ordinary answers use the caller's lifecycle lock."""
         prior = await self.store.get_tell_delivery(tell_id)
         if prior is None:
             return None
@@ -1007,6 +1003,9 @@ class Comms:
             raise self._conflict(tell_id)
         if prior.get("reply", {}).get("delivery_status") == "delivered":
             return prior
+        if delivery.get("subscription_notice_id"):
+            return await self.store.promote_tell_delivery(
+                tell_id, str(prior["payload_digest"]), reconcile=True) or prior
         host, name = self.sessions.split(target)
         current = await self.store.fetch_session(host, name)
         if current is None or current.get("session_generation") != generation:
@@ -1076,8 +1075,9 @@ class Comms:
                 tell_id, str(route["final_target"]), str(msg["_notification_answer_generation"]))
             if answer is not None and (not refusal_phase or answer["reply"].get("submission_confirmed")):
                 return answer["reply"]
-        durable_notice = (msg.get("_durable_notice_proof") is True
-                          or msg.get("_advisor_rule_dispatch") is not None or attachment is not None)
+        native_notice = (msg.get("_durable_notice_proof") is True
+                         or msg.get("_advisor_rule_dispatch") is not None)
+        durable_notice = native_notice or attachment is not None
         delivery_status = "delivered"
         reason = None
         if refusal_phase:
@@ -1130,7 +1130,7 @@ class Comms:
             "original_to_stream_id": str(route["original_target"]),
             "route_hops": list(route.get("hops") or []),
             **self._logical_receipt(msg.get("_logical_front_desk")),
-            "outbound_notice": bool(durable_notice or msg.get("_outbound_notice_kind")),
+            "outbound_notice": bool(native_notice or msg.get("_outbound_notice_kind")),
             "text": wire,
             **({"front_desk_delivery": fact} if fact is not None else {}),
             **({"front_desk_attachment": attachment} if attachment is not None else {}),
@@ -1728,6 +1728,9 @@ class Comms:
                     "submission_attempts": 0, "delivered_at": None,
                     "request_payload_hash": payload_digest(target, body),
                     **watermark_fields(watermark)}
+        if msg.get("_outbound_notice_kind") == "spec_completion_subscription":
+            delivery.update(subscription_notice_id=msg["_outbound_notice_id"], outbound_notice=True,
+                            proof_generation=msg["_notification_answer_generation"])
         if attachment := msg.get("_front_desk_attachment"):
             current = self.sessions.get(target) or {}
             delivery.update(front_desk_attachment=attachment,

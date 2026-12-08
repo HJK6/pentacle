@@ -6595,16 +6595,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             conn.commit()
             return row_id
 
-        def prepare_tracking(conn):
-            from work_item_tracking import check_input
+        delivery = envelope.get("delivery")
+        subscription = isinstance(delivery, dict) and "subscription_notice_id" in delivery
+
+        def prepare_guarded(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                check_input(conn, tell_id, *tracking_target,
-                            external_config=getattr(self, "external_work_config", None),
-                            question_specs=self._tracking_question_specs, goal_questions=goal_questions)
+                if subscription:
+                    delivery = envelope["delivery"]
+                    delivery["proof_session_created_at"] = self._checked_subscription_birth(conn, tell_id, delivery)
+                else:
+                    from work_item_tracking import check_input
+                    check_input(conn, tell_id, *tracking_target,
+                                external_config=getattr(self, "external_work_config", None),
+                                question_specs=self._tracking_question_specs, goal_questions=goal_questions)
                 return _op(conn)
 
-        row_id = await self.submit(prepare_tracking if tracking_target is not None else _op)
+        row_id = await self.submit(prepare_guarded if tracking_target is not None or subscription else _op)
         return row_id
 
     async def promote_tell_delivery(
@@ -6658,6 +6665,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.commit()
                     return payload
                 if delivery.get("front_desk_no_input"):
+                    conn.rollback()
+                    return None
+                if delivery.get("subscription_notice_id") and (not reconcile or prepared_result is not None):
                     conn.rollback()
                     return None
                 if prepared_result is not None:
