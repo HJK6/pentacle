@@ -35,8 +35,10 @@ items use their timed digest. In `observe`, the daemon keeps timed delivery and
 records which pending items could have accompanied an immediate input. In
 `on`, eligible plain held items can accompany an authenticated immediate input
 to the bound desk in one provider submission. The original input comes first.
-New plain holds join the unattempted batch at its oldest deadline. If the desk
-stays quiet, that batch goes out as one deadline notice.
+When the merged batch exceeds the attachment limit, the next wake can take the
+oldest consecutive items that fit. Later items stay held with their original
+timestamps. If the desk stays quiet, the unattempted batch and the remaining
+held items go out together at the oldest deadline.
 Typed held notices use their existing path. Compact, provider-only input,
 fleet snapshots and held digests supply no attachment opportunities.
 

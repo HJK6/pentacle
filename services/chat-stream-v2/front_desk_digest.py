@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import time
+from bisect import bisect_right
 from datetime import UTC, datetime
 
 from commit_wake import CommitWake
@@ -271,8 +272,7 @@ class FrontDeskDigest:
             if (offer['generation'] != generation or offer['target'] != target
                     or offer['deadline'] <= now):
                 continue
-            body = offer['body']
-            block = f'\n\n[held front-desk context: {len(body.encode())} bytes]\n{body}'
+            block = self._context_block(offer['body'])
             if len((extra + block).encode()) > CONTEXT_BYTES:
                 break
             extra += block
@@ -368,6 +368,10 @@ class FrontDeskDigest:
         return build_message_envelope('lane_digest', notice_id=nid,
             lanes=[{'stream_id':r.get('source_stream_id'), 'text':r['body']} for r in rows],
             evaluated_at=rows[-1]['created_at'])
+
+    @staticmethod
+    def _context_block(body):
+        return f'\n\n[held front-desk context: {len(body.encode())} bytes]\n{body}'
 
     @staticmethod
     def _held(conn, target):
@@ -528,6 +532,17 @@ class FrontDeskDigest:
         # definite no-input outcome. Merge those drafts before any delivery.
         nid = reservations[0][0]['notice_id'] if reservations else 'd2:' + secrets.token_hex(32)
         body = self._block(rows, nid)
+        tail = []
+        if (self.mode == 'on' and not due and len(rows) > 1
+                and len(self._context_block(body).encode()) > CONTEXT_BYTES):
+            def prefix_bytes(count):
+                return len(self._context_block(self._block(rows[:count], nid)).encode())
+
+            # Leave a too-large oldest member in deadline custody. It still
+            # joins the tail if the timer wins before any attachment.
+            count = max(1, bisect_right(range(1, len(rows)), CONTEXT_BYTES, key=prefix_bytes))
+            rows, tail = rows[:count], rows[count:]
+            body = self._block(rows, nid)
         target, generation = binding
         ids = [row['notice_id'] for row in rows]
         metadata = {'root_generation': generation, 'front_desk_digest': True,
@@ -537,6 +552,8 @@ class FrontDeskDigest:
                     'logical_recipient': self.config().stream_id}
         if due:
             metadata['delivery_path'] = 'deadline'
+        if tail:
+            metadata['next_member_notice_id'] = tail[0]['notice_id']
         if reservations:
             metadata_json = json.dumps(metadata, sort_keys=True, separators=(',', ':'))
             payload_digest = _outbound_notice_digest('lane_digest', nid, target, nid, body, metadata_json, '', '')
@@ -556,6 +573,12 @@ class FrontDeskDigest:
                 "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.reserved_into_notice_id',?) "
                 "WHERE notice_id=?", [(nid, member) for member in ids],
             )
+            if tail:
+                conn.executemany(
+                    "UPDATE v2_outbound_notices SET metadata=json_remove(metadata,'$.reserved_into_notice_id') "
+                    "WHERE notice_id=? AND json_extract(metadata,'$.reserved_into_notice_id') IS NOT NULL",
+                    [(row['notice_id'],) for row in tail],
+                )
         return nid, self._offer(body, metadata, binding)
 
     def _settle_reservation(self, conn, row, meta, proof, attempt):
@@ -577,9 +600,15 @@ class FrontDeskDigest:
             deadlines.append(self._deadline(pending, deadline_s))
         deadline = min(deadlines, default=math.inf)
         due = bool(deadlines) and (not self.enabled() or now >= deadline)
-        changed = (due or len(reservations) > 1 or (pending and self.mode == 'on' and self.enabled())
-                   or any((row['recipient_stream_id'], meta['root_generation']) != binding
-                          for row, meta in reservations))
+        changed = due or len(reservations) > 1 or any(
+            (row['recipient_stream_id'], meta['root_generation']) != binding for row, meta in reservations)
+        if not changed and self.mode == 'on' and self.enabled():
+            draft, metadata = reservations[0] if reservations else (None, {})
+            # A previously excluded oldest member still blocks the later tail.
+            new_prefix = bool(pending and pending[0]['notice_id'] != metadata.get('next_member_notice_id'))
+            oversized_draft = (draft is not None and len(metadata['member_notice_ids']) > 1
+                                and len(self._context_block(draft['body']).encode()) > CONTEXT_BYTES)
+            changed = new_prefix or oversized_draft
         return changed, deadline, due
 
     async def tick(self, now=None):
