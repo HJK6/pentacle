@@ -907,6 +907,125 @@
     "not_applicable": null
   },
   {
+    "command": "gate run",
+    "argv": [
+      "gate",
+      "run",
+      "--spec",
+      "fixture",
+      "--commit",
+      "fixture",
+      "--expect-seconds",
+      "1",
+      "--",
+      "true"
+    ],
+    "handler": "agent_orch.gate_cli._run_command",
+    "network_entry": "_one_shot_rpc",
+    "not_applicable": null
+  },
+  {
+    "command": "gate status",
+    "argv": [
+      "gate",
+      "status"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "gate move",
+    "argv": [
+      "gate",
+      "move",
+      "fixture",
+      "--first"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "gate hold",
+    "argv": [
+      "gate",
+      "hold",
+      "fixture",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "gate resume",
+    "argv": [
+      "gate",
+      "resume",
+      "fixture"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "gate approve",
+    "argv": [
+      "gate",
+      "approve",
+      "fixture",
+      "--check",
+      "host_load",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "gate cancel",
+    "argv": [
+      "gate",
+      "cancel",
+      "fixture",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "gate quiet add",
+    "argv": [
+      "gate",
+      "quiet",
+      "add",
+      "--daily",
+      "01:00-02:00",
+      "--reason",
+      "fixture"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
+    "command": "gate quiet remove",
+    "argv": [
+      "gate",
+      "quiet",
+      "remove",
+      "fixture"
+    ],
+    "handler": "agent_orch.gate_cli._control_command",
+    "network_entry": "coordination_once",
+    "not_applicable": null
+  },
+  {
     "command": "oblige",
     "argv": [
       "oblige",
