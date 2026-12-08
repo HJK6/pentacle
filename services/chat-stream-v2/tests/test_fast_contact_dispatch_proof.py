@@ -27,7 +27,8 @@ def fixture_row():
     return row
 
 
-def test_proof_requires_current_fd_and_matching_operator_dispatch():
+def test_proof_requires_current_fd_and_matching_operator_dispatch(monkeypatch):
+    import named_contact
     async def run():
         row = fixture_row()
         async def find(dispatch):
@@ -40,6 +41,20 @@ def test_proof_requires_current_fd_and_matching_operator_dispatch():
         result = await server._on_contact_dispatch_proof(msg)
         assert result["text_sha256"] == hashlib.sha256(row["body"].encode()).hexdigest()
         assert "body" not in result and "actor_stream_id" not in result
+        phone = "+1" + "202555" + "0108"
+        lookup = []
+        def resolve(name):
+            lookup.append(name)
+            return "Test Person", phone
+        monkeypatch.setattr(named_contact, "resolve", resolve)
+        named = await server._on_contact_dispatch_proof(msg | {"resolve_name": "Test"})
+        assert named["recipient_binding"] == named_contact.binding(DISPATCH, "Test", "Test Person", phone)
+        assert phone not in json.dumps(named) and "Test Person" not in json.dumps(named)
+        with pytest.raises(VerbError):
+            await server._on_contact_dispatch_proof(msg | {"resolve_name": "Missing"})
+        with pytest.raises(VerbError):
+            await server._on_contact_dispatch_proof(msg | {"resolve_name": "Test", "_auth_context": {}})
+        assert lookup == ["Test"]
         for field, value in [("actor_stream_id", "desk:sms"), ("delivery_state", "uncertain"),
                              ("route_target_generation", "other"), ("route_json", '{"desk_dispatch":true}')]:
             old = row[field]; row[field] = value
