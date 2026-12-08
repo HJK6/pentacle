@@ -1944,7 +1944,7 @@ class SpawnCtl:
                 if runtime is None: raise AccountError("account_feature_off")
                 await runtime.authorize_choice(msg)
             except AccountError as exc:
-                raise VerbError(str(exc), str(exc), **exc.context) from None
+                raise VerbError(str(exc), exc.detail, **exc.context) from None
         # Objectives are required only for parented child spawns (roster projection);
         # a top-level/handoff spawn derives one, and the brief is read only then.
         supported, parent = msg.get("objective_supported"), msg.get("parent_stream_id")
@@ -2171,7 +2171,7 @@ class SpawnCtl:
                 await runtime.choose_launch(host=host, provider=resolved_provider,
                     model=resolved["model"], effort=resolved["effort"], message=account_msg)
             except AccountError as exc:
-                raise VerbError(str(exc), str(exc), **exc.context) from None
+                raise VerbError(str(exc), exc.detail, **exc.context) from None
         if not str(msg.get("command") or "").strip() and self._launch_machine(host, resolved_provider) is None:
             raise VerbError("spawn_launch_unavailable", "no target-host machine profile for scheduled spawn")
         qa = await qa_dispatch.admit(self.store, msg,
@@ -2501,6 +2501,8 @@ class SpawnCtl:
             if full_brief and not str(msg.get("command") or "").strip()
             else ""
         )
+        resume_generation = (resume_prior_row or {}).get("session_generation")
+        resume_source = (f"{host}:{name}", resume_generation) if resume_generation else None
         launch_msg = {
             **msg,
             "visibility": effective_visibility,
@@ -2509,6 +2511,7 @@ class SpawnCtl:
             **({"_resume_cwd": resume_cwd} if resume_cwd else {}),
             "_defer_launch_token_stage": True,
             **({"_account_resume_binding": resume_prior_row.get("account_binding")} if resume_prior_row else {}),
+            **({"_account_resume_source": resume_source} if resume_source else {}),
         }
         # Cap decisions do not relaunch or invalidate a known admitted receipt.
         # A pending intent with no account admission still runs current checks.
@@ -2530,6 +2533,8 @@ class SpawnCtl:
         finally:
             tmux_transport._ACTIVE_LAUNCH_TMUX.reset(launch_context)
         deferred_launch_plan = resolution.pop("_deferred_launch_plan", None)
+        if resume_source:
+            resolution["_account_resume_source"] = resume_source
         if launch_msg.get("_pool_spawn_override"):
             resolution["pool_override"]={**launch_msg["_pool_spawn_override"],
                                          "payload_hash":self._spawn_payload_hash(msg)}
@@ -3476,6 +3481,9 @@ class SpawnCtl:
     ) -> dict[str, Any]:
         if not await self.store.owns_spawn_intent(host, name, request_id, nonce):
             raise VerbError("spawn_fence_lost", "spawn no longer owns its creation intent")
+        # Keep the retained generation private while preserving it for a retry.
+        resolution = dict(resolution)
+        resume_source = resolution.pop("_account_resume_source", None)
         provider = str((resolution.get("resolved_launch_tuple") or {}).get("provider") or "")
         promptless_codex = provider == "codex" and not brief
         if provider == "codex":
@@ -3493,10 +3501,14 @@ class SpawnCtl:
                 override=resolution.get("pool_override")
                 if override and override["payload_hash"]!=self._spawn_payload_hash(msg):
                     raise AccountError("account_pool_override_stale")
+                admission_message = {
+                    **msg, **({"_pool_spawn_override": override} if override else {}),
+                    **({"_account_resume_source": resume_source} if resume_source else {}),
+                }
                 await account_runtime.admit_launch({**open_flds, "host":host, "stream_id":f"{host}:{name}"},
-                    message={**msg,"_pool_spawn_override":override} if override else msg)
+                    message=admission_message, new_effect=True)
             except AccountError as exc:
-                raise VerbError(str(exc),str(exc),**exc.context) from None
+                raise VerbError(str(exc), exc.detail, **exc.context) from None
         if provider == "codex" and not str(msg.get("command") or "").strip():
             machine = self._launch_machine(host, provider)
             if machine is not None:
@@ -3937,6 +3949,7 @@ class SpawnCtl:
         model = resolved["model"]
         effort = resolved["effort"]
         account_binding = None
+        selection_request = msg
         msg = await self._retain_handoff_account(msg)
         if provider == "cursor":
             if host != self.sessions.local_host:
@@ -3954,7 +3967,9 @@ class SpawnCtl:
                     effort=effort, message=msg)
             except AccountError as exc:
                 await self.hooks.on_spawn_refused(exc, msg, host, name, resolved.get("role", msg.get("role")))
-                raise VerbError(str(exc), str(exc), **exc.context) from None
+                raise VerbError(str(exc), exc.detail, **exc.context) from None
+            if override := msg.get("_pool_spawn_override"):
+                selection_request["_pool_spawn_override"] = override
         if account_binding is not None and handoff and not self._prompt_requested(msg):
             raise VerbError("account_handoff_checkpoint_required", "Prepare the conversation checkpoint before the requested handoff")
         role = resolved.get("role", msg.get("role"))
@@ -4149,7 +4164,7 @@ class SpawnCtl:
         alias = ((source or {}).get("account_binding") or {}).get("alias")
         if not alias:
             return msg
-        return {**msg, "account": alias}
+        return {**msg, "account": alias, "_account_carried": True}
 
     async def _record_protected_handoff(self, msg: dict[str, Any], host: str, name: str, key: str) -> None:
         """Bind a protected source's own handoff to its generation and token."""

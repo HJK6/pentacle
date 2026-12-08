@@ -168,7 +168,7 @@ class AssistantPolicy:
             yield
 
     def guard_close(self, row, close_kind):
-        if self.protects(row) and close_kind not in {"handed_off", "spawn_rollback"}:
+        if self.protects(row) and close_kind not in {"handed_off", "spawn_rollback", "account_control"}:
             raise self._error("close_protected", "assistant session is protected; use managed handoff for replacement")
 
     # -- fleet lifecycle authority -------------------------------------------

@@ -345,7 +345,7 @@ def lifecycle_watch_conn(conn, now):
         target_valid = not row["child"] or bool(child and child["session_generation"] == row["child_generation"]
                                                 and child["parent_stream_id"] == row["owner"])
         closed = bool(child and child["status"] == "closed")
-        if owner and target_valid and closed:
+        if owner and target_valid and closed and child.get("close_kind") != "account_control":
             data = json.loads(row["data"])
             if "end" in data["triggers"] and "end" not in data["consumed"]:
                 nid = _id("end", row["owner_generation"], row["child_generation"])

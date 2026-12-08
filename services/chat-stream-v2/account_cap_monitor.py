@@ -217,7 +217,18 @@ class CapMonitor:
                             notice(RECOVERED,f"Pool {label} healthy reading returned at {window['pct']} percent")
                             state['unavailable']=False
                         margin=a.policy.get('usage_cap_warning_margin',USAGE_CAP_WARNING_MARGIN)
-                        if number(margin) and margin>=0:
+                        if window["pct"] >= control["stop_pct"]:
+                            from account_notices import LIMIT, enqueue
+                            from account_pool_control import pool_key
+                            current = read(a, pool_key(pool["provider"], pool["pool_id"]))
+                            if current == control:
+                                enqueue(a.conn, LIMIT, (pool["provider"], pool["pool_id"], revision, window["reset_id"]),
+                                        runtime._primary_pair_conn(a.conn),
+                                        f"Pool {label} reached its usage limit of {control['stop_pct']} percent "
+                                        f"at {window['pct']} percent. The window resets at {window['reset_at']}.")
+                            state["warned"] = True
+                            pending.pop(WARNING, None)
+                        elif number(margin) and margin>=0:
                             if window['pct']<control['stop_pct']-margin:
                                 state['warned']=False
                                 pending.pop(WARNING,None)

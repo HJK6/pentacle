@@ -268,14 +268,13 @@ function createCcHandlers({
       return { catalog: accounts ? { ...catalog, account_status: accounts } : catalog };
     }));
     target.handle('chat-stream:spawn', (_event, request, legacyHostId) => spawnChat(request, legacyHostId));
-    target.handle('chat-stream:spawn-manual', (_event, request) => spawnChat(request, null, true));
-    async function spawnChat(request, legacyHostId, manual = false) {
+    async function spawnChat(request, legacyHostId) {
       const input = request && typeof request === 'object' ? request : { provider: request, host: legacyHostId };
       const spawnProfile = input.spawnProfile || input.spawn_profile;
       if (spawnProfile === 'desktop_manual' && (!input.model || !input.effort)) return resultError('A model and effort are required');
       return command(async () => {
         const response = await chatStreamClient.spawnSession(
-          { ...input, host: input.hostId || input.host || 'local', spawnProfile }, { manual });
+          { ...input, host: input.hostId || input.host || 'local', spawnProfile });
         if (response?.state === 'queued') return { ...response, streamId: response.stream_id };
         const session = response.session || response;
         return { ...response, session, streamId: response.stream_id || session?.stream_id,

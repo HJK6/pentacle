@@ -2636,6 +2636,8 @@ async def _exercise_standby_spawn(
             outcome = json.loads(ruling["outcome_json"])
             expected = "account_pool_cap_reached" if mode == "cap" else "account_pool_blocked"
             assert outcome["error"] == expected, outcome
+            assert outcome["error_code"] == expected
+            assert "Use an allowed account." in outcome["error_detail"]
             assert tmux.created == 0
             assert await accounts.run(lambda ledger: ledger.readback(now=NOW)) == pool_controls
             return

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+const { accountPoolLabel } = require('../renderer/spawn_catalog_loader');
 
 const app = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
@@ -66,18 +67,17 @@ function renderProfileForTest(selection, models, emissions, catalogOverride = nu
     'catalogTuple', 'catalogProviders', 'providerLabelForHero', 'saveSpawnPreference',
     'selectionForProvider', 'renderNewSessionModal',
     'newSessionSelection', 'newSessionCatalog', 'newSessionError', 'newSessionLocation',
-    'submissions', 'accountLabels',
+    'submissions', 'accountLabels', 'accountPoolLabel',
     `const CONFIG = { chatStream: { accountLabels } };
      let newSessionSubmitting = false; let newSessionSubmitToken = 0;
      const state = { slots: [null] };
      const window = { cc: {
        chatSpawnV2: async request => { submissions.push(request); return { ok: true }; },
-       chatSpawnManual: async request => { submissions.push({ ...request, manual: true }); return { ok: true }; },
      } };
      const waitForNewSessionSpawn = promise => promise; const NEW_SESSION_LONG_WAIT_MS = 100;
      const hideNewSessionModal = () => {};
      ${extractFunction('spawnAccountControl')}; ${extractFunction('renderSpawnProfileOptions')};
-     ${extractFunction('spawnAccountAccess')};
+     ${extractFunction('spawnAccountChoice')};
      ${extractFunction('newSession')};
      return { render: renderSpawnProfileOptions, selection: () => newSessionSelection, submit: () => newSession(),
        terminalOptions: () => spawnAccountControl(newSessionSelection.provider, newSessionLocation, undefined, 'terminal-account') };`,
@@ -108,6 +108,7 @@ function renderProfileForTest(selection, models, emissions, catalogOverride = nu
     'fixture-host',
     submissions,
     accountLabels,
+    accountPoolLabel,
   );
   const container = dom.window.document.getElementById('profile');
   controller.render(container);
@@ -142,7 +143,7 @@ function lateCatalogPicker(previousAccount) {
     const providerLabelForHero = value => value, waitForNewSessionSpawn = promise => promise;
     const renderNewSessionModal = () => renderSpawnProfileOptions(document.getElementById('profile'));
     ${['catalogForNewSession', 'catalogTuple', 'catalogProviders', 'selectionForProvider',
-      'spawnAccountControl', 'spawnAccountAccess', 'renderSpawnProfileOptions', 'loadSpawnCatalog', 'warmSpawnCatalog', 'newSession']
+      'spawnAccountControl', 'spawnAccountChoice', 'renderSpawnProfileOptions', 'loadSpawnCatalog', 'warmSpawnCatalog', 'newSession']
       .map(extractFunction).join('\n')}
     renderNewSessionModal();
     return { loadSpawnCatalog, warmSpawnCatalog, selection: () => newSessionSelection, submit: () => newSession() };
@@ -192,18 +193,19 @@ function labelledAccountCatalog(defaultAlias = 'primary', provider = 'codex') {
         cell('foreign', { host: 'other-host' }), cell('other-provider', { provider: provider === 'codex' ? 'claude' : 'codex' })] } };
 }
 
-test('legacy Chat requires selection of an operator-only default and terminal excludes it', async () => {
+test('legacy Chat labels ineligible accounts and sends a deliberate default choice over ordinary spawn', async () => {
   const catalog = labelledAccountCatalog('primary', 'claude');
   const primary = catalog.account_status.accounts.find(account => account.alias === 'primary');
   const spare = catalog.account_status.accounts.find(account => account.alias === 'spare');
-  primary.launch_access = 'operator_new_chat';
-  spare.launch_access = 'blocked';
+  primary.pool_ineligible = 'account_pool_blocked';
+  spare.pool_ineligible = 'account_pool_meter_unavailable';
   const model = catalog.profiles.desktop_manual.claude[0];
   const submissions = [];
   const ui = renderProfileForTest({ provider: 'claude', model, effort: 'high' },
     catalog.models.claude, [], catalog, [], submissions);
   const select = ui.container.querySelector('#spawn-account');
-  assert.deepEqual([...select.options].map(option => option.value), ['', 'primary']);
+  assert.deepEqual([...select.options].map(option => [option.value, option.textContent]),
+    [['', 'Choose an account'], ['primary', 'primary (Restricted)'], ['spare', 'spare (Usage reading unavailable)']]);
   assert.equal(select.value, '');
   await ui.submit();
   assert.deepEqual(submissions, []);
@@ -211,9 +213,8 @@ test('legacy Chat requires selection of an operator-only default and terminal ex
   select.dispatchEvent(new ui.dom.window.Event('change'));
   await ui.submit();
   assert.equal(submissions[0].account, 'primary');
-  assert.equal(submissions[0].manual, true);
   const form = new JSDOM(ui.terminalOptions());
-  assert.deepEqual([...form.window.document.querySelectorAll('option')].map(option => option.value), ['']);
+  assert.deepEqual([...form.window.document.querySelectorAll('option')].map(option => option.value), ['', 'primary', 'spare']);
 });
 
 for (const provider of ['codex', 'claude']) {
@@ -295,6 +296,7 @@ for (const selected of ['primary', 'spare']) {
       const getSourceInitial = value => value[0], hideNewSessionModal = () => {}, placementSlot = () => 0;
       const window = { cc: { newSession: async (...args) => { calls.push(args); return null; } } };
       ${extractFunction('spawnAccountControl')}
+      ${extractFunction('spawnAccountChoice')}
       ${extractFunction('renderNewSessionAgentOptions')}
       ${extractFunction('newTerminalSession')}
       renderNewSessionAgentOptions(document.getElementById('agents'));

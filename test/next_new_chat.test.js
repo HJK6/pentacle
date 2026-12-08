@@ -585,25 +585,27 @@ test('store list frames drive a queued form to ready without a new daemon client
   view.destroy();
 });
 
-test('New Chat omits blocked accounts and requires deliberate selection of a restricted default', async () => {
+test('New Chat labels ineligible accounts and sends a deliberate pick through ordinary spawn', async () => {
   const catalog = structuredClone(formOptions().catalog);
-  const account = (alias, launchAccess) => ({
+  const account = (alias, code) => ({
     host: 'host-a', provider: 'claude', alias, active: true, enabled: true, health: 'healthy',
-    launch_access: launchAccess,
+    pool_ineligible: code,
   });
   catalog.account_status = {
-    accounts: [account('restricted', 'operator_new_chat'), account('paused', 'blocked')],
+    accounts: [account('restricted', 'account_pool_blocked'), account('limited', 'account_pool_cap_reached')],
     defaults: [{ host: 'host-a', provider: 'claude', alias: 'restricted' }],
   };
   const requests = [];
   const form = createNewChatForm(formOptions({
     catalog,
-    spawn: async request => { requests.push(['ordinary', request]); return { ok: false }; },
-    spawnManual: async request => { requests.push(['manual', request]); return { ok: false }; },
+    spawn: async request => { requests.push(request); return { ok: false }; },
   }));
   assert.equal(form.select('provider', 'claude'), true);
   assert.equal(form.select('model', 'claude-default'), true);
-  assert.deepEqual(form.getChoices().accounts.map(option => option.id), ['restricted']);
+  assert.deepEqual(form.getChoices().accounts, [
+    { id: 'restricted', label: 'restricted (Restricted)' },
+    { id: 'limited', label: 'limited (Usage limit reached)' },
+  ]);
   assert.equal(form.getState().account, null);
   assert.equal(form.getState().canStart, false);
   await form.start();
@@ -611,6 +613,5 @@ test('New Chat omits blocked accounts and requires deliberate selection of a res
   form.select('account', 'restricted');
   await form.start();
   assert.equal(requests.length, 1);
-  assert.equal(requests[0][0], 'manual');
-  assert.equal(requests[0][1].account, 'restricted');
+  assert.equal(requests[0].account, 'restricted');
 });

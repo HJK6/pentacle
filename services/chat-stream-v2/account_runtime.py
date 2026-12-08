@@ -209,6 +209,7 @@ class AccountRuntime:
         self.AUTH_HEALTH_SELF_RECOVERY_COOLDOWN_SECONDS=AUTH_HEALTH_SELF_RECOVERY_COOLDOWN_SECONDS
         self._health_epoch=uuid.uuid4().hex; self._health_started=False
         self.pin_lock=asyncio.Lock()
+        self.close_seats_lock = asyncio.Lock()
         self.pin_inputs=_PinInputBarrier()
         self._home_inputs={}
         from account_cap_monitor import CapMonitor
@@ -229,7 +230,8 @@ class AccountRuntime:
         from store_specs import session_row_conn
         def read(a):
             row=session_row_conn(a.conn,host,name)
-            if row is not None: assert_input(a,row)
+            if row is not None and row.get("close_kind") != "account_control":
+                assert_input(a,row)
             return row
         return await self.run(read)
 
@@ -247,21 +249,12 @@ class AccountRuntime:
             yield
 
     def attach(self,server,spawnctl,comms):
+        from account_notices import close_effects
+
         self.server,self.spawnctl,self.comms=server,spawnctl,comms
         server.account_runtime=spawnctl.account_runtime=comms.account_runtime=self
         server.handlers["account"]=self.operation
-        server.handlers["spawn.manual"] = self.manual_spawn
-
-    async def manual_spawn(self, message):
-        if not _direct_operator(message.get("_auth_context") or {}):
-            raise VerbError("manual_spawn_operator_required", "New Chat requires a direct operator credential")
-        fields = {"type", "request_id", "idempotency_key", "schema", "host", "provider",
-                  "model", "effort", "spawn_profile", "catalog_version", "resolution_source",
-                  "account", "_auth_context"}
-        if (message.keys() - fields or message.get("schema") != "SpawnRequestV2"
-                or message.get("spawn_profile") != "desktop_manual" or "account" not in message):
-            raise VerbError("manual_spawn_invalid", "New Chat requires an explicit account and manual launch profile")
-        return await self.server._on_spawn({**message, "type": "spawn", "_operator_new_chat": True})
+        self.store.account_control_closed = close_effects
 
     async def run(self,function,*,settle_on_cancel=False):
         function=self._tracking_registrations(function)
@@ -431,39 +424,6 @@ class AccountRuntime:
     async def enrolled(self,host,provider=None):
         return await self.run(lambda a:_enrolled_conn(a.conn,host,provider))
 
-    def _launch_access(self, provider, alias, message):
-        mode = self.policy.get("launch_access", {}).get(provider, {}).get(alias)
-        if mode is None:
-            return None
-        if (mode == "operator_new_chat" and message.get("_operator_new_chat") is True
-                and message.get("account") == alias and _direct_operator(message.get("_auth_context") or {})):
-            return mode
-        raise AccountError("account_launch_restricted", provider=provider, account=alias)
-
-    def _picker_access(self, accounts, row, auth, now):
-        host, provider, alias = row["host"], row["provider"], row["alias"]
-        if alias not in self.policy.get("launch_access", {}).get(provider, {}):
-            return
-        row["launch_access"] = "blocked"
-        try:
-            access = self._launch_access(provider, alias, {
-                "_operator_new_chat": True, "account": alias, "_auth_context": auth,
-            })
-            if not row["active"] or not self.manages(host, provider):
-                return
-            if accounts.conn.execute("SELECT 1 FROM v2_spawn_admission_hold "
-                                     "WHERE host=? AND held_until>?", (host, now)).fetchone():
-                return
-            from provider_cli_pin import check, consumer_current
-            from account_pool_control import assert_eligible
-            binding = accounts._available(accounts._cell(host, provider, alias))
-            check(accounts, binding)
-            consumer_current(accounts, host, self.sessions.local_host, now)
-            assert_eligible(accounts, binding, now=now)
-        except AccountError:
-            return
-        row["launch_access"] = access
-
     async def choose_launch(self,*,host,provider,model,effort,message):
         await self.authorize_choice(message)
         if await self.enrolled(host,provider) and not self.manages(host,provider):
@@ -478,15 +438,8 @@ class AccountRuntime:
             if managed: raise AccountError("account_feature_off")
             return None
         if message.get("command"): raise AccountError("managed_command_forbidden")
-        def authorize(alias):
-            # A retained receipt can be read without starting a process. The
-            # final admission check below never exempts a new native effect.
-            if message.get("_account_admitted_replay") is not True:
-                self._launch_access(provider, alias, message)
-
         if message.get("resume_session_id") and message.get("_account_resume_binding"):
             from account_repin import resume_binding
-            authorize(Binding.from_public(message["_account_resume_binding"]).alias)
             binding=await self.run(lambda a:resume_binding(a,message["_account_resume_binding"]))
             if binding.host!=host or binding.provider!=provider or message.get("account",binding.alias)!=binding.alias:
                 raise AccountError("account_resume_cross_home_forbidden")
@@ -498,7 +451,7 @@ class AccountRuntime:
             raise AccountError("account_resume_cross_home_forbidden")
         # A refusal keeps its private snapshot; only the spawn route publishes.
         binding=await self.run(lambda accounts:accounts.select(
-            host=host,provider=provider,alias=message.get("account"),authorize=authorize))
+            host=host,provider=provider,alias=message.get("account")))
         from provider_cli_pin import check
         await self.run(lambda a:check(a,binding))
         await self._pool_launch(binding,message)
@@ -530,9 +483,7 @@ class AccountRuntime:
         return check
 
     async def _pool_launch(self,binding,message):
-        from account_pool_control import assert_eligible
         if message.get('_account_admitted_replay') is True: return
-        if await self._advisor_restore_launch(message): return
         override=None
         if pool_override_requested(message):
             if any(not isinstance(message.get(k),str) or not message[k].strip()
@@ -547,44 +498,91 @@ class AccountRuntime:
                         "actor":actor,"reason":message["pool_override_reason"],"authority_ref":message["pool_authority_ref"]}
             override=await self.run(make)
             message["_pool_spawn_override"]=override
-        await self.run(lambda a:assert_eligible(a,binding,now=self.clock(),override=override))
+        try:
+            await self.run(lambda accounts: self._pool_decision(accounts, binding, message, override))
+        except AccountError as exc:
+            await self.record_spawn_refusal(message, exc)
+            raise
 
-    async def _advisor_restore_launch(self,message):
-        return await self.store.submit(lambda conn:self._advisor_restore_launch_conn(conn,message))
+    async def record_spawn_refusal(self, message, error):
+        if str(error) in {"account_pool_blocked", "account_pool_cap_reached"}:
+            from account_notices import SPAWN_REFUSED, repeated
+            provider, pool = (error.context[key] for key in ("provider", "pool_id"))
+            source = (message.get("_auth_context") or {}).get("stream_id")
+            await repeated(self, SPAWN_REFUSED, message, (provider, pool, error.context["control_revision"]),
+                           f"{source} was refused three launches on {provider}/{pool}. "
+                           "Move the work to an allowed account.")
 
-    @staticmethod
-    def _advisor_restore_launch_conn(conn,message):
-        """Recheck the frozen restore at selection and final admission."""
-        from assistant_authority_restore import SERVICE_ACTOR
-        auth=message.get("_auth_context") or {}
-        key=message.get("idempotency_key")
-        if (auth.get("service_authenticated") is not True or auth.get("service_actor")!=SERVICE_ACTOR
-                or not isinstance(key,str) or not key.startswith("authority-restore:")):
-            return False
-        # The optional restore subsystem may not have initialized its tables.
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                            "AND name='v2_authority_restore_episode'").fetchone(): return False
-        row=conn.execute("SELECT payload,attempt_generation FROM v2_authority_restore_episode "
-                         "WHERE spawn_key=? AND state IN ('spawning','unresolved')",(key,)).fetchone()
-        if not row or row['attempt_generation']!=message.get('_session_generation'): return False
-        payload=json.loads(row['payload'])
-        # Spawn adds only these launch-staging fields before account selection.
-        actual={k:v for k,v in message.items() if k not in {
-            '_native_initial_prompt_path','_defer_launch_token_stage','objective_source'}}
-        if payload.get('visibility') is None:
-            actual.pop('visibility',None)
-            payload.pop('visibility',None)
-        return actual==payload
+    async def record_pool_input_refusal(self, message, error):
+        from account_notices import INPUT_REFUSED, repeated
+
+        stream, generation = error.target
+        await repeated(
+            self, INPUT_REFUSED, message, (stream, generation, error.context["control_revision"]),
+            f"A seat repeatedly tried to message {stream} but its account refused agent input. "
+            "Review whether the seat needs an exception.",
+        )
+
+    async def record_closed_input_refusal(self, message, stream, row):
+        from account_notices import CLOSED_INPUT, repeated
+
+        account = row.get("account_binding") or {}
+        await repeated(
+            self, CLOSED_INPUT, message, (stream, row["session_generation"]),
+            f"A seat repeatedly tried to message {stream}, which was closed by account control "
+            f"on {account.get('provider')}/{account.get('alias')}. Reason: {row.get('close_reason')}.",
+        )
+
+    def _notify_restricted_exempts(self, conn, provider, pool, control):
+        if not control["blocked"]:
+            return
+        from account_notices import exempt
+        from store_assistant_binding import _seat_conn
+        primary = self._primary_pair_conn(conn)
+        for pair in self._cap_exemptions_conn(conn):
+            row = _seat_conn(conn, pair[0])
+            binding = json.loads(row["account_binding"]) if row and row.get("account_binding") else {}
+            if (binding.get("provider"), binding.get("pool_id")) == (provider, pool):
+                exempt(conn, primary, pair, provider, pool, control["revision"])
+
+    def _pool_decision(self, accounts, binding, message, override):
+        from account_continuity import exempt_source
+        from account_pool_control import assert_override_current, eligibility
+
+        result = eligibility(accounts, binding.provider, binding.pool_id, now=self.clock())
+        auth = message.get("_auth_context") or {}
+        if override:
+            self._control_authorizer(auth)(accounts.conn)
+            assert_override_current(binding, result, override)
+        if result["eligible"]:
+            return result, None
+        if override:
+            return result, "override"
+        explicit = message.get("account") == binding.alias and not message.get("_account_carried")
+        if _direct_operator(auth) and (explicit or message.get("_account_resume_source")):
+            return result, "operator"
+        if exempt_source(self, accounts.conn, binding, message):
+            return result, "continuity"
+        error = AccountError(result["code"], **{key: value for key, value in result.items()
+                                               if key not in {"code", "eligible"}})
+        cause = {
+            "account_pool_blocked": "The account is restricted.",
+            "account_pool_cap_reached": "The account has reached its usage limit.",
+            "account_pool_meter_unavailable": "The account has no usable usage reading.",
+        }
+        error.detail = f"{cause[result['code']]} Use an allowed account."
+        raise error
 
     async def bind_launch(self,row):
         if row.get("account_binding"): await self.run(lambda accounts:accounts.bind_session(row))
 
-    async def admit_launch(self,row,*,message=None):
+    async def admit_launch(self, row, *, message=None, new_effect=False):
         """Read-only host verification, then one serialized durable launch decision."""
         if not row.get("account_binding"): return
+        from account_pool_control import write_admitted_seat_override
         from provider_cli_pin import check, digest, canonical,consumer_current
+        message = message or {}
         binding=Binding.from_public(row["account_binding"])
-        self._launch_access(binding.provider, binding.alias, message or {})
         pin=await self.run(lambda a:check(a,binding))
         proof=None
         if pin is not None:
@@ -595,8 +593,6 @@ class AccountRuntime:
             def commit(a):
                 from account_store import transaction
                 with transaction(a.conn):
-                    from account_pool_control import assert_eligible
-                    access = self._launch_access(binding.provider, binding.alias, message or {})
                     current=check(a,binding)
                     hold=a.conn.execute("SELECT held_until FROM v2_spawn_admission_hold WHERE host=?",(binding.host,)).fetchone()
                     if hold and hold[0]>self.clock():
@@ -620,30 +616,47 @@ class AccountRuntime:
                             raise AccountError("account_default_stale")
                     admission_key="provider_cli.admission:"+row["stream_id"]+":"+row["session_generation"]
                     admitted=a.conn.execute("SELECT v FROM kv WHERE k=?",(admission_key,)).fetchone()
-                    override=(message or {}).get("_pool_spawn_override")
-                    if not admitted:
-                        if override: self._control_authorizer((message or {}).get("_auth_context") or {})(a.conn)
-                        if not self._advisor_restore_launch_conn(a.conn,message or {}):
-                            assert_eligible(a,binding,now=self.clock(),override=override)
+                    override=message.get("_pool_spawn_override")
+                    if new_effect or not admitted:
+                        eligibility, decision = self._pool_decision(a, binding, message, override)
+                        if decision in {"operator", "override"}:
+                            auth = message.get("_auth_context") or {}
+                            actor = override["actor"] if override else {"principal": auth["operator_principal"]}
+                            write_admitted_seat_override(a, row, actor=actor,
+                                reason=override["reason"] if override else "operator pass",
+                                authority_ref=override["authority_ref"] if override else admission_key,
+                                now=self.clock())
+                        if decision == "continuity" and eligibility["code"] == "account_pool_blocked":
+                            from account_continuity import primary_binding
+                            from account_notices import exempt
+                            recipient = self._primary_pair_conn(a.conn)
+                            seat = row["stream_id"], row["session_generation"]
+                            pending_recipient = not recipient and primary_binding(self, a.conn).get("stream_id") == seat[0]
+                            if pending_recipient:
+                                recipient = seat
+                            exempt(a.conn, recipient, seat, binding.provider, binding.pool_id,
+                                   eligibility["control_revision"], pending_recipient=pending_recipient)
                     a._bind_session(row)
-                    key="provider_cli.admission:"+row["stream_id"]+":"+row["session_generation"]
                     data=({"revision":pin["revision"],"digest":digest(pin),"artifact":proof,
                            "binding_key":binding.key} if pin is not None else
                           {"mode":"pre_enforcement","mode_epoch":self._health_epoch,"binding_key":binding.key})
                     if override: data["pool_override"]=override
-                    prior=a.conn.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone()
-                    if prior and pin is None:
-                        historical=json.loads(prior[0])
+                    if admitted:
+                        historical = json.loads(admitted[0])
                         if historical.get("mode")=="pre_enforcement" and historical.get("binding_key")==binding.key:
-                            data=historical  # Recheck now; retain its original creator epoch.
-                    if access is not None:
-                        data["launch_origin"] = access
-                    if prior and json.loads(prior[0])!=data: raise AccountError("provider_cli_pin_stale")
-                    a.conn.execute("INSERT OR IGNORE INTO kv VALUES (?,?)",(key,canonical(data)))
+                            if pin is None:
+                                data["mode_epoch"] = historical.get("mode_epoch")
+                        if any(historical.get(key) != data.get(key) for key in {*data, "pool_override"}):
+                            raise AccountError("provider_cli_pin_stale")
+                    a.conn.execute("INSERT OR IGNORE INTO kv VALUES (?,?)",(admission_key,canonical(data)))
                     if proof is not None:
                         a.conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",("provider_cli.verified:"+binding.key,
                             canonical({"proof":proof,"verified_at":self.clock()})))
-            await self.run(commit,settle_on_cancel=True)
+            try:
+                await self.run(commit,settle_on_cancel=True)
+            except AccountError as exc:
+                await self.record_spawn_refusal(message, exc)
+                raise
 
     @staticmethod
     def key(binding):
@@ -802,11 +815,9 @@ class AccountRuntime:
         return await self.run(lambda a:self._cap_exemptions_conn(a.conn))
 
     def _primary_pair_conn(self, conn):
-        from store_assistant_binding import _binding_conn, _seat_conn
-        composite = self.server.assistant_composite if self.server else None
-        if not composite or not composite.enabled or not composite.env_config.direct_primary:
-            return None
-        value = _binding_conn(conn, composite._env_binding(), name=composite.env_config.name)
+        from account_continuity import primary_binding
+        from store_assistant_binding import _seat_conn
+        value = primary_binding(self, conn)
         row = _seat_conn(conn, value["stream_id"]) if value.get("stream_id") else None
         if row and row["status"] == "open" and row["session_generation"] == value["generation"]:
             return value["stream_id"], value["generation"]
@@ -843,9 +854,10 @@ class AccountRuntime:
 
     async def cap_input(self,row,message,*,claim=False):
         from account_pool_control import NOTICE_TOKEN
+        from account_notices import NOTICE_KINDS
         if not row: return
         stream=row.get("stream_id") or f"{row['host']}:{row['session_name']}"
-        if message.get("_pool_notice_token") is NOTICE_TOKEN:
+        if message.get("_pool_notice_token") is NOTICE_TOKEN and message.get("_pool_notice_kind") not in NOTICE_KINDS:
             notice={"kind":message['_pool_notice_kind'],"metadata":message['_pool_notice_metadata'],
                     "recipient_stream_id":stream,"tell_id":message.get("tell_id")}
             decision=await self.cap_monitor.guard(notice)
@@ -907,8 +919,12 @@ class AccountRuntime:
                 code={"account_pool_blocked":"pool_blocked","account_pool_cap_reached":"pool_at_cap",
                       "account_pool_meter_unavailable":"pool_usage_unknown"}[result.pop("code")]
                 result.pop("eligible")
-                raise AccountError(code,**result,submission_confirmed=False,delivery="not_landed",
-                    retryable=False,nonretryable=True,do_not_retry=True,queued_for_redelivery=False)
+                error = AccountError(code, **result, submission_confirmed=False, delivery="not_landed",
+                    retryable=False, nonretryable=True, do_not_retry=True, queued_for_redelivery=False)
+                error.detail = ("This chat accepts input from the operator, primary and advisor. "
+                                "Do not retry. Ask the primary for an exception if the work needs this chat.")
+                error.target = stream, generation
+                raise error
         if claim and current_reason=="direct_operator_order":
             from account_store import transaction
             with transaction(a.conn):
@@ -938,11 +954,11 @@ class AccountRuntime:
 
     async def operation(self,message):
         try: return await self._operation(message)
-        except AccountError as exc: raise VerbError(str(exc),str(exc),**exc.context) from None
+        except AccountError as exc: raise VerbError(str(exc), exc.detail, **exc.context) from None
 
     async def _operation(self,message):
         action=message.get("action","status"); auth=message.get("_auth_context") or {}
-        if action in {"pool-control-set","seat-override-set"}:
+        if action in {"pool-control-set","seat-override-set","close-seats"}:
             actor=await self._control_actor(auth)
         elif action in {"pin-set","pin-status"}:
             from provider_cli_pin import privileged
@@ -976,10 +992,16 @@ class AccountRuntime:
             allowed.update({"pool_id","expected_revision","blocked","stop_pct","window","authority_ref","supersedes_authority_ref"})
         if action=="seat-override-set":
             allowed.update({"stream","expected_generation","expected_revision","enabled","authority_ref"})
+        if action == "close-seats":
+            allowed.update({"pool_id", "keep", "dry_run"})
         if any(not str(k).startswith("_") and k not in allowed for k in message): raise AccountError("account_request_invalid")
+        if action == "close-seats":
+            from account_close import close_seats
+            return await close_seats(self, message, actor)
         if action in {"pool-control-set","seat-override-set"}:
             from account_pool_control import mutate
-            result=await self.run(lambda a:mutate(a,message,actor,now=self.clock(),authorize=self._control_authorizer(auth)),settle_on_cancel=True)
+            result=await self.run(lambda a:mutate(a,message,actor,now=self.clock(),authorize=self._control_authorizer(auth),
+                                                  on_pool_control=self._notify_restricted_exempts),settle_on_cancel=True)
             return {"type":"account.ok",**result}
         if action in {"pin-set","pin-status"}:
             from provider_cli_pin import privileged,set_pin,status
@@ -999,9 +1021,12 @@ class AccountRuntime:
             def inventory(accounts):
                 now = self.clock()
                 result = accounts.readback(now=now)
-                if self.policy.get("launch_access"):
-                    for row in result["accounts"]:
-                        self._picker_access(accounts, row, auth, now)
+                ineligible = {(pool["provider"], pool["pool_id"]): pool["eligibility"]["code"]
+                              for pool in result["quota_pools"] if not pool["eligibility"]["eligible"]}
+                for row in result["accounts"]:
+                    cause = ineligible.get((row["provider"], row["pool_id"]))
+                    if cause and row["active"]:
+                        row["pool_ineligible"] = cause
                 return result
             result=await self.run(inventory)
             def seats(a):

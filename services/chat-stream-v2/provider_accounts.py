@@ -27,6 +27,7 @@ class AccountError(ValueError):
 
     def __init__(self, code, **context):
         super().__init__(code)
+        self.detail = code
         safe = {"host", "provider", "account", "reason", "expected_version", "observed_version", "next_action", "pin_revision"}
         self.context = {k:v for k,v in context.items() if k in safe and type(v) in {str, int}}
         if code in {"pool_at_cap","pool_blocked","pool_usage_unknown","account_pool_blocked",
@@ -50,22 +51,9 @@ def _component(value: str) -> str:
 
 
 def validate_policy_scope(policy: dict) -> None:
-    """Validate private provider scope and launch restrictions."""
+    """Validate the complete managed host and provider scope."""
     if not isinstance(policy, dict) or type(policy.get("enabled")) is not bool:
         raise AccountError("account_policy_invalid")
-    restrictions = policy.get("launch_access", {})
-    if not isinstance(restrictions, dict):
-        raise AccountError("account_policy_invalid")
-    for provider, accounts in restrictions.items():
-        if provider not in {"claude", "codex"} or not isinstance(accounts, dict):
-            raise AccountError("account_policy_invalid")
-        for alias, mode in accounts.items():
-            try:
-                _component(alias)
-            except AccountError:
-                raise AccountError("account_policy_invalid") from None
-            if mode != "blocked" and not (provider == "claude" and mode == "operator_new_chat"):
-                raise AccountError("account_policy_invalid")
     hosts = policy.get("managed_hosts")
     if "managed_hosts" in policy:
         if not isinstance(hosts, list): raise AccountError("account_policy_invalid")

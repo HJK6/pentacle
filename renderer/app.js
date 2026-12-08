@@ -25,7 +25,7 @@ const { resolveAssistantDirectTarget } = require('./assistant_direct_entry');
 const { createClosedChatSlots } = require('./closed_chat_slots');
 const { applyVersionedConnectionState } = require('./chat_stream_connection_state');
 const { resolveMicUrl } = require('../main/mic-url');
-const { createSpawnCatalogLoader } = require('./spawn_catalog_loader');
+const { accountPoolLabel, createSpawnCatalogLoader } = require('./spawn_catalog_loader');
 const householdSelectors = require('./household/selectors');
 const { householdStore } = require('./household/store');
 householdStore.configure({
@@ -7052,6 +7052,10 @@ function renderNewSessionLocationOptions(container) {
 
   container.querySelectorAll('[data-loc]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (newSessionLocation !== btn.dataset.loc && newSessionSelection) {
+        const { account, ...profile } = newSessionSelection;
+        newSessionSelection = profile;
+      }
       newSessionLocation = btn.dataset.loc;
       newSessionStep = newSessionTerminalMode ? 'agent' : 'profile';
       renderNewSessionModal();
@@ -7090,17 +7094,18 @@ function spawnAccountControl(provider, host, selected, id = 'spawn-account') {
   if (!['codex', 'claude'].includes(provider)) return '';
   const status = newSessionCatalog?.account_status;
   const active = (status?.accounts || []).filter(row => row.host === host && row.provider === provider && row.active);
-  const aliases = active.filter(row => row.enabled && row.health === 'healthy'
-    && (!row.launch_access || (id === 'spawn-account' && row.launch_access === 'operator_new_chat')));
+  const aliases = active.filter(row => row.enabled && row.health === 'healthy');
   const defaultAlias = (status?.defaults || []).find(row => row.host === host && row.provider === provider)?.alias;
-  const restrictedDefault = active.find(row => row.alias === defaultAlias)?.launch_access;
+  const restrictedDefault = active.find(row => row.alias === defaultAlias)?.pool_ineligible;
+  const needsChoice = restrictedDefault || (!defaultAlias && aliases.some(row => row.pool_ineligible));
   const value = selected ?? (restrictedDefault ? '' : defaultAlias ?? '');
   const labels = typeof CONFIG === 'undefined' ? {} : (CONFIG.chatStream?.accountLabels?.[provider] || {});
   return `<div class="spawn-profile-row"><label for="${esc(id)}">Account</label><select id="${esc(id)}" class="spawn-profile-control" aria-label="Account" data-account-selection="${esc(value)}"${aliases.length ? '' : ' disabled'}>
-    ${restrictedDefault ? '<option value="" disabled>Choose an account</option>' : ''}
+    ${needsChoice ? '<option value="" disabled>Choose an account</option>' : ''}
     ${aliases.map(row => {
-      const label = typeof labels[row.alias] === 'string' && labels[row.alias].trim()
+      const name = typeof labels[row.alias] === 'string' && labels[row.alias].trim()
         ? labels[row.alias].trim().split('@')[0] : row.alias;
+      const label = row.pool_ineligible ? `${name} (${accountPoolLabel(row.pool_ineligible)})` : name;
       return `<option value="${esc(row.alias)}"${row.alias === value ? ' selected' : ''}>${esc(label)}</option>`;
     }).join('')}</select></div>`;
 }
@@ -7211,13 +7216,13 @@ function newSessionModalIsOpen() {
   return document.getElementById('new-session-overlay')?.style.display !== 'none';
 }
 
-function spawnAccountAccess(provider, host, account) {
+function spawnAccountChoice(provider, host, account) {
   const status = newSessionCatalog?.account_status;
   const defaultAlias = status?.defaults?.find(row => row.host === host && row.provider === provider)?.alias;
   const alias = account ?? defaultAlias;
-  const access = status?.accounts?.find(row => row.active && row.host === host
-    && row.provider === provider && row.alias === alias)?.launch_access;
-  return { defaultAlias, access, needsSelection: !!access && (!account || access !== 'operator_new_chat') };
+  const ineligible = status?.accounts?.find(row => row.active && row.host === host
+    && row.provider === provider && row.alias === alias)?.pool_ineligible;
+  return { defaultAlias, ineligible, needsSelection: !!ineligible && !account };
 }
 
 // On the disconnect→connect edge the WS rejected every in-flight command
@@ -7250,7 +7255,7 @@ function renderNewSessionModal() {
     if (spawn) {
       spawn.style.display = '';
       spawn.disabled = !newSessionSelection || newSessionSubmitting
-        || spawnAccountAccess(newSessionSelection.provider, newSessionLocation, newSessionSelection.account).needsSelection;
+        || spawnAccountChoice(newSessionSelection.provider, newSessionLocation, newSessionSelection.account).needsSelection;
       spawn.textContent = newSessionSubmitting ? 'Spawning…' : 'Spawn';
       spawn.classList.toggle('is-spawning', newSessionSubmitting);
     }
@@ -7310,13 +7315,12 @@ async function newSession(options = {}, locationOverride = null) {
     : (newSessionSelection || selectionForProvider(input.provider || spawnPreferences().defaultProvider || 'codex'));
   const selection = selected && { ...selected, ...(input.account !== undefined ? { account: input.account } : {}) };
   if (!selection) return null;
-  const { defaultAlias, access, needsSelection } = spawnAccountAccess(selection.provider, location, selection.account);
+  const { defaultAlias, ineligible, needsSelection } = spawnAccountChoice(selection.provider, location, selection.account);
   if (needsSelection) {
     updateNewSessionStatus('Choose an available account.', true);
     return null;
   }
-  const account = selection.account === defaultAlias && !access ? undefined : selection.account;
-  const start = access === 'operator_new_chat' ? window.cc.chatSpawnManual : window.cc.chatSpawnV2;
+  const account = selection.account === defaultAlias && !ineligible ? undefined : selection.account;
   const profileDefault = newSessionCatalog.profiles?.desktop_manual?.[selection.provider] || [];
   const myToken = ++newSessionSubmitToken;
   newSessionSubmitting = true;
@@ -7331,7 +7335,7 @@ async function newSession(options = {}, locationOverride = null) {
   let result;
   try {
     result = await waitForNewSessionSpawn(
-      start({
+      window.cc.chatSpawnV2({
         hostId: location,
         provider: selection.provider,
         model: selection.model,
@@ -7422,10 +7426,15 @@ async function newSession(options = {}, locationOverride = null) {
 
 async function newTerminalSession(agent = 'codex', locationOverride = null, account) {
   const location = locationOverride || newSessionLocation || 'local';
+  const { defaultAlias, ineligible, needsSelection } = spawnAccountChoice(agent, location, account);
+  if (needsSelection) {
+    updateNewSessionStatus('Choose an available account.', true);
+    return null;
+  }
   hideNewSessionModal();
   const slot = placementSlot(state.workspace, state.slots);
-  const defaultAlias = newSessionCatalog?.account_status?.defaults?.find(row => row.host === location && row.provider === agent)?.alias;
-  const result = await window.cc.newSession(agent, location, ...(account !== undefined && account !== defaultAlias ? [account] : []));
+  const result = await window.cc.newSession(agent, location,
+    ...(account !== undefined && (account !== defaultAlias || ineligible) ? [account] : []));
   if (!result) return;
   if (result.accountBinding?.alias) showToast(`Started account ${result.accountBinding.alias}`);
   const sessionName = result.sessionName || result;

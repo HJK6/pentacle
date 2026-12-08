@@ -6,7 +6,7 @@ import uuid
 
 def register(subparsers):
     parser = subparsers.add_parser("account", help="daemon-owned provider account controls")
-    parser.add_argument("action", choices=("default", "status", "relogin", "upgrade", "repin", "pin-status", "pin-set", "pool-control-set", "seat-override-set", "probe", "revalidate-health", "report-failure", "observe-failure"))
+    parser.add_argument("action", choices=("default", "status", "relogin", "upgrade", "repin", "pin-status", "pin-set", "pool-control-set", "close-seats", "seat-override-set", "probe", "revalidate-health", "report-failure", "observe-failure"))
     parser.add_argument("--provider", choices=("codex", "claude"))
     parser.add_argument("--account")
     parser.add_argument("default_action", nargs="?", choices=("set",))
@@ -20,6 +20,8 @@ def register(subparsers):
     parser.add_argument("--expected-executable-sha256")
     parser.add_argument("--expected-revision", type=int)
     parser.add_argument("--pool-id")
+    parser.add_argument("--keep", action="append", help="Open stream to keep during close-seats (repeatable)")
+    parser.add_argument("--dry-run", action="store_true", help="Preview close-seats without closing a seat")
     parser.add_argument("--blocked", choices=("true","false"))
     parser.add_argument("--stop-pct", help="finite ceiling 0..100, or none")
     parser.add_argument("--window", help="exact observed window key, or none")
@@ -45,6 +47,26 @@ def register(subparsers):
     parser.add_argument("--timeout", type=float, default=None,
                         help="RPC deadline seconds (probe/revalidate-health/upgrade: 210; other actions: 30)")
     parser.set_defaults(func=execute)
+
+
+async def _pool_action(rpc, config, payload, timeout):
+    if alias := payload.get("account"):
+        provider = payload["provider"]
+        status = await rpc(config, {
+            "type": "account", "action": "status", "provider": provider, "account": alias,
+            "from_stream_id": payload["from_stream_id"],
+            "request_id": payload["request_id"] + "-resolve",
+        }, timeout=timeout)
+        if status.get("type") != "account.ok":
+            return status
+        pools = {row["pool_id"] for row in status.get("accounts", [])
+                 if row.get("provider") == provider and row.get("alias") == alias
+                 and isinstance(row.get("pool_id"), str) and row["pool_id"]}
+        if len(pools) != 1:
+            return {"type": "account.error", "error_code": "account_pool_alias_ambiguous" if pools else "account_pool_unknown"}
+        payload = {key: value for key, value in payload.items() if key != "account"}
+        payload["pool_id"] = next(iter(pools))
+    return await rpc(config, payload, timeout=timeout)
 
 
 def execute(args):
@@ -78,6 +100,15 @@ def execute(args):
         value=getattr(args,field,None)
         if value is not None: payload[field]=value
     try:
+        if args.action in {"pool-control-set", "close-seats"}:
+            if not args.provider or bool(args.pool_id) == bool(args.account):
+                raise ValueError()
+        if args.action == "close-seats":
+            if not args.reason or not args.reason.strip():
+                raise ValueError()
+            payload.update(keep=args.keep or [], dry_run=args.dry_run)
+        elif args.keep or args.dry_run:
+            raise ValueError()
         if args.action=="pool-control-set":
             if args.blocked is None or args.stop_pct is None or args.window is None: raise ValueError()
             payload.update(blocked=args.blocked=="true",stop_pct=None if args.stop_pct=="none" else float(args.stop_pct),
@@ -136,17 +167,20 @@ def execute(args):
         _print_response(response); return 2
     if (args.action == "default") != (args.default_action == "set"):
         _print_response({"type": "account.error", "error_code": "account_action_invalid"}); return 2
-    if args.action not in {"status","pin-status","pin-set","pool-control-set","seat-override-set"}:
+    if args.action not in {"status","pin-status","pin-set","pool-control-set","seat-override-set","close-seats"}:
         payload.setdefault("login_generation", "active")
     try:
         timeout = args.timeout if args.timeout is not None else (330 if args.action in {"repin","relogin"} or
             (args.action in {"pin-set","pin-status"} and "pin" in payload) else 210 if args.action in {"probe", "revalidate-health", "upgrade"} else 30)
-        reply = asyncio.run(account_once(config, payload, timeout=timeout))
+        if args.action in {"pool-control-set", "close-seats"}:
+            reply = asyncio.run(_pool_action(account_once, config, payload, timeout))
+        else:
+            reply = asyncio.run(account_once(config, payload, timeout=timeout))
     except Exception as exc:
         reply, code, _ = _direct_rpc_transport_error("account", payload["request_id"], exc)
         _print_response(reply); return code
     _print_response(reply)
-    return 0 if reply.get("type") == "account.ok" else 1
+    return 0 if reply.get("type") == "account.ok" and not reply.get("failed") else 1
 
 
 def usage(args):

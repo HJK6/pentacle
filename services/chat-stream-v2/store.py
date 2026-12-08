@@ -2920,6 +2920,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.session_graph_lock = asyncio.Lock()
         # A close's bound-send follow-up (S2 PR 3), run with no lock held.
         self._after_close_tasks: set[asyncio.Task] = set()
+        # Accounts wire this synchronous observer into the account-close transaction.
+        self.account_control_closed = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -5134,7 +5136,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return await self.submit(_op)
 
     @staticmethod
-    def _transfer_children_on_close(conn, source, generation, transfer):
+    def _transfer_children_on_close(conn, source, generation, transfer, *, notify_desk=True):
         """Commit ownership, watches and the FD notice with the parent close."""
         from outbound_notices import ensure_notice_marker
         from store_routing import _insert_outbound_notice_conn
@@ -5156,6 +5158,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if moved.rowcount != 1:
                 raise ValueError("child ownership changed during close")
             install_default_conn(conn, stream, time.time())
+        if not notify_desk:
+            return
         notice = "close-children-" + generation
         names = ", ".join(child["stream_id"] for child in children)
         body = (f"{source} closed. Its open children are now yours: {names}. "
@@ -5204,7 +5208,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 source = f"{host}:{session_name}"
                 current = _session_for_stream_conn(conn, source)
                 if current and current["status"] == "open" and current["session_generation"] == expected_generation:
-                    self._transfer_children_on_close(conn, source, expected_generation, transfer)
+                    self._transfer_children_on_close(conn, source, expected_generation, transfer,
+                                                     notify_desk=close_kind != "account_control")
             set_cols = "status='closed', closed_at=?, pane_status=?"
             params: list[Any] = [closed_at, pane_status]
             if close_kind is not None:
@@ -5279,6 +5284,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             audit = _close_audit_payload(host=host, session_name=session_name, close_kind=close_kind,
                                          disposition="closed", attribution=attribution, reason=reason)
             _insert_close_audit(conn, audit)
+            if close_kind == "account_control" and self.account_control_closed is not None:
+                row = conn.execute("SELECT * FROM sessions WHERE host=? AND session_name=?", (host, session_name)).fetchone()
+                self.account_control_closed(conn, dict(row), expected_generation, transfer, reason)
             if audit["closed_by"] and audit["request_id"]:
                 outcome = {"already_closed": False, "closed": True, "failed": False,
                            "session_generation": expected_generation,

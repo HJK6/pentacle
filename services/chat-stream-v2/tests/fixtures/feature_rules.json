@@ -1,6 +1,5 @@
 {
  "writer_callers": {
-  "account_runtime:AccountRuntime._advisor_restore_launch": "feature_write",
   "account_runtime:AccountRuntime._carried_choice": "feature_write",
   "account_runtime:AccountRuntime.run": "feature_write",
   "advisor_sessions:AdvisorSessions._reconcile": "feature_write",

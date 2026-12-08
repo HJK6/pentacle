@@ -59,6 +59,13 @@ def _session_row(conn: sqlite3.Connection, row: sqlite3.Row | None) -> dict[str,
         (out.get("host"), out.get("session_name")),
     ).fetchone()
     out["session_generation"] = str(generation[0]) if generation is not None else ""
+    if out.get("close_kind") == "account_control":
+        close = conn.execute(
+            "SELECT reason FROM v2_close_audit WHERE stream_id=? AND close_kind='account_control' "
+            "AND disposition='closed' ORDER BY created_at DESC, rowid DESC LIMIT 1", (out["stream_id"],),
+        ).fetchone()
+        if close:
+            out["close_reason"] = close[0]
     state = conn.execute("SELECT status,ts FROM v2_agent_report_state WHERE stream_id=? AND generation=?", (out["stream_id"], out["session_generation"])).fetchone()
     if state:
         out["_agent_report_status"], out["_agent_report_ts"] = state

@@ -1639,7 +1639,7 @@ class Sessions:
         if expected_generation is None and first is not None:
             expected_generation = self._row_generation(first)
         transfer_desk = desk_error = None
-        transfers_children = close_kind in {"session_close", "manager_close"} or (
+        transfers_children = close_kind in {"session_close", "manager_close", "account_control"} or (
             close_kind == "operator_close" and operator_confirm)
         if (transfers_children and first and first.get("status") == "open"
                 and self._row_generation(first) == expected_generation and self.assistant.front_desk_mode):
@@ -1681,7 +1681,8 @@ class Sessions:
                         # from ordinary disposition; unknown capture grants neither.
                         await self._probe_capture_liveness(host, session_name, row)
                         operator_override = self._capture_liveness(sid, row) == "idle" and row.get("working") is True
-                if row and row.get("status") == "open" and row.get("role") in {"lead", "nexus", "planner"}:
+                if (close_kind != "account_control" and row and row.get("status") == "open"
+                        and row.get("role") in {"lead", "nexus", "planner"}):
                     try:
                         report = await asyncio.wait_for(self.store.find_report(
                             sid, statuses=("done", "error", "aborted"),
@@ -1711,8 +1712,9 @@ class Sessions:
                                 raise VerbError("work_observation_changed", "Attendance changed during close preflight; retry the close")
                             # Release both fences before obtaining evidence for changed attendance.
                             continue
-                        warnings.extend(await self._check_lead_disposition(sid, self._row_generation(row),
-                            observation_available=observation_available))
+                        if close_kind != "account_control":
+                            warnings.extend(await self._check_lead_disposition(sid, self._row_generation(row),
+                                observation_available=observation_available))
                     if row is None or row.get("status") == "open":
                         transfer = await self._guard_child_preservation(sid,
                             transfer_desk=transfer_desk if row else None, desk_error=desk_error if row else None)
@@ -1744,6 +1746,10 @@ class Sessions:
                     )
                     if warnings:
                         result["warnings"] = warnings
+                    if close_kind == "account_control" and result.get("closed") and not result.get("already_closed"):
+                        result["transferred_children"] = (
+                            (attribution or {}).get("child_transfer") or {}
+                        ).get("children", [])
                     return result
 
     async def reap_idle(
@@ -1854,13 +1860,14 @@ class Sessions:
                 raise
             pane_live = False
         pane_gone = pane_unconfirmed = False
-        if (close_kind == "manager_close" or allow_absent_pane) and not pane_live:
+        require_liveness = close_kind in {"manager_close", "account_control"}
+        if (require_liveness or allow_absent_pane) and not pane_live:
             probe = getattr(self.tmux, "session_state", None)
             try:
                 state = await probe(session_name) if callable(probe) else "unreachable"
             except Exception:  # no logical close on uncertain local transport
                 state = "unreachable"
-            if close_kind == "manager_close" and state not in {"alive", "gone"}:
+            if require_liveness and state not in {"alive", "gone"}:
                 return self._close_failed(row, "local_liveness_unproven")
             pane_unconfirmed = allow_absent_pane and callable(probe) and state not in {"alive", "gone"}
             pane_live, pane_gone = state == "alive", state == "gone"

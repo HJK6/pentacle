@@ -87,13 +87,28 @@ def actionable_reading(accounts, measured, control, *, now):
 def assert_eligible(accounts, binding, *, now, override=None):
     result=eligibility(accounts,binding.provider,binding.pool_id,now=now)
     if override:
-        if (override.get("provider"),override.get("pool_id"),override.get("control_revision")) != (
-                binding.provider,binding.pool_id,result["control_revision"]):
-            raise AccountError("account_pool_override_stale")
+        assert_override_current(binding, result, override)
         return result
     if not result["eligible"]:
         raise AccountError(result["code"],**{k:v for k,v in result.items() if k not in {"code","eligible"}})
     return result
+
+
+def assert_override_current(binding, result, override):
+    if (override.get("provider"), override.get("pool_id"), override.get("control_revision")) != (
+            binding.provider, binding.pool_id, result["control_revision"]):
+        raise AccountError("account_pool_override_stale")
+
+
+def write_admitted_seat_override(accounts, row, *, actor, reason, authority_ref, now):
+    stream, generation = row["stream_id"], row["session_generation"]
+    key = seat_key(stream, generation)
+    if read(accounts, key) is not None:
+        return
+    write(accounts, key, {
+        "version": 1, "revision": 1, "enabled": True, "stream": stream, "generation": generation,
+        "set_by": actor, "reason": reason, "authority_ref": authority_ref, "set_at": now,
+    })
 
 
 def validate_common(message):
@@ -103,7 +118,7 @@ def validate_common(message):
         raise AccountError("account_request_invalid")
 
 
-def mutate(accounts, message, actor, *, now, authorize):
+def mutate(accounts, message, actor, *, now, authorize, on_pool_control=None):
     """Caller supplies a current-authority recheck performed inside the transaction."""
     validate_common(message)
     action=message["action"]
@@ -114,7 +129,7 @@ def mutate(accounts, message, actor, *, now, authorize):
     payload.update(action=action,actor=actor)
     if action=="pool-control-set":
         provider,pool=payload["provider"],payload["pool_id"]
-        if (provider not in {"codex","claude"} or not isinstance(pool,str) or not pool or len(pool)>256
+        if (not isinstance(provider,str) or not provider or not isinstance(pool,str) or not pool or len(pool)>256
                 or type(payload["blocked"]) is not bool or "stop_pct" not in message or "window" not in message):
             raise AccountError("account_request_invalid")
         pct,window=payload["stop_pct"],payload["window"]
@@ -172,4 +187,6 @@ def mutate(accounts, message, actor, *, now, authorize):
         receipt={"operation_id":message["operation_id"],"control":control}
         write(accounts,key,control)
         write(accounts,receipt_key,{"payload":payload,"receipt":receipt})
+        if action == "pool-control-set" and on_pool_control:
+            on_pool_control(accounts.conn, provider, pool, control)
         return {"receipt":receipt,"current":control,"replayed":False}

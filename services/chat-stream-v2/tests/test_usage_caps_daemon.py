@@ -156,11 +156,20 @@ def test_warning_suppression_and_shared_reading(tmp_path, case):
 @pytest.mark.parametrize('case', ['restore', 'ordinary', 'spoofed', 'actor', 'key', 'generation', 'payload', 'ended', 'extra', 'normalized'])
 def test_only_authenticated_frozen_restore_spawn_bypasses_block(tmp_path, case):
     import json
+    from types import SimpleNamespace
     from assistant_authority_restore import DDL, SERVICE_ACTOR
     async def run():
         store, runtime, clock, notices = await rig(tmp_path)
         try:
             await ceiling(runtime, blocked=True)
+            advisor = await store.open_session(
+                'host-a', 'advisor', provider='codex', session_generation='old-generation',
+                account_binding=binding().public(),
+            )
+            await store.mark_closed('host-a', 'advisor', closed_at='2026-01-01T00:00:00Z', pane_status='pane_dead')
+            runtime.server.lane_rulings = SimpleNamespace(binding_conn=lambda conn: {
+                'stream_id': advisor['stream_id'], 'generation': advisor['session_generation'],
+            })
             payload = {'type': 'spawn', 'request_id': 'authority-restore:1:1',
                        'idempotency_key': 'authority-restore:1:1',
                        '_auth_context': {'service_authenticated': True, 'service_actor': SERVICE_ACTOR},
