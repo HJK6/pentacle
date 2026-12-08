@@ -342,25 +342,30 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
     metadata = json.loads(row.get("metadata") or "{}")
     tracking = row["kind"] == "work_item_tracking"
     completion = row["kind"] == "spec_completion_subscription"
+    principal = None
     if completion and not front_desk:
         # A retained pre-input receipt still belongs to the original seat.
         attempted = conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone()
         return None if attempted else "defer"
     if tracking:
-        from work_item_tracking import active
+        from work_item_tracking import active, notice_recipient_conn
         if not active(conn):
             return "defer"
         if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
             return None  # Recover original-generation proof without another paste.
         from work_goal_tracking import NOTICE_KEY, owns_notice
         if metadata.get(NOTICE_KEY):
-            current = owns_notice(conn, notice_id, metadata)
+            if not front_desk or not owns_notice(conn, notice_id, metadata):
+                return "defer"
         else:
-            current = conn.execute(
-                "SELECT 1 FROM v2_item_tracking WHERE spec_id=? AND notice_id=? AND verified=1 AND cleared_at IS NULL",
-                (metadata["spec_id"], notice_id)).fetchone()
-        if not front_desk or not current:
-            return "defer"
+            try:
+                desk = lifecycle_authority.front_desk_principal(conn, front_desk)
+            except ValueError:
+                desk = None
+            recipient = notice_recipient_conn(conn, notice_id, metadata, desk)
+            if not recipient:
+                return "defer"
+            principal = {"stream_id": recipient[0], "session_generation": recipient[1]}
     elif not front_desk:
         return None
     if not (tracking or completion or row["kind"] in {"report", "assistant_lane_ruling_result", "operator_close_children"}
@@ -369,10 +374,11 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
     if not tracking and ((not completion and row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk))
             or conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone()):
         return None
-    try:
-        principal = lifecycle_authority.front_desk_principal(conn, front_desk)
-    except ValueError:
-        principal = None
+    if principal is None:
+        try:
+            principal = lifecycle_authority.front_desk_principal(conn, front_desk)
+        except ValueError:
+            principal = None
     if principal is None:
         return "defer"  # Never paste a logical FD notice into an obsolete seat.
     keys = [key for key in ("root_generation", "authority_generation") if key in metadata]

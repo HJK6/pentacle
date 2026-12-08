@@ -97,8 +97,8 @@ async def test_blocked_first_notice_and_hourly_repeat(tmp_path, tracking_clock, 
         assert first["meta"]["delivery_type"] == "initial"
         assert (
             "Blocked with no update for over 24 hours. Do one: clear the blocker and move "
-            "the item to its real status; if it needs the operator, ask him with a card "
-            "for this item; record today's state in the item's Status line; or, if the "
+            "the item to its real status; if it needs the operator, have the front desk ask him "
+            "with a card for this item; record today's state in the item's Status line; or, if the "
             "operator has set it aside, move it to backlog with the reason."
         ) in first["body"]
         assert await dispatch(s) == 1
