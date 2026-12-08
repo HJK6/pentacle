@@ -76,7 +76,7 @@ def _instant(value):
         return None
 
 
-def _message(verb, native, target, time, text, detail, source, *, sender, trusted, pointer):
+def _message(verb, native, target, time, text, detail, source, *, sender, trusted, pointer, lead_lane=None):
     binding = _object(source.get("front_desk_binding"))
     generation = source.get("proof_generation")
     sender_generation = source.get("sender_generation")
@@ -86,9 +86,9 @@ def _message(verb, native, target, time, text, detail, source, *, sender, truste
                        and isinstance(sender, str) and bool(sender)
                        and isinstance(sender_generation, str) and bool(sender_generation))
     unknown = None
-    if (not isinstance(generation, str) or not generation
-            or binding.get("generation") != generation or binding.get("stream_id") != target
-            or type(binding.get("revision")) is not int):
+    desk_proved = (binding.get("generation") == generation and binding.get("stream_id") == target
+                   and type(binding.get("revision")) is int)
+    if not isinstance(generation, str) or not generation or not (desk_proved or lead_lane):
         unknown = "recipient_unverified"
     elif not verified_sender:
         unknown = "sender_unauthenticated"
@@ -110,9 +110,11 @@ def tell_status(row, start):
     reply = _object(payload.get("reply"))
     native, target, sender = row["tell_id"], source.get("to_stream_id"), source.get("from_stream_id")
     trusted = source.get("sender_verified") is True and source.get("sender_kind") == "peer"
+    lead = _object(source.get("lane_lead_binding"))
+    lead_lane = lead.get("lane_id") if trusted and lead.get("generation") == source.get("proof_generation") else None
     if (not isinstance(target, str) or not target or source.get("tell_id") != native
             or reply.get("tell_id") != native or reply.get("to_stream_id") != target
-            or not (source.get("logical_front_desk") or source.get("front_desk_binding"))
+            or not (source.get("logical_front_desk") or source.get("front_desk_binding") or lead_lane)
             or source.get("outbound_notice") or source.get("notification_answer_generation")
             or source.get("front_desk_hold_id") or payload.get("advisor_rule_intent")
             or source.get("sender_kind") in {"operator", "service"} or (trusted and target == sender)):
@@ -130,7 +132,8 @@ def tell_status(row, start):
     label = TELL_LABEL.match(body)
     return _message("tell", native, target, time, body, label[1].lower() if label else "none",
                     source, sender=sender, trusted=trusted,
-                    pointer={"tell_id": native, "tell_rowid": row["filing_rowid"]}), False
+                    pointer={"tell_id": native, "tell_rowid": row["filing_rowid"]}
+                    | ({"recipient_lane_id": lead_lane} if lead_lane else {}), lead_lane=lead_lane), False
 
 
 def landed_send(row):
@@ -224,6 +227,7 @@ def _placement(conn, message, snapshot):
 
 
 def file_messages(conn, messages, *, snapshot=None):
+    filed = []
     for message in messages:
         entry = message.entry
         existing = conn.execute(f"SELECT pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}",
@@ -241,6 +245,8 @@ def file_messages(conn, messages, *, snapshot=None):
         if not tags.live_tags(conn, entry.subject):
             targets = [(kind, placement[kind]) for kind in ("goal", "lane") if placement[kind]]
             tags.add_tags(conn, entry, targets or [tags.NONE], origin="default")
+        filed.append(entry)
+    return filed
 
 
 def audit(conn, since):
