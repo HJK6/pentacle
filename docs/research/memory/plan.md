@@ -9,7 +9,7 @@ Kiro, Kiro Crew and Sokudo all split memory the same way. The plan copies that s
 | Layer | What it holds | Loaded how | Today on `main` |
 |---|---|---|---|
 | Project context | Owner rules (must follow) and short learned facts | Rules always; facts as a short index, bodies on demand | `AGENTS.md` and role baselines always loaded. Claude's auto memory is off for managed seats. Notes in `process/` are found by search only |
-| Wiki engine | Longer reference: runbooks, systems, how-tos | Read when needed, from one index page | No wiki. Long detail sits in notes, specs and checkpoints |
+| Wiki engine | A `docs/wiki/` folder in git, like an orchestrator repo's docs folder: `index.md` linking `runbooks/`, `systems/`, `how-to/` (optionally `decisions/`). Each page dated, with a source line | Read on demand from `index.md`; a run updates only the pages it changed | No wiki. Long detail sits in notes, specs and checkpoints |
 | Self-improving harness | Turns finished runs into better context, with the owner approving rules | After each run, plus a weekly review | None. No candidates in the done report, no single writer, no log |
 
 ## Architecture
@@ -27,19 +27,27 @@ flowchart LR
     NOTES["docs/personal/*.md"]
     ARCH["retired notes<br/>status: historical, not indexed"]
   end
-  subgraph WE["Wiki engine"]
-    WIKI["docs/wiki/*.md"]
+  subgraph WE["Wiki engine: docs/wiki/ in git, like an orchestrator repo's docs folder"]
+    WIDX["index.md<br/>links every page"]
+    RB["runbooks/"]
+    SY["systems/"]
+    HT["how-to/"]
+    DC["decisions/<br/>(optional)"]
+    WIDX --> RB
+    WIDX --> SY
+    WIDX --> HT
+    WIDX --> DC
   end
   W -->|every write| LOG
   OK -->|approved| RULES
   W -->|learning| NOTES
-  W -->|long detail| WIKI
+  W -->|"long detail: only pages the run changed,<br/>each dated, with a source line"| WIDX
   W -->|retire| ARCH
   NOTES -->|generate_catalog.py| IDX
   RULES -->|launch.py injects| H1["Claude + Codex seats<br/>host 1"]
   IDX -->|launch.py injects| H1
   NOTES -.->|search| H1
-  WIKI -.->|on demand| H1
+  WIDX -.->|read on demand| H1
   RULES -.->|read-only sync| H2["Seats on host 2"]
   IDX -.->|read-only sync| H2
 ```

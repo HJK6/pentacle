@@ -17,19 +17,27 @@ flowchart LR
     NOTES["docs/personal/*.md"]
     ARCH["retired notes<br/>status: historical, not indexed"]
   end
-  subgraph WE["Wiki engine"]
-    WIKI["docs/wiki/*.md"]
+  subgraph WE["Wiki engine: docs/wiki/ in git, like an orchestrator repo's docs folder"]
+    WIDX["index.md<br/>links every page"]
+    RB["runbooks/"]
+    SY["systems/"]
+    HT["how-to/"]
+    DC["decisions/<br/>(optional)"]
+    WIDX --> RB
+    WIDX --> SY
+    WIDX --> HT
+    WIDX --> DC
   end
   W -->|every write| LOG
   OK -->|approved| RULES
   W -->|learning| NOTES
-  W -->|long detail| WIKI
+  W -->|"long detail: only pages the run changed,<br/>each dated, with a source line"| WIDX
   W -->|retire| ARCH
   NOTES -->|generate_catalog.py| IDX
   RULES -->|launch.py injects| H1["Claude + Codex seats<br/>host 1"]
   IDX -->|launch.py injects| H1
   NOTES -.->|search| H1
-  WIKI -.->|on demand| H1
+  WIDX -.->|read on demand| H1
   RULES -.->|read-only sync| H2["Seats on host 2"]
   IDX -.->|read-only sync| H2
 ```
