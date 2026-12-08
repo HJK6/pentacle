@@ -2,10 +2,10 @@
 
 VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
-    "subscription.get", "subscription.set", "subscription.remove",
+    "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "since",
-          "limit", "name", "value", "timing", "event_id")
+          "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes")
 
 
 def register(subparsers, handler):
@@ -49,11 +49,18 @@ def register(subparsers, handler):
     setter.add_argument("name")
     setter.add_argument("value")
 
-    subscriptions = actions.add_parser("subscription", help="Manage the primary desk's completion subscription")
+    subscriptions = actions.add_parser("subscription", help="Manage the primary desk's lane subscriptions")
     commands = subscriptions.add_subparsers(required=True)
     get = verb(commands, "get", "Read the preference or one completion's delivery decision", "subscription.get")
     get.add_argument("--event-id")
-    set_preference = verb(commands, "set", "Choose a lane and delivery timing", "subscription.set")
-    set_preference.add_argument("--lane", required=True)
-    set_preference.add_argument("--timing", required=True, choices=("immediate", "next_wake"))
-    verb(commands, "remove", "Remove the completion subscription", "subscription.remove")
+    for name, help_text in (("set", "Add or edit a subscription row"),
+                            ("list", "List subscription rows"),
+                            ("remove", "Remove a subscription row")):
+        command = verb(commands, name, help_text, f"subscription.{name}")
+        scope = command.add_mutually_exclusive_group(required=name == "set")
+        scope.add_argument("--lane", help="Select an exact work lane")
+        scope.add_argument("--all-led-lanes", action="store_true", default=None,
+                           help="Select every lane with a bound lead")
+        command.add_argument("--kind", choices=("spec_completion", "lane_update", "tell", "failure"))
+        command.add_argument("--detail", help="Select an exact entry detail")
+        command.add_argument("--timing", required=name == "set", choices=("immediate", "next_wake"))

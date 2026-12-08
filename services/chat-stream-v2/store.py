@@ -1073,7 +1073,18 @@ def _retained_send_events(conn, anchor):
     return hot if hot is not None else archived
 
 
-def _proved_send_user_conn(conn, claim, delivery, candidates):
+def _insert_provider_queued_send_receipt(conn, latest):
+    return _insert_send_receipt_row(
+        conn, to_stream_id=latest["to_stream_id"], request_id=latest["request_id"], receipt_id=latest["receipt_id"],
+        state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
+        display_text=latest["display_text"], content_kind=latest["content_kind"],
+        attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
+        reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
+        from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
+        actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+
+
+def _proved_send_user_conn(conn, claim, delivery, candidates, *, queued=False):
     """A provider occurrence can settle exactly one physical send's proof window."""
     from receipt_proof import epoch
     from tell_proof import send_user_occurrence
@@ -1083,6 +1094,7 @@ def _proved_send_user_conn(conn, claim, delivery, candidates):
     occurrence = send_user_occurrence(
         conn, delivery, epoch(claim["created_at"]), claim["display_text"],
         lambda event: _send_event_matches_source(conn, target, event, source),
+        queued=queued,
     )
     if occurrence is None:
         return None
@@ -6551,6 +6563,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 binding = self._front_desk_receipt_binding(conn, delivery.get("to_stream_id"))
                 if binding is not None:
                     payload = {**envelope, "delivery": {**delivery, "front_desk_binding": binding}}
+                elif delivery.get("sender_verified") is True and delivery.get("sender_kind") == "peer":
+                    from store_work_lanes import _session_conn, other_open_lane_conn, work_lane_lead_qualifies
+                    stream, generation = delivery.get("to_stream_id"), delivery["proof_generation"]
+                    lane = other_open_lane_conn(conn, "", stream, generation)
+                    if lane and work_lane_lead_qualifies(
+                            {"bound_stream_id": stream, "bound_generation": generation}, _session_conn(conn, stream)):
+                        payload = {**envelope, "delivery": {**delivery,
+                            "lane_lead_binding": {"lane_id": lane, "generation": generation}}}
             conn.execute(
                 "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"
                 " ON CONFLICT(tell_id) DO NOTHING",
@@ -6686,8 +6706,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return None
                     completed.pop("advisor_rule_intent", None)
                     completed.pop("advisor_rule_tombstone", None)
-                    if "front_desk_binding" in delivery:
-                        completed["delivery"]["front_desk_binding"] = delivery["front_desk_binding"]
+                    for key in ("front_desk_binding", "lane_lead_binding"):
+                        if key in delivery:
+                            completed["delivery"][key] = delivery[key]
                     if "advisor_rule_intent" in payload:
                         from tell_proof import retained_proof
                         completed["advisor_rule_intent"] = payload["advisor_rule_intent"]
@@ -8792,14 +8813,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     or len({r["receipt_id"] for r in rows}) != 1
                     or _send_attempt_lifecycle(conn, rows) != _history_lifecycle_conn(conn, target, None)):
                 return None
-            inserted = _insert_send_receipt_row(
-                conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
-                state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
-                display_text=latest["display_text"], content_kind=latest["content_kind"],
-                attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
-                reason="provider_queued", attempts=latest["attempts"], created_at=iso_now(),
-                from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
-                actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
+            inserted = _insert_provider_queued_send_receipt(conn, latest)
             row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
                                (inserted["receipt_rowid"],)).fetchone()
             return _project_send_receipt_row(conn, row)
@@ -9324,9 +9338,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         The promotion rechecks original text, digest, watermark and generation;
         an ingest envelope alone never establishes delivery.
         """
-        from tell_proof import send_proofs, delivery_wire, retained_proof
+        from queue_map import header_markers
+        from tell_proof import delivery_wire, is_structured_claude_queued_user, retained_proof, send_proofs
+
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
+        queued = (is_structured_claude_queued_user(event)
+                  and all(isinstance(event.get(key), str) and event[key] for key in ("request_id", "receipt_id")))
+
         def bind_send_occurrence(conn):
             from receipt_proof import PENDING_DELIVERIES
 
@@ -9379,6 +9398,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if not physical or _send_attempt_lifecycle(conn, physical) != (
                         delivery["proof_session_created_at"], delivery["proof_generation"]):
                     continue
+                if queued and pending and latest["delivery"] == COMMITTED_PENDING_PROOF:
+                    # The no-header queue map has no request key to promote.
+                    # Check the durable echo without recording ordinary USER proof.
+                    if (not header_markers(occurrence_wire)
+                            and _send_event_matches_source(conn, target, event, _send_pair(row))
+                            and _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)):
+                        _insert_provider_queued_send_receipt(conn, latest)
+                        continue
                 occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
                 if occurrence is not None:
                     proof = occurrence.proof(delivery)

@@ -559,7 +559,15 @@ def _send_user_candidate(event, wire, digests):
             isinstance(event.get("provider_text_digest"), str) and event["provider_text_digest"] in digests)
 
 
-def _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor):
+def is_structured_claude_queued_user(event):
+    raw = event.get("raw")
+    return (event.get("kind") == "USER" and event.get("provider") == "claude"
+            and isinstance(raw, dict) and raw.get("subtype") == "queued-command"
+            and raw.get("source") == "structured" and raw.get("transport") == "claude-jsonl"
+            and not raw.get("is_sidechain"))
+
+
+def _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor, *, queued=False):
     from receipt_proof import epoch
 
     target, wire = delivery["to_stream_id"], delivery["text"]
@@ -583,8 +591,13 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
                 or (delivery_wire(event) != wire
                     and (event.get("text") != caption or not _send_user_candidate(event, wire, digests)))
                 or ("provider_text_digest" in event and (not isinstance(digest, str) or digest not in digests))
-                or raw.get("subtype") == "queued-command" or raw.get("daemon_notice")
+                or raw.get("daemon_notice")
                 or raw.get("bug_ref") == "ambiguous_delivery_span"):
+            return None
+        if queued:
+            if not is_structured_claude_queued_user(event):
+                return None
+        elif raw.get("subtype") == "queued-command":
             return None
         description = (provider, at)
         if occurrence is not None and occurrence != description:
@@ -606,8 +619,8 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
     return SendUserOccurrence(chosen, min(members), frozenset(members), stamped[chosen])
 
 
-def send_user_occurrence(conn, delivery, claim_time, caption, owns):
-    """Find the unique durable provider occurrence for an ordinary physical send."""
+def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False):
+    """Find the unique durable provider occurrence for a physical send."""
     from receipt_proof import ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT, epoch, has_retained_event_tail
 
     target = delivery.get("to_stream_id")
@@ -677,7 +690,9 @@ def send_user_occurrence(conn, delivery, claim_time, caption, owns):
                 continue
             if winner is not None:
                 return None
-            winner = _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor)
+            winner = _send_user_group_agreement(
+                members, delivery, digests, claim_time, caption, owns, anchor, queued=queued,
+            )
             if winner is None:
                 return None
     except (TypeError, ValueError, AttributeError, sqlite3.Error):
@@ -754,9 +769,7 @@ def retained_proof(conn, payload, *, deliveries=None):
                 if (event.get("kind") != "USER" or raw.get("is_sidechain")
                         or raw.get("subtype") == "synthetic-user"):
                     continue
-                if raw.get("subtype") == "queued-command" and (
-                        event.get("provider") != "claude" or raw.get("source") != "structured"
-                        or raw.get("transport") != "claude-jsonl"):
+                if raw.get("subtype") == "queued-command" and not is_structured_claude_queued_user(event):
                     continue
             candidate_wire = delivery_wire(event)
             if (delivery.get("proof_event_id") is None and event.get("kind") in {"USER", "TELL"}

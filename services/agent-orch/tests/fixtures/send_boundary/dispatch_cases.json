@@ -201,6 +201,17 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger subscription list",
+    "argv": [
+      "thread-ledger",
+      "subscription",
+      "list"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "thread-ledger subscription remove",
     "argv": [
       "thread-ledger",

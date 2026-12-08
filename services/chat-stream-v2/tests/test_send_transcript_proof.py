@@ -388,6 +388,81 @@ def test_a_late_no_header_enqueue_promotes_nothing(tmp_path, monkeypatch):
     asyncio.run(go())
 
 
+@pytest.mark.asyncio
+async def test_late_no_header_queued_command_settles_receipt(tmp_path):
+    import json
+    from datetime import datetime, timezone
+
+    from test_account_pool_control import OPERATOR
+
+    tmux = SilentTmux()
+    comms, store, sessions = _new_comms(tmux, tmp_path)
+    path = tmp_path / "queued.jsonl"
+    request = "send-late-bare-queue"
+    body = "Follow up when the current turn ends."
+    published = []
+
+    async def broadcast(frame):
+        if frame.get("type") == "chat.event":
+            published.append(frame["event"])
+
+    ingest = Ingest(store, sessions, tmux, broadcast, local_host=HOST, recent_limit=64)
+    ingest.queue_map.on_unclaimed = comms.promote_queued_send
+    comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+
+    def append_record(record):
+        with path.open("a") as transcript:
+            print(json.dumps({"sessionId": "native-queue", **record}), file=transcript)
+
+    def now():
+        return datetime.now(timezone.utc).isoformat()
+
+    try:
+        await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready", pane_pid="123",
+                            claude_session_id="native-queue", jsonl_path=str(path))
+        append_record({"type": "assistant", "uuid": "busy-turn", "timestamp": now(),
+                       "message": {"content": [{"type": "text", "text": "Working"}], "stop_reason": None}})
+        await ingest.run_pass()
+        assert any(event["kind"] == "ASSIST_TEXT" for event in published)
+
+        started = time.monotonic()
+        result = await comms.send(_send(comms, request, body, _auth_context=OPERATOR))
+        assert time.monotonic() - started >= comms_module.TRANSCRIPT_PROOF_BOUND_S
+        assert result["delivery"] == "committed_pending_proof"
+        pending = await store.get_send_receipt(STREAM, request)
+        assert (pending["delivery"], pending["reason"], pending["attempts"]) == (
+            "committed_pending_proof", "submit_unconfirmed", 1,
+        )
+        assert tmux.pastes == [body]
+
+        append_record({**enqueue(body), "timestamp": now()})
+        await ingest.run_pass()
+        assert await store.get_send_receipt(STREAM, request) == pending
+
+        attachment = {"type": "attachment", "uuid": "queued-echo", "timestamp": now(),
+                      "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "prompt": body}}
+        append_record(attachment)
+        await ingest.run_pass()
+        [echo] = [event for event in published if event["kind"] == "USER"]
+        assert echo["raw"]["subtype"] == "queued-command"
+        assert (echo["request_id"], echo["receipt_id"]) == (request, pending["receipt_id"])
+        receipt = await store.get_send_receipt(STREAM, request)
+        assert (receipt["state"], receipt["delivery"], receipt["reason"], receipt["attempts"],
+                receipt["submission_confirmed"]) == ("landed", "landed", "provider_queued", 1, True)
+
+        append_record(attachment)
+        await ingest.run_pass()
+        rows = await store.submit(lambda conn: [tuple(row) for row in conn.execute(
+            "SELECT reason, json_extract(meta_json, '$._input_proof.proof_event_id') "
+            "FROM v2_send_receipts WHERE request_id=? AND state='landed'", (request,))])
+        assert rows == [("provider_queued", None)]
+        assert tmux.pastes == [body]
+    finally:
+        for state in ingest._streams.values():
+            ingest_module._close_stream(state)
+        store.stop()
+
+
 def test_a_no_header_entry_from_before_the_paste_proves_and_promotes_nothing(tmp_path, monkeypatch):
     """Review F2 probe: someone else's "yes" ingested after this send's claim
     and before its watch and paste; the paste itself is swallowed."""
