@@ -824,7 +824,7 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
                 "FROM json_each(metadata,'$.tracking_causes') WHERE json_extract(value,'$.condition')='unattended')", (second,))])
 
         assert await unattended(0) == await unattended(599) == []
-        assert await unattended(600) == ([] if explicit else [(FD,)])
+        assert await unattended(600) == ([] if explicit else [(successor["stream_id"],)])
         record_testsuite_property("phase_a_journey", "handoff_named_reply" if explicit else "handoff_context_reply")
         if not explicit:
             record_testsuite_property("phase_a_journey", "handoff_context_unattended_after_grace")
