@@ -341,6 +341,83 @@ def test_next_wake_reservation_keeps_one_owner(scenario, tmp_path, monkeypatch, 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("wrong_owner", [False, True], ids=["bound", "wrong-owner"])
+def test_attached_send_settles_from_the_stamped_native_input(tmp_path, monkeypatch, wrong_owner):
+    from codex_rollout_norm import normalize_codex_rollout_record
+    from ingest import append_ingested_event
+    from notification_answer_fixture import fixture
+    from submission_events import provider_text_digest
+    from v2_runtime import iso_now
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+    monkeypatch.setattr("comms.SUBMISSION_EVIDENCE_TIMEOUT_S", 0.05)
+
+    async def run():
+        async with fixture(tmp_path, host="fixture-host") as (_, _, comms, provider, sessions, store):
+            target = "fixture-host:v2-test"
+            composite = _desk(store, target, sessions.get(target)["session_generation"])
+            digest = comms.front_desk_digest = composite.front_desk_digest
+            comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+            comms.ingest = SimpleNamespace(local_host="fixture-host",
+                generation_of=lambda row: row["session_generation"], hint=lambda *_: False)
+            trigger = "Check the queue."
+            request = "send-front-desk-trigger"
+            await comms.tell({"stream_id": target, "message": "receipt: held work", "tell_id": "held"})
+            await digest.tick()
+            batch_id, = digest.offers
+            event_id = None
+
+            async def discard(_frame):
+                pass
+
+            async def ingest(wire):
+                nonlocal event_id
+                event, = normalize_codex_rollout_record({
+                    "type": "response_item", "timestamp": iso_now(),
+                    "payload": {"type": "message", "id": "native-trigger", "role": "user",
+                                "content": [{"type": "input_text", "text": wire}]}},
+                    host="fixture-host", session_name="v2-test", session_id="native-session")
+                if wrong_owner:
+                    wrong = await store.append_send_receipt(
+                        to_stream_id=target, request_id="send-some-other-input", receipt_id="receipt-other",
+                        state="accepted", wire_text=wire, display_text=trigger,
+                        attachments=[], delivery="accepted", submission_confirmed=False)
+                    event.update(request_id=wrong["request_id"], receipt_id=wrong["receipt_id"])
+                event_id = await append_ingested_event(store, discard, event, recent_limit=100)
+
+            provider.user = ingest
+            original_paste = provider.paste
+
+            async def paste(name, text, *, on_enter=None):
+                if on_enter is not None:
+                    on_enter(time.monotonic())
+                await original_paste(name, text)
+
+            provider.paste = paste
+            result = await comms.send({"stream_id": target, "text": trigger, "request_id": request,
+                                       "_auth_context": {"operator_authenticated": True}})
+            wire, = provider.pastes
+            assert wire.startswith(trigger) and "receipt: held work" in wire
+            event = await store.submit(lambda conn: json.loads(conn.execute(
+                "SELECT event_json FROM session_event_tail WHERE event_id=?", (event_id,)).fetchone()[0]))
+            assert event["text"] == trigger
+            assert event["provider_text_digest"] == provider_text_digest(wire)
+            assert event["receipt_id"] == ("receipt-other" if wrong_owner else result["receipt_id"])
+
+            monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "off")
+            await digest.tick(now=time.time() + 3605)
+            batch = await store.outbound_notice_for_dedupe(batch_id)
+            assert bool(batch["delivered_at"]) is not wrong_owner
+            assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+            if not wrong_owner:
+                metadata = json.loads(batch["metadata"])
+                assert metadata["delivery_path"] == "genuine_wake"
+                assert metadata["proof_event_id"] == event_id
+                assert metadata["trigger_receipt_id"] == result["receipt_id"]
+
+    asyncio.run(run())
+
+
 def test_delivery_does_not_claim_lane_from_a_previous_membership(tmp_path):
     async def run():
         store = Store(str(tmp_path / "store.db"))

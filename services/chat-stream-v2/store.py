@@ -1197,13 +1197,15 @@ def _bound_send_user_is_valid(conn, claim, binding):
     ))
 
 
-def _foreground_send_user(conn, target, source, wire):
+def physical_send_user_occurrence(conn, target, source, wire, *, scope=None):
+    """Resolve the physical owner's USER in the supplied or current lifecycle."""
     from tell_proof import send_proofs
 
     physical = _physical_send_rows(conn, target, source)
     if not physical:
         return None
-    scope = _history_lifecycle_conn(conn, target, None)
+    if scope is None:
+        scope = _history_lifecycle_conn(conn, target, None)
     if _send_attempt_lifecycle(conn, physical) != scope:
         return None
     candidates = [payload for payload, _ in send_proofs(conn, target, wire, scope=scope)]
@@ -8484,7 +8486,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 binding = decoded.get("_input_proof") if decoded else None
                 if isinstance(binding, dict) and binding.get("proof_event_id") is not None:
                     wire = binding["wire_text"]
-                    proof = _foreground_send_user(conn, target, (request, receipt), wire)
+                    proof = physical_send_user_occurrence(conn, target, (request, receipt), wire)
                     if proof is not None and binding["proof_event_id"] in proof.member_ids:
                         binding.update(proof_event_id=proof.anchor, proof_event_at=proof.timestamp)
                         metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
@@ -9697,7 +9699,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                 continue
                         else:
                             if native_user is None:
-                                occurrence = _foreground_send_user(conn, stream_id, (request, receipt), wire)
+                                occurrence = physical_send_user_occurrence(conn, stream_id, (request, receipt), wire)
                                 native_user = occurrence.member_ids if occurrence is not None else frozenset()
                             if event["daemon_seq"] not in native_user:
                                 continue

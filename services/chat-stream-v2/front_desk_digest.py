@@ -21,7 +21,9 @@ from commit_wake import CommitWake
 from message_envelopes import build_message_envelope
 from screen_monitor_principal import ACTOR as SCREEN_MONITOR_ACTOR
 from sessions import VerbError
+from store import physical_send_user_occurrence
 from store_routing import _insert_outbound_notice_conn, _outbound_notice_digest
+from submission_events import provider_text_digest
 from tell_proof import delivery_wire
 from tmux_transport import assert_injectable
 from v2_runtime import env_number, iso_now, primary_assistant_name
@@ -412,15 +414,17 @@ class FrontDeskDigest:
                 by_batch.setdefault(nid, []).append(delivery)
         sends = {}
         for row in conn.execute(
-            "SELECT receipt_id,meta_json FROM v2_send_receipts WHERE created_at >= ? "
+            "SELECT to_stream_id,request_id,receipt_id,meta_json FROM v2_send_receipts WHERE created_at >= ? "
             "AND json_extract(meta_json,'$._input_proof.front_desk_attachment') IS NOT NULL ORDER BY rowid",
             (datetime.fromtimestamp(earliest, UTC).isoformat(),),
         ):
             meta = json.loads(row['meta_json'])
-            sends[row['receipt_id']] = None if meta.get('pool_input_not_started') else meta['_input_proof']
-        for receipt, proof in sends.items():
+            source = row['to_stream_id'], row['request_id'], row['receipt_id']
+            sends[source] = None if meta.get('pool_input_not_started') else meta['_input_proof']
+        for (_target, request, receipt), proof in sends.items():
             if proof is not None:
-                delivery = {**proof, 'text': proof['wire_text'], 'send_receipt_id': receipt}
+                delivery = {**proof, 'text': proof['wire_text'], 'send_request_id': request,
+                            'send_receipt_id': receipt}
                 for nid in proof['front_desk_attachment']['batch_ids']:
                     by_batch.setdefault(nid, []).append(delivery)
         return by_batch
@@ -448,15 +452,30 @@ class FrontDeskDigest:
             "WHERE stream_id=? AND session_created_at=? AND event_id>? ORDER BY event_id",
             (target, birth, attempt['proof_watermark']),
         )
+        wire = attempt['text']
+        send_source = (attempt.get('send_request_id'), attempt.get('send_receipt_id'))
+        send_digest = (provider_text_digest(wire) if all(send_source)
+                       and not attempt.get('front_desk_dispatch_id') else None)
         matches = []
         for row in cursor:
             event = json.loads(row['event_json'])
             raw = event.get('raw') or {}
             native = (event.get('kind') == 'USER' or
                       (event.get('kind') == 'TELL' and isinstance(raw.get('peer_wire_text'), str)))
-            if (native and delivery_wire(event) == attempt['text']
-                    and not raw.get('is_sidechain')
-                    and raw.get('subtype') not in {'queued-command', 'synthetic-user'}):
+            if (not native or raw.get('is_sidechain')
+                    or raw.get('subtype') in {'queued-command', 'synthetic-user'}):
+                continue
+            exact_wire = delivery_wire(event) == wire
+            if (send_digest is not None and event['kind'] == 'USER'
+                    and (event.get('provider_text_digest') == send_digest
+                         or exact_wire and (event.get('request_id') or event.get('receipt_id')))):
+                # Ingest may retain only the send's caption. The C4 resolver
+                # validates the native occurrence and its physical receipt.
+                occurrence = physical_send_user_occurrence(
+                    conn, target, send_source, wire, scope=(birth, generation),
+                )
+                return occurrence.anchor if occurrence and row['event_id'] in occurrence.member_ids else None
+            if exact_wire:
                 matches.append(row['event_id'])
                 if len(matches) > 1:
                     return None
