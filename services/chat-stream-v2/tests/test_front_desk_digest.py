@@ -239,6 +239,92 @@ def test_quiet_holds_share_the_oldest_deadline(mode, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("scenario", ["wake", "quiet", "reopen_oversized", "switch_off", "off", "oldest_too_large"])
+def test_oversized_holds_keep_the_oldest_fitting_prefix(scenario, tmp_path, monkeypatch):
+    import front_desk_digest
+    from notification_answer_fixture import fixture
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "off" if scenario == "off" else "on")
+    limit = front_desk_digest.CONTEXT_BYTES
+
+    async def run():
+        async with fixture(tmp_path, host="fixture-host") as (_, queue, comms, provider, sessions, store):
+            target = "fixture-host:v2-test"
+
+            def bind_digest():
+                composite = _desk(store, target, sessions.get(target)["session_generation"])
+                comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+                comms.front_desk_digest = queue.front_desk_digest = composite.front_desk_digest
+                return composite.front_desk_digest
+
+            digest = bind_digest()
+            comms.ingest = SimpleNamespace(local_host="fixture-host")
+            if scenario == "reopen_oversized":
+                monkeypatch.setattr(front_desk_digest, "CONTEXT_BYTES", limit * 2)
+            start = time.time()
+            member_ids = []
+            for offset, label in [(0, "oldest"), (20, "later")]:
+                size = 3000 if scenario == "oldest_too_large" and label == "oldest" else 1600
+                result = await comms.tell({"stream_id": target, "tell_id": f"hold-{label}",
+                                           "message": f"receipt: {label} " + "é" * size})
+                member = result["front_desk_hold_id"]
+                member_ids.append(member)
+
+                def stamp(conn):
+                    with conn:
+                        conn.execute("UPDATE v2_outbound_notices SET created_at=? WHERE notice_id=?",
+                                     (_iso(start + offset), member))
+
+                await store.submit(stamp)
+                await digest.tick(now=start + offset)
+
+            original_rows = await digest._rows(target)
+            batch_id = next(iter(digest.offers), None)
+            if scenario in {"reopen_oversized", "switch_off"}:
+                monkeypatch.setattr(front_desk_digest, "CONTEXT_BYTES", limit)
+                if scenario == "switch_off":
+                    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "off")
+                    assert digest.offers[batch_id]["metadata"]["member_notice_ids"] == member_ids[:1]
+                store.stop()
+                store.start()
+                digest = bind_digest()
+                await digest.tick(now=start + 21)
+                assert list(digest.offers) == ([batch_id] if scenario == "reopen_oversized" else [])
+
+            attaches = scenario in {"wake", "reopen_oversized"}
+            if scenario != "quiet":
+                await queue.enqueue(kind="wake", dedupe_key="wake", recipient_stream_id=target,
+                                    body="Handle the immediate input first.", tell_id="wake")
+                assert await queue.deliver_now("wake")
+                assert len(provider.pastes) == 1
+                assert ("receipt: oldest" in provider.pastes[0]) == attaches
+                assert "receipt: later" not in provider.pastes[0]
+            if attaches:
+                await digest.tick(now=start + 3600.01)
+                settled = await store.outbound_notice_for_dedupe(batch_id)
+                assert settled["delivered_at"] is not None
+                metadata = json.loads(settled["metadata"])
+                assert metadata["member_notice_ids"] == member_ids[:1]
+                assert metadata["delivery_path"] == "genuine_wake" and metadata["proof_event_id"]
+                assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+                await digest.tick(now=start + 3620.01)
+            else:
+                await digest.tick(now=start + 3600.01)
+
+            due, = await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+            expected = member_ids[1:] if attaches else member_ids
+            deadline = await store.outbound_notice_for_dedupe(due)
+            assert json.loads(deadline["metadata"])["member_notice_ids"] == expected
+            assert deadline["body"] == digest._block(original_rows[1:] if attaches else original_rows, due)
+            assert await queue.deliver_now(due)
+            assert "receipt: later" in provider.pastes[-1]
+            assert ("receipt: oldest" in provider.pastes[-1]) != attaches
+            await digest.tick(now=start + 3700)
+            assert not await store.list_outbound_notice_ids(kinds={"lane_digest"}, force=True)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("scenario", [
     "timer_first", "trigger_first", "late_after_reopen", "formatter_fault", "not_started", "working",
 ])
