@@ -205,6 +205,7 @@ def test_ordinary_send_outcomes_history_and_replay_keep_request_meta(tmp_path, m
     """Run the actual send lane; only the provider counterpart is simulated."""
     from ingest import append_ingested_event
     from test_send_semantics import FakeTmux, _new_comms, _open, HOST, NAME
+    from v2_runtime import iso_now
 
     async def go():
         tmux = FakeTmux()
@@ -223,14 +224,18 @@ def test_ordinary_send_outcomes_history_and_replay_keep_request_meta(tmp_path, m
             )])
             assert [row["state"] for row in original_rows] == ["accepted", "accepted", "landed"]
             private_meta = [json.loads(row["meta_json"]) for row in original_rows]
-            assert private_meta[0] == expected
+            target_lifecycle = await store.fetch_session(HOST, NAME)
+            assert private_meta[0] == {
+                **expected,
+                "_send_lifecycle": [target_lifecycle["created_at"], target_lifecycle["session_generation"]],
+            }
             assert [normalize_send_meta(meta) for meta in private_meta] == [expected] * 3
             assert set(private_meta[1]) == set(expected) | {"_input_proof"}
             assert private_meta[2] == private_meta[1]
             event = {
                 "kind": "USER", "stream_id": target, "provider": "claude",
                 "text": "voice transcript", "request_id": "send-voice-outcome",
-                "timestamp": "2026-10-05T16:00:00Z",
+                "timestamp": iso_now(),
                 "raw": {"jsonl_record_uuid": "voice-outcome", "jsonl_event_index": 0},
             }
             casts = []
@@ -437,7 +442,7 @@ def test_existing_receipt_history_projects_and_replays_first_request_meta(tmp_pa
             receipt = await store.get_send_receipt(target, request)
             assert receipt["state"] == "landed"
             assert receipt.get("meta", {}) == expected
-            # Projection works before any replay appends a new row.
+            # Projection uses the original metadata before and after replay.
             casts = []
             async def broadcast(frame):
                 casts.append(frame)
@@ -477,8 +482,7 @@ def test_existing_receipt_history_projects_and_replays_first_request_meta(tmp_pa
                 "SELECT * FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? ORDER BY rowid",
                 (target, request),
             )])
-            assert after[:len(prior)] == prior
-            assert json.loads(after[-1]["meta_json"]) == expected
+            assert after == prior
         finally:
             store.stop()
 

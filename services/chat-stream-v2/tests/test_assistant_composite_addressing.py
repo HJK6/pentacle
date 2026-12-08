@@ -236,16 +236,17 @@ def test_alias_send_lands_at_a_with_ordinary_physical_receipt(tmp_path):
 
 def test_alias_send_same_request_at_a_coalesces(tmp_path):
     async def body(h):
-        await h.send(request_id="request-example-1")
+        original = await h.send(request_id="request-example-1")
         replay = await h.send(request_id="request-example-1")
         assert replay["coalesced"] is True and replay["do_not_resubmit"] is True
+        assert replay["receipt_id"] == original["receipt_id"]
         assert replay["reconcile_command"] == f"agent-orch send-receipt {SEAT_A} request-example-1"
         assert h.inputs_at(SEAT_A) == 1
-        assert await h.receipts() == (2, 4)  # Includes the daemon pre-input proof row.
+        assert await h.receipts() == (1, 3)  # Exact replay keeps the original receipt.
         # A sequential independent invocation: fresh request, same msg_id/body.
         await h.send(request_id="request-example-2")
         assert h.inputs_at(SEAT_A) == 2
-        assert await h.receipts() == (3, 7)  # Includes the daemon pre-input proof row.
+        assert await h.receipts() == (2, 6)
     _run(tmp_path, body)
 
 
@@ -322,7 +323,8 @@ def test_alias_send_digest_holds_routine_peer_and_plain_rebind_leaves_hold(tmp_p
         assert await h.receipts() == (1, 2)  # P0/R1/H2, E0
         replay = await h.send(request_id="request-example-1", _auth_context=dual)
         assert replay["coalesced"] is True
-        assert await h.receipts() == (2, 3)  # same-target coalescing adds no hold
+        assert replay["receipt_id"] == held["receipt_id"]
+        assert await h.receipts() == (1, 2)
         holds = await h.holds()
         assert [recipient for _, recipient in holds] == [SEAT_A]
         await h.move_to_b()
@@ -334,7 +336,7 @@ def test_alias_send_digest_holds_routine_peer_and_plain_rebind_leaves_hold(tmp_p
         gate = await h.send(request_id="request-example-2", text="GATE: synthetic decision",
                             _auth_context=dual)
         assert gate["delivery"] == "landed" and h.inputs_at(SEAT_B) == 1
-        assert (h.inputs_at(SEAT_A), *await h.receipts(SEAT_A), *await h.receipts(SEAT_B)) == (0, 2, 3, 2, 5)
+        assert (h.inputs_at(SEAT_A), *await h.receipts(SEAT_A), *await h.receipts(SEAT_B)) == (0, 1, 2, 2, 5)
     _run(tmp_path, body, digest=True)
 
 

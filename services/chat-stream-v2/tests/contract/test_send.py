@@ -136,6 +136,20 @@ def test_busy_lane_send_lands_once(chat):
 
 def test_c4_overlapping_send_and_disconnected_initiator(chat):
     """C4: server.py:1851-1856,5609-5643; comms.py:2281-2347; store.py:6468-6541."""
+    _c4_disconnected_send(chat, late_user=False)
+
+
+def test_c4_user_arrives_after_pending_receipt(chat):
+    """A real disposable daemon must settle a detached send after late transcript proof."""
+    _c4_disconnected_send(chat, late_user=True)
+
+
+def test_c4_exact_then_rotated_replay_before_user(chat):
+    """The exact replay must preserve the original attempt for a later rotated replay."""
+    _c4_disconnected_send(chat, late_user=True, exact_first=True)
+
+
+def _c4_disconnected_send(chat, *, late_user, exact_first=False):
     chat.start()
     initiating, retrying, observer = (chat.client() for _ in range(3))
     for client in (initiating, retrying, observer):
@@ -145,11 +159,26 @@ def test_c4_overlapping_send_and_disconnected_initiator(chat):
     first_id, second_id, text = unique("send"), unique("send"), unique("same-body")
     payload = {"type": "send", "to_stream_id": seat.stream_id,
                "optimistic_id": unique("optimistic"), "text": text}
+    fields = {key: value for key, value in payload.items() if key != "type"}
     initiating.send({**payload, "request_id": first_id})
     chat.wait_for_input(seat, text)
     claimed = _receipt(observer, seat, first_id)
     assert claimed["state"] == "accepted" and claimed["attempts"] == 0, claimed
 
+    def replay_pending():
+        # The provider holds the transcript until this durable receipt is visible.
+        pending = observed(lambda: _receipt(observer, seat, first_id),
+                           lambda receipt: receipt["delivery"] == "committed_pending_proof",
+                           description="detached send committed its pending receipt", timeout=5)
+        assert (pending["state"], pending["submission_confirmed"]) == ("accepted", False), pending
+        assert not read_records(seat.transcript)
+        same_request = observer.call("send", request_id=first_id, **fields)
+        assert same_request["coalesced"] is True and same_request["receipt_id"] == claimed["receipt_id"]
+        assert same_request["delivery"] == "committed_pending_proof" and _input_texts(chat, seat) == [text]
+        return pending
+
+    if exact_first:
+        pending = replay_pending()
     retry_start = len(retrying.frames)
     retrying.send({**payload, "request_id": second_id})
     rotated = observed(lambda: _receipt(observer, seat, second_id), bool,
@@ -166,18 +195,23 @@ def test_c4_overlapping_send_and_disconnected_initiator(chat):
     initiating.close()
 
     start = len(observer.frames)
+    if late_user and not exact_first:
+        pending = replay_pending()
     chat.release_user()
     first = _wait_user(observer, seat, start, text)
     landed = observed(lambda: _receipt(observer, seat, first_id),
                       lambda receipt: receipt is not None and receipt["state"] == "landed",
                       description="landed receipt after initiating client disconnected", timeout=5)
     assert landed["request_id"] == first_id and landed["submission_confirmed"] is True, landed
+    assert landed["receipt_id"] == claimed["receipt_id"], landed
+    if late_user:
+        assert landed["attempts"] == pending["attempts"] > 0, landed
     reconnected = chat.client()
     reconnected.subscribe()
-    fields = {key: value for key, value in payload.items() if key != "type"}
     replay = reconnected.call("send", request_id=first_id, **fields)
     expect_landed(replay, seat.stream_id, first_id)
     assert replay["coalesced"] is True and replay["receipt_id"] == landed["receipt_id"], replay
+    assert _receipt(observer, seat, first_id)["receipt_id"] == landed["receipt_id"]
     assert _input_texts(chat, seat) == [text]
 
     independent_id = unique("send")
@@ -185,6 +219,7 @@ def test_c4_overlapping_send_and_disconnected_initiator(chat):
     independent = reconnected.call("send", request_id=independent_id,
                                    **{**fields, "optimistic_id": unique("optimistic")})
     expect_landed(independent, seat.stream_id, independent_id)
+    assert independent["receipt_id"] != landed["receipt_id"]
     second = _wait_user(observer, seat, start, text)
     assert second["daemon_seq"] > first["daemon_seq"] and event_stamp(second) != event_stamp(first)
     assert _input_texts(chat, seat) == [text, text]

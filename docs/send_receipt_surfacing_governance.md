@@ -7,9 +7,27 @@ Governance ruling: necessity=make delivery state observable; reused substrate=ex
 
 The durable receipt uses the existing daemon and adds no background actor, token, or private endpoint. A receipt contains a request id, optimistic id, bounded status, and server timestamp. Duplicate request ids resolve to the existing receipt. An explicit retry of a known failure creates a new request id. Retry on an indeterminate row reconciles the original request id at any age, including after a daemon restart. Its row shows Delivery uncertain with a Retry action; concurrent clicks cannot create another in-flight dispatch. Reconciliation errors keep that identity and uncertainty until authoritative receipt evidence settles the row. Tests use a temporary database and synthetic text.
 
+## Replay identity and USER proof
+
+An exact request replay observes the physical attempt already bound to that
+key. Changing the replay payload or actor does not append a receipt or change
+the attempt's attribution. A new request key can bind an alias within 60
+seconds, including the boundary, of a matching admission. Matching uses the
+target lifecycle, actor and trust provenance, nonempty optimistic ID, display
+text, and ordered attachment descriptors. Each alias has its own query key
+and admission metadata. The send result carries the physical receipt ID.
+
+The daemon checks the physical pair and any stamped alias against the original
+claim before crediting a durable provider USER occurrence. A bound alias keeps
+its proof relationship after the admission window expires. An incompatible
+historical stamp cannot prove a send, and an unresolved alias stays
+unconfirmed. A matching explicit retry can replace an alias only after the
+linked physical attempt records a verified attachment fetch or stage failure
+before input.
+
 ## Caption resolution for a committed-but-unconfirmed receipt (issue #5)
 
-A send whose paste the daemon committed but whose landed proof it could not confirm (a busy agent queues the input) records a committed-pending receipt — state `not_landed`/`accepted`, delivery `not_landed`/`committed_pending_proof`/`proof_pending` — not a failure. There is no path that upgrades such a receipt to `landed` once the durable USER echo arrives. So the caption rule, applied only to an already-correlated direct-ID echo (client-origin row, `receiptDirectMatch`, and a strictly-numeric finite `correlatedDaemonSeq`), reads those committed states as **Sent**: the echo is the terminal's own confirmation of receipt. `landed` is Sent and `proof_unavailable` is Failed as before; a blank, whitespace, or unrecognized receipt is an unresolved partial and stays Sending. This captions an already-bound row per the daemon's committed assertion; it does not change which echo correlates. Per-attempt/session correlation identity is a separate concern (retry reuses the optimistic id; the process-local id counter resets on reload), tracked outside this note.
+A send whose paste the daemon committed but whose landed proof it could not confirm (a busy agent queues the input) records a committed-pending receipt — state `not_landed`/`accepted`, delivery `not_landed`/`committed_pending_proof`/`proof_pending` — not a failure. Ingest appends a confirmed `landed` receipt when a durable USER echo uniquely proves the original send in its original generation. The caption rule, applied only to an already-correlated direct-ID echo (client-origin row, `receiptDirectMatch`, and a strictly-numeric finite `correlatedDaemonSeq`), reads those committed states as **Sent**: the echo is the terminal's own confirmation of receipt. `landed` is Sent and `proof_unavailable` is Failed as before; a blank, whitespace, or unrecognized receipt is an unresolved partial and stays Sending. This captions an already-bound row per the daemon's committed assertion; it does not change which echo correlates. Per-attempt/session correlation identity is a separate concern (retry reuses the optimistic id; the process-local id counter resets on reload), tracked outside this note.
 
 ## Committed results for installed clients
 
@@ -23,7 +41,7 @@ acknowledgement. This adds no dispatch or receipt mutation.
 
 ## Provider native queue (`provider_queued`)
 
-Claude Code and Codex accept input typed during a running turn into their own queue (Claude: the prompt sits above the spinner with `ctrl+x ctrl+s to send now`; Codex: under `Messages to be submitted after next tool call`) and submit it only when the turn yields. The daemon treats that as delivered — `state`/`delivery` stay `landed`, `submission_confirmed: true` — and adds `provider_queued: true` to `send.result` when a post-delivery capture shows the prompt in that queue; the receipt records `reason: "provider_queued"`. A coalesced replay of such a send keeps `provider_queued: true` and records `reason: "coalesced_replay:<winner>;provider_queued"`. The capture is informational: it never changes the delivery classification, and a missed capture degrades to the ordinary landed path.
+Claude Code and Codex accept input typed during a running turn into their own queue and submit it when the turn yields. The daemon reports confirmed queue admission as `landed`, with `provider_queued: true` in the send result and `reason: "provider_queued"` in the physical receipt. A new alias of a queued attempt records `reason: "coalesced_replay:<winner>;provider_queued"`. Exact replays preserve the queued flag and observe the existing receipt.
 
 Client captions for the latest uncorrelated client-origin row: `provider_queued` → **Queued**; `landed` without it (optimistic status `acked`) → **Sent** at once, without waiting for the transcript echo; otherwise **Sending**. The correlated USER echo then applies the rules above. `provider_queued` is distinct from `committed_pending_proof` (submission proof not yet surfaced) and from the client-side hold (`turn_queued`, which alone drives queued-send flushing); it does not change `PentacleSendState`.
 

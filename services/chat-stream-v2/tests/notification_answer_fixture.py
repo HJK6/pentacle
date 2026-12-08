@@ -9,6 +9,7 @@ from sessions import Sessions
 from main import assemble_sessions
 from spawnctl import SpawnCtl
 from store import Store
+from v2_runtime import iso_now
 
 class Provider:
     def __init__(self, store, host="hosta"):
@@ -18,6 +19,7 @@ class Provider:
         self.pause_before = self.pause_after = False
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
+        self.stamp_send_echo = False
     async def capture(self, name):
         return 'OpenAI Codex\n─────────\n› \n  gpt-6-astra high'
     async def paste(self, name, text):
@@ -31,10 +33,13 @@ class Provider:
             await self.release.wait()
     async def user(self, text):
         session = await self.store.fetch_session(self.host, 'v2-test')
-        await self.store.append_session_event(f'{self.host}:v2-test',
-            {'stream_id':f'{self.host}:v2-test','host':self.host,'provider':'codex',
-             'session_name':'v2-test','session_id':session['session_generation'],
-             'timestamp':'2026-09-16T05:03:01.000Z','kind':'USER','text':text},
+        event = {'stream_id':f'{self.host}:v2-test','host':self.host,'provider':'codex',
+                 'session_name':'v2-test','session_id':session['session_generation'],
+                 'timestamp':'2026-09-16T05:03:01.000Z','kind':'USER','text':text}
+        if self.stamp_send_echo:
+            event['timestamp'] = iso_now()
+            event = await self.store.stamp_event_with_send_receipt(event)
+        await self.store.append_session_event(f'{self.host}:v2-test', event,
             identity='native:'+str(len(self.pastes))+':'+text,limit=500)
     async def run(self, *args, **kwargs): return 0, ''
 

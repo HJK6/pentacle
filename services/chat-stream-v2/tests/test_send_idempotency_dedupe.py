@@ -21,6 +21,7 @@ receipt reconciliation, disconnect and client boundaries.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -287,6 +288,337 @@ def test_attachment_failure_then_recovery_retry_delivers(tmp_path: Path) -> None
             assert not r2.get("coalesced"), "retry after failure must not coalesce"
             assert r2["delivery"] == "landed"
             assert len(tmux.pastes) == 1, "recovered retry must deliver exactly once"
+        finally:
+            store.stop()
+
+    _run(go())
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["after-failure", "coalesced-before-failure"])
+@pytest.mark.parametrize("failure", ["fetch", "stage"])
+def test_attachment_failure_then_recovery_retry_variants(tmp_path: Path, overlap: bool, failure: str) -> None:
+    """Case 07: a known pre-input failure permits one fresh physical attempt."""
+    from comms import AttachmentStageError
+
+    async def go() -> None:
+        tmux = FakeTmux()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class HeldBlob(FakeBlobStore):
+            async def read_verified(self, *args, **kwargs):
+                if overlap and self.error is not None:
+                    entered.set()
+                    await release.wait()
+                return await super().read_verified(*args, **kwargs)
+
+        blobs = HeldBlob(error=ValueError("missing blob"))
+        comms, store, sessions = _new_comms(tmux, tmp_path, blob_store=blobs)
+        if failure == "stage":
+            materialize = comms.attachment_materializer.materialize
+
+            async def fail_staging(*args, **kwargs):
+                if blobs.error is not None:
+                    if overlap:
+                        entered.set()
+                        await release.wait()
+                    raise AttachmentStageError("fixture staging unavailable")
+                return await materialize(*args, **kwargs)
+
+            comms.attachment_materializer.materialize = fail_staging
+        original = None
+        try:
+            await _open(comms, sessions)  # claude provider
+            base = {"stream_id": STREAM, "message": "caption", "attachments": [VALID],
+                    "optimistic_id": "optimistic_att_1", "_auth_context": AUTH}
+            retry = {**base, "request_id": "retry-att-2" if overlap else "retry-att-1"}
+            original = asyncio.create_task(comms.send({**base, "request_id": "retry-att-1"}))
+            if overlap:
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                pending = await comms.send(retry)
+                assert pending["coalesced"] and pending["delivery"] == "accepted"
+                pending_replay = await comms.send(retry)
+                assert pending_replay["coalesced"] and pending_replay["delivery"] == "accepted"
+                assert pending_replay["receipt_id"] == pending["receipt_id"]
+                assert tmux.pastes == []
+                release.set()
+            r1 = await asyncio.wait_for(original, timeout=3)
+            assert (r1["delivery"], r1["reason"]) == ("not_landed", f"attachment_{failure}_failed")
+            assert tmux.pastes == [], "failed materialization must not paste"
+            # Blob becomes available; operator retries the same logical message.
+            blobs.error = None
+            r2 = await comms.send(retry)
+            assert not r2.get("coalesced"), "retry after failure must not coalesce"
+            assert r2["delivery"] == "landed"
+            assert r2["receipt_id"] != r1["receipt_id"]
+            receipt = await store.get_send_receipt(STREAM, retry["request_id"])
+            assert receipt["receipt_id"] == r2["receipt_id"] and receipt["submission_confirmed"]
+            replay = await comms.send(retry)
+            assert replay["coalesced"] and replay["receipt_id"] == r2["receipt_id"]
+            assert len(tmux.pastes) == 1, "recovered retry must deliver exactly once"
+        finally:
+            release.set()
+            try:
+                if original is not None and not original.done():
+                    await asyncio.wait_for(original, timeout=3)
+            finally:
+                store.stop()
+
+    _run(go())
+
+
+async def _append_legacy_mirror(comms, plan, request_id, receipt_id, winner):
+    """Persist the snapshot an older daemon would append after resolving a winner."""
+    source = winner["replay_source"]
+    snapshot = replace(plan, meta={**plan.meta, "_replay_source": source})
+    await comms._append_send_receipt(
+        snapshot, request_id=request_id, receipt_id=receipt_id,
+        state=winner["state"], delivery=winner["delivery"],
+        submission_confirmed=winner["submission_confirmed"], attempts=winner.get("attempts"),
+        reason=f"coalesced_replay:{source[0]}",
+    )
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_alias_can_recover_after_rebound_owner_also_fails(tmp_path, failures):
+    async def go():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class HeldBlob(FakeBlobStore):
+            async def read_verified(self, *args, **kwargs):
+                if self.error:
+                    entered.set()
+                    await release.wait()
+                return await super().read_verified(*args, **kwargs)
+
+        blob, tmux = HeldBlob(error=ValueError("fixture blob unavailable")), FakeTmux()
+        comms, store, sessions = _new_comms(tmux, tmp_path, blob_store=blob)
+        owners = []
+
+        async def send(request):
+            return await comms.send({
+                "stream_id": STREAM, "text": "caption", "attachments": [VALID],
+                "optimistic_id": "rebound-attachment", "_auth_context": AUTH, "request_id": request,
+            })
+
+        try:
+            await _open(comms, sessions)
+            failed_pairs = set()
+            for request in ("send-original", "send-replacement")[:failures]:
+                entered.clear()
+                release.clear()
+                owner = asyncio.create_task(send(request))
+                owners.append(owner)
+                await asyncio.wait_for(entered.wait(), 2)
+                alias = await send("send-alias")
+                release.set()
+                failed = await owner
+                assert failed["reason"] == "attachment_fetch_failed" and not tmux.pastes
+                assert alias["coalesced"] and alias["receipt_id"] == failed["receipt_id"]
+                failed_pairs.add(failed["receipt_id"])
+            assert len(failed_pairs) == failures
+            blob.error = None
+            recovered, contender = await asyncio.gather(send("send-alias"), send("send-alias"))
+            read = await store.get_send_receipt(STREAM, "send-alias")
+            assert recovered["receipt_id"] == contender["receipt_id"] == read["receipt_id"]
+            assert read["state"] == "landed" and read["receipt_id"] not in failed_pairs
+            assert (await send("send-alias"))["receipt_id"] == read["receipt_id"]
+            assert len(tmux.pastes) == 1
+        finally:
+            release.set()
+            await asyncio.gather(*owners, return_exceptions=True)
+            store.stop()
+
+    _run(go())
+
+
+@pytest.mark.parametrize("ordering", ["replacement-pending", "same-key-landed", "same-key-user-proof"])
+def test_delayed_attachment_mirrors_do_not_hide_replacement(tmp_path, monkeypatch, ordering):
+    """Hold old mirrors across failure and recovery and count actual pane inputs."""
+    async def go():
+        fetch_started = [asyncio.Event(), asyncio.Event()]
+        release_fetch = [asyncio.Event(), asyncio.Event()]
+        held_aliases = {key: asyncio.Event() for key in ("send-mirror", "send-second-mirror")}
+        release_aliases = asyncio.Event()
+
+        class HeldBlob(FakeBlobStore):
+            fetch_count = 0
+
+            async def read_verified(self, *args, **kwargs):
+                index = self.fetch_count
+                self.fetch_count += 1
+                if index < len(fetch_started):
+                    fetch_started[index].set()
+                    await release_fetch[index].wait()
+                if index == 0:
+                    raise ValueError("first attachment fetch failed")
+                return await super().read_verified(*args, **kwargs)
+
+        blobs = HeldBlob()
+        tmux = FakeTmux(fail_phase="body_maybe_pasted" if ordering == "same-key-user-proof" else None)
+        comms, store, sessions = _new_comms(tmux, tmp_path, blob_store=blobs)
+        read = store.get_send_receipt
+        reply = comms._coalesced_send_result
+
+        async def hold_first_mirror_reply(plan, *, request_id, receipt_id, winner):
+            started = held_aliases.get(request_id)
+            if started is not None and not started.is_set():
+                started.set()
+                await release_aliases.wait()
+                await _append_legacy_mirror(comms, plan, request_id, receipt_id, winner)
+            return await reply(plan, request_id=request_id, receipt_id=receipt_id, winner=winner)
+
+        monkeypatch.setattr(comms, "_coalesced_send_result", hold_first_mirror_reply)
+        original = {"stream_id": STREAM, "request_id": "send-original", "text": "caption", "attachments": [VALID],
+                    "optimistic_id": "optimistic-delayed-mirror", "_auth_context": AUTH}
+        mirrors = [{**original, "request_id": key} for key in held_aliases]
+        recovery = original if ordering == "replacement-pending" else mirrors[0]
+        tasks = []
+
+        def send(message):
+            task = asyncio.create_task(comms.send(message))
+            tasks.append(task)
+            return task
+
+        try:
+            async with asyncio.timeout(8):
+                await _open(comms, sessions)
+                failed = send(original)
+                await fetch_started[0].wait()
+                delayed = [send(message) for message in mirrors]
+                for started in held_aliases.values():
+                    await started.wait()
+                release_fetch[0].set()
+                assert (await failed)["reason"] == "attachment_fetch_failed" and not tmux.pastes
+
+                replacement = send(recovery)
+                await fetch_started[1].wait()
+                owner = await read(STREAM, recovery["request_id"])
+                if ordering != "replacement-pending":
+                    release_fetch[1].set()
+                    assert (await replacement)["receipt_id"] == owner["receipt_id"]
+                release_aliases.set()
+                assert all(reply["coalesced"] for reply in await asyncio.gather(*delayed))
+
+                current = await read(STREAM, recovery["request_id"])
+                assert current["receipt_id"] == owner["receipt_id"], current
+                if ordering == "replacement-pending":
+                    replays = await asyncio.gather(*(send(message) for message in mirrors))
+                    assert all(reply.get("coalesced") and reply["receipt_id"] == owner["receipt_id"]
+                               for reply in replays), replays
+                    assert not tmux.pastes
+                    release_fetch[1].set()
+                    assert (await replacement)["delivery"] == "landed"
+                elif ordering == "same-key-user-proof":
+                    event = dict(kind="USER", stream_id=STREAM, provider="claude", text=tmux.pastes[0],
+                                 timestamp=iso_now(), request_id=recovery["request_id"], receipt_id=owner["receipt_id"])
+                    assert await store.append_session_event(STREAM, event, identity="replacement-user", limit=100)
+                landed = await read(STREAM, recovery["request_id"])
+                assert (landed["receipt_id"], landed["state"], landed["submission_confirmed"]) == (
+                    owner["receipt_id"], "landed", True,
+                )
+                replay = await comms.send(recovery)
+                assert replay["coalesced"] and replay["receipt_id"] == owner["receipt_id"]
+                claims = await store.submit(lambda conn: conn.execute(
+                    "SELECT COUNT(DISTINCT receipt_id) FROM v2_send_receipts WHERE to_stream_id=? "
+                    "AND (reason IS NULL OR reason NOT LIKE 'coalesced_replay:%')", (STREAM,),
+                ).fetchone()[0])
+                assert blobs.fetch_count == claims == 2 and len(tmux.pastes) == 1
+        finally:
+            release_aliases.set()
+            for ready in release_fetch:
+                ready.set()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                store.stop()
+
+    _run(go())
+
+
+@pytest.mark.parametrize("reason", ["attachment_fetch_failed", "attachment_stage_failed"])
+def test_persisted_delayed_alias_keeps_landed_owner_visible(tmp_path, reason):
+    """Plain lookup must recover the current row from the historical append order."""
+    import json
+
+    async def go():
+        path = str(tmp_path / "sessions.db")
+        logical = dict(to_stream_id=STREAM, wire_text=BODY, display_text=BODY, attachments=[VALID],
+                       optimistic_id="optimistic-persisted-mirror", actor_stream_id="operator:op-1")
+        first = dict(**logical, request_id="send-first", receipt_id="receipt-first")
+        recovery = dict(**logical, request_id="send-recovery", receipt_id="receipt-recovery")
+        mirror = {**recovery, "receipt_id": "receipt-delayed-alias"}
+        store = Store(path)
+        store.start()
+        try:
+            await store.open_session(HOST, NAME, provider="claude")
+            await store.append_send_receipt(**first, state="accepted", delivery="accepted",
+                                            submission_confirmed=False)
+            await store.append_send_receipt(**first, state="not_landed", delivery="not_landed",
+                                            submission_confirmed=False, reason=reason)
+            await store.append_send_receipt(**recovery, state="accepted", delivery="accepted",
+                                            submission_confirmed=False)
+            await store.append_send_receipt(**recovery, state="landed", delivery="landed",
+                                            submission_confirmed=True, attempts=1)
+            await store.append_send_receipt(**mirror, state="accepted", delivery="accepted",
+                                            submission_confirmed=False, reason="coalesced_replay:send-first",
+                                            meta_json=json.dumps({"_replay_source": ["send-first", "receipt-first"]}))
+        finally:
+            store.stop()
+
+        store = Store(path)
+        store.start()
+        try:
+            receipt = await store.get_send_receipt(STREAM, recovery["request_id"])
+            assert (receipt["receipt_id"], receipt["delivery"], receipt.get("attempts")) == (
+                recovery["receipt_id"], "landed", 1,
+            ), receipt
+            event = await store.stamp_event_with_send_receipt(dict(kind="USER", stream_id=STREAM, text=BODY))
+            assert event["receipt_id"] == recovery["receipt_id"], event
+            retry = await store.claim_or_coalesce_send(
+                **logical, request_id=recovery["request_id"], receipt_id="unexpected-physical-claim",
+                window_floor="2000-01-01T00:00:00Z",
+            )
+            assert retry["coalesced"] and retry["winner"]["receipt_id"] == recovery["receipt_id"]
+        finally:
+            store.stop()
+
+    _run(go())
+
+
+@pytest.mark.parametrize("witness", [
+    "missing-link", "different-actor", "possibly-pasted", "conflicting-physical", "conflicting-mirror",
+])
+def test_unproved_alias_failure_keeps_duplicate_suppression(witness):
+    import json
+
+    async def go():
+        logical = dict(to_stream_id=STREAM, wire_text=BODY, display_text=BODY, attachments=[VALID],
+                       optimistic_id="optimistic-unproved-failure", actor_stream_id="operator:op-1")
+        original = {**logical, "request_id": "send-source", "receipt_id": "receipt-source"}
+        if witness == "different-actor":
+            original["actor_stream_id"] = "operator:op-2"
+        proof = {"_input_proof": {"proof_watermark": 0}} if witness == "possibly-pasted" else {}
+        store = Store(":memory:")
+        store.start()
+        try:
+            await store.append_send_receipt(**original, state="accepted", delivery="accepted",
+                                            submission_confirmed=False, meta_json=json.dumps(proof))
+            if witness == "conflicting-physical":
+                await store.append_send_receipt(**original, state="landed", delivery="landed",
+                                                submission_confirmed=True, attempts=1)
+            await store.append_send_receipt(**original, state="not_landed", delivery="not_landed",
+                                            submission_confirmed=False, reason="attachment_fetch_failed")
+            source = {} if witness == "missing-link" else {"_replay_source": ["send-source", "receipt-source"]}
+            confirmed = witness == "conflicting-mirror"
+            state = "landed" if confirmed else "accepted"
+            await store.append_send_receipt(**logical, request_id="send-alias", receipt_id="receipt-alias",
+                                            state=state, delivery=state, submission_confirmed=confirmed,
+                                            reason="coalesced_replay:send-source", meta_json=json.dumps(source))
+            retry = await store.claim_or_coalesce_send(**logical, request_id="send-alias", receipt_id="unwanted-claim",
+                                                      window_floor="2000-01-01T00:00:00Z")
+            assert retry["coalesced"] and not retry["winner"]["submission_confirmed"], retry
+            receipt = await store.get_send_receipt(STREAM, "send-alias")
+            assert receipt["receipt_id"] == "receipt-alias" and receipt["state"] == "accepted", receipt
         finally:
             store.stop()
 

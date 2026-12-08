@@ -427,22 +427,26 @@ def test_replay_completion_when_read_passes_captured_boundary(tmp_path, caplog):
 def test_stored_send_repairs_unbound_receipt_after_crash(tmp_path, ingress, repair_from):
     from ingest import _identity_key
     from test_send_semantics import FakeTmux, _new_comms, _open, HOST, NAME
+    from v2_runtime import iso_now
     async def run():
         comms, store, sessions = _new_comms(FakeTmux(), tmp_path)
         target = f"{HOST}:{NAME}"
         try:
             await _open(comms, sessions)
-            await comms.send({"stream_id": target, "text": "receipt crash gap",
-                              "request_id": "send-replay-crash"})
+            original = await comms.send({"stream_id": target, "text": "receipt crash gap",
+                                         "request_id": "send-replay-crash"})
             event = {"kind": "USER", "stream_id": target, "provider": "claude",
                      "text": "receipt crash gap", "request_id": "send-replay-crash",
-                     "timestamp": STAMP, "raw": {"jsonl_record_uuid": "receipt-gap",
-                                                  "jsonl_event_index": 0}}
+                     "timestamp": iso_now(), "raw": {"jsonl_record_uuid": "receipt-gap",
+                                                      "jsonl_event_index": 0}}
+            identity = _identity_key(event)
+            event = await store.stamp_event_with_send_receipt(event)
+            assert event["receipt_id"] == original["receipt_id"]
             reconcile = store._reconcile_ingested_tell
             async def crash_gap(event):
                 pass
             store._reconcile_ingested_tell = crash_gap
-            seq = await store.append_session_event(target, event, identity=_identity_key(event), limit=500)
+            seq = await store.append_session_event(target, event, identity=identity, limit=500)
             if repair_from == "output":
                 event = {**event, "kind": "ASSIST_TEXT", "raw": {"jsonl_record_uuid": "receipt-gap-output"}}
                 event.pop("request_id")
