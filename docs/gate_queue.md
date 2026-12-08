@@ -1,7 +1,8 @@
 # Shared gate runner queue
 
 A verified seat on the daemon host can queue a full gate through the daemon's
-loopback WebSocket. Start it from the candidate checkout with the same
+loopback WebSocket. Start the launcher as the `agent-orch` command; the daemon
+refuses `python -m agent_orch`. Start it from the candidate checkout with the same
 shell, environment and evidence arguments the gate normally uses.
 
 ```sh
@@ -32,7 +33,8 @@ release for up to 120 seconds if the daemon is unavailable.
 | 125 | Request was cancelled or the launcher was interrupted |
 | 126 or 127 | Command could not be started or was missing, respectively |
 
-Stopping a waiting launcher abandons its request. When a running launcher
+Terminating a waiting launcher abandons its request; a launcher that is merely
+suspended keeps its place and is passed over. When a running launcher
 exits, the next poll settles its lease if a release has yet to arrive.
 Request IDs and their private secrets survive daemon restarts and seat
 credential changes. A request is independent of the original seat after
@@ -53,7 +55,7 @@ after these checks.
 - `host_load` requires a daemon sample no older than 90 seconds and one-minute
   load at or below the daemon host's logical core count.
 
-Stopping a launcher can leave its subprocess running. A reserved orphan still
+Killing a launcher can leave its subprocess running. A reserved orphan still
 blocks grants until it exits. A living launcher without a poll for 90 seconds
 is passed over if waiting. If it owns a lease, it keeps the lease while it has
 live descendants. The daemon allows 90 seconds from startup or the end of a

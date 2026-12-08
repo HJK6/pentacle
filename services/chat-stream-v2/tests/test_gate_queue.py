@@ -24,17 +24,17 @@ RESOURCE = "gate-runner:fixture"
 # deploy/com.pentacle.nightly-soak.plist. The coordinated helper path is pinned
 # by deploy/coordinated_runtime.py and the reserved-process contract.
 RESERVED = (
-    # Recorded from the process table of Thoth on 2026-12-08, running C4's merge gate.
+    # Recorded from the process table of the gate host on 2026-12-08, running C4's merge gate.
     ("/opt/homebrew/Cellar/python@3.13/3.13.15/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/"
-     "Contents/MacOS/Python /Users/fixture/repos/c4/services/chat-stream-v2/tools/run_gate.py merge "
-     "--evidence-dir /Users/fixture/evidence/gate --basetemp /private/tmp/ge-501/57a81dc0/b "
+     "Contents/MacOS/Python /opt/fixture/repos/c4/services/chat-stream-v2/tools/run_gate.py merge "
+     "--evidence-dir /opt/fixture/evidence/gate --basetemp /private/tmp/ge-501/57a81dc0/b "
      "--unit-workers 4 --deadline-seconds 10515 --deadline-reserve-seconds 60", "run_gate.py merge"),
     ("python3 services/chat-stream-v2/tools/run_gate.py merge", "run_gate.py merge"),
     ("python3 services/chat-stream-v2/tools/run_gate.py unit", "run_gate.py unit"),
     ("python3 services/chat-stream-v2/tools/run_gate.py --changed-tests --evidence-dir /tmp/gate merge",
      "run_gate.py merge"),
     ("python3 services/chat-stream-v2/tools/run_gate.py soak", "run_gate.py soak"),
-    ("/bin/zsh /Users/fixture/.pentacle/nightly-soak/run-nightly-soak.sh", "run-nightly-soak.sh"),
+    ("/bin/zsh /opt/fixture/.pentacle/nightly-soak/run-nightly-soak.sh", "run-nightly-soak.sh"),
     ("/bin/zsh services/chat-stream-v2/deploy/plain_release.sh " + "a" * 40, "plain_release.sh"),
     ("python3 services/chat-stream-v2/deploy/coordinated.py", "deploy/coordinated.py"),
 )
