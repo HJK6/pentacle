@@ -37,6 +37,17 @@ def _finish(response: dict[str, Any]) -> int:
     return 0 if str(response.get("type") or "").endswith(".ok") else 1
 
 
+def cmd_resolve_owed(args: argparse.Namespace) -> int:
+    payload = {"type": "work.resolve_owed", "owed_id": args.owed_id, "under": args.under}
+    try:
+        return _finish(_call(args, payload))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - one readable CLI error line
+        print(f"agent-orch work resolve-owed: {exc}", file=sys.stderr)
+        return 1
+
+
 _LANE_WORDS = {"active": "In progress", "paused": "Paused", "blocked": "Blocked", "done": "Done"}
 
 _ITEM_STAGE_WORDS = {
@@ -123,6 +134,11 @@ def add_work_parser(subparsers) -> None:
     unattended.add_argument("--json", action="store_true")
     unattended.add_argument("--timeout", type=float, default=30.0)
     unattended.set_defaults(func=cmd_unattended)
+    resolve = sub.add_parser("resolve-owed", help="record which seat continues an ended assignment")
+    resolve.add_argument("owed_id", help="the occurrence ID from work owed")
+    resolve.add_argument("--under", required=True, help="stream ID of the continuing seat")
+    resolve.add_argument("--timeout", type=float, default=30.0)
+    resolve.set_defaults(func=cmd_resolve_owed)
     owed = sub.add_parser("owed", help="unresolved dispositions from ended lead assignments")
     owed.add_argument("--json", action="store_true")
     owed.add_argument("--timeout", type=float, default=30.0)
@@ -142,7 +158,8 @@ def cmd_owed(args: argparse.Namespace) -> int:
     work = response["owed_dispositions"]
     print(f"{work['total']} dispositions owed [{work['quality']}]; digest {work['digest_delivery']}")
     for item in work["items"]:
-        print(f"    {item['spec_id']}  {item['closing_stream_id']}  {item['quality']}  parent {item['parent_stream_id']}")
+        suffix = f"  owed ID {item['owed_id']}" if item.get("owed_id") else ""
+        print(f"    {item['spec_id']}  {item['closing_stream_id']}  {item['quality']}  parent {item['parent_stream_id']}{suffix}")
     return 0
 
 
