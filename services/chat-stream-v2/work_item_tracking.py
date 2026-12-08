@@ -401,6 +401,18 @@ def mutate_deferral_conn(conn, msg, auth, stamp):
     return {"spec_id": spec, "until": until_at, "deferred_by": deferred_by, "reason": reason}
 
 
+def deferral_handlers(store):
+    async def defer(msg):
+        from store_work_lanes import _now
+
+        def mutate(conn):
+            return mutate_deferral_conn(conn, msg, msg.get("_auth_context") or {}, _now())
+
+        return {"type": "work.defer.ok", **await store._external_work_txn(mutate)}
+
+    return {"work.defer": defer}
+
+
 def notice_recipient_conn(conn, notice_id, meta, desk, snapshot=None):
     primary_id = meta.get("lead_notice_id", notice_id)
     item = conn.execute("SELECT 1 FROM v2_item_tracking WHERE spec_id=? AND notice_id=? "

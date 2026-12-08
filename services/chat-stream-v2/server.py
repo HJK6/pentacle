@@ -1112,7 +1112,6 @@ class Server:
             "work.item.seats": self._on_work_item_seats,
             "contact.dispatch.proof": self._on_contact_dispatch_proof,
             "work.owed": self._on_work_owed,
-            "work.defer": self._on_work_defer,
             "work_lanes.list": self._on_work_lanes_list,
             "work_lanes.show": self._on_work_lanes_show,
             "work_lanes.adopt_preview": self._on_work_lanes_adopt_preview,
@@ -5633,20 +5632,6 @@ class Server:
         reader = getattr(getattr(self, "watch_wake", None), "root_binding", None)
         root = reader() if callable(reader) else None
         return {"type": "work.owed.ok", "owed_dispositions": await self.store.work_owed(now=time.time(), root_binding=root)}
-
-    async def _on_work_defer(self, msg: dict[str, Any]) -> dict[str, Any]:
-        from store_work_lanes import _now
-        from work_item_tracking import mutate_deferral_conn
-
-        if self.store is None:
-            raise VerbError("work_lanes_unavailable", "work item tracking is unavailable")
-
-        def mutate(conn):
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                return mutate_deferral_conn(conn, msg, msg.get("_auth_context") or {}, _now())
-
-        return {"type": "work.defer.ok", **await self.store.submit(mutate)}
 
     async def _on_work_lanes_list(self, msg: dict[str, Any]) -> dict[str, Any]:
         self._work_lanes_reader(msg)
