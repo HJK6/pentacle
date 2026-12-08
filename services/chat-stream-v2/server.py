@@ -1073,6 +1073,8 @@ class Server:
         # `unsupported_in_v2` — never a per-verb error branch. Keys and reply
         # types are v1's vocabulary verbatim.
         self.lock_free_reads: set[str] = set()
+        from gate_queue import GateQueue, VERBS as GATE_VERBS
+        self.gate_queue = GateQueue(store, local_host, host_sample=self.host_stats_snapshot)
         self.handlers: dict[str, Handler] = {
             "ping": self._on_ping,
             "hello": self._on_hello,
@@ -1100,6 +1102,7 @@ class Server:
             "transcribe_blob": self._on_transcribe_blob,
             "assistant.brief": self._on_assistant_brief,
             **{"coordination.hold." + action: self._on_coordination_hold for action in ("acquire", "release", "list")},
+            **{f"coordination.queue.{action}": self._on_gate_queue for action in GATE_VERBS},
             "assistant.publish": self._on_assistant_publish,
             **{"assistant.owed." + action: self._on_assistant_owed for action in ("open", "close", "list", "show")},
             **{"assistant.priorities." + action: self._on_assistant_priorities for action in ("list", "add", "move", "remove", "owner")},
@@ -2588,6 +2591,8 @@ class Server:
         dispatch_msg = {
             key: value for key, value in msg.items() if not str(key).startswith("_")
         }
+        if handler == self._on_gate_queue and len(dispatch_msg) != len(msg):
+            return [{"type": f"{verb}.error", "request_id": request_id, "error_code": "gate_arguments_invalid"}]
         if websocket is not None:
             dispatch_msg["_auth_context"] = await self._auth_context(websocket, msg)
             if self._rejected_rpc(websocket, verb):
@@ -5351,6 +5356,22 @@ class Server:
             return {'type': msg['type'] + '.ok', **result}
         except ValueError as exc:
             raise VerbError(str(exc).split(':', 1)[0], str(exc)) from exc
+
+    async def _on_gate_queue(self, msg):
+        from coordination_holds import Holds
+
+        composite = self.assistant_composite
+        owed = composite.owed if composite is not None else None
+        try:
+            result = await self.gate_queue.request(
+                msg["type"].rsplit(".", 1)[1], msg, msg.get("_auth_context") or {},
+                identity=Holds(self.store, composite)._identity,
+                front_desk=(lambda conn: owed.binding(conn).get("stream_id")) if owed else None,
+                outbound=owed.outbound if owed else None,
+            )
+        except ValueError as exc:
+            raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
+        return {"type": msg["type"] + ".ok", **result}
 
     async def _on_assistant_priorities(self, msg: dict[str, Any]) -> dict[str, Any]:
         composite = self._composite_for_message(msg)

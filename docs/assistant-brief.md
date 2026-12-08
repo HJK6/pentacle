@@ -54,9 +54,9 @@ requires the bound front desk or operator. TTL is required, positive and at most
 and owner. Owner defaults to the caller. A hold owner can release its own hold;
 the front desk/operator needs `--force` for another owner's hold. Release accepts
 a hold ID or resource. `agent-orch hold list [--resource RESOURCE]` is readable
-by authenticated callers and filters expired/released rows. Holds neither enforce
-admission nor run a sweeper. Fresh stores create the existing holds table shape
-and its two indexes.
+by authenticated callers and filters expired/released rows. Holds on
+`gate-runner:<host>` stop [gate grants](gate_queue.md). Expiry is evaluated on
+reads. Fresh stores create the existing holds table shape and its two indexes.
 
 The bound front desk's context advisory says to finish the current step and run
 `agent-orch compact`; a fresh brief follows. Other seats retain their checkpoint

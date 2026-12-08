@@ -6507,6 +6507,9 @@ def build_parser() -> argparse.ArgumentParser:
     unpark_parser.add_argument("--timeout", type=float, default=30.0)
     unpark_parser.set_defaults(func=unpark)
 
+    from .gate_cli import register as register_gate
+    register_gate(subparsers)
+
     hold_parser = subparsers.add_parser("hold")
     hold_sub = hold_parser.add_subparsers(dest="hold_command", required=True)
     hold_acquire = hold_sub.add_parser("acquire")
