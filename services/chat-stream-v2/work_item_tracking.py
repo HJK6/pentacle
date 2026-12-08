@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -164,29 +164,37 @@ def item_seat_conditions(conn, lanes, stamp, causes, uncertain, spec_id, questio
         else:
             packet_unknown.update(members)
     stale_h = stale_interval_h()
-    stale_before = epoch(stamp) - stale_h * 3600
-    select = " WHERE spec_id=?" if spec_id else ""
-    rows = conn.execute("SELECT spec_id,record_json FROM v2_work_item_observations" + select,
+    now = epoch(stamp)
+    stale_before = now - stale_h * 3600
+    select = " WHERE o.spec_id=?" if spec_id else ""
+    rows = conn.execute("""SELECT o.spec_id,o.record_json,d.until_at,d.deferred_by,d.reason
+                        FROM v2_work_item_observations o LEFT JOIN v2_work_item_deferrals d USING (spec_id)""" + select,
                         (spec_id,) if spec_id else ())
-    for identity, raw in rows:
+    for identity, raw, until_at, deferred_by, reason in rows:
         record = _observed_record(json.loads(raw), state)
         member = record["member"]
         conditions = uncertain[identity]
+        deferred = until_at and now < epoch(until_at)
         if not state["available"] or member.get("observation", {}).get("quality") != "fresh":
-            conditions.update(ROW_CONDITIONS)
+            conditions.update(ROW_CONDITIONS - {"blocked_idle"} if deferred else ROW_CONDITIONS)
             continue
         clock = record.get("progress_at") or member.get("checkpoint_first_observed_at")
-        if member.get("status") == "blocked":
-            if question_specs is None or not clock:
+        if member.get("status") == "blocked" and not deferred:
+            if question_specs is None or not (until_at or clock):
                 conditions.add("blocked_idle")
-            elif identity not in question_specs and epoch(clock) < stale_before:
+            elif identity not in question_specs and (until_at or epoch(clock) < stale_before):
+                context = (f"Deferred by {deferred_by} until {until_at}. Now due. {reason}"
+                           if until_at else
+                           f"Blocked with no update for over {str(stale_h).removesuffix('.0')} hours.")
+                action = (f"{context} Do one: clear the blocker and move the item to its real status; "
+                          "if it needs the operator, have the front desk ask him with a card for this item; "
+                          f"for an outside wait, run agent-orch work defer {identity} --until <time> "
+                          "--reason <text> and name the party; or, if the operator has set it aside, "
+                          "move it to backlog with the reason.")
                 causes[identity]["blocked_idle"] = cause(
-                    "blocked_idle", "progress_checkpoint", identity, at=clock,
-                    action=(f"Blocked with no update for over {str(stale_h).removesuffix('.0')} hours. "
-                            "Do one: clear the blocker and move the item to its real status; "
-                            "if it needs the operator, have the front desk ask him with a card for this item; "
-                            "record today's state in the item's Status line; or, if the operator "
-                            "has set it aside, move it to backlog with the reason."))
+                    "blocked_idle", "progress_checkpoint", identity, at=until_at or clock, action=action)
+                if until_at:
+                    causes[identity]["blocked_idle"]["deferral"] = [until_at, deferred_by, reason]
         working = member.get("status") in WORKING_STATUSES
         attending = sorted(seats.get(identity, ()))
         if not working and not seat_known:
@@ -303,7 +311,8 @@ def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None):
 
 def revision(value):
     return (value["condition"], value["event_id"], value["gate"], value["gate_outcome"],
-            value.get("grace_first_seen_at"), tuple(tuple(seat) for seat in value.get("seat_generations", ())))
+            value.get("grace_first_seen_at"), tuple(tuple(seat) for seat in value.get("seat_generations", ())),
+            value.get("deferral"))
 
 
 def delivery_changed(cause, prior):
@@ -339,6 +348,57 @@ def item_lead_conn(conn, spec, snapshot=None):
         if work_lane_lead_qualifies(lane, _session_conn(conn, lane["bound_stream_id"])):
             return lane["bound_stream_id"], lane["bound_generation"]
     return None
+
+
+def mutate_deferral_conn(conn, msg, auth, stamp):
+    from _shared.specs_parser import WORK_SPEC_ID_RE
+    from sessions import VerbError
+    from store_lifecycle_authority import _actor
+    from store_work_index import effective_membership_conn
+    from store_work_lanes import UPDATE_TEXT_MAX
+
+    spec = msg.get("spec_id")
+    if not isinstance(spec, str) or not WORK_SPEC_ID_RE.fullmatch(spec):
+        raise VerbError("work_deferral_invalid", "a canonical spec id is required")
+    kind, actor, generation = _actor(auth)
+    if kind == "unauthenticated" or auth.get("scoped_principal") or auth.get("dot_principal"):
+        raise VerbError("work_deferral_unauthorized", "requires the operator, front desk or bound lane lead")
+    snapshot = effective_membership_conn(conn, spec_ids=[spec])
+    if kind == "seat":
+        try:
+            desk = front_desk_principal(conn, configured(conn))
+        except ValueError:
+            desk = None
+        desk_pair = (desk["stream_id"], desk["session_generation"]) if desk else None
+        if (actor, generation) != desk_pair and (actor, generation) != item_lead_conn(conn, spec, snapshot):
+            raise VerbError("work_deferral_unauthorized", "requires the operator, front desk or bound lane lead")
+    if "clear" in msg:
+        if msg["clear"] is not True or "until" in msg or "reason" in msg:
+            raise VerbError("work_deferral_invalid", "--clear cannot be combined with a deadline or reason")
+        removed = conn.execute("DELETE FROM v2_work_item_deferrals WHERE spec_id=?", (spec,)).rowcount
+        return {"spec_id": spec, "cleared": bool(removed)}
+    reason = msg.get("reason")
+    if not isinstance(reason, str) or not (0 < len(reason.strip()) <= UPDATE_TEXT_MAX):
+        raise VerbError("work_deferral_invalid", f"a reason of 1 to {UPDATE_TEXT_MAX} characters is required")
+    try:
+        until = datetime.fromisoformat(msg["until"])
+        now = datetime.fromisoformat(stamp)
+        valid = until.utcoffset() is not None and now < until <= now + timedelta(days=14)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        valid = False
+    if not valid:
+        raise VerbError("work_deferral_invalid", "use a timezone-qualified deadline within the next 14 days")
+    member = snapshot["members"].get(spec) or {}
+    if (not snapshot["state"]["available"] or member.get("status") != "blocked"
+            or member.get("observation", {}).get("quality") != "fresh"):
+        raise VerbError("work_deferral_not_blocked", "a current blocked item is required")
+    until_at = until.astimezone(timezone.utc).isoformat()
+    deferred_by = "the operator" if kind == "operator" else actor
+    reason = " ".join(reason.split())
+    conn.execute("""INSERT INTO v2_work_item_deferrals (spec_id,until_at,deferred_by,reason) VALUES (?,?,?,?)
+        ON CONFLICT(spec_id) DO UPDATE SET until_at=excluded.until_at,deferred_by=excluded.deferred_by,
+        reason=excluded.reason""", (spec, until_at, deferred_by, reason))
+    return {"spec_id": spec, "until": until_at, "deferred_by": deferred_by, "reason": reason}
 
 
 def notice_recipient_conn(conn, notice_id, meta, desk, snapshot=None):
