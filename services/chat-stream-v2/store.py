@@ -6551,6 +6551,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 binding = self._front_desk_receipt_binding(conn, delivery.get("to_stream_id"))
                 if binding is not None:
                     payload = {**envelope, "delivery": {**delivery, "front_desk_binding": binding}}
+                elif delivery.get("sender_verified") is True and delivery.get("sender_kind") == "peer":
+                    from store_work_lanes import _session_conn, other_open_lane_conn, work_lane_lead_qualifies
+                    stream, generation = delivery.get("to_stream_id"), delivery["proof_generation"]
+                    lane = other_open_lane_conn(conn, "", stream, generation)
+                    if lane and work_lane_lead_qualifies(
+                            {"bound_stream_id": stream, "bound_generation": generation}, _session_conn(conn, stream)):
+                        payload = {**envelope, "delivery": {**delivery,
+                            "lane_lead_binding": {"lane_id": lane, "generation": generation}}}
             conn.execute(
                 "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"
                 " ON CONFLICT(tell_id) DO NOTHING",
@@ -6686,8 +6694,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return None
                     completed.pop("advisor_rule_intent", None)
                     completed.pop("advisor_rule_tombstone", None)
-                    if "front_desk_binding" in delivery:
-                        completed["delivery"]["front_desk_binding"] = delivery["front_desk_binding"]
+                    for key in ("front_desk_binding", "lane_lead_binding"):
+                        if key in delivery:
+                            completed["delivery"][key] = delivery[key]
                     if "advisor_rule_intent" in payload:
                         from tell_proof import retained_proof
                         completed["advisor_rule_intent"] = payload["advisor_rule_intent"]

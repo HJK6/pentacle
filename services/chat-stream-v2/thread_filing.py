@@ -105,9 +105,12 @@ def _file_publication(conn, row, stream):
             tags.ensure_entry(conn, entry)
         return
     entry = tags.publication_entry(conn, row)
-    if entry is not None and not tags.live_tags(conn, entry.subject):
-        target = json.loads(row["canonical_payload_json"])["lane_update"]["lane_id"]
+    if entry is None:
+        return None
+    target = json.loads(row["canonical_payload_json"])["lane_update"]["lane_id"]
+    if not tags.live_tags(conn, entry.subject):
         tags.add_tags(conn, entry, [("lane", target)], origin="event")
+    return entry, target
 
 
 def _file_event(conn, entry, spec, seat, snapshot, front_desk):
@@ -311,15 +314,21 @@ class ThreadLedgerFiling:
                 front_desk = composite.owed.binding(conn).get("stream_id") if composite else None
             elif source == "lane_events" and ready:
                 state = tags._state_conn(conn)
-                selected = thread_subscription.preference(conn)
+            selected = thread_subscription.rows(conn) if ready and source in {"publications", "lane_events"} else ()
             for row in ready:
                 if source == "publications":
-                    _file_publication(conn, row, stream)
+                    publication = _file_publication(conn, row, stream)
+                    if publication:
+                        entry, lane = publication
+                        if identity := entry.pointer.get("lane_event_id"):
+                            thread_subscription.admit(conn, self.ledger.composite, entry, selected,
+                                lane_id=lane, position=row["filing_rowid"], event_id=identity)
                 elif source == "receipts":
                     _file_receipt(conn, row, started, front_desk, snapshot)
                 elif source == "lane_events":
                     if entry := _file_completion(conn, row, state):
-                        thread_subscription.admit(conn, self.ledger.composite, row, entry, selected)
+                        thread_subscription.admit(conn, self.ledger.composite, entry, selected,
+                            lane_id=row["lane_id"], position=row["filing_rowid"], event_id=row["event_id"])
                 elif source == "routes":
                     if entry := message_entry(conn, source, row, stream):
                         tags.ensure_entry(conn, entry)
@@ -541,7 +550,13 @@ class ThreadLedgerFiling:
             if pending:
                 conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,subject_id)
                     VALUES (?,?)""", (peer.TELL_WAIT, row["tell_id"]))
-        peer.file_messages(conn, messages)
+        filed = peer.file_messages(conn, messages)
+        selected = thread_subscription.rows(conn) if filed else ()
+        for entry in filed:
+            lane = entry.pointer["placement"]["lane"]
+            if lane and lane == entry.pointer.get("recipient_lane_id"):
+                thread_subscription.admit(conn, self.ledger.composite, entry, selected,
+                    lane_id=lane, position=entry.pointer["tell_rowid"])
         conn.executemany("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream='' AND subject_id=?",
                          finished)
         if rows:

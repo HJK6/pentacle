@@ -19,7 +19,7 @@ from test_work_observation_apply_bounds import fresh, scan
 from submission_events import EventWatermark
 from thread_filing import ThreadLedgerFiling
 from thread_ledger import ThreadLedger
-from thread_subscription import NOTICE_KIND
+from thread_subscription import LEGACY_KEY, NOTICE_KIND
 
 LANE = "wl-subscription-fixture"
 OTHER_LANE = "wl-other-fixture"
@@ -99,6 +99,10 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
             def queue_prior_completion(conn):
                 with conn:
                     insert_lane_event(conn, "prior-completion", lane=LANE, happened=_iso(now))
+                    cutoff = conn.execute("SELECT rowid FROM v2_work_lane_events WHERE event_id='prior-completion'").fetchone()[0]
+                    conn.execute("INSERT INTO kv(k,v) VALUES (?,?)", (LEGACY_KEY, json.dumps({
+                        "lane_id": LANE, "timing": "immediate", "after_position": cutoff,
+                    })))
 
             await store.submit(queue_prior_completion)
             peer = {"token_verified": True, "stream_id": f"{HOST}:lane-lead",
@@ -106,7 +110,10 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
             # A normal lead may read its own timeline, but cannot change the primary desk preference.
             with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
                 await ledger.request("subscription.set", {"lane": LANE, "timing": timing}, peer)
-            await ledger.request("subscription.set", {"lane": LANE, "timing": "immediate"}, OPERATOR)
+            with pytest.raises(ValueError, match="thread_ledger_unauthorized"):
+                await ledger.request("subscription.list", {}, peer)
+            [legacy] = (await ledger.request("subscription.list", {}, OPERATOR))["rows"]
+            assert (legacy["lane"], legacy["kind"], legacy["timing"]) == (LANE, "spec_completion", "immediate")
             configured = await ledger.request("subscription.set", {"lane": LANE, "timing": timing}, OPERATOR)
             assert configured["timing"] == timing
             assert configured["effective_timing"] == (timing if owner == "desk" else expected)

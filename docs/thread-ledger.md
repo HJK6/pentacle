@@ -122,31 +122,41 @@ against retained sources and reports visible gaps under `unfiled`, with send
 coverage marked unavailable if the receipt history cannot be validated.
 Read reason counts and representative IDs on demand.
 
-## Completion subscription
+## Lane subscriptions
 
-The current front desk or operator can opt the primary desk into
-`spec_completion` entries for one exact lane.
+The current front desk or operator can subscribe the primary desk to events
+from an exact work lane or from every lane with a qualifying bound lead.
 
 ```sh
-agent-orch thread-ledger subscription set --lane <lane-id> --timing immediate
-agent-orch thread-ledger subscription get
-agent-orch thread-ledger subscription get --event-id <lane-event-id>
-agent-orch thread-ledger subscription remove
+agent-orch thread-ledger subscription set --all-led-lanes --kind tell --detail blocker --timing immediate
+agent-orch thread-ledger subscription set --lane <lane-id> --kind spec_completion --timing immediate
+agent-orch thread-ledger subscription list
+agent-orch thread-ledger subscription remove --all-led-lanes --kind tell --detail blocker
 ```
 
-`next_wake` is effective with the front desk digest enabled, next-wake mode
-set to `on`, and its one-hour fallback configured. The preference is durable.
-A new subscription starts after the latest existing lane event. Edits affect
-future admissions, and removal leaves previously admitted deliveries in the
-outbox at their selected timing. The lane owner's existing route takes
-precedence when the desk is responsible for the completion.
+The event selectors are `spec_completion`, `lane_update`, `tell` and `failure`.
+Use `--detail` for an exact detail. Lane updates include `lane_blocked`,
+`lane_unblocked`, `milestone` and `major_decision`. The tell selector covers
+blocker tells. A failure needs a proved lane. Heartbeat failures are seatless
+and retain their current route.
 
-The ledger's incremental filing transaction records the decision and enqueues
-any subscription delivery. An event read returns `pending` until filing
-reaches it, `default` if its existing route applies, or `subscription` with
-the durable notice ID. A coordinated advisory relay can use this decision to
-avoid sending a second copy. Rebuilding the ledger leaves delivery decisions
-and their outbox records intact.
+Eligible tells to a bound lead file using the existing sender placement. A
+blocker matches when its proved recipient lane agrees with that placement.
+Tells already delivered to the primary desk satisfy their own delivery.
+
+`next_wake` is effective with the front desk digest enabled, next-wake mode
+set to `on`, and its one-hour fallback configured. Each new row starts beyond
+the last existing event in its source, and editing timing preserves that
+cutoff. Remove takes the exact selector. Its optional timing flag restricts
+removal to a row at that timing. Existing admissions keep their timing after
+removal. Overlapping eligible rows admit one notice and immediate wins.
+When the primary desk leads a lane, the lane owner's existing route applies.
+
+The existing completion preference appears as an exact lane row. Its
+`subscription get --event-id <lane-event-id>` read returns `pending` until
+filing reaches the completion, `default` if its existing route applies, or
+`subscription` with the durable notice ID. Rebuild preserves admission
+decisions and their outbox records.
 
 ## Desk heartbeat
 

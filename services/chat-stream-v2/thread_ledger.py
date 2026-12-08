@@ -25,7 +25,8 @@ ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brie
 WRITES = frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
-                            ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get", "rebuild"))
+                            ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
+                             "subscription.list", "rebuild"))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 log = logging.getLogger(__name__)

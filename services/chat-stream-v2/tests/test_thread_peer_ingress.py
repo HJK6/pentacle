@@ -6,14 +6,19 @@ provider delivery has its own release check.
 """
 from datetime import datetime, timedelta, timezone
 import json
+import time
+from types import SimpleNamespace
 
 import pytest
 
+from claude_jsonl_norm import strip_peer_delivery_envelope
+from outbound_notices import OutboundNoticeQueue
 import store_lifecycle_authority
 import thread_tags as tags
-from test_assistant_composite_addressing import SEAT_A, SENDER, _run
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_thread_brief import GOAL, LANE, MEMBER, OPERATOR, seed_brief
 from thread_filing import ThreadLedgerFiling
+from thread_subscription import NOTICE_KIND
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -356,3 +361,153 @@ def test_genuine_peer_tell_files_without_its_held_context(tmp_path, monkeypatch)
         assert entry["detail"] == "gate"
 
     _run(tmp_path, body, digest=True, front_desk=True)
+
+
+def test_proved_tell_to_bound_lead_is_filed(tmp_path):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        old = await h.tell(to_stream_id=SEAT_B, tell_id="unbound-target", text="BLOCKER Unbound peer")
+        assert old["submission_confirmed"]
+        await _bind_lane_lead(h, SEAT_B)
+        receipt = await h.tell(to_stream_id=SEAT_B, tell_id="lead-blocker",
+                               text="BLOCKER Dependency is waiting")
+        assert receipt["submission_confirmed"]
+        assert h.inputs_at(SEAT_B) == 2
+
+        await filing.tick()
+        entries = (await ledger.request("timeline", {"lane": LANE, "kind": "tell"}, OPERATOR))["entries"]
+        assert [entry["subject_id"] for entry in entries] == ["tell:lead-blocker"]
+        [entry] = entries
+        assert entry["detail"] == "blocker"
+        assert entry["pointer"]["placement"]["lane"] == LANE
+
+    _run(tmp_path, body, front_desk=True)
+
+
+async def _bind_lane_lead(h, stream):
+    def bind(conn):
+        with conn:
+            conn.execute("UPDATE sessions SET role='lead' WHERE host || ':' || session_name=?", (stream,))
+            conn.execute("""UPDATE v2_assistant_composite_lanes
+                SET stream_id=?, bound_stream_id=?, bound_generation=? WHERE lane_id=?""",
+                (h.composite.config.stream_id, stream, h.gen[stream], LANE))
+
+    await h.store.submit(bind)
+
+
+def test_blocker_row_delivers_an_original_input_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target in {SEAT_A, SEAT_B})
+        h.comms.ingest = SimpleNamespace(hint=lambda *_: False, generation_of=lambda row: row["session_generation"])
+        inputs = []
+
+        async def paste(name, text, *, on_enter=None):
+            stream = name_to_stream[name]
+            inputs.append((stream, text))
+            if on_enter:
+                on_enter(time.monotonic())
+            identity = f"rows-fixture-input-{len(inputs)}"
+            await h.store.append_session_event(stream, {
+                "stream_id": stream, "kind": "USER", "provider": "claude",
+                "text": strip_peer_delivery_envelope(text), "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": identity},
+            }, identity=identity, limit=100)
+
+        name_to_stream = {stream.split(":", 1)[1]: stream for stream in (SEAT_A, SEAT_B)}
+        monkeypatch.setattr(h.tmux, "paste", paste)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.thread_filing = filing
+        selector = {"kind": "tell", "detail": "blocker"}
+        await ledger.request("subscription.set", {"all_led_lanes": True, **selector,
+                                                 "timing": "immediate"}, OPERATOR)
+        exact = await ledger.request("subscription.set", {"lane": LANE, **selector, "timing": "next_wake"}, OPERATOR)
+        assert exact["effective_timing"] == "next_wake"
+
+        async def communicate(target, tell_id, message):
+            reply = await h.tell(to_stream_id=target, tell_id=tell_id, text=message)
+            assert reply["submission_confirmed"], reply["delivery_status"]
+
+        await communicate(SEAT_B, "selected", "BLOCKER Upstream dependency")
+        await communicate(SEAT_B, "not-selected", "GATE Normal progress")
+        await communicate(SEAT_A, "desk-owned", "BLOCKER Already delivered to the desk")
+        await queue.drain_once()
+        [notice] = await h.store.submit(lambda conn: conn.execute(
+            "SELECT notice_id, tell_id, delivered_at FROM v2_outbound_notices WHERE kind=?", (NOTICE_KIND,),
+        ).fetchall())
+        delivery = await h.store.get_tell_delivery(notice["tell_id"])
+        assert notice["delivered_at"] is not None and delivery["delivery"]["proof_event_id"]
+        assert [target for target, _ in inputs] == [SEAT_B, SEAT_B, SEAT_A, SEAT_A]
+        assert "BLOCKER Upstream dependency" in inputs[-1][1]
+
+        await communicate(SEAT_B, "selected", "BLOCKER Upstream dependency")
+        await ledger.request("rebuild", {}, OPERATOR)
+        await queue.drain_once()
+        assert len(inputs) == 4
+
+        await ledger.request("subscription.remove", {"all_led_lanes": True, **selector}, OPERATOR)
+        await ledger.request("subscription.remove", {"lane": LANE, **selector}, OPERATOR)
+        await communicate(SEAT_B, "after-removal", "BLOCKER New dependency")
+        await queue.drain_once()
+        assert [target for target, _ in inputs] == [SEAT_B, SEAT_B, SEAT_A, SEAT_A, SEAT_B]
+
+    _run(tmp_path, body, front_desk=True, digest=True)
+
+
+def test_subscription_rows_use_filing_cutoffs_and_publication_details(tmp_path):
+    from store_work_lanes import _publish_update_conn
+    from test_thread_filing import insert_lane_event
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+
+        async def publish(identity, detail):
+            def write(conn):
+                with conn:
+                    row = conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE lane_id=?", (LANE,)).fetchone()
+                    lane = dict(row) | {"stream_id": h.composite.config.stream_id}
+                    at = tags.timestamp()
+                    _, publication, _ = _publish_update_conn(
+                        conn, lane=lane, kind=detail, source_type="update", source_id=identity,
+                        summary=f"Fixture {detail}", prior_state=None, actor=SEAT_A, generation=h.gen[SEAT_A],
+                        grouped_ids=None, stamp=at)
+                    insert_lane_event(conn, identity, lane=LANE, operation="update",
+                                      update_kind=detail, publication=publication, happened=at)
+            await h.store.submit(write)
+
+        await publish("prior", "milestone")
+        selector = {"all_led_lanes": True, "kind": "lane_update"}
+        await ledger.request("subscription.set", {**selector, "timing": "immediate"}, OPERATOR)
+
+        # The wildcard row was stored before this lane had a qualifying lead.
+        await _bind_lane_lead(h, SEAT_B)
+        extra = {"lane": LANE, "kind": "failure", "detail": "report", "timing": "immediate"}
+        await ledger.request("subscription.set", extra, OPERATOR)
+        listed = (await ledger.request("subscription.list", {"lane": LANE, "kind": "failure"}, OPERATOR))["rows"]
+        assert len(listed) == 1 and listed[0]["detail"] == "report"
+        assert not (await ledger.request("subscription.remove", {**extra, "timing": "next_wake"}, OPERATOR))["removed"]
+
+        admitted = ("lane_blocked", "lane_unblocked", "milestone", "major_decision")
+        for detail in (*admitted, "lane_started"):
+            await publish(detail, detail)
+        await filing.tick()
+
+        async def notice_events():
+            return await h.store.submit(lambda conn: {row[0] for row in conn.execute(
+                "SELECT json_extract(metadata,'$.lane_event_id') FROM v2_outbound_notices WHERE kind=?", (NOTICE_KIND,),
+            )})
+        assert await notice_events() == set(admitted)
+
+        assert (await ledger.request("subscription.remove", selector, OPERATOR))["removed"]
+        await publish("while-removed", "milestone")
+        await ledger.request("subscription.set", {**selector, "detail": "milestone", "timing": "immediate"}, OPERATOR)
+        await publish("different-detail", "major_decision")
+        await publish("new-milestone", "milestone")
+        await ledger.request("rebuild", {}, OPERATOR)
+        await filing.tick()
+        assert await notice_events() == {*admitted, "new-milestone"}
+
+    _run(tmp_path, body, front_desk=True)
