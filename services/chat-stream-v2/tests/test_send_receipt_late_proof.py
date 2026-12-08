@@ -82,7 +82,7 @@ async def read_receipt(store, key, proof, comms=None):
 
 
 @pytest.mark.parametrize("case", ["exact", "coalesced", "legacy_replay", "rival", "wrong_receipt",
-                                  "old_generation", "replayed"])
+                                  "old_generation", "replayed", "queued_unstamped", "queued_wrong_transport"])
 def test_native_user_settles_only_its_original_send(tmp_path, case):
     """Exercise the native append and ordinary receipt lookup without a provider process."""
     async def run():
@@ -122,6 +122,13 @@ def test_native_user_settles_only_its_original_send(tmp_path, case):
                 event.update(request_id=other["request_id"], receipt_id=other["receipt_id"])
             elif case == "wrong_receipt":
                 event["receipt_id"] = "unrelated-receipt"
+            elif case.startswith("queued_"):
+                event["raw"] = {"subtype": "queued-command", "source": "structured", "transport": "claude-jsonl"}
+                if case == "queued_unstamped":
+                    event.pop("request_id")
+                    event.pop("receipt_id")
+                else:
+                    event["raw"]["transport"] = "tmux"
             event_id = await store.append_session_event(TARGET, event, identity="native-user", limit=100)
             assert (event_id is None) == (case == "replayed")
             original = await read_receipt(store, receipt["request_id"], None)
