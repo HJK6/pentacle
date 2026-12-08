@@ -210,6 +210,8 @@ def _project_daemon_notice_events_conn(
     broadcasts. Provider-supplied daemon_notice raw data never survives the
     first line of this function.
     """
+    from tell_proof import trigger_wire
+
     stripped = [_strip_reserved_daemon_notice(event) for event in events]
     event_ids_by_stream: dict[str, set[int]] = {}
     for event in stripped:
@@ -321,7 +323,7 @@ def _project_daemon_notice_events_conn(
                 or delivery.get("tell_id") != notice_id
                 or reply.get("to_stream_id") != stream_id
                 or delivery.get("to_stream_id") != stream_id
-                or delivery.get("text") != str(row["body"] or "")
+                or trigger_wire(delivery) != str(row["body"] or "")
                 or delivery.get("notification_answer_generation") != generation
                 or reply.get("delivery_status") != "delivered"
                 or delivery.get("delivery_status") != "delivered"
@@ -358,6 +360,9 @@ def _project_daemon_notice_events_conn(
                 "recipient_stream_id": stream_id,
                 "session_generation": generation,
             }
+            if delivery["text"] != row["body"]:
+                binding["submitted_sha256"] = hashlib.sha256(delivery["text"].encode()).hexdigest()
+                binding["trigger_text"] = row["body"]
             key = (stream_id, event_id)
             bindings[key] = binding if key not in bindings else None
 
@@ -377,7 +382,7 @@ def _project_daemon_notice_events_conn(
         body_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
         notice_id = str(binding["notice_id"])
         if (
-            body_sha256 != binding["body_sha256"]
+            body_sha256 != binding.get("submitted_sha256", binding["body_sha256"])
             or not body.startswith(f"[pentacle-notice:{notice_id}]\n")
         ):
             projected.append(event)
@@ -391,9 +396,9 @@ def _project_daemon_notice_events_conn(
             "stream_id": stream_id,
             "session_generation": binding["session_generation"],
             "event_id": event_id,
-            "body_sha256": body_sha256,
+            "body_sha256": binding["body_sha256"],
         }
-        projected.append({**event, "raw": clean_raw})
+        projected.append({**event, "raw": clean_raw, "text": binding.get("trigger_text", body)})
     return projected
 
 
@@ -594,6 +599,16 @@ def _send_metadata(row):
     except (TypeError, ValueError):
         return None
     return meta if isinstance(meta, dict) else None
+
+
+def _inherit_front_desk_delivery_id(meta, prior):
+    """Keep the logical delivery key when admission reuses a prior send."""
+    delivery = meta.get("_front_desk_delivery")
+    previous = (_send_metadata(prior) or {}).get("_front_desk_delivery")
+    if (isinstance(delivery, dict) and isinstance(previous, dict)
+            and delivery.get("logical_recipient") == previous.get("logical_recipient")
+            and previous.get("id")):
+        delivery["id"] = previous["id"]
 
 
 def _send_replay_source(row):
@@ -1182,13 +1197,15 @@ def _bound_send_user_is_valid(conn, claim, binding):
     ))
 
 
-def _foreground_send_user(conn, target, source, wire):
+def physical_send_user_occurrence(conn, target, source, wire, *, scope=None):
+    """Resolve the physical owner's USER in the supplied or current lifecycle."""
     from tell_proof import send_proofs
 
     physical = _physical_send_rows(conn, target, source)
     if not physical:
         return None
-    scope = _history_lifecycle_conn(conn, target, None)
+    if scope is None:
+        scope = _history_lifecycle_conn(conn, target, None)
     if _send_attempt_lifecycle(conn, physical) != scope:
         return None
     candidates = [payload for payload, _ in send_proofs(conn, target, wire, scope=scope)]
@@ -1618,7 +1635,7 @@ def _materialized_provider_record(conn, event, raw, source_scope, lookup):
         return uncertain()
 
 
-def _construct_public_provider_event(internal, presented, exposure):
+def _construct_public_provider_event(internal, presented, exposure, *, attached=False):
     """The final event boundary runs after all text and origin decisions."""
     if not exposure.affected:
         copy = dict(presented)
@@ -1651,7 +1668,9 @@ def _construct_public_provider_event(internal, presented, exposure):
             public["provider_text_digest"] = digest
     else:
         local_text = local.get("text") if local is not None else None
-        if local is not None and local["kind"] == "TELL" and presented.get("kind") == "USER":
+        if attached:
+            local_text = presented["text"]
+        elif local is not None and local["kind"] == "TELL" and presented.get("kind") == "USER":
             local_text = delivery_wire(local)
         if (isinstance(local_text, str) and _safe_provider_scalar(local_text, private_spans)
                 and (not exposure.uncertain or presented.get("kind") == "TOOL_RESULT" and local is not internal)):
@@ -1670,7 +1689,7 @@ def _construct_public_provider_event(internal, presented, exposure):
                                           if key in origin}
     if presented.get("kind") == "TELL" and isinstance(origin, dict) and origin.get("kind") == "peer":
         public_raw.update(sender=origin["sender"], peer_payload=public["text"])
-        if subject is None and local is not None:
+        if subject is None and local is not None and not attached:
             peer = parse_peer_delivery(source_raw.get("peer_wire_text") or "")
             if peer is not None and _safe_provider_scalar(peer["wire_text"], private_spans):
                 public_raw.update(peer_wire_text=peer["wire_text"], tell_id=peer["id"])
@@ -1686,7 +1705,7 @@ def _construct_public_provider_event(internal, presented, exposure):
                 and wrapper.get("provenance") == "grammar"
                 and isinstance(wrapper.get("id"), str) and re.fullmatch("[0-9a-f]+", wrapper["id"])):
             public["provider_wrapper"] = {key: wrapper[key] for key in ("kind", "provenance", "id")}
-    if subject is None and local is not None and public["text"]:
+    if subject is None and local is not None and public["text"] and not attached:
         if (isinstance(source_raw.get("provider_content"), str)
                 and _safe_provider_scalar(source_raw["provider_content"], private_spans)):
             public_raw["provider_content"] = source_raw["provider_content"]
@@ -1724,6 +1743,8 @@ def _project_session_events_conn(
             internal = events[index]
             raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
             exposure = _materialized_provider_record(conn, internal, raw, source_scope, lookup)
+            attached_notice = "daemon_notice" in raw and event.get("text") != internal.get("text")
+            trigger = None
             if event.get("kind") in {"USER", "TELL"}:
                 if raw.get("daemon_notice"):
                     origin = {"kind": "service", "verified": True, "generation": None}
@@ -1731,6 +1752,7 @@ def _project_session_events_conn(
                     origin = input_origin(conn, event, event.get("daemon_seq"))
                 else:
                     origin = input_origin(conn, event, event.get("daemon_seq"), deliveries=deliveries)
+                trigger = origin.pop("front_desk_trigger", None)
                 event = {**event, "raw": {**raw, "input_provenance": origin}}
                 if event.get("kind") == "TELL" and origin["kind"] != "peer":
                     event["raw"]["input_source_kind"] = "TELL"
@@ -1742,19 +1764,31 @@ def _project_session_events_conn(
                         event.pop("message_envelope", None)
                     if origin["kind"] == "unknown":
                         event["raw"].update(subsystem="mixed_input", bug_ref="unproven_input_origin")
+            # Receipt lookup still sees exactly what the provider observed.
+            submitted = str(event.get("text") or "")
             request_id = str(event.get("request_id") or "")
             receipt_id = str(event.get("receipt_id") or "")
             if event.get("kind") == "USER" and receipt_id and _SEND_REQUEST_ID_RE.fullmatch(request_id):
                 row = _effective_send_receipt_row(conn, str(event.get("stream_id") or ""), request_id,
                                                   receipt_id=receipt_id)
-                text = str(event.get("text") or "")
-                if row is not None and (text == str(row["display_text"] or "") or _send_wire_digest(text) == row["wire_digest"]):
+                if row is not None and (submitted == str(row["display_text"] or "")
+                                        or _send_wire_digest(submitted) == row["wire_digest"]):
                     meta = normalize_send_meta(_project_send_receipt_row(conn, row).get("meta"))
                     event = dict(event)
                     event.pop("meta", None)
                     if meta:
                         event["meta"] = meta
-            projected[index] = _construct_public_provider_event(internal, event, exposure)
+            if trigger is not None:
+                from message_envelopes import match_message_envelope, strip_peer_delivery
+                event["text"] = strip_peer_delivery(trigger) if origin["kind"] == "peer" else trigger
+                if origin["kind"] == "peer":
+                    event["raw"]["peer_payload"] = event["text"]
+                if envelope := match_message_envelope(trigger):
+                    event["message_envelope"] = envelope
+                else:
+                    event.pop("message_envelope", None)
+            projected[index] = _construct_public_provider_event(internal, event, exposure,
+                                                                 attached=attached_notice or trigger is not None)
         return projected
 
 
@@ -4025,7 +4059,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 continue
             if origin["kind"] != "operator":
                 return None
-            dispatch = operator_dispatch(conn, source_stream_id, delivery_wire(event), source_generation)
+            dispatch = operator_dispatch(
+                conn, source_stream_id, origin.get("front_desk_trigger") or delivery_wire(event),
+                source_generation,
+            )
             route = conn.execute(
                 "SELECT dispatch_id,input_identity,reply_to_question_id FROM v2_assistant_composite_routes "
                 "WHERE stream_id=? AND dispatch_id=? AND routing_state='resolved' "
@@ -4180,7 +4217,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 continue
             if origin["kind"] != "operator":
                 return
-            dispatch = operator_dispatch(conn, source_stream_id, wire, generation)
+            dispatch = operator_dispatch(conn, source_stream_id, origin.get("front_desk_trigger") or wire, generation)
             if dispatch is None:
                 return
             route = conn.execute(
@@ -6548,6 +6585,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "AND NOT EXISTS (SELECT 1 FROM v2_child_exchange e WHERE e.kind='tell' AND e.ref_id=v2_tell_deliveries.tell_id) "
                 "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id "
                 "AND (n.kind IN ('notification_answer','error_alert') OR (n.terminal_at IS NULL AND n.delivered_at IS NULL))) "
+                "AND NOT EXISTS (SELECT 1 FROM json_each(reply,'$.delivery.front_desk_attachment.batch_ids') a "
+                "JOIN v2_outbound_notices n ON n.notice_id=a.value WHERE n.delivered_at IS NULL "
+                "AND n.terminal_at IS NULL AND json_extract(n.metadata,'$.front_desk_reserved')=1) "
                 "AND tell_id NOT IN"
                 " (SELECT tell_id FROM v2_tell_deliveries ORDER BY created_at DESC LIMIT ?)",
                 (TELL_RETENTION,),
@@ -6571,6 +6611,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
         reconcile: bool = False,
         prepared_result: dict[str, Any] | None = None,
+        transport_not_started: bool = False,
     ) -> dict[str, Any] | None:
         """Atomically promote one matching proof-pending tell.
 
@@ -6603,6 +6644,20 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 reply = payload.get("reply")
                 delivery = payload.get("delivery")
                 if not isinstance(reply, dict) or not isinstance(delivery, dict):
+                    conn.rollback()
+                    return None
+                if transport_not_started:
+                    if (not delivery.get("front_desk_attachment")
+                            or delivery.get("delivery_status") != "proof_unavailable"
+                            or delivery.get("submission_attempts") != 0):
+                        conn.rollback()
+                        return None
+                    delivery["front_desk_no_input"] = True
+                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    conn.commit()
+                    return payload
+                if delivery.get("front_desk_no_input"):
                     conn.rollback()
                     return None
                 if prepared_result is not None:
@@ -8431,7 +8486,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 binding = decoded.get("_input_proof") if decoded else None
                 if isinstance(binding, dict) and binding.get("proof_event_id") is not None:
                     wire = binding["wire_text"]
-                    proof = _foreground_send_user(conn, target, (request, receipt), wire)
+                    proof = physical_send_user_occurrence(conn, target, (request, receipt), wire)
                     if proof is not None and binding["proof_event_id"] in proof.member_ids:
                         binding.update(proof_event_id=proof.anchor, proof_event_at=proof.timestamp)
                         metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
@@ -8777,16 +8832,21 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             identity = (target, actor, actor_trusted, opt or None, str(display_text or ""), encoded_attachments)
             history = _send_receipt_history(conn, target, request, receipt_stream=target)
             exact = _select_send_receipt_row(conn, target, list(_eligible_send_receipt_rows(conn, history)))
+            prior_delivery = None
             if exact is not None:
                 if exact["reason"] in POOL_ERRORS:
                     return {"coalesced": True, "winner": _send_receipt_row(exact, include_rowid=True)}
                 if _send_is_alias(exact) or "not_landed" not in (exact["state"], exact["delivery"]):
                     return {"coalesced": True, "winner": _coalesced_winner(conn, exact)}
-            elif history and not _witnessed_alias_recovery(conn, history, scope, identity):
-                # Discarded history still occupies the exact key. Only a
-                # consistent witnessed pre-input failure admits an explicit retry.
-                latest = _project_send_receipt_row(conn, history[-1], include_rowid=True)
-                return {"coalesced": True, "winner": _unconfirmed_send_projection(latest)}
+                if _send_logical_identity(exact) == identity:
+                    prior_delivery = exact
+            elif history:
+                if not _witnessed_alias_recovery(conn, history, scope, identity):
+                    # Discarded history still occupies the exact key. Only a
+                    # consistent witnessed pre-input failure admits an explicit retry.
+                    latest = _project_send_receipt_row(conn, history[-1], include_rowid=True)
+                    return {"coalesced": True, "winner": _unconfirmed_send_projection(latest)}
+                prior_delivery = history[-1]
 
             meta = _send_metadata({"meta_json": meta_json}) or {}
             meta["_send_lifecycle"] = list(scope)
@@ -8822,8 +8882,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     if "not_landed" in (current["state"], current["delivery"]):
                         if _send_is_alias(match):
                             return {"coalesced": True, "winner": _coalesced_winner(conn, match)}
+                        if prior_delivery is None:
+                            prior_delivery = current
                         continue
                     winner = _coalesced_winner(conn, current)
+                    _inherit_front_desk_delivery_id(meta, current)
                     meta["_replay_source"] = list(source)
                     reason = f"coalesced_replay:{source[0]}"
                     if winner.get("reason") == "provider_queued":
@@ -8839,6 +8902,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     )
                     return {"coalesced": True, "winner": winner}
 
+            if prior_delivery is not None:
+                _inherit_front_desk_delivery_id(meta, prior_delivery)
             row = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=receipt,
                 state="accepted", optimistic_id=opt or None, wire_digest=wire_digest,
@@ -8852,7 +8917,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             row["meta"].pop("_send_lifecycle")
             if not row["meta"]:
                 row.pop("meta")
-            return {"coalesced": False, "receipt": row, "lifecycle": scope}
+            result = {"coalesced": False, "receipt": row, "lifecycle": scope}
+            if delivery := meta.get("_front_desk_delivery"):
+                result["front_desk_delivery"] = delivery
+            return result
 
         return await self.submit(_op)
 
@@ -9631,7 +9699,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                 continue
                         else:
                             if native_user is None:
-                                occurrence = _foreground_send_user(conn, stream_id, (request, receipt), wire)
+                                occurrence = physical_send_user_occurrence(conn, stream_id, (request, receipt), wire)
                                 native_user = occurrence.member_ids if occurrence is not None else frozenset()
                             if event["daemon_seq"] not in native_user:
                                 continue

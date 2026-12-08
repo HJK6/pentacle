@@ -221,6 +221,8 @@ async def reconcile(store, notice_id, owner, *, max_attempts):
                             'generation': meta['root_generation'], 'checked_at': iso_now(),
                             'hot_rows': len(hot), 'archive_rows': len(archived)}
                 metadata = {**meta, 'digest_absence_readback': evidence}
+                if meta.get('front_desk_digest'):
+                    metadata.update(event_kind='failure', event_detail='delivery')
                 conn.execute('UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?, '
                     'last_error=?,next_action=?,metadata=?,lease_owner=NULL,lease_until=NULL '
                     'WHERE notice_id=? AND lease_owner=?',

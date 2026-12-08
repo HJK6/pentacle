@@ -304,7 +304,10 @@ class OutboundNoticeQueue:
             except Exception:
                 log.warning("subsystem=error_alerts bug_ref=outbound_commit_v1 action=finisher_pass_failed")
         if self.front_desk_digest is not None:
-            await self.front_desk_digest.tick()
+            try:
+                await self.front_desk_digest.tick()
+            except Exception:
+                log.exception("subsystem=front_desk_digest action=tick_failed")
         if self.external_work is not None:
             try:
                 await self.external_work.tick()
@@ -387,6 +390,7 @@ class OutboundNoticeQueue:
                 raise RuntimeError("outbound transport unavailable")
             message = {
                 "_outbound_notice_kind": kind,
+                "_outbound_notice_id": str(row["notice_id"]),
                 "tell_id": str(row["tell_id"]),
                 "stream_id": str(row["recipient_stream_id"]),
                 "to_stream_id": str(row["recipient_stream_id"]),
@@ -498,7 +502,8 @@ class OutboundNoticeQueue:
                                      proof_pending=self._pending_digest(row))
 
         if isinstance(reply, dict) and reply.get("assistant_backend_ingress") == "persisted_suppressed":
-            await self._terminal(row, "persisted_suppressed", "routine ingress persisted without provider delivery")
+            await self._terminal(row, "persisted_suppressed", "routine ingress persisted without provider delivery",
+                                 disposition=reply.get("front_desk_disposition"))
             return "terminal"
         from account_pool_control import POOL_ERRORS
         if isinstance(reply,dict) and reply.get("error_code") in POOL_ERRORS:
@@ -545,7 +550,9 @@ class OutboundNoticeQueue:
                 )
             row = completed
         else:
-            await self.store.complete_outbound_notice(str(row["notice_id"]), owner=self.owner)
+            committed = await self.store.complete_outbound_notice(str(row["notice_id"]), owner=self.owner)
+            if committed and kind == NOTICE_KIND_LANE_DIGEST and self.front_desk_digest is not None:
+                self.front_desk_digest.record_notice(row, "delivered", proof_event_id=reply.get("proof_event_id"))
         callback = self._delivered_callbacks.get(kind)
         if callback is not None:
             await callback(row)
@@ -567,6 +574,8 @@ class OutboundNoticeQueue:
                 outcome = await reconcile(self.store, str(row['notice_id']), self.owner,
                                           max_attempts=self.config.max_attempts)
                 if outcome['state'] == 'terminal':
+                    if self.front_desk_digest is not None:
+                        self.front_desk_digest.record_notice(row, "failure", failure_detail="delivery")
                     return 'terminal'
                 if outcome['state'] == 'proven':
                     promoted = await self.store.promote_tell_delivery(
@@ -575,6 +584,9 @@ class OutboundNoticeQueue:
                         completed = await self.store.complete_outbound_notice(
                             str(row['notice_id']), owner=self.owner)
                         if completed:
+                            if self.front_desk_digest is not None:
+                                self.front_desk_digest.record_notice(
+                                    row, "delivered", proof_event_id=outcome['proof'].get('proof_event_id'))
                             callback = self._delivered_callbacks.get(str(row['kind']))
                             if callback is not None:
                                 await callback(row)
@@ -594,7 +606,7 @@ class OutboundNoticeQueue:
                 await self._terminal(
                     row,
                     "retry_budget_exhausted: " + error,
-                    "inspect transport and replay deliberately",
+                    "inspect transport and replay deliberately", undeliverable=True,
                 )
                 return "terminal"
         delay = min(
@@ -631,13 +643,24 @@ class OutboundNoticeQueue:
         recipient = await self.store.fetch_session(host, name)
         return isinstance(recipient, dict) and str(recipient.get("status") or "") == "closed"
 
-    async def _terminal(self, row: dict[str, Any], reason: str, next_action: str) -> None:
-        await self.store.terminal_outbound_notice(
+    async def _terminal(self, row: dict[str, Any], reason: str, next_action: str,
+                        *, disposition: str | None = None, undeliverable: bool = False) -> None:
+        committed = await self.store.terminal_outbound_notice(
             str(row["notice_id"]),
             owner=self.owner,
             reason=reason or "terminal outbound notice failure",
             next_action=next_action or "inspect the outbound notice row",
+            undeliverable=undeliverable,
         )
+        if (committed and undeliverable and row.get('kind') == NOTICE_KIND_LANE_DIGEST
+                and self.front_desk_digest is not None):
+            self.front_desk_digest.record_notice(row, "failure", failure_detail="delivery")
+        if committed and self.front_desk_digest is not None and disposition in {"hold", "drop"}:
+            feature = self.front_desk_digest
+            fact = feature.delivery(str(row["recipient_stream_id"]), {
+                "_outbound_notice_id": row["notice_id"], "_outbound_notice_kind": row["kind"],
+            }, "notice", row["tell_id"])
+            feature.record(fact, disposition, timing="next_wake" if disposition == "hold" else "dropped")
         callback = self._terminal_callbacks.get(str(row.get("kind") or ""))
         if callback is not None:
             try:
@@ -652,7 +675,10 @@ class OutboundNoticeQueue:
         while True:
             try:
                 if delay:
-                    await asyncio.sleep(delay)
+                    if self.front_desk_digest is not None and failures == 0:
+                        await self.front_desk_digest.signal.wait(delay)
+                    else:
+                        await asyncio.sleep(delay)
                 await self.drain_once()
                 failures = 0
                 delay = NOTICE_INTERVAL_S

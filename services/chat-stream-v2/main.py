@@ -1412,6 +1412,7 @@ async def run(args: argparse.Namespace) -> int:
     startup_phase_started = time.monotonic()
     event_push.set_daemon_sha(await asyncio.to_thread(_resolve_runtime_sha))
     server.runtime_sha = event_push.daemon_sha
+    assistant_composite.front_desk_digest.served_revision = event_push.daemon_sha
     log.info("startup phase=sha_resolution duration_s=%.6f", time.monotonic() - startup_phase_started)
     server.bootstrap_ready.set()
     work_lanes.start()  # Presentation refresh follows adopted inventory and SHA.
@@ -1490,7 +1491,16 @@ async def run(args: argparse.Namespace) -> int:
     ingest = None
     if not args.disable_ingest:
         icfg = IngestConfig.from_env()
-        ingest = Ingest(store, sessions, tmux, server.broadcast,
+        async def broadcast_ingest(frame):
+            digest = assistant_composite.front_desk_digest
+            event = frame.get("event") if frame.get("type") == "chat.event" else None
+            if (digest.mode == "on" and isinstance(event, dict)
+                    and event.get("kind") in {"USER", "TELL"}
+                    and digest.matches(event.get("stream_id") or frame.get("stream_id"))):
+                digest.signal.wake()
+            await server.broadcast(frame)
+
+        ingest = Ingest(store, sessions, tmux, broadcast_ingest,
                         local_host=args.local_host, recent_limit=RECENT_LIMIT, config=icfg,
                         routing_integrity=routing_integrity,
                         inventory_emitter=inventory_emitter,

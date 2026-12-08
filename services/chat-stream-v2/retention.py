@@ -514,6 +514,14 @@ def _settled_receipt(conn, row, cutoff) -> bool:
     if not ((latest["state"] == "landed" and latest["delivery"] == "landed" and latest["submission_confirmed"])
             or (latest["state"] == "not_landed" and latest["delivery"] == "not_landed")):
         return False
+    if '"front_desk_attachment"' in row["meta_json"] and conn.execute(
+        "SELECT 1 FROM json_each(CASE WHEN json_valid(?1) THEN ?1 END,"
+        "'$._input_proof.front_desk_attachment.batch_ids') a "
+        "JOIN v2_outbound_notices n ON n.notice_id=a.value WHERE n.delivered_at IS NULL "
+        "AND n.terminal_at IS NULL AND json_extract(n.metadata,'$.front_desk_reserved')=1",
+        (row["meta_json"],),
+    ).fetchone():
+        return False
     host, sep, name = row["to_stream_id"].partition(":")
     if sep:
         session = conn.execute("SELECT created_at FROM sessions WHERE host=? AND session_name=?", (host, name)).fetchone()

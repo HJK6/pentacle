@@ -433,7 +433,7 @@ def finalize_prepared(conn, original, result):
     reply = result.get("reply") or {}
     anchors = ("tell_id", "to_stream_id", "text", "request_payload_hash", "proof_generation",
                "proof_session_created_at", "proof_watermark", "proof_watermark_state", "proof_watermark_reason",
-               "sender_verified", "sender_kind", "sender_generation")
+               "sender_verified", "sender_kind", "sender_generation", "front_desk_attachment")
     if (original.get("payload_digest") != result.get("payload_digest")
             or old.get("delivery_status") != "proof_unavailable" or old.get("submission_attempts") != 0
             or old.get("notification_answer_generation")
@@ -696,7 +696,8 @@ def retained_proof(conn, payload, *, deliveries=None):
     birth = delivery.get("proof_session_created_at")
     watermark = delivery.get("proof_watermark")
     text = delivery.get("text")
-    if (not isinstance(target, str) or ":" not in target or not generation or not birth
+    if (delivery.get("front_desk_no_input") or not isinstance(target, str)
+            or ":" not in target or not generation or not birth
             or type(watermark) is not int or watermark < 0
             or delivery.get("proof_watermark_state") != "reachable"
             or not isinstance(text, str) or not text
@@ -872,6 +873,26 @@ def delivery_wire(event):
     return raw.get('peer_wire_text') if isinstance(raw.get('peer_wire_text'), str) else event.get('text')
 
 
+def trigger_wire(delivery):
+    """Read the original component of a daemon-owned pre-input receipt."""
+    wire = delivery.get('text')
+    attachment = delivery.get('front_desk_attachment')
+    if attachment is None:
+        return wire
+    size = attachment.get('trigger_bytes') if isinstance(attachment, dict) else None
+    if not isinstance(wire, str) or type(size) is not int or size <= 0:
+        return None
+    try:
+        data = wire.encode()
+        prefix = data[:size]
+        if (not data.startswith(b'\n\n[held front-desk context: ', size)
+                or hashlib.sha256(prefix).hexdigest() != attachment.get('trigger_sha256')):
+            return None
+        return prefix.decode()
+    except UnicodeError:
+        return None
+
+
 def is_native_input_event(event):
     return event.get('kind') in {'USER', 'TELL'}
 
@@ -917,7 +938,8 @@ def split_native_input(conn, event, *, lookup_deadline=None):
                 or type(d.get('proof_watermark')) is not int
                 or d['proof_watermark'] < 0
                 or d.get('request_payload_hash') != payload.get('payload_digest')
-                or not (d.get('sender_verified') is True or wire.startswith('[pentacle-notice:'))):
+                or not (d.get('sender_verified') is True or wire.startswith('[pentacle-notice:')
+                        or d.get('front_desk_dispatch_id'))):
             continue
         if text.count(wire) != 1:
             ambiguous = True
@@ -1002,19 +1024,30 @@ def input_origin(conn, event, event_id, *, deliveries=None):
                  else retained_proof(conn, payload, deliveries=deliveries))
         if proof is None or proof.get('proof_event_id') != event_id:
             continue
+        trigger = trigger_wire(delivery)
+        if trigger is None:
+            continue
+        provenance = {}
+        if trigger != text:
+            provenance['front_desk_trigger'] = trigger
+        if dispatch_id := delivery.get('front_desk_dispatch_id'):
+            route = operator_dispatch(conn, target, trigger, generation)
+            if route is not None and route['dispatch_id'] == dispatch_id:
+                matches.append({'kind': 'operator', 'verified': True, 'generation': None, **provenance})
+            continue
         kind = delivery.get('sender_kind')
         if delivery.get('sender_verified') is True and kind in {'peer', 'operator', 'service'}:
             if kind == 'peer':
                 from message_envelopes import parse_peer_delivery
-                candidate = parse_peer_delivery(text)
+                candidate = parse_peer_delivery(trigger)
                 sender_generation = delivery.get('sender_generation')
                 if (not candidate or candidate['sender'] != delivery.get('from_stream_id')
                         or not isinstance(sender_generation, str) or not sender_generation):
                     continue
-            matches.append({'kind': kind, 'verified': True,
+            matches.append({'kind': kind, 'verified': True, **provenance,
                 'sender': delivery.get('from_stream_id'), 'generation': delivery.get('sender_generation')})
-        elif text.startswith('[pentacle-notice:') and conn.execute(
+        elif trigger.startswith('[pentacle-notice:') and conn.execute(
             'SELECT 1 FROM v2_outbound_notices WHERE recipient_stream_id=? AND tell_id=? AND body=?',
-            (target, delivery.get('tell_id'), text)).fetchone():
-            matches.append({'kind': 'service', 'verified': True, 'generation': None})
+            (target, delivery.get('tell_id'), trigger)).fetchone():
+            matches.append({'kind': 'service', 'verified': True, 'generation': None, **provenance})
     return matches[0] if len(matches) == 1 else {'kind': 'unknown', 'verified': False}
