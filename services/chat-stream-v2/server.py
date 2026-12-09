@@ -476,6 +476,7 @@ class ServerHooks:
     on_token_checked: Callable[..., None] = _ignore
     on_spawn_unfrozen: Callable[[], Awaitable[None]] = _ignore_async
     on_assistant_rebound: Callable[[Any], None] = _ignore
+    resolve_named_contact: Callable[[str, str, Any], Awaitable[str]] | None = None
 
 
 # Each client has a bounded broadcast queue drained by one writer task. Overflow
@@ -5957,17 +5958,10 @@ class Server:
             raise VerbError("contact_proof_not_found", "operator dispatch not found")
         directory = {}
         if "resolve_name" in msg:
-            import named_contact
-            try:
-                name = named_contact.clean_name(msg["resolve_name"])
-                if not re.search(r"(?<![\w'-])" + re.escape(name) + r"(?![\w'-])", row["body"], re.I):
-                    raise named_contact.Unresolved("recipient absent from dispatch")
-                full, phone = await asyncio.to_thread(named_contact.resolve, name)
-                directory["recipient_binding"] = named_contact.binding(dispatch, name, full, phone)
-            except named_contact.DirectoryUnavailable:
+            if self.hooks.resolve_named_contact is None:
                 raise VerbError("directory_unavailable", "SMS recipient directory unavailable") from None
-            except named_contact.Unresolved:
-                raise VerbError("recipient_unresolved", "Named SMS recipient or destination unclear") from None
+            directory["recipient_binding"] = await self.hooks.resolve_named_contact(
+                dispatch, row["body"], msg["resolve_name"])
         return {"type": "contact.dispatch.proof.ok", **directory, "dispatch_id": dispatch, "input_id": input_id,
                 "operator": True, "text_sha256": hashlib.sha256(row["body"].encode("utf-8")).hexdigest(),
                 "created_at": row.get("created_at")}
