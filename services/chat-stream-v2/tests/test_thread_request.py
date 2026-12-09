@@ -14,7 +14,7 @@ import thread_tags as tags
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_thread_brief import LANE, OPERATOR
 from test_thread_peer_ingress import _bind_lane_lead, setup_filing
-from thread_subscription import NOTICE_KIND
+from thread_request import NOTICE_KIND
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -220,3 +220,164 @@ def test_a_non_default_row_replaces_its_roles_defaults():
     assert (decision.rule, decision.timing) == ("lane", "record_only")
     [fallback] = resolve(event, rows[:1], desk=("test:desk", "g"), owner=lead, led=True, parent=None)
     assert fallback.rule == "default"
+
+
+def _paste_into(h, monkeypatch, inputs):
+    names = {stream.split(":", 1)[1]: stream for stream in (SEAT_A, SEAT_B, SENDER)}
+    monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target in names.values())
+
+    async def paste(name, text, *, on_enter=None):
+        inputs.append((names[name], text))
+        if on_enter:
+            on_enter(time.monotonic())
+        identity = f"request-input-{len(inputs)}"
+        await h.store.append_session_event(names[name], {
+            "stream_id": names[name], "kind": "USER", "provider": "claude",
+            "text": strip_peer_delivery_envelope(text), "timestamp": tags.timestamp(),
+            "raw": {"jsonl_record_uuid": identity},
+        }, identity=identity, limit=100)
+
+    monkeypatch.setattr(h.tmux, "paste", paste)
+
+
+def test_rebind_between_insert_and_claim_keeps_the_resolved_seat(tmp_path, monkeypatch):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        inputs = []
+        _paste_into(h, monkeypatch, inputs)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.thread_filing = filing
+        await ledger.request("request", {"words": "Filed under the old lead", "request_id": "old-1"}, h.peer())
+        await _bind_lane_lead(h, SEAT_A)
+        await queue.drain_once()
+        # No retarget at claim: the notice reaches the lead and generation it was resolved to.
+        assert [target for target, _ in inputs] == [SEAT_B]
+        [stale] = await _notices(h)
+        assert stale["recipient_stream_id"] == SEAT_B and stale["metadata"]["root_generation"] == h.gen[SEAT_B]
+        await ledger.request("request", {"words": "Filed under the new lead", "request_id": "new-1"}, h.peer())
+        await queue.drain_once()
+        assert [target for target, _ in inputs] == [SEAT_B, SEAT_A] and "new lead" in inputs[1][1]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_a_seat_never_receives_its_own_request(tmp_path):
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        own = await ledger.request("request", {"words": "Lead needs a release", "request_id": "own-1"},
+                                   _seat(h, SEAT_B))
+        assert own["placement"]["basis"] == "own_lane"
+        assert [row["recipient_stream_id"] for row in await _notices(h)] == [SEAT_A]
+        desk = await ledger.request("request", {"words": "Desk note", "request_id": "desk-1"}, _seat(h, SEAT_A))
+        assert desk["deliveries"] == [] and desk["reason"] == "sender_is_recipient"
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("request", {"words": "Operator", "request_id": "op-1"}, OPERATOR)
+        assert str(refused.value).startswith("thread_request_sender_required")
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_rows_follow_the_lead_that_set_them(tmp_path):
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        lead = _seat(h, SEAT_B)
+        await ledger.request("rows.set", {"lane": LANE, "kind": "request", "detail": "none",
+                                          "timing": "dropped"}, lead)
+        listed = await ledger.request("rows.list", {"lane": LANE}, lead)
+        assert "overrides default request:none immediate" in listed["text"]
+        for args, code in (
+                ({"lane": LANE, "kind": "tell", "detail": "gate", "timing": "dropped"}, "thread_rows_kind_unavailable"),
+                ({"lane": LANE, "kind": "request", "detail": "none", "timing": "next_wake"},
+                 "thread_rows_timing_unavailable")):
+            with pytest.raises(ValueError) as refused:
+                await ledger.request("rows.set", args, lead)
+            assert str(refused.value).startswith(code)
+        assert [row["timing"] for row in (await ledger.request("rows.list", {"lane": LANE}, OPERATOR))["rows"]
+                if not row["is_default"]] == ["dropped"]
+
+        await _bind_lane_lead(h, SEAT_A)
+        listed = await ledger.request("rows.list", {"lane": LANE}, OPERATOR)
+        [row] = [row for row in listed["rows"] if not row["is_default"]]
+        assert row["active"] is False and row["set_by"] == SEAT_B and "inactive" in listed["text"]
+        result = await ledger.request("request", {"words": "New lead", "request_id": "new-lead-1"}, h.peer())
+        assert [(item["recipient"][0], item["default"]) for item in result["deliveries"]] == [(SEAT_A, True)]
+
+        def unbind(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_lanes SET bound_stream_id=NULL WHERE lane_id=?", (LANE,))
+        await h.store.submit(unbind)
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("rows.set", {"lane": LANE, "kind": "request", "detail": "none",
+                                              "timing": "dropped"}, OPERATOR)
+        assert str(refused.value).startswith("thread_rows_unled")
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_request_entries_rebuild_and_join_the_shadow(tmp_path, monkeypatch):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        inputs = []
+        _paste_into(h, monkeypatch, inputs)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.thread_filing = filing
+        await ledger.request("request", {"words": "Joined need", "request_id": "join-1"}, h.peer())
+        await queue.drain_once()
+        await filing.tick()
+        await ledger.shadow.task
+        await ledger.request("rebuild", {}, OPERATOR)
+        entry = await _entry(ledger, h, "join-1")
+        assert entry["source_missing"] == 0 and entry["pointer"]["placement"]["lane"] == LANE
+        shadow = (await ledger.request("audit", {}, OPERATOR))["delivery_shadow"]
+        assert shadow["paths"]["outbox"]["agree"] >= 1
+        assert not any(item["kind"] == "request" for item in shadow["disagreements"])
+        observed = await h.store.read_feature(lambda conn: conn.execute(
+            "SELECT observation FROM v2_thread_delivery_shadow WHERE subject_kind='request'").fetchone()[0])
+        assert json.loads(observed)["lookup"] == {}
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_a_leads_quiet_rows_never_silence_its_own_request(tmp_path):
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        await ledger.request("setting.set", {"name": tags.DELIVERY_SHADOW, "value": "off"}, OPERATOR)
+        lead = _seat(h, SEAT_B)
+        await ledger.request("rows.set", {"lane": LANE, "kind": "request", "detail": "none",
+                                          "timing": "dropped"}, lead)
+        own = await ledger.request("request", {"words": "Lead needs a release", "request_id": "own-2"}, lead)
+        assert [(item["recipient"][0], item["default"]) for item in own["deliveries"]] == [(SEAT_A, True)]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_request_defaults_are_seeded_without_the_shadow_and_share_no_desk_user_kind():
+    import sqlite3
+    from thread_delivery_resolver import defaults
+    import thread_request
+    import thread_subscription
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+    conn.execute("""CREATE TABLE v2_thread_filing_state (source TEXT, subject_stream TEXT DEFAULT '',
+        subject_id TEXT DEFAULT '', position INTEGER, happened_at TEXT, reply_state TEXT)""")
+    thread_subscription.initialize(conn)
+    thread_request.initialize(conn)
+    seeded = {(row["role"], row["kind"], row["detail"], row["timing"])
+              for row in thread_subscription.rows(conn, defaults=True)}
+    assert seeded == {("lane_owner", "request", "none", "immediate"), ("lane_owner", "request", "blocked", "immediate"),
+                      ("desk", "request", "blocked", "immediate")}
+    # The override rule changes no production outcome: desk user kinds never meet a desk default.
+    desk_defaults = {kind for role, kind, _, _ in defaults() if role == "desk"}
+    assert not desk_defaults & set(thread_subscription.DETAILS)

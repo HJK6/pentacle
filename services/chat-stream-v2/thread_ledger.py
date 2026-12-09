@@ -19,18 +19,19 @@ from thread_filing import (
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
+import thread_request
 import thread_subscription
 import thread_source_events as source_events
 import thread_source_audit
 import thread_tags as tags
 
 ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief",
-                     "setting.get", "setting.set", "rebuild"}) | thread_subscription.ACTIONS
-WRITES = frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"})
+                     "setting.get", "setting.set", "rebuild"}) | thread_subscription.ACTIONS | thread_request.ACTIONS
+WRITES = frozenset({"tag.add", "tag.remove", "setting.set", "subscription.set", "subscription.remove"}) | thread_request.WRITES
 UNAUTHORIZED = "thread_ledger_unauthorized"
 LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                             ("tags", "timeline", "audit", "brief", "setting.get", "subscription.get",
-                             "subscription.list", "rebuild"))
+                             "subscription.list", "rebuild", "rows.list"))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
 log = logging.getLogger(__name__)
@@ -487,6 +488,7 @@ class ThreadLedger:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_subscription.initialize(conn)
+                thread_request.initialize(conn)
                 if self.shadow is not None:
                     self.shadow.seed_defaults(conn)
                 delivery.initialize(conn)
@@ -533,6 +535,8 @@ class ThreadLedger:
         role, actor, generation = _actor_role(conn, self.composite, self.server, auth)
         if action in thread_subscription.ACTIONS and role not in {"operator", "desk"}:
             raise ValueError(UNAUTHORIZED)
+        if action in thread_request.ACTIONS:
+            return role, actor, generation
         if (role == "advisor" and (action in WRITES or action == "rebuild")
                 or role == "seat" and action not in {"tags", "timeline", "tag.add", "tag.remove"}):
             raise ValueError(UNAUTHORIZED)
@@ -558,6 +562,9 @@ class ThreadLedger:
             role, actor, generation = self._authorize(conn, action, auth)
             if action in thread_subscription.ACTIONS:
                 return thread_subscription.request(conn, self.composite, action, args, actor=actor)
+            if action in thread_request.ACTIONS:
+                return thread_request.request(conn, self.composite, action, args,
+                                              role=role, actor=actor, generation=generation)
             if action in {"tag.add", "tag.remove"}:
                 entry = _find_subject(conn, args, role, actor, correcting=True,
                                       questions_path=self.questions_path)
@@ -606,6 +613,7 @@ class ThreadLedger:
                 result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement,
                               report_coverage=reports, notice_coverage=notices,
                               input_source_coverage={"groups": input_groups}, delivery_coverage=coverage,
+                              request_coverage=thread_request.audit(conn, since),
                               delivery_entries="enabled" if tags.setting(conn, tags.FILING) == "on" else "disabled",
                               memory_cursor=spec_change_cursor(conn))
                 lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
@@ -613,6 +621,7 @@ class ThreadLedger:
                 lines.extend(_notice_audit_lines(notices))
                 lines.extend(_source_coverage_lines("retained input source coverage", input_groups))
                 lines.extend(_delivery_audit_lines(coverage))
+                lines.extend(thread_request.audit_lines(result["request_coverage"]))
                 if self.shadow is not None:
                     import thread_shadow_audit
                     if self.shadow.available:
