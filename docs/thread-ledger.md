@@ -245,7 +245,17 @@ With thread filing enabled, the observer records the resolver's decision
 once per filed event subject. A filed event with no selected delivery
 still has a shadow observation. The observer records the decision using
 the seat bindings at observation, including the generation. Actual
-delivery uses the existing paths. A restart catches up from the retained
+delivery uses the existing paths. The desk can turn off shadow observation
+without restarting the daemon.
+
+```sh
+agent-orch thread-ledger setting set thread.delivery.shadow.enabled off
+agent-orch thread-ledger setting get thread.delivery.shadow.enabled
+```
+
+The setting defaults to `on`. Turning it back on resumes observation of
+retained events in the active window. Thread filing and subscription
+admission use their own existing setting. A restart catches up from the retained
 entries, and ledger rebuild preserves earlier observations. The audit and
 recorder use the event occurrence time and include the whole opening UTC
 second, matching the ledger's filing boundary. Older history stays out

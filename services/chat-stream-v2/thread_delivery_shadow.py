@@ -321,7 +321,8 @@ def activation_second(start):
 
 def _page(conn, *, limit):
     start = _activation(conn)
-    if start is None or tags.setting(conn, tags.FILING) != "on":
+    if (start is None or tags.setting(conn, tags.FILING) != "on"
+            or tags.setting(conn, tags.DELIVERY_SHADOW) != "on"):
         return []
     return conn.execute(f"""SELECT e.rowid AS entry_position,e.* FROM v2_thread_entries e
         WHERE e.written_at>=? AND e.happened_at>=? AND NOT EXISTS (

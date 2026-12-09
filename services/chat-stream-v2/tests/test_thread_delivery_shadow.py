@@ -458,3 +458,62 @@ def test_default_classes_have_exact_kind_and_detail(kind, detail, role, timing):
     rules = list(defaults())
     assert [(subscriber, selected) for subscriber, event_kind, event_detail, selected in rules
             if (event_kind, event_detail) == (kind, detail)] == [(role, timing)]
+
+
+def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path, monkeypatch):
+    import thread_delivery_shadow as observer
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_peer_ingress import _bind_lane_lead
+    from thread_subscription import NOTICE_KIND
+
+    setting = {"name": "thread.delivery.shadow.enabled"}
+    calls = []
+    observe = observer._observe
+
+    def watched(conn, row, *args):
+        calls.append(row["subject_id"])
+        return observe(conn, row, *args)
+
+    monkeypatch.setattr(observer, "_observe", watched)
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await ledger.request("subscription.set", {"all_led_lanes": True, "kind": "tell", "detail": "blocker",
+                                                  "timing": "immediate"}, OPERATOR)
+        before_rows = (await ledger.request("subscription.list", {}, OPERATOR))["rows"]
+
+        async def file_blocker(identity):
+            reply = await h.tell(to_stream_id=SEAT_B, tell_id=identity, text="BLOCKER Fixture upstream work")
+            assert reply["submission_confirmed"]
+            await filing.tick()
+            if ledger.shadow.task is not None:
+                await ledger.shadow.task
+
+            subject = ("tell", SEAT_B, "tell:" + identity)
+
+            def records(conn):
+                source = conn.execute("""SELECT 1 FROM v2_thread_entries
+                    WHERE subject_kind=? AND subject_stream=? AND subject_id=?""", subject).fetchone()
+                notices = conn.execute("""SELECT metadata FROM v2_outbound_notices
+                    WHERE kind=? AND recipient_stream_id=?""", (NOTICE_KIND, SEAT_A)).fetchall()
+                shadow = conn.execute(f"SELECT 1 FROM {observer.TABLE} WHERE subject_id=?", (subject[2],)).fetchone()
+                copies = sum(tuple(json.loads(row[0]).get("thread_subject", ())) == subject for row in notices)
+                return source is not None, copies, shadow is not None
+
+            return await h.store.read_feature(records)
+
+        assert await file_blocker("switch-before") == (True, 1, True)
+        assert (await ledger.request("setting.get", setting, OPERATOR))["value"] == "on"
+        assert (await ledger.request("setting.set", {**setting, "value": "off"}, OPERATOR))["value"] == "off"
+        calls.clear()
+        assert await file_blocker("switch-off") == (True, 1, False)
+        assert calls == []
+        assert (await ledger.request("setting.get", {"name": "thread.filing.enabled"}, OPERATOR))["value"] == "on"
+        assert (await ledger.request("subscription.list", {}, OPERATOR))["rows"] == before_rows
+
+        assert (await ledger.request("setting.set", {**setting, "value": "on"}, OPERATOR))["value"] == "on"
+        assert await file_blocker("switch-after") == (True, 1, True)
+        assert h.inputs_at(SEAT_B) == 3
+
+    _run(tmp_path, journey, front_desk=True)

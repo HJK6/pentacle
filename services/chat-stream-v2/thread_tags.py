@@ -21,9 +21,13 @@ from _shared.work_goals import EPIC_ID, LANE_ID
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 FILING = "thread.filing.enabled"
+DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
 HEARTBEAT_MODE = "heartbeat.mode"
 HEARTBEAT_IDLE = "heartbeat.idle_minutes"
-DEFAULTS = {REQUIRED: "off", KINDS: "goal,lane", FILING: "off", HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60"}
+DEFAULTS = {
+    REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on",
+    HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
+}
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
