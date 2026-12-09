@@ -60,10 +60,14 @@ def test_tracking_escalation_files_the_original_notice_once(tmp_path):
                                                                    "lead_notice_id": "tracking:fixture"})
         assert (await queue.enqueue(**desk))["created"]
         await filing.tick()
-        event, = (await ledger.request("timeline", {"lane": LANE}, OPERATOR))["entries"]
-        assert (event["entry_kind"], event["detail"]) == ("notice", "work_item_tracking")
-        assert event["pointer"]["notice_id"] == "tracking:fixture"
-        assert event["pointer"]["placement"]["work_item"] == MEMBER
+        events = {event["subject_id"]: event for event in
+                  (await ledger.request("timeline", {"lane": LANE}, OPERATOR))["entries"]}
+        assert {key: event["detail"] for key, event in events.items()} == {
+            "tracking:fixture": "work_item_tracking", "tracking:fixture:desk": "work_item_tracking_desk",
+        }
+        assert all(event["entry_kind"] == "notice" and event["pointer"]["notice_id"] == key
+                   and event["pointer"]["placement"]["work_item"] == MEMBER for key, event in events.items())
+        assert events["tracking:fixture:desk"]["pointer"]["lead_notice_id"] == "tracking:fixture"
         assert not h.tmux.inputs
 
     _run(tmp_path, body, front_desk=True)
@@ -469,6 +473,7 @@ def test_combined_thread_audit_counts_physical_coverage_and_named_gaps(tmp_path,
 
 
 def test_timed_wakes_file_both_producer_occurrences(tmp_path, monkeypatch):
+    import json
     import time
 
     import thread_tags as tags
@@ -503,6 +508,17 @@ def test_timed_wakes_file_both_producer_occurrences(tmp_path, monkeypatch):
                 assert await queue.deliver_now(identity)
         assert h.inputs_at(SEAT_A) == 2
         await filing.tick()
+        await ledger.shadow.task
+        recorded = await h.store.read_feature(lambda conn: {
+            row[0]: json.loads(row[1])["decisions"] for row in conn.execute(
+                "SELECT subject_id,observation FROM v2_thread_delivery_shadow WHERE subject_kind='notice'"
+            )
+        })
+        for identity in rows.values():
+            [observed] = recorded[identity]
+            assert observed["rule"] == "timed_wake"
+            assert observed["recipient"] == [SEAT_A, h.gen[SEAT_A]]
+            assert observed["delivery_id"] == identity
         audit = await ledger.request("audit", {}, OPERATOR)
         groups = {group["path"]: group for group in audit["notice_coverage"]["groups"]}
         assert groups["wake"]["filed"] == 1
@@ -529,9 +545,10 @@ def test_tracking_rebuild_uses_retained_desk_copy(tmp_path, clear_projection):
                                         metadata=metadata))["created"]
         await filing.tick()
         target = {"lane": LANE, "kind": "notice"}
-        before, = (await ledger.request("timeline", target, OPERATOR))["entries"]
-        assert before["subject_id"] == "track-primary"
-        assert before["pointer"]["notice_id"] == "track-primary"
+        before = {entry["subject_id"]: entry for entry in
+                  (await ledger.request("timeline", target, OPERATOR))["entries"]}
+        assert set(before) == {"track-primary", "track-copy"}
+        assert before["track-primary"]["pointer"]["notice_id"] == "track-primary"
 
         def remove_original(conn):
             with conn:
@@ -542,10 +559,13 @@ def test_tracking_rebuild_uses_retained_desk_copy(tmp_path, clear_projection):
 
         await h.store.submit(remove_original)
         result = await ledger.request("rebuild", {}, OPERATOR)
-        after, = (await ledger.request("timeline", target, OPERATOR))["entries"]
+        after = {entry["subject_id"]: entry for entry in
+                 (await ledger.request("timeline", target, OPERATOR))["entries"]}
+        assert set(after) == {"track-primary", "track-copy"}
         assert not result["missing"]
-        assert (after["subject_id"], after["pointer"]["notice_id"]) == ("track-primary", "track-copy")
-        assert after["pointer"]["placement"] == before["pointer"]["placement"]
+        assert after["track-copy"]["detail"] == "work_item_tracking_desk"
+        assert after["track-primary"]["pointer"]["notice_id"] == "track-copy"
+        assert after["track-primary"]["pointer"]["placement"] == before["track-primary"]["pointer"]["placement"]
 
     _run(tmp_path, body, front_desk=True)
 

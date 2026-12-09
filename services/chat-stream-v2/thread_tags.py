@@ -21,9 +21,13 @@ from _shared.work_goals import EPIC_ID, LANE_ID
 REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 FILING = "thread.filing.enabled"
+DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
 HEARTBEAT_MODE = "heartbeat.mode"
 HEARTBEAT_IDLE = "heartbeat.idle_minutes"
-DEFAULTS = {REQUIRED: "off", KINDS: "goal,lane", FILING: "off", HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60"}
+DEFAULTS = {
+    REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on",
+    HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
+}
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
@@ -484,8 +488,17 @@ def answer_entry(row):
     text = answer.get("text") or answer.get("custom_text") or multiple or answer.get("label")
     if not text:
         text = str(choice) if choice is not None else ""
+    question = dict(row)
+    generation = question.get("producer_session_generation")
+    try:
+        envelope = json.loads(question.get("envelope") or "{}")
+    except (ValueError, TypeError):
+        envelope = {}
+    if not generation and isinstance(envelope, dict):
+        generation = envelope.get("producer_session_generation")
     return Entry(("answer", "", identity), "answer", row["answered_at"], author, text,
-                 {"question_id": identity}, detail)
+                 {"question_id": identity, "notification_id": question.get("notification_id"),
+                  "asker": question.get("producer_stream_id"), "asker_generation": generation}, detail)
 
 
 def ruling_entry(row, audit):

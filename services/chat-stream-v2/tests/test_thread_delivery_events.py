@@ -185,6 +185,10 @@ def test_canonical_dispatch_and_ordinary_operator_send_file_distinct_sources(tmp
             })
             assert ordinary["submission_confirmed"]
             await filing.tick()
+            await ledger.shadow.task
+            shadow = (await ledger.request("audit", {}, OPERATOR))["delivery_shadow"]
+            assert shadow["paths"]["operator_dispatch"]["agree"] == 1
+            assert shadow["paths"]["send"]["agree"] == 1
 
             rows = await _decisions(h)
             assert len(rows) == 2

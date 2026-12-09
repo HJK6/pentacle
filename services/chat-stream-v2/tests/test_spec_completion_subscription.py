@@ -61,7 +61,6 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
                 local_host=HOST, generation_of=lambda row: row["session_generation"], hint=lambda *_: False,
             )
             ledger = ThreadLedger(store, desk)
-            await ledger.initialize()
             queue = OutboundNoticeQueue(store, fixture.comms)
             queue.front_desk_digest = desk.front_desk_digest
             queue.thread_filing = ThreadLedgerFiling(ledger)
@@ -79,7 +78,6 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
                 }, identity=f"completion-submission-{len(submissions)}", limit=100)
 
             monkeypatch.setattr(fixture.tmux, "paste", paste)
-            await ledger.request("setting.set", {"name": "thread.filing.enabled", "value": "on"}, OPERATOR)
             now = time.time()
 
             def seed_lanes(conn):
@@ -105,6 +103,8 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
                     })))
 
             await store.submit(queue_prior_completion)
+            await ledger.initialize()
+            await ledger.request("setting.set", {"name": "thread.filing.enabled", "value": "on"}, OPERATOR)
             peer = {"token_verified": True, "stream_id": f"{HOST}:lane-lead",
                     "session_generation": fixture.sessions.get(f"{HOST}:lane-lead")["session_generation"]}
             # A normal lead may read its own timeline, but cannot change the primary desk preference.

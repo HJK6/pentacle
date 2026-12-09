@@ -583,6 +583,7 @@ def assemble_server(**kwargs) -> Server:
     from host_transfer import HostTransfer
     from household import Household
     from seat_token_telemetry import SeatTokenTelemetry
+    from thread_delivery_shadow import DeliveryShadow
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
     from thread_source_events import report_accepted
     from watch_wake import WatchWake
@@ -607,7 +608,7 @@ def assemble_server(**kwargs) -> Server:
     server.work_projects = WorkProjects(server, server._work_lanes_reader)
     server.handlers.update(server.work_projects.wire_handlers())
     server.lock_free_reads.update({"work_projects.list", "work_projects.show"})
-    server.thread_ledger = ThreadLedger(server=server)
+    server.thread_ledger = ThreadLedger(server=server, shadow=DeliveryShadow())
     if server.store is not None:
         server.store.report_accepted_projection = report_accepted
     server.handlers.update(server.thread_ledger.wire_handlers())
@@ -1665,6 +1666,10 @@ async def shutdown(budget: ShutdownBudget, *, server, spawnctl, tasks, composite
     server_s = budget.remaining(8.0)
     await budget.step("server", server.close(deadline=time.monotonic() + max(0.0, server_s - SERVER_CLOSE_MARGIN_S)),
                       cap=8.0)
+    ledger = getattr(server, "thread_ledger", None)
+    shadow = getattr(ledger, "shadow", None)
+    if shadow is not None:
+        await budget.step("thread-delivery-shadow", shadow.stop(), cap=2.0)
     await budget.step("notify", notify.stop(), cap=2.0)
     await budget.step("assets", assets.stop(), cap=2.0)
     await budget.step("lifecycle", lifecycle.stop(reason="signal"), cap=2.0)

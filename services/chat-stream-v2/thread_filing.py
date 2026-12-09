@@ -645,6 +645,8 @@ class ThreadLedgerFiling:
                 await self.delivery_filing.tick(self.delivery_sources)
             except Exception:
                 log.exception("subsystem=thread_filing source=delivery action=page_failed")
+            if self.ledger.shadow is not None:
+                self.ledger.shadow.wake(self.ledger)
             if self.ledger.memory_root is not None:
                 try:
                     checked[SPEC_CHANGES] = await self._ask_spec_changes()
