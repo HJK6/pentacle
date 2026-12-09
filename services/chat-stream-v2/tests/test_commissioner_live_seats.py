@@ -192,14 +192,20 @@ def test_configuration_default_valid_reloads_and_last_good(tmp_path, monkeypatch
     defaults.write_text(json.dumps(shipped))
     local = defaults.with_name("spawn_defaults.local.json")
 
+    def replace_local(settings):
+        # Rapid in-place writes can keep the same mtime, size and inode.
+        staged = local.with_suffix(".json.next")
+        staged.write_text(json.dumps({"schema_version": 1, **settings}))
+        staged.replace(local)
+
     assert spawn_profiles.max_live_seats_per_commissioner() == 16
     for limit in (2, 0, 1):
-        local.write_text(json.dumps({"schema_version": 1, LIMIT_KEY: limit}))
+        replace_local({LIMIT_KEY: limit})
         assert spawn_profiles.max_live_seats_per_commissioner() == limit
     for value in (True, -1, 2.5, "3", None):
-        local.write_text(json.dumps({"schema_version": 1, LIMIT_KEY: value}))
+        replace_local({LIMIT_KEY: value})
         assert spawn_profiles.max_live_seats_per_commissioner() == 1
-    local.write_text(json.dumps({"schema_version": 1, "host_overrides": {"peer": {LIMIT_KEY: 15}}}))
+    replace_local({"host_overrides": {"peer": {LIMIT_KEY: 15}}})
     assert spawn_profiles.max_live_seats_per_commissioner() == 1
     local.unlink()
     assert spawn_profiles.max_live_seats_per_commissioner() == 16
