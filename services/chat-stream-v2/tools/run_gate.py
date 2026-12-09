@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import signal
 import shutil
 import subprocess
@@ -21,11 +20,13 @@ from typing import Any
 
 
 try:
+    from tools.gate_base import BASE_TIMEOUT_S, WINDOW_ENV, BaseError, resolve as resolve_gate_base
     from tools.gate_owner_manifest import MANIFEST_ENV, ManifestError, initialize_manifest, mark_owner_stopping, reap_manifest
     from tools.gate_temp import disposable_location
     from tools.gate_progress import summarize as summarize_progress
     from tools.source_integrity import status as source_integrity_status
 except ModuleNotFoundError:  # direct execution from the tools directory
+    from gate_base import BASE_TIMEOUT_S, WINDOW_ENV, BaseError, resolve as resolve_gate_base
     from gate_owner_manifest import MANIFEST_ENV, ManifestError, initialize_manifest, mark_owner_stopping, reap_manifest  # type: ignore[no-redef]
     from gate_temp import disposable_location
     from gate_progress import summarize as summarize_progress  # type: ignore[no-redef]
@@ -38,8 +39,6 @@ PRE_FLIGHT = SERVICE_DIR / "tools" / "gate_preflight.sh"
 UNIT_SEPARATE_MARKERS = ("repin_exhaustive",)
 DEFAULT_TIMEOUTS = {"contract": 300.0, "unit": 18000.0, "smoke": 600.0, "soak": 7200.0}
 MERGE_TIERS = ("contract", "unit", "smoke")
-MERGE_BASE_TIMEOUT_S = 20.0
-WINDOW_ENV = "PENTACLE_GATE_WINDOW"
 # Component bounds for the --deadline-seconds envelope. The reserve covers this
 # runner's own terminate (5s TERM, 20s final reap), reader drain (READER_JOIN_S), reap and evidence writes.
 USAGE_BOUND_S = 30.0
@@ -421,17 +420,6 @@ def _run_daemon_contract(evidence: Path, base: str, timeout: float) -> dict[str,
                        command=command, log=log, contract_base=base)
 
 
-def _merge_contract_base(timeout: float) -> str:
-    result = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=REPO_ROOT,
-                            text=True, capture_output=True, check=False, timeout=timeout)
-    if result.returncode:
-        raise RuntimeError("cannot resolve origin/main merge base for daemon contract gate")
-    value = result.stdout.strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", value):
-        raise RuntimeError("daemon contract gate received an invalid merge base")
-    return value
-
-
 def _run_usage_manifest(manifest: Path, evidence: Path, deployment_contract: Path) -> dict[str, Any]:
     """Validate the candidate-bound usage receipt as part of a merge gate."""
     command = [
@@ -477,9 +465,11 @@ def _run_usage_manifest(manifest: Path, evidence: Path, deployment_contract: Pat
         )
 
 
-def _write_evidence(gate: str, evidence: Path, output: Path | None, sha: str | None, before: str | None, after_sha: str | None, after: str | None, tiers: list[dict[str, Any]], *, finished: bool = True, deadline: dict[str, Any] | None = None, blocking_frozen: bool = False) -> Path:
+def _write_evidence(gate: str, evidence: Path, output: Path | None, sha: str | None, before: str | None, after_sha: str | None, after: str | None, tiers: list[dict[str, Any]], *, finished: bool = True, deadline: dict[str, Any] | None = None, blocking_frozen: bool = False, base_pin: dict[str, str] | None = None) -> Path:
     passed = finished and bool(tiers) and all(bool(item["passed"]) for item in tiers)
     data = {"schema": "pentacle.v2.gate-evidence.v1", "gate": gate, "sha": sha, "source": {"sha_before": sha, "sha_after": after_sha, "clean_before": None if before is None else not before, "clean_after": None if after is None else not after, "status_before": before, "status_after": after}, "generated_at": datetime.now(timezone.utc).isoformat(), "repo_root": str(REPO_ROOT), "service_dir": str(SERVICE_DIR), "tiers": tiers, "finished": finished, "deadline": deadline, "passed": passed, "blocking_frozen": blocking_frozen, "window": os.environ.get(WINDOW_ENV) or None}
+    if base_pin is not None:
+        data["base_pin"] = base_pin
     path = output or evidence / f"v2-{gate}-evidence.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     # Atomic replace: a crash mid-write leaves the previous (started, unfinished) record intact.
@@ -527,7 +517,8 @@ def main() -> int:
     parser.add_argument("--basetemp", type=Path, help="gate base temp directory and owner-manifest home")
     parser.add_argument("--timeout-seconds", type=float)
     parser.add_argument("--unit-workers", type=int, help="fixed contract and unit workers; 1 keeps serial execution")
-    parser.add_argument("--changed-tests", action="store_true", help="select unit tests affected by the stack against origin/main")
+    parser.add_argument("--changed-tests", action="store_true", help="select unit tests affected by the stack against verified main")
+    parser.add_argument("--base-pin", type=Path, help="authoritative base pin created before booking a queued gate")
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--deadline-seconds", type=_positive_finite,
@@ -542,6 +533,9 @@ def main() -> int:
     parser.add_argument("--usage-deployment-contract", type=Path,
                         help="external expected owner and host inventory for the usage manifest")
     args = parser.parse_args()
+    needs_base = args.gate == "merge" or args.changed_tests
+    if args.base_pin is not None and not needs_base:
+        parser.error("--base-pin requires the merge gate or --changed-tests")
     if args.unit_workers is None:
         args.unit_workers = 4 if args.gate == "merge" else 1
     if args.shard_index is not None or args.shard_count is not None:
@@ -557,6 +551,7 @@ def main() -> int:
     tiers = MERGE_TIERS if args.gate == "merge" else (args.gate,)
     deadline = None if args.deadline_seconds is None else {"deadline_s": args.deadline_seconds, "reserve_s": args.deadline_reserve_seconds, "checks": []}
     sha = before = None
+    base_pin = None
     results: list[dict[str, Any]] = []
     _TERMINATION_REQUESTED, _TERMINATION_SIGNAL = False, None
     owned_basetemp = None
@@ -623,19 +618,28 @@ def main() -> int:
                                      merge_bounds=merge_bounds)
             if refusal:
                 results.append(refusal)
+            base = None
+            if not results and needs_base:
+                try:
+                    base_pin = resolve_gate_base(REPO_ROOT, sha, args.base_pin, os.environ.get(WINDOW_ENV, ""),
+                                                 merge_bounds.get("merge_base", BASE_TIMEOUT_S))
+                    base = base_pin["merge_base"]
+                    _write_evidence(args.gate, evidence, args.evidence_out, sha, before, None, None, [],
+                                    finished=False, deadline=deadline, base_pin=base_pin)
+                except BaseError as exc:
+                    results.append(_result("setup", code=2, passed=False, reason=exc.reason, error=str(exc)))
             if not results:
                 if args.gate == "merge":
+                    from select_tests import check_coverage
                     try:
-                        base = _merge_contract_base(merge_bounds["merge_base"])
-                        from select_tests import check_coverage
-                        try:
-                            check_coverage(REPO_ROOT, base, sha, python=_python_bin(), timeout=merge_bounds['coverage'])
-                        except RuntimeError as exc:
-                            results.append(_result('coverage', code=1, passed=False, reason='coverage_loss' if str(exc).startswith('Coverage loss undeclared:') else 'coverage_inconclusive', error=str(exc)))
+                        check_coverage(REPO_ROOT, base, sha, python=_python_bin(), timeout=merge_bounds['coverage'])
+                    except RuntimeError as exc:
+                        results.append(_result('coverage', code=1, passed=False, reason='coverage_loss' if str(exc).startswith('Coverage loss undeclared:') else 'coverage_inconclusive', error=str(exc)))
+                    try:
                         results.append(_run_daemon_contract(evidence, base, merge_bounds["daemon_contract"]))
-                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    except OSError as exc:
                         results.append(_result("daemon_contract", code=125, passed=False,
-                                               reason="contract_base_unavailable", error=type(exc).__name__))
+                                               reason="contract_launch_failed", error=type(exc).__name__))
                 if usage_pending:
                     results.append(_run_usage_manifest(args.usage_manifest, evidence, args.usage_deployment_contract))
                 unit_selection = None
@@ -644,7 +648,7 @@ def main() -> int:
                         from tools.gate_selection import stack
                     except ModuleNotFoundError:
                         from gate_selection import stack
-                    selection, unmapped = stack(REPO_ROOT, _merge_contract_base(merge_bounds.get("merge_base", MERGE_BASE_TIMEOUT_S)))
+                    selection, unmapped = stack(REPO_ROOT, base)
                     print("[v2-gate] selected:", *selection, sep="\n  ")
                     print("[v2-gate] unmapped:", *unmapped, sep="\n  ")
                     unit_selection = [p for p in selection if not p.startswith(("tests/contract/", "tests/smoke/", "tests/soak/"))]
@@ -673,7 +677,8 @@ def main() -> int:
                 frozen_sha, frozen_status = _sha(), _git_status()
                 if frozen_sha != sha or frozen_status != before:
                     results.append(_result('source_integrity', code=125, passed=False, reason='source_changed_during_gate'))
-                _write_evidence(args.gate, evidence, args.evidence_out, sha, before, frozen_sha, frozen_status, results, deadline=deadline, blocking_frozen=True)
+                _write_evidence(args.gate, evidence, args.evidence_out, sha, before, frozen_sha, frozen_status, results,
+                                deadline=deadline, blocking_frozen=True, base_pin=base_pin)
                 blocking_frozen = True
                 for item in results:
                     if item['tier'] in tiers and item['tier'] != 'contract':
@@ -740,7 +745,8 @@ def main() -> int:
         if sha is not None and (after_sha != sha or (not before and after)):
             results.append(_result("source_integrity", code=125, passed=False, reason="source_changed_during_gate", command=["git", "rev-parse", "HEAD"]))
     try:
-        output = _write_evidence(args.gate, evidence, args.evidence_out, sha, before, after_sha, after, results, deadline=deadline, blocking_frozen=blocking_frozen)
+        output = _write_evidence(args.gate, evidence, args.evidence_out, sha, before, after_sha, after, results,
+                                 deadline=deadline, blocking_frozen=blocking_frozen, base_pin=base_pin)
     except Exception as exc:
         print(f"[v2-gate] evidence write FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

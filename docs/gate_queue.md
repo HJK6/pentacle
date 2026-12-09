@@ -3,16 +3,31 @@
 A verified seat on the daemon host can queue a full gate through the daemon's
 loopback WebSocket. Start the launcher as the `agent-orch` command; the daemon
 refuses `python -m agent_orch`. Start it from the candidate checkout with the same
-shell, environment and evidence arguments the gate normally uses.
+shell, environment and evidence arguments the gate normally uses. For a daemon
+merge gate or a unit gate with `--changed-tests`, create a fresh pin outside the
+checkout before you submit the request.
 
 ```sh
+python3 services/chat-stream-v2/tools/gate_base.py "$BASE_PIN" &&
 agent-orch gate run --spec "$SPEC_ID" --commit "$COMMIT_SHA" \
-  --expect-seconds 900 -- python3 services/chat-stream-v2/tools/run_gate.py merge
+  --expect-seconds 900 -- python3 services/chat-stream-v2/tools/run_gate.py merge \
+  --base-pin "$BASE_PIN"
 ```
 
+Pass the same `--base-pin "$BASE_PIN"` when using `scripts/gate_env.py run` to
+launch the gate. Keep the checkout on the pinned commit while it waits. The pin
+records the fetched `HJK6/pentacle` main tip and its merge base with the candidate.
+At runner entry the gate verifies both locally, even if canonical main advanced
+while the request waited. Coverage, the daemon contract and changed-test
+selection use that merge base. The gate receipt stores the pin under `base_pin`.
+An absent or mismatched queued pin fails as `gate_base_mismatch`. Outside the
+queue, a base-dependent gate without a supplied pin fetches and verifies main
+before running those checks. A failed fetch or unresolved base fails as
+`gate_base_unavailable`.
+
 The command starts with `PENTACLE_GATE_WINDOW` set to the lease's hold ID.
-A direct `run_gate.py` invocation records that ID in its evidence. The
-`gate_env.py` wrapper rebuilds the child's environment.
+`run_gate.py` records that ID in its evidence. The `gate_env.py` wrapper carries
+the lease ID into the daemon gate's isolated environment.
 
 `--expect-seconds` is required. It is the expected runtime and must be positive
 and at most `--max-seconds`. The latter bounds the command, defaults to 8400
