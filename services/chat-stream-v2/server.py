@@ -4617,6 +4617,7 @@ class Server:
             "text": f"{stamp}\n{content}",
             "from_stream_id": str(msg.get("from_stream_id") or "").strip() or "daemon:role",
             "sanitize": True,
+            "_notice_source": {"detail": "role_baseline", "role": role},
         })
         return {
             "stamp": stamp,
@@ -4755,6 +4756,7 @@ class Server:
             # Only authenticated service dispatch or its durable queue entry
             # supplies the sanitized original. Never infer trust from a header.
             "_wmi_brief_ingress_body": service_ingress_body,
+            "_service_ingress_actor": from_stream_id if service_ingress_body is not None else None,
             # Addressed composite delivery bypasses the routine backend-ingress
             # filter (it is an explicit tell to the bound pane, not incidental peer
             # chatter persisted without a paste).

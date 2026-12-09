@@ -76,7 +76,7 @@ def test_real_peer_verbs_file_actual_lane_once(tmp_path):
             assert entry["author"] == SENDER
             assert entry["pointer"]["placement"] == {
                 "work_item": MEMBER, "goal": GOAL, "lane": LANE,
-                "basis": "observed_at_first_filing", "unknown": None,
+                "basis": "sender_assignment", "unknown": None,
             }
             episodes = await ledger.request("tags", {"subject": "tell:" + key, "stream": SEAT_A}, OPERATOR)
             assert {(row["target_kind"], row["target_id"], row["origin"]) for row in episodes["episodes"]} == {
@@ -246,7 +246,8 @@ def test_unknown_placement_retains_known_targets(tmp_path, reason, work, goal):
         await filing.tick()
         result = await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR)
         assert [row["pointer"]["placement"] for row in result["entries"]] == [{
-            "basis": "observed_at_first_filing", "work_item": work, "goal": goal, "lane": None, "unknown": reason,
+            "basis": "sender_assignment" if work else "unknown",
+            "work_item": work, "goal": goal, "lane": None, "unknown": reason,
         }]
         tags_result = await ledger.request("tags", {"subject": "tell:tell:input", "stream": SEAT_A}, OPERATOR)
         assert [(row["target_kind"], row["target_id"]) for row in tags_result["episodes"]] == (
@@ -314,7 +315,10 @@ def test_activation_fences_history_and_excludes_non_peer_delivery(tmp_path):
         assert (await h.send(request_id="real", text="GATE After activation"))["submission_confirmed"]
         await filing.tick()
         entries = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
-        assert {row["subject_id"] for row in entries} == {"tell:real", "send:real"}
+        assert {row["subject_id"] for row in entries} == {"tell:real", "send:real", "tell:held", "send:held"}
+        admissions = [row for row in entries if row["subject_id"].endswith(":held")]
+        assert all(row["pointer"]["admission_timing"] == "next_wake" for row in admissions)
+        assert h.inputs_at(SEAT_A) == 8
         summary = (await ledger.request("audit", {}, OPERATOR))["peer_ingress"]
         assert (summary["total"], summary["placed"], summary["unfiled"]) == (2, 2, 0)
         assert before_schema == await h.store.submit(schema)
@@ -355,8 +359,8 @@ def test_genuine_peer_tell_files_without_its_held_context(tmp_path, monkeypatch)
         assert receipt["front_desk_attachment"]["batch_ids"]
         assert "Quiet context" in receipt["text"]
         await filing.tick()
-        [entry] = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
-        assert entry["subject_id"] == "tell:trigger-with-context"
+        entries = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
+        entry, = [row for row in entries if row["subject_id"] == "tell:trigger-with-context"]
         assert entry["opening_words"] == "GATE Keep the trigger"
         assert entry["detail"] == "gate"
 

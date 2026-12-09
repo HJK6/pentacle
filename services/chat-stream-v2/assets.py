@@ -793,8 +793,11 @@ class Assets:
             text = (f"[asset.review] changes requested ({unresolved} unresolved): "
                     f"{record.get('title') or record.get('asset_id')}")
         try:
-            reply = await self._comms.tell({"tell_id": f"asset-review-{record['asset_id']}-{record.get('updated_at')}",
-                                            "stream_id": target, "message": text})
+            reply = await self._comms.tell({
+                "tell_id": f"asset-review-{record['asset_id']}-{record.get('updated_at')}",
+                "stream_id": target, "message": text,
+                "_notice_source": {"detail": "asset_review", "asset_id": record["asset_id"]},
+            })
             return {"delivered": True, "to_stream_id": target, "tell_type": reply.get("type")}
         except Exception as exc:  # noqa: BLE001 - review status already persisted + broadcast
             log.info("asset review tell failed asset=%s: %s", record.get("asset_id"), exc)

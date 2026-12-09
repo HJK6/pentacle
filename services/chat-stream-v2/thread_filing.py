@@ -8,9 +8,11 @@ import logging
 import store_lifecycle_authority
 import thread_peer_ingress as peer
 import thread_subscription
+import thread_source_events as source_events
 import thread_tags as tags
 from receipt_proof import find_bound_event
 from store_work_index import effective_membership_ids_conn
+from thread_placement import ASSIGNMENT
 
 log = logging.getLogger(__name__)
 PAGE_SIZE = 200
@@ -22,8 +24,11 @@ SOURCES = {
     "routes": tags.ROUTE_TABLE,
     "rulings": tags.RULING_AUDIT_TABLE,
     "questions": tags.QUESTION_TABLE,
+    "reports": source_events.REPORT_TABLE,
+    "notices": source_events.OUTBOX_TABLE,
+    "inline_notices": source_events.TELL_TABLE,
 }
-POSITION_COLUMNS = {"routes": "event_id", "rulings": "id"}
+POSITION_COLUMNS = {"routes": "event_id", "rulings": "id", "reports": "ledger_row_id"}
 REPLY_WINDOW = timedelta(hours=24)
 
 
@@ -97,6 +102,12 @@ def message_entry(conn, source, row, stream):
     if stream is not None and row["stream_id"] != stream:
         return None
     return tags.operator_entry(row) if source == "routes" else tags.publication_entry(conn, row)
+
+
+def source_time(source, row):
+    if source in {"rulings", "reports", "inline_notices"}:
+        return datetime.fromtimestamp(row["created_at"], timezone.utc)
+    return tags.instant(row["created_at"])
 
 
 def _file_publication(conn, row, stream):
@@ -293,8 +304,7 @@ class ThreadLedgerFiling:
                 created_at = row["created_at"]
                 if created_at is None:
                     continue
-                happened = (datetime.fromtimestamp(created_at, timezone.utc) if source == "rulings"
-                            else tags.instant(created_at))
+                happened = source_time(source, row)
                 normalized = tags.timestamp(happened)
                 reached = max(reached or normalized, normalized)
                 if happened >= started:
@@ -312,6 +322,10 @@ class ThreadLedgerFiling:
                 snapshot = effective_membership_ids_conn(conn)
                 composite = self.ledger.composite
                 front_desk = composite.owed.binding(conn).get("stream_id") if composite else None
+            elif source == "inline_notices":
+                ready = [row for row in ready if source_events.inline_entry(row) is not None]
+            if source in {"reports", "notices", "inline_notices"} and ready:
+                snapshot = effective_membership_ids_conn(conn)
             elif source == "lane_events" and ready:
                 state = tags._state_conn(conn)
             selected = thread_subscription.rows(conn) if ready and source in {"publications", "lane_events"} else ()
@@ -336,6 +350,12 @@ class ThreadLedgerFiling:
                     _file_question(conn, row, snapshot, front_desk)
                 elif source == "rulings":
                     _file_ruling(conn, row, snapshot, front_desk)
+                elif source == "reports":
+                    source_events.file_report(conn, row, snapshot)
+                elif source == "notices":
+                    source_events.file_notice(conn, row, snapshot)
+                elif source == "inline_notices":
+                    source_events.file_inline(conn, row, snapshot)
             if peer_messages:
                 peer.file_messages(conn, peer_messages, snapshot=snapshot)
             conn.execute("""INSERT INTO v2_thread_filing_state(source,position,happened_at) VALUES (?,?,?)
@@ -554,7 +574,8 @@ class ThreadLedgerFiling:
         selected = thread_subscription.rows(conn) if filed else ()
         for entry in filed:
             lane = entry.pointer["placement"]["lane"]
-            if lane and lane == entry.pointer.get("recipient_lane_id"):
+            if (entry.pointer["placement"]["basis"] == ASSIGNMENT and lane
+                    and lane == entry.pointer.get("recipient_lane_id")):
                 thread_subscription.admit(conn, self.ledger.composite, entry, selected,
                     lane_id=lane, position=entry.pointer["tell_rowid"])
         conn.executemany("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream='' AND subject_id=?",

@@ -46,7 +46,7 @@ def test_periodic_idle_source_questions_and_worker_diagnostics(tmp_path, caplog,
         initial = _ledger_ops(writer)
         assert await filing.tick() == (dict.fromkeys(thread_filing.SOURCES, 0) | {"answers": 0, "replies": 0})
         assert _ledger_ops(writer) == initial
-        assert _ledger_ops(feature)["ThreadLedgerFiling._ask_source.locals.question"] == 5
+        assert _ledger_ops(feature)["ThreadLedgerFiling._ask_source.locals.question"] == len(thread_filing.SOURCES) - 1
         assert _ledger_ops(feature)["ThreadLedgerFiling._ask_answers.locals.question"] == 1
         assert _ledger_ops(history)["ThreadLedgerFiling._ask_source.locals.question"] == 1
         assert _ledger_ops(history)["ThreadLedgerFiling._ask_replies.locals.question"] == 1
