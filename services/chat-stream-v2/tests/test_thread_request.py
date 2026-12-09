@@ -12,13 +12,13 @@ from claude_jsonl_norm import strip_peer_delivery_envelope
 from outbound_notices import OutboundNoticeQueue
 import thread_tags as tags
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
-from test_thread_brief import LANE, OPERATOR
+from test_thread_brief import GOAL, LANE, OPERATOR
 from test_thread_peer_ingress import _bind_lane_lead, setup_filing
-from thread_request import NOTICE_KIND
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
 SWITCH = "thread.delivery.request.enabled"
+NOTICE_KIND = "thread_delivery"  # The single resolver delivery carrier (owner ruling a6fe42a0).
 OTHER_LANE = "wl-request-other"
 
 
@@ -381,3 +381,162 @@ def test_request_defaults_are_seeded_without_the_shadow_and_share_no_desk_user_k
     # The override rule changes no production outcome: desk user kinds never meet a desk default.
     desk_defaults = {kind for role, kind, _, _ in defaults() if role == "desk"}
     assert not desk_defaults & set(thread_subscription.DETAILS)
+
+
+def test_a_rotated_lead_generation_fences_the_queued_notice(tmp_path, monkeypatch):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        inputs = []
+        _paste_into(h, monkeypatch, inputs)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.thread_filing = filing
+        await ledger.request("request", {"words": "Fenced need", "request_id": "fence-1"}, h.peer())
+
+        def rotate(conn):
+            with conn:
+                conn.execute("UPDATE v2_session_generations SET generation='rotated-generation' "
+                             "WHERE session_name='seat-b'")
+        await h.store.submit(rotate)
+        assert (await h.store.fetch_session(*SEAT_B.split(":", 1)))["session_generation"] == "rotated-generation"
+        await queue.drain_once()
+        assert inputs == []
+        state = await h.store.submit(lambda conn: dict(conn.execute(
+            "SELECT recipient_stream_id,delivered_at,metadata FROM v2_outbound_notices WHERE kind=?",
+            (NOTICE_KIND,)).fetchone()))
+        assert state["recipient_stream_id"] == SEAT_B and state["delivered_at"] is None
+        assert json.loads(state["metadata"])["root_generation"] == h.gen[SEAT_B]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_the_carrier_names_the_request_as_its_source(tmp_path):
+    from thread_source_events import outbound_subjects
+
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        await ledger.request("request", {"words": "Source need", "request_id": "source-1"}, h.peer())
+        subjects = await h.store.read_feature(lambda conn: outbound_subjects(conn, conn.execute(
+            "SELECT * FROM v2_outbound_notices WHERE kind=?", (NOTICE_KIND,)).fetchone()))
+        assert subjects == (("request", SENDER, "source-1"),)
+
+    _run(tmp_path, body, front_desk=True)
+
+
+@pytest.mark.parametrize("args,code", [
+    ({"words": "   ", "request_id": "bad-1"}, "thread_request_invalid"),
+    ({"words": "x" * 2001, "request_id": "bad-2"}, "thread_request_invalid"),
+    ({"words": "Need", "request_id": "bad id"}, "thread_request_invalid"),
+    ({"words": "Need", "request_id": "bad-3", "blocked": "yes"}, "thread_request_invalid"),
+    ({"words": "Need", "request_id": "bad-4", "lane": LANE, "goal": GOAL}, "thread_request_invalid"),
+    ({"words": "Need", "request_id": "bad-5", "lane": "wl-missing"}, "thread_request_place_invalid"),
+    ({"words": "Need", "request_id": "bad-6", "goal": "epic_missing"}, "thread_request_place_invalid"),
+])
+def test_invalid_requests_are_refused_and_file_nothing(tmp_path, args, code):
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _switch_on(ledger)
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("request", args, h.peer())
+        assert str(refused.value).startswith(code)
+        count = await h.store.read_feature(lambda conn: conn.execute(
+            "SELECT COUNT(*) FROM v2_thread_requests").fetchone()[0])
+        assert count == 0
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_filing_off_scoped_conflict_and_goal_placement(tmp_path, monkeypatch):
+    import thread_delivery_resolver
+
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "off"}, OPERATOR)
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("request", {"words": "Need", "request_id": "off-2"}, h.peer())
+        assert str(refused.value).startswith("thread_request_off")
+        await ledger.request("setting.set", {"name": tags.FILING, "value": "on"}, OPERATOR)
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("request", {"words": "Need", "request_id": "scoped-1"},
+                                 h.peer(scoped_principal="scope:fixture"))
+        assert str(refused.value).startswith("thread_ledger_unauthorized")
+
+        goal = await ledger.request("request", {"words": "Goal need", "goal": GOAL, "request_id": "goal-1"}, h.peer())
+        assert (goal["placement"]["goal"], goal["placement"]["lane"], goal["placement"]["basis"]) == (GOAL, LANE, "override")
+        assert [item["recipient"][0] for item in goal["deliveries"]] == [SEAT_B]
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("request", {"words": "Changed words", "goal": GOAL, "request_id": "goal-1"}, h.peer())
+        assert str(refused.value).startswith("thread_request_conflict")
+
+        def drop_goal_lane(conn):
+            with conn:
+                state = json.loads(conn.execute("SELECT * FROM v2_work_index_state").fetchone()[1])
+                del state["goal_observations"][GOAL]["facts"]["lane_id"]
+                conn.execute("INSERT OR REPLACE INTO v2_work_index_state VALUES (1,?)", (json.dumps(state),))
+        await h.store.submit(drop_goal_lane)
+        laneless = await ledger.request("request", {"words": "Laneless", "goal": GOAL, "request_id": "goal-2"}, h.peer())
+        assert laneless["placement"]["unknown"] == "goal_without_lane"
+        assert [item["recipient"][0] for item in laneless["deliveries"]] == [SEAT_A]
+
+        monkeypatch.setattr(thread_delivery_resolver, "desk_binding", lambda conn, composite: None)
+        await _unassign(h, SENDER)
+        alone = await ledger.request("request", {"words": "Nobody", "request_id": "alone-1"}, h.peer())
+        assert alone["deliveries"] == [] and alone["reason"] == "desk_unavailable"
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_notice_wording_names_who_asked_the_place_and_the_words(tmp_path):
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        await ledger.request("request", {"words": "Blocked on the gate", "blocked": True, "request_id": "word-1"},
+                             h.peer())
+        [lead] = [row for row in await _notices(h) if row["recipient_stream_id"] == SEAT_B]
+        assert lead["body"].split("\n", 1)[1].startswith(f"Request blocked from {SENDER} in work item ")
+        assert f"lane {LANE}" in lead["body"]
+        assert "\nBlocked on the gate\nRequest word-1. Answer with agent-orch tell " + SENDER + "." in lead["body"]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_desk_and_operator_rows_cutoffs_and_default_removal(tmp_path):
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        desk = _seat(h, SEAT_A)
+        first = (await ledger.request("rows.set", {"lane": LANE, "kind": "request", "detail": "none",
+                                                   "timing": "dropped"}, desk))["row"]
+        assert first["set_by"] == SEAT_A
+        await ledger.request("request", {"words": "Moves the cutoff", "request_id": "cut-1"}, h.peer())
+        cutoff = lambda conn: conn.execute(
+            "SELECT after_position FROM v2_thread_subscriptions WHERE role='lane_owner' AND is_default=0").fetchone()[0]
+        kept = await h.store.read_feature(cutoff)
+        await ledger.request("rows.set", {"lane": LANE, "kind": "request", "detail": "none",
+                                          "timing": "record_only"}, OPERATOR)
+        assert await h.store.read_feature(cutoff) == kept
+        await ledger.request("rows.remove", {"lane": LANE, "kind": "request", "detail": "none"}, OPERATOR)
+        await ledger.request("rows.set", {"lane": LANE, "kind": "request", "detail": "none",
+                                          "timing": "record_only"}, OPERATOR)
+        assert await h.store.read_feature(cutoff) > kept
+        await ledger.request("rows.remove", {"lane": LANE, "kind": "request", "detail": "none"}, OPERATOR)
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("rows.remove", {"lane": LANE, "kind": "request", "detail": "none"}, OPERATOR)
+        assert str(refused.value).startswith("thread_rows_default")
+        with pytest.raises(ValueError) as refused:
+            await ledger.request("rows.list", {"lane": "wl-missing"}, OPERATOR)
+        assert str(refused.value).startswith("thread_rows_invalid")
+        for action in ("rows.list", "rows.remove"):
+            with pytest.raises(ValueError) as refused:
+                await ledger.request(action, {"lane": OTHER_LANE, "kind": "request", "detail": "none"},
+                                     _seat(h, SEAT_B))
+            assert str(refused.value).startswith("thread_ledger_unauthorized")
+
+    _run(tmp_path, body, front_desk=True)
