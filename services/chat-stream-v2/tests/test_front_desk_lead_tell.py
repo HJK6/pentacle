@@ -91,17 +91,24 @@ def test_a_held_batch_rides_the_leads_wake_tell(tmp_path, monkeypatch, keyed):
     _run(tmp_path, body, front_desk=True, digest=True)
 
 
-def test_a_closed_lanes_lead_and_borrowed_or_typed_tells_stay_held(tmp_path):
+def test_a_closed_lanes_lead_and_borrowed_or_typed_tells_stay_held(tmp_path, monkeypatch):
+    import thread_delivery_resolver
+
     async def body(h):
         await setup_filing(h)
         await _bind_lane_lead(h, SENDER)
         digest = h.composite.front_desk_digest
+        lookups = []
+        led_lane = thread_delivery_resolver.led_lane
+        monkeypatch.setattr(thread_delivery_resolver, "led_lane",
+                            lambda *args: lookups.append(args) or led_lane(*args))
         typed = await digest.ingress(target_stream_id=SEAT_A, body="Plain words", verb="tell", msg={
             "tell_id": "typed", "from_stream_id": SENDER, "_auth_context": h.peer(),
             "_outbound_notice_kind": "work_item_tracking"})
         borrowed = await digest.ingress(target_stream_id=SEAT_A, body="Plain words", verb="tell", msg={
             "tell_id": "borrowed", "from_stream_id": SEAT_B, "_auth_context": h.peer()})
         assert typed["front_desk_disposition"] == borrowed["front_desk_disposition"] == "hold"
+        assert lookups == []  # Neither has a sender key, so neither reads the store.
 
         def close(conn):
             with conn:
@@ -109,5 +116,20 @@ def test_a_closed_lanes_lead_and_borrowed_or_typed_tells_stay_held(tmp_path):
         await h.store.submit(close)
         closed = await h.tell(tell_id="closed-lane", text="A closed lane's plain note")
         assert closed["delivery_status"] == "persisted" and h.inputs_at(SEAT_A) == 0
+
+    _run(tmp_path, body, front_desk=True, digest=True)
+
+
+def test_an_expired_lead_entry_no_longer_wakes(tmp_path):
+    async def body(h):
+        await setup_filing(h)
+        await _bind_lane_lead(h, SENDER)
+        digest = h.composite.front_desk_digest
+        msg = {"from_stream_id": SENDER, "_auth_context": h.peer()}
+        await digest._note_lead_tell(SEAT_A, msg)
+        assert digest._lead_tell(SEAT_A, msg)
+        key = (SEAT_A, SENDER, h.gen[SENDER])
+        digest.lead_tells[key] = (digest.lead_tells[key][0], time.monotonic() - 1)
+        assert not digest._lead_tell(SEAT_A, msg)
 
     _run(tmp_path, body, front_desk=True, digest=True)
