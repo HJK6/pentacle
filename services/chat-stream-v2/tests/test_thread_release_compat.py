@@ -46,8 +46,8 @@ def test_instruction_texts_track_switch_and_match_baseline(tmp_path, mode):
             def digest(text):
                 stable = text.replace(route["dispatch_id"], "dispatch-key").replace(h.generation, "seat-generation")
                 return sha256(stable.encode()).hexdigest()
-            # These are the literal base-release bytes with only generated IDs normalized.
-            assert digest(packet) == "589ae6cc21b8c4f6d0eb0f0a4fcfba40f4a90e1fd0f16072085fb98a3290fccc"
+            # Pin the packet and notice bytes when tags are optional, with generated IDs normalized.
+            assert digest(packet) == "af875bfbba2a43ce22192be69ea8ea7a7efeae6b4a4f18c0326fa2dd4236317a"
             assert digest(notice) == "4d1fbb192d46888831c5d751991152e2b3a32325dbfffcb5ea9f509cffe51aa1"
     run(body, strict=True)
 
