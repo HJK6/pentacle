@@ -1747,6 +1747,8 @@ class Comms:
                     "submission_attempts": 0, "delivered_at": None,
                     "request_payload_hash": payload_digest(target, body),
                     **watermark_fields(watermark)}
+        if notice_id := msg.get("_outbound_notice_id"):
+            delivery["outbound_notice_id"] = notice_id
         if msg.get("_outbound_notice_kind") == "spec_completion_subscription":
             delivery.update(subscription_notice_id=msg["_outbound_notice_id"], outbound_notice=True,
                             proof_generation=msg["_notification_answer_generation"])
