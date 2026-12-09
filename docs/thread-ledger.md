@@ -181,6 +181,10 @@ that matches the retained witness. Notice attribution requires an exact retained
 routing key or notice proof. The audit counts other inputs as unattributed by
 candidate notice kind, or as `unknown` if no kind survives. Tell receipt counts
 include the sender kind and its authenticated service identity when recorded.
+Generation-fenced queue inputs retain the queue notice ID before the first
+possible paste. Earlier unstamped inputs during the Slice 1 rollout have a
+separate count by notice kind, bounded by the filing and receipt-stamp rollout
+times. They receive no notice coverage credit.
 Operator tells and untyped
 service tells have named source gaps. Ambiguous legacy suppression appears
 as an evidence gap. The audit counts native startup, direct and staged spawn
@@ -275,6 +279,76 @@ The compact output includes example IDs. Structured output includes the
 disagreement classes and lane lookup differences. Tracking's repeat
 escalation has its own `notice:work_item_tracking_desk` event and keeps
 its backlink to the primary reminder.
+
+## Requests
+
+A seat that needs something, or is blocked, files a request and names no
+recipient. The daemon places it and delivers it from subscription rows.
+
+```sh
+agent-orch request "Need the gate slot for 1a2b3c4" [--blocked] [--lane <id> | --goal <id>]
+```
+
+The daemon authenticates the sender and files one `request` entry with
+detail `blocked` or `none`. Placement follows the seat rules: the sender's
+work item, then its parent's place, then its own lane for a bound lead.
+`--lane` or `--goal` overrides that. A goal places its lane when the goal
+observation names one. An unplaced request is filed with its reason. The
+request ID is the RPC request ID, so a transport replay files nothing new,
+while a manual retry files a second request.
+
+Delivery uses the resolver and the active rows, in the same transaction as
+filing. The defaults are as follows:
+
+- the lane owner gets `request:none` and `request:blocked` immediately;
+- the desk gets `request:blocked` immediately;
+- the lane owner is the qualifying bound lead, or the desk when the lane is
+  unled or the request is unplaced.
+
+One seat gets at most one copy. A seat never receives its own request: a
+lead's request in its own lane goes to the desk. When nobody is left, the
+request is filed with reason `sender_is_recipient`, `desk_unavailable` or
+`rows_silenced`. An immediate decision queues one outbox row of kind
+`thread_delivery`, the carrier for resolver deliveries. That row uses the
+generic generation fence on `root_generation` and is never retargeted.
+Its `thread_subject` files the delivery entry against the request.
+`record_only` and `dropped` decisions send nothing and stay in the request
+record. The owner answers the requester with an ordinary tell, and a
+request has no open or closed state. The audit counts requests by
+placement basis, unplaced reason, delivery role and timing, and undelivered
+reason.
+
+`thread.delivery.request.enabled` turns requests on. It defaults to `off`.
+While it is off, or while filing is off, the command is refused with a
+one-line pointer to the old route (a tell to the lane lead or the front desk).
+Turning it off stops new requests, and notices already queued still deliver.
+
+### A lane's rows
+
+```sh
+agent-orch thread-ledger rows list --lane <id>
+agent-orch thread-ledger rows set --lane <id> --kind request --detail none --timing record_only
+agent-orch thread-ledger rows remove --lane <id> --kind request --detail none
+```
+
+The bound lead may manage its own lane's rows, and the desk and the
+operator may manage any lane's. A row has kind `request`, an exact detail
+and a timing of `immediate`, `record_only` or `dropped`. Next wake is
+refused until lane owners have next-wake delivery. The lane owner's
+`request:blocked` must stay `immediate`, and default rows cannot be
+removed.
+
+For one event and one subscriber, a matching user-set row replaces that
+subscriber's default rows, and the fastest matching user-set row wins.
+Removing the row brings the default back. A row records the lead binding
+(stream and generation) in place when it was set, and it applies only
+while that binding leads the lane. A new lead, or a restart of the same
+lead under a new generation, therefore starts from the defaults. List
+shows such a row as inactive, with who set it. Setting a row on an unled
+lane is refused. List marks the default that each active row overrides.
+
+The shadow recorder copies a request's stored decision and leaves
+requests out of the legacy lookup comparison.
 
 ## Desk heartbeat
 

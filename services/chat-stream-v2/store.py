@@ -3567,9 +3567,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     else:
                         # Carry the stamps with this result until its caller resumes.
                         fut.store_timestamps = (queued, started, finished)
-                loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
+                # Record before answering, as the reader does, so a resumed caller sees its call.
                 if not expired:
                     self.call_diag.record(name, quiet, loop, queued, started, finished, caller)
+                loop.call_soon_threadsafe(_set_exception if failed else _set_result, fut, outcome)
                 # A stop that found the queue full queued no sentinel; once
                 # closing, exit when the queue drains. Checked under the lock so
                 # a concurrent stop's sentinel is either queued or not needed.

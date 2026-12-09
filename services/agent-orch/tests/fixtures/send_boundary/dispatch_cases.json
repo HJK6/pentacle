@@ -238,6 +238,66 @@
     "not_applicable": null
   },
   {
+    "command": "thread-ledger rows list",
+    "argv": [
+      "thread-ledger",
+      "rows",
+      "list",
+      "--lane",
+      "wl-fixture"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger rows set",
+    "argv": [
+      "thread-ledger",
+      "rows",
+      "set",
+      "--lane",
+      "wl-fixture",
+      "--kind",
+      "request",
+      "--detail",
+      "none",
+      "--timing",
+      "record_only"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "thread-ledger rows remove",
+    "argv": [
+      "thread-ledger",
+      "rows",
+      "remove",
+      "--lane",
+      "wl-fixture",
+      "--kind",
+      "request",
+      "--detail",
+      "none"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "request",
+    "argv": [
+      "request",
+      "Need the gate slot",
+      "--blocked"
+    ],
+    "handler": "agent_orch.cli.thread_ledger",
+    "network_entry": "agent_orch.wsclient.assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "heartbeat status",
     "argv": [
       "heartbeat",

@@ -593,6 +593,90 @@ def source_position(conn, name):
     return row[0] if row else None
 
 
+async def enqueue_tracking(queue, identity, created_at):
+    notice = await queue.enqueue(kind="work_item_tracking", dedupe_key=identity, tell_id=identity,
+                                 recipient_stream_id=ROOT, body="Tracking reminder", created_at=created_at)
+    assert notice["created"]
+    assert notice["created_at"] == created_at
+
+
+@pytest.mark.parametrize("has_eligible_notice", [True, False])
+def test_notice_scan_bootstraps_at_the_slice_rollout(tmp_path, has_eligible_notice):
+    async def body(h):
+        from outbound_notices import OutboundNoticeQueue
+        from thread_filing import NOTICES_ROLLOUT, PAGE_SIZE, ThreadLedgerFiling
+
+        queue = OutboundNoticeQueue(h.store)
+        for number in range(PAGE_SIZE + 1):
+            await enqueue_tracking(queue, f"history-{number}", "2026-12-09T18:36:00.999999Z")
+        if has_eligible_notice:
+            await enqueue_tracking(queue, "first-admission", "2026-12-09T18:36:01Z")
+
+        def seed_previous_release(conn):
+            with conn:
+                initialize_start(conn)
+                conn.execute("DELETE FROM v2_thread_filing_state WHERE source=?", (NOTICES_ROLLOUT,))
+
+        await h.store.submit(seed_previous_release)
+        await h.ledger.initialize()
+        assert await h.store.read_feature(lambda c: source_position(c, "notices")) == PAGE_SIZE + 1
+
+        filing = ThreadLedgerFiling(h.ledger)
+        checked = await filing.tick()
+        assert checked["notices"] == int(has_eligible_notice)
+        expected = {"first-admission"} if has_eligible_notice else set()
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "notice"))) == expected
+        assert await h.store.read_feature(lambda c: source_position(c, "notices")) == PAGE_SIZE + 1 + len(expected)
+
+        await enqueue_tracking(queue, "late-backdated", "2026-12-09T18:36:00.999999Z")
+        await enqueue_tracking(queue, "next-admission", "2026-12-09T18:36:01.556Z")
+        await h.ledger.initialize()
+        restarted = ThreadLedgerFiling(h.ledger)
+        assert (await restarted.tick())["notices"] == 2
+        assert set(await h.store.read_feature(lambda c: filed_entries(c, "notice"))) == expected | {"next-admission"}
+        assert (await restarted.tick())["notices"] == 0
+
+    run(tmp_path, body)
+
+
+def test_notice_rebuild_keeps_existing_sources_without_replaying_skipped_history(tmp_path, monkeypatch):
+    async def body(h):
+        from datetime import datetime
+
+        from outbound_notices import OutboundNoticeQueue
+        from store_work_index import effective_membership_ids_conn
+        from test_thread_brief import OPERATOR
+        import thread_source_events
+        import thread_tags as tags
+
+        timestamp = tags.timestamp
+        now = datetime.fromisoformat("2026-12-09T18:45:00Z")
+        monkeypatch.setattr(tags, "timestamp", lambda value=None: timestamp(value or now))
+        queue = OutboundNoticeQueue(h.store)
+        await enqueue_tracking(queue, "already-filed", "2026-12-09T18:35:00Z")
+        await enqueue_tracking(queue, "skipped-history", "2026-12-09T18:36:00.999999Z")
+        await enqueue_tracking(queue, "recover-admission", "2026-12-09T18:36:01Z")
+
+        def seed(conn):
+            with conn:
+                initialize_start(conn)
+                row = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id='already-filed'").fetchone()
+                thread_source_events.file_notice(conn, row, effective_membership_ids_conn(conn))
+                conn.execute("""UPDATE v2_thread_filing_state SET (position,happened_at)=(
+                    SELECT rowid,created_at FROM v2_outbound_notices WHERE notice_id='recover-admission')
+                    WHERE source='notices'""")
+
+        await h.store.submit(seed)
+        before = await h.store.read_feature(lambda c: filed_entries(c, "notice"))
+        assert set(before) == {"already-filed"}
+        await h.ledger.request("rebuild", {}, OPERATOR)
+        after = await h.store.read_feature(lambda c: filed_entries(c, "notice"))
+        assert set(after) == {"already-filed", "recover-admission"}
+        assert after["already-filed"]["pointer_json"] == before["already-filed"]["pointer_json"]
+
+    run(tmp_path, body)
+
+
 def test_route_cursor_survives_retention_and_restart(tmp_path):
     from test_assistant_owed import ASSISTANT
     from test_receipt_route_retention import move, OLD
