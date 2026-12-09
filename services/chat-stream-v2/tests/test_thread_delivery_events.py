@@ -428,24 +428,158 @@ def test_rebuild_preserves_the_typed_inline_source(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
-def _capture_notice_proof(h, monkeypatch):
+def _capture_notice_proof(h, monkeypatch, target=SEAT_A):
     import time
 
     import thread_tags as tags
 
-    monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+    monkeypatch.setattr(h.comms, "_ingest_reads", lambda stream: stream == target)
 
     async def paste(name, text, *, on_enter=None):
         if on_enter:
             on_enter(time.monotonic())
         h.tmux.inputs.append((name, text))
         identity = f"notice-proof-{len(h.tmux.inputs)}"
-        await h.store.append_session_event(SEAT_A, {
+        await h.store.append_session_event(target, {
             "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
             "raw": {"jsonl_record_uuid": identity},
         }, identity=identity, limit=100)
 
     monkeypatch.setattr(h.tmux, "paste", paste)
+
+
+@pytest.mark.parametrize("kind", ["owed_due", "heartbeat_silence", "error_alert", "thread_delivery"])
+def test_generation_fenced_queue_receipt_keeps_exact_origin(tmp_path, monkeypatch, kind):
+    from outbound_notices import OutboundNoticeQueue
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_peer_ingress import _bind_lane_lead
+    from thread_delivery_events import audit
+
+    async def journey(h):
+        _, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        _capture_notice_proof(h, monkeypatch, SEAT_B)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        generation = h.gen[SEAT_B]
+        if kind == "thread_delivery":
+            # Slice 4 is off here. Supply its approved generation fence at
+            # the same queue-to-Comms seam without changing the producer.
+            deliver = h.comms.deliver_outbound_notice
+
+            async def carrier(message, **kwargs):
+                assert message["_outbound_notice_kind"] == "thread_delivery"
+                return await deliver({**message, "_notification_answer_generation": generation}, **kwargs)
+
+            monkeypatch.setattr(h.comms, "deliver_outbound_notice", carrier)
+        await queue.enqueue(kind=kind, dedupe_key="fenced", recipient_stream_id=SEAT_B,
+                            body="One generation-fenced input", tell_id="fenced",
+                            metadata={"generation": generation, "recipient_generation": generation,
+                                      "root_generation": generation})
+        assert await queue.deliver_now("fenced")
+        notice = await h.store.outbound_notice_for_dedupe("fenced")
+        receipt = (await h.store.get_tell_delivery("fenced"))["delivery"]
+        assert notice["delivered_at"] and receipt["submission_confirmed"] and h.inputs_at(SEAT_B) == 1
+        assert receipt["notification_answer_generation"] == generation and receipt["proof_state"] == "proven"
+        assert receipt.get("outbound_notice_id") == notice["notice_id"]
+
+        await filing.tick()
+        observed = await h.store.read_feature(audit)
+        [group] = observed["groups"]
+        assert (group["path"], group["total"], group["delivery_filed"]) == ("outbox", 1, 1)
+        assert observed["unattributed_by_notice_kind"] == {}
+        assert not await queue.deliver_now("fenced") and h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
+def test_delivery_outbox_resumes_at_rollout_without_filing_history(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    import thread_delivery_events as delivery
+    import thread_tags as tags
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        cutoff = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+        monkeypatch.setattr(delivery, "OUTBOX_ROLLOUT_AT", cutoff)
+        before = tags.timestamp(cutoff - timedelta(microseconds=1))
+
+        def retained_history(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_thread_filing_state WHERE source=?", (delivery.OUTBOX_ROLLOUT_STATE,))
+                rows = [(f"older-{index}", before) for index in range(delivery.PAGE + 1)]
+                rows += [("first-eligible", tags.timestamp(cutoff)), ("late-backdated", before)]
+                conn.executemany("""INSERT INTO v2_outbound_notices
+                    (notice_id,tell_id,dedupe_key,kind,recipient_stream_id,body,payload_digest,created_at)
+                    VALUES (?,?,?,'wake',?,'Fixture','digest',?)""",
+                    [(identity, identity, identity, SEAT_A, at) for identity, at in rows])
+                return conn.execute("SELECT rowid FROM v2_outbound_notices WHERE notice_id='first-eligible'").fetchone()[0]
+
+        first = await h.store.submit(retained_history)
+        await ledger.initialize()
+
+        def cursor_and_stamp(conn):
+            cursor = delivery._state(conn, delivery.OUTBOX_CURSOR)["position"]
+            stamp = delivery._state(conn, delivery.OUTBOX_ROLLOUT_STATE)["happened_at"]
+            return cursor, stamp
+
+        position, stamp = await h.store.read_feature(cursor_and_stamp)
+        assert position == first - 1
+        await filing.tick()
+        assert set(await _decisions(h)) == {"first-eligible"}
+        after, _ = await h.store.read_feature(cursor_and_stamp)
+        await ledger.initialize()
+        assert await h.store.read_feature(cursor_and_stamp) == (after, stamp)
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_pre_fix_unstamped_queue_receipts_use_exact_bounded_cohort(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from outbound_notices import OutboundNoticeQueue
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_peer_ingress import _bind_lane_lead
+    import thread_delivery_events as delivery
+    import thread_tags as tags
+
+    async def journey(h):
+        _, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        _capture_notice_proof(h, monkeypatch, SEAT_B)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        await queue.enqueue(kind="error_alert", dedupe_key="old-queue", recipient_stream_id=SEAT_B,
+                            body="A confirmed queued input", tell_id="old-queue",
+                            metadata={"root_generation": h.gen[SEAT_B]})
+        assert await queue.deliver_now("old-queue") and h.inputs_at(SEAT_B) == 1
+        await filing.tick()
+        fixed_at = datetime.now(timezone.utc) - timedelta(seconds=4)
+        rollout = fixed_at - timedelta(seconds=30)
+        monkeypatch.setattr(delivery, "OUTBOX_ROLLOUT_AT", rollout)
+
+        def retained_receipt(conn, created, key):
+            with conn:
+                conn.execute("UPDATE v2_thread_filing_state SET happened_at=? WHERE source=?",
+                             (tags.timestamp(fixed_at), delivery.OUTBOX_ROLLOUT_STATE))
+                conn.execute("""UPDATE v2_tell_deliveries
+                    SET created_at=?,reply=json_set(reply,'$.delivery.outbound_notice_id',?) WHERE tell_id='old-queue'""",
+                             (created.timestamp(), key))
+
+        for created, key, expected in (
+            (rollout - timedelta(microseconds=1), None, "unattributed"),
+            (rollout, None, "pre_fix_unstamped"),
+            (fixed_at - timedelta(microseconds=1), "wrong-notice", "unattributed"),
+            (fixed_at, None, "unattributed"),
+            (rollout, "old-queue", "outbox"),
+        ):
+            await h.store.submit(lambda conn: retained_receipt(conn, created, key))
+            observed = await h.store.read_feature(delivery.audit)
+            [group] = observed["groups"]
+            assert (group["path"], group["total"], group["delivery_filed"]) == (expected, 1, int(expected == "outbox"))
+            assert observed["pre_fix_unstamped_by_notice_kind"] == (
+                {"error_alert": 1} if expected == "pre_fix_unstamped" else {})
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
 
 
 def test_deliveries_between_filing_enable_and_first_tick_are_filed(tmp_path):
