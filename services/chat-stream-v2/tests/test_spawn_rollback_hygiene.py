@@ -38,13 +38,16 @@ class NeverReadyTmux:
     saturated host) before one finally takes. `paste` is counted so the test can
     prove a failed spawn delivered nothing."""
 
-    def __init__(self, *, kill_stalls: int, state_override: str = "") -> None:
+    def __init__(self, *, kill_stalls: int, state_override: str = "", screen: str = NEVER_READY) -> None:
         self.alive = False  # no pane until `new_session` (the pre-create guard)
         self.kill_stalls = kill_stalls
         self.kill_attempts = 0
         self.new_sessions = 0
         self.pastes = 0
+        self.key_commands = 0
         self.state_override = state_override
+        self.screen = screen
+        self.captures = 0
 
     async def new_session(self, name: str, command: str, cwd: str | None = None, env: dict[str, str] | None = None) -> None:
         self.alive = True
@@ -59,7 +62,8 @@ class NeverReadyTmux:
         return "alive" if self.alive else "gone"
 
     async def capture(self, name: str) -> str:
-        return NEVER_READY
+        self.captures += 1
+        return self.screen
 
     async def pane_pid(self, name: str) -> str:
         return ""
@@ -74,6 +78,8 @@ class NeverReadyTmux:
         self.pastes += 1
 
     async def run(self, *args: str, **kw) -> tuple[int, str]:
+        if args and args[0] in {"send-keys", "paste-buffer"}:
+            self.key_commands += 1
         return 0, ""
 
 
@@ -86,19 +92,25 @@ def _codex_resolve(msg, host, name):
     return _inner()
 
 
-def _run_boot_not_ready(tmux, msg):
+def _run_failing_spawn(tmux, msg, *, provider="codex"):
+    async def resolve(_msg, _host, _name):
+        return "fake-provider", {"resolved_launch_tuple": {"provider": provider}}, {}
+
     async def _go():
         store = Store(":memory:")
         store.start()
         try:
             ctl = SpawnCtl(store, assemble_sessions(store, tmux=tmux, local_host=HOST), tmux=tmux)
-            ctl._resolve_launch = _codex_resolve  # bypass LocalMachine resolution
+            ctl._resolve_launch = resolve  # bypass LocalMachine resolution
             with pytest.raises(VerbError) as exc:
                 await ctl.spawn(msg, HOST)
-            assert exc.value.code == "boot_not_ready", exc.value
+            name = msg["session_name"]
+            outcome = await store.get_spawn_outcome(HOST, name)
+            readback = await ctl.await_spawn({"stream_id": f"{HOST}:{name}"})
             open_rows = await store.list_sessions("open")
             reservations = await store.reservations(include_expired=True)
-            return open_rows, reservations
+            assert open_rows == [] and reservations == []
+            return exc.value, outcome, readback
         finally:
             store.stop()
 
@@ -110,12 +122,12 @@ def test_boot_not_ready_kills_pane_despite_kill_stall(monkeypatch: pytest.Monkey
     pane is verified gone."""
     monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.2)
     tmux = NeverReadyTmux(kill_stalls=1)  # first kill times out, a retry takes
-    open_rows, reservations = _run_boot_not_ready(
+    error, _, _ = _run_failing_spawn(
         tmux, {"objective": "Exercise the existing spawn contract", "session_name": "v2-rb01", "provider": "codex"}
     )
+    assert error.code == "boot_not_ready"
     assert tmux.alive is False, "boot_not_ready rollback left an orphan pane"
     assert tmux.kill_attempts >= 2, "the stalled kill was not retried"
-    assert open_rows == [] and reservations == [], "no phantom row / reservation survives"
 
 
 def test_boot_not_ready_delivers_no_brief(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -123,11 +135,75 @@ def test_boot_not_ready_delivers_no_brief(monkeypatch: pytest.MonkeyPatch) -> No
     so there is no silent half-spawn."""
     monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.2)
     tmux = NeverReadyTmux(kill_stalls=0)
-    _run_boot_not_ready(
+    error, _, _ = _run_failing_spawn(
         tmux, {"objective": "Exercise the existing spawn contract", "session_name": "v2-rb02", "provider": "codex", "initial_prompt": "do the thing"}
     )
+    assert error.code == "boot_not_ready"
     assert tmux.pastes == 0, "a boot_not_ready spawn must not deliver the brief"
     assert tmux.alive is False
+
+
+def test_claude_folder_trust_fails_once_without_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.02)
+    screen = (
+        "Quick safety check: Is this a project you created or one you trust?\n"
+        "/fixture/new-workspace\n❯ 1. Yes, I trust this folder\n  2. No, exit\n"
+        "Enter to confirm · Esc to cancel"
+    )
+    tmux = NeverReadyTmux(kill_stalls=0, screen=screen)
+    error, outcome, readback = _run_failing_spawn(tmux, {
+        "objective": "Exercise Claude folder trust readiness", "session_name": "trust-fixture",
+        "request_id": "trust-request", "initial_prompt": "must not be submitted",
+    }, provider="claude")
+
+    assert error.code == "claude_folder_trust_required", str(error)
+    assert readback["error_code"] == error.code
+    assert outcome["state"] == "failed" and outcome["readiness_timed_out"] == 0
+    assert outcome["delivery_receipt"]["failure_code"] == error.code
+    assert (tmux.new_sessions, tmux.captures, tmux.pastes, tmux.kill_attempts) == (1, 1, 0, 1)
+    assert tmux.key_commands == 0
+    assert not tmux.alive
+
+
+def test_boot_not_ready_keeps_redacted_last_screen_after_pane_exit(monkeypatch, caplog) -> None:
+    class ExitingTmux(NeverReadyTmux):
+        async def capture(self, name):
+            if self.captures:
+                self.alive = False
+                raise VerbError("tmux_timeout", "fixture capture failure detail")
+            return await super().capture(name)
+
+    monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.02)
+    screen = (
+        "OpenAI Codex\n" + "/fixture/private-workspace\n" * 200
+        + "\x1b[31munsafe-credential-" + "é" * 2000 + "\nSign in to continue\n"
+    )
+    tmux = ExitingTmux(kill_stalls=0, screen=screen)
+    error, outcome, readback = _run_failing_spawn(tmux, {
+        "objective": "Exercise redacted boot diagnostics", "session_name": "exiting-boot",
+    })
+
+    capture = outcome["delivery_receipt"]["last_screen"]
+    assert error.code == "boot_not_ready" and error.extra["last_screen"] == capture
+    assert readback["initial_prompt_delivery"]["last_screen"] == capture
+    assert outcome["delivery_receipt"]["state"] == "not_requested"
+    assert capture.splitlines() == ["[redacted]"] * 11 + ["Sign in to continue"]
+    assert len(capture.encode("utf-8")) <= 512
+    assert "unsafe-credential" not in caplog.text and "fixture capture failure detail" not in caplog.text
+    assert "Sign in to continue" in caplog.text
+    assert not tmux.alive and tmux.pastes == 0
+
+
+def test_boot_not_ready_with_no_screen_records_unavailable(monkeypatch) -> None:
+    monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.02)
+    tmux = NeverReadyTmux(kill_stalls=0, screen="")
+    error, outcome, _ = _run_failing_spawn(tmux, {
+        "objective": "Exercise an unavailable boot screen", "session_name": "missing-screen",
+    })
+
+    assert error.code == "boot_not_ready"
+    assert outcome["delivery_receipt"]["last_screen"] == "[unavailable]"
+    assert not tmux.alive and tmux.pastes == 0
 
 
 def test_rollback_confirm_timeout_retains_one_handle_then_reconciles(

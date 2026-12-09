@@ -147,7 +147,17 @@ def codex_composer_empty(pane_text: str) -> bool:
     return True
 
 
-def claude_prompt_ready(pane_text: str) -> bool:
+CLAUDE_FOLDER_TRUST_REQUIRED = "claude_folder_trust_required"
+_CLAUDE_TRUST_TITLE = re.compile(
+    r"quick safety check(?::.*)?|do you trust this folder\??", re.I,
+)
+_CLAUDE_TRUST_CHOICE = re.compile(
+    r"(?:[❯›>]\s*)?(?:[12][.)]\s*)?(?:yes, i trust this folder|no, exit)", re.I,
+)
+
+
+def claude_tui_readiness(pane_text: str) -> str:
+    """Classify the current Claude composer or folder trust prompt."""
     # A booted Claude TUI in bypass mode persistently renders the
     # permission-mode footer and an input caret; the welcome banner scrolls
     # off and newer TUIs omit it, so it must not be required (earlier fix note).
@@ -156,21 +166,59 @@ def claude_prompt_ready(pane_text: str) -> bool:
     # usable chat surface (individual tool approvals remain provider-owned),
     # not a boot failure. The trust/login dialogs remain excluded.
     lowered = pane_text.casefold()
-    if any(marker in lowered for marker in (
-        "quick safety check:",
-        "do you trust this folder",
-        "sign in to continue",
-        "log in to continue",
-    )):
-        return False
+    if "sign in to continue" in lowered or "log in to continue" in lowered:
+        return "not_ready"
+    if "quick safety check" in lowered or "do you trust this folder" in lowered:
+        lines = [line.strip() for line in pane_text.splitlines()]
+        titles = [i for i, line in enumerate(lines) if _CLAUDE_TRUST_TITLE.fullmatch(line)]
+        if titles:
+            after_title = lines[titles[-1] + 1:]
+            choices = [i for i, line in enumerate(after_title) if _CLAUDE_TRUST_CHOICE.fullmatch(line)]
+            after_dialog = after_title[choices[-1] + 1:] if choices else after_title
+            # The selected choice also starts with ❯. Only a later caret
+            # with permission chrome proves the dialog is in scrollback.
+            if not (any(line.startswith("❯") for line in after_dialog)
+                    and any(line.startswith(_CLAUDE_PERMISSION_FOOTERS) for line in after_dialog)):
+                return CLAUDE_FOLDER_TRUST_REQUIRED if choices else "not_ready"
+        elif "quick safety check:" in lowered or "do you trust this folder" in lowered:
+            return "not_ready"
     if "⏵⏵ bypass permissions" in pane_text and "❯" in pane_text:
-        return True
+        return "ready"
     managed_manual = (
         "bypass permissions mode was disabled by settings" in lowered
         and "claude code" in lowered
         and any(line.strip() == "❯" for line in pane_text.splitlines())
     )
-    return managed_manual
+    return "ready" if managed_manual else "not_ready"
+
+
+def claude_prompt_ready(pane_text: str) -> bool:
+    return claude_tui_readiness(pane_text) == "ready"
+
+
+_BOOT_SCREEN_LABELS = frozenset({
+    "Claude Code", "OpenAI Codex", "Gemini CLI",
+    "Quick safety check", "Do you trust this folder?", "Yes, I trust this folder", "No, exit",
+    "Sign in to continue", "Log in to continue", "Press Enter to continue",
+    "Bypass permissions mode was disabled by settings",
+})
+
+
+def redacted_boot_screen(pane_text: str) -> str:
+    """Retain up to 12 nonblank rows and 512 UTF-8 bytes of fixed UI labels."""
+    rows: list[str] = []
+    remaining = 512
+    for line in reversed(pane_text.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        row = stripped if stripped in _BOOT_SCREEN_LABELS else "[redacted]"
+        cost = len(row.encode("utf-8")) + bool(rows)
+        if len(rows) == 12 or cost > remaining:
+            break
+        rows.append(row)
+        remaining -= cost
+    return "\n".join(reversed(rows)) if rows else "[unavailable]"
 
 
 # The Claude CLI, after an in-place self-update, renders a persistent banner

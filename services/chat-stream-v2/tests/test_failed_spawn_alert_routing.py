@@ -70,7 +70,7 @@ def test_agent_never_started_failure_leaves_live_pane_open() -> None:
     assert reply["delivery_evidence"] == "agent_never_started"
 
 
-def test_claude_trust_dialog_uses_existing_readiness_failure_without_input(
+def test_claude_trust_dialog_is_a_first_poll_readiness_failure_without_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run() -> tuple[object, Tmux]:
@@ -86,4 +86,6 @@ def test_claude_trust_dialog_uses_existing_readiness_failure_without_input(
     monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.01)
     outcome, tmux = asyncio.run(run())
     assert outcome.ready is False
+    assert outcome.reason == "claude_folder_trust_required"
+    assert outcome.polls == 1
     assert tmux.keys == []

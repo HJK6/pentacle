@@ -176,6 +176,53 @@ def test_admitted_spawn_socket_loss_reports_recorded_failure(monkeypatch, tmp_pa
     assert result["request_id"] == "spawn-c2" and result["stream_id"] == "testhost:v2-c2"
 
 
+@pytest.mark.parametrize("inventory_edge", ["already_evicted", "failed_open", "evicted"])
+def test_admitted_claude_spawn_returns_durable_folder_trust_failure(monkeypatch, tmp_path, inventory_edge):
+    accepted = _accepted()
+    seat = {**accepted["session"], "status": "open", "provider": "claude"}
+    accepted["session"] = seat
+    stream_id = seat["stream_id"]
+    reason = "claude_folder_trust_required: Claude requires folder trust for this workspace"
+    reads = []
+
+    class InventorySocket(ReplyingSocket):
+        received = False
+
+        async def recv(self):
+            if inventory_edge == "already_evicted" or self.received:
+                await asyncio.Event().wait()
+            self.received = True
+            rows = [{**seat, "state": "failed", "reason": reason}] if inventory_edge == "failed_open" else []
+            return json.dumps({"type": "sessions", "sessions": rows})
+
+    async def connect_ready(*_args, **_kwargs):
+        rows = [] if inventory_edge == "already_evicted" else [seat]
+        return InventorySocket(""), {"type": "snapshot", "sessions": rows}
+
+    failed_session = {**seat, "status": "open" if inventory_edge == "failed_open" else "closed"}
+
+    async def await_spawn_once(_config, payload, **_kwargs):
+        reads.append(payload)
+        if len(reads) == 1 and inventory_edge != "already_evicted":
+            return {"type": "await_spawn.ok", "ok": True, "state": "starting", "stream_id": stream_id}
+        return {
+            "type": "await_spawn.error", "ok": False, "state": "failed", "stream_id": stream_id,
+            "session": failed_session, "error_code": "claude_folder_trust_required", "error": reason,
+        }
+
+    monkeypatch.setattr(wsclient, "_connect_ready", connect_ready)
+    monkeypatch.setattr(wsclient, "await_spawn_once", await_spawn_once)
+    result = asyncio.run(wsclient._await_starting_spawn(
+        config(tmp_path), accepted, deadline=wsclient.time.monotonic() + 1,
+    ))
+
+    assert result == {
+        "type": "spawn.error", "ok": False, "request_id": "spawn-c2", "stream_id": stream_id,
+        "error_code": "claude_folder_trust_required", "error": reason, "session": failed_session,
+    }
+    assert reads == [{"spawn_request_id": "spawn-c2"}] * (1 if inventory_edge == "already_evicted" else 2)
+
+
 def test_admitted_spawn_socket_loss_until_deadline_is_typed_indeterminate(monkeypatch, tmp_path):
     async def connect_ready(*_args, **_kwargs):
         raise _closed_1001()

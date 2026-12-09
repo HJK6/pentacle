@@ -617,6 +617,19 @@ including each retained availability refusal and the alternate-rendering clock
 fences. Persisted producer renderings and exact binding CAS snapshots remain
 unchanged.
 
+### Claude workspace trust during spawn
+
+An active Claude folder trust prompt fails spawn readiness with
+`claude_folder_trust_required`. This is returned by the spawn error or terminal
+`await_spawn` result. The daemon rolls back the owned pane without sending the
+brief or retrying. Establish folder trust in Claude before spawning there again.
+
+Generic `boot_not_ready` failures retain the last observed screen in
+`initial_prompt_delivery.last_screen` on the terminal `await_spawn` result.
+The daemon preserves only fixed UI labels, replaces other lines with
+`[redacted]`, and keeps at most 12 nonblank lines and 512 UTF-8 bytes.
+`[unavailable]` means there was no screen to retain.
+
 ### Native Codex cwd trust and late delivery
 
 After account launch admission, the target host seeds the realpath cwd in the

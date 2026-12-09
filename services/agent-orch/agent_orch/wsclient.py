@@ -2566,14 +2566,39 @@ async def _await_starting_spawn_within(
         )
 
     receipt = accepted.get("initial_prompt_delivery")
+    admitted_session = accepted.get("session")
+    watch_folder_trust = isinstance(admitted_session, dict) and admitted_session.get("provider") == "claude"
+    folder_trust_code = "claude_folder_trust_required"
     if isinstance(receipt, dict) and receipt.get("state") == "indeterminate":
         return indeterminate(
             accepted.get("session") if isinstance(accepted.get("session"), dict) else None,
             receipt,
         )
 
-    async def durable_indeterminate(fallback_session: dict[str, Any] | None) -> dict[str, Any] | None:
-        """Read the outcome store when inventory remains merely `starting`.
+    def recovered(response: dict[str, Any]) -> dict[str, Any] | None:
+        session = response.get("session") if isinstance(response.get("session"), dict) else None
+        if session is not None and session.get("stream_id") not in (None, stream_id):
+            return None  # a different seat's state is not this spawn's proof
+        if response.get("type") == "await_spawn.ok" and response.get("state") == "ready":
+            return {**accepted, "stream_id": stream_id, "state": "ready",
+                    "session": session or accepted.get("session")}
+        if response.get("type") == "await_spawn.error":
+            return {"type": "spawn.error", "ok": False, "request_id": accepted.get("request_id"),
+                    "stream_id": stream_id, "error_code": response.get("error_code") or "spawn_failed",
+                    "error": response.get("error") or "spawn failed after admission", "session": session}
+        return None
+
+    def folder_trust_failure(response: dict[str, Any]) -> dict[str, Any] | None:
+        if (watch_folder_trust and response.get("type") == "await_spawn.error"
+                and response.get("error_code") == folder_trust_code
+                and response.get("stream_id") == stream_id):
+            return settle(recovered(response))
+        return None
+
+    async def durable_readback(
+        fallback_session: dict[str, Any] | None, *, trust_only: bool = False,
+    ) -> dict[str, Any] | None:
+        """Read the outcome store when inventory does not prove the result.
 
         Admission intentionally precedes prompt proof.  The terminal proof can
         therefore be durable without changing the open row's `starting`
@@ -2582,6 +2607,7 @@ async def _await_starting_spawn_within(
         """
         request_id = str(accepted.get("request_id") or "").strip()
         payload = {"spawn_request_id": request_id} if request_id else {"stream_id": stream_id}
+        hook = _OWNER_RESPONSE_HOOK.set(folder_trust_failure) if watch_folder_trust else None
         try:
             outcome = await _within_deadline(
                 await_spawn_once(config, payload, timeout=min(1.0, max(0.1, deadline - time.monotonic())),
@@ -2589,6 +2615,13 @@ async def _await_starting_spawn_within(
                 deadline - time.monotonic(),
             )
         except Exception:  # noqa: BLE001 - an unavailable readback is not proof
+            return None
+        finally:
+            if hook is not None:
+                _OWNER_RESPONSE_HOOK.reset(hook)
+        if (failure := folder_trust_failure(outcome)) is not None:
+            return failure
+        if trust_only:
             return None
         session = outcome.get("session") if isinstance(outcome.get("session"), dict) else fallback_session
         outcome_receipt = outcome.get("initial_prompt_delivery")
@@ -2625,19 +2658,6 @@ async def _await_starting_spawn_within(
         payload = {"spawn_request_id": request_id} if request_id else {"stream_id": stream_id}
         last: dict[str, Any] = {}
 
-        def recovered(response: dict[str, Any]) -> dict[str, Any] | None:
-            session = response.get("session") if isinstance(response.get("session"), dict) else None
-            if session is not None and session.get("stream_id") not in (None, stream_id):
-                return None  # a different seat's state is not this spawn's proof
-            if response.get("type") == "await_spawn.ok" and response.get("state") == "ready":
-                return {**accepted, "stream_id": stream_id, "state": "ready",
-                        "session": session or accepted.get("session")}
-            if response.get("type") == "await_spawn.error":
-                return {"type": "spawn.error", "ok": False, "request_id": accepted.get("request_id"),
-                        "stream_id": stream_id, "error_code": response.get("error_code") or "spawn_failed",
-                        "error": response.get("error") or "spawn failed after admission", "session": session}
-            return None
-
         while (remaining := deadline - time.monotonic()) > 0:
             # The spawn's own deadline bounds the nested retry, its waits and
             # connect/close work, including cleanup after a cancellation: the
@@ -2671,6 +2691,20 @@ async def _await_starting_spawn_within(
         # A refused, reset or half-open daemon (restart) is a transport loss;
         # the admitted spawn's state is then read back by request id.
         return await recover_after_transport_loss()
+
+    snapshot_session = inventory_session(snapshot)
+    seat_in_inventory = snapshot_session is not None
+
+    def inventory_wake(message: dict[str, Any]) -> bool:
+        nonlocal seat_in_inventory
+        if not watch_folder_trust or message.get("type") != "sessions":
+            return terminal_inventory(message)
+        session = inventory_session(message)
+        disappeared = seat_in_inventory and session is None
+        seat_in_inventory = session is not None
+        # Rollback can evict the failed row before this subscriber sees it.
+        return disappeared or bool(session and session.get("state") in {"ready", "failed"})
+
     def classify(inventory: dict[str, Any]) -> dict[str, Any]:
         session = inventory_session(inventory)
         if not isinstance(session, dict):
@@ -2690,18 +2724,28 @@ async def _await_starting_spawn_within(
         if terminal_inventory(snapshot):
             inventory = snapshot
         else:
-            settled = await durable_indeterminate(inventory_session(snapshot))
+            settled = await durable_readback(snapshot_session)
             if settled is not None:
                 return settled
-            inventory = await _read_rpc_frame(
-                ws, None, deadline=deadline, matches=terminal_inventory,
-                timeout_message="spawn_state_timeout",
-            )
+            while True:
+                inventory = await _read_rpc_frame(
+                    ws, None, deadline=deadline, matches=inventory_wake,
+                    timeout_message="spawn_state_timeout",
+                )
+                if not watch_folder_trust or terminal_inventory(inventory):
+                    break
+                if (failure := await durable_readback(None, trust_only=True)) is not None:
+                    return failure
+        session = inventory_session(inventory)
+        if (watch_folder_trust and session and session.get("state") == "failed"
+                and str(session.get("reason") or "").startswith(f"{folder_trust_code}:")):
+            if (failure := await durable_readback(session, trust_only=True)) is not None:
+                return failure
         # Proof is established here, before the cleanup below can stall.
         result = settle(classify(inventory))
     except TimeoutError:
-        return await durable_indeterminate(inventory_session(snapshot)) or indeterminate(
-            inventory_session(snapshot), receipt if isinstance(receipt, dict) else {})
+        return await durable_readback(snapshot_session) or indeterminate(
+            snapshot_session, receipt if isinstance(receipt, dict) else {})
     except (OSError, websockets.exceptions.ConnectionClosed):
         return await recover_after_transport_loss()
     finally:
