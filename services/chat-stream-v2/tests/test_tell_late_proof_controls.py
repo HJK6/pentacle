@@ -169,7 +169,7 @@ def test_unknown_input_after_restart_never_pastes_again(tmp_path, failure):
 
 
 @pytest.mark.parametrize("field", ["payload_digest", "proof_generation", "proof_session_created_at",
-                                  "proof_watermark", "text", "to_stream_id"])
+                                  "proof_watermark", "text", "to_stream_id", "outbound_notice_id"])
 def test_prepared_completion_cannot_change_original_payload_or_anchor(field):
     async def run():
         store, sessions, comms, tmux, request = await setup()
@@ -184,7 +184,7 @@ def test_prepared_completion_cannot_change_original_payload_or_anchor(field):
             completed = json.loads(json.dumps(original))
             if field == "payload_digest": completed[field] = "other-payload"
             else:
-                value = completed["delivery"][field]
+                value = completed["delivery"].get(field)
                 completed["delivery"][field] = value + 1 if type(value) is int else str(value) + "-changed"
             completed["reply"].update(delivery_status="delivered", submission_confirmed=True, submission_attempts=1)
             completed["delivery"].update(delivery_status="delivered", submission_confirmed=True, submission_attempts=1)

@@ -438,7 +438,8 @@ def test_combined_thread_audit_counts_physical_coverage_and_named_gaps(tmp_path,
         def remove_legacy_routing(conn):
             with conn:
                 conn.execute("""UPDATE v2_tell_deliveries
-                    SET reply=json_remove(reply,'$.delivery.front_desk_delivery') WHERE tell_id='old-wake'""")
+                    SET reply=json_remove(reply,'$.delivery.front_desk_delivery','$.delivery.outbound_notice_id')
+                    WHERE tell_id='old-wake'""")
 
         await h.store.submit(remove_legacy_routing)
         assert (await h.server._on_tell({
