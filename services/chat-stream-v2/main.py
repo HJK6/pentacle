@@ -627,6 +627,9 @@ def _attach_server_reactions(server: Server) -> None:
     `run()` may replace the feature after assembly."""
     from datetime import datetime, timezone
     from error_adapters import ErrorFact
+    import named_contact
+    import re
+    from sessions import VerbError
 
     async def broadcast_failed(site: str) -> None:
         if server.error_alerts is not None:
@@ -640,12 +643,25 @@ def _attach_server_reactions(server: Server) -> None:
         if server.lane_rulings is not None:
             await server.lane_rulings.tick()
 
+    async def resolve_named_contact(dispatch: str, body: str, requested_name: object) -> str:
+        try:
+            name = named_contact.clean_name(requested_name)
+            if not re.search(r"(?<![\w'-])" + re.escape(name) + r"(?![\w'-])", body, re.I):
+                raise named_contact.Unresolved("recipient absent from dispatch")
+            full, phone = await asyncio.to_thread(named_contact.resolve, name)
+            return named_contact.binding(dispatch, name, full, phone)
+        except named_contact.DirectoryUnavailable:
+            raise VerbError("directory_unavailable", "SMS recipient directory unavailable") from None
+        except named_contact.Unresolved:
+            raise VerbError("recipient_unresolved", "Named SMS recipient or destination unclear") from None
+
     server.hooks = ServerHooks(
         on_broadcast_failed=broadcast_failed,
         on_scoped_blob_uploaded=scoped_blob_uploaded,
         on_token_checked=lambda **fields: server.token_telemetry.record_verification(**fields),
         on_spawn_unfrozen=spawn_unfrozen,
         on_assistant_rebound=lambda composite: composite.wake_route_worker(),
+        resolve_named_contact=resolve_named_contact,
     )
 
 
