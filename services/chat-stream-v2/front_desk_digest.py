@@ -38,6 +38,8 @@ WAKE_TOKEN = object()
 # A tell from a seat the operator typed in within this window wakes the desk.
 OPERATOR_CHAT_WINDOW_S = 12 * 3600
 CONTEXT_BYTES = 16_128
+# Ingress notes a lead tell; the same tell's delivery reads it seconds later.
+LEAD_TELL_MEMO_S = 120.0
 MODE_ENV = 'PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE'
 
 
@@ -69,6 +71,8 @@ class FrontDeskDigest:
         self.last_binding = None
         self.observed = None
         self.served_revision = None
+        # (target, sender stream, sender generation) -> (lane, monotonic expiry).
+        self.lead_tells = {}
         configured = os.environ.get(MODE_ENV, 'off').strip().lower()
         self.mode = configured if configured in {'off', 'observe', 'on'} else 'off'
         if configured != self.mode:
@@ -178,7 +182,7 @@ class FrontDeskDigest:
             if held is not None:
                 return held
         if verb == 'tell':
-            await self._mark_lead_tell(msg)
+            await self._note_lead_tell(target_stream_id, msg)
         decision = self._disposition(target_stream_id, body, msg, verb)
         if decision == 'bypass':
             return None
@@ -208,22 +212,38 @@ class FrontDeskDigest:
         return {**self._held_reply(verb, nid if decision == 'hold' else None),
                 'front_desk_disposition': decision}
 
-    async def _mark_lead_tell(self, msg):
-        """Stamp a tell from the qualifying bound lead of a lane. Server strips '_' wire fields."""
-        msg.pop('_front_desk_lead_tell', None)
+    @staticmethod
+    def _lead_key(target, msg):
         auth = msg.get('_auth_context') or {}
         stream, generation = auth.get('stream_id'), auth.get('session_generation')
         if (auth.get('token_verified') is not True or not stream or not generation
                 or msg.get('_outbound_notice_kind') or msg.get('from_stream_id', stream) != stream):
+            return None
+        return target, stream, generation
+
+    async def _note_lead_tell(self, target, msg):
+        """Note whether a tell's verified sender leads an open lane.
+
+        Kept by sender, not on the message: Comms copies the message after
+        ingress, and lead status belongs to the sender's binding.
+        """
+        if (key := self._lead_key(target, msg)) is None:
             return
+        self.lead_tells.pop(key, None)
         from thread_delivery_resolver import led_lane
         try:
-            lane = await self.store.read_feature(lambda conn: led_lane(conn, stream, generation))
+            lane = await self.store.read_feature(lambda conn: led_lane(conn, key[1], key[2]))
         except Exception:
-            log.warning('subsystem=front_desk_digest action=lead_lookup_failed stream=%s', stream)
+            log.warning('subsystem=front_desk_digest action=lead_lookup_failed stream=%s', key[1])
             return
+        now = time.monotonic()
+        self.lead_tells = {k: v for k, v in self.lead_tells.items() if v[1] > now}
         if lane:
-            msg['_front_desk_lead_tell'] = lane
+            self.lead_tells[key] = (lane, now + LEAD_TELL_MEMO_S)
+
+    def _lead_tell(self, target, msg):
+        entry = self.lead_tells.get(self._lead_key(target, msg))
+        return bool(entry and entry[1] > time.monotonic())
 
     def _disposition(self, target_stream_id, body, msg, verb):
         kind = msg.get('_outbound_notice_kind')
@@ -254,7 +274,7 @@ class FrontDeskDigest:
                 or (verb == 'tell' and not kind
                     and text.upper().startswith(('GATE', 'BLOCKER', 'START', 'END')))
                 # A lane's qualifying bound lead reaches the desk without a prefix.
-                or (verb == 'tell' and not kind and msg.get('_front_desk_lead_tell'))
+                or (verb == 'tell' and not kind and self._lead_tell(target_stream_id, msg))
                 # Preserve the existing classification for typed notices and sends.
                 or re.match(r'^(GATE|BLOCKER)\b', text, re.I)
                 or kind in {'report', 'notification_answer', 'wake', 'wake_urgent', 'wake_missed', 'external_work_due', 'owed_due', 'spawn_delivery_failed',

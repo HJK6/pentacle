@@ -85,7 +85,7 @@ def lane_owner(conn, lane_id, desk):
 
 
 def led_lane(conn, stream, generation):
-    """Return the lane this exact seat generation leads, by the same predicate as lane_owner."""
+    """Return the open lane this exact seat generation leads (lane_owner's lead predicate, open lanes only)."""
     return qualified_lead_lane_conn(conn, stream, generation) if stream and generation else None
 
 
