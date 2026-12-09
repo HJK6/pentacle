@@ -1131,6 +1131,7 @@ class Comms:
             "route_hops": list(route.get("hops") or []),
             **self._logical_receipt(msg.get("_logical_front_desk")),
             "outbound_notice": bool(native_notice or msg.get("_outbound_notice_kind")),
+            **self._queue_receipt_fields(msg),
             "text": wire,
             **({"front_desk_delivery": fact} if fact is not None else {}),
             **({"front_desk_attachment": attachment} if attachment is not None else {}),
@@ -1185,6 +1186,7 @@ class Comms:
             **self._logical_receipt(msg.get("_logical_front_desk")),
             "outbound_notice": bool(msg.get("_durable_notice_proof") or msg.get("_outbound_notice_kind")
                                     or msg.get("_advisor_rule_dispatch")),
+            **self._queue_receipt_fields(msg),
             "from_stream_id":str(msg.get("from_stream_id") or msg.get("actor_stream_id") or ""),
             **self._tell_sender_provenance(msg),
             "delivery_status":"proof_unavailable", "submission_confirmed":False, "submission_attempts":0,
@@ -1416,6 +1418,11 @@ class Comms:
             or auth.get("operator_authenticated")
         )
         return from_stream_id, actor_stream_id, actor_trusted
+
+    @staticmethod
+    def _queue_receipt_fields(msg: dict[str, Any]) -> dict[str, Any]:
+        notice_id = msg.get("_outbound_notice_id")
+        return {"outbound_notice_id": notice_id} if notice_id else {}
 
     @staticmethod
     def _tell_sender_provenance(msg: dict[str, Any]) -> dict[str, Any]:
@@ -1747,8 +1754,7 @@ class Comms:
                     "submission_attempts": 0, "delivered_at": None,
                     "request_payload_hash": payload_digest(target, body),
                     **watermark_fields(watermark)}
-        if notice_id := msg.get("_outbound_notice_id"):
-            delivery["outbound_notice_id"] = notice_id
+        delivery.update(self._queue_receipt_fields(msg))
         if msg.get("_outbound_notice_kind") == "spec_completion_subscription":
             delivery.update(subscription_notice_id=msg["_outbound_notice_id"], outbound_notice=True,
                             proof_generation=msg["_notification_answer_generation"])

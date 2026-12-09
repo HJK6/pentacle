@@ -362,6 +362,8 @@ def _delivery_audit_lines(coverage):
         lines.append(f"  unattributed notice kind {kind} {count}")
     for kind, count in sorted(coverage["pre_fix_unstamped_by_notice_kind"].items()):
         lines.append(f"  pre-fix unstamped notice kind {kind} {count}")
+    for kind, count in sorted(coverage.get("pre_fix_ordinary_unstamped_by_notice_kind", {}).items()):
+        lines.append(f"  pre-fix unstamped ordinary notice kind {kind} {count}")
     gaps = coverage["native_gaps"]
     startup = gaps.get("native_startup_prompt", {})
     heartbeat = gaps.get("heartbeat_timer_paste", {})
