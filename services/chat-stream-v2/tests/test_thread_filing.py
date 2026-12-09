@@ -604,14 +604,22 @@ async def enqueue_tracking(queue, identity, created_at):
 def test_notice_scan_bootstraps_at_the_slice_rollout(tmp_path, has_eligible_notice):
     async def body(h):
         from outbound_notices import OutboundNoticeQueue
-        from thread_filing import PAGE_SIZE, ThreadLedgerFiling
+        from thread_filing import NOTICES_ROLLOUT, PAGE_SIZE, ThreadLedgerFiling
 
-        await h.store.submit(enable_event_filing)
         queue = OutboundNoticeQueue(h.store)
         for number in range(PAGE_SIZE + 1):
             await enqueue_tracking(queue, f"history-{number}", "2026-12-09T18:36:00.999999Z")
         if has_eligible_notice:
             await enqueue_tracking(queue, "first-admission", "2026-12-09T18:36:01Z")
+
+        def seed_previous_release(conn):
+            with conn:
+                initialize_start(conn)
+                conn.execute("DELETE FROM v2_thread_filing_state WHERE source=?", (NOTICES_ROLLOUT,))
+
+        await h.store.submit(seed_previous_release)
+        await h.ledger.initialize()
+        assert await h.store.read_feature(lambda c: source_position(c, "notices")) == PAGE_SIZE + 1
 
         filing = ThreadLedgerFiling(h.ledger)
         checked = await filing.tick()
@@ -622,6 +630,7 @@ def test_notice_scan_bootstraps_at_the_slice_rollout(tmp_path, has_eligible_noti
 
         await enqueue_tracking(queue, "late-backdated", "2026-12-09T18:36:00.999999Z")
         await enqueue_tracking(queue, "next-admission", "2026-12-09T18:36:01.556Z")
+        await h.ledger.initialize()
         restarted = ThreadLedgerFiling(h.ledger)
         assert (await restarted.tick())["notices"] == 2
         assert set(await h.store.read_feature(lambda c: filed_entries(c, "notice"))) == expected | {"next-admission"}
@@ -653,8 +662,9 @@ def test_notice_rebuild_keeps_existing_sources_without_replaying_skipped_history
                 initialize_start(conn)
                 row = conn.execute("SELECT * FROM v2_outbound_notices WHERE notice_id='already-filed'").fetchone()
                 thread_source_events.file_notice(conn, row, effective_membership_ids_conn(conn))
-                conn.execute("""INSERT INTO v2_thread_filing_state(source,position,happened_at)
-                    SELECT 'notices',rowid,created_at FROM v2_outbound_notices WHERE notice_id='recover-admission'""")
+                conn.execute("""UPDATE v2_thread_filing_state SET (position,happened_at)=(
+                    SELECT rowid,created_at FROM v2_outbound_notices WHERE notice_id='recover-admission')
+                    WHERE source='notices'""")
 
         await h.store.submit(seed)
         before = await h.store.read_feature(lambda c: filed_entries(c, "notice"))
