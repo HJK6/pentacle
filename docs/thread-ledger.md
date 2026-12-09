@@ -95,8 +95,11 @@ The first enabled filing tick records when peer ingress begins. Filing reads
 confirmed tells from `v2_tell_deliveries` and the first proved send delivery
 from the winning request in `v2_send_receipts`. Pending tells are rechecked
 by ID in bounded rounds because confirmation can update the same source row.
-Holds, drops, notice wrappers, self-input and pre-activation history stay in
-their existing records.
+Authenticated peer tells and sends to the front desk or a generation-proved
+bound lead file under their respective identities. For an input retained by
+a hold or drop, the original receipt can establish its source even before
+pane delivery. Outbox wrappers link to the underlying event. Self-input and
+pre-activation history stay in their original records.
 
 Both verbs use the `tell` kind. A tell's leading START, GATE, BLOCKER or END
 becomes its detail. An unlabelled tell or a send has detail `none`. The
@@ -112,15 +115,42 @@ agent-orch thread-ledger audit --since <timestamp>
 The entry pointer records source identity, recipient generation and placement
 as observed at first filing. It keeps the sender's work item and goal when
 known, one lane when proved, and an explicit reason when the lane is unknown.
-A known goal can stand alone. The front desk or operator can replace a lane
-by removing its tag and adding the desired one. Rebuild preserves the first
-placement and flags a source that has aged out.
+An unassigned bound lead uses its own lane. Other unassigned authors inherit
+the nearest verified parent placement when one is available. A known goal can
+stand alone. The front desk or operator can replace a lane by removing its tag
+and adding the desired one. Rebuild preserves the first recorded placement and
+flags a source that has aged out.
 
 The audit's peer ingress section counts unique delivery subjects. Its placed
 share and reason counts use the first stamp. The audit compares the ledger
 against retained sources and reports visible gaps under `unfiled`, with send
 coverage marked unavailable if the receipt history cannot be validated.
 Read reason counts and representative IDs on demand.
+
+
+## Reports and daemon notices
+
+With thread filing on, each accepted report files at ingest, including
+parentless reports and progress. `done` and `progress` are `report` details.
+`error` and `aborted` use `failure:report`. In both cases the source is the
+accepted report ID and reporter stream. The child-ready delivery refers to
+that subject.
+
+Typed notices use their producer's durable occurrence key. A tracking
+escalation refers to the original reminder. Subscription copies, question
+answers, and ruling verdict notifications refer to their existing subjects.
+A notice that carries held inputs refers to the admitted sources and their
+carrier delivery. An independent fleet snapshot has its own notice. A place
+comes from the producer's work item, goal or lane when available.
+
+The report census in `thread-ledger audit` compares accepted reports to filed
+report entries. Notice source coverage compares retained outbox settlements and
+typed tell receipts with filed sources and placement by recipient and path.
+It also counts retained startup and heartbeat paste gaps. For repair, use
+`thread-ledger rebuild`. Report entries are
+reconstructed from the report store and notice entries from the retained
+outbox or typed tell receipt. Rebuild keeps existing tag episodes. A source
+that has aged out stays visible as missing.
 
 ## Lane subscriptions
 

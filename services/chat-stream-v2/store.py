@@ -2934,6 +2934,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self._after_close_tasks: set[asyncio.Task] = set()
         # Accounts wire this synchronous observer into the account-close transaction.
         self.account_control_closed = None
+        self.report_accepted_projection = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -6541,6 +6542,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return None
         return {key: binding.get(key) for key in ("stream_id", "generation", "revision")}
 
+    @classmethod
+    def _input_recipient_binding(cls, conn, target, generation, *, trusted_peer, alias=None):
+        if binding := cls._front_desk_receipt_binding(conn, target, alias=alias):
+            return {"front_desk_binding": binding}
+        if trusted_peer:
+            from store_work_lanes import qualified_lead_lane_conn
+            if lane := qualified_lead_lane_conn(conn, target, generation):
+                return {"lane_lead_binding": {"lane_id": lane, "generation": generation}}
+        return {}
+
     async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None, goal_questions=None) -> int:
         """Remember a tell delivery envelope so a retry replays it instead of
         injecting again, and return its ledger row id — the row's `rowid`, which
@@ -6560,17 +6571,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if (isinstance(delivery, dict) and not delivery.get("logical_front_desk")
                     and not delivery.get("outbound_notice") and delivery.get("proof_generation")
                     and delivery.get("sender_kind") in {"peer", "unknown"}):
-                binding = self._front_desk_receipt_binding(conn, delivery.get("to_stream_id"))
-                if binding is not None:
-                    payload = {**envelope, "delivery": {**delivery, "front_desk_binding": binding}}
-                elif delivery.get("sender_verified") is True and delivery.get("sender_kind") == "peer":
-                    from store_work_lanes import _session_conn, other_open_lane_conn, work_lane_lead_qualifies
-                    stream, generation = delivery.get("to_stream_id"), delivery["proof_generation"]
-                    lane = other_open_lane_conn(conn, "", stream, generation)
-                    if lane and work_lane_lead_qualifies(
-                            {"bound_stream_id": stream, "bound_generation": generation}, _session_conn(conn, stream)):
-                        payload = {**envelope, "delivery": {**delivery,
-                            "lane_lead_binding": {"lane_id": lane, "generation": generation}}}
+                binding = self._input_recipient_binding(
+                    conn, delivery.get("to_stream_id"), delivery["proof_generation"],
+                    trusted_peer=delivery.get("sender_verified") is True and delivery.get("sender_kind") == "peer",
+                )
+                if binding:
+                    payload = {**envelope, "delivery": {**delivery, **binding}}
             conn.execute(
                 "INSERT INTO v2_tell_deliveries (tell_id, reply, created_at) VALUES (?,?,?)"
                 " ON CONFLICT(tell_id) DO NOTHING",
@@ -7683,6 +7689,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if inserted and stored is not None:
                 from store_work_lanes import record_latest_report_conn
                 stored["_latest_report_changed"] = record_latest_report_conn(conn, stored)
+                if self.report_accepted_projection is not None:
+                    self.report_accepted_projection(conn, stored)
                 binding = store_exchange.direct_pair(conn, stream_id, stored.get("to_stream_id"))
                 text = "\n".join(str(part) for part in (stored.get("summary"), *(finding.get(key) for finding in stored.get("findings") or [] for key in ("where", "issue", "suggested_fix"))) if part)
                 observation = store_exchange.source(binding, "report", stored["report_id"], text, stored["ingested_at"])
@@ -8556,9 +8564,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     decoded = {}
                 proof = decoded.get("_input_proof") if isinstance(decoded, dict) else None
                 if isinstance(proof, dict) and proof.get("sender_kind") in {"peer", "unknown"}:
-                    binding = self._front_desk_receipt_binding(conn, target, alias=alias_binding)
-                    if binding is not None:
-                        proof["front_desk_binding"] = binding
+                    binding = self._input_recipient_binding(
+                        conn, target, proof.get("proof_generation"), alias=alias_binding,
+                        trusted_peer=proof.get("sender_verified") is True and proof.get("sender_kind") == "peer",
+                    )
+                    if binding:
+                        proof.update(binding)
                         metadata = json.dumps(decoded, separators=(",", ":"), sort_keys=True)
             receipt_state, receipt_delivery, confirmed, receipt_reason = outcome
             return _insert_send_receipt_row(

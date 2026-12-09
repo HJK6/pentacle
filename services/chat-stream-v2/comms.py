@@ -1426,8 +1426,14 @@ class Comms:
         peer = auth.get("token_verified") is True and bool(sender) and sender == auth.get("stream_id")
         kind = ("peer" if peer else "operator" if auth.get("operator_authenticated") is True
                 else "service" if auth.get("service_authenticated") is True else "unknown")
-        return {"sender_verified": kind != "unknown", "sender_kind": kind,
-                "sender_generation": str(auth.get("session_generation") or "") or None if peer else None}
+        provenance = {"sender_verified": kind != "unknown", "sender_kind": kind,
+                      "sender_generation": str(auth.get("session_generation") or "") or None if peer else None}
+        service = auth.get("service_actor") if kind == "service" else msg.get("_service_ingress_actor")
+        if service:
+            provenance["sender_service_id"] = service
+        if isinstance(notice_source := msg.get("_notice_source"), dict):
+            provenance["notice_source"] = notice_source
+        return provenance
 
     @staticmethod
     def _peer_delivery_wire(msg: dict[str, Any], anchor: str, anchor_id: str, payload: str) -> str:

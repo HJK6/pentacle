@@ -2027,8 +2027,11 @@ class NudgeJob:
                             delivery.update(outcome="delivered", notification_id=receipt["notification_id"])
                             result.sent += 1
                         else:
-                            reply = await self.comms.tell({"tell_id": delivery["tell_id"],
-                                                         "stream_id": target, "message": delivery["message"]})
+                            reply = await self.comms.tell({
+                                "tell_id": delivery["tell_id"], "stream_id": target, "message": delivery["message"],
+                                "_notice_source": {"detail": kind, "subject_stream": sid,
+                                                   "subject_generation": row["session_generation"]},
+                            })
                             delivery["outcome"] = self._context_delivery_outcome(reply)
                             if delivery["outcome"] == "delivered":
                                 result.sent += 1

@@ -539,6 +539,14 @@ def other_open_lane_conn(conn, lane_id, stream, generation):
     return None
 
 
+
+def qualified_lead_lane_conn(conn, stream, generation):
+    lane = other_open_lane_conn(conn, "", stream, generation)
+    if lane and work_lane_lead_qualifies(
+            {"bound_stream_id": stream, "bound_generation": generation}, _session_conn(conn, stream)):
+        return lane
+    return None
+
 def require_work_lane_binding_conn(conn, lane_id, stream, generation, *, open_lane=True):
     seat = _session_conn(conn, stream)
     if seat is None or seat.get("session_generation") != generation:

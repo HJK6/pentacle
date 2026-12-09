@@ -584,6 +584,7 @@ def assemble_server(**kwargs) -> Server:
     from household import Household
     from seat_token_telemetry import SeatTokenTelemetry
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
+    from thread_source_events import report_accepted
     from watch_wake import WatchWake
     from work_item_tracking import deferral_handlers
     server = Server(**kwargs)
@@ -607,6 +608,8 @@ def assemble_server(**kwargs) -> Server:
     server.handlers.update(server.work_projects.wire_handlers())
     server.lock_free_reads.update({"work_projects.list", "work_projects.show"})
     server.thread_ledger = ThreadLedger(server=server)
+    if server.store is not None:
+        server.store.report_accepted_projection = report_accepted
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
     server.desk_heartbeat = DeskHeartbeat(server)

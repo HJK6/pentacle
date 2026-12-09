@@ -11,6 +11,8 @@ from store_work_index import effective_membership_ids_conn
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
 from tell_proof import trigger_wire
 import thread_tags as tags
+from thread_placement import seat_placement, tag_targets
+from thread_source_events import inline_entry
 
 TELL_TABLE = "v2_tell_deliveries"
 ACTIVATION = "peer_ingress_started"
@@ -76,7 +78,8 @@ def _instant(value):
         return None
 
 
-def _message(verb, native, target, time, text, detail, source, *, sender, trusted, pointer, lead_lane=None):
+def _message(verb, native, target, time, text, detail, source, *, sender, trusted, pointer,
+             lead_lane=None, desk_admitted=False):
     binding = _object(source.get("front_desk_binding"))
     generation = source.get("proof_generation")
     sender_generation = source.get("sender_generation")
@@ -88,7 +91,7 @@ def _message(verb, native, target, time, text, detail, source, *, sender, truste
     unknown = None
     desk_proved = (binding.get("generation") == generation and binding.get("stream_id") == target
                    and type(binding.get("revision")) is int)
-    if not isinstance(generation, str) or not generation or not (desk_proved or lead_lane):
+    if not isinstance(generation, str) or not generation or not (desk_proved or lead_lane or desk_admitted):
         unknown = "recipient_unverified"
     elif not verified_sender:
         unknown = "sender_unauthenticated"
@@ -101,9 +104,27 @@ def _message(verb, native, target, time, text, detail, source, *, sender, truste
     return PeerMessage(entry, sender_generation if verified_sender else None, unknown)
 
 
+def _admitted_peer(verb, native, target, body, fact, *, sender, generation, pointer):
+    """A durable decision can identify a peer input before it is pane input."""
+    timing = fact.get("timing")
+    if (timing not in {"next_wake", "record_only", "dropped"} or fact.get("source_kind") != verb
+            or fact.get("event_id") != native or fact.get("recipient") != target or not fact.get("id")
+            or not sender or sender == target or not generation
+            or fact.get("authenticated_sender") != sender or fact.get("sender_generation") != generation):
+        return None
+    happened_at = _instant(fact.get("event_time"))
+    if happened_at is None or not fact.get("generation"):
+        return None
+    label = TELL_LABEL.match(body) if verb == "tell" else None
+    return _message(verb, native, target, happened_at, body, label[1].lower() if label else "none",
+                    {"proof_generation": fact["generation"], "sender_generation": generation, "sender_kind": "peer"},
+                    sender=sender, trusted=True, desk_admitted=True,
+                    pointer={**pointer, "admission_id": fact["id"], "admission_timing": timing})
+
+
 def tell_status(row, start):
     """Return a message or a pending indicator. Terminal exclusions return neither."""
-    if row is None or row["created_at"] < tags.instant(start.time).timestamp():
+    if row is None or row["created_at"] < tags.instant(start.time).timestamp() or inline_entry(row) is not None:
         return None, False
     payload = _decode(row["reply"])
     source = _object(payload.get("delivery"))
@@ -113,11 +134,19 @@ def tell_status(row, start):
     lead = _object(source.get("lane_lead_binding"))
     lead_lane = lead.get("lane_id") if trusted and lead.get("generation") == source.get("proof_generation") else None
     if (not isinstance(target, str) or not target or source.get("tell_id") != native
-            or reply.get("tell_id") != native or reply.get("to_stream_id") != target
-            or not (source.get("logical_front_desk") or source.get("front_desk_binding") or lead_lane)
+            or reply.get("tell_id") != native
             or source.get("outbound_notice") or source.get("notification_answer_generation")
-            or source.get("front_desk_hold_id") or payload.get("advisor_rule_intent")
+            or payload.get("advisor_rule_intent")
             or source.get("sender_kind") in {"operator", "service"} or (trusted and target == sender)):
+        return None, False
+    if (trusted and reply.get("delivery_status") == source.get("delivery_status") == "persisted"
+            and reply.get("action_committed") is True and (decision := _admitted_peer(
+            "tell", native, target, strip_peer_delivery_envelope(trigger_wire(source) or ""),
+            _object(source.get("front_desk_delivery")), sender=sender, generation=source.get("sender_generation"),
+            pointer={"tell_id": native, "tell_rowid": row["filing_rowid"]}))):
+        return decision, False
+    if (reply.get("to_stream_id") != target or source.get("front_desk_hold_id")
+            or not (source.get("logical_front_desk") or source.get("front_desk_binding") or lead_lane)):
         return None, False
     status = source.get("delivery_status")
     if status != "delivered" or source.get("submission_confirmed") is not True:
@@ -141,12 +170,24 @@ def landed_send(row):
             and not (row["reason"] or "").startswith("coalesced_replay:"))
 
 
+def _admitted_send(row):
+    return row["state"] == "accepted" and row["delivery"] == "persisted" and row["reason"] == "front_desk_held"
+
+
 def _send_message(rows, start):
     if not rows or rows[0]["receipt_rowid"] <= start.receipt_position:
         return None
     landed = next((row for row in rows if landed_send(row)), None)
     if landed is None:
-        return None
+        held = next((row for row in rows if _admitted_send(row)), None)
+        if held is None or held["actor_trusted"] != 1 or held["actor_stream_id"] != held["from_stream_id"]:
+            return None
+        fact = _object(_decode(held["meta_json"]).get("_front_desk_delivery"))
+        return _admitted_peer(
+            "send", held["request_id"], held["to_stream_id"], held["display_text"], fact,
+            sender=held["actor_stream_id"], generation=fact.get("sender_generation"),
+            pointer={"request_id": held["request_id"], "receipt_rowid": held["receipt_rowid"]},
+        )
     time = _instant(landed["created_at"])
     if time is None or time < start.second:
         return None
@@ -155,20 +196,24 @@ def _send_message(rows, start):
         if row["receipt_id"] != attempt or row["receipt_rowid"] > landed["receipt_rowid"]:
             continue
         source = _object(_decode(row["meta_json"]).get("_input_proof"))
-        if source.get("front_desk_binding"):
-            sender = source.get("from_stream_id")
-            trusted = (source.get("sender_verified") is True and landed["actor_trusted"] == 1
-                       and sender == landed["actor_stream_id"] == landed["from_stream_id"])
-            if source.get("to_stream_id") != target:
-                source = {**source, "proof_generation": None}
+        sender = source.get("from_stream_id")
+        trusted = (source.get("sender_verified") is True and landed["actor_trusted"] == 1
+                   and sender == landed["actor_stream_id"] == landed["from_stream_id"])
+        if source.get("to_stream_id") != target:
+            source = {**source, "proof_generation": None}
+        lead = _object(source.get("lane_lead_binding"))
+        lead_lane = lead.get("lane_id") if trusted and lead.get("generation") == source.get("proof_generation") else None
+        if source.get("front_desk_binding") or lead_lane:
+            pointer = {"request_id": native, "receipt_rowid": landed["receipt_rowid"]}
+            if lead_lane:
+                pointer["recipient_lane_id"] = lead_lane
             return _message("send", native, target, time, landed["display_text"], "none", source,
-                            sender=sender, trusted=trusted,
-                            pointer={"request_id": native, "receipt_rowid": landed["receipt_rowid"]})
+                            sender=sender, trusted=trusted, pointer=pointer, lead_lane=lead_lane)
     return None
 
 
 def send_message(conn, row, start):
-    if (row["filing_rowid"] <= start.receipt_position or not landed_send(row)
+    if (row["filing_rowid"] <= start.receipt_position or not (landed_send(row) or _admitted_send(row))
             or (row["actor_stream_id"] or "").startswith("operator:")):
         return None
     rows = tags.receipt_rows(conn, row["request_id"], row["to_stream_id"]).fetchall()
@@ -200,32 +245,6 @@ def resolve(conn, identity, stream):
     return None
 
 
-def _placement(conn, message, snapshot):
-    work = goal = lane = None
-    unknown = message.unknown
-    if message.sender_generation:
-        actor = tags.seat_assignment(conn, message.entry.author)
-        if actor is None or actor["generation"] != message.sender_generation:
-            unknown = unknown or "sender_not_found"
-        elif not (work := actor["work_item"]):
-            unknown = unknown or "no_assignment"
-        else:
-            goal = tags._goal_for_spec(conn, work, snapshot["state"])
-    if unknown is None:
-        if not snapshot["state"].get("available"):
-            unknown = "membership_unavailable"
-        elif not conn.execute("SELECT 1 FROM v2_work_item_observations WHERE spec_id=?", (work,)).fetchone():
-            unknown = "work_item_not_observed"
-        else:
-            lanes = tags.member_lanes(work, snapshot)
-            if len(lanes) == 1:
-                lane = lanes[0]
-            else:
-                unknown = "several_lanes" if lanes else "no_member_lane"
-    return {"work_item": work, "goal": goal, "lane": lane,
-            "basis": "observed_at_first_filing", "unknown": unknown}
-
-
 def file_messages(conn, messages, *, snapshot=None):
     filed = []
     for message in messages:
@@ -236,15 +255,15 @@ def file_messages(conn, messages, *, snapshot=None):
             continue
         if snapshot is None:
             snapshot = effective_membership_ids_conn(conn)
-        placement = _placement(conn, message, snapshot)
+        placement = seat_placement(conn, entry.author, message.sender_generation, snapshot,
+                                   unknown=message.unknown)
         entry = replace(entry, pointer={**entry.pointer, "placement": placement})
         conn.execute(tags.INSERT_ENTRY + """ ON CONFLICT DO UPDATE SET
             pointer_json=excluded.pointer_json, detail=excluded.detail,
             source_missing=0, written_at=excluded.written_at""",
                      entry.values(tags.timestamp()))
         if not tags.live_tags(conn, entry.subject):
-            targets = [(kind, placement[kind]) for kind in ("goal", "lane") if placement[kind]]
-            tags.add_tags(conn, entry, targets or [tags.NONE], origin="default")
+            tags.add_tags(conn, entry, tag_targets(placement), origin="default")
         filed.append(entry)
     return filed
 
@@ -259,13 +278,15 @@ def audit(conn, since):
     entries = {}
     for row in conn.execute("""SELECT subject_stream,subject_id,pointer_json FROM v2_thread_entries
             WHERE subject_kind='tell' AND happened_at>=?""", (tags.timestamp(after),)):
-        if placement := _decode(row["pointer_json"]).get("placement"):
+        pointer = _decode(row["pointer_json"])
+        if not pointer.get("admission_id") and (placement := pointer.get("placement")):
             entries[("tell", row["subject_stream"], row["subject_id"])] = placement
     missing = set()
     for row in conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {TELL_TABLE}
             WHERE created_at>=?""", (tags.instant(start.time).timestamp(),)):
         message, _ = tell_status(row, start)
-        if message and tags.instant(message.entry.happened_at) >= after and message.entry.subject not in entries:
+        if (message and not message.entry.pointer.get("admission_id")
+                and tags.instant(message.entry.happened_at) >= after and message.entry.subject not in entries):
             missing.add(message.entry.subject)
     try:
         rows = tags.history_query(conn, f"""SELECT rowid AS filing_rowid,* FROM {tags.RECEIPT_TABLE}

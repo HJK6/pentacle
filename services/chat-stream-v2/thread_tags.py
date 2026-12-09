@@ -32,7 +32,7 @@ GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
-                 "ruling", "spec_change"} | QUESTION_KINDS
+                 "ruling", "spec_change", "report", "notice"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
 BARE_KINDS = frozenset({"management", "idea", "issue"})
@@ -404,7 +404,7 @@ def seat_assignment(conn, stream):
     host, _, name = stream.partition(":")
     return conn.execute(
         """SELECT COALESCE(assigned_spec_id, CASE WHEN json_valid(spec_ids) AND
-            json_array_length(spec_ids)=1 THEN spec_id END) AS work_item, g.generation
+            json_array_length(spec_ids)=1 THEN spec_id END) AS work_item, g.generation, s.parent_stream_id
         FROM sessions s LEFT JOIN v2_session_generations g
         ON g.host=s.host AND g.session_name=s.session_name
         WHERE s.host=? AND s.session_name=?""", (host, name)).fetchone()
@@ -676,6 +676,9 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
     if kind == "tell":
         from thread_peer_ingress import resolve as resolve_peer
         return resolve_peer(conn, identity, stream)
+    if kind in {"report", "notice"}:
+        from thread_source_events import resolve as resolve_source
+        return resolve_source(conn, kind, identity, stream)
     if kind == "spec_change" and stream in (None, ""):
         item, _, sha = identity.rpartition("@")
         if not item.startswith("spec_") or not COMMIT_SHA.fullmatch(sha):
