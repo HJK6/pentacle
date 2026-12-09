@@ -55,21 +55,16 @@ def _cohorts(conn):
     desk = front_desk_aliases_conn(conn, configured(conn))
     cache = {}
 
-    def classify(recipient, generation=None, lead_proved=False):
+    def classify(recipient):
         if recipient in desk:
             return "front_desk"
-        if lead_proved:
-            return "bound_lead"
-        if generation is not None and not isinstance(generation, str):
-            return "other"
-        if (recipient, generation) not in cache:
+        if recipient not in cache:
             seat = tags.seat_assignment(conn, recipient) if recipient else None
             current = seat["generation"] if seat is not None else None
-            cache[recipient, generation] = (
-                "bound_lead" if current and generation in (current, None)
-                and qualified_lead_lane_conn(conn, recipient, current) else "other"
+            cache[recipient] = (
+                "bound_lead" if current and qualified_lead_lane_conn(conn, recipient, current) else "other"
             )
-        return cache[recipient, generation]
+        return cache[recipient]
 
     return classify
 
@@ -205,7 +200,7 @@ def _confirmed_tells(conn, since):
         (after, since, since))
 
 
-def _tell_sources(conn, since, notice_coverage, direct_coverage, cohort, start):
+def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
     origins = Counter()
     unattributed = 0
     for row in _confirmed_tells(conn, since):
@@ -218,10 +213,18 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, cohort, start):
         if delivery.get("tell_id") != native or reply.get("tell_id") != native:
             unattributed += 1
             continue
-        generation = delivery.get("proof_generation")
-        lead = object_json(delivery.get("lane_lead_binding"))
-        lead_proved = bool(generation and lead.get("generation") == generation and lead.get("lane_id"))
-        area = cohort(recipient, generation, lead_proved)
+        message, _ = peer.tell_status(row, start) if start is not None else (None, False)
+        proof = message.entry.pointer if message else {}
+        generation = proof.get("recipient_generation", delivery.get("proof_generation"))
+        desk = object_json(delivery.get("front_desk_binding"))
+        desk_proved = (generation and desk.get("generation") == generation
+                       and desk.get("stream_id") == recipient and type(desk.get("revision")) is int)
+        if desk_proved:
+            area = "front_desk"
+        elif generation and proof.get("recipient_lane_id"):
+            area = "bound_lead"
+        else:
+            area = "unattributed"
         sender_kind = delivery.get("sender_kind")
         if not isinstance(sender_kind, str):
             sender_kind = None
@@ -242,17 +245,16 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, cohort, start):
             path = "outbox_wrapper"
         elif payload.get("advisor_rule_intent"):
             path = "ruling_wrapper"
-        elif area != "other":
+        else:
             path = "tell"
-            message, _ = peer.tell_status(row, start) if start is not None else (None, False)
             gap = ({"operator": "operator_tell_source_out_of_scope",
                     "service": "untyped_service_tell_source_out_of_scope"}.get(sender_kind)
-                   if verified else None) or "tell_source_unclassified"
-            subjects = (message.entry.subject,) if message and not message.unknown else ()
+                   if verified else None)
+            if gap is None:
+                gap = "tell_recipient_unproved" if area == "unattributed" else "tell_source_unclassified"
+            subjects = (message.entry.subject,) if area != "unattributed" and message and not message.unknown else ()
             direct_coverage.measure(recipient, area, path, subjects, gap, occurrence=native,
                                     sender_kind=sender_kind, service_id=service)
-        else:
-            continue
         origins[recipient, area, path, sender_kind, service] += 1
     groups = [{"recipient_stream_id": recipient, "cohort": area, "path": path, "sender_kind": sender_kind,
                "service_id": service, "total": count}
@@ -262,15 +264,22 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, cohort, start):
 
 def _native_witnesses(conn, since):
     after = tags.instant(since).timestamp()
-    transports = [object_json(row[0]).get("transport") for row in conn.execute(
-        "SELECT delivery_receipt FROM v2_spawn_outcomes WHERE state='delivered' AND updated_at>=?", (after,))]
-    startup = sum(transport in ("native_argv", "direct", "staged") for transport in transports)
-    unavailable = len(transports) - startup
+    startup = not_requested = unavailable = 0
+    for row in conn.execute("""SELECT reason,delivery_evidence,delivery_receipt FROM v2_spawn_outcomes
+            WHERE state='delivered' AND updated_at>=?""", (after,)):
+        receipt = object_json(row["delivery_receipt"])
+        if row["delivery_evidence"] == "not_requested" or (row["reason"] == receipt.get("state") == "not_requested"):
+            not_requested += 1
+        elif receipt.get("transport") in ("native_argv", "direct", "staged"):
+            startup += 1
+        else:
+            unavailable += 1
     beats = conn.execute("""SELECT count(*) FROM v2_heartbeat_runs WHERE outcome IN ('confirmed','uncertain')
         AND happened_at>=?""", (after,)).fetchone()[0]
     first_beat = conn.execute("SELECT min(happened_at) FROM v2_heartbeat_runs").fetchone()[0]
     return {"startup_prompt": startup, "heartbeat_paste": beats}, {
-        "startup_prompt": {"status": "partial" if unavailable else "retained", "unavailable": unavailable},
+        "startup_prompt": {"status": "partial" if unavailable else "retained", "unavailable": unavailable,
+                           "not_requested": not_requested},
         "heartbeat_paste": {"status": "unavailable" if first_beat is None else "retained_only",
                             "oldest_witness_at": first_beat},
     }
@@ -282,12 +291,20 @@ def audit(conn, since):
     cohort = _cohorts(conn)
     notices, inputs = SourceCoverage(conn), SourceCoverage(conn)
     _source_notices(conn, after, notices.measure, cohort, start)
-    origins, unattributed = _tell_sources(conn, after, notices, inputs, cohort, start)
+    origins, unattributed = _tell_sources(conn, after, notices, inputs, start)
 
-    def measure_send(entry):
+    def measure_send(message):
+        entry = message.entry
         recipient = entry.subject[1]
-        area = cohort(recipient, entry.pointer.get("recipient_generation"), bool(entry.pointer.get("recipient_lane_id")))
-        inputs.measure(recipient, area, "send", (entry.subject,), "send_source_unclassified", sender_kind="peer")
+        if message.unknown == "recipient_unverified":
+            area = "unattributed"
+        else:
+            area = "bound_lead" if entry.pointer.get("recipient_lane_id") else "front_desk"
+        if message.unknown is None and message.sender_generation:
+            inputs.measure(recipient, area, "send", (entry.subject,), "send_source_unclassified", sender_kind="peer")
+        else:
+            inputs.measure(recipient, area, "send", (), "legacy_send_source_unproved",
+                           sender_kind="legacy", occurrence=entry.subject)
 
     ingress = peer.audit(conn, since, on_send=measure_send)
     native, witnesses = _native_witnesses(conn, after)

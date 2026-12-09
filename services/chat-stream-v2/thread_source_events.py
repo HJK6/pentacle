@@ -424,9 +424,11 @@ def _matching_notices(conn, identity, pointer):
                                   (pointer.get("notice_id") or identity, identity)).fetchone()
     if representative is not None:
         yield representative
-    if pointer.get("outbox_kind") == "work_item_tracking":
+    tracking = pointer.get("outbox_kind") == "work_item_tracking"
+    if tracking or (not pointer and representative is None):
         yield from conn.execute(f"""SELECT * FROM {OUTBOX_TABLE} WHERE kind='work_item_tracking'
             AND json_valid(metadata) AND json_extract(metadata,'$.lead_notice_id')=? ORDER BY rowid""", (identity,))
+    if tracking:
         return
     if representative is not None:
         return

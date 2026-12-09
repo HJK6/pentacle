@@ -327,7 +327,8 @@ def _notice_audit_lines(notices):
     for kind, count in sorted(notices["native_gaps"].items()):
         witness = notices["native_witnesses"][kind]
         unavailable = f", unavailable {witness['unavailable']}" if "unavailable" in witness else ""
-        lines.append(f"  retained native gap {kind} {count} ({witness['status']}{unavailable})")
+        no_prompt = f", not requested {witness['not_requested']}" if "not_requested" in witness else ""
+        lines.append(f"  retained native gap {kind} {count} ({witness['status']}{unavailable}{no_prompt})")
     return lines
 
 

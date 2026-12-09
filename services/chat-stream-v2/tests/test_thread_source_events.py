@@ -428,7 +428,8 @@ def test_timed_wakes_file_both_producer_occurrences(tmp_path, monkeypatch):
     _run(tmp_path, body, front_desk=True)
 
 
-def test_tracking_rebuild_uses_retained_desk_copy(tmp_path):
+@pytest.mark.parametrize("clear_projection", [False, True])
+def test_tracking_rebuild_uses_retained_desk_copy(tmp_path, clear_projection):
     async def body(h):
         ledger, filing = await setup_filing(h)
         queue = OutboundNoticeQueue(h.store, h.comms)
@@ -448,6 +449,9 @@ def test_tracking_rebuild_uses_retained_desk_copy(tmp_path):
         def remove_original(conn):
             with conn:
                 conn.execute("DELETE FROM v2_outbound_notices WHERE notice_id='track-primary'")
+                if clear_projection:
+                    conn.execute("DELETE FROM v2_thread_entries WHERE subject_id='track-primary'")
+                assert conn.execute("SELECT count(*) FROM v2_thread_tags WHERE subject_id='track-primary'").fetchone()[0]
 
         await h.store.submit(remove_original)
         result = await ledger.request("rebuild", {}, OPERATOR)
@@ -455,6 +459,74 @@ def test_tracking_rebuild_uses_retained_desk_copy(tmp_path):
         assert not result["missing"]
         assert (after["subject_id"], after["pointer"]["notice_id"]) == ("track-primary", "track-copy")
         assert after["pointer"]["placement"] == before["pointer"]["placement"]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_audit_keeps_legacy_send_separate_from_proved_peer(tmp_path):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        for identity, auth in (("unproved-send", {}), ("proved-send", h.peer())):
+            receipt = await h.send(request_id=identity, to_stream_id=SEAT_A, inbox=None, _auth_context=auth)
+            assert receipt["submission_confirmed"]
+        assert h.inputs_at(SEAT_A) == 2
+        await filing.tick()
+        result = await ledger.request("audit", {}, OPERATOR)
+        assert result["peer_ingress"]["total"] == 2
+        groups = {row["sender_kind"]: row for row in result["input_source_coverage"]["groups"]}
+        assert (groups["peer"]["filed"], groups["peer"]["total"]) == (1, 1)
+        assert groups["legacy"]["filed"] == 0
+        assert groups["legacy"]["reasons"] == {"legacy_send_source_unproved": 1}
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_audit_lead_cohort_uses_each_tells_own_recipient_proof(tmp_path):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        assert (await h.tell(tell_id="pre-bind", to_stream_id=SEAT_B, text="GATE Before lead binding"))[
+            "submission_confirmed"]
+        await _bind_lane_lead(h, SEAT_B)
+        assert (await h.tell(tell_id="post-bind", to_stream_id=SEAT_B, text="GATE After lead binding"))[
+            "submission_confirmed"]
+        assert h.inputs_at(SEAT_B) == 2
+        markers = await h.store.submit(lambda conn: dict(conn.execute("""SELECT tell_id,
+            json_extract(reply,'$.delivery.lane_lead_binding.generation') FROM v2_tell_deliveries""")))
+        assert markers == {"pre-bind": None, "post-bind": h.gen[SEAT_B]}
+        await filing.tick()
+        rows = (await ledger.request("timeline", {"stream": SEAT_B}, OPERATOR))["entries"]
+        assert [row["subject_id"] for row in rows] == ["tell:post-bind"]
+        audit = await ledger.request("audit", {}, OPERATOR)
+        groups = {group["cohort"]: group for group in audit["input_source_coverage"]["groups"]}
+        assert (groups["bound_lead"]["filed"], groups["bound_lead"]["total"]) == (1, 1)
+        assert groups["unattributed"]["reasons"] == {"tell_recipient_unproved": 1}
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_native_startup_audit_counts_explicit_no_prompt_as_its_own_outcome(tmp_path):
+    import json
+    import time
+
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+
+        def settle(conn):
+            with conn:
+                conn.executemany("""INSERT INTO v2_spawn_outcomes
+                    (host, session_name, state, reason, delivery_evidence, delivery_receipt, updated_at)
+                    VALUES ('fixture',?,'delivered',?,?,?,?)""", [
+                        ("no-prompt", "not_requested", "not_requested", json.dumps({"state": "not_requested"}), time.time()),
+                        ("proved", "delivered", "native_argv", json.dumps({"transport": "native_argv"}), time.time()),
+                        ("legacy", None, None, None, time.time()),
+                    ])
+
+        await h.store.submit(settle)
+        audit = (await ledger.request("audit", {}, OPERATOR))["notice_coverage"]
+        assert audit["native_gaps"]["startup_prompt"] == 1
+        assert audit["native_witnesses"]["startup_prompt"] == {
+            "status": "partial", "unavailable": 1, "not_requested": 1,
+        }
 
     _run(tmp_path, body, front_desk=True)
 
@@ -667,8 +739,10 @@ def test_input_audit_reports_bound_lead_and_authenticated_tell_gaps(tmp_path):
         assert groups["front_desk", "tell", "peer"]["filed"] == 1
         assert groups["bound_lead", "tell", "peer"]["filed"] == 1
         assert groups["bound_lead", "send", "peer"]["filed"] == 1
-        assert groups["front_desk", "tell", "operator"]["reasons"] == {"operator_tell_source_out_of_scope": 1}
-        service = groups["front_desk", "tell", "service"]
+        # The direct non-peer route retains sender authority and target generation
+        # without claiming a desk binding for the receipt.
+        assert groups["unattributed", "tell", "operator"]["reasons"] == {"operator_tell_source_out_of_scope": 1}
+        service = groups["unattributed", "tell", "service"]
         assert service["service_id"] == "daemon:fixture"
         assert service["reasons"] == {"untyped_service_tell_source_out_of_scope": 1}
         assert groups["front_desk", "tell", None]["reasons"] == {"tell_source_unclassified": 1}

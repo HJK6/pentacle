@@ -296,7 +296,7 @@ def audit(conn, since, *, on_send=None):
             message = send_message(conn, row, start)
             if message and tags.instant(message.entry.happened_at) >= after:
                 if on_send is not None:
-                    on_send(message.entry)
+                    on_send(message)
                 if message.entry.subject not in entries:
                     missing.add(message.entry.subject)
     except RetentionError:
