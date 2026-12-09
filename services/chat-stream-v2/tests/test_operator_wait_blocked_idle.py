@@ -98,7 +98,8 @@ async def test_blocked_first_notice_and_hourly_repeat(tmp_path, tracking_clock, 
         assert (
             "Blocked with no update for over 24 hours. Do one: clear the blocker and move "
             "the item to its real status; if it needs the operator, have the front desk ask him "
-            "with a card for this item; record today's state in the item's Status line; or, if the "
+            f"with a card for this item; for an outside wait, run agent-orch work defer {FIRST} "
+            "--until <time> --reason <text> and name the party; or, if the "
             "operator has set it aside, move it to backlog with the reason."
         ) in first["body"]
         assert await dispatch(s) == 1

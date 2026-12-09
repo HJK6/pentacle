@@ -32,6 +32,18 @@ def _run(argv):
     return args.func(args)
 
 
+def test_work_defer_routes_set_and_clear(monkeypatch):
+    sent = _wire(monkeypatch, {"type": "work.defer.ok"})
+    assert _run(["work", "defer", "spec_demo__bridge", "--until", "2026-12-09T12:00:00Z",
+                 "--reason", "Waiting for a supplier."]) == 0
+    assert _run(["work", "defer", "spec_demo__bridge", "--clear"]) == 0
+    assert sent == [
+        {"type": "work.defer", "spec_id": "spec_demo__bridge", "until": "2026-12-09T12:00:00Z",
+         "reason": "Waiting for a supplier."},
+        {"type": "work.defer", "spec_id": "spec_demo__bridge", "clear": True},
+    ]
+
+
 def test_list_and_show_are_read_verbs(monkeypatch, capsys):
     lane = {"lane_id": "wl-1", "version": 2, "state": "paused", "state_reason": "lead_lost",
             "owner_kind": "fd", "title": "T", "lead": None,

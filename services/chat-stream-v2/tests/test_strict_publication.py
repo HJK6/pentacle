@@ -39,6 +39,17 @@ def test_primary_turn_final_never_publishes_implicitly():
     run(body, strict=True)
 
 
+def test_strict_dispatch_includes_acknowledgment_publish_flags():
+    async def body(h):
+        route = await h.route("acknowledgment-flags")
+        wire = json.loads(route["route_json"])["direct_envelope"]["wire_body"]
+        assert (
+            f"--request-id publish:{route['dispatch_id']}:ack "
+            "--publish-kind status --response-state acknowledged"
+        ) in wire
+    run(body, strict=True)
+
+
 def test_strict_publication_override_takes_effect_on_next_turn():
     async def body(h):
         assert await h.store.strict_publication_state(ASSISTANT) == {"enabled": True, "source": "env"}
@@ -113,7 +124,8 @@ def test_old_frozen_dispatch_envelope_still_matches():
         route = await h.route('old-envelope')
         payload = json.loads(route['route_json'])
         added = ("Only a publish reaches the operator; turn text is never delivered. "
-                 f"Use publish:{route['dispatch_id']}:ack for an acknowledgment and "
+                 f"Use --request-id publish:{route['dispatch_id']}:ack "
+                 "--publish-kind status --response-state acknowledged for an acknowledgment and "
                  f"publish:{route['dispatch_id']} for the final. End the turn with the single word done.\n")
         wire = payload['direct_envelope']['wire_body']
         assert added in wire
@@ -538,7 +550,8 @@ def test_daff_packet_matches_pre_strict_packet():
     wire = direct_dispatch_envelope(config, route, **args)['wire_body']
     strict = direct_dispatch_envelope(config, route, strict_publication=True, **args)['wire_body']
     added = ('Only a publish reaches the operator; turn text is never delivered. '
-             'Use publish:dispatch-1:ack for an acknowledgment and publish:dispatch-1 for the final. '
+             'Use --request-id publish:dispatch-1:ack --publish-kind status --response-state acknowledged '
+             'for an acknowledgment and publish:dispatch-1 for the final. '
              'End the turn with the single word done.\n')
     assert wire.encode() == strict.replace(added, '').encode()
     assert added in strict

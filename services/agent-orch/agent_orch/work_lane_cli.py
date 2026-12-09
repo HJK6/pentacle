@@ -37,6 +37,17 @@ def _finish(response: dict[str, Any]) -> int:
     return 0 if str(response.get("type") or "").endswith(".ok") else 1
 
 
+def cmd_resolve_owed(args: argparse.Namespace) -> int:
+    payload = {"type": "work.resolve_owed", "owed_id": args.owed_id, "under": args.under}
+    try:
+        return _finish(_call(args, payload))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - one readable CLI error line
+        print(f"agent-orch work resolve-owed: {exc}", file=sys.stderr)
+        return 1
+
+
 _LANE_WORDS = {"active": "In progress", "paused": "Paused", "blocked": "Blocked", "done": "Done"}
 
 _ITEM_STAGE_WORDS = {
@@ -117,16 +128,29 @@ def cmd_unattended(args: argparse.Namespace) -> int:
 
 
 def add_work_parser(subparsers) -> None:
-    parser = subparsers.add_parser("work", help="read whole-board work attendance")
+    parser = subparsers.add_parser("work", help="read work attendance or defer a blocked item")
     sub = parser.add_subparsers(dest="work_command", required=True)
     unattended = sub.add_parser("unattended", help="in_progress without an assigned implementation lead")
     unattended.add_argument("--json", action="store_true")
     unattended.add_argument("--timeout", type=float, default=30.0)
     unattended.set_defaults(func=cmd_unattended)
+    resolve = sub.add_parser("resolve-owed", help="record which seat continues an ended assignment")
+    resolve.add_argument("owed_id", help="the occurrence ID from work owed")
+    resolve.add_argument("--under", required=True, help="stream ID of the continuing seat")
+    resolve.add_argument("--timeout", type=float, default=30.0)
+    resolve.set_defaults(func=cmd_resolve_owed)
     owed = sub.add_parser("owed", help="unresolved dispositions from ended lead assignments")
     owed.add_argument("--json", action="store_true")
     owed.add_argument("--timeout", type=float, default=30.0)
     owed.set_defaults(func=cmd_owed)
+    defer = sub.add_parser("defer", help="defer or clear a blocked item's idle reminder")
+    defer.add_argument("spec_id")
+    action = defer.add_mutually_exclusive_group(required=True)
+    action.add_argument("--until", help="follow-up timestamp with a timezone, within the next 14 days")
+    action.add_argument("--clear", action="store_true")
+    defer.add_argument("--reason", help="why the item is waiting, including the outside party")
+    defer.add_argument("--timeout", type=float, default=30.0)
+    defer.set_defaults(func=cmd_defer)
 
 
 def cmd_owed(args: argparse.Namespace) -> int:
@@ -142,8 +166,30 @@ def cmd_owed(args: argparse.Namespace) -> int:
     work = response["owed_dispositions"]
     print(f"{work['total']} dispositions owed [{work['quality']}]; digest {work['digest_delivery']}")
     for item in work["items"]:
-        print(f"    {item['spec_id']}  {item['closing_stream_id']}  {item['quality']}  parent {item['parent_stream_id']}")
+        suffix = f"  owed ID {item['owed_id']}" if item.get("owed_id") else ""
+        print(f"    {item['spec_id']}  {item['closing_stream_id']}  {item['quality']}  parent {item['parent_stream_id']}{suffix}")
     return 0
+
+
+def cmd_defer(args: argparse.Namespace) -> int:
+    payload = {"type": "work.defer", "spec_id": args.spec_id}
+    if args.clear:
+        if args.reason is not None:
+            print("agent-orch work defer: --clear cannot be combined with --reason", file=sys.stderr)
+            return 2
+        payload["clear"] = True
+    else:
+        if not args.reason or not args.reason.strip():
+            print("agent-orch work defer: --until requires --reason", file=sys.stderr)
+            return 2
+        payload.update(until=args.until, reason=args.reason)
+    try:
+        return _finish(_call(args, payload))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - one readable CLI error line
+        print(f"agent-orch work defer: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_list(args: argparse.Namespace) -> int:

@@ -27,11 +27,14 @@ DDL = (
     "occurrence TEXT NOT NULL,notice_id TEXT)",
     "CREATE TABLE IF NOT EXISTS v2_item_tracking_grace (spec_id TEXT NOT NULL, condition TEXT NOT NULL,"
     "first_seen_at TEXT NOT NULL, PRIMARY KEY(spec_id,condition))",
+    "CREATE TABLE IF NOT EXISTS v2_work_item_deferrals (spec_id TEXT PRIMARY KEY, until_at TEXT NOT NULL,"
+    "deferred_by TEXT NOT NULL, reason TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_work_attendance_causes (spec_id TEXT NOT NULL,gate TEXT NOT NULL,"
     "stream_id TEXT,generation TEXT,seat_role TEXT,cause TEXT NOT NULL,observed_at TEXT NOT NULL,"
     "PRIMARY KEY(spec_id,gate))",
     "CREATE TABLE IF NOT EXISTS v2_work_item_observations (spec_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_work_index_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state_json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_work_owed_resolutions (owed_id TEXT PRIMARY KEY, receipt_json TEXT NOT NULL)",
 )
 # Lane reads filter observations on these two JSON paths; the expressions
 # match their statements exactly, so neither decodes every record_json.
@@ -444,6 +447,8 @@ class WorkIndexStoreMixin:
                         fault()
                     if transition:
                         transitions.append((spec_id, transition, revision))
+                        if transition["prior"]["status"] == "blocked" and transition["next"]["status"] != "blocked":
+                            conn.execute("DELETE FROM v2_work_item_deferrals WHERE spec_id=?", (spec_id,))
                 state.update(available=scan["available"], root_configured=scan["root_configured"],
                              error=scan.get("error"), _last_scan_at=now,
                              goal_observations=goals, goal_source_errors=scan.get("goal_errors", {}),

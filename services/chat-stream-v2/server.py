@@ -476,6 +476,7 @@ class ServerHooks:
     on_token_checked: Callable[..., None] = _ignore
     on_spawn_unfrozen: Callable[[], Awaitable[None]] = _ignore_async
     on_assistant_rebound: Callable[[Any], None] = _ignore
+    resolve_named_contact: Callable[[str, str, Any], Awaitable[str]] | None = None
 
 
 # Each client has a bounded broadcast queue drained by one writer task. Overflow
@@ -5923,7 +5924,7 @@ class Server:
                 and auth.get("stream_id") == config.direct_primary_stream_id
                 and auth.get("session_generation") == config.direct_primary_generation):
             raise VerbError("contact_proof_forbidden", "current front desk required")
-        if set(msg) - {"type", "request_id", "dispatch_id", "input_id", "_auth_context"}:
+        if set(msg) - {"type", "request_id", "dispatch_id", "input_id", "resolve_name", "_auth_context"}:
             raise VerbError("bad_request", "unexpected proof fields")
         dispatch, input_id = msg.get("dispatch_id"), msg.get("input_id")
         if not (isinstance(dispatch, str) and re.fullmatch(r"assistant-direct-[0-9a-f]{32}", dispatch)
@@ -5955,7 +5956,13 @@ class Server:
             raise VerbError("contact_proof_not_found", "operator dispatch not found") from None
         if not hmac.compare_digest(str(row.get("payload_digest") or ""), hashlib.sha256(canonical.encode()).hexdigest()):
             raise VerbError("contact_proof_not_found", "operator dispatch not found")
-        return {"type": "contact.dispatch.proof.ok", "dispatch_id": dispatch, "input_id": input_id,
+        directory = {}
+        if "resolve_name" in msg:
+            if self.hooks.resolve_named_contact is None:
+                raise VerbError("directory_unavailable", "SMS recipient directory unavailable") from None
+            directory["recipient_binding"] = await self.hooks.resolve_named_contact(
+                dispatch, row["body"], msg["resolve_name"])
+        return {"type": "contact.dispatch.proof.ok", **directory, "dispatch_id": dispatch, "input_id": input_id,
                 "operator": True, "text_sha256": hashlib.sha256(row["body"].encode("utf-8")).hexdigest(),
                 "created_at": row.get("created_at")}
 
