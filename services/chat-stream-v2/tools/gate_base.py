@@ -59,6 +59,12 @@ def _oid(value: str) -> str:
     return value
 
 
+def _merge_base(repo: Path, deadline: float, candidate: str, tip: str) -> str:
+    if _git(repo, deadline, "rev-parse", "--is-shallow-repository") != "false":
+        raise ValueError("cannot verify complete ancestry in a shallow repository")
+    return _oid(_git(repo, deadline, "merge-base", "--all", candidate, tip))
+
+
 def fetch_pin(repo: Path, candidate: str, timeout: float) -> BasePin:
     """Fetch into a run-specific ref so concurrent fetches cannot replace the target."""
     deadline = time.monotonic() + timeout
@@ -73,7 +79,7 @@ def fetch_pin(repo: Path, candidate: str, timeout: float) -> BasePin:
              "--no-recurse-submodules", "--refmap=", AUTHORITY, f"{TARGET_REF}:{fetched_ref}")
         tip = _oid(_git(repo, deadline, "rev-parse", "--verify", f"{fetched_ref}^{{commit}}"))
         record["target_tip"] = tip
-        record["merge_base"] = _oid(_git(repo, deadline, "merge-base", "--all", candidate, tip))
+        record["merge_base"] = _merge_base(repo, deadline, candidate, tip)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         detail = "authoritative fetch or merge-base lookup timed out" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
         raise BaseError("gate_base_unavailable", detail, record) from exc
@@ -82,35 +88,42 @@ def fetch_pin(repo: Path, candidate: str, timeout: float) -> BasePin:
 
 
 def resolve(repo: Path, candidate: str, pin_file: Path | None, window: str, timeout: float) -> BasePin:
+    if not re.fullmatch(r"hold-[0-9a-f]{32}", window):
+        return fetch_pin(repo, candidate, timeout)
+
     record = _provenance(candidate)
     if pin_file is None:
-        if re.fullmatch(r"hold-[0-9a-f]{32}", window):
-            raise BaseError("gate_base_mismatch", "queued gate requires a base pin created before booking", record)
-        return fetch_pin(repo, candidate, timeout)
+        raise BaseError("gate_base_mismatch", "queued gate requires a base pin created before booking", record)
 
     deadline = time.monotonic() + timeout
     try:
         pin = json.loads(pin_file.read_text(encoding="utf-8"))
-        if not isinstance(pin, dict) or pin.get("remote") != AUTHORITY or pin.get("target_ref") != TARGET_REF:
-            raise ValueError("base pin does not name the authoritative target")
-        fetched_ref = pin["fetched_ref"]
+        if not isinstance(pin, dict):
+            raise ValueError("base pin must be a JSON object")
+        fetched_ref = pin.get("fetched_ref")
         if not isinstance(fetched_ref, str) or not PIN_REF.fullmatch(fetched_ref):
             raise ValueError("invalid gate target ref")
-        pinned_at = datetime.fromisoformat(pin["pinned_at"])
-        if pinned_at.utcoffset() is None:
-            raise ValueError("missing timezone on base pin")
-        record.update(fetched_ref=fetched_ref, pinned_at=pinned_at.isoformat())
+        record["fetched_ref"] = fetched_ref
         tip = _oid(_git(repo, deadline, "rev-parse", "--verify", f"{fetched_ref}^{{commit}}"))
         record["target_tip"] = tip
-        base = _oid(_git(repo, deadline, "merge-base", "--all", candidate, tip))
+        base = _merge_base(repo, deadline, candidate, tip)
         record["merge_base"] = base
+        if pin.get("remote") != AUTHORITY or pin.get("target_ref") != TARGET_REF:
+            raise ValueError("base pin does not name the authoritative target")
         if pin.get("candidate_sha") != candidate:
             raise ValueError("base pin candidate does not match the checked-out HEAD")
         if pin.get("target_tip") != tip:
             raise ValueError("base pin target tip does not match the fetched ref")
         if pin.get("merge_base") != base:
             raise ValueError("base pin merge base does not match the candidate and target tip")
-    except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as exc:
+        timestamp = pin.get("pinned_at")
+        if not isinstance(timestamp, str):
+            raise ValueError("missing base pin timestamp")
+        pinned_at = datetime.fromisoformat(timestamp)
+        if pinned_at.utcoffset() is None:
+            raise ValueError("missing timezone on base pin")
+        record["pinned_at"] = pinned_at.isoformat()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         detail = "local base pin verification timed out" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
         raise BaseError("gate_base_mismatch", detail, record) from exc
     record["verified"] = True

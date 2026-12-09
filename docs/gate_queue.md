@@ -22,9 +22,9 @@ while the request waited. Coverage, the daemon contract and changed-test
 selection use that merge base. The gate receipt stores the pin under `base_pin`.
 An absent or mismatched queued pin fails as `gate_base_mismatch`. The refusal
 includes the provenance fields, using null for any target or base that could
-not be resolved. Outside the
-queue, a base-dependent gate without a supplied pin fetches and verifies main
-before running those checks. A failed fetch or unresolved base fails as
+not be resolved. Outside the queue, a base-dependent gate always fetches and
+verifies main, even when given a pin file. Base checks require a full Git
+history. A failed fetch or unresolved base in standalone execution fails as
 `gate_base_unavailable`. If preparation fails before booking, the pin output
 records that failure and the available provenance.
 

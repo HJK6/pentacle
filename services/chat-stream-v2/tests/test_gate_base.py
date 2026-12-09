@@ -180,7 +180,8 @@ def test_real_comparator_detects_blocking_test_removed_since_stale_origin(
     assert seen[0] == ("contract", main_with_test)
 
 
-def test_queued_gate_keeps_prebook_pin_when_main_advances(tmp_path, history, observe_gate, monkeypatch):
+@pytest.mark.parametrize("queued", [True, False], ids=["queued", "unleased"])
+def test_gate_pin_when_main_advances(tmp_path, history, observe_gate, monkeypatch, queued):
     pin = gate_base.fetch_pin(history.repo, history.candidate, 10)
     pin_path = tmp_path / "prebook.json"
     pin_path.write_text(json.dumps(pin))
@@ -199,24 +200,76 @@ def test_queued_gate_keeps_prebook_pin_when_main_advances(tmp_path, history, obs
         calls.append(args)
         return real_git(repo, deadline, *args)
 
-    monkeypatch.setattr(gate_base, "_git", require_local_verification)
-    code, receipt, seen = observe_gate("--base-pin", str(pin_path), "--changed-tests", queued=True)
+    if queued:
+        monkeypatch.setattr(gate_base, "_git", require_local_verification)
+    code, receipt, seen = observe_gate("--base-pin", str(pin_path), "--changed-tests", queued=queued)
     assert code == 0 and receipt["passed"]
-    assert receipt["base_pin"] == pin and receipt["window"].startswith("hold-")
-    assert calls == [
-        ("rev-parse", "--verify", f"{pin['fetched_ref']}^{{commit}}"),
-        ("merge-base", "--all", history.candidate, history.target),
-    ]
+    if queued:
+        assert receipt["base_pin"] == pin and receipt["window"].startswith("hold-")
+        assert calls == [
+            ("rev-parse", "--verify", f"{pin['fetched_ref']}^{{commit}}"),
+            ("rev-parse", "--is-shallow-repository"),
+            ("merge-base", "--all", history.candidate, history.target),
+        ]
+    else:
+        assert receipt["base_pin"]["fetched_ref"] != pin["fetched_ref"]
+        history.target, history.common = head, history.parent
     assert_verified(receipt, seen, history)
 
 
-@pytest.mark.parametrize("fault", ["missing", "malformed", "authority", "sha", "tip", "base", "ref"])
+@pytest.mark.parametrize("queued", [False, True], ids=["unleased", "queued"])
+def test_shallow_history_cannot_verify_an_apparently_unique_older_base(
+        tmp_path, history, observe_gate, monkeypatch, queued):
+    repo = history.repo
+    old = history.stale
+    tree = git(repo, "rev-parse", f"{old}^{{tree}}")
+
+    def commit(message, *parents):
+        parent_args = [arg for parent in parents for arg in ("-p", parent)]
+        return git(repo, "commit-tree", tree, *parent_args, "-m", message)
+
+    common = commit("True common ancestor", old)
+    target = commit("Authoritative target", common)
+    side = commit("Independent old branch", old)
+    parent = commit("Edge cut by depth limit", common)
+    recent = commit("Newer branch", parent)
+    candidate = commit("Candidate combining independent histories", side, recent)
+    git(repo, "push", "-q", str(history.authority), f"+{target}:refs/heads/main")
+    git(repo, "update-ref", "refs/heads/shallow-tip", candidate)
+
+    full = gate_base.fetch_pin(repo, candidate, 10)
+    assert full["target_tip"] == target and full["merge_base"] == common
+    shallow = tmp_path / "shallow"
+    git(repo, "clone", "-q", "--depth=3", "--single-branch", "--branch", "shallow-tip", repo.as_uri(), str(shallow))
+    git(shallow, "fetch", "-q", str(history.authority), "refs/heads/main")
+    assert git(shallow, "merge-base", "--all", candidate, target) == old
+    monkeypatch.setattr(run_gate, "REPO_ROOT", shallow)
+    options = []
+    if queued:
+        git(shallow, "update-ref", full["fetched_ref"], target)
+        path = tmp_path / "prebook.json"
+        path.write_text(json.dumps(full))
+        options = ["--base-pin", str(path)]
+
+    code, receipt, seen = observe_gate(*options, "--changed-tests", queued=queued)
+    assert code == 1 and not seen and not receipt["passed"]
+    failure = receipt["tiers"][0]
+    assert [item["tier"] for item in receipt["tiers"]] == ["setup"]
+    assert failure["reason"] == ("gate_base_mismatch" if queued else "gate_base_unavailable")
+    assert "shallow" in failure["error"]
+    assert receipt["base_pin"]["candidate_sha"] == candidate
+    assert receipt["base_pin"]["target_tip"] == target and receipt["base_pin"]["merge_base"] is None
+
+
+@pytest.mark.parametrize("fault", ["missing", "malformed", "authority", "sha", "tip", "base", "ref", "timestamp"])
 def test_queued_gate_refuses_mismatched_pin_before_any_checks(tmp_path, history, observe_gate, fault):
     options = []
     if fault != "missing":
         pin = gate_base.fetch_pin(history.repo, history.candidate, 10)
         if fault == "ref":
             git(history.repo, "update-ref", pin["fetched_ref"], history.stale)
+        elif fault == "timestamp":
+            pin.pop("pinned_at")
         else:
             replacements = {
                 "authority": {"remote": "origin"},
@@ -235,7 +288,7 @@ def test_queued_gate_refuses_mismatched_pin_before_any_checks(tmp_path, history,
     pin = receipt["base_pin"]
     assert pin["verified"] is False and pin["candidate_sha"] == history.candidate
     assert pin["remote"] == str(history.authority) and pin["target_ref"] == "refs/heads/main"
-    if fault in {"sha", "tip", "base"}:
+    if fault in {"authority", "sha", "tip", "base", "timestamp"}:
         assert (pin["target_tip"], pin["merge_base"]) == (history.target, history.common)
     elif fault == "ref":
         assert (pin["target_tip"], pin["merge_base"]) == (history.stale, history.stale)
