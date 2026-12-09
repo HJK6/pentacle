@@ -1605,6 +1605,18 @@
     "not_applicable": null
   },
   {
+    "command": "work defer",
+    "argv": [
+      "work",
+      "defer",
+      "spec_fixture__defer",
+      "--clear"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_defer",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "screen acquire",
     "argv": [
       "screen",

@@ -585,10 +585,12 @@ def assemble_server(**kwargs) -> Server:
     from seat_token_telemetry import SeatTokenTelemetry
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
     from watch_wake import WatchWake
+    from work_item_tracking import deferral_handlers
     server = Server(**kwargs)
     server.token_telemetry = server.token_telemetry or SeatTokenTelemetry()
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)
+        server.handlers.update(deferral_handlers(server.store))
     server.host_transfer = HostTransfer(server)
     if server.sessions is not None:
         server.sessions.actor_effect_lock = server.host_transfer.actor_lock

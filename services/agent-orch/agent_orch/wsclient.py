@@ -1775,14 +1775,14 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
                     "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",
                     # Work-lanes v1 read verbs (`agent-orch work-lane list|show|adopt --preview`);
                     # the mutators stay `assistant.operation` with `operation: work_lane.*`.
-                    "work.unattended", "work.owed", "work_projects.list", "work_projects.show", "work_lanes.list", "work_lanes.show", "work_lanes.adopt_preview",
+                    "work.unattended", "work.owed", "work.defer", "work_projects.list", "work_projects.show", "work_lanes.list", "work_lanes.show", "work_lanes.adopt_preview",
                     "work_lanes.lane_id"}:
         raise ValueError("assistant_verb_invalid")
     payload = defer_stream_token(payload, enabled=verb == "assistant.transfer" and bool(from_stream_id),
                                  keep=False, from_stream_id=from_stream_id, identity_with_token=True)
     prefix = verb
     payload.setdefault("request_id", f"assistant-{uuid.uuid4()}")
-    if ledger_or_heartbeat:
+    if ledger_or_heartbeat or verb == "work.defer":
         identity = resolve_outbound_identity(from_stream_id)
         if identity.kind == "operator" and resolve_operator_token(config).form == "envelope":
             return await _operator_envelope_rpc(config, payload, caller=None, prefix=prefix, timeout=timeout)
