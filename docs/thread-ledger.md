@@ -181,6 +181,10 @@ that matches the retained witness. Notice attribution requires an exact retained
 routing key or notice proof. The audit counts other inputs as unattributed by
 candidate notice kind, or as `unknown` if no kind survives. Tell receipt counts
 include the sender kind and its authenticated service identity when recorded.
+Generation-fenced queue inputs retain the queue notice ID before the first
+possible paste. Earlier unstamped inputs during the Slice 1 rollout have a
+separate count by notice kind, bounded by the filing and receipt-stamp rollout
+times. They receive no notice coverage credit.
 Operator tells and untyped
 service tells have named source gaps. Ambiguous legacy suppression appears
 as an evidence gap. The audit counts native startup, direct and staged spawn
