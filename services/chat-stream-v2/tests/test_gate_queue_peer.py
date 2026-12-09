@@ -62,7 +62,7 @@ class FakePeers:
             "lock": {"exists": self.lock_owner is not None, "owner": self.lock_owner},
         }
 
-    async def cleanup(self, host, hold_id, targets):
+    async def cleanup(self, host, hold_id, targets, *, release_lock=True):
         """Verify each target's identity, kill its group, then drop the lock this hold owns."""
         assert host == PEER
         self.cleanups.append(hold_id)
@@ -82,7 +82,7 @@ class FakePeers:
         lock = "absent"
         if self.lock_owner is not None:
             lock = "kept"
-            if self.lock_owner == hold_id and "identity_mismatch" not in results.values():
+            if release_lock and self.lock_owner == hold_id and "identity_mismatch" not in results.values():
                 self.lock_owner, lock = None, "removed"
         return {"results": results, "lock": lock}
 
@@ -143,10 +143,17 @@ class Harness:
         return await self.ask(pid, run_host=PEER, profile=PROFILE, **fields)
 
     async def poll(self, request):
-        return await self.call("poll", request, LOCAL)
+        reply = await self.call("poll", request, LOCAL)
+        await self.drain()
+        return reply
 
     async def release(self, request, code=0):
         assert (await self.call("release", {**request, "exit_code": code}, LOCAL))["released"]
+        await self.drain()
+
+    async def drain(self):
+        if hasattr(self.queue, "drain"):
+            await self.queue.drain()
 
     async def sql(self, query, args=()):
         return await self.store.submit(lambda conn: [dict(row) for row in conn.execute(query, args)])
@@ -251,7 +258,8 @@ def test_peer_grant_records_the_observation_and_ignores_local_load_and_processes
         sample = (await h.call("status", {"id": request["id"]}))["request"]["load_sample"]
         assert (sample["host"], sample["boot_id"], sample["cpu_load_1m"], sample["logical_cores"]) == (
             "PeerBox", "boot-1", 2.0, 16)
-        assert "processes" not in sample and sample["observed_at"] == h.at(h.now)
+        assert "processes" not in sample
+        assert datetime.fromisoformat(sample["observed_at"].replace("Z", "+00:00")).timestamp() == h.now
     run(tmp_path, scenario)
 
 

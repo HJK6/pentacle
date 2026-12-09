@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import websockets
@@ -196,6 +197,7 @@ def test_control_host_and_id_fields(monkeypatch, argv, fields):
 
     monkeypatch.setattr(gate_cli, "coordination_once", capture)
     monkeypatch.setattr(gate_cli, "env_stream_id", lambda: None)
+    monkeypatch.setattr(gate_cli, "resolve_outbound_identity", lambda actor: SimpleNamespace(kind="service"))
     args = cli.build_parser().parse_args(argv)
     asyncio.run(gate_cli._control(object(), args))
     payload = {k: v for k, v in sent[0].items() if k not in {"type", "request_id"}}

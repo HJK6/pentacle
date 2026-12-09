@@ -1075,6 +1075,7 @@ class Server:
         # types are v1's vocabulary verbatim.
         self.lock_free_reads: set[str] = set()
         from gate_queue import GateQueue, VERBS as GATE_VERBS
+        # main attaches the peer route; chat core never imports it.
         self.gate_queue = GateQueue(store, local_host, host_sample=self.host_stats_snapshot)
         self.handlers: dict[str, Handler] = {
             "ping": self._on_ping,

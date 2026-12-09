@@ -19,7 +19,7 @@ sys.path.insert(0, str(SERVICE))
 import machines
 
 
-def closed_env(scratch, venv, tier="contract", tool_bin=None):
+def closed_env(scratch, venv, tier="contract", tool_bin=None, window="gate-peer"):
     sys.path.insert(0, str(scratch / "repo" / "scripts"))
     import gate_env
 
@@ -34,8 +34,8 @@ def closed_env(scratch, venv, tier="contract", tool_bin=None):
         checkout=scratch / "repo", toolchain=tools,
         venv=venv, home=scratch / "home", tmp=scratch / "tmp", locale_name=locale,
         evidence=scratch / "evidence", attempt_id="peer", pass_env={}, ambient={},
-        # The peer serves no live daemon; the window still records that this run was deliberate.
-        extra={"TMUX_TMPDIR": str(scratch / "tmp"), "PENTACLE_GATE_WINDOW": "gate-peer"},
+        # The peer serves no live daemon; the window records the queue lease, or that a direct run was deliberate.
+        extra={"TMUX_TMPDIR": str(scratch / "tmp"), "PENTACLE_GATE_WINDOW": window},
     )
     if tool_bin:
         env["PATH"] = str(tool_bin) + os.pathsep + env["PATH"]
@@ -102,7 +102,9 @@ try:
                        "--", *cmd, "-m", ""]
                 limit += 60  # Let the bounded runner finish socket cleanup before the outer timeout.
         result = subprocess.run(cmd, cwd=repo / "services/chat-stream-v2" if tier == "file" else repo,
-                                env=closed_env(scratch, Path(venv), tier, tool_bin), capture_output=True,
+                                env=closed_env(scratch, Path(venv), tier, tool_bin,
+                                               run_id if run_id.startswith("hold-") else "gate-peer"),
+                                capture_output=True,
                                 timeout=limit if tier == "file" else None, umask=0o022)  # same as run_gate.py
         (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
@@ -152,12 +154,19 @@ def main(argv=None):
         commits = [line.split()[0] for line in heads.stdout.splitlines()]
         if verify.returncode or heads.returncode or args.commit not in commits:
             raise ValueError("bundle does not contain commit")
+        # Under a peer lease the hold id names the remote run, its lock and its window, which is
+        # how the issuing queue binds and cleans up this execution.
+        leased = os.environ.get("PENTACLE_GATE_HOST")
+        if leased is not None and leased != args.peer:
+            raise ValueError(f"gate host {leased} does not match --peer {args.peer}")
+        window = os.environ.get("PENTACLE_GATE_WINDOW", "")
+        run_id = window if leased and window.startswith("hold-") else os.urandom(16).hex()
         peer = next(m for m in machines.load_machines() if m.name == args.peer and m.ssh_target)
         origin = subprocess.check_output(["git", "-C", str(ROOT), "remote", "get-url", "origin"], text=True).strip()
         code = "import os, shutil, sys\nfrom pathlib import Path\n" + inspect.getsource(closed_env) + "\n" + REMOTE
         floor = json.loads((ROOT / "scripts/gate-env.json").read_text())["min_free_mb"]
         command = shlex.join(["python3", "-c", code, args.venv, origin, args.commit, args.tier,
-                              str(args.workers), os.urandom(16).hex(), str(floor), args.path or "", args.tool_bin or ""])
+                              str(args.workers), run_id, str(floor), args.path or "", args.tool_bin or ""])
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
                                 input=Path(args.bundle).read_bytes(), capture_output=True,
                                 timeout={"contract": 600, "unit": 18600, "file": 15600 if args.path == "services/chat-stream-v2/tests/soak" else 2700, "merge": 11400}[args.tier])
