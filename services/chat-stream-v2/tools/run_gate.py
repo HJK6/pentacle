@@ -465,7 +465,7 @@ def _run_usage_manifest(manifest: Path, evidence: Path, deployment_contract: Pat
         )
 
 
-def _write_evidence(gate: str, evidence: Path, output: Path | None, sha: str | None, before: str | None, after_sha: str | None, after: str | None, tiers: list[dict[str, Any]], *, finished: bool = True, deadline: dict[str, Any] | None = None, blocking_frozen: bool = False, base_pin: dict[str, str] | None = None) -> Path:
+def _write_evidence(gate: str, evidence: Path, output: Path | None, sha: str | None, before: str | None, after_sha: str | None, after: str | None, tiers: list[dict[str, Any]], *, finished: bool = True, deadline: dict[str, Any] | None = None, blocking_frozen: bool = False, base_pin: dict[str, Any] | None = None) -> Path:
     passed = finished and bool(tiers) and all(bool(item["passed"]) for item in tiers)
     data = {"schema": "pentacle.v2.gate-evidence.v1", "gate": gate, "sha": sha, "source": {"sha_before": sha, "sha_after": after_sha, "clean_before": None if before is None else not before, "clean_after": None if after is None else not after, "status_before": before, "status_after": after}, "generated_at": datetime.now(timezone.utc).isoformat(), "repo_root": str(REPO_ROOT), "service_dir": str(SERVICE_DIR), "tiers": tiers, "finished": finished, "deadline": deadline, "passed": passed, "blocking_frozen": blocking_frozen, "window": os.environ.get(WINDOW_ENV) or None}
     if base_pin is not None:
@@ -627,6 +627,7 @@ def main() -> int:
                     _write_evidence(args.gate, evidence, args.evidence_out, sha, before, None, None, [],
                                     finished=False, deadline=deadline, base_pin=base_pin)
                 except BaseError as exc:
+                    base_pin = exc.evidence
                     results.append(_result("setup", code=2, passed=False, reason=exc.reason, error=str(exc)))
             if not results:
                 if args.gate == "merge":

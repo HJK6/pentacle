@@ -20,10 +20,13 @@ records the fetched `HJK6/pentacle` main tip and its merge base with the candida
 At runner entry the gate verifies both locally, even if canonical main advanced
 while the request waited. Coverage, the daemon contract and changed-test
 selection use that merge base. The gate receipt stores the pin under `base_pin`.
-An absent or mismatched queued pin fails as `gate_base_mismatch`. Outside the
+An absent or mismatched queued pin fails as `gate_base_mismatch`. The refusal
+includes the provenance fields, using null for any target or base that could
+not be resolved. Outside the
 queue, a base-dependent gate without a supplied pin fetches and verifies main
 before running those checks. A failed fetch or unresolved base fails as
-`gate_base_unavailable`.
+`gate_base_unavailable`. If preparation fails before booking, the pin output
+records that failure and the available provenance.
 
 The command starts with `PENTACLE_GATE_WINDOW` set to the lease's hold ID.
 `run_gate.py` records that ID in its evidence. The `gate_env.py` wrapper carries
