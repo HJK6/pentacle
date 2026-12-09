@@ -814,6 +814,67 @@ def test_held_audit_counts_original_sources_once(tmp_path, monkeypatch, carrier_
     _run(tmp_path, body, front_desk=True, digest=True)
 
 
+@pytest.mark.parametrize("mismatch", [None, "reply.front_desk_hold_id", "reply.tell_id",
+                                      "delivery.front_desk_delivery.generation"])
+def test_held_inline_notice_audit_requires_exact_admission(tmp_path, monkeypatch, mismatch):
+    import time
+
+    import thread_tags as tags
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_S", "3600")
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        digest = h.composite.front_desk_digest
+        tell_id = "context-nudge:" + "a" * 64
+
+        async def pane_echo(name, text, *, on_enter=None):
+            if on_enter:
+                on_enter(time.monotonic())
+            h.tmux.inputs.append((name, text))
+            await h.store.append_session_event(SEAT_A, {
+                "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": "held-inline-wake"},
+            }, identity="held-inline-wake", limit=100)
+
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+        monkeypatch.setattr(h.tmux, "paste", pane_echo)
+        held = await h.comms.tell({
+            "tell_id": tell_id, "stream_id": SEAT_A, "message": f"context_advisory: {SEAT_A} crossed threshold",
+            "_notice_source": {"detail": "context_advisory", "subject_stream": SEAT_A,
+                               "subject_generation": h.gen[SEAT_A]},
+        })
+        assert held["front_desk_hold_id"] and held["delivery_status"] == "persisted" and not h.tmux.inputs
+        await filing.tick()
+        source = await h.store.read_feature(lambda conn: conn.execute(
+            "SELECT detail,source_missing FROM v2_thread_entries WHERE subject_kind='notice' "
+            "AND subject_stream='' AND subject_id=?", (f"context_advisory:{tell_id}",)).fetchone())
+        assert tuple(source) == ("context_advisory", 0)
+        await digest.tick()
+        assert (await h.tell(tell_id="wake-trigger", text="GATE Wake now"))["submission_confirmed"]
+        await digest.tick()
+        assert h.inputs_at(SEAT_A) == 1
+
+        if mismatch:
+            def contradict_admission(conn):
+                with conn:
+                    conn.execute("UPDATE v2_tell_deliveries SET reply=json_set(reply,?,'different') WHERE tell_id=?",
+                                 (f"$.{mismatch}", tell_id))
+            await h.store.submit(contradict_admission)
+
+        audit = await ledger.request("audit", {}, OPERATOR)
+        group, = audit["notice_coverage"]["groups"]
+        assert group["carrier_path"] == "genuine_wake" and group["total"] == 1
+        if mismatch:
+            assert (group["path"], group["filed"]) == ("front_desk_held", 0)
+            assert group["reasons"] == {"held_source_unattributed": 1}
+        else:
+            assert (group["path"], group["filed"], group["sender_kind"]) == ("context_advisory", 1, None)
+
+    _run(tmp_path, body, front_desk=True, digest=True)
+
+
 def test_input_audit_reports_bound_lead_and_authenticated_tell_gaps(tmp_path):
     async def body(h):
         ledger, filing = await setup_filing(h)
