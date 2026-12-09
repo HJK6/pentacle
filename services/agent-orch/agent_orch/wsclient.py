@@ -2697,7 +2697,7 @@ async def _await_starting_spawn_within(
 
     def inventory_wake(message: dict[str, Any]) -> bool:
         nonlocal seat_in_inventory
-        if not watch_folder_trust or message.get("type") != "sessions":
+        if not watch_folder_trust or message.get("type") != "session.inventory":
             return terminal_inventory(message)
         session = inventory_session(message)
         disappeared = seat_in_inventory and session is None

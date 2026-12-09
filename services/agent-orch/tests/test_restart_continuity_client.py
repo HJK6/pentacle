@@ -193,7 +193,7 @@ def test_admitted_claude_spawn_returns_durable_folder_trust_failure(monkeypatch,
                 await asyncio.Event().wait()
             self.received = True
             rows = [{**seat, "state": "failed", "reason": reason}] if inventory_edge == "failed_open" else []
-            return json.dumps({"type": "sessions", "sessions": rows})
+            return json.dumps({"type": "session.inventory", "sessions": rows})
 
     async def connect_ready(*_args, **_kwargs):
         rows = [] if inventory_edge == "already_evicted" else [seat]
