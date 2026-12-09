@@ -268,7 +268,7 @@ def file_messages(conn, messages, *, snapshot=None):
     return filed
 
 
-def audit(conn, since):
+def audit(conn, since, *, on_send=None):
     start = activation(conn)
     result = {"activation": start.time if start else None, "total": 0, "placed": 0, "by_reason": {},
               "unfiled": 0, "examples": {}, "tell_coverage": "retained_only", "send_coverage": "retained"}
@@ -294,8 +294,11 @@ def audit(conn, since):
             AND submission_confirmed=1""", (start.receipt_position, tags.timestamp(after)[:19])).fetchall()
         for row in rows:
             message = send_message(conn, row, start)
-            if message and tags.instant(message.entry.happened_at) >= after and message.entry.subject not in entries:
-                missing.add(message.entry.subject)
+            if message and tags.instant(message.entry.happened_at) >= after:
+                if on_send is not None:
+                    on_send(message.entry)
+                if message.entry.subject not in entries:
+                    missing.add(message.entry.subject)
     except RetentionError:
         result["send_coverage"] = "unavailable"
     examples = defaultdict(list)

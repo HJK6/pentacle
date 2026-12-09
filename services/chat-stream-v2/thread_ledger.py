@@ -20,6 +20,7 @@ from _shared.specs_service import _resolve_specs_memory_root
 import thread_peer_ingress as peer
 import thread_subscription
 import thread_source_events as source_events
+import thread_source_audit
 import thread_tags as tags
 
 ACTIONS = frozenset({"tag.add", "tag.remove", "tags", "timeline", "audit", "brief",
@@ -301,15 +302,32 @@ def _report_audit_lines(reports):
 
 
 
-def _notice_audit_lines(notices):
-    lines = ["retained notice source coverage"]
-    for group in sorted(notices["groups"], key=lambda item: (item["recipient_stream_id"], item["path"])):
+def _source_coverage_lines(heading, groups):
+    lines = [heading]
+    for group in sorted(groups, key=lambda item: (item["recipient_stream_id"], item["path"])):
         total = group["total"]
-        lines.append(f"  {group['recipient_stream_id']} {group['path']} "
+        labels = [group["recipient_stream_id"], group["cohort"], group["path"]]
+        labels.extend(group[key] for key in ("carrier_path", "sender_kind", "service_id") if group[key])
+        lines.append(f"  {' '.join(labels)} "
                      f"filed {group['filed']}/{total} ({group['filed'] / total:.1%}), "
                      f"placed {group['placed']}/{total} ({group['placed'] / total:.1%})")
         lines.extend(f"    reason {reason} {count}" for reason, count in sorted(group["reasons"].items()))
-    lines.extend(f"  retained native gap {kind} {count}" for kind, count in sorted(notices["native_gaps"].items()))
+        lines.extend(f"    placement {basis} {count}" for basis, count in sorted(group["placement_bases"].items()))
+    return lines
+
+
+def _notice_audit_lines(notices):
+    lines = _source_coverage_lines("retained notice source coverage", notices["groups"])
+    for group in notices["tell_origins"]:
+        sender = group["sender_kind"] or "null"
+        service = f" {group['service_id']}" if group["service_id"] else ""
+        lines.append(f"  tell origins {group['recipient_stream_id']} {group['cohort']} "
+                     f"{group['path']} {sender}{service} {group['total']}")
+    lines.append(f"  unattributed tell receipts {notices['tell_receipt_unattributed']}")
+    for kind, count in sorted(notices["native_gaps"].items()):
+        witness = notices["native_witnesses"][kind]
+        unavailable = f", unavailable {witness['unavailable']}" if "unavailable" in witness else ""
+        lines.append(f"  retained native gap {kind} {count} ({witness['status']}{unavailable})")
     return lines
 
 
@@ -531,14 +549,17 @@ class ThreadLedger:
             elif action == "audit":
                 since = args.get("since")
                 categories, waiting = audit_rows(conn, since)
-                placement = peer.audit(conn, since)
+                placement, notices, input_groups = thread_source_audit.audit(conn, since)
                 reports = source_events.audit_reports(conn, since)
-                notices = source_events.audit_notices(conn, since)
                 result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement,
-                              report_coverage=reports, notice_coverage=notices, memory_cursor=spec_change_cursor(conn))
+                              report_coverage=reports, notice_coverage=notices,
+                              input_source_coverage={"groups": input_groups}, delivery_entries="not_yet_filed",
+                              memory_cursor=spec_change_cursor(conn))
                 lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
                 lines.extend(_report_audit_lines(reports))
                 lines.extend(_notice_audit_lines(notices))
+                lines.extend(_source_coverage_lines("retained input source coverage", input_groups))
+                lines.append("Slice 1 delivery entries are not yet filed. Deferred to the Part C follow-on.")
             else:
                 name = args.get("name")
                 value = tags.setting(conn, name)

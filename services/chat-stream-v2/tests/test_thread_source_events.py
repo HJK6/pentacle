@@ -320,6 +320,11 @@ def test_own_lane_and_parent_are_first_filing_defaults_without_new_subscription(
         assert {entry["subject_id"]: entry["pointer"]["placement"]["basis"] for entry in entries} == {
             "tell:fallback-blocker": "parent", "tell:lead-tell": "own_lane",
         }
+        audit = await ledger.request("audit", {}, OPERATOR)
+        assert {row["recipient_stream_id"]: row["placement_bases"]
+                for row in audit["input_source_coverage"]["groups"]} == {
+            SEAT_A: {"own_lane": 1}, SEAT_B: {"parent": 1},
+        }
         assert not await h.store.list_outbound_notice_ids(limit=10, force=True)
 
     _run(tmp_path, body, front_desk=True)
@@ -365,5 +370,301 @@ def test_source_only_audit_reconciles_retained_notices(tmp_path, monkeypatch):
         assert groups["fixture_unclassified"]["filed"] == 0
         assert groups["fixture_unclassified"]["reasons"] == {"notice_source_unclassified": 1}
         assert coverage["native_gaps"] == {"startup_prompt": 0, "heartbeat_paste": 0}
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_timed_wakes_file_both_producer_occurrences(tmp_path, monkeypatch):
+    import time
+
+    import thread_tags as tags
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+
+        async def pane_echo(name, text, *, on_enter=None):
+            if on_enter:
+                on_enter(time.monotonic())
+            h.tmux.inputs.append((name, text))
+            identity = f"wake-proof-{len(h.tmux.inputs)}"
+            await h.store.append_session_event(SEAT_A, {
+                "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": identity},
+            }, identity=identity, limit=100)
+
+        for urgent in (False, True):
+            await h.store.register_watch_wake("wake", SEAT_A, h.gen[SEAT_A], {
+                "request_id": f"wake-{urgent}", "due_at": 110 + urgent, "note": "Resume", "urgent": urgent,
+            }, now=100)
+        assert await h.store.evaluate_watch_wake({}, now=111) == 2
+        assert await h.store.evaluate_watch_wake({}, now=113) == 0
+        rows = await h.store.submit(lambda conn: dict(conn.execute(
+            "SELECT kind,notice_id FROM v2_outbound_notices WHERE kind IN ('wake','wake_urgent')")))
+        assert set(rows) == {"wake", "wake_urgent"}
+        with monkeypatch.context() as patch:
+            patch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+            patch.setattr(h.tmux, "paste", pane_echo)
+            for identity in rows.values():
+                assert await queue.deliver_now(identity)
+        assert h.inputs_at(SEAT_A) == 2
+        await filing.tick()
+        audit = await ledger.request("audit", {}, OPERATOR)
+        groups = {group["path"]: group for group in audit["notice_coverage"]["groups"]}
+        assert groups["wake"]["filed"] == 1
+        assert groups["wake_urgent"]["filed"] == 1
+        for identity in rows.values():
+            result = await ledger.request("tags", {"subject": f"notice:{identity}"}, OPERATOR)
+            assert result["subject"] == ["notice", "", identity]
+        assert (await ledger.request("rebuild", {}, OPERATOR))["counts"]["notice"] == 2
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_tracking_rebuild_uses_retained_desk_copy(tmp_path):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        for identity, target, metadata in (
+            ("track-primary", SEAT_B, {"spec_id": MEMBER}),
+            ("track-copy", SEAT_A, {"spec_id": MEMBER, "lead_notice_id": "track-primary"}),
+        ):
+            assert (await queue.enqueue(kind="work_item_tracking", dedupe_key=identity, tell_id=identity,
+                                        recipient_stream_id=target, body="Tracking reminder",
+                                        metadata=metadata))["created"]
+        await filing.tick()
+        target = {"lane": LANE, "kind": "notice"}
+        before, = (await ledger.request("timeline", target, OPERATOR))["entries"]
+        assert before["subject_id"] == "track-primary"
+        assert before["pointer"]["notice_id"] == "track-primary"
+
+        def remove_original(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_outbound_notices WHERE notice_id='track-primary'")
+
+        await h.store.submit(remove_original)
+        result = await ledger.request("rebuild", {}, OPERATOR)
+        after, = (await ledger.request("timeline", target, OPERATOR))["entries"]
+        assert not result["missing"]
+        assert (after["subject_id"], after["pointer"]["notice_id"]) == ("track-primary", "track-copy")
+        assert after["pointer"]["placement"] == before["pointer"]["placement"]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+@pytest.mark.parametrize("same_generation", [True, False])
+def test_reconciler_uses_the_notice_links_to_child_and_episode(tmp_path, same_generation):
+    import json
+    import time
+
+    from store_watch_wake import lifecycle_watch_conn
+
+    async def body(h):
+        _, filing = await setup_filing(h)
+        await h.store.submit(lambda conn: conn.execute(
+            "UPDATE sessions SET parent_stream_id=? WHERE host || ':' || session_name=?", (SEAT_A, SENDER)))
+        await h.store.register_watch_wake("watch", SEAT_A, h.gen[SEAT_A], {
+            "request_id": "watch-end", "child_stream_id": SENDER, "triggers": ["end"], "repeat": True,
+        }, now=time.time())
+        await h.store.submit(lambda conn: conn.execute(
+            "UPDATE sessions SET status='closed' WHERE host || ':' || session_name=?", (SENDER,)))
+
+        def notice_fact(conn):
+            with conn:
+                lifecycle_watch_conn(conn, time.time())
+            return dict(conn.execute("""
+                SELECT n.notice_id,n.episode_id,f.child_generation FROM v2_outbound_notices n
+                JOIN v2_watch_facts f USING(notice_id) WHERE n.kind='reconciler'
+            """).fetchone())
+
+        fact = await h.store.submit(notice_fact)
+        assert fact["child_generation"] == h.gen[SENDER]
+
+        if not same_generation:
+            def replace_child_generation(conn):
+                with conn:
+                    conn.execute("UPDATE v2_session_generations SET generation='next-generation' "
+                                 "WHERE host || ':' || session_name=?", (SENDER,))
+
+            await h.store.submit(replace_child_generation)
+        await filing.tick()
+        entry = await h.store.submit(lambda conn: conn.execute(
+            "SELECT pointer_json FROM v2_thread_entries WHERE subject_kind='notice' AND subject_id=?",
+            (fact["notice_id"],)).fetchone())
+        pointer = json.loads(entry[0])
+        assert pointer["placement"]["work_item"] == (MEMBER if same_generation else None)
+        assert pointer["episode_id"] == fact["episode_id"]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_audit_preserves_partial_placement_and_missing_native_witness(tmp_path, monkeypatch):
+    import json
+    import time
+
+    from thread_source_audit import audit
+    import thread_tags as tags
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+
+        async def pane_echo(name, text, *, on_enter=None):
+            if on_enter:
+                on_enter(time.monotonic())
+            await h.store.append_session_event(SEAT_A, {
+                "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": "partial-source-proof"},
+            }, identity="partial-source-proof", limit=100)
+
+        assert (await queue.enqueue(kind="wake", dedupe_key="partial-wake", tell_id="partial-wake",
+                                    recipient_stream_id=SEAT_A, body="Wake now",
+                                    metadata={"spec_id": "spec_fixture__unobserved"}))["created"]
+        with monkeypatch.context() as patch:
+            patch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+            patch.setattr(h.tmux, "paste", pane_echo)
+            assert await queue.deliver_now("partial-wake")
+        await filing.tick()
+        _, empty, _ = await h.store.submit(lambda conn: audit(conn, None))
+        assert empty["native_gaps"] == {"startup_prompt": 0, "heartbeat_paste": 0}
+        assert empty["native_witnesses"]["heartbeat_paste"]["status"] == "unavailable"
+
+        def add_spawn_evidence(conn):
+            with conn:
+                conn.executemany("""INSERT INTO v2_spawn_outcomes
+                    (host,session_name,state,delivery_receipt,updated_at) VALUES ('fixture',?,'delivered',?,?)""",
+                    [("known", json.dumps({"transport": "native_argv"}), time.time()),
+                     ("legacy", None, time.time())])
+                tags.record_heartbeat_run(conn, {"id": "known-beat", "stream": SEAT_A,
+                    "outcome": "confirmed", "at": time.time()}, time.time(), live=True)
+
+        await h.store.submit(add_spawn_evidence)
+        result = await ledger.request("audit", {}, OPERATOR)
+        group, = result["notice_coverage"]["groups"]
+        assert group["filed"] == group["placed"] == 1
+        assert group["reasons"] == {"work_item_not_observed": 1}
+        assert group["placement_bases"] == {"producer": 1}
+        assert result["notice_coverage"]["native_gaps"] == {"startup_prompt": 1, "heartbeat_paste": 1}
+        assert result["notice_coverage"]["native_witnesses"]["startup_prompt"]["unavailable"] == 1
+        assert result["notice_coverage"]["native_witnesses"]["heartbeat_paste"]["status"] == "retained_only"
+
+    _run(tmp_path, body, front_desk=True)
+
+
+@pytest.mark.parametrize("carrier_path", ["genuine_wake", "deadline"])
+@pytest.mark.parametrize("second_verb", ["tell", "send"])
+def test_held_audit_counts_original_sources_once(tmp_path, monkeypatch, carrier_path, second_verb):
+    import time
+
+    import thread_tags as tags
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_S", "0" if carrier_path == "deadline" else "3600")
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        digest = h.composite.front_desk_digest
+        queue = OutboundNoticeQueue(h.store, h.comms)
+
+        async def pane_echo(name, text, *, on_enter=None):
+            if on_enter:
+                on_enter(time.monotonic())
+            h.tmux.inputs.append((name, text))
+            identity = f"held-proof-{len(h.tmux.inputs)}"
+            await h.store.append_session_event(SEAT_A, {
+                "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": identity},
+            }, identity=identity, limit=100)
+
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+        monkeypatch.setattr(h.tmux, "paste", pane_echo)
+        first_hold_id = (await h.tell(tell_id="held-one", text="Routine context one"))["front_desk_hold_id"]
+        if second_verb == "tell":
+            other = (await h.tell(tell_id="held-two", text="Routine context two"))["front_desk_hold_id"]
+            assert first_hold_id != other
+        else:
+            sent = await h.send(request_id="held-two")
+            assert sent["delivery"] == "persisted"
+        assert len(await h.holds()) == 2 and h.inputs_at(SEAT_A) == 0
+        await digest.tick()
+        if carrier_path == "genuine_wake":
+            assert (await h.tell(tell_id="wake-trigger", text="GATE Wake now"))["submission_confirmed"]
+            await digest.tick()
+        else:
+            carrier = await h.store.submit(lambda conn: conn.execute(
+                "SELECT notice_id FROM v2_outbound_notices WHERE kind='lane_digest'").fetchone()[0])
+            assert await queue.deliver_now(carrier)
+        assert h.inputs_at(SEAT_A) == 1
+        settled = await h.store.submit(lambda conn: conn.execute(
+            "SELECT count(*) FROM v2_outbound_notices WHERE delivered_at IS NOT NULL").fetchone()[0])
+        assert settled == 3
+        await filing.tick()
+        entries = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
+        assert {"tell:held-one", f"{second_verb}:held-two"} <= {entry["subject_id"] for entry in entries}
+        audit = await ledger.request("audit", {}, OPERATOR)
+        group, = audit["notice_coverage"]["groups"]
+        assert (group["path"], group["carrier_path"], group["total"], group["filed"]) == (
+            "front_desk_held", carrier_path, 2, 2)
+        assert audit["delivery_entries"] == "not_yet_filed"
+
+        # The carrier still proves its two members after an original admission ages out.
+        def expire_one_receipt(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id='held-one'")
+
+        await h.store.submit(expire_one_receipt)
+        after = await ledger.request("audit", {}, OPERATOR)
+        assert sum(row["total"] for row in after["notice_coverage"]["groups"]) == 2
+        assert sum(row["filed"] for row in after["notice_coverage"]["groups"]) == 1
+        assert any(row["reasons"] == {"held_source_unattributed": 1} for row in after["notice_coverage"]["groups"])
+
+        def expire_member(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_outbound_notices WHERE notice_id=?", (first_hold_id,))
+
+        await h.store.submit(expire_member)
+        assert (await ledger.request("audit", {}, OPERATOR))["notice_coverage"]["groups"] == after["notice_coverage"]["groups"]
+
+    _run(tmp_path, body, front_desk=True, digest=True)
+
+
+def test_input_audit_reports_bound_lead_and_authenticated_tell_gaps(tmp_path):
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        for seat in (SEAT_A, SEAT_B):
+            assert (await h.tell(tell_id=f"peer:{seat}", to_stream_id=seat, text="GATE Confirmed peer"))[
+                "submission_confirmed"]
+        assert (await h.send(request_id="lead-send", to_stream_id=SEAT_B, inbox=None))["submission_confirmed"]
+        auth_by_sender = {
+            "operator": {"operator_authenticated": True, "operator_principal": "operator:fixture"},
+            "service": {"service_authenticated": True, "service_actor": "daemon:fixture"},
+            "unknown": {},
+            "legacy_null": {},
+        }
+        for kind, auth in auth_by_sender.items():
+            result = await h.comms.tell({"to_stream_id": SEAT_A, "tell_id": f"gap:{kind}",
+                                        "text": "Direct input", "_auth_context": auth})
+            assert result["submission_confirmed"]
+        await filing.tick()
+
+        def keep_legacy_null(conn):
+            with conn:
+                conn.execute("""UPDATE v2_tell_deliveries SET reply=json_remove(reply,'$.delivery.sender_kind')
+                    WHERE tell_id='gap:legacy_null'""")
+
+        await h.store.submit(keep_legacy_null)
+        result = await ledger.request("audit", {}, OPERATOR)
+        groups = {(row["cohort"], row["path"], row["sender_kind"]): row
+                  for row in result["input_source_coverage"]["groups"]}
+        assert groups["front_desk", "tell", "peer"]["filed"] == 1
+        assert groups["bound_lead", "tell", "peer"]["filed"] == 1
+        assert groups["bound_lead", "send", "peer"]["filed"] == 1
+        assert groups["front_desk", "tell", "operator"]["reasons"] == {"operator_tell_source_out_of_scope": 1}
+        service = groups["front_desk", "tell", "service"]
+        assert service["service_id"] == "daemon:fixture"
+        assert service["reasons"] == {"untyped_service_tell_source_out_of_scope": 1}
+        assert groups["front_desk", "tell", None]["reasons"] == {"tell_source_unclassified": 1}
+        assert groups["front_desk", "tell", "unknown"]["reasons"] == {"tell_source_unclassified": 1}
 
     _run(tmp_path, body, front_desk=True)

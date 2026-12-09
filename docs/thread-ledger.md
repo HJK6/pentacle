@@ -139,14 +139,22 @@ that subject.
 Typed notices use their producer's durable occurrence key. A tracking
 escalation refers to the original reminder. Subscription copies, question
 answers, and ruling verdict notifications refer to their existing subjects.
-A notice that carries held inputs refers to the admitted sources and their
-carrier delivery. An independent fleet snapshot has its own notice. A place
+A held input uses its original authenticated source. The digest identifies
+the members carried on a genuine wake or at the deadline. An independent
+fleet snapshot has its own notice. A place
 comes from the producer's work item, goal or lane when available.
 
 The report census in `thread-ledger audit` compares accepted reports to filed
 report entries. Notice source coverage compares retained outbox settlements and
 typed tell receipts with filed sources and placement by recipient and path.
-It also counts retained startup and heartbeat paste gaps. For repair, use
+The input source coverage groups confirmed tells and proved peer sends by
+recipient, path, and sender kind. The audit lists authenticated service IDs
+and named gaps for operator tells and untyped service tells. A partial place
+can retain a work item or goal and still report an unresolved lane reason.
+Held notices count their proved sources once. The audit also counts retained
+startup and heartbeat paste gaps and describes the available witnesses.
+Slice 1 delivery entries are not yet filed and are deferred to Part C.
+For repair, use
 `thread-ledger rebuild`. Report entries are
 reconstructed from the report store and notice entries from the retained
 outbox or typed tell receipt. Rebuild keeps existing tag episodes. A source

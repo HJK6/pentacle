@@ -1,0 +1,278 @@
+"""Source coverage from retained notice settlements and authenticated input receipts."""
+
+from collections import Counter, defaultdict
+
+from retention import RetentionError
+from store_assistant_binding import front_desk_aliases_conn
+from store_lifecycle_authority import configured
+from store_work_lanes import qualified_lead_lane_conn
+import thread_peer_ingress as peer
+from thread_source_events import TELL_TABLE, OUTBOX_TABLE, inline_entry, object_json, outbound_subjects
+import thread_tags as tags
+
+
+class SourceCoverage:
+    def __init__(self, conn):
+        self.conn = conn
+        self.groups = {}
+        self.seen = set()
+
+    def measure(self, recipient, cohort, path, subjects, gap, *, occurrence=None,
+                sender_kind=None, service_id=None, carrier_path=None):
+        key = (recipient, cohort, path, sender_kind, service_id, carrier_path)
+        for subject in subjects or (None,):
+            identity = (recipient, path, subject or occurrence)
+            if identity in self.seen:
+                continue
+            self.seen.add(identity)
+            group = self.groups.setdefault(key, {
+                "recipient_stream_id": recipient, "cohort": cohort, "path": path, "sender_kind": sender_kind,
+                "service_id": service_id, "carrier_path": carrier_path,
+                "total": 0, "filed": 0, "placed": 0, "reasons": Counter(), "placement_bases": Counter(),
+            })
+            group["total"] += 1
+            if subject is None:
+                group["reasons"][gap] += 1
+                continue
+            row = self.conn.execute(f"SELECT pointer_json,source_missing FROM v2_thread_entries "
+                                    f"WHERE {tags.SUBJECT_MATCH}", subject).fetchone()
+            if row is None or row["source_missing"]:
+                group["reasons"]["source_unfiled"] += 1
+                continue
+            group["filed"] += 1
+            placement = object_json(object_json(row["pointer_json"]).get("placement"))
+            placed = any(placement.get(kind) for kind in ("work_item", "goal", "lane"))
+            if not placed:
+                placed = any(kind in {"goal", "lane"} for kind, _ in tags.live_tags(self.conn, subject))
+            group["placed"] += placed
+            if reason := placement.get("unknown") or (None if placed else "source_unplaced"):
+                group["reasons"][reason] += 1
+            if basis := placement.get("basis"):
+                group["placement_bases"][basis] += 1
+
+
+def _cohorts(conn):
+    desk = front_desk_aliases_conn(conn, configured(conn))
+    cache = {}
+
+    def classify(recipient, generation=None, lead_proved=False):
+        if recipient in desk:
+            return "front_desk"
+        if lead_proved:
+            return "bound_lead"
+        if generation is not None and not isinstance(generation, str):
+            return "other"
+        if (recipient, generation) not in cache:
+            seat = tags.seat_assignment(conn, recipient) if recipient else None
+            current = seat["generation"] if seat is not None else None
+            cache[recipient, generation] = (
+                "bound_lead" if current and generation in (current, None)
+                and qualified_lead_lane_conn(conn, recipient, current) else "other"
+            )
+        return cache[recipient, generation]
+
+    return classify
+
+
+def _retained_holds(conn, start, members):
+    """Use the admission fact and its original receipt, independent of the later paste."""
+    witnesses = defaultdict(set)
+    if start is None or not members:
+        return witnesses
+    earliest = min(tags.instant(row["created_at"]) for row in members.values()).replace(microsecond=0)
+
+    def record(hold, message):
+        if message is None or message.entry.pointer.get("admission_id") != hold:
+            return
+        member = members[hold]
+        if message.entry.author == member["source_stream_id"]:
+            witnesses[hold].add(message.entry.subject)
+
+    tells = conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {TELL_TABLE} WHERE created_at>=?
+        AND json_valid(reply) AND json_extract(reply,'$.delivery.front_desk_hold_id') IS NOT NULL""",
+        (max(tags.instant(start.time), earliest).timestamp(),))
+    for row in tells:
+        payload = object_json(row["reply"])
+        delivery, reply = object_json(payload.get("delivery")), object_json(payload.get("reply"))
+        hold = delivery.get("front_desk_hold_id")
+        if isinstance(hold, str) and hold in members and reply.get("front_desk_hold_id") == hold:
+            message, _ = peer.tell_status(row, start)
+            record(hold, message)
+
+    try:
+        sends = tags.history_query(conn, f"""SELECT rowid AS filing_rowid,* FROM {tags.RECEIPT_TABLE}
+            WHERE rowid>? AND created_at>=? AND state='accepted' AND delivery='persisted'
+            AND reason='front_desk_held'""", (start.receipt_position, tags.timestamp(earliest)[:19])).fetchall()
+        for row in sends:
+            hold = object_json(object_json(row["meta_json"]).get("_front_desk_delivery")).get("id")
+            if isinstance(hold, str) and hold in members:
+                record(hold, peer.send_message(conn, row, start))
+    except RetentionError:
+        pass  # An unresolved member remains a named source gap.
+    return witnesses
+
+
+def _carrier_for(row, carriers):
+    identity = object_json(row["metadata"]).get("folded_into_notice_id")
+    if not isinstance(identity, str) or identity not in carriers:
+        return None
+    carrier, meta = carriers[identity]
+    members = meta.get("member_notice_ids")
+    return (carrier, meta) if isinstance(members, list) and row["notice_id"] in members else None
+
+
+def _source_notices(conn, since, measure, cohort, start):
+    # A member can settle with a retained carrier on a different physical seat.
+    rows = conn.execute(f"""SELECT * FROM {OUTBOX_TABLE}
+        WHERE delivered_at IS NOT NULL AND julianday(delivered_at)>=julianday(?) ORDER BY rowid""", (since,)).fetchall()
+    settled = {row["notice_id"]: row for row in rows}
+    carriers = {}
+    for row in rows:
+        meta = object_json(row["metadata"])
+        if (meta.get("front_desk_digest") or meta.get("typed_digest")
+                or row["kind"] == "lane_digest" and meta.get("member_notice_ids")):
+            carriers[row["notice_id"]] = (row, meta)
+    for carrier_id, (carrier, meta) in carriers.items():
+        members = meta.get("member_notice_ids")
+        if not isinstance(members, list):
+            continue
+        recipient = carrier["recipient_stream_id"]
+        for member_id in members:
+            if not isinstance(member_id, str) or not member_id:
+                continue
+            member = settled.get(member_id)
+            parent_id = object_json(member["metadata"]).get("folded_into_notice_id") if member is not None else None
+            if parent_id != carrier_id:
+                measure(recipient, cohort(recipient), "front_desk_held", (), "held_source_unattributed",
+                        occurrence=(carrier_id, member_id), carrier_path=meta.get("delivery_path"))
+    holds = _retained_holds(conn, start, {
+        row["notice_id"]: row for row in rows if row["kind"] == "front_desk_held"
+    })
+    for row in rows:
+        identity, path = row["notice_id"], row["kind"]
+        if identity in carriers:
+            continue
+        endpoint, carrier_path = row, None
+        if carrier := _carrier_for(row, carriers):
+            endpoint, meta = carrier
+            carrier_path = meta.get("delivery_path")
+        recipient = endpoint["recipient_stream_id"]
+        subjects = outbound_subjects(conn, row)
+        gap = "notice_source_unclassified"
+        sender_kind = None
+        if path == "front_desk_held" and not subjects:
+            possible = holds.get(identity, ())
+            subjects = tuple(possible) if len(possible) == 1 else ()
+            sender_kind = "peer" if subjects else None
+            gap = "held_source_unattributed"
+            logical_id = object_json(row["metadata"]).get("logical_delivery_id")
+            if isinstance(logical_id, str) and logical_id and not subjects:
+                original = conn.execute(f"SELECT * FROM {OUTBOX_TABLE} WHERE notice_id=?", (logical_id,)).fetchone()
+                if original is not None and original["recipient_stream_id"] == row["recipient_stream_id"]:
+                    subjects = outbound_subjects(conn, original)
+                    if subjects:
+                        path = original["kind"]
+        measure(recipient, cohort(recipient), path, subjects, gap, occurrence=identity,
+                carrier_path=carrier_path, sender_kind=sender_kind)
+
+
+def _confirmed_tells(conn, since):
+    after = tags.instant(since).timestamp()
+    return conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {TELL_TABLE} WHERE json_valid(reply)
+        AND json_extract(reply,'$.delivery.delivery_status')='delivered'
+        AND json_extract(reply,'$.delivery.submission_confirmed')=1
+        AND json_extract(reply,'$.reply.submission_confirmed')=1
+        AND (created_at>=? OR julianday(json_extract(reply,'$.delivery.proof_event_at'))>=julianday(?)
+                           OR julianday(json_extract(reply,'$.delivery.delivery_ack_at'))>=julianday(?))""",
+        (after, since, since))
+
+
+def _tell_sources(conn, since, notice_coverage, direct_coverage, cohort, start):
+    origins = Counter()
+    unattributed = 0
+    for row in _confirmed_tells(conn, since):
+        payload = object_json(row["reply"])
+        delivery, reply = object_json(payload.get("delivery")), object_json(payload.get("reply"))
+        native, recipient = row["tell_id"], delivery.get("to_stream_id")
+        if not isinstance(recipient, str) or not recipient or reply.get("to_stream_id") != recipient:
+            unattributed += 1
+            continue
+        if delivery.get("tell_id") != native or reply.get("tell_id") != native:
+            unattributed += 1
+            continue
+        generation = delivery.get("proof_generation")
+        lead = object_json(delivery.get("lane_lead_binding"))
+        lead_proved = bool(generation and lead.get("generation") == generation and lead.get("lane_id"))
+        area = cohort(recipient, generation, lead_proved)
+        sender_kind = delivery.get("sender_kind")
+        if not isinstance(sender_kind, str):
+            sender_kind = None
+        verified = delivery.get("sender_verified") is True
+        service = delivery.get("sender_service_id") if sender_kind == "service" and verified else None
+        if not isinstance(service, str):
+            service = None
+        if entry := inline_entry(row):
+            typed_service = entry.pointer["source"].get("service_actor")
+            if service is None and isinstance(typed_service, str):
+                service = typed_service
+            notice_coverage.measure(recipient, area, entry.detail, (entry.subject,), "notice_source_unclassified",
+                                    occurrence=native, sender_kind=sender_kind, service_id=service)
+            path = "typed_inline"
+        elif delivery.get("outbound_notice") or delivery.get("notification_answer_generation"):
+            # The outbox census owns these source subjects. Its linkage is not
+            # inferred from a tell ID which could belong to another attempt.
+            path = "outbox_wrapper"
+        elif payload.get("advisor_rule_intent"):
+            path = "ruling_wrapper"
+        elif area != "other":
+            path = "tell"
+            message, _ = peer.tell_status(row, start) if start is not None else (None, False)
+            gap = ({"operator": "operator_tell_source_out_of_scope",
+                    "service": "untyped_service_tell_source_out_of_scope"}.get(sender_kind)
+                   if verified else None) or "tell_source_unclassified"
+            subjects = (message.entry.subject,) if message and not message.unknown else ()
+            direct_coverage.measure(recipient, area, path, subjects, gap, occurrence=native,
+                                    sender_kind=sender_kind, service_id=service)
+        else:
+            continue
+        origins[recipient, area, path, sender_kind, service] += 1
+    groups = [{"recipient_stream_id": recipient, "cohort": area, "path": path, "sender_kind": sender_kind,
+               "service_id": service, "total": count}
+              for (recipient, area, path, sender_kind, service), count in origins.items()]
+    return groups, unattributed
+
+
+def _native_witnesses(conn, since):
+    after = tags.instant(since).timestamp()
+    transports = [object_json(row[0]).get("transport") for row in conn.execute(
+        "SELECT delivery_receipt FROM v2_spawn_outcomes WHERE state='delivered' AND updated_at>=?", (after,))]
+    startup = sum(transport in ("native_argv", "direct", "staged") for transport in transports)
+    unavailable = len(transports) - startup
+    beats = conn.execute("""SELECT count(*) FROM v2_heartbeat_runs WHERE outcome IN ('confirmed','uncertain')
+        AND happened_at>=?""", (after,)).fetchone()[0]
+    first_beat = conn.execute("SELECT min(happened_at) FROM v2_heartbeat_runs").fetchone()[0]
+    return {"startup_prompt": startup, "heartbeat_paste": beats}, {
+        "startup_prompt": {"status": "partial" if unavailable else "retained", "unavailable": unavailable},
+        "heartbeat_paste": {"status": "unavailable" if first_beat is None else "retained_only",
+                            "oldest_witness_at": first_beat},
+    }
+
+
+def audit(conn, since):
+    after = tags.timestamp(tags.instant(since)) if since is not None else "1970-01-01T00:00:00Z"
+    start = peer.activation(conn)
+    cohort = _cohorts(conn)
+    notices, inputs = SourceCoverage(conn), SourceCoverage(conn)
+    _source_notices(conn, after, notices.measure, cohort, start)
+    origins, unattributed = _tell_sources(conn, after, notices, inputs, cohort, start)
+
+    def measure_send(entry):
+        recipient = entry.subject[1]
+        area = cohort(recipient, entry.pointer.get("recipient_generation"), bool(entry.pointer.get("recipient_lane_id")))
+        inputs.measure(recipient, area, "send", (entry.subject,), "send_source_unclassified", sender_kind="peer")
+
+    ingress = peer.audit(conn, since, on_send=measure_send)
+    native, witnesses = _native_witnesses(conn, after)
+    return ingress, {"groups": list(notices.groups.values()), "tell_origins": origins,
+                     "tell_receipt_unattributed": unattributed,
+                     "native_gaps": native, "native_witnesses": witnesses}, list(inputs.groups.values())

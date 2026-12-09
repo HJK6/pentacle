@@ -36,7 +36,7 @@ NOTICE_KINDS = frozenset({
     "assistant_lane_ruling_request", "codex_capacity_exhausted", "dispatch_no_reply", "external_work_due",
     "fd_turn_budget", "gate_queue", "heartbeat_silence", "operator_close_children", "owed_due", "reconciler",
     "screen_lease_contended", "screen_lease_revoked", "send_swept", "spawn_delivery_failed",
-    "status_card", "status_card_combined", "tree_idle", "wake", "wake_missed", "watch",
+    "status_card", "status_card_combined", "tree_idle", "wake", "wake_missed", "wake_urgent", "watch",
     "work_item_tracking",
 })
 
@@ -293,6 +293,8 @@ def outbound_subjects(conn, row):
 def _notice_entry(row, meta, notice):
     pointer = {key: meta[key] for key in SOURCE_FIELDS if key in meta}
     pointer.update(notice_id=row["notice_id"], producer_id=notice.identity, outbox_kind=row["kind"])
+    if row["episode_id"]:
+        pointer.setdefault("episode_id", row["episode_id"])
     if notice.related_id:
         pointer["source_id"] = notice.related_id
     return tags.Entry(notice.subject, "notice", row["created_at"], row["source_stream_id"] or "daemon",
@@ -303,6 +305,11 @@ def _notice_placement(conn, notice, row, meta, snapshot):
     if not (notice.work_item or notice.goal or notice.lane):
         stream = row["source_stream_id"]
         generation = meta.get("child_generation")
+        if notice.detail == "reconciler" and stream and row["episode_id"]:
+            facts = conn.execute("""SELECT DISTINCT child_generation FROM v2_watch_facts
+                WHERE notice_id=? AND child=? AND kind='end' AND source=?""",
+                (row["notice_id"], stream, row["episode_id"])).fetchall()
+            generation = facts[0][0] if len(facts) == 1 else None
         if stream and generation:
             source = tags.seat_assignment(conn, stream)
             if source is not None and source["generation"] == generation and source["work_item"]:
@@ -409,6 +416,11 @@ def _matching_notices(conn, identity, pointer):
                                   (pointer.get("notice_id") or identity, identity)).fetchone()
     if representative is not None:
         yield representative
+    if pointer.get("outbox_kind") == "work_item_tracking":
+        yield from conn.execute(f"""SELECT * FROM {OUTBOX_TABLE} WHERE kind='work_item_tracking'
+            AND json_valid(metadata) AND json_extract(metadata,'$.lead_notice_id')=? ORDER BY rowid""", (identity,))
+        return
+    if representative is not None:
         return
     if identity.startswith("error_alert:"):
         parts = identity.removeprefix("error_alert:").rsplit(":", 2)
@@ -499,60 +511,3 @@ def audit_reports(conn, since):
             bases[basis] += 1
     return {"ingested": sum(statuses.values()), "filed": filed, "placed": placed,
             "by_status": dict(statuses), "placement_reasons": dict(reasons), "placement_bases": dict(bases)}
-
-
-def audit_notices(conn, since):
-    """Compare retained notice occurrences with their filed source and place."""
-    after = tags.timestamp(tags.instant(since)) if since is not None else "1970-01-01T00:00:00Z"
-    groups = {}
-
-    def measure(path, recipient, subjects, gap):
-        group = groups.setdefault((path, recipient), {
-            "path": path, "recipient_stream_id": recipient, "total": 0, "filed": 0, "placed": 0,
-            "reasons": Counter(),
-        })
-        group["total"] += 1
-        if not subjects:
-            group["reasons"][gap] += 1
-            return
-        rows = [conn.execute(f"SELECT pointer_json,source_missing FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}",
-                             subject).fetchone() for subject in subjects]
-        if any(row is None or row["source_missing"] for row in rows):
-            group["reasons"]["source_unfiled"] += 1
-            return
-        group["filed"] += 1
-        places = [object_json(object_json(row["pointer_json"]).get("placement")) for row in rows]
-        if any(any(place.get(kind) for kind in ("work_item", "goal", "lane")) for place in places):
-            group["placed"] += 1
-        elif any(kind in {"goal", "lane"} for subject in subjects for kind, _ in tags.live_tags(conn, subject)):
-            group["placed"] += 1
-        else:
-            reason = next((place["unknown"] for place in places if place.get("unknown")), "source_unplaced")
-            group["reasons"][reason] += 1
-
-    notices = conn.execute(f"""SELECT * FROM {OUTBOX_TABLE}
-        WHERE delivered_at IS NOT NULL AND julianday(delivered_at)>=julianday(?)""", (after,))
-    for row in notices:
-        meta = object_json(row["metadata"])
-        gap = ("delivery_carrier" if meta.get("front_desk_digest") or meta.get("typed_digest")
-               or row["kind"] == "front_desk_held" else "notice_source_unclassified")
-        measure(row["kind"], row["recipient_stream_id"], outbound_subjects(conn, row), gap)
-
-    tells = conn.execute(f"""SELECT * FROM {TELL_TABLE} WHERE json_valid(reply)
-        AND json_extract(reply,'$.delivery.delivery_status')='delivered'
-        AND json_extract(reply,'$.delivery.submission_confirmed')=1
-        AND json_extract(reply,'$.reply.submission_confirmed')=1
-        AND (created_at>=? OR julianday(json_extract(reply,'$.delivery.proof_event_at'))>=julianday(?)
-                           OR julianday(json_extract(reply,'$.delivery.delivery_ack_at'))>=julianday(?))""",
-                         (tags.instant(after).timestamp(), after, after))
-    for row in tells:
-        if entry := inline_entry(row):
-            delivery = object_json(object_json(row["reply"]).get("delivery"))
-            measure(entry.detail, delivery.get("to_stream_id") or "unattributed", (entry.subject,), "notice_source_unclassified")
-
-    native = conn.execute("""SELECT count(*) FROM v2_spawn_outcomes WHERE state='delivered' AND updated_at>=?
-        AND json_valid(delivery_receipt) AND json_extract(delivery_receipt,'$.transport') IN ('native_argv','direct','staged')""",
-                          (tags.instant(after).timestamp(),)).fetchone()[0]
-    beats = conn.execute("""SELECT count(*) FROM v2_heartbeat_runs WHERE outcome IN ('confirmed','uncertain')
-        AND happened_at>=?""", (tags.instant(after).timestamp(),)).fetchone()[0]
-    return {"groups": list(groups.values()), "native_gaps": {"startup_prompt": native, "heartbeat_paste": beats}}
