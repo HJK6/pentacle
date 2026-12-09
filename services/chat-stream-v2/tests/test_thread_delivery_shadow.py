@@ -105,8 +105,9 @@ def test_timing_overlap_uses_one_delivery_per_role_and_seat():
     ]
     lead = ("test:lead", "lead-generation")
     separate = resolve(event, role_rows, desk=desk, owner=lead, led=True, parent=None)
+    # The desk's user-set lane row replaces the desk default for this event (owner ruling 30c4360c).
     assert [(row.role, row.seat, row.timing) for row in separate] == [
-        ("lane_owner", lead, "immediate"), ("desk", desk, "next_wake"),
+        ("lane_owner", lead, "immediate"), ("desk", desk, "dropped"),
     ]
     [fallback] = resolve(event, role_rows, desk=desk, owner=desk, led=False, parent=None)
     assert (fallback.rule, fallback.seat) == ("lead-wake", desk)

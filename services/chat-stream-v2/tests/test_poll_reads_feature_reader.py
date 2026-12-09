@@ -87,7 +87,7 @@ def flush(conn):
 
 
 async def writer_calls(store, seen):
-    """Writer calls so far: the writer records a call just after answering it, so a
+    """Writer calls so far: the writer records a call before answering it, so a
     flush through the same queue lands every earlier record first."""
     await store.submit(flush)
     return [name for name in seen[store.call_diag] if name != store_call_diag.call_name(flush)]

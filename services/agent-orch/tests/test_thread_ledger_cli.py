@@ -41,6 +41,11 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"kind": "spec_completion", "timing": "next_wake"}),
     (["subscription", "remove", "--lane", "wl-example", "--kind", "lane_update", "--detail", "milestone"],
      "subscription.remove", {"lane": "wl-example", "kind": "lane_update", "detail": "milestone"}),
+    (["rows", "list", "--lane", "wl-example"], "rows.list", {"lane": "wl-example"}),
+    (["rows", "set", "--lane", "wl-example", "--kind", "request", "--detail", "none", "--timing", "dropped"],
+     "rows.set", {"lane": "wl-example", "kind": "request", "detail": "none", "timing": "dropped"}),
+    (["rows", "remove", "--lane", "wl-example", "--kind", "request", "--detail", "none"], "rows.remove",
+     {"lane": "wl-example", "kind": "request", "detail": "none"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
@@ -133,3 +138,21 @@ def _assert_no_operator_credential(monkeypatch, tmp_path, request):
     config = Config("ws://127.0.0.1:1", "fixture-operator-credential", "fixture", tmp_path)
     result = asyncio.run(wsclient.assistant_once(config, request))
     assert result["type"] == verb + ".ok"
+
+
+@pytest.mark.parametrize("tail,fields", [
+    (["Need the gate slot"], {"words": "Need the gate slot"}),
+    (["Blocked on review", "--blocked", "--lane", "wl-example"],
+     {"words": "Blocked on review", "blocked": True, "lane": "wl-example"}),
+    (["Goal need", "--goal", "epic_example"], {"words": "Goal need", "goal": "epic_example"}),
+])
+def test_request_names_no_recipient(monkeypatch, capsys, tail, fields):
+    seen = []
+    async def rpc(_config, payload, **_options):
+        seen.append(payload)
+        return {"type": payload["type"] + ".ok", "text": "Request filed"}
+    monkeypatch.setattr(cli, "assistant_once", rpc)
+    args = cli.build_parser().parse_args(["request", *tail])
+    assert args.func(args) == 0
+    assert seen == [{"type": "thread_ledger.request", **fields}]
+    assert capsys.readouterr().out == "Request filed\n"

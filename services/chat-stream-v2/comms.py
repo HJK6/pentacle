@@ -368,6 +368,8 @@ class SendPlan:
     optimistic_id: str | None
     meta: dict[str, Any] = field(default_factory=dict)
     lifecycle: tuple[str | None, str] | None = None
+    #: Bind classification to the proof path chosen before paste, even during startup.
+    use_transcript_proof: bool = False
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
 
@@ -2290,8 +2292,8 @@ class Comms:
 
         # A local Claude or Codex seat proves from its transcript; every other
         # seat, a remote one included, keeps the pane baseline (S2 PR 2).
-        local_transcript = provider in ("codex", "claude") and self._ingest_reads(target)
-        if not local_transcript:
+        plan.use_transcript_proof = provider in ("codex", "claude") and self._ingest_reads(target)
+        if not plan.use_transcript_proof:
             before = before if before is not None else await tmux.capture(name)
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
@@ -2317,7 +2319,7 @@ class Comms:
             watermark = (int(persisted.get("proof_watermark") or 0)
                          if persisted.get("proof_watermark_state") == "reachable"
                          else await self._submission_watermark(target))
-        if local_transcript:
+        if plan.use_transcript_proof:
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
                 lambda on_enter: measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter),
@@ -2593,7 +2595,7 @@ class Comms:
                 # writes none and a remote seat feeds no queue map, so they keep
                 # one capture after Enter (Queued Send now needs it).
                 provider_queued = plan.queued_proof or (
-                    (provider != "claude" or not self._ingest_reads(target))
+                    (provider != "claude" or not plan.use_transcript_proof)
                     and pane_mode_reason is None
                     and await self._prompt_in_native_queue(target, provider, plan.wire_text)
                 )
