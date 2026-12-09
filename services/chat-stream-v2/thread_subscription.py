@@ -29,21 +29,22 @@ SOURCE_TABLES = {
 INVALID = "thread_subscription_invalid"
 
 
-def _stored(conn, key):
-    row = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
-    if row is None:
-        return None
+TABLE = "v2_thread_subscriptions"
+MIGRATION = "thread_subscriptions_table_v1"
+
+
+def _decode(stored):
     try:
-        return json.loads(row[0])
+        return json.loads(stored) if stored is not None else None
     except (TypeError, ValueError):
         return False
 
 
-def rows(conn):
-    saved = _stored(conn, ROWS_KEY)
-    if saved is not None:
-        return saved if isinstance(saved, list) else []
-    legacy = _stored(conn, LEGACY_KEY)
+def _preimage_rows(saved):
+    current = _decode(saved[ROWS_KEY])
+    if current is not None:
+        return current if isinstance(current, list) else []
+    legacy = _decode(saved[LEGACY_KEY])
     if (not isinstance(legacy, dict) or not isinstance(legacy.get("lane_id"), str)
             or not tags.LANE_ID.fullmatch(legacy["lane_id"])
             or not isinstance(legacy.get("timing"), str) or legacy["timing"] not in TIMINGS
@@ -51,6 +52,68 @@ def rows(conn):
         return []
     return [{"lane": legacy["lane_id"], "kind": "spec_completion", "detail": None,
              "timing": legacy["timing"], "after_position": legacy["after_position"]}]
+
+
+def initialize(conn):
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
+        id TEXT PRIMARY KEY NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('desk','lane_owner','parent')),
+        selector TEXT NOT NULL CHECK(selector IN ('lane','all_led_lanes','goal','work_item','any')),
+        selector_value TEXT NOT NULL,
+        kind TEXT NOT NULL, detail TEXT,
+        timing TEXT NOT NULL CHECK(timing IN ('immediate','next_wake','record_only','dropped')),
+        after_position INTEGER NOT NULL CHECK(after_position >= 0),
+        set_by TEXT NOT NULL, set_at TEXT NOT NULL,
+        is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
+        CHECK((selector IN ('any','all_led_lanes')) = (selector_value = '')),
+        CHECK(selector != 'any' OR (is_default = 1 AND detail IS NOT NULL))
+    )""")
+    if conn.execute("SELECT 1 FROM v2_thread_filing_state WHERE source=?", (MIGRATION,)).fetchone():
+        return
+    saved = dict.fromkeys((ROWS_KEY, LEGACY_KEY))
+    saved.update(tuple(row) for row in conn.execute("SELECT k,v FROM kv WHERE k IN (?,?)", tuple(saved)))
+    stamp = tags.timestamp()
+    for row in _preimage_rows(saved):
+        _save_desk_row(conn, row, "migration", stamp)
+    conn.execute("""INSERT INTO v2_thread_filing_state(source,happened_at,reply_state)
+        VALUES (?,?,?)""", (MIGRATION, stamp, json.dumps(saved)))
+    conn.execute("DELETE FROM kv WHERE k IN (?,?)", tuple(saved))
+
+
+def _row_id(role, selector, value, kind, detail, default=False):
+    return json.dumps((role, selector, value, kind, detail, default), separators=(",", ":"))
+
+
+def _save_desk_row(conn, row, actor, stamp):
+    lane, kind, detail = row["lane"], row["kind"], row["detail"]
+    selector = "all_led_lanes" if lane is None else "lane"
+    identity = _row_id("desk", selector, lane or "", kind, detail)
+    conn.execute(f"""INSERT INTO {TABLE}
+        (id,role,selector,selector_value,kind,detail,timing,after_position,set_by,set_at,is_default)
+        VALUES (?,'desk',?,?,?,?,?,?,?,?,0)
+        ON CONFLICT(id) DO UPDATE SET timing=excluded.timing,set_by=excluded.set_by,set_at=excluded.set_at""",
+                 (identity, selector, lane or "", kind, detail, row["timing"], row["after_position"], actor, stamp))
+
+
+def _delete_desk_row(conn, row):
+    conn.execute(f"DELETE FROM {TABLE} WHERE id=?", (row["id"],))
+
+
+def add_defaults(conn, defaults):
+    stamp = tags.timestamp()
+    conn.executemany(f"""INSERT INTO {TABLE}
+        (id,role,selector,selector_value,kind,detail,timing,after_position,set_by,set_at,is_default)
+        VALUES (?,?,'any','',?,?,?,0,'daemon',?,1)
+        ON CONFLICT(id) DO NOTHING""",
+        [(_row_id(role, "any", "", kind, detail, True), role, kind, detail, timing, stamp)
+         for role, kind, detail, timing in defaults])
+
+
+def rows(conn, *, defaults=False, all_roles=False):
+    scope = "" if all_roles or defaults else " AND role='desk' AND selector IN ('lane','all_led_lanes')"
+    return [dict(row) for row in conn.execute(f"""SELECT *,
+        CASE WHEN selector='lane' THEN selector_value END AS lane
+        FROM {TABLE} WHERE is_default=? {scope} ORDER BY rowid""", (int(defaults),))]
 
 
 def _lane(conn, composite, lane_id):
@@ -122,17 +185,28 @@ def _validate_filters(lane, all_led, kind, detail, timing):
 def _row_result(conn, composite, row, recipient):
     lane, kind, detail, timing = (row[key] for key in ("lane", "kind", "detail", "timing"))
     effective = recipient and (lane is None or _lane(conn, composite, lane) is not None)
-    return {"lane": lane, "all_led_lanes": lane is None, "kind": kind, "detail": detail, "timing": timing,
+    selector = row.get("selector") or ("all_led_lanes" if lane is None else "lane")
+    return {"lane": lane, "all_led_lanes": selector == "all_led_lanes",
+            "role": "desk", "selector": selector, "selector_value": lane or "", "is_default": False,
+            "kind": kind, "detail": detail, "timing": timing,
             "effective_timing": timing if effective and _timing_available(composite.front_desk_digest, timing) else None}
+
+
+def _default_result(row):
+    return {key: row[key] for key in ("role", "selector", "selector_value", "kind", "detail", "timing", "is_default")}
+
+
+def _default_line(row):
+    return f"{row['kind']}:{row['detail']} {row['selector']} {row['timing']} (role: {row['role']}, default)"
 
 
 def _row_line(row):
     selector = row["kind"] + (":" + row["detail"] if row["detail"] else "")
     return (f"{selector} {row['lane'] or 'all led lanes'} {row['timing']} "
-            f"(effective: {row['effective_timing'] or 'inactive'})")
+            f"(effective: {row['effective_timing'] or 'inactive'}, role: {row['role']})")
 
 
-def _legacy_result(conn, composite, row):
+def _completion_preference_result(conn, composite, row):
     if row is None:
         return {"lane": None, "kind": "spec_completion", "timing": None, "effective_timing": None,
                 "text": "spec_completion unset unset (effective: inactive)"}
@@ -142,7 +216,7 @@ def _legacy_result(conn, composite, row):
     return result
 
 
-def request(conn, composite, action, args):
+def request(conn, composite, action, args, *, actor="operator"):
     if action == "subscription.get" and "event_id" in args:
         result = _get_decision(conn, args["event_id"])
         return result | {"text": f"{result['event_id']} {result['decision']}"}
@@ -158,22 +232,28 @@ def request(conn, composite, action, args):
                    and (kind is None or row["kind"] == kind)
                    and (detail is None or row["detail"] == detail)
                    and (timing is None or row["timing"] == timing)]
-        return {"rows": matches, "text": "\n".join(map(_row_line, matches)) or "No subscription rows."}
+        defaults = [_default_result(row) for row in rows(conn, defaults=True)
+                    if lane is None and not all_led
+                    and (kind is None or kind == row["kind"])
+                    and (detail is None or detail == row["detail"])
+                    and (timing is None or timing == row["timing"])]
+        lines = [*map(_row_line, matches), *map(_default_line, defaults)]
+        return {"rows": matches, "defaults": defaults, "text": "\n".join(lines) or "No subscription rows."}
 
-    legacy = [row for row in saved if row["lane"] and row["kind"] == "spec_completion" and row["detail"] is None]
+    completion_rows = [row for row in saved if row["lane"] and row["kind"] == "spec_completion" and row["detail"] is None]
     if action == "subscription.get":
-        if len(legacy) > 1:
+        if len(completion_rows) > 1:
             raise ValueError(INVALID)
-        return _legacy_result(conn, composite, next(iter(legacy), None))
+        return _completion_preference_result(conn, composite, next(iter(completion_rows), None))
 
     implicit = kind is None and detail is None and not all_led
     if action == "subscription.remove" and lane is None and implicit and timing is None:
-        if len(legacy) > 1:
+        if len(completion_rows) > 1:
             raise ValueError(INVALID)
-        selected = next(iter(legacy), None)
+        selected = next(iter(completion_rows), None)
         if selected:
-            saved.remove(selected)
-        result = _legacy_result(conn, composite, None)
+            _delete_desk_row(conn, selected)
+        result = _completion_preference_result(conn, composite, None)
     else:
         if lane is None and not all_led:
             raise ValueError(INVALID)
@@ -184,29 +264,27 @@ def request(conn, composite, action, args):
             if timing is None or (lane is not None and _lane(conn, composite, lane) is None):
                 raise ValueError(INVALID)
             if implicit and previous is None:
-                if len(legacy) > 1:
+                if len(completion_rows) > 1:
                     raise ValueError(INVALID)
-                if legacy:
-                    saved.remove(legacy[0])
+                if completion_rows:
+                    _delete_desk_row(conn, completion_rows[0])
             if previous is None:
                 table = SOURCE_TABLES.get(kind, "v2_thread_entries")
                 after = conn.execute(f"SELECT COALESCE(MAX(rowid),0) FROM {table}").fetchone()[0]
                 previous = {"lane": lane, "kind": kind, "detail": detail, "after_position": after}
-                saved.append(previous)
             previous["timing"] = timing
+            _save_desk_row(conn, previous, actor, tags.timestamp())
             if implicit:
-                result = _legacy_result(conn, composite, previous)
+                result = _completion_preference_result(conn, composite, previous)
             else:
                 result = _row_result(conn, composite, previous, _desk_recipient(conn, composite))
                 result["text"] = _row_line(result)
         else:
             removed = previous is not None and (timing is None or previous["timing"] == timing)
             if removed:
-                saved.remove(previous)
+                _delete_desk_row(conn, previous)
             result = {"removed": removed, "text": "Subscription removed." if removed else "No matching subscription row."}
 
-    conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                 (ROWS_KEY, json.dumps(saved)))
     return result
 
 

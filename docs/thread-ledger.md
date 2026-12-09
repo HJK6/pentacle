@@ -223,6 +223,44 @@ filing reaches the completion, `default` if its existing route applies, or
 `subscription` with the durable notice ID. Rebuild preserves admission
 decisions and their outbox records.
 
+The daemon stores subscriptions in `v2_thread_subscriptions`. A row names
+its subscriber role, explicit place selector, exact event kind and optional
+detail, timing, source cutoff, setter and timestamp. The list shows the
+managed desk rows and the installed defaults. Default rows name the `any`
+selector for events at any placement, including unplaced events. The desk
+commands manage its existing lane and all-led-lanes rows. On first start
+the daemon migrates the effective stored desk rows with their cutoffs.
+The original preference bytes, with absence represented as JSON null, are
+kept in the `thread_subscriptions_table_v1` entry of
+`v2_thread_filing_state`. A rollback to a pre-migration binary needs the
+pre-migration keys restored before restart. For a rollback after desk edits,
+export the current managed desk rows in the previous JSON format so those
+edits remain effective.
+
+## Delivery shadow
+
+With thread filing enabled, the observer records the resolver's decision
+once per filed event subject. A filed event with no selected delivery
+still has a shadow observation. The observer records the decision using
+the seat bindings at observation, including the generation. Actual
+delivery uses the existing paths. A restart catches up from the retained
+entries, and ledger rebuild preserves earlier observations. Shadow data
+lives in `v2_thread_delivery_shadow`, separate from the derived thread
+ledger. The source of truth for a historical observation is its original
+record. A replay into a different database makes a new observation using
+that database's current subscription rows and bindings.
+
+`agent-orch thread-ledger audit` reports shadow coverage per recipient,
+comparisons by delivery path, and usage for each installed default. A
+comparison requires both the full event subject and the producer's
+logical delivery ID. A delivery with several source subjects can join
+each one independently. Rows with missing or unmatched keys count as
+shadow only or actual only. The recipient and timing counts can overlap.
+The compact output includes example IDs. Structured output includes the
+disagreement classes and lane lookup differences. Tracking's repeat
+escalation has its own `notice:work_item_tracking_desk` event and keeps
+its backlink to the primary reminder.
+
 ## Desk heartbeat
 
 The external heartbeat timer runs every five minutes. The operator or

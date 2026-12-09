@@ -484,8 +484,14 @@ def answer_entry(row):
     text = answer.get("text") or answer.get("custom_text") or multiple or answer.get("label")
     if not text:
         text = str(choice) if choice is not None else ""
+    question = dict(row)
+    envelope = json.loads(question.get("envelope") or "{}")
+    generation = question.get("producer_session_generation")
+    if not generation and isinstance(envelope, dict):
+        generation = envelope.get("producer_session_generation")
     return Entry(("answer", "", identity), "answer", row["answered_at"], author, text,
-                 {"question_id": identity}, detail)
+                 {"question_id": identity, "notification_id": question.get("notification_id"),
+                  "asker": question.get("producer_stream_id"), "asker_generation": generation}, detail)
 
 
 def ruling_entry(row, audit):

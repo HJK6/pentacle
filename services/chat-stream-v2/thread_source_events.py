@@ -257,8 +257,8 @@ def _notice(conn, row, meta):
                 spec, lane = spec or ruling[0], lane or ruling[1]
     elif kind not in NOTICE_KINDS or meta.get("completion_report_id"):
         return None
-    elif kind == "work_item_tracking":
-        identity = _identity(meta.get("lead_notice_id")) or identity
+    elif kind == "work_item_tracking" and _identity(meta.get("lead_notice_id")):
+        kind = "work_item_tracking_desk"
     elif kind == "owed_due" and (related := _identity(meta.get("owed_id"))):
         owed = conn.execute("SELECT spec_id,lane_id FROM v2_assistant_owed WHERE owed_id=?", (related,)).fetchone()
         if owed is not None:
@@ -479,6 +479,11 @@ def resolve(conn, kind, identity, stream):
     for row in _matching_notices(conn, identity, pointer):
         meta = object_json(row["metadata"])
         notice = _notice(conn, row, meta)
+        if (notice is not None and notice.detail == "work_item_tracking_desk"
+                and meta.get("lead_notice_id") == identity):
+            # The surviving escalation is also durable evidence of its original occurrence.
+            # Its own delivery still names only the escalation subject.
+            notice = replace(notice, detail="work_item_tracking", identity=identity)
         if notice is not None and notice.identity == identity:
             if place is None:
                 place = _notice_placement(conn, notice, row, meta, effective_membership_ids_conn(conn))

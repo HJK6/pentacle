@@ -457,9 +457,10 @@ def _tag_line(row):
 
 
 class ThreadLedger:
-    def __init__(self, store=None, composite=None, server=None):
+    def __init__(self, store=None, composite=None, server=None, *, shadow=None):
         self._store, self._composite, self.server = store, composite, server
         self.questions_path = None
+        self.shadow = shadow
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
         self.available = False
@@ -485,11 +486,14 @@ class ThreadLedger:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
+                thread_subscription.initialize(conn)
                 delivery.initialize(conn)
                 suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
             self.store.no_reply_final_suffix = suffix
         try:
             await self.write(initialize_tables)
+            if self.shadow is not None:
+                await self.shadow.start(self)
             self.available = True
         except Exception:
             log.exception("subsystem=thread_ledger action=initialize_failed")
@@ -551,7 +555,7 @@ class ThreadLedger:
         def operation(conn):
             role, actor, generation = self._authorize(conn, action, auth)
             if action in thread_subscription.ACTIONS:
-                return thread_subscription.request(conn, self.composite, action, args)
+                return thread_subscription.request(conn, self.composite, action, args, actor=actor)
             if action in {"tag.add", "tag.remove"}:
                 entry = _find_subject(conn, args, role, actor, correcting=True,
                                       questions_path=self.questions_path)
@@ -607,6 +611,18 @@ class ThreadLedger:
                 lines.extend(_notice_audit_lines(notices))
                 lines.extend(_source_coverage_lines("retained input source coverage", input_groups))
                 lines.extend(_delivery_audit_lines(coverage))
+                if self.shadow is not None:
+                    import thread_shadow_audit
+                    if self.shadow.available:
+                        try:
+                            comparison = thread_shadow_audit.audit(conn, _date(since) if since is not None else None)
+                        except (sqlite3.Error, OSError):
+                            log.exception("subsystem=thread_delivery_shadow action=audit_failed")
+                            comparison = {"available": False}
+                    else:
+                        comparison = {"available": False}
+                    result["delivery_shadow"] = comparison
+                    lines.extend(thread_shadow_audit.lines(comparison))
             else:
                 name = args.get("name")
                 value = tags.setting(conn, name)
