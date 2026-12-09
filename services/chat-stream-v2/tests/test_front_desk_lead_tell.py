@@ -37,3 +37,21 @@ def test_other_plain_tells_stay_held_and_prefixes_still_wake(tmp_path):
         assert len(await h.holds()) == 2
 
     _run(tmp_path, body, front_desk=True, digest=True)
+
+
+def test_only_the_daemon_lookup_marks_a_lead_tell(tmp_path, monkeypatch):
+    import thread_delivery_resolver
+
+    async def body(h):
+        await setup_filing(h)
+        forged = await h.tell(tell_id="forged", text="Plain note", _front_desk_lead_tell="wl-forged")
+        assert forged["delivery_status"] == "persisted" and h.inputs_at(SEAT_A) == 0
+        await _bind_lane_lead(h, SENDER)
+
+        def broken(conn, stream, generation):
+            raise RuntimeError("lookup unavailable")
+        monkeypatch.setattr(thread_delivery_resolver, "led_lane", broken)
+        failed = await h.tell(tell_id="lookup-failed", text="Plain note from the lead")
+        assert failed["delivery_status"] == "persisted" and h.inputs_at(SEAT_A) == 0
+
+    _run(tmp_path, body, front_desk=True, digest=True)

@@ -177,6 +177,8 @@ class FrontDeskDigest:
             held = await self._retained_tell_hold(target_stream_id, body, msg, tell_key)
             if held is not None:
                 return held
+        if verb == 'tell':
+            await self._mark_lead_tell(msg)
         decision = self._disposition(target_stream_id, body, msg, verb)
         if decision == 'bypass':
             return None
@@ -206,6 +208,23 @@ class FrontDeskDigest:
         return {**self._held_reply(verb, nid if decision == 'hold' else None),
                 'front_desk_disposition': decision}
 
+    async def _mark_lead_tell(self, msg):
+        """Stamp a tell from the qualifying bound lead of a lane. Server strips '_' wire fields."""
+        msg.pop('_front_desk_lead_tell', None)
+        auth = msg.get('_auth_context') or {}
+        stream, generation = auth.get('stream_id'), auth.get('session_generation')
+        if (auth.get('token_verified') is not True or not stream or not generation
+                or msg.get('_outbound_notice_kind') or msg.get('from_stream_id', stream) != stream):
+            return
+        from thread_delivery_resolver import led_lane
+        try:
+            lane = await self.store.read_feature(lambda conn: led_lane(conn, stream, generation))
+        except Exception:
+            log.warning('subsystem=front_desk_digest action=lead_lookup_failed stream=%s', stream)
+            return
+        if lane:
+            msg['_front_desk_lead_tell'] = lane
+
     def _disposition(self, target_stream_id, body, msg, verb):
         kind = msg.get('_outbound_notice_kind')
         # The authenticated service dispatcher retains its sanitized original
@@ -234,6 +253,8 @@ class FrontDeskDigest:
                     and original.startswith(('CODEX RESET SIGNAL ', 'CODEX RESET WATCHER FAILURE:')))
                 or (verb == 'tell' and not kind
                     and text.upper().startswith(('GATE', 'BLOCKER', 'START', 'END')))
+                # A lane's qualifying bound lead reaches the desk without a prefix.
+                or (verb == 'tell' and not kind and msg.get('_front_desk_lead_tell'))
                 # Preserve the existing classification for typed notices and sends.
                 or re.match(r'^(GATE|BLOCKER)\b', text, re.I)
                 or kind in {'report', 'notification_answer', 'wake', 'wake_urgent', 'wake_missed', 'external_work_due', 'owed_due', 'spawn_delivery_failed',
