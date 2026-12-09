@@ -434,8 +434,15 @@ def test_d2_busy_provider_queue_requires_proof_and_only_urgent_interrupts(provid
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("after_crash", [False, True], ids=["first-try", "pane-recovery"])
-def test_non_user_provider_notice_retains_only_observed_queue_binding(after_crash, monkeypatch) -> None:
+def test_retry_scans_recipient_marker_before_reinjecting_after_crash(monkeypatch) -> None:
+    _assert_non_user_provider_notice_binding(after_crash=True, monkeypatch=monkeypatch)
+
+
+def test_first_try_non_user_provider_notice_retains_queue_binding(monkeypatch) -> None:
+    _assert_non_user_provider_notice_binding(after_crash=False, monkeypatch=monkeypatch)
+
+
+def _assert_non_user_provider_notice_binding(*, after_crash, monkeypatch) -> None:
     async def run() -> None:
         tmux = _CrashAfterPasteTmux()
         store = Store(":memory:")
@@ -526,8 +533,15 @@ def test_codex_notice_sweep_does_not_promote_from_pane_chrome_without_user_event
         store.stop()
 
 
-@pytest.mark.parametrize("legacy_unstamped", [False, True], ids=["stamped", "legacy-unstamped"])
-def test_row18075_delayed_user_event_promotes_same_key_without_second_paste(legacy_unstamped) -> None:
+def test_row18075_delayed_user_event_promotes_same_key_without_second_paste() -> None:
+    _assert_delayed_queue_proof(legacy_unstamped=False)
+
+
+def test_delayed_queue_proof_preserves_legacy_unstamped_receipt() -> None:
+    _assert_delayed_queue_proof(legacy_unstamped=True)
+
+
+def _assert_delayed_queue_proof(*, legacy_unstamped) -> None:
     async def run() -> tuple[dict, dict, _CodexNoticeTmux, Store]:
         tmux = _CodexNoticeTmux()
         proof = _DelayedUserProof()
