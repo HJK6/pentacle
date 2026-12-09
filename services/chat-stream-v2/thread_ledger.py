@@ -14,7 +14,8 @@ import store_host_transfer
 from store_routing import _assistant_actor_conn
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
-    SOURCES, SPEC_CHANGES, message_entry, read_page, source_time, spec_change_cursor, unread_spec_changes,
+    SOURCES, SPEC_CHANGES, initialize_notice_cursor, message_entry, read_page, source_cutoff,
+    source_time, spec_change_cursor, unread_spec_changes,
 )
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
@@ -359,6 +360,8 @@ def _delivery_audit_lines(coverage):
         lines.append(f"  source gap {gap} {count}")
     for kind, count in sorted(coverage["unattributed_by_notice_kind"].items()):
         lines.append(f"  unattributed notice kind {kind} {count}")
+    for kind, count in sorted(coverage["pre_fix_unstamped_by_notice_kind"].items()):
+        lines.append(f"  pre-fix unstamped notice kind {kind} {count}")
     gaps = coverage["native_gaps"]
     startup = gaps.get("native_startup_prompt", {})
     heartbeat = gaps.get("heartbeat_timer_paste", {})
@@ -430,6 +433,7 @@ def _rebuild_spec_changes(root, subjects, cutoff):
 def _rebuild_reached_page(conn, source, after, through, start, cutoff, stream):
     page = read_page(conn, source, after, through=through, limit=REBUILD_PAGE_SIZE)
     entries = []
+    start = source_cutoff(source, start)
     cutoff_time = tags.instant(cutoff)
     project_source = source in source_events.REBUILD_SOURCES
     snapshot = effective_membership_ids_conn(conn) if project_source and page else None
@@ -490,6 +494,7 @@ class ThreadLedger:
                 if self.shadow is not None:
                     self.shadow.seed_defaults(conn)
                 delivery.initialize(conn)
+                initialize_notice_cursor(conn)
                 suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
             self.store.no_reply_final_suffix = suffix
         try:
