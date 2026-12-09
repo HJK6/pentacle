@@ -88,6 +88,12 @@ that marker; copying the daemon dispatch header in a peer tell, addressed to
 either the desk or its composite, does not make it operator input. GATE/BLOCKER classification applies
 to the tell's leading label (after the notice prefix), not references to another
 seat's GATE buried in a progress update.
+A plain tell from the qualifying bound lead of an open work lane also wakes the
+desk at once, with no label. The daemon decides this from the token-verified
+sender's exact stream and generation, using the same lead predicate as the
+thread ledger's lane owner, and never from the message. A tell from any other
+seat, from a former, replaced or closed-lane lead, or carrying a typed notice
+kind is classified as before. A failed lookup holds the tell.
 Authenticated daily-brief service tells classify the sanitized original supplied
 by the server before its provenance stamp. Queue replay requires explicit stored
 service provenance; arbitrary copied peer headers and legacy rows do not gain
