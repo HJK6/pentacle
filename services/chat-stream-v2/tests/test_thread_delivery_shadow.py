@@ -83,7 +83,7 @@ def test_exact_place_selector_survives_missing_lane(selector, value):
                   {selector: value, "lane": None}, "test:reporter", 3)
     rule = dict(id="test-row", role="desk", selector=selector, selector_value=value,
                 kind="ruling", detail="spawn:approve", timing="next_wake", after_position=2, is_default=False)
-    binding = dict(desk=("test:bart", "generation"), owner=None, led=False, parent=None)
+    binding = dict(desk=("test:desk", "generation"), owner=None, led=False, parent=None)
     assert resolve(event, [rule], **binding)[0].rule == "test-row"
     assert not resolve(replace(event, place={selector: value + "-other"}), [rule], **binding)
     assert not resolve(replace(event, position=2), [rule], **binding)
