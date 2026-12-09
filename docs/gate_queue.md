@@ -152,8 +152,14 @@ these changes.
 - `agent-orch gate resume REQUEST`
 - `agent-orch gate approve REQUEST --check NAME --reason TEXT`
 - `agent-orch gate cancel REQUEST --reason TEXT`
-- `agent-orch gate quiet add --daily HH:MM-HH:MM --reason TEXT [--host PEER]`
+- `agent-orch gate quiet add --daily HH:MM-HH:MM --reason TEXT [--host PEER] [--owner STREAM]`
 - `agent-orch gate quiet remove ID`
+
+When a front desk or operator assigns a quiet claim using `--owner`, the
+verified owner can remove that exact claim with its seat credential and the
+same generation. The grant is limited to removal by ID. A daemon restart
+keeps the assignment. Existing quiet windows without an owner, and windows
+on a peer runner, remain administratively managed.
 
 An approval skips that named check for one request. A hold on an individual
 request defers it without changing its place. Cancelling a running request

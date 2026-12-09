@@ -49,7 +49,7 @@ _FIELDS = {
     "resume": {"id"},
     "approve": {"id", "check", "reason"},
     "cancel": {"id", "reason"},
-    "quiet_add": {"daily", "reason", "host"},
+    "quiet_add": {"daily", "reason", "host", "owner"},
     "quiet_remove": {"id"},
 }
 _PEER_COLUMNS = ("run_host", "profile", "peer_process", "peer_duplicates", "peer_cleanup")
@@ -79,6 +79,10 @@ def initialize(conn):
         """CREATE TABLE IF NOT EXISTS gate_quiet_windows (
             id TEXT PRIMARY KEY, resource TEXT NOT NULL, daily TEXT NOT NULL,
             start_minute INTEGER NOT NULL, end_minute INTEGER NOT NULL, reason TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS gate_quiet_claim_owners (
+            id TEXT PRIMARY KEY REFERENCES gate_quiet_windows(id) ON DELETE CASCADE,
+            owner_stream TEXT NOT NULL, owner_generation TEXT NOT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS gate_poll_clock (
             resource TEXT PRIMARY KEY, last_poll REAL NOT NULL, resumed_at REAL NOT NULL
@@ -461,6 +465,8 @@ class GateQueue:
                             raise ValueError("gate_unauthorized") from exc
                         if action == "ask":
                             result = self._ask(conn, resource, args, actor, processes, now)
+                        elif action == "quiet_remove":
+                            result = self._quiet_remove(conn, args, actor, auth.get("session_generation"), privileged)
                         elif privileged:
                             result = self._control(conn, resource, action, args, now)
                         else:
@@ -872,15 +878,27 @@ class GateQueue:
             start, end = h1 * 60 + m1, h2 * 60 + m2
             if start == end:
                 raise ValueError("gate_quiet_invalid")
+            owner = generation = None
+            if "owner" in args:
+                from store_routing import _assistant_actor_conn
+
+                owner = _text(args, "owner", limit=200)
+                host, _, name = owner.partition(":")
+                active = conn.execute(
+                    "SELECT generation FROM v2_session_generations WHERE host=? AND session_name=?", (host, name),
+                ).fetchone()
+                try:
+                    generation = active["generation"] if active else None
+                    _assistant_actor_conn(conn, owner, generation)
+                except ValueError as exc:
+                    raise ValueError("gate_quiet_owner_invalid") from exc
             ident = "quiet-" + uuid.uuid4().hex
             conn.execute("INSERT INTO gate_quiet_windows VALUES (?, ?, ?, ?, ?, ?)",
                          (ident, resource, daily, start, end, _text(args, "reason")))
-            return {"id": ident, "daily": daily}
+            if owner is not None:
+                conn.execute("INSERT INTO gate_quiet_claim_owners VALUES (?, ?, ?)", (ident, owner, generation))
+            return {"id": ident, "daily": daily, **({"owner_stream": owner} if owner else {})}
         ident = _text(args, "id", limit=128)
-        if action == "quiet_remove":
-            if not conn.execute("DELETE FROM gate_quiet_windows WHERE id=?", (ident,)).rowcount:
-                raise ValueError("gate_quiet_unknown")
-            return {"id": ident, "removed": True}
 
         row = self._row(conn, ident)
         if row is None:
@@ -912,6 +930,20 @@ class GateQueue:
             approvals[check] = _text(args, "reason")
             conn.execute("UPDATE gate_requests SET approvals=? WHERE id=?", (json.dumps(approvals), ident))
         return {"id": ident, "state": "cancelled" if action == "cancel" else "waiting"}
+
+    def _quiet_remove(self, conn, args, actor, generation, privileged):
+        ident = _text(args, "id", limit=128)
+        query = "DELETE FROM gate_quiet_windows WHERE id=?"
+        params = (ident,)
+        if not privileged:
+            # An owner releases only its own claim on this daemon host's runner.
+            query += """ AND resource=? AND EXISTS (SELECT 1 FROM gate_quiet_claim_owners
+                          WHERE id=gate_quiet_windows.id AND owner_stream=? AND owner_generation=?)"""
+            params += (self.resource, actor, generation)
+        if not conn.execute(query, params).rowcount:
+            raise ValueError("gate_quiet_unknown" if privileged else "gate_unauthorized")
+        conn.execute("DELETE FROM gate_quiet_claim_owners WHERE id=?", (ident,))
+        return {"id": ident, "removed": True}
 
     def _move(self, conn, row, args):
         first = args.get("first") is True
