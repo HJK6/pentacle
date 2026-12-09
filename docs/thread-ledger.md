@@ -235,7 +235,9 @@ kept in the `thread_subscriptions_table_v1` entry of
 `v2_thread_filing_state`. A rollback to a pre-migration binary needs the
 pre-migration keys restored before restart. For a rollback after desk edits,
 export the current managed desk rows in the previous JSON format so those
-edits remain effective.
+edits remain effective. Before rolling forward again, clear the migration
+marker and the superseded managed desk table rows in the same maintenance
+transaction so the daemon migrates the restored preferences.
 
 ## Delivery shadow
 
@@ -244,7 +246,10 @@ once per filed event subject. A filed event with no selected delivery
 still has a shadow observation. The observer records the decision using
 the seat bindings at observation, including the generation. Actual
 delivery uses the existing paths. A restart catches up from the retained
-entries, and ledger rebuild preserves earlier observations. Shadow data
+entries, and ledger rebuild preserves earlier observations. The audit and
+recorder use the event occurrence time and include the whole opening UTC
+second, matching the ledger's filing boundary. Older history stays out
+when a rebuild refreshes write timestamps. Shadow data
 lives in `v2_thread_delivery_shadow`, separate from the derived thread
 ledger. The source of truth for a historical observation is its original
 record. A replay into a different database makes a new observation using

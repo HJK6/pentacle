@@ -41,10 +41,12 @@ def audit(conn, since=None):
               "reasons": {}, "disagreements": []}
     if activation is None:
         return result
-    boundary = " AND e.happened_at>=?" if since else ""
-    args = (activation, since) if since else (activation,)
+    opening = shadow.activation_second(activation)
+    lower_bound = max(opening, since or opening)
+    boundary = "e.written_at>=? AND e.happened_at>=?"
+    args = activation, lower_bound
     result["coverage"]["filed"] = conn.execute(
-        "SELECT COUNT(*) FROM v2_thread_entries e WHERE e.written_at>=?" + boundary, args).fetchone()[0]
+        "SELECT COUNT(*) FROM v2_thread_entries e WHERE " + boundary, args).fetchone()[0]
     records = {}
     predictions = {}
     paths = defaultdict(_group)
@@ -78,9 +80,8 @@ def audit(conn, since=None):
         if len(summary["examples"]) < EXAMPLES:
             summary["examples"].append(example)
 
-    where = "WHERE happened_at>=?" if since else ""
-    for item in conn.execute(f"""SELECT * FROM {shadow.TABLE} {where}
-        ORDER BY happened_at,subject_kind,subject_stream,subject_id""", (since,) if since else ()):
+    for item in conn.execute(f"""SELECT * FROM {shadow.TABLE} WHERE happened_at>=?
+        ORDER BY happened_at,subject_kind,subject_stream,subject_id""", (lower_bound,)):
         source = _subject(item)
         observation = sources.object_json(item["observation"])
         records[source] = observation
@@ -106,7 +107,7 @@ def audit(conn, since=None):
 
     # Retained pairs are grouped by actual path. Each batch member keeps the batch ID.
     actual_sql = """SELECT e.* FROM v2_thread_entries e WHERE e.subject_kind='delivery'
-        AND e.subject_stream='' AND e.written_at>=?""" + boundary
+        AND e.subject_stream='' AND """ + boundary
     for item in conn.execute(actual_sql + " ORDER BY happened_at,subject_id", args):
         witness = sources.object_json(item["pointer_json"])
         identity = item["subject_id"]
@@ -141,7 +142,7 @@ def audit(conn, since=None):
 
     coverage = result["coverage"]
     coverage["missing"] = conn.execute(f"""SELECT COUNT(*) FROM v2_thread_entries e
-        WHERE e.written_at>=? {boundary} AND NOT EXISTS (
+        WHERE {boundary} AND NOT EXISTS (
         SELECT 1 FROM {shadow.TABLE} s WHERE s.subject_kind=e.subject_kind
         AND s.subject_stream=e.subject_stream AND s.subject_id=e.subject_id)""", args).fetchone()[0]
     for (stream, generation, cohort), checked in sorted(coverage_by_recipient.items(), key=lambda pair: repr(pair[0])):

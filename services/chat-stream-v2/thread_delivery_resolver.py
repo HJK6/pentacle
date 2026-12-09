@@ -6,25 +6,25 @@ from account_notices import PRIMARY_KINDS
 from assistant_lane_rulings import _ACTION_KINDS
 from store_lifecycle_authority import front_desk_principal, front_desk_spec
 from store_work_lanes import _session_conn, work_lane_lead_qualifies
+from thread_source_events import AUTHORITY_RESTORE_NOTICES, RULING_PREFIXES
 
 TIMING_ORDER = {"immediate": 0, "next_wake": 1, "record_only": 2, "dropped": 3}
-IMMEDIATE_NOTICES = PRIMARY_KINDS | {
+# The ruling projection below only specializes typed result carriers. Those
+# bypass desk digest admission unless the actual result is a clean spawn.
+IMMEDIATE_NOTICES = PRIMARY_KINDS | set(RULING_PREFIXES.values()) | AUTHORITY_RESTORE_NOTICES | {
     "account_cap_blocker", "account_pool_cap_warning", "account_pool_meter_problem",
     "account_pool_meter_recovered", "dispatch_no_reply", "external_work_due",
-    "fleet_snapshot", "operator_close_children", "owed_due", "screen_lease_contended",
+    "fleet_snapshot", "guidelines", "operator_close_children", "owed_due", "screen_lease_contended",
     "screen_lease_revoked", "spawn_delivery_failed", "wake_missed", "work_item_tracking_desk",
-    "assistant_lane_ruling_overdue", "assistant_lane_ruling_withdrawn", "assistant_lane_ruling_unruled",
-    "assistant_lane_ruling_unproven", "assistant_authority_lost", "assistant_authority_restored",
-    "advisor_session_failed", "advisor_answer",
+    "assistant_lane_ruling_overdue",
 }
 HELD_NOTICES = {
     "account_cap_reminder", "account_control_parent", "account_control_child",
     "account_control_summary", "asset_review", "assistant_composite_authority",
     "assistant_composite_authority_request", "assistant_lane_ruling_request",
-    "assistant_restore", "authority_restore_exhausted", "authority_restore_ineligible",
-    "authority_restore_inhibited", "authority_restore_rate_limited", "codex_capacity_exhausted",
+    "assistant_restore", "codex_capacity_exhausted",
     "context_advisory", "daemon_restart", "error_alert", "fd_turn_budget", "gate_queue",
-    "guidelines", "heartbeat_silence", "reconciler", "role_baseline", "screen_monitor", "send_swept",
+    "heartbeat_silence", "reconciler", "role_baseline", "screen_monitor", "send_swept",
     "status_card", "status_card_combined", "watch", "wmi_daily_brief",
 } - IMMEDIATE_NOTICES
 
@@ -103,8 +103,8 @@ def _precedence(row):
 
 
 def resolve(event, rows, *, desk, owner, led, parent):
-    if event.address_rule:
-        return (Delivery("direct", event.address, "immediate", event.address_rule),) if event.address else ()
+    if event.address_rule and event.address:
+        return (Delivery("direct", event.address, "immediate", event.address_rule),)
     if event.subject[0] == "delivery" or event.kind == "delivery":
         return ()
 

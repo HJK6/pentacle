@@ -4,7 +4,6 @@ import asyncio
 from dataclasses import dataclass, replace
 import json
 import logging
-import sqlite3
 
 from ledger import child_report_ready_tell_id
 from notify import ANSWER_TELL_ID_PREFIX
@@ -151,15 +150,14 @@ def _answer(conn, event, pointer):
     identity = ANSWER_TELL_ID_PREFIX + notification if notification else None
     row = _notice_row(conn, identity) if identity else None
     address = _binding(pointer.get("asker"), pointer.get("asker_generation"))
-    if address:
-        address = successor(conn, *address)
     if row is not None:
         meta = sources.object_json(row["metadata"])
         admitted = _binding(meta.get("producer_stream_id"), meta.get("producer_session_generation"))
         if (meta.get("schema") != "v2_notification_answer_v1" or meta.get("notification_id") != notification
                 or row["kind"] != "notification_answer" or event.subject not in sources.outbound_subjects(conn, row)
-                or admitted != address):
+                or not address or admitted != successor(conn, *address)):
             return Witness("outbox", address_rule="question_answer", reason="address_unproved")
+        address = admitted
         identity = _notice_id(row)
     return Witness("outbox", identity, address_rule="question_answer", address=address,
                    reason=None if address else "address_unproved")
@@ -200,6 +198,10 @@ def _source_witness(conn, event, pointer, desk):
         return Witness("outbox", identity)
     if event.kind == "ruling":
         return Witness("outbox", "assistant-lane-ruling-result:" + event.subject[2])
+    if event.kind == "lane_update":
+        row = tags.history_query(conn, f"""SELECT rowid FROM {tags.PUBLICATION_TABLE}
+            WHERE stream_id=? AND publication_key=?""", event.subject[1:]).fetchone()
+        return Witness("subscription", position=row[0] if row is not None else 0)
     if identity := pointer.get("lane_event_id"):
         row = conn.execute(f"SELECT rowid FROM {tags.LANE_EVENT_TABLE} WHERE event_id=?", (identity,)).fetchone()
         if row is not None:
@@ -312,21 +314,29 @@ def _activation(conn):
     return row[0] if row is not None else None
 
 
+def activation_second(start):
+    # Tell proof and first-enable filing admit the entire opening UTC second.
+    return tags.timestamp(tags.instant(start).replace(microsecond=0))
+
+
 def _page(conn, *, limit):
     start = _activation(conn)
     if start is None or tags.setting(conn, tags.FILING) != "on":
         return []
     return conn.execute(f"""SELECT e.rowid AS entry_position,e.* FROM v2_thread_entries e
-        WHERE e.written_at>=? AND NOT EXISTS (
+        WHERE e.written_at>=? AND e.happened_at>=? AND NOT EXISTS (
             SELECT 1 FROM {TABLE} s WHERE s.subject_kind=e.subject_kind
             AND s.subject_stream=e.subject_stream AND s.subject_id=e.subject_id)
-        ORDER BY e.written_at,e.rowid LIMIT ?""", (start, limit)).fetchall()
+        ORDER BY e.written_at,e.rowid LIMIT ?""", (start, activation_second(start), limit)).fetchall()
 
 
 class DeliveryShadow:
     def __init__(self):
         self.task = None
         self.available = False
+
+    def seed_defaults(self, conn):
+        subscriptions.add_defaults(conn, resolver.defaults())
 
     async def start(self, ledger):
         def initialize(conn):
@@ -363,7 +373,6 @@ class DeliveryShadow:
             PRIMARY KEY(subject_kind,subject_stream,subject_id))""")
         conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_entries_written_at ON v2_thread_entries(written_at)""")
         conn.execute(f"""CREATE INDEX IF NOT EXISTS idx_thread_shadow_happened_at ON {TABLE}(happened_at)""")
-        subscriptions.add_defaults(conn, resolver.defaults())
         conn.execute("""INSERT INTO v2_thread_filing_state(source,happened_at) VALUES (?,?)
             ON CONFLICT DO NOTHING""", (STARTED, tags.timestamp()))
 
@@ -384,7 +393,7 @@ class DeliveryShadow:
                 for row in page:
                     try:
                         result = _observe(conn, row, rules, composite, desk)
-                    except (OSError, ValueError, sqlite3.Error) as exc:
+                    except Exception as exc:
                         log.warning("subsystem=thread_delivery_shadow action=source_unavailable error=%s",
                                     type(exc).__name__)
                         result = {"decisions": [], "reason": "source_unavailable",

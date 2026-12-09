@@ -349,3 +349,112 @@ def test_answer_needs_a_question_owner_generation(tmp_path):
         assert missing.address is None and missing.reason == "address_unproved"
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("publication_position,lane_position,selected", [(40, 60, False), (60, 40, True)])
+def test_lane_update_cutoff_uses_publication_position(tmp_path, publication_position, lane_position, selected):
+    from dataclasses import replace
+    from test_thread_filing import insert_lane_event
+    from thread_delivery_resolver import Event, resolve
+    from thread_delivery_shadow import _source_witness
+
+    async def journey(h):
+        await setup_filing(h)
+        stream = h.composite.config.stream_id
+        identity = "cutoff-publication"
+        event = Event(("publication", stream, identity), "lane_update", "milestone",
+                      {"lane": "wl-cutoff"}, "daemon", 0)
+
+        def seed(conn):
+            with conn:
+                insert_lane_event(conn, "cutoff-lane-event")
+                conn.execute("UPDATE v2_work_lane_events SET rowid=? WHERE event_id='cutoff-lane-event'",
+                             (lane_position,))
+                conn.execute("""INSERT INTO v2_assistant_composite_publications
+                    (rowid,publication_key,stream_id,payload_digest,canonical_payload_json,
+                     dispatch_id,publish_kind,event_id,created_at)
+                    VALUES (?,?,?,'fixture','{}','','lane_update',2,?)""",
+                    (publication_position, identity, stream, timestamp()))
+            return _source_witness(conn, event, {"lane_event_id": "cutoff-lane-event"}, None)
+        witness = await h.store.submit(seed)
+        rule = dict(id="cutoff-rule", role="desk", selector="lane", selector_value="wl-cutoff",
+                    kind="lane_update", detail="milestone", timing="immediate", after_position=50, is_default=False)
+        predicted = resolve(replace(event, position=witness.position), [rule],
+                            desk=(SEAT_A, h.gen[SEAT_A]), owner=None, led=False, parent=None)
+        assert bool(predicted) is selected
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_rebuild_does_not_pull_old_history_into_shadow_or_replace_observers(tmp_path):
+    from datetime import timedelta
+    import thread_tags as tags
+    from thread_delivery_shadow import TABLE, _activation
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        await ledger.shadow.task
+
+        def seed(conn):
+            old = timestamp(tags.instant(_activation(conn)) - timedelta(seconds=3))
+            old_subject = ("notice", "", "before-shadow")
+            notice = tags.Entry(old_subject, "notice", old, "daemon", "", {}, detail="fleet_snapshot")
+            delivered = tags.Entry(("delivery", "", "before-shadow-delivery"), "delivery", old, "daemon", "",
+                                   {"path": "history", "sources": [old_subject], "disposition": "immediate"},
+                                   detail="immediate")
+            with conn:
+                for entry in (notice, delivered):
+                    conn.execute(tags.INSERT_ENTRY, entry.values(old))
+        await h.store.submit(seed)
+        assert (await h.tell(tell_id="after-shadow", text="GATE Current history fixture"))["submission_confirmed"]
+        await filing.tick()
+        await ledger.shadow.task
+
+        def read(conn):
+            return {row["subject_id"]: (row["observed_at"], row["observation"])
+                    for row in conn.execute(f"SELECT * FROM {TABLE}")}
+        before = await h.store.read_feature(read)
+        assert "tell:after-shadow" in before
+        assert "before-shadow" not in before
+        await ledger.request("rebuild", {}, OPERATOR)
+        await filing.tick()
+        await ledger.shadow.task
+        assert await h.store.read_feature(read) == before
+        comparison = (await ledger.request("audit", {}, OPERATOR))["delivery_shadow"]
+        assert "history" not in comparison["paths"]
+        assert comparison["coverage"]["missing"] == 0
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_shadow_records_nothing_while_filing_is_disabled(tmp_path):
+    from thread_delivery_shadow import TABLE
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h, enabled=False)
+        assert (await h.tell(tell_id="filing-off", text="GATE Filing paused"))["submission_confirmed"]
+        assert await filing.tick() == {}
+        assert ledger.shadow.task is None
+        assert await h.store.read_feature(lambda conn: conn.execute(f"SELECT count(*) FROM {TABLE}").fetchone()[0]) == 0
+        assert h.inputs_at(SEAT_A) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("kind,detail,role,timing", [
+    ("notice", "guidelines", "desk", "immediate"),
+    ("notice", "fleet_snapshot", "desk", "immediate"),
+    ("notice", "external_work_due", "desk", "immediate"),
+    ("notice", "assistant_lane_ruling_overdue", "desk", "immediate"),
+    ("notice", "watch", "desk", "next_wake"),
+    ("notice", "tree_idle", "desk", "dropped"),
+    ("notice", "work_item_tracking", "lane_owner", "immediate"),
+    ("notice", "work_item_tracking_desk", "desk", "immediate"),
+    ("report", "done", "parent", "immediate"),
+    ("failure", "report", "parent", "immediate"),
+])
+def test_default_classes_have_exact_kind_and_detail(kind, detail, role, timing):
+    from thread_delivery_resolver import defaults
+    rules = list(defaults())
+    assert [(subscriber, selected) for subscriber, event_kind, event_detail, selected in rules
+            if (event_kind, event_detail) == (kind, detail)] == [(role, timing)]

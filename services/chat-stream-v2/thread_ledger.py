@@ -487,6 +487,8 @@ class ThreadLedger:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
                 thread_subscription.initialize(conn)
+                if self.shadow is not None:
+                    self.shadow.seed_defaults(conn)
                 delivery.initialize(conn)
                 suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
             self.store.no_reply_final_suffix = suffix

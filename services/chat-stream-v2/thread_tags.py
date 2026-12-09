@@ -485,8 +485,11 @@ def answer_entry(row):
     if not text:
         text = str(choice) if choice is not None else ""
     question = dict(row)
-    envelope = json.loads(question.get("envelope") or "{}")
     generation = question.get("producer_session_generation")
+    try:
+        envelope = json.loads(question.get("envelope") or "{}")
+    except (ValueError, TypeError):
+        envelope = {}
     if not generation and isinstance(envelope, dict):
         generation = envelope.get("producer_session_generation")
     return Entry(("answer", "", identity), "answer", row["answered_at"], author, text,
