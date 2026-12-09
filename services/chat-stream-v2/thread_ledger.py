@@ -14,7 +14,8 @@ import store_host_transfer
 from store_routing import _assistant_actor_conn
 from store_work_index import effective_membership_ids_conn
 from thread_filing import (
-    SOURCES, SPEC_CHANGES, message_entry, read_page, source_time, spec_change_cursor, unread_spec_changes,
+    SOURCES, SPEC_CHANGES, message_entry, read_page, source_cutoff, source_time, spec_change_cursor,
+    unread_spec_changes,
 )
 from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
@@ -432,6 +433,7 @@ def _rebuild_spec_changes(root, subjects, cutoff):
 def _rebuild_reached_page(conn, source, after, through, start, cutoff, stream):
     page = read_page(conn, source, after, through=through, limit=REBUILD_PAGE_SIZE)
     entries = []
+    start = source_cutoff(source, start)
     cutoff_time = tags.instant(cutoff)
     project_source = source in source_events.REBUILD_SOURCES
     snapshot = effective_membership_ids_conn(conn) if project_source and page else None

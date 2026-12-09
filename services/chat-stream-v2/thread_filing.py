@@ -18,6 +18,7 @@ from thread_placement import ASSIGNMENT
 log = logging.getLogger(__name__)
 PAGE_SIZE = 200
 SPEC_CHANGES = "spec_changes"
+NOTICES_ROLLOUT = "notices_rollout"
 SOURCES = {
     "publications": tags.PUBLICATION_TABLE,
     "receipts": tags.RECEIPT_TABLE,
@@ -109,6 +110,10 @@ def source_time(source, row):
     if source in {"rulings", "reports", "inline_notices"}:
         return datetime.fromtimestamp(row["created_at"], timezone.utc)
     return tags.instant(row["created_at"])
+
+
+def source_cutoff(source, started):
+    return max(started, delivery.OUTBOX_ROLLOUT_AT) if source == "notices" else started
 
 
 def _file_publication(conn, row, stream):
@@ -271,7 +276,18 @@ class ThreadLedgerFiling:
         saved = conn.execute("SELECT position,happened_at FROM v2_thread_filing_state WHERE source=?",
                              (source,)).fetchone()
         position, reached = tuple(saved) if saved is not None else (0, None)
-        cutoff = tags.instant(start[0]).replace(microsecond=0)
+        cutoff = source_cutoff(source, tags.instant(start[0]).replace(microsecond=0))
+        if source == "notices" and conn.execute(
+            "SELECT 1 FROM v2_thread_filing_state WHERE source=?", (NOTICES_ROLLOUT,),
+        ).fetchone() is None:
+            if probe:
+                return cutoff, reached, []
+            # Persist the jump and marker together, even when no notice is ready.
+            position = delivery.outbox_rollout_position(conn, position)
+            conn.execute("""INSERT INTO v2_thread_filing_state(source,position) VALUES (?,?)
+                ON CONFLICT(source,subject_stream,subject_id) DO UPDATE SET position=excluded.position""",
+                         (source, position))
+            conn.execute("INSERT INTO v2_thread_filing_state(source) VALUES (?)", (NOTICES_ROLLOUT,))
         if source == "rulings":
             # The audit is append-only. The sequence probe leaves the entire
             # raw audit-row allowance to the transaction that advances it.
