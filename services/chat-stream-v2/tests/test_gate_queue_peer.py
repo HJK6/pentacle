@@ -44,6 +44,7 @@ class FakePeers:
         self.signals = []
         self.cleanups = []
         self.signal_fail = False
+        self.immortal = set()
 
     def runner(self, host):
         return self.config.get(host)
@@ -77,14 +78,18 @@ class FakePeers:
             elif live["identity"] != target["identity"]:
                 results[str(target["pid"])] = "identity_mismatch"
             else:
-                self.processes = [p for p in self.processes if p["pgid"] != target["pgid"]]
+                self.processes = [p for p in self.processes
+                                  if p["pgid"] != target["pgid"] or p["pid"] in self.immortal]
                 results[str(target["pid"])] = "killed"
+        remaining = sorted(p["pid"] for p in self.processes
+                           if hold_id in p["command"].split() or p["window"] == hold_id) if release_lock else []
         lock = "absent"
         if self.lock_owner is not None:
             lock = "kept"
-            if release_lock and self.lock_owner == hold_id and "identity_mismatch" not in results.values():
+            if (release_lock and not remaining and self.lock_owner == hold_id
+                    and "identity_mismatch" not in results.values()):
                 self.lock_owner, lock = None, "removed"
-        return {"results": results, "lock": lock}
+        return {"results": results, "lock": lock, "remaining": remaining}
 
     def run(self, pid, command, *, ppid=1, pgid=None, identity=None, window=None):
         identity = identity or f"boot-1:{pid}0"
@@ -223,7 +228,7 @@ def test_local_and_peer_resources_lease_concurrently_with_their_own_rules(tmp_pa
         assert [w["reason"] for w in peer_status["quiet_windows"]] == ["peer too"]
         assert peer_status["lease"]["id"] == peer["id"]
         assert [item["id"] for item in peer_status["queue"]] == [second["id"]]
-        assert peer_status["host_load"]["host"] == "PeerBox"
+        assert (peer_status["host_load"]["host"], peer_status["host_load"]["source"]) == ("PeerBox", "peer")
     run(tmp_path, scenario)
 
 
@@ -528,3 +533,92 @@ def test_hostname_override_matches_a_differently_named_peer(tmp_path):
         request = await h.peer_ask(101)
         assert (await h.poll(request))["state"] == "granted"
     run(tmp_path, scenario)
+
+
+def test_a_wrong_secret_is_refused_before_any_peer_observation(tmp_path):
+    async def scenario(h):
+        request = await h.peer_ask(101)
+        for action in ("poll", "release"):
+            fields = {"id": request["id"], "secret": "wrong", **({"exit_code": 0} if action == "release" else {})}
+            assert await refused(h.call(action, fields, LOCAL)) == "gate_request_unauthorized"
+        assert h.peers.observed == 0
+    run(tmp_path, scenario)
+
+
+def test_a_surviving_carrier_keeps_the_lock_and_cleanup_pending_until_it_is_gone(tmp_path):
+    async def scenario(h):
+        request = await h.peer_ask(101)
+        hold = (await h.poll(request))["hold_id"]
+        h.peers.run(900, f"python3 -c <peer> {hold}", identity="boot-1:777")
+        h.peers.run(901, "stuck child", ppid=900, pgid=900, window=hold)
+        h.peers.immortal.add(901)
+        h.peers.lock_owner = hold
+        h.advance(20)
+        await h.poll(request)
+        await h.release(request, 0)
+        cleanup = (await h.call("status", {"id": request["id"]}))["request"]["peer_cleanup"]
+        assert (cleanup["state"], cleanup["reason"], cleanup["remaining"]) == ("pending", "carrier_remaining", [901])
+        assert h.peers.lock_owner == hold
+        h.peers.immortal.clear()
+        await h.queue.reconcile()
+        cleanup = (await h.call("status", {"id": request["id"]}))["request"]["peer_cleanup"]
+        assert cleanup["state"] == "done" and h.peers.lock_owner is None and h.peers.processes == []
+        # The leader was already gone, so the surviving carrier itself was signalled.
+        assert h.peers.signals[-1] == (901, 900, "boot-1:9010")
+    run(tmp_path, scenario)
+
+
+def test_an_env_only_carrier_mid_run_is_neither_bound_nor_a_duplicate(tmp_path):
+    async def scenario(h):
+        request = await h.peer_ask(101)
+        hold = (await h.poll(request))["hold_id"]
+        h.peers.run(900, f"python3 -c <peer> {hold}", identity="boot-1:777")
+        h.peers.run(930, "/usr/bin/tmux -L gate new-session -d", identity="boot-1:800", window=hold)
+        for _ in range(2):
+            h.advance(20)
+            assert (await h.poll(request))["state"] == "granted"
+        record = (await h.call("status", {"id": request["id"]}))["request"]
+        assert record["peer_process"]["pid"] == 900 and record["peer_duplicates"] is None
+        assert h.peers.signals == [] and any(p["pid"] == 930 for p in h.peers.processes)
+    run(tmp_path, scenario)
+
+
+def test_a_duplicate_in_the_bound_group_is_never_signalled(tmp_path):
+    async def scenario(h):
+        request = await h.peer_ask(101)
+        hold = (await h.poll(request))["hold_id"]
+        h.peers.run(900, f"python3 -c <peer> {hold}", identity="boot-1:777")
+        h.peers.run(950, f"bash retry {hold}", ppid=1, pgid=900, identity="boot-1:999")
+        h.advance(20)
+        await h.poll(request)
+        record = (await h.call("status", {"id": request["id"]}))["request"]
+        assert [(d["pid"], d["state"]) for d in record["peer_duplicates"]] == [(950, "shares_bound_group")]
+        assert h.peers.signals == []
+    run(tmp_path, scenario)
+
+
+def test_the_additive_schema_upgrades_a_populated_table_and_is_idempotent():
+    import sqlite3
+    from gate_queue import initialize
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    # gate_requests exactly as main created it before peer runners.
+    conn.execute("""CREATE TABLE gate_requests (
+        id TEXT PRIMARY KEY, resource TEXT NOT NULL, owner_stream TEXT NOT NULL,
+        spec TEXT NOT NULL, commit_sha TEXT NOT NULL, launcher_pid INTEGER NOT NULL,
+        process_start TEXT NOT NULL, secret_hash TEXT NOT NULL,
+        expect_seconds INTEGER NOT NULL, max_seconds INTEGER NOT NULL,
+        position INTEGER NOT NULL, asked_at REAL NOT NULL, last_poll REAL NOT NULL,
+        state TEXT NOT NULL DEFAULT 'waiting', hold_id TEXT, started_at REAL,
+        ended_at REAL, end_cause TEXT, actual_seconds REAL, exit_code INTEGER,
+        held_reason TEXT, held_until REAL, cancel_reason TEXT,
+        approvals TEXT NOT NULL DEFAULT '{}', failures TEXT NOT NULL DEFAULT '{}',
+        notices TEXT NOT NULL DEFAULT '[]', load_sample TEXT)""")
+    conn.execute("""INSERT INTO gate_requests (id, resource, owner_stream, spec, commit_sha, launcher_pid,
+        process_start, secret_hash, expect_seconds, max_seconds, position, asked_at, last_poll)
+        VALUES ('gate-old', 'gate-runner:fixture', 'fixture:worker', 's', 'c', 1, 'p', 'h', 1, 2, 1, 0, 0)""")
+    initialize(conn)
+    initialize(conn)
+    row = dict(conn.execute("SELECT * FROM gate_requests").fetchone())
+    assert row["id"] == "gate-old" and row["resource"] == "gate-runner:fixture"
+    assert all(row[column] is None for column in ("run_host", "profile", "peer_process", "peer_duplicates", "peer_cleanup"))

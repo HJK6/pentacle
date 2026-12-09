@@ -156,6 +156,36 @@ for pgid in groups:
             os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+def carriers():
+    """Live processes still carrying the hold, matched by digest so argv never names it."""
+    def carries(tokens):
+        return any(hashlib.sha256(token.encode()).hexdigest() == digest for token in tokens)
+    found = []
+    if LINUX:
+        for name in os.listdir("/proc"):
+            if not name.isdigit() or int(name) == os.getpid():
+                continue
+            try:
+                _, rest = proc_stat(int(name))
+                with open("/proc/%%s/cmdline" %% name, "rb") as handle:
+                    tokens = [part.decode("utf-8", "replace") for part in handle.read().split(b"\0") if part]
+            except (OSError, ValueError, IndexError):
+                continue
+            try:
+                with open("/proc/%%s/environ" %% name, "rb") as handle:
+                    tokens += [item.split(b"=", 1)[1].decode("utf-8", "replace")
+                               for item in handle.read().split(b"\0") if item.startswith(b"PENTACLE_GATE_WINDOW=")]
+            except OSError:
+                pass
+            if rest[0] != "Z" and carries(tokens):
+                found.append(int(name))
+    else:
+        found = [pid for pid, row in darwin_table().items()
+                 if pid != os.getpid() and not row["stat"].startswith("Z") and carries(row["command"].split())]
+    return sorted(found)
+
+remaining = sorted(set(carriers() + [pgid for pgid in groups if alive(pgid)])) if release else []
 lock = "absent"
 if os.path.isdir(LOCK):
     lock = "kept"
@@ -164,12 +194,12 @@ if os.path.isdir(LOCK):
             owner = handle.read()
     except OSError:
         owner = None
-    if (release and owner is not None and "identity_mismatch" not in results.values()
+    if (release and owner is not None and not remaining and "identity_mismatch" not in results.values()
             and hashlib.sha256(owner.encode()).hexdigest() == digest):
         os.unlink(os.path.join(LOCK, "owner"))
         os.rmdir(LOCK)
         lock = "removed"
-print(json.dumps({"results": results, "lock": lock}))
+print(json.dumps({"results": results, "lock": lock, "remaining": remaining}))
 ''' % {"lock": PEER_LOCK, "grace": CLEANUP_GRACE_SECONDS}
 
 

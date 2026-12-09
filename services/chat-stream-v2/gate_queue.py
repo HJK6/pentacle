@@ -325,7 +325,7 @@ def _peer_observation(raw, expected, now):
     except ValueError as exc:
         return PeerObservation(None, reason=str(exc).split(":", 1)[0])
     view = {"host": host, "system": raw.get("system"), "boot_id": boot, "cpu_load_1m": load,
-            "logical_cores": cores, "clock": raw["clock"], "observed_at": _stamp(now)}
+            "logical_cores": cores, "clock": raw["clock"], "observed_at": _stamp(now), "source": "peer"}
     return PeerObservation(view, processes, {"exists": lock["exists"], "owner": lock["owner"]})
 
 
@@ -396,13 +396,15 @@ class GateQueue:
                 return PeerObservation(None, reason=f"route_{type(exc).__name__}")
         return _peer_observation(raw, expected, self.clock())
 
-    async def _lookup(self, ident):
-        if not isinstance(ident, str):
-            return None
-        # Routing only: the writer transaction re-reads the row it acts on.
+    async def _route(self, args):
+        """Resource of an authenticated poll or release, checked before any peer observation."""
+        ident, secret = (_text(args, field, limit=128) for field in ("id", "secret"))
+        # Routing only: the writer transaction re-authenticates the row it acts on.
         row = await self.store.read_feature(lambda conn: conn.execute(
-            "SELECT resource FROM gate_requests WHERE id=?", (ident,)).fetchone())
-        return row["resource"] if row is not None else None
+            "SELECT resource, secret_hash FROM gate_requests WHERE id=?", (ident,)).fetchone())
+        if row is None or not secrets.compare_digest(_secret_hash(secret), row["secret_hash"]):
+            raise ValueError("gate_request_unauthorized")
+        return row["resource"]
 
     async def request(self, action, args, auth, *, identity, front_desk, outbound):
         if action not in _FIELDS or args.keys() - _ENVELOPE - _FIELDS[action]:
@@ -425,7 +427,7 @@ class GateQueue:
                     self._host_of(resource))["profiles"]:
                 raise ValueError("gate_profile_ineligible")
         elif action in {"poll", "release"}:
-            resource = await self._lookup(args.get("id")) or self.resource
+            resource = await self._route(args)
         elif action == "status" and "id" in args:
             return await self._read(_text(args, "id", limit=128))
         elif action in {"status", "quiet_add"}:
@@ -963,25 +965,32 @@ class GateQueue:
                                            duplicates)
                 continue
             if ending:
+                # Signal only what this observation shows alive. The bound run and known duplicates keep
+                # their recorded identity, so a reused pid reads back as a mismatch and is never signalled.
+                observed = {process["pid"] for process in observation.processes}
                 bound = json.loads(row["peer_process"] or "null")
                 targets = {}
-                if bound is not None:
-                    targets[bound["pid"]] = _target(bound)
-                for item in pending:
-                    targets.setdefault(item["pid"], _target(item))
+                for item in ([bound] if bound else []) + pending:
+                    if item["pid"] in observed:
+                        targets.setdefault(item["pid"], _target(item))
                 for process in observation.processes:
                     if _carries(process, hold):
                         targets.setdefault(process["pid"], _target(process))
-                # One signal per process group: its leader's identity when the leader carries the hold.
+                # One signal per process group, through its leader when the leader is a target.
                 groups = {}
-                for target in targets.values():
-                    current = groups.get(target["pgid"])
-                    if current is None or target["pid"] == target["pgid"]:
+                for target in sorted(targets.values(), key=lambda item: item["pid"]):
+                    if target["pgid"] not in groups or target["pid"] == target["pgid"]:
                         groups[target["pgid"]] = target
                 chosen = sorted(groups.values(), key=lambda item: item["pid"])
                 owned_lock = observation.lock["owner"] == hold
             else:
-                chosen, owned_lock = [_target(item) for item in pending], False
+                # A duplicate in the bound run's own group is part of that run: never signal it.
+                bound = json.loads(row["peer_process"] or "null") or {}
+                for item in pending:
+                    if item["pgid"] == bound.get("pgid"):
+                        item["state"] = "shares_bound_group"
+                chosen = [_target(item) for item in pending if item["state"] == "pending"]
+                owned_lock = False
             if not chosen and not owned_lock:
                 outcome = {"state": "not_running", "results": {}, "lock": "absent"}
             else:
@@ -989,9 +998,15 @@ class GateQueue:
                     reply = await self.peers.cleanup(host, hold, chosen, release_lock=ending)
                     results = reply["results"]
                     states = set(results.values())
+                    remaining = reply.get("remaining") or []
                     state = ("identity_mismatch" if "identity_mismatch" in states
+                             else "pending" if remaining
                              else "done" if "killed" in states or reply.get("lock") == "removed" else "not_running")
                     outcome = {"state": state, "results": results, "lock": reply.get("lock")}
+                    if remaining:
+                        # A carrier outlived the signal or appeared after the observation:
+                        # the lock stays and the next pass observes again.
+                        outcome.update(reason="carrier_remaining", remaining=remaining)
                 except Exception as exc:  # noqa: BLE001 - recorded and retried
                     outcome = {"state": "pending", "reason": f"route_{type(exc).__name__}"}
             if outcome["state"] != "pending":

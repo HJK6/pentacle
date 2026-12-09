@@ -132,8 +132,8 @@ The command receives `PENTACLE_GATE_WINDOW` and `PENTACLE_GATE_HOST`.
 run ID, as the owner of `/tmp/pentacle-peer-gate.lock` and as the remote
 `PENTACLE_GATE_WINDOW`, which `run_gate.py` records in its evidence.
 
-**Admission.** Each poll or status for a peer request reads one fresh
-observation over the daemon's SSH route to that peer. The route uses a
+**Admission.** A poll or release is authenticated before anything is read from
+the peer. Each poll or status for a peer request reads one fresh observation over the daemon's SSH route to that peer. The route uses a
 dedicated connection with an 8-second bound and runs outside the daemon host's
 snapshot lock. The observation carries hostname, boot ID, one-minute load,
 logical cores, peer clock, the process table and the lock owner. On Linux, a
@@ -155,15 +155,19 @@ the request ends `peer_unbound`. A changed boot ID ends it `peer_lost`.
 
 **Cleanup.** Every peer request that ends records `peer_cleanup: pending` in
 the ending transaction, including a normal command exit. The daemon then reads
-the peer again and signals each process group that carries the hold. Before
+the peer again and signals each live process group that carries the hold, once
+per group, through its leader when the leader is still alive. Before
 signalling, it re-verifies the pid and identity on the peer: TERM first, then
 KILL after 60 seconds. It removes the lock only when the lock's owner is that
-hold. The outcome is `done`, `not_running`, `identity_mismatch` (never
-signalled) or `pending` with the route error. Pending cleanup is retried. It
-keeps `runner_process` closed while the run survives. A reconcile task runs at
-daemon start and every 30 seconds while a peer request is running or owes
-cleanup. A dead launcher, a dropped SSH session or a daemon restart therefore
-does not need another poller.
+hold and no carrier of the hold remains. The outcome is `done`, `not_running`,
+`identity_mismatch` (never signalled) or `pending`. A pending outcome carries
+the route error or `carrier_remaining` with the surviving pids. Pending cleanup
+is retried. It keeps `runner_process` closed while the run survives. A
+duplicate in the bound run's own process group is recorded as
+`shares_bound_group` and never signalled. A reconcile task starts with the
+daemon when a peer is configured. It ticks every 30 seconds and acts only on
+peer requests that are running or owe cleanup. A dead launcher, a dropped SSH
+session or a daemon restart therefore does not need another poller.
 
 `agent-orch gate status --host PEER` shows the peer lease, the line, the
 current observation, the lock owner and any pending cleanup.
