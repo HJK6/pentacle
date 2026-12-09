@@ -434,7 +434,15 @@ def test_d2_busy_provider_queue_requires_proof_and_only_urgent_interrupts(provid
     asyncio.run(run())
 
 
-def test_retry_scans_recipient_marker_before_reinjecting_after_crash() -> None:
+def test_retry_scans_recipient_marker_before_reinjecting_after_crash(monkeypatch) -> None:
+    _assert_non_user_provider_notice_binding(after_crash=True, monkeypatch=monkeypatch)
+
+
+def test_first_try_non_user_provider_notice_retains_queue_binding(monkeypatch) -> None:
+    _assert_non_user_provider_notice_binding(after_crash=False, monkeypatch=monkeypatch)
+
+
+def _assert_non_user_provider_notice_binding(*, after_crash, monkeypatch) -> None:
     async def run() -> None:
         tmux = _CrashAfterPasteTmux()
         store = Store(":memory:")
@@ -442,18 +450,27 @@ def test_retry_scans_recipient_marker_before_reinjecting_after_crash() -> None:
         try:
             sessions = assemble_sessions(store, tmux=tmux, local_host="hosta")
             await sessions.open("hosta", "parent", provider="shell", pane_status="pane_alive")
-            comms = Comms(store, sessions, _CrashAfterPasteSpawn(tmux))
+            spawn = _CrashAfterPasteSpawn(tmux)
+            if not after_crash:
+                async def landed(*args, **kwargs):
+                    return True
+                monkeypatch.setattr(spawn, "_await_marker", landed)
+            comms = Comms(store, sessions, spawn)
             queue = OutboundNoticeQueue(store, comms, config=_config())
             await _enqueue(queue)
 
-            assert await queue.deliver_now("notice-1") is False
-            failed = await _stored_notice(store, "notice-1")
-            assert failed is not None and failed["attempts"] == 1
-            assert len(tmux.pastes) == 1
+            if after_crash:
+                assert not await queue.deliver_now("notice-1")
+                failed = await _stored_notice(store, "notice-1")
+                assert failed is not None and failed["attempts"] == 1
+                assert len(tmux.pastes) == 1
 
-            assert await queue.deliver_now("notice-1") is True
+            assert await queue.deliver_now("notice-1")
             completed = await _stored_notice(store, "notice-1")
             assert completed is not None and completed["delivered_at"]
+            retained = await store.get_tell_delivery("notice-1")
+            assert retained["reply"].get("already_present", False) is after_crash
+            assert retained["delivery"].get("outbound_notice_id") == (None if after_crash else "notice-1")
             assert len(tmux.pastes) == 1
         finally:
             store.stop()
@@ -517,6 +534,14 @@ def test_codex_notice_sweep_does_not_promote_from_pane_chrome_without_user_event
 
 
 def test_row18075_delayed_user_event_promotes_same_key_without_second_paste() -> None:
+    _assert_delayed_queue_proof(legacy_unstamped=False)
+
+
+def test_delayed_queue_proof_preserves_legacy_unstamped_receipt() -> None:
+    _assert_delayed_queue_proof(legacy_unstamped=True)
+
+
+def _assert_delayed_queue_proof(*, legacy_unstamped) -> None:
     async def run() -> tuple[dict, dict, _CodexNoticeTmux, Store]:
         tmux = _CodexNoticeTmux()
         proof = _DelayedUserProof()
@@ -542,6 +567,13 @@ def test_row18075_delayed_user_event_promotes_same_key_without_second_paste() ->
         assert tmux.enter_only == 0
         assert proof.wait_timeouts == [PROOF_FAST_WAIT_S]
 
+        if legacy_unstamped:
+            def remove_stamp(conn):
+                with conn:
+                    conn.execute("""UPDATE v2_tell_deliveries
+                        SET reply=json_remove(reply,'$.delivery.outbound_notice_id') WHERE tell_id=?""",
+                                 ("notice-18075",))
+            await store.submit(remove_stamp)
         proof.landed = True
         assert await queue.deliver_now("notice-18075") is True
         promoted = await store.get_tell_delivery("notice-18075")
@@ -555,6 +587,7 @@ def test_row18075_delayed_user_event_promotes_same_key_without_second_paste() ->
         assert promoted["delivery"]["delivery_status"] == "delivered"
         assert promoted["delivery"]["proof_event_id"] == 254000000
         assert promoted["delivery"]["proof_event_at"] == "2026-08-27T03:43:05.494Z"
+        assert promoted["delivery"].get("outbound_notice_id") == (None if legacy_unstamped else "notice-18075")
         assert completed["delivered_at"]
         assert len(tmux.pastes) == 1
         assert tmux.enter_only == 0
