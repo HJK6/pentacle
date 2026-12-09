@@ -115,6 +115,10 @@ async def test_activation_and_receipts(tmp_path, monkeypatch, isolated_config):
             assert r["delivered_at"] and r["meta"]["delivery_type"] == "initial"
             assert any(r["notice_id"] in text and r["meta"]["spec_id"] in text and "agent-orch work" in text
                        and "Awareness only" not in text for text in s.provider.pastes)
+            receipt = (await s.store.get_tell_delivery(r["tell_id"]))["delivery"]
+            assert receipt["submission_confirmed"] is True
+            assert receipt["notification_answer_generation"] == r["meta"]["root_generation"]
+            assert receipt.get("outbound_notice_id") == r["notice_id"]
         await drain(s)
         assert await dispatch(s) == 0
         print(json.dumps({"basis":"expiry","repeat_seconds":REPEAT_SECONDS,

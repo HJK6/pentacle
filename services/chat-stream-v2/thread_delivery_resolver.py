@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from account_notices import PRIMARY_KINDS
 from assistant_lane_rulings import _ACTION_KINDS
 from store_lifecycle_authority import front_desk_principal, front_desk_spec
-from store_work_lanes import _session_conn, work_lane_lead_qualifies
+from store_work_lanes import _session_conn, qualified_lead_lane_conn, work_lane_lead_qualifies
 from thread_source_events import AUTHORITY_RESTORE_NOTICES, RULING_PREFIXES
 
 TIMING_ORDER = {"immediate": 0, "next_wake": 1, "record_only": 2, "dropped": 3}
@@ -85,6 +85,11 @@ def lane_owner(conn, lane_id, desk):
         if stream and work_lane_lead_qualifies(lane, _session_conn(conn, stream)):
             return (stream, lane["bound_generation"]), True
     return desk, False
+
+
+def led_lane(conn, stream, generation):
+    """Return the open lane this exact seat generation leads (lane_owner's lead predicate, open lanes only)."""
+    return qualified_lead_lane_conn(conn, stream, generation) if stream and generation else None
 
 
 def _matches(event, row, led):
