@@ -1,0 +1,1068 @@
+"""Project retained delivery decisions without participating in transport."""
+
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import hashlib
+import json
+
+from submission_events import COMMITTED_PENDING_PROOF_STATUSES
+import store_lifecycle_authority
+from store_work_lanes import OPEN_WORK_STATES, _session_conn, other_open_lane_conn, work_lane_lead_qualifies
+import thread_tags as tags
+
+OUTBOX = "v2_outbound_notices"
+TELLS = "v2_tell_deliveries"
+SUBJECT = "delivery"
+OUTBOX_CURSOR = "delivery_outbox"
+OUTBOX_WAIT = "delivery_outbox_pending"
+TELL_CURSOR = "delivery_tells"
+TELL_WAIT = "delivery_tells_pending"
+HOLD_LINK = "delivery_held_receipt"
+RECORD_ONLY_CURSOR = "delivery_record_only_events"
+PAGE = 200
+
+
+def initialize(conn):
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_record_only_send
+        ON session_event_tail(event_id) WHERE identity GLOB 'assistant-ingress:send:*'""")
+
+
+def _object(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _when(value):
+    try:
+        if isinstance(value, (float, int)):
+            return datetime.fromtimestamp(value, timezone.utc)
+        return tags.instant(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+Subject = tuple[str, str, str]
+
+
+def _subject(identity):
+    return (SUBJECT, "", identity)
+
+
+def _entry_row(conn, subject):
+    return conn.execute(f"SELECT * FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}", subject).fetchone()
+
+
+def _source_tuple(value):
+    if isinstance(value, (list, tuple)) and len(value) == 3 and all(isinstance(x, str) for x in value):
+        return tuple(value)
+    return None
+
+
+def _no_source(conn, row):
+    return ()
+
+
+@dataclass(frozen=True)
+class SourceJoins:
+    outbound: Callable[..., tuple[Subject, ...]] = _no_source
+    inline: Callable[..., Subject | None] = _no_source
+
+
+@dataclass(frozen=True)
+class Decision:
+    identity: str
+    happened_at: datetime
+    recipient: str
+    generation: str | None
+    cohort: str
+    disposition: str
+    outcome: str
+    path: str
+    sources: tuple[Subject, ...]
+    witness: dict
+    sender_kind: str | None = None
+    service_id: str | None = None
+    gap: str | None = None
+    settled_at: datetime | None = None
+
+    @property
+    def subject(self):
+        return _subject(self.identity)
+
+    def entry(self, placement):
+        failure = self.outcome == "undeliverable"
+        return tags.Entry(
+            self.subject, "failure" if failure else SUBJECT, tags.timestamp(self.happened_at),
+            "daemon", f"{self.disposition.replace('_', ' ')} {self.path.replace('_', ' ')}",
+            {**self.witness, "recipient_stream_id": self.recipient,
+             "recipient_generation": self.generation, "cohort": self.cohort,
+             "disposition": self.disposition, "outcome": self.outcome, "path": self.path,
+             "sources": self.sources, "placement": placement,
+             **({"settled_at": tags.timestamp(self.settled_at)} if self.settled_at else {}),
+             **({"sender_kind": self.sender_kind} if self.sender_kind else {}),
+             **({"service_id": self.service_id} if self.service_id else {}),
+             **({"source_gap": self.gap} if self.gap else {}),
+             **({"source_delivery": self.identity} if failure else {})},
+            "delivery" if failure else self.disposition,
+        )
+
+
+def _desk_name(conn):
+    spec = store_lifecycle_authority.configured(conn)
+    return spec["name"] if spec else None
+
+
+def _historical_lead(conn, stream, generation, at):
+    """Use an actual binding transition when the current lane moved on."""
+    if not generation:
+        return False
+    rows = conn.execute("""SELECT lane_id,operation,payload_json,created_at FROM v2_work_lane_events
+        WHERE operation IN ('adopt','set_lead','lead_handoff','lead_lost')
+          AND json_valid(payload_json)
+          AND ? IN (json_extract(payload_json,'$.lead.stream_id'),
+                    json_extract(payload_json,'$.prior_lead.stream_id'),
+                    json_extract(payload_json,'$.from.stream_id'),
+                    json_extract(payload_json,'$.to.stream_id'))""", (stream,))
+    candidates = set()
+    for row in rows:
+        payload = _object(row["payload_json"])
+        incoming = payload.get("to") if row["operation"] == "lead_handoff" else payload.get("lead")
+        outgoing = payload.get("from") if row["operation"] == "lead_handoff" else payload.get("prior_lead")
+        binding = _object(incoming if _when(row["created_at"]) <= at else outgoing)
+        if (binding.get("stream_id"), binding.get("generation")) == (stream, generation):
+            candidates.add(row["lane_id"])
+    for lane in candidates:
+        before = conn.execute("""SELECT operation,payload_json,next_state FROM v2_work_lane_events
+            WHERE lane_id=? AND operation IN ('adopt','set_lead','lead_handoff','lead_lost')
+              AND julianday(created_at)<=julianday(?) ORDER BY created_at DESC,rowid DESC LIMIT 1""",
+                              (lane, tags.timestamp(at))).fetchone()
+        if before is None:
+            continue
+        payload = _object(before["payload_json"])
+        binding = _object(payload.get("to") if before["operation"] == "lead_handoff" else payload.get("lead"))
+        if (binding.get("stream_id"), binding.get("generation")) != (stream, generation):
+            continue
+        state = conn.execute("""SELECT next_state FROM v2_work_lane_events WHERE lane_id=?
+            AND next_state IS NOT NULL AND julianday(created_at)<=julianday(?)
+            ORDER BY created_at DESC,rowid DESC LIMIT 1""", (lane, tags.timestamp(at))).fetchone()
+        if state and state[0] in OPEN_WORK_STATES:
+            return True
+    return False
+
+
+def _cohort(conn, stream, generation, at, *, desk=False, lead=False, current_lead=True):
+    if desk:
+        return "front_desk"
+    if lead:
+        return "bound_lead"
+    if not stream:
+        return None
+    name = _desk_name(conn)
+    stamp = tags.timestamp(at)
+    if name:
+        # Reconstruct the primary binding from the nearest recorded boundary.
+        # The next old binding covers the interval before the first transition.
+        change = conn.execute(
+            """SELECT new_binding_json FROM v2_assistant_rebind_audit
+               WHERE binding_name=? AND outcome='ok' AND new_binding_json IS NOT NULL
+                 AND julianday(created_at)<=julianday(?)
+               ORDER BY audit_id DESC LIMIT 1""", (name, stamp),
+        ).fetchone()
+        if change is None:
+            change = conn.execute(
+                """SELECT old_binding_json FROM v2_assistant_rebind_audit
+                   WHERE binding_name=? AND outcome='ok' AND julianday(created_at)>julianday(?)
+                   ORDER BY audit_id LIMIT 1""", (name, stamp),
+            ).fetchone()
+        binding = _object(change[0]) if change else {}
+        if change is None:
+            current = conn.execute(
+                "SELECT stream_id,generation FROM v2_assistant_direct_binding WHERE name=?", (name,),
+            ).fetchone()
+            binding = dict(current) if current else store_lifecycle_authority.configured(conn)["env_binding"]
+        if binding.get("stream_id") == stream and (not generation or binding.get("generation") == generation):
+            return "front_desk"
+    if _historical_lead(conn, stream, generation, at):
+        return "bound_lead"
+    if not current_lead:
+        return None
+    seat = _session_conn(conn, stream)
+    if not generation and seat is not None:
+        generation = seat.get("session_generation")
+    if (lane := other_open_lane_conn(conn, "", stream, generation)) and work_lane_lead_qualifies(
+        {"bound_stream_id": stream, "bound_generation": generation}, seat,
+    ):
+        return "bound_lead"
+    return None
+
+
+def canonical_dispatch_subject(conn, row):
+    """Identify the physical receipt of a retained canonical operator route."""
+    stream, request = row["to_stream_id"], row["request_id"]
+    route = tags.history_query(conn, f"SELECT * FROM {tags.ROUTE_TABLE} WHERE dispatch_id=? AND route_target=?",
+                               (request, stream)).fetchone()
+    if route is None or (entry := tags.operator_entry(route)) is None:
+        return None
+    proof = _send_origin(_physical_send_rows(conn, row), row)
+    if proof.get("to_stream_id") != stream or not proof.get("proof_generation"):
+        return None
+    if route["route_target_generation"] and proof["proof_generation"] != route["route_target_generation"]:
+        return None
+    from_composite = row["from_stream_id"] == route["stream_id"] == row["actor_stream_id"]
+    marked_dispatch = proof.get("front_desk_dispatch_id") == request
+    if from_composite or marked_dispatch:
+        return entry.subject
+    return None
+
+
+def _tell_payload(row):
+    envelope = _object(row["reply"])
+    return _object(envelope.get("delivery")), _object(envelope.get("reply"))
+
+
+def _proof_fields(proof):
+    return {key: proof[key] for key in (
+        "proof_event_id", "proof_event_at", "proof_generation", "proof_state",
+        "submission_confirmed", "submission_attempts", "delivery_ack_at",
+    ) if proof.get(key) is not None}
+
+
+def _outbox_for_tell(conn, identity):
+    return conn.execute(f"SELECT * FROM {OUTBOX} WHERE tell_id=?", (identity,)).fetchone()
+
+
+def _tell_sources(conn, row, fact, target, joins):
+    typed = joins.inline(conn, row)
+    if typed:
+        return (typed,), None
+    if fact.get("sender_kind") == "operator":
+        return (), "operator_tell_source_out_of_scope"
+    if fact.get("sender_kind") == "service" and fact.get("sender_verified") is True:
+        return (), "untyped_service_tell_source_out_of_scope"
+    subject = ("tell", target, "tell:" + row["tell_id"])
+    if fact.get("sender_kind") in {"peer", "unknown"} or _entry_row(conn, subject) is not None:
+        return (subject,), None
+    return (), "tell_source_unavailable"
+
+
+def tell_decision(conn, row, start, joins, *, notice_key_checked=False):
+    if row is None:
+        return None
+    fact, reply = _tell_payload(row)
+    identity = row["tell_id"]
+    target = fact.get("to_stream_id")
+    state = fact.get("delivery_status")
+    if (not target or fact.get("tell_id") != identity or reply.get("tell_id") != identity
+            or (not notice_key_checked and _outbox_for_tell(conn, identity) is not None)):
+        return None
+    origin = _object(fact.get("front_desk_delivery"))
+    disposition = origin.get("timing")
+    at = _when(row["created_at"])
+    settled = at
+    if disposition == "next_wake" and fact.get("front_desk_hold_id"):
+        outcome, settled = "held", None
+    elif (state == "delivered" and reply.get("delivery_status") == "delivered"
+          and fact.get("submission_confirmed") is True and reply.get("submission_confirmed") is True):
+        settled = (_when(fact.get("proof_event_at")) or _when(fact.get("delivery_ack_at"))
+                   or _when(fact.get("delivered_at")) or at)
+        disposition, outcome = "immediate", "delivered"
+    elif disposition == "dropped" or reply.get("front_desk_disposition") == "drop":
+        disposition, outcome = "dropped", "discarded"
+    elif state == "persisted" and fact.get("assistant_backend_ingress") == "persisted_suppressed":
+        disposition, outcome = "record_only", "persisted"
+    elif state in COMMITTED_PENDING_PROOF_STATUSES and fact.get("proof_generation"):
+        disposition, outcome, settled = "immediate", "pending", None
+    else:
+        return None
+    if at is None or (outcome != "held" and at < start and (settled is None or settled < start)):
+        return None
+    generation = fact.get("proof_generation") or origin.get("generation")
+    desk_binding = _object(fact.get("front_desk_binding"))
+    lead_binding = _object(fact.get("lane_lead_binding"))
+    cohort = _cohort(conn, target, generation, settled or at,
+                     desk=(bool(generation) and desk_binding.get("stream_id") == target
+                           and desk_binding.get("generation") == generation)
+                     or bool(origin.get("logical_recipient")),
+                     lead=bool(generation and lead_binding.get("generation") == generation
+                               and lead_binding.get("lane_id")),
+                     current_lead=fact.get("sender_kind") != "peer")
+    if cohort is None:
+        return None
+    sources, gap = _tell_sources(conn, row, fact, target, joins)
+    hold = fact.get("front_desk_hold_id")
+    # The held outbox row is the admission. The direct receipt proves the
+    # original source and only the carrier can settle that admission.
+    identity = hold if outcome == "held" else "tell:" + identity
+    sender_kind = fact.get("sender_kind") or "unknown"
+    service_id = fact.get("sender_service_id")
+    return Decision(identity, at, target, generation, cohort, disposition, outcome, "tell", sources,
+                    {"tell_id": row["tell_id"], "proof": _proof_fields(fact)}, sender_kind, service_id, gap,
+                    settled_at=settled)
+
+
+def _tell_pending(row):
+    if row is None or row["tell_id"] is None:
+        return False
+    fact, reply = _tell_payload(row)
+    state = fact.get("delivery_status")
+    return state in COMMITTED_PENDING_PROOF_STATUSES or (
+        state == "delivered" and (fact.get("submission_confirmed") is not True
+                                  or reply.get("submission_confirmed") is not True)
+    )
+
+
+def _landed_send(row):
+    return row["state"] == row["delivery"] == "landed" and row["submission_confirmed"] == 1
+
+
+def _physical_send_rows(conn, row):
+    rows = tags.receipt_rows(conn, row["request_id"], row["to_stream_id"])
+    return [item for item in rows if not (item["reason"] or "").startswith("coalesced_replay:")]
+
+
+def _send_origin(rows, terminal):
+    proof = {}
+    for item in rows:
+        if item["receipt_id"] == terminal["receipt_id"]:
+            proof.update(_object(_object(item["meta_json"]).get("_input_proof")))
+    return proof
+
+
+def send_decision(conn, row, start):
+    if (row["reason"] or "").startswith("coalesced_replay:") or _object(row["meta_json"]).get("assistant_composite"):
+        return None
+    if (not _landed_send(row) and row["delivery"] not in COMMITTED_PENDING_PROOF_STATUSES
+            and row["reason"] != "front_desk_held"):
+        return None
+    rows = _physical_send_rows(conn, row)
+    if not rows:
+        return None
+    actual = next((item for item in rows if _landed_send(item) or item["reason"] == "front_desk_held"), rows[-1])
+    rowid = row["filing_rowid"] if "filing_rowid" in row.keys() else row["receipt_rowid"]
+    if actual["receipt_rowid"] != rowid:
+        return None
+    target, request = actual["to_stream_id"], actual["request_id"]
+    meta = _object(actual["meta_json"])
+    origin = _object(meta.get("_front_desk_delivery"))
+    proof = _send_origin(rows, actual)
+    generation = proof.get("proof_generation") or origin.get("generation")
+    at = _when(rows[0]["created_at"])
+    observed = _when(actual["created_at"])
+    if at is None or observed is None or observed < start:
+        return None
+    lead = _object(proof.get("lane_lead_binding"))
+    binding = _object(proof.get("front_desk_binding"))
+    cohort = _cohort(conn, target, generation, observed,
+                     desk=(bool(generation) and binding.get("stream_id") == target
+                           and binding.get("generation") == generation)
+                     or bool(origin.get("logical_recipient")),
+                     lead=bool(generation and lead.get("generation") == generation and lead.get("lane_id")))
+    if cohort is None:
+        return None
+    canonical = canonical_dispatch_subject(conn, actual)
+    sender_kind = proof.get("sender_kind") or (
+        "operator" if str(actual["actor_stream_id"] or "").startswith("operator:") and actual["actor_trusted"]
+        else "unknown"
+    )
+    if canonical:
+        path, sources = "operator_dispatch", (canonical,)
+    elif sender_kind == "operator":
+        path, sources = "send", (("direct_message", target, request),)
+    else:
+        path, sources = "send", (("tell", target, "send:" + request),)
+    hold = actual["reason"] == "front_desk_held"
+    disposition = origin.get("timing") if hold else "immediate"
+    outcome = {"next_wake": "held", "dropped": "discarded", "record_only": "persisted"}.get(disposition)
+    if not hold:
+        outcome = "delivered" if _landed_send(actual) else "pending"
+    if outcome is None:
+        return None
+    # A separately admitted exact request key on a different recipient can
+    # reuse the same request string. Its original physical claim ID cannot.
+    identity = ("dispatch:" + request if canonical else
+                origin.get("id") or "send:" + rows[0]["receipt_id"])
+    return Decision(identity, at, target, generation, cohort, disposition, outcome, path, sources,
+                    {"request_id": request, "receipt_id": actual["receipt_id"],
+                     "receipt_stream": target, "proof": _proof_fields(proof)}, sender_kind,
+                    settled_at=observed if outcome not in {"held", "pending"} else None)
+
+
+def _notice(conn, identity):
+    return conn.execute(f"SELECT * FROM {OUTBOX} WHERE notice_id=?", (identity,)).fetchone()
+
+
+def _state(conn, source, identity=""):
+    return conn.execute(
+        "SELECT * FROM v2_thread_filing_state WHERE source=? AND subject_stream='' AND subject_id=?",
+        (source, identity),
+    ).fetchone()
+
+
+def _put_state(conn, source, identity, *, position=0, data=None):
+    conn.execute("""INSERT INTO v2_thread_filing_state(source,subject_id,position,reply_state)
+        VALUES (?,?,?,?) ON CONFLICT(source,subject_stream,subject_id)
+        DO UPDATE SET position=excluded.position,reply_state=excluded.reply_state
+        WHERE position IS NOT excluded.position OR reply_state IS NOT excluded.reply_state""",
+                 (source, identity, position, data))
+
+
+def _admission_sources(conn, row, meta, joins):
+    identity = row["notice_id"]
+    if link := _state(conn, HOLD_LINK, identity):
+        witness = _object(link["reply_state"])
+        return tuple(map(tuple, witness.get("sources", ())))
+    if row["kind"] == "front_desk_held" and meta.get("logical_delivery_id") not in (None, identity):
+        original = _notice(conn, meta["logical_delivery_id"])
+        if original and original["kind"] != "front_desk_held":
+            return _admission_sources(conn, original, _object(original["metadata"]), joins)
+    if subject := _source_tuple(meta.get("thread_subject")):
+        return (subject,)
+    if row["kind"] in {"front_desk_held", "spec_completion_subscription"} and meta.get("lane_event_id"):
+        event = conn.execute("SELECT publication_event_id FROM v2_work_lane_events WHERE event_id=?",
+                             (meta["lane_event_id"],)).fetchone()
+        if event and event[0] is not None:
+            publication = conn.execute(
+                f"SELECT stream_id,publication_key FROM {tags.PUBLICATION_TABLE} WHERE event_id=?", (event[0],),
+            ).fetchone()
+            if publication:
+                return (("publication", *publication),)
+        return (("spec_completion", "", meta["lane_event_id"]),)
+    return tuple(joins.outbound(conn, row))
+
+
+def _batch_sources(conn, row, joins):
+    meta = _object(row["metadata"])
+    members = meta.get("member_notice_ids")
+    if not isinstance(members, list) or not members:
+        return _admission_sources(conn, row, meta, joins)
+    sources = []
+    for identity in members:
+        if isinstance(identity, str) and (member := _notice(conn, identity)):
+            sourced = _admission_sources(conn, member, _object(member["metadata"]), joins)
+            sources.extend(sourced)
+    return tuple(dict.fromkeys(sources))
+
+
+def _notice_outcome(row, meta):
+    if row["delivered_at"]:
+        return "delivered"
+    if not row["terminal_at"]:
+        return "pending"
+    reason = row["terminal_reason"] or ""
+    if (meta.get("delivery_undeliverable") is True
+            or meta.get("terminal_transport_code") in {"unknown_session", "unsupported_host", "seat_closed_by_account_control"}
+            or (meta.get("event_kind"), meta.get("event_detail")) == ("failure", "delivery")
+            or reason.startswith("retry_budget_exhausted:") or reason == "delivery_absent_after_bound"):
+        return "undeliverable"
+    if meta.get("delivery_disposition") == "dropped":
+        return "discarded"
+    if meta.get("delivery_disposition") == "record_only":
+        return "persisted"
+    if reason == "unconfirmed_after_bound":
+        return "pending"
+    if reason == "persisted_suppressed":
+        return None
+    if reason == "folded_into_digest" or "supersed" in reason:
+        return "superseded"
+    return "cancelled"
+
+
+def _folded_carrier(conn, row, meta):
+    carrier_id = meta.get("folded_into_notice_id")
+    if not carrier_id or carrier_id == row["notice_id"]:
+        return None
+    carrier = _notice(conn, carrier_id)
+    if carrier and row["notice_id"] in (_object(carrier["metadata"]).get("member_notice_ids") or ()):
+        return carrier
+    return None
+
+
+def notice_decision(conn, row, start, joins, *, confirmed_at=None):
+    if row is None:
+        return None
+    meta = _object(row["metadata"])
+    member = row["kind"] == "front_desk_held"
+    batch = bool(meta.get("front_desk_digest") and meta.get("member_notice_ids"))
+    carrier = _folded_carrier(conn, row, meta)
+    if batch and ((meta.get("front_desk_reserved") and not row["delivered_at"] and not row["terminal_at"])
+                  or row["terminal_reason"] == "folded_into_digest"):
+        return None
+    if meta.get("delivery_disposition") == "next_wake" and row["terminal_reason"] == "persisted_suppressed":
+        return None
+    outcome = "delivered" if confirmed_at is not None else _notice_outcome(row, meta)
+    if outcome is None:
+        return None
+    settled_row = carrier if carrier is not None else row
+    evidence = _object(settled_row["metadata"])
+    if member or carrier is not None:
+        disposition = "next_wake"
+        if carrier is not None:
+            outcome = _notice_outcome(carrier, evidence)
+        if outcome == "pending":
+            outcome = "held"
+    else:
+        disposition = meta.get("delivery_disposition", "next_wake" if batch else "immediate")
+
+    if outcome is None:
+        return None
+    at = _when(row["created_at"])
+    settled = confirmed_at or _when(settled_row["delivered_at"] or settled_row["terminal_at"])
+    if at is None or (at < start and (settled is None or settled < start)):
+        return None
+    receipt = conn.execute(f"SELECT * FROM {TELLS} WHERE tell_id=?", (settled_row["tell_id"],)).fetchone()
+    fact, _ = _tell_payload(receipt) if receipt else ({}, {})
+    if (carrier and outcome == "delivered" and not row["delivered_at"]
+            and not (evidence.get("typed_digest") and fact.get("submission_confirmed") is True)):
+        outcome = "pending"
+    target = fact.get("to_stream_id") if outcome == "delivered" and fact.get("submission_confirmed") else None
+    target = target or settled_row["recipient_stream_id"]
+    generation = (fact.get("proof_generation") or evidence.get("root_generation")
+                  or evidence.get("recipient_generation"))
+    cohort = _cohort(conn, target, generation, settled or at)
+    if cohort is None:
+        return None
+    link = _state(conn, HOLD_LINK, row["notice_id"])
+    origin = _object(link["reply_state"]) if link else {}
+    sources = _batch_sources(conn, row, joins)
+    path = ("held_member" if member or carrier is not None else
+            evidence.get("delivery_path") or ("typed_digest" if batch else "outbox"))
+    return Decision(
+        meta.get("logical_delivery_id") or row["notice_id"], at, target, generation,
+        cohort, disposition, outcome, path, sources,
+        {"notice_id": row["notice_id"], "notice_kind": row["kind"], "tell_id": settled_row["tell_id"],
+         "attempts": settled_row["attempts"], "terminal_reason": settled_row["terminal_reason"],
+         "carrier_notice_id": carrier["notice_id"] if carrier else None,
+         "member_notice_ids": meta.get("member_notice_ids") or [],
+         "trigger_receipt_id": evidence.get("trigger_receipt_id"),
+         "trigger_receipt_kind": evidence.get("trigger_receipt_kind"),
+         "trigger_id": evidence.get("trigger_id"),
+         "proof": {**_proof_fields(fact), **_proof_fields(evidence)},
+         **({"admission_receipt": origin["witness"]} if "witness" in origin else {})},
+        origin.get("sender_kind"), origin.get("service_id"), origin.get("gap"),
+        settled if outcome not in {"pending", "held"} else None,
+    )
+
+
+def _placement(conn, decision):
+    targets, slots, reasons = set(), set(), set()
+    for source in decision.sources:
+        row = _entry_row(conn, source)
+        if row is None:
+            continue
+        location = _object(_object(row["pointer_json"]).get("placement"))
+        if location.get("work_item"):
+            slots.add(location["work_item"])
+        if location.get("unknown"):
+            reasons.add(location["unknown"])
+        targets.update(tag for tag in tags.live_tags(conn, source) if tag[0] in {"lane", "goal"})
+    return sorted(targets), {
+        "work_items": sorted(slots),
+        "unknown": None if targets or slots else decision.gap or (
+            sorted(reasons)[0] if reasons else "source_unplaced" if decision.sources else "source_unavailable"
+        ),
+    }
+
+
+def _write_decision(conn, decision):
+    targets, placement = _placement(conn, decision)
+    entry = decision.entry(placement)
+    conn.execute(tags.INSERT_ENTRY + """ ON CONFLICT DO UPDATE SET
+        entry_kind=excluded.entry_kind,detail=excluded.detail,pointer_json=excluded.pointer_json,
+        source_missing=0,written_at=excluded.written_at
+        WHERE entry_kind IS NOT excluded.entry_kind OR detail IS NOT excluded.detail
+           OR pointer_json IS NOT excluded.pointer_json OR source_missing!=0""", entry.values(tags.timestamp()))
+    if targets and not tags.episodes(conn, entry.subject):
+        tags.add_tags(conn, entry, targets, origin="event")
+
+
+def _capture_held(conn, decision):
+    _put_state(conn, HOLD_LINK, decision.identity, data=json.dumps({
+        "sources": decision.sources, "witness": decision.witness, "gap": decision.gap,
+        "sender_kind": decision.sender_kind, "service_id": decision.service_id,
+    }, sort_keys=True))
+
+
+def file_tell(conn, row, start, joins):
+    decision = tell_decision(conn, row, start, joins)
+    if decision is None:
+        return
+    if decision.outcome == "held":
+        _capture_held(conn, decision)
+        held = _notice(conn, decision.identity)
+        if projected := notice_decision(conn, held, start, joins):
+            _write_decision(conn, projected)
+    else:
+        _write_decision(conn, decision)
+
+
+def _clear_dispatch_shadow(conn, decision):
+    target = decision.recipient
+    request = decision.witness["request_id"]
+    for kind, identity in (("tell", "send:" + request), ("direct_message", request)):
+        subject = (kind, target, identity)
+        # User tag episodes are independent records. Retire only the derived
+        # entry from this delivery and clear its unfulfilled reply wait.
+        conn.execute(f"DELETE FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}", subject)
+    conn.execute("""DELETE FROM v2_thread_filing_state
+        WHERE source='reply' AND subject_stream=? AND subject_id=?""", (target, request))
+
+
+def file_send(conn, row, start):
+    decision = send_decision(conn, row, start)
+    if decision is None:
+        return
+    if decision.outcome == "held":
+        _capture_held(conn, decision)
+    else:
+        if decision.path == "operator_dispatch":
+            _clear_dispatch_shadow(conn, decision)
+        _write_decision(conn, decision)
+
+
+def _new_rows(conn, table, cursor):
+    saved = _state(conn, cursor)
+    position = saved["position"] if saved else 0
+    return conn.execute(f"SELECT rowid AS filing_rowid,* FROM {table} WHERE rowid>? ORDER BY rowid LIMIT ?",
+                        (position, PAGE)).fetchall()
+
+
+def _waiting_rows(conn, table, key, source, after):
+    return conn.execute(
+        f"""SELECT w.subject_id AS waiting_id,n.* FROM v2_thread_filing_state w
+            LEFT JOIN {table} n ON n.{key}=w.subject_id
+            WHERE w.source=? AND w.subject_stream='' AND w.subject_id>?
+            ORDER BY w.subject_id LIMIT ?""", (source, after, PAGE),
+    ).fetchall()
+
+
+def _forget_wait(conn, source, identity):
+    conn.execute("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream='' AND subject_id=?",
+                 (source, identity))
+
+
+def _next_waiting(page):
+    return page[-1]["waiting_id"] if len(page) == PAGE else ""
+
+
+def _record_only_send(conn, row, start):
+    event = _object(row["event_json"])
+    raw = _object(event.get("raw"))
+    at = _when(row["event_ts"]) or _when(row["recorded_at"])
+    stream = row["stream_id"]
+    if (at is None or at < start or event.get("kind") != "SYSTEM" or event.get("provider") != "composite"
+            or raw.get("assistant_composite_routine_ingress") is not True or raw.get("verb") != "send"):
+        return None
+    seat = _session_conn(conn, stream)
+    generation = seat["session_generation"] if (
+        seat and seat["created_at"] == row["session_created_at"]
+    ) else None
+    cohort = _cohort(conn, stream, generation, at)
+    if cohort is None:
+        return None
+    scope = (stream, row["session_created_at"], row["identity"])
+    identity = "record:" + hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+    return Decision(identity, at, stream, generation, cohort, "record_only", "persisted", "send",
+                    (), {"event_id": row["event_id"], "event_identity": row["identity"]},
+                    gap="record_only_send_source_unavailable", settled_at=at)
+
+
+def _record_only_page(conn, position):
+    return conn.execute("""SELECT * FROM session_event_tail
+        WHERE event_id>? AND identity GLOB 'assistant-ingress:send:*'
+        ORDER BY event_id LIMIT ?""", (position, PAGE)).fetchall()
+
+
+def _settled_notice(conn, row):
+    if row["notice_id"] is None or row["delivered_at"]:
+        return True
+    if row["terminal_reason"] == "unconfirmed_after_bound":
+        return False
+    if row["terminal_reason"] == "folded_into_digest":
+        carrier = _folded_carrier(conn, row, _object(row["metadata"]))
+        return carrier is None or bool(carrier["delivered_at"] or carrier["terminal_at"])
+    return bool(row["terminal_at"])
+
+
+def _changed(conn, decision):
+    if decision is None:
+        return False
+    old = _entry_row(conn, decision.subject)
+    _, placement = _placement(conn, decision)
+    expected = decision.entry(placement)
+    return old is None or _object(old["pointer_json"]) != _object(json.dumps(expected.pointer))
+
+
+class DeliveryFiling:
+    def __init__(self, ledger):
+        self.ledger = ledger
+        self.after_notice = ""
+        self.after_tell = ""
+
+    async def tick(self, joins):
+        def process(conn, write=False):
+            current = self.after_notice, self.after_tell
+            if tags.setting(conn, tags.FILING) != "on" or not (started := _state(conn, "started")):
+                return False, current
+
+            start = tags.instant(started["happened_at"])
+            # Peer filing uses a separate activation high-water mark. Delivery
+            # custody includes inputs received before the first filing tick.
+            tells = _new_rows(conn, TELLS, TELL_CURSOR)
+            notices = _new_rows(conn, OUTBOX, OUTBOX_CURSOR)
+            saved_events = _state(conn, RECORD_ONLY_CURSOR)
+            events = _record_only_page(conn, saved_events["position"] if saved_events else 0)
+            waiting_tells = _waiting_rows(conn, TELLS, "tell_id", TELL_WAIT, self.after_tell)
+            waiting_notices = _waiting_rows(conn, OUTBOX, "notice_id", OUTBOX_WAIT, self.after_notice)
+            after = _next_waiting(waiting_notices), _next_waiting(waiting_tells)
+            if not write:
+                return bool(tells or notices or events or any(
+                    not _tell_pending(row) for row in waiting_tells
+                ) or any(
+                    _settled_notice(conn, row) or _changed(conn, notice_decision(conn, row, start, joins))
+                    for row in waiting_notices
+                )), after
+
+            for row in (*tells, *waiting_tells):
+                if row["tell_id"] is not None:
+                    file_tell(conn, row, start, joins)
+                if _tell_pending(row):
+                    _put_state(conn, TELL_WAIT, row["tell_id"])
+                elif "waiting_id" in row.keys():
+                    _forget_wait(conn, TELL_WAIT, row["waiting_id"])
+            for row in (*notices, *waiting_notices):
+                if decision := notice_decision(conn, row, start, joins):
+                    _write_decision(conn, decision)
+                if not _settled_notice(conn, row):
+                    _put_state(conn, OUTBOX_WAIT, row["notice_id"])
+                elif "waiting_id" in row.keys():
+                    _forget_wait(conn, OUTBOX_WAIT, row["waiting_id"])
+            for row in events:
+                if decision := _record_only_send(conn, row, start):
+                    _write_decision(conn, decision)
+
+            for cursor, page, key in ((TELL_CURSOR, tells, "filing_rowid"),
+                                      (OUTBOX_CURSOR, notices, "filing_rowid"),
+                                      (RECORD_ONLY_CURSOR, events, "event_id")):
+                if page:
+                    _put_state(conn, cursor, "", position=page[-1][key])
+            return True, after
+
+        def write(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return process(conn, write=True)
+
+        changed, after = await self.ledger.store.read_feature(process)
+        if changed:
+            _, after = await self.ledger.write(write)
+        self.after_notice, self.after_tell = after
+
+
+def dispatch_shadow(conn, kind, identity, stream):
+    if kind == "tell" and identity.startswith("send:"):
+        identity = identity[5:]
+    elif kind != "direct_message":
+        return False
+    return any(canonical_dispatch_subject(conn, row) for row in tags.receipt_rows(conn, identity, stream)
+               if _landed_send(row))
+
+
+def resolve(conn, identity):
+    old = _entry_row(conn, _subject(identity))
+    if old is None:
+        return None
+    pointer = _object(old["pointer_json"])
+    start = _when(old["happened_at"])
+    if pointer.get("notice_id"):
+        row = _notice(conn, pointer["notice_id"])
+        decision = notice_decision(conn, row, start, SourceJoins())
+    elif pointer.get("request_id"):
+        rows = tags.receipt_rows(conn, pointer["request_id"], pointer.get("receipt_stream"))
+        decision = next((decision for row in rows if (decision := send_decision(conn, row, start))), None)
+    elif pointer.get("event_id"):
+        row = tags.bound_event(conn, pointer["event_id"])
+        decision = (_record_only_send(conn, row, start)
+                    if row and row["identity"] == pointer.get("event_identity") else None)
+    elif pointer.get("tell_id"):
+        row = conn.execute(f"SELECT * FROM {TELLS} WHERE tell_id=?", (pointer["tell_id"],)).fetchone()
+        decision = tell_decision(conn, row, start, SourceJoins())
+    else:
+        return None
+    if decision is None or decision.identity != identity:
+        return None
+    # Re-read transport proof, but keep the source identity resolved when the
+    # delivery filed. In particular, rebuilding has no producer callbacks to
+    # distinguish a typed inline notice from an unattributed peer receipt.
+    if "sources" in pointer:
+        decision = replace(decision, sources=tuple(map(tuple, pointer["sources"])),
+                           gap=pointer.get("source_gap"))
+    placement = pointer.get("placement") or _placement(conn, decision)[1]
+    return decision.entry(placement)
+
+
+def _retained_tells(conn, start):
+    # Some tells get authoritative proof after their original insertion time.
+    return conn.execute(f"""SELECT t.* FROM {TELLS} t
+        WHERE json_valid(t.reply) AND (created_at>=? OR julianday(json_extract(reply,'$.delivery.proof_event_at'))>=julianday(?)
+               OR julianday(json_extract(reply,'$.delivery.delivery_ack_at'))>=julianday(?))""",
+                        (start.timestamp(), tags.timestamp(start), tags.timestamp(start)))
+
+
+def _notice_receipt_matches(notice, fact):
+    """Require a retained routing key or immutable notice proof."""
+    if notice is None or fact.get("tell_id") != notice["tell_id"]:
+        return False
+    meta = _object(notice["metadata"])
+    if meta.get("terminal_transport_code") == "tell_id_conflict":
+        return False
+    if fact.get("subscription_notice_id") == notice["notice_id"]:
+        return True
+    origin = _object(fact.get("front_desk_delivery"))
+    key = origin.get("id")
+    if origin.get("source_kind") == "notice" and key and key in (notice["notice_id"], meta.get("logical_delivery_id")):
+        return True
+    proof = _object(notice["proof_binding"])
+    return (proof.get("notice_id") == notice["notice_id"] and bool(fact.get("proof_generation"))
+            and fact["proof_generation"] == proof.get("session_generation")
+            and fact.get("proof_state") == "proven"
+            and type(fact.get("proof_event_id")) is int and fact["proof_event_id"] > 0
+            and fact["proof_event_id"] == proof.get("proof_event_id")
+            and fact.get("proof_watermark") == proof.get("pre_input_watermark"))
+
+
+def _has_held_alias(conn, notice_id):
+    return conn.execute(f"""SELECT 1 FROM {OUTBOX} WHERE kind='front_desk_held' AND notice_id!=?
+        AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.logical_delivery_id') END=?
+        LIMIT 1""", (notice_id, notice_id)).fetchone() is not None
+
+
+def _seen_deliveries(conn, start, joins):
+    stamp = tags.timestamp(start)
+    witnessed_notices = set()
+    for row in _retained_tells(conn, start):
+        fact, reply = _tell_payload(row)
+        if not (fact.get("submission_confirmed") is True and reply.get("submission_confirmed") is True
+                and fact.get("delivery_status") == reply.get("delivery_status") == "delivered"):
+            continue
+        at = (_when(fact.get("proof_event_at")) or _when(fact.get("delivery_ack_at"))
+              or _when(fact.get("delivered_at")) or _when(row["created_at"]))
+        if at is None or at < start:
+            continue
+        target = fact.get("to_stream_id") or reply.get("to_stream_id")
+        owner = _outbox_for_tell(conn, row["tell_id"])
+        notice_kind = None
+        if _notice_receipt_matches(owner, fact):
+            decision = notice_decision(conn, owner, start, joins, confirmed_at=at)
+            path = decision.path if decision else "outbox"
+            notice_kind = owner["kind"]
+            witnessed_notices.add(owner["notice_id"])
+        elif (fact.get("outbound_notice") is False and (owner is None or not owner["delivered_at"])) or (
+            owner is None and target and _entry_row(conn, ("tell", target, "tell:" + row["tell_id"])) is not None
+        ):
+            decision = tell_decision(conn, row, start, joins, notice_key_checked=True)
+            path = "tell"
+        else:
+            decision, path = None, "unattributed"
+            notice_kind = owner["kind"] if owner is not None else None
+            if owner is not None and owner["delivered_at"]:
+                # An overlapping settled wrapper cannot prove a second paste.
+                witnessed_notices.add(owner["notice_id"])
+        cohort = decision.cohort if decision else _cohort(conn, target, fact.get("proof_generation"), at)
+        if cohort:
+            yield (cohort, path, "physical", target, decision, fact.get("sender_kind"),
+                   fact.get("sender_service_id"), True, notice_kind)
+
+    sends = tags.history_query(conn, f"""SELECT rowid AS receipt_rowid,* FROM {tags.RECEIPT_TABLE}
+        WHERE created_at>=? AND state='landed' AND delivery='landed' AND submission_confirmed=1
+          AND COALESCE(reason,'') NOT LIKE 'coalesced_replay:%' ORDER BY rowid""", (stamp[:19],))
+    seen = set()
+    for row in sends:
+        if _object(row["meta_json"]).get("assistant_composite") or _when(row["created_at"]) < start:
+            continue
+        target = row["to_stream_id"]
+        key = (target, row["request_id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        decision = send_decision(conn, row, start)
+        proof = _object(_object(row["meta_json"]).get("_input_proof"))
+        cohort = decision.cohort if decision else _cohort(
+            conn, target, proof.get("proof_generation"), _when(row["created_at"]))
+        if cohort:
+            yield (cohort, decision.path if decision else "send", "physical", target, decision,
+                   decision.sender_kind if decision else None, None, False, None)
+
+    for row in conn.execute(f"""SELECT n.* FROM {OUTBOX} n
+            LEFT JOIN {OUTBOX} carrier ON carrier.notice_id=
+                CASE WHEN json_valid(n.metadata) THEN json_extract(n.metadata,'$.folded_into_notice_id') END
+            WHERE julianday(n.delivered_at)>=julianday(?)
+               OR (n.terminal_reason='folded_into_digest' AND julianday(carrier.delivered_at)>=julianday(?))
+               OR (COALESCE(n.terminal_reason,'')!='folded_into_digest'
+                   AND julianday(n.terminal_at)>=julianday(?))""", (stamp, stamp, stamp)):
+        if row["notice_id"] in witnessed_notices:
+            continue
+        meta = _object(row["metadata"])
+        suppressed = row["terminal_reason"] == "persisted_suppressed"
+        if suppressed and (meta.get("delivery_disposition") == "next_wake"
+                           or _has_held_alias(conn, row["notice_id"])):
+            # The exact staging link retains the original delivery identity.
+            continue
+        legacy_gap = suppressed and not meta.get("delivery_disposition")
+        carrier = _folded_carrier(conn, row, meta)
+        carrier_proved = carrier and carrier["delivered_at"] and _object(carrier["metadata"]).get("typed_digest")
+        if row["terminal_reason"] == "folded_into_digest" and not (row["delivered_at"] or carrier_proved):
+            continue
+        effective = carrier if carrier else row
+        target = effective["recipient_stream_id"]
+        decision = notice_decision(conn, row, start, joins)
+        at = _when(effective["delivered_at"] or row["terminal_at"])
+        cohort = decision.cohort if decision else _cohort(conn, target, meta.get("root_generation"), at)
+        if cohort:
+            path = "legacy_suppression" if legacy_gap else decision.path if decision else "outbox"
+            logical = carrier is not None or meta.get("delivery_path") == "genuine_wake"
+            unit = ("logical" if logical else "physical" if row["delivered_at"] else "decision")
+            receipt = conn.execute(f"SELECT * FROM {TELLS} WHERE tell_id=?",
+                                   (row["tell_id"],)).fetchone() if unit == "physical" else None
+            fact, _ = _tell_payload(receipt) if receipt else ({}, {})
+            matched = receipt is not None and _notice_receipt_matches(row, fact)
+            if unit == "physical" and not matched:
+                path, decision = "unattributed", None
+            sender_kind = fact.get("sender_kind") if matched else None
+            service = fact.get("sender_service_id") if matched else None
+            yield cohort, path, unit, target, decision, sender_kind, service, matched, row["kind"]
+
+
+def _startup_cohort(conn, recipient, generation, at):
+    direct = _cohort(conn, recipient, generation, at)
+    if direct:
+        return direct
+    if not generation or not (name := _desk_name(conn)):
+        return None
+    # A successor's initial input can land before the binding swap. Use the
+    # exact generation recorded by the successful swap as the continuity proof.
+    successor = conn.execute("""SELECT 1 FROM v2_assistant_rebind_audit
+        WHERE binding_name=? AND outcome='ok' AND json_valid(new_binding_json)
+          AND json_extract(new_binding_json,'$.stream_id')=?
+          AND json_extract(new_binding_json,'$.generation')=?
+          AND julianday(created_at)>=julianday(?) LIMIT 1""",
+                             (name, recipient, generation, tags.timestamp(at))).fetchone()
+    return "front_desk" if successor else None
+
+
+def _native_gaps(conn, start):
+    startup = Counter()
+    for row in conn.execute("""SELECT host,session_name,delivery_receipt,updated_at
+        FROM v2_spawn_outcomes WHERE state='delivered' AND updated_at>=?
+          AND json_valid(delivery_receipt)
+          AND json_extract(delivery_receipt,'$.transport') IN ('native_argv','direct','staged')""",
+                            (start.timestamp(),)):
+        receipt = _object(row["delivery_receipt"])
+        at = _when(receipt.get("delivery_ack_at")) or _when(row["updated_at"])
+        if at is None or at < start:
+            continue
+        recipient = row["host"] + ":" + row["session_name"]
+        generation = receipt.get("proof_generation") or receipt.get("resume_generation")
+        if generation is None:
+            seat = _session_conn(conn, recipient)
+            born = _when(seat["created_at"]) if seat else None
+            if born is not None and born <= at:
+                generation = seat["session_generation"]
+        if _startup_cohort(conn, recipient, generation, at):
+            startup[receipt["transport"]] += 1
+    beats = dict(conn.execute("""SELECT outcome,count(*) FROM v2_heartbeat_runs
+        WHERE outcome IN ('confirmed','uncertain') AND happened_at>=? GROUP BY outcome""", (start.timestamp(),)))
+    return {
+        "native_startup_prompt": {"retained": startup["native_argv"], "witness": "native_spawn_receipt",
+                                  "staged_paste": startup["staged"], "direct_paste": startup["direct"]},
+        "heartbeat_timer_paste": {"confirmed": beats.get("confirmed", 0), "uncertain": beats.get("uncertain", 0)},
+    }
+
+
+def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_source):
+    """Compare retained physical inputs to ledger rows, with logical members separate."""
+    started = _state(conn, "started")
+    start = _when(since) if since is not None else _when(started["happened_at"]) if started else None
+    if start is None:
+        return {"groups": [], "native_gaps": {}, "decision_outcomes": {}, "unattributed_by_notice_kind": {}}
+    joins = SourceJoins(outbound_subjects, inline_subject)
+    groups = {}
+    unattributed = Counter()
+    for cohort, path, unit, target, decision, sender, service, tell_receipt, notice_kind in _seen_deliveries(
+        conn, start, joins
+    ):
+        if decision:
+            target = decision.recipient
+        group = groups.setdefault((cohort, path, unit, target, sender, service, tell_receipt, notice_kind), {
+            "cohort": cohort, "path": path, "unit": unit, "recipient_stream_id": target,
+            "sender_kind": sender, "service_id": service, "tell_receipt": tell_receipt, "notice_kind": notice_kind,
+            "total": 0,
+            "source_filed": 0, "delivery_filed": 0, "both_filed": 0, "placed": 0,
+            "reasons": Counter(), "placement_bases": Counter(),
+            "dispositions": Counter(), "outcomes": Counter(),
+        })
+        group["total"] += 1
+        if decision is None:
+            if path == "unattributed":
+                unattributed[notice_kind or "unknown"] += 1
+            reason = {"legacy_suppression": "legacy_suppression_evidence_unavailable",
+                      "unattributed": "receipt_ownership_unattributed"}.get(path, "delivery_identity_unavailable")
+            group["reasons"][reason] += 1
+            group["outcomes"]["unverified"] += 1
+            continue
+        group["dispositions"][decision.disposition] += 1
+        group["outcomes"][decision.outcome] += 1
+        entry = _entry_row(conn, decision.subject)
+        entry_available = entry is not None and not entry["source_missing"]
+        delivery_filed = (entry_available
+                          and _object(entry["pointer_json"]).get("outcome") == decision.outcome)
+        reasons = set()
+        if delivery_filed:
+            group["delivery_filed"] += 1
+        elif entry_available:
+            reasons.add("delivery_outcome_mismatch")
+        else:
+            reasons.add("delivery_unfiled")
+        source_rows = [_entry_row(conn, source) for source in decision.sources]
+        source_filed = bool(source_rows) and all(row is not None and not row["source_missing"] for row in source_rows)
+        if source_filed:
+            group["source_filed"] += 1
+        else:
+            reasons.add(decision.gap or ("source_unfiled" if source_rows else "source_unavailable"))
+        if source_filed and delivery_filed:
+            group["both_filed"] += 1
+        bases = set()
+        for source in source_rows:
+            if source:
+                placement = _object(_object(source["pointer_json"]).get("placement"))
+                if placement.get("basis"):
+                    bases.add(placement["basis"])
+        group["placement_bases"].update(bases)
+        _, placement = _placement(conn, decision)
+        actual_tags = tags.live_tags(conn, decision.subject) if entry else []
+        explicitly_none = tags.NONE in actual_tags
+        placed = (any(kind in {"lane", "goal"} for kind, _ in actual_tags)
+                  or (not actual_tags and placement["unknown"] is None))
+        if delivery_filed and placed and not explicitly_none:
+            group["placed"] += 1
+        elif explicitly_none:
+            reasons.add("delivery_placement_marked_none")
+        elif placement["unknown"]:
+            reasons.add(placement["unknown"])
+        group["reasons"].update(reasons)
+
+    decision_outcomes = defaultdict(Counter)
+    for row in conn.execute("""SELECT detail,pointer_json FROM v2_thread_entries
+            WHERE subject_kind='delivery'
+              AND julianday(COALESCE(json_extract(pointer_json,'$.settled_at'),happened_at))>=julianday(?)""",
+                            (tags.timestamp(start),)):
+        pointer = _object(row["pointer_json"])
+        decision_outcomes[pointer.get("disposition", row["detail"])][pointer.get("outcome", "unknown")] += 1
+    return {"since": tags.timestamp(start), "groups": list(groups.values()),
+            "native_gaps": _native_gaps(conn, start), "decision_outcomes": dict(decision_outcomes),
+            "unattributed_by_notice_kind": dict(unattributed)}

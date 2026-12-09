@@ -127,7 +127,6 @@ against retained sources and reports visible gaps under `unfiled`, with send
 coverage marked unavailable if the receipt history cannot be validated.
 Read reason counts and representative IDs on demand.
 
-
 ## Reports and daemon notices
 
 With thread filing on, each accepted report files at ingest, including
@@ -153,12 +152,40 @@ and named gaps for operator tells and untyped service tells. A partial place
 can retain a work item or goal and still report an unresolved lane reason.
 Held notices count their proved sources once. The audit also counts retained
 startup and heartbeat paste gaps and describes the available witnesses.
-Slice 1 delivery entries are not yet filed and are deferred to Part C.
-For repair, use
-`thread-ledger rebuild`. Report entries are
+For repair, use `thread-ledger rebuild`. Report entries are
 reconstructed from the report store and notice entries from the retained
 outbox or typed tell receipt. Rebuild keeps existing tag episodes. A source
 that has aged out stays visible as missing.
+
+## Delivery decisions
+
+With filing enabled, delivery entries record the daemon's disposition for
+the front desk or a bound lead. The dispositions are `immediate`, `next_wake`,
+`record_only` and `dropped`. The pointer records what subsequently happened.
+It also keeps the recipient, the original tell, send or notice reference and
+the underlying subjects. A terminal undeliverable decision appears as
+`failure:delivery` under its original delivery subject.
+
+An attachment records the existing wake receipt and its held members. A
+deadline batch records its own notice and attempt. Logical batch and member
+rows are distinct from physical pane inputs. Retargeting and retries keep the
+admitted delivery ID. The canonical operator message is the source for its
+backend dispatch. The ledger records delivery from the existing transport
+and proof receipts.
+
+The delivery coverage section of `thread-ledger audit --since <timestamp>`
+compares retained notice settlements and input receipts with ledger entries
+by recipient and path, with source, delivery and combined coverage, placed
+share and placement reasons. Delivery coverage requires a stored outcome
+that matches the retained witness. Notice attribution requires an exact retained
+routing key or notice proof. The audit counts other inputs as unattributed by
+candidate notice kind, or as `unknown` if no kind survives. Tell receipt counts
+include the sender kind and its authenticated service identity when recorded.
+Operator tells and untyped
+service tells have named source gaps. Ambiguous legacy suppression appears
+as an evidence gap. The audit counts native startup, direct and staged spawn
+pastes, and heartbeat timer witnesses separately. It includes a verified
+startup for a front desk successor when the input precedes the binding swap.
 
 ## Lane subscriptions
 

@@ -17,6 +17,7 @@ from thread_filing import (
     SOURCES, SPEC_CHANGES, message_entry, read_page, source_time, spec_change_cursor, unread_spec_changes,
 )
 from _shared.specs_service import _resolve_specs_memory_root
+import thread_delivery_events as delivery
 import thread_peer_ingress as peer
 import thread_subscription
 import thread_source_events as source_events
@@ -301,7 +302,6 @@ def _report_audit_lines(reports):
     return lines
 
 
-
 def _source_coverage_lines(heading, groups):
     lines = [heading]
     for group in sorted(groups, key=lambda item: (item["recipient_stream_id"], item["path"])):
@@ -332,6 +332,46 @@ def _notice_audit_lines(notices):
     return lines
 
 
+def _delivery_audit_lines(coverage):
+    def share(value, total):
+        return f"{value}/{total} ({value / total:.1%})" if total else "0/0"
+
+    lines = ["delivery coverage" + (f" since {coverage['since']}" if coverage.get("since") else "")]
+    named_gaps = Counter({"operator_tell_source_out_of_scope": 0, "untyped_service_tell_source_out_of_scope": 0})
+    for group in coverage["groups"]:
+        total = group["total"]
+        sender = group.get("sender_kind")
+        label = f" sender={sender if sender is not None else 'null'}" if group["tell_receipt"] else ""
+        if service := group.get("service_id"):
+            label += f" service={service}"
+        if kind := group.get("notice_kind"):
+            label += f" notice_kind={kind}"
+        lines.append(f"  {group['cohort']} {group['recipient_stream_id']} {group['path']} {group['unit']}{label} "
+                     f"source {share(group['source_filed'], total)}, delivery {share(group['delivery_filed'], total)}, "
+                     f"both {share(group['both_filed'], total)}, placed {share(group['placed'], total)}")
+        for reason, count in sorted(group["reasons"].items()):
+            if reason in named_gaps:
+                named_gaps[reason] += count
+            lines.append(f"    reason {reason} {count}")
+        for basis, count in sorted(group.get("placement_bases", {}).items()):
+            lines.append(f"    placement {basis} {count}")
+    for gap, count in sorted(named_gaps.items()):
+        lines.append(f"  source gap {gap} {count}")
+    for kind, count in sorted(coverage["unattributed_by_notice_kind"].items()):
+        lines.append(f"  unattributed notice kind {kind} {count}")
+    gaps = coverage["native_gaps"]
+    startup = gaps.get("native_startup_prompt", {})
+    heartbeat = gaps.get("heartbeat_timer_paste", {})
+    lines.append(f"  native startup prompt gap {startup.get('retained', 'unavailable')}")
+    lines.append(f"  spawn paste gap direct {startup.get('direct_paste', 'unavailable')}, "
+                 f"staged {startup.get('staged_paste', 'unavailable')}")
+    lines.append(f"  heartbeat paste gap confirmed {heartbeat.get('confirmed', 'unavailable')}, "
+                 f"uncertain {heartbeat.get('uncertain', 'unavailable')}")
+    for disposition, outcomes in sorted(coverage["decision_outcomes"].items()):
+        lines.append(f"  {disposition} " + ", ".join(f"{name} {count}" for name, count in sorted(outcomes.items())))
+    return lines
+
+
 def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
     tags.archived_event_table(conn)
     subjects = conn.execute(f"""SELECT subject_kind,subject_stream,subject_id FROM v2_thread_entries
@@ -345,6 +385,8 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
         question_db = None
         for kind, stream, identity in subjects:
             subject = (kind, stream, identity)
+            if delivery.dispatch_shadow(conn, kind, identity, stream):
+                continue
             if kind == "spec_change":
                 memory_subjects.append(subject)
                 continue
@@ -443,6 +485,7 @@ class ThreadLedger:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 tags.initialize(conn)
+                delivery.initialize(conn)
                 suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
             self.store.no_reply_final_suffix = suffix
         try:
@@ -552,15 +595,18 @@ class ThreadLedger:
                 categories, waiting = audit_rows(conn, since)
                 placement, notices, input_groups = thread_source_audit.audit(conn, since)
                 reports = source_events.audit_reports(conn, since)
+                coverage = delivery.audit(conn, since, outbound_subjects=source_events.outbound_subjects,
+                                          inline_subject=source_events.inline_subject)
                 result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement,
                               report_coverage=reports, notice_coverage=notices,
-                              input_source_coverage={"groups": input_groups}, delivery_entries="not_yet_filed",
+                              input_source_coverage={"groups": input_groups}, delivery_coverage=coverage,
+                              delivery_entries="enabled" if tags.setting(conn, tags.FILING) == "on" else "disabled",
                               memory_cursor=spec_change_cursor(conn))
                 lines = _audit_lines(categories, waiting) + _peer_audit_lines(placement)
                 lines.extend(_report_audit_lines(reports))
                 lines.extend(_notice_audit_lines(notices))
                 lines.extend(_source_coverage_lines("retained input source coverage", input_groups))
-                lines.append("Slice 1 delivery entries are not yet filed. Deferred to the Part C follow-on.")
+                lines.extend(_delivery_audit_lines(coverage))
             else:
                 name = args.get("name")
                 value = tags.setting(conn, name)

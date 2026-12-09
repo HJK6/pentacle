@@ -32,7 +32,7 @@ GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
-                 "ruling", "spec_change", "report", "notice"} | QUESTION_KINDS
+                 "ruling", "spec_change", "report", "notice", "delivery"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
 BARE_KINDS = frozenset({"management", "idea", "issue"})
@@ -533,6 +533,9 @@ def direct_receipt(row):
 def direct_message_entry(conn, row):
     if not direct_receipt(row):
         return None
+    from thread_delivery_events import canonical_dispatch_subject
+    if canonical_dispatch_subject(conn, row):
+        return None
     stream = row["to_stream_id"]
     host, _, seat = stream.partition(":")
     if conn.execute("SELECT 1 FROM sessions WHERE host=? AND session_name=? AND provider='composite'",
@@ -671,6 +674,9 @@ def spec_change_entry(root, commit):
 
 def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=None):
     """Resolve via source identity. Return None only when the source is absent."""
+    if kind == "delivery" and stream in (None, ""):
+        from thread_delivery_events import resolve
+        return resolve(conn, identity)
     if kind in HEARTBEAT_SUBJECTS and stream is not None:
         return heartbeat_entry(conn, (kind, stream, identity))
     if kind == "tell":

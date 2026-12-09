@@ -174,7 +174,7 @@ def _admitted_send(row):
     return row["state"] == "accepted" and row["delivery"] == "persisted" and row["reason"] == "front_desk_held"
 
 
-def _send_message(rows, start):
+def _send_message(conn, rows, start):
     if not rows or rows[0]["receipt_rowid"] <= start.receipt_position:
         return None
     landed = next((row for row in rows if landed_send(row)), None)
@@ -188,6 +188,9 @@ def _send_message(rows, start):
             sender=held["actor_stream_id"], generation=fact.get("sender_generation"),
             pointer={"request_id": held["request_id"], "receipt_rowid": held["receipt_rowid"]},
         )
+    from thread_delivery_events import canonical_dispatch_subject
+    if canonical_dispatch_subject(conn, landed):
+        return None
     time = _instant(landed["created_at"])
     if time is None or time < start.second:
         return None
@@ -217,7 +220,7 @@ def send_message(conn, row, start):
             or (row["actor_stream_id"] or "").startswith("operator:")):
         return None
     rows = tags.receipt_rows(conn, row["request_id"], row["to_stream_id"]).fetchall()
-    message = _send_message(rows, start)
+    message = _send_message(conn, rows, start)
     if message and message.entry.pointer["receipt_rowid"] == row["filing_rowid"]:
         return message
     return None
@@ -238,7 +241,7 @@ def resolve(conn, identity, stream):
         groups = defaultdict(list)
         for row in tags.receipt_rows(conn, native, stream):
             groups[row["to_stream_id"]].append(row)
-        entries = [message.entry for rows in groups.values() if (message := _send_message(rows, start))]
+        entries = [message.entry for rows in groups.values() if (message := _send_message(conn, rows, start))]
         if len(entries) > 1:
             raise ValueError("thread_subject_ambiguous")
         return entries[0] if entries else None

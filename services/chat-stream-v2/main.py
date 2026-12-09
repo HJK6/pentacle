@@ -1226,8 +1226,12 @@ async def run(args: argparse.Namespace) -> int:
     for composite in server.assistant_composites.values():
         composite.owed.server = server
         composite.owed.attach(outbound)
+    from thread_delivery_events import SourceJoins
     from thread_filing import ThreadLedgerFiling
-    outbound.thread_filing = ThreadLedgerFiling(server.thread_ledger)
+    from thread_source_events import inline_subject, outbound_subjects
+    outbound.thread_filing = ThreadLedgerFiling(
+        server.thread_ledger, delivery_sources=SourceJoins(outbound_subjects, inline_subject),
+    )
     from screen_lease import ScreenLease
     screen_lease = ScreenLease(store, [args.local_host, *peers], env_binding=assistant_composite._env_binding)
     server.handlers.update(screen_lease.wire_handlers())

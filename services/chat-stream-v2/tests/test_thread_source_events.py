@@ -200,7 +200,7 @@ def test_typed_outbox_source_rebuild(tmp_path, raw_kind, producer_id, metadata, 
                 conn.execute("DELETE FROM v2_thread_entries WHERE subject_kind='notice'")
 
         await h.store.submit(retarget_and_clear_projection)
-        assert (await ledger.request("rebuild", {}, OPERATOR))["counts"] == {"notice": 1}
+        assert (await ledger.request("rebuild", {}, OPERATOR))["counts"]["notice"] == 1
         rebuilt, = (await ledger.request("timeline", args, OPERATOR))["entries"]
         assert rebuilt["pointer"] == event["pointer"]
 
@@ -287,9 +287,21 @@ def test_error_alert_rebind_preserves_occurrence_not_recipient_key(tmp_path):
     _run(tmp_path, body, front_desk=True)
 
 def test_inline_typed_notice_rebuilds_from_tell_receipt(tmp_path):
+    import json
+
+    from thread_delivery_events import SourceJoins
+    from thread_filing import ThreadLedgerFiling
+    from thread_source_events import inline_subject, outbound_subjects
+
     async def body(h):
-        ledger, filing = await setup_filing(h)
+        ledger, _ = await setup_filing(h)
+        filing = ThreadLedgerFiling(ledger, delivery_sources=SourceJoins(outbound_subjects, inline_subject))
         identity = "restart-notice:fixture"
+
+        def delivery_sources(conn):
+            row = conn.execute("SELECT pointer_json FROM v2_thread_entries WHERE subject_kind='delivery' "
+                               "AND subject_id=?", ("tell:" + identity,)).fetchone()
+            return json.loads(row[0])["sources"]
         assert (await h.comms.tell({"to_stream_id": SEAT_A, "tell_id": identity,
                                     "from_stream_id": "daemon:restart-notice", "text": "Daemon restarted"}
                                    ))["submission_confirmed"]
@@ -298,8 +310,11 @@ def test_inline_typed_notice_rebuilds_from_tell_receipt(tmp_path):
         await filing.tick()
         result = await ledger.request("tags", {"subject": "notice:daemon_restart:" + identity}, OPERATOR)
         assert result["subject"] == ["notice", "", "daemon_restart:" + identity]
+        assert await h.store.read_feature(delivery_sources) == [result["subject"]]
         rebuilt = await ledger.request("rebuild", {}, OPERATOR)
-        assert rebuilt["counts"] == {"notice": 1, "tell": 1} and not rebuilt["missing"]
+        assert rebuilt["counts"] == {"notice": 1, "tell": 1, "delivery": 2}
+        assert not rebuilt["missing"]
+        assert await h.store.read_feature(delivery_sources) == [result["subject"]]
 
     _run(tmp_path, body, front_desk=True)
 
@@ -377,6 +392,78 @@ def test_source_only_audit_reconciles_retained_notices(tmp_path, monkeypatch):
         assert groups["fixture_unclassified"]["filed"] == 0
         assert groups["fixture_unclassified"]["reasons"] == {"notice_source_unclassified": 1}
         assert coverage["native_gaps"] == {"startup_prompt": 0, "heartbeat_paste": 0}
+        assert "retained notice source coverage" in result["text"]
+        assert "retained input source coverage" in result["text"]
+        assert "delivery coverage" in result["text"]
+
+    _run(tmp_path, body, front_desk=True)
+
+
+def test_combined_thread_audit_counts_physical_coverage_and_named_gaps(tmp_path, monkeypatch):
+    import time
+
+    from thread_delivery_events import SourceJoins
+    from thread_filing import ThreadLedgerFiling
+    from thread_source_events import inline_subject, outbound_subjects
+    import thread_tags as tags
+
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        filing = ThreadLedgerFiling(ledger, delivery_sources=SourceJoins(outbound_subjects, inline_subject))
+        h.comms.front_desk_digest = h.composite.front_desk_digest
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        async def paste(name, text, *, on_enter=None):
+            if on_enter:
+                on_enter(time.monotonic())
+            h.tmux.inputs.append((name, text))
+            identity = f"combined-audit-{len(h.tmux.inputs)}"
+            await h.store.append_session_event(SEAT_A, {
+                "kind": "USER", "provider": "claude", "text": text, "timestamp": tags.timestamp(),
+                "raw": {"jsonl_record_uuid": identity},
+            }, identity=identity, limit=100)
+
+        start = tags.timestamp(tags.instant(tags.timestamp()).replace(microsecond=0))
+        with monkeypatch.context() as patch:
+            patch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
+            patch.setattr(h.tmux, "paste", paste)
+            for key, kind in (("typed-wake", "wake"), ("unclassified", "fixture_unclassified"), ("old-wake", "wake")):
+                await queue.enqueue(kind=kind, dedupe_key=key, tell_id=key, recipient_stream_id=SEAT_A,
+                                    body="Wake now", metadata={"lane_id": LANE})
+                assert await queue.deliver_now(key)
+
+        def remove_legacy_routing(conn):
+            with conn:
+                conn.execute("""UPDATE v2_tell_deliveries
+                    SET reply=json_remove(reply,'$.delivery.front_desk_delivery') WHERE tell_id='old-wake'""")
+
+        await h.store.submit(remove_legacy_routing)
+        assert (await h.server._on_tell({
+            "to_stream_id": SEAT_A, "text": "GATE Operator tell", "tell_id": "operator-gap",
+            "_auth_context": {"operator_authenticated": True, "operator_principal": "operator:fixture"},
+        }))["submission_confirmed"]
+        assert (await h.server._on_tell({
+            "to_stream_id": SEAT_A, "text": "GATE An untyped service tell", "tell_id": "service-gap",
+            "_auth_context": {"service_authenticated": True, "service_actor": "service:fixture"},
+        }))["submission_confirmed"]
+        await filing.tick()
+        result = await ledger.request("audit", {"since": start}, OPERATOR)
+        coverage = result["delivery_coverage"]
+        groups = {(group["path"], group["sender_kind"], group["notice_kind"]): group for group in coverage["groups"]}
+        assert ("outbox", "unknown", "wake") in groups, result["text"]
+        filed = groups["outbox", "unknown", "wake"]
+        assert (filed["total"], filed["source_filed"], filed["delivery_filed"], filed["both_filed"],
+                filed["placed"]) == (1, 1, 1, 1, 1)
+        assert groups["outbox", "unknown", "fixture_unclassified"]["delivery_filed"] == 1
+        assert groups["unattributed", "unknown", "wake"]["delivery_filed"] == 0
+        assert coverage["unattributed_by_notice_kind"] == {"wake": 1}
+        assert groups["tell", "service", None]["service_id"] == "service:fixture"
+        assert groups["tell", "operator", None]["reasons"]["operator_tell_source_out_of_scope"] == 1
+        assert h.inputs_at(SEAT_A) == sum(group["total"] for group in groups.values()) == 5
+        assert "unattributed notice kind wake 1" in result["text"]
+        assert "source gap operator_tell_source_out_of_scope 1" in result["text"]
+        assert "source gap untyped_service_tell_source_out_of_scope 1" in result["text"]
+        assert "native startup prompt gap 0" in result["text"]
+        assert "heartbeat paste gap confirmed 0, uncertain 0" in result["text"]
 
     _run(tmp_path, body, front_desk=True)
 
@@ -684,7 +771,7 @@ def test_held_audit_counts_original_sources_once(tmp_path, monkeypatch, carrier_
         group, = audit["notice_coverage"]["groups"]
         assert (group["path"], group["carrier_path"], group["total"], group["filed"]) == (
             "front_desk_held", carrier_path, 2, 2)
-        assert audit["delivery_entries"] == "not_yet_filed"
+        assert audit["delivery_entries"] == "enabled"
 
         # The carrier still proves its two members after an original admission ages out.
         def expire_one_receipt(conn):
