@@ -11,6 +11,12 @@ Set all four required variables before either route (there are no defaults):
 - `PENTACLE_RELEASE_DAEMON_URL`: URL for the read-only WebSocket welcome probe.
 - `PENTACLE_RELEASE_RECORD_DIR` (optional): existing directory for release JSON records.
 - `PENTACLE_RELEASE_PROBE_TARGET` (optional): stream to receive restart delivery probes.
+- `PENTACLE_RELEASE_PREIMAGE_DIR` (optional): new absolute directory for the
+  stopped pair of SQLite/APFS clones. The parent must exist on the same volume
+  outside the database directory.
+- `PENTACLE_RELEASE_CANDIDATE_PLIST` (optional): absolute path to a staged
+  LaunchAgent with only environment changes. Requires the stopped-store route.
+  Keep the prior LaunchAgent installed when invoking either release entry point.
 
 From the tooling worktree:
 
@@ -25,6 +31,39 @@ daemon requirements and helper identity. Helper changes require the helper route
 Dry-run fetches, but never checks out or restarts.
 The real run checks out the target and requires a new PID and matching welcome.
 If they do not appear, it restores the prior checkout and restarts the prior.
+
+### Stopped-store and mode-changing releases
+
+Pause known polling readers through the stopped clone. The release waits for
+launchd to drop the label and for the old daemon PID to exit. It checks both
+SQLite stores, including their sidecars, for open descriptors. A transient
+holder can clear within 30 seconds. A persistent holder stops the release and
+the preimage log names its PID and process. The clone makes a final independent
+holder check. Keep the reader pause in effect until the clone finishes.
+
+When a candidate LaunchAgent is supplied, the tooling checks the changed
+environment keys against the prior loaded job and retains the exact prior and
+candidate bytes, digests and permissions in a private sibling directory named
+`<preimage>.launchd`. Dry-run checks admission without creating this directory.
+The real run installs the candidate after the clone, then checks the loaded
+environment at the new serving PID. Automatic put-back stops the candidate
+before restoring the exact prior plist and bootstrapping the prior code.
+Keep the sibling directory, clone receipt and attempt log for recovery.
+
+For an authorized later put-back, stop the candidate job with
+`release_launchd.py stop <gui-domain/label> <candidate-pid>` using runtime Python.
+Run `release_launchd.py install <installed-plist> <preimage>.launchd prior` before
+starting the prior checkout. After bootstrap, verify the loaded mode and
+permissions with `release_launchd.py verify <installed-plist> <preimage>.launchd prior <serving-pid>`,
+and run the normal prior SHA and service readbacks.
+
+Use the same `release_launchd.py stop` step for a web apply or put-back before
+replacing its plist and bootstrapping. Wait for explicit job absence. If launchd
+cannot establish that state within the bounded wait, hold the release for
+recovery and retain the failed attempt.
+
+### Other outcomes
+
 With no running daemon PID, the run instead puts back the named commit: it must
 already be in the checkout, be an ancestor of it and keep the requirements. The
 run checks it out, starts the job (bootstrap when it is not loaded) and waits for
