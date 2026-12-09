@@ -146,7 +146,11 @@ async function sidebarFromInventory(ctx) {
 
 // A local tmux slot: attach, type (round trip), resize, kill — session survives.
 async function slotAttachTypeResizeKill(ctx) {
-  const { session, report, cdp, timeoutMs, tmux, runtime } = ctx;
+  const { session, report, cdp, timeoutMs, tmux, runtime, url } = ctx;
+  const { origin, pathname } = new URL(url);
+  await session.waitFor(
+    `location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(pathname)} && typeof window.cc?.checkSession === "function"`,
+    { timeoutMs, label: 'PTY bridge on the expected page' });
   const sessionName = `ptest-web-${process.pid}-${Date.now().toString(36)}`;
   runtime.tmuxSession = sessionName;
   tmux(['new-session', '-d', '-s', sessionName, 'sh', '-c', 'stty raw -echo; exec cat']);
