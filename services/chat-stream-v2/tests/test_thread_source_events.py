@@ -46,7 +46,7 @@ def test_report_rpc_files_at_ingest_even_without_parent(tmp_path, status, kind, 
     _run(tmp_path, body, front_desk=True)
 
 
-def test_tracking_escalation_files_its_own_occurrence(tmp_path):
+def test_tracking_escalation_files_the_original_notice_once(tmp_path):
     async def body(h):
         ledger, filing = await setup_filing(h)
         queue = OutboundNoticeQueue(h.store, h.comms)

@@ -1666,7 +1666,10 @@ async def shutdown(budget: ShutdownBudget, *, server, spawnctl, tasks, composite
     server_s = budget.remaining(8.0)
     await budget.step("server", server.close(deadline=time.monotonic() + max(0.0, server_s - SERVER_CLOSE_MARGIN_S)),
                       cap=8.0)
-    await budget.step("thread-delivery-shadow", server.thread_ledger.shadow.stop(), cap=2.0)
+    ledger = getattr(server, "thread_ledger", None)
+    shadow = getattr(ledger, "shadow", None)
+    if shadow is not None:
+        await budget.step("thread-delivery-shadow", shadow.stop(), cap=2.0)
     await budget.step("notify", notify.stop(), cap=2.0)
     await budget.step("assets", assets.stop(), cap=2.0)
     await budget.step("lifecycle", lifecycle.stop(reason="signal"), cap=2.0)
