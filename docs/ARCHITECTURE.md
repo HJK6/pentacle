@@ -91,6 +91,9 @@ A hosted profile supplies the daemon credential and terminal transports for a
 browser-only client. Separate instances can use separate profiles, ports and
 login boundaries. [Web host profiles](../configs/README.md) documents the
 configuration shape; a profile does not change the daemon's responsibilities.
+Assistant Markdown links to local files use the authenticated, event-bound
+[file open route](web_local_file_links.md); the browser never supplies a host
+or an unmatched path.
 
 ## Local persistence
 
