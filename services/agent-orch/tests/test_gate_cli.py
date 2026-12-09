@@ -37,7 +37,7 @@ def test_gate_parser_requires_expectation_and_preserves_child_flags():
     ]) == 2
 
 
-async def launch(tmp_path, handler, *command, max_seconds=7, run_args=(), started=None):
+async def run_cli(tmp_path, handler, *argv, started=None):
     async with websockets.serve(handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         env = {
@@ -49,8 +49,7 @@ async def launch(tmp_path, handler, *command, max_seconds=7, run_args=(), starte
             "PENTACLE_GATE_TEST_POLL_SECONDS": "0.05", "PENTACLE_GATE_TEST_GRACE_SECONDS": "0.15",
         }
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "agent_orch.cli", "gate", "run", "--spec", "fixture", "--commit", "a" * 40,
-            "--expect-seconds", "1", "--max-seconds", str(max_seconds), *run_args, "--", *command, env=env,
+            sys.executable, "-m", "agent_orch.cli", "gate", *argv, env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         helper = asyncio.create_task(started(process)) if started else None
@@ -63,6 +62,38 @@ async def launch(tmp_path, handler, *command, max_seconds=7, run_args=(), starte
             if process.returncode is None:
                 process.kill()
                 await process.wait()
+
+
+async def launch(tmp_path, handler, *command, max_seconds=7, run_args=(), started=None):
+    return await run_cli(tmp_path, handler, "run", "--spec", "fixture", "--commit", "a" * 40,
+                         "--expect-seconds", "1", "--max-seconds", str(max_seconds), *run_args, "--", *command,
+                         started=started)
+
+
+def test_quiet_claim_cli_sends_owner_only_on_add(tmp_path):
+    received = []
+
+    async def reply(ws):
+        await ws.send(json.dumps({"type": "welcome"}))
+        hello = json.loads(await ws.recv())
+        assert hello["stream_token"] == "fake-retired-token"
+        await ws.send(json.dumps({"type": "ready"}))
+        request = json.loads(await ws.recv())
+        received.append(request)
+        await ws.send(json.dumps({"type": request["type"] + ".ok", "request_id": request["request_id"],
+                                  "id": "quiet-fixture"}))
+
+    async def scenario():
+        add = await run_cli(tmp_path, reply, "quiet", "add", "--daily", "10:00-10:04",
+                            "--reason", "restart", "--owner", "fixture:release")
+        remove = await run_cli(tmp_path, reply, "quiet", "remove", "quiet-fixture")
+        assert add[0] == remove[0] == 0, (add, remove)
+
+    asyncio.run(scenario())
+    add, remove = received
+    assert (add["type"], add["owner"], add["daily"]) == (PREFIX + "quiet_add", "fixture:release", "10:00-10:04")
+    assert (remove["type"], remove["id"]) == (PREFIX + "quiet_remove", "quiet-fixture")
+    assert "owner" not in remove
 
 
 class ScriptedDaemon:

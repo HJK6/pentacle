@@ -81,7 +81,7 @@ def initialize(conn):
             start_minute INTEGER NOT NULL, end_minute INTEGER NOT NULL, reason TEXT NOT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS gate_quiet_claim_owners (
-            id TEXT PRIMARY KEY REFERENCES gate_quiet_windows(id) ON DELETE CASCADE,
+            id TEXT PRIMARY KEY,
             owner_stream TEXT NOT NULL, owner_generation TEXT NOT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS gate_poll_clock (
