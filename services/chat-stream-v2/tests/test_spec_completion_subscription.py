@@ -161,7 +161,8 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
             assert submissions == default_inputs
             await queue.drain_once()
             matching = (await ledger.request("timeline", {"lane": LANE}, OPERATOR))["entries"]
-            assert {row["entry_kind"] for row in matching} == {"spec_completion", "lane_update"}
+            source_kinds = {row["entry_kind"] for row in matching if row["subject_kind"] != "delivery"}
+            assert source_kinds == {"spec_completion", "lane_update"}
             [completion] = [row for row in matching if row["detail"] == ITEM]
             [other] = (await ledger.request("timeline", {"lane": OTHER_LANE}, OPERATOR))["entries"]
             assert other["entry_kind"] == "spec_completion"
@@ -174,6 +175,14 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
             assert (await decision(other_id))["decision"] == "default"
             admitted = await decision(event_id)
             assert admitted["decision"] == ("subscription" if expected else "default")
+            delivery_rows = [row for row in matching if row["subject_kind"] == "delivery"]
+            if expected:
+                [delivery] = delivery_rows
+                assert delivery["subject_id"] == admitted["notice_id"]
+                assert delivery["detail"] == expected
+                assert delivery["pointer"]["sources"] == [["spec_completion", "", event_id]]
+            else:
+                assert delivery_rows == []
 
             def notices(conn):
                 return list(conn.execute("SELECT notice_id, kind, json_extract(metadata,'$.lane_event_id') "

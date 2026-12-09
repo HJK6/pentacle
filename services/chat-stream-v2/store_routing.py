@@ -3107,22 +3107,31 @@ class _RoutingStoreMixin:
         reason: str,
         next_action: str,
         undeliverable: bool = False,
+        delivery_disposition: str | None = None,
+        terminal_transport_code: str | None = None,
     ) -> bool:
         stamp = _routing_iso_now()
+        evidence = {
+            key: value for key, value in (
+                ("delivery_undeliverable", True if undeliverable else None),
+                ("delivery_disposition", delivery_disposition),
+                ("terminal_transport_code", terminal_transport_code),
+            ) if value is not None
+        }
 
         def _op(conn: sqlite3.Connection) -> bool:
             cur = conn.execute(
                 """UPDATE v2_outbound_notices
                    SET terminal_at=?, terminal_reason=?, last_error=?, next_action=?,
-                       metadata=CASE WHEN kind='lane_digest'
-                         AND json_extract(metadata,'$.front_desk_digest')=1
-                         AND ?
-                         THEN json_set(metadata,'$.event_kind','failure','$.event_detail','delivery')
-                         ELSE metadata END,
+                       metadata=CASE WHEN ? THEN json_patch(
+                           CASE WHEN kind='lane_digest' AND json_extract(metadata,'$.front_desk_digest')=1
+                                     AND ? THEN json_set(metadata,'$.event_kind','failure','$.event_detail','delivery')
+                                ELSE metadata END, ?) ELSE metadata END,
                        lease_owner=NULL, lease_until=NULL
                    WHERE notice_id=? AND lease_owner=?
                      AND delivered_at IS NULL AND terminal_at IS NULL""",
-                (stamp, reason[:400], reason[:400], next_action[:400], undeliverable, notice_id, owner),
+                (stamp, reason[:400], reason[:400], next_action[:400], bool(evidence), undeliverable,
+                 json.dumps(evidence), notice_id, owner),
             )
             conn.commit()
             return cur.rowcount == 1

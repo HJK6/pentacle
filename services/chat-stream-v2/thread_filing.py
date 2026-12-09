@@ -6,6 +6,7 @@ import json
 import logging
 
 import store_lifecycle_authority
+import thread_delivery_events as delivery
 import thread_peer_ingress as peer
 import thread_subscription
 import thread_source_events as source_events
@@ -249,8 +250,10 @@ def _file_reply(conn, row, decision):
 
 
 class ThreadLedgerFiling:
-    def __init__(self, ledger):
+    def __init__(self, ledger, *, delivery_sources=None):
         self.ledger = ledger
+        self.delivery_sources = delivery_sources or delivery.SourceJoins()
+        self.delivery_filing = delivery.DeliveryFiling(ledger)
         self.lock = asyncio.Lock()
         self.reply_start = None
         self.reply_end = None
@@ -358,6 +361,9 @@ class ThreadLedgerFiling:
                     source_events.file_inline(conn, row, snapshot)
             if peer_messages:
                 peer.file_messages(conn, peer_messages, snapshot=snapshot)
+            if source == "receipts":
+                for row in rows:
+                    delivery.file_send(conn, row, started)
             conn.execute("""INSERT INTO v2_thread_filing_state(source,position,happened_at) VALUES (?,?,?)
                 ON CONFLICT(source,subject_stream,subject_id) DO UPDATE
                 SET position=excluded.position,happened_at=excluded.happened_at""",
@@ -635,6 +641,10 @@ class ThreadLedgerFiling:
                     checked[source] = await self._ask_source(source)
                 except Exception:
                     log.exception("subsystem=thread_filing source=%s action=page_failed", source)
+            try:
+                await self.delivery_filing.tick(self.delivery_sources)
+            except Exception:
+                log.exception("subsystem=thread_filing source=delivery action=page_failed")
             if self.ledger.memory_root is not None:
                 try:
                     checked[SPEC_CHANGES] = await self._ask_spec_changes()

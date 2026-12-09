@@ -526,14 +526,17 @@ class OutboundNoticeQueue:
             if kind == "work_item_tracking":
                 return await self._retry(row, reason, "recheck the item, current front desk and original tell receipt")
             if code in _TERMINAL_CODES:
-                await self._terminal(row, reason, "inspect the terminal notice reason and recipient lifecycle")
+                await self._terminal(
+                    row, reason, "inspect the terminal notice reason and recipient lifecycle",
+                    failure_code=code,
+                )
                 return "terminal"
             return await self._retry(row, reason, "retry after the recorded backoff",
                                      proof_pending=self._pending_digest(row))
 
         if isinstance(reply, dict) and reply.get("assistant_backend_ingress") == "persisted_suppressed":
             await self._terminal(row, "persisted_suppressed", "routine ingress persisted without provider delivery",
-                                 disposition=reply.get("front_desk_disposition"))
+                                 disposition=reply.get("front_desk_disposition") or "record_only")
             return "terminal"
         from account_pool_control import POOL_ERRORS
         if isinstance(reply,dict) and reply.get("error_code") in POOL_ERRORS:
@@ -674,13 +677,16 @@ class OutboundNoticeQueue:
         return isinstance(recipient, dict) and str(recipient.get("status") or "") == "closed"
 
     async def _terminal(self, row: dict[str, Any], reason: str, next_action: str,
-                        *, disposition: str | None = None, undeliverable: bool = False) -> None:
+                        *, disposition: str | None = None, undeliverable: bool = False,
+                        failure_code: str | None = None) -> None:
         committed = await self.store.terminal_outbound_notice(
             str(row["notice_id"]),
             owner=self.owner,
             reason=reason or "terminal outbound notice failure",
             next_action=next_action or "inspect the outbound notice row",
             undeliverable=undeliverable,
+            delivery_disposition={"hold": "next_wake", "drop": "dropped"}.get(disposition, disposition),
+            terminal_transport_code=failure_code,
         )
         if (committed and undeliverable and row.get('kind') == NOTICE_KIND_LANE_DIGEST
                 and self.front_desk_digest is not None):
