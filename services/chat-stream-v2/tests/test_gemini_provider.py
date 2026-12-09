@@ -65,6 +65,66 @@ def test_gemini_effort_is_cli_default_only():
             spawn_profiles.resolve_spawn(provider="gemini", model=model, effort="high")
 
 
+def test_agy_identity_and_tty_launch_fail_closed(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    cwd = tmp_path / "working dir"
+    cwd.mkdir()
+    binary = tmp_path / "agy"
+    binary.write_text(f"#!{sys.executable}\n" + '''import json,os,sys
+from pathlib import Path
+home=Path(os.environ['HOME'])
+args=sys.argv[1:]
+if any(key in os.environ for key in ('GEMINI_API_KEY','GOOGLE_API_KEY','AGY_ADC_AUTH')):
+ (home/'bad_env').write_text('alternate authentication leaked')
+if args == ['--version']:
+ print('1.5.23')
+elif args == ['--log-file','/dev/stderr','models']:
+ identity=(home/'identity').read_text()
+ if identity != 'missing':
+  print('applyAuthResult: email='+identity+', authMethod=consumer, quotaProject=',file=sys.stderr)
+  print('OAuth: authenticated successfully as '+identity,file=sys.stderr)
+else:
+ (home/'invocation').write_text(json.dumps({'argv':args,'cwd':os.getcwd(),'tty':os.isatty(1)}))
+''')
+    binary.chmod(0o700)
+    machine = launch.local_machine("local", cwd=str(cwd), gemini_bin=str(binary),
+                                   gemini_account_email="expected@example.invalid",
+                                   gemini_account_home=str(home), gemini_account_uid=str(os.getuid()))
+    (home / "identity").write_text("expected@example.invalid")
+    plan = launch.build_launch(machine, provider="gemini", tmux_session="test",
+                               launch_model="gemini-4-hydrogen-low", launch_effort="low")
+    assert not plan.session_id and not plan.jsonl_path
+    for identity in ("other@example.invalid", "missing"):
+        (home / "identity").write_text(identity)
+        assert _run(plan, home) != 0
+        assert not (home / "invocation").exists()
+    (home / "identity").write_text("expected@example.invalid")
+    assert _run(plan, home, extra_env={"GEMINI_API_KEY": "fixture", "GOOGLE_API_KEY": "fixture",
+                                       "AGY_ADC_AUTH": "1"}) == 0
+    assert not (home / "bad_env").exists()
+    assert json.loads((home / "invocation").read_text()) == {
+        "argv": ["--model", "gemini-4-hydrogen-low", "--effort", "low"],
+        "cwd": str(cwd), "tty": True}
+    neon = launch.build_launch(machine, provider="gemini", tmux_session="test",
+                                launch_model="gemini-4-neon-low", launch_effort="low")
+    assert _run(neon, home) == 0
+    assert json.loads((home / "invocation").read_text())["argv"] == [
+        "--model", "gemini-4-neon-low", "--effort", "low"]
+    from dataclasses import replace
+    (home / "invocation").unlink()
+    wrong_home = replace(machine, gemini_account_home=str(tmp_path / "different"))
+    refused = launch.build_launch(wrong_home, provider="gemini", tmux_session="test",
+                                  launch_model="gemini-4-hydrogen-low", launch_effort="low")
+    assert _run(refused, home) != 0
+    assert not (home / "invocation").exists()
+    for model, effort in (("gemini-4-carbon-low", "low"), ("gemini-4-hydrogen-low", "high"),
+                          ("gemini-3.1-pro-preview", "default")):
+        with pytest.raises(ValueError, match="agy_launch_unsupported"):
+            launch.build_launch(machine, provider="gemini", tmux_session="test",
+                                launch_model=model, launch_effort=effort)
+
+
 def _recording(home, project, sid=SID):
     path = home / ".gemini" / "tmp" / project / "chats" / f"session-2026-10-23T00-00-{sid[:8]}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,9 +159,9 @@ def _plan(machine, **kwargs):
                                launch_model="gemini-3.1-pro-preview", launch_effort="default", **kwargs)
 
 
-def _run(plan, home, *, timeout=6):
+def _run(plan, home, *, timeout=6, extra_env=None):
     master, slave = pty.openpty()
-    proc = subprocess.Popen(["/bin/sh", "-c", plan.command], env={"HOME": str(home), "PATH": "/usr/bin:/bin:/opt/homebrew/bin"},
+    proc = subprocess.Popen(["/bin/sh", "-c", plan.command], env={"HOME": str(home), "PATH": "/usr/bin:/bin:/opt/homebrew/bin", **(extra_env or {})},
                             stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
     os.close(slave)
     try:
@@ -312,6 +372,57 @@ def test_daemon_tuple_resolution_carries_native_identity_and_configured_binary(t
     assert overrides["jsonl_path"].endswith(f"/.gemini/sessions/{SID}.jsonl")
     assert overrides["observer_binding"]["executable"] == machine.gemini_bin
     assert "--session-id" in command
+
+
+def test_agy_admission_rejects_unsupported_requests_before_launch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import spawnctl
+    from sessions import VerbError
+    machine = launch.local_machine("local", cwd=str(tmp_path), gemini_bin=str(tmp_path / "agy"),
+                                   gemini_account_email="expected@example.invalid",
+                                   gemini_account_home=str(tmp_path), gemini_account_uid=str(os.getuid()))
+    ctl = spawnctl.SpawnCtl(store=None, sessions=SimpleNamespace(local_host="local"),
+                            tmux=object(), machine=machine, hosts=None)
+    class Runtime:
+        def manages(self, host):
+            return False
+        async def enrolled(self, host):
+            return False
+        async def authorize_choice(self, message):
+            if not message.get("_authorized"):
+                from provider_accounts import AccountError
+                raise AccountError("account_control_unauthorized")
+    ctl.account_runtime = Runtime()
+    def resolve_spawn(*, provider, model, effort, **kwargs):
+        return {"provider": provider, "model": model, "effort": effort,
+                "spawn_profile": "fixture", "catalog_version": "fixture", "resolution_source": "fixture"}
+    monkeypatch.setattr(spawnctl, "resolve_spawn", resolve_spawn)
+    base = {"provider": "gemini", "model": "gemini-4-hydrogen-low", "effort": "low",
+            "account": "ours", "_authorized": True}
+    for changes in ({"account": "other"}, {"account": None}, {"_authorized": False},
+                    {"model": "gemini-4-carbon-low"}, {"effort": "high"},
+                    {"initial_prompt": "hello"}, {"initial_prompt_blob_sha": "sha"},
+                    {"_native_initial_prompt_path": "/tmp/brief"}, {"resume_session_id": "id"},
+                    {"handoff": True}, {"command": "echo bypass"}, {"ready_marker": "x"}):
+        # Handoff resolves through a separate path before this gate; test the
+        # other disallowed requests here and its rejection at its own seam.
+        if changes.get("handoff"):
+            continue
+        with pytest.raises(VerbError):
+            asyncio.run(ctl._resolve_launch({**base, **changes}, "local", "fixture"))
+    with pytest.raises(VerbError):
+        asyncio.run(ctl._resolve_launch(base, "remote", "fixture"))
+    _, resolution, overrides = asyncio.run(ctl._resolve_launch(base, "local", "fixture"))
+    assert resolution["account"] == overrides["observer_binding"]["account_alias"] == "ours"
+
+
+def test_agy_readiness_requires_exact_idle_model_and_no_trust_prompt():
+    from boot_ready import agy_prompt_ready
+    pane = "> Auto mode: edits & safe commands auto-approved\n? for shortcuts  auto · Gemini 4 Hydrogen · low\n"
+    assert agy_prompt_ready(pane, "gemini-4-hydrogen-low")
+    assert not agy_prompt_ready(pane, "gemini-4-neon-low")
+    assert not agy_prompt_ready(pane + "Do you trust this folder?", "gemini-4-hydrogen-low")
+    assert not agy_prompt_ready(pane.replace("> Auto mode:", "> a draft"), "gemini-4-hydrogen-low")
 
 
 def test_parallel_tool_results_do_not_include_sibling_outputs():
