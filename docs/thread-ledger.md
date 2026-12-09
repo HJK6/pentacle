@@ -316,7 +316,7 @@ reason.
 
 `thread.delivery.request.enabled` turns requests on. It defaults to `off`.
 While it is off, or while filing is off, the command is refused with a
-one-line pointer to the old route (a tell to the lane lead or Bart).
+one-line pointer to the old route (a tell to the lane lead or the front desk).
 Turning it off stops new requests, and notices already queued still deliver.
 
 ### A lane's rows
