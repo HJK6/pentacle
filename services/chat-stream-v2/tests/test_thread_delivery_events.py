@@ -461,6 +461,15 @@ def test_generation_fenced_queue_receipt_keeps_exact_origin(tmp_path, monkeypatc
         _capture_notice_proof(h, monkeypatch, SEAT_B)
         queue = OutboundNoticeQueue(h.store, h.comms)
         generation = h.gen[SEAT_B]
+        paste = h.tmux.paste
+
+        async def verify_prepared(name, text, **kwargs):
+            prepared = (await h.store.get_tell_delivery("fenced"))["delivery"]
+            assert prepared["outbound_notice_id"] == "fenced"
+            assert prepared["submission_confirmed"] is False
+            await paste(name, text, **kwargs)
+
+        monkeypatch.setattr(h.tmux, "paste", verify_prepared)
         if kind == "thread_delivery":
             # Slice 4 is off here. Supply its approved generation fence at
             # the same queue-to-Comms seam without changing the producer.
