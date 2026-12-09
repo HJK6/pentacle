@@ -562,8 +562,10 @@ def test_pre_fix_unstamped_queue_receipts_use_exact_bounded_cohort(tmp_path, mon
                 conn.execute("UPDATE v2_thread_filing_state SET happened_at=? WHERE source=?",
                              (tags.timestamp(fixed_at), delivery.OUTBOX_ROLLOUT_STATE))
                 conn.execute("""UPDATE v2_tell_deliveries
-                    SET created_at=?,reply=json_set(reply,'$.delivery.outbound_notice_id',?) WHERE tell_id='old-queue'""",
-                             (created.timestamp(), key))
+                    SET created_at=?,reply=json_set(reply,'$.delivery.outbound_notice_id',?,
+                        '$.delivery.front_desk_delivery',json(?)) WHERE tell_id='old-queue'""",
+                             (created.timestamp(), key, json.dumps(
+                                 {"id": "old-queue", "source_kind": "notice"} if key == "wrong-notice" else None)))
 
         for created, key, expected in (
             (rollout - timedelta(microseconds=1), None, "unattributed"),

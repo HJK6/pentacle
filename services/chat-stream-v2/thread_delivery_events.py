@@ -849,7 +849,9 @@ def _notice_receipt_matches(notice, fact):
     meta = _object(notice["metadata"])
     if meta.get("terminal_transport_code") == "tell_id_conflict":
         return False
-    if notice["notice_id"] in (fact.get("outbound_notice_id"), fact.get("subscription_notice_id")):
+    if notice_id := fact.get("outbound_notice_id"):
+        return notice_id == notice["notice_id"]
+    if fact.get("subscription_notice_id") == notice["notice_id"]:
         return True
     origin = _object(fact.get("front_desk_delivery"))
     key = origin.get("id")
