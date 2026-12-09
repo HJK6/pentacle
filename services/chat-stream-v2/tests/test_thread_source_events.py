@@ -141,6 +141,13 @@ def test_report_projection_failure_rolls_back_only_the_filing(tmp_path, monkeypa
      "advisor_session_failed", "advisor-session-failed:r1"),
     ("assistant_lane_ruling_result", "assistant-authority-lost:authority:g1:1", {},
      "assistant_authority_lost", "assistant-authority-lost:authority:g1:1"),
+    *(("assistant_lane_ruling_result", f"authority-restore:{event}:episode:1", {},
+       event, f"authority-restore:{event}:episode:1") for event in (
+        "authority_restore_exhausted", "authority_restore_inhibited", "authority_restore_ineligible",
+        "authority_restore_rate_limited", "authority_restore_unresolved",
+    )),
+    ("assistant_lane_ruling_result", "authority-restore:authority_restored:episode:1", {},
+     "assistant_authority_restored", "authority-restore:authority_restored:episode:1"),
     ("assistant_lane_ruling_request", "assistant-lane-ruling:r1:g1", {"ruling_request_id": "r1"},
      "assistant_lane_ruling_request", "assistant_lane_ruling_request:r1"),
     ("assistant_composite_authority", "legacy-operation:fixture", {},
@@ -666,5 +673,41 @@ def test_input_audit_reports_bound_lead_and_authenticated_tell_gaps(tmp_path):
         assert service["reasons"] == {"untyped_service_tell_source_out_of_scope": 1}
         assert groups["front_desk", "tell", None]["reasons"] == {"tell_source_unclassified": 1}
         assert groups["front_desk", "tell", "unknown"]["reasons"] == {"tell_source_unclassified": 1}
+
+    _run(tmp_path, body, front_desk=True)
+
+
+@pytest.mark.parametrize("awareness_copy", [False, True])
+def test_typed_error_digest_audits_its_original_alert_source(tmp_path, awareness_copy):
+    import time
+
+    from error_alerts import ErrorAlerts
+
+    async def body(h):
+        ledger, filing = await setup_filing(h)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        producer = {"error_alert_v1": True, "notification_id": "error-source", "revision": 3, "lane_id": LANE}
+        batch = {"error_alert_v1": True, "typed_digest": True, "front_desk_digest": True,
+                 "member_notice_ids": ["held-alert"]}
+        for identity, kind, recipient, meta in (
+            ("held-alert", "front_desk_held", SEAT_A, producer | {"folded_into_notice_id": "digest-original"}),
+            ("digest-original", "error_alert", SEAT_A, batch),
+        ):
+            assert (await queue.enqueue(kind=kind, dedupe_key=identity, tell_id=identity,
+                                        recipient_stream_id=recipient, body="Typed alert", metadata=meta))["created"]
+        settled_carrier = "digest-original"
+        if awareness_copy:
+            settled_carrier = "digest-rebound"
+            assert (await queue.enqueue(kind="error_alert", dedupe_key=settled_carrier, tell_id=settled_carrier,
+                                        recipient_stream_id=SEAT_B, body="Typed alert awareness",
+                                        metadata=batch | {"predecessor_notice_id": "digest-original",
+                                                          "awareness": True}))["created"]
+        await h.store.submit(lambda conn: ErrorAlerts._mark_proved(conn, settled_carrier, time.time()))
+        await filing.tick()
+        result = await ledger.request("audit", {}, OPERATOR)
+        group, = result["notice_coverage"]["groups"]
+        assert (group["recipient_stream_id"], group["total"], group["filed"]) == (
+            SEAT_B if awareness_copy else SEAT_A, 1, 1)
+        assert group["carrier_path"] == "error_digest"
 
     _run(tmp_path, body, front_desk=True)

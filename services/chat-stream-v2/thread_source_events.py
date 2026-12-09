@@ -50,6 +50,10 @@ RULING_PREFIXES = {
     "advisor-session-failed:": "advisor_session_failed",
     "advisor-answer:": "advisor_answer",
 }
+AUTHORITY_RESTORE_NOTICES = frozenset({
+    "authority_restore_exhausted", "authority_restore_inhibited", "authority_restore_ineligible",
+    "authority_restore_rate_limited", "authority_restore_unresolved",
+})
 
 # Only source coordinates are exported. Notice bodies remain in their source.
 SOURCE_FIELDS = (
@@ -204,6 +208,10 @@ def _ruling_notice(identity, kind, meta):
         return kind, _key(kind, rid) if rid else identity, rid
     if kind != "assistant_lane_ruling_result":
         return kind, identity, rid
+    if identity.startswith("authority-restore:"):
+        event, _, occurrence = identity.removeprefix("authority-restore:").partition(":")
+        if event in AUTHORITY_RESTORE_NOTICES and occurrence:
+            return event, identity, None
     for prefix, detail in RULING_PREFIXES.items():
         if identity.startswith(prefix):
             part = identity.removeprefix(prefix)

@@ -112,51 +112,69 @@ def _retained_holds(conn, start, members):
     return witnesses
 
 
-def _carrier_for(row, carriers):
-    identity = object_json(row["metadata"]).get("folded_into_notice_id")
-    if not isinstance(identity, str) or identity not in carriers:
-        return None
-    carrier, meta = carriers[identity]
-    members = meta.get("member_notice_ids")
-    return (carrier, meta) if isinstance(members, list) and row["notice_id"] in members else None
+def _carrier_lineage(conn, carrier, meta, members):
+    """A proved error digest may carry awareness of an earlier digest's exact members."""
+    lineage = {carrier["notice_id"]}
+    while meta.get("typed_digest") and meta.get("awareness"):
+        previous = meta.get("predecessor_notice_id")
+        if not isinstance(previous, str) or not previous or previous in lineage:
+            break
+        row = conn.execute(f"SELECT metadata FROM {OUTBOX_TABLE} WHERE notice_id=? AND kind='error_alert'",
+                           (previous,)).fetchone()
+        old = object_json(row["metadata"]) if row is not None else {}
+        if not old.get("typed_digest") or old.get("member_notice_ids") != members:
+            break
+        lineage.add(previous)
+        meta = old
+    return lineage
+
+
+def _notice_source_rows(conn, since, measure, cohort):
+    rows = conn.execute(f"""SELECT * FROM {OUTBOX_TABLE}
+        WHERE delivered_at IS NOT NULL AND julianday(delivered_at)>=julianday(?) ORDER BY rowid""", (since,)).fetchall()
+    carriers = set()
+    matched = set()
+    member_rows = []
+    for carrier in rows:
+        meta = object_json(carrier["metadata"])
+        members = meta.get("member_notice_ids")
+        if not (meta.get("front_desk_digest") or meta.get("typed_digest")
+                or carrier["kind"] == "lane_digest" and members):
+            continue
+        carrier_id = carrier["notice_id"]
+        carriers.add(carrier_id)
+        recipient = carrier["recipient_stream_id"]
+        if not isinstance(members, list):
+            measure(recipient, cohort(recipient), "carrier_reference", (), "carrier_members_unavailable",
+                    occurrence=carrier_id)
+            continue
+        lineage = _carrier_lineage(conn, carrier, meta, members)
+        carrier_path = "error_digest" if meta.get("typed_digest") else meta.get("delivery_path")
+        if not isinstance(carrier_path, str):
+            carrier_path = None
+        for identity in members:
+            if not isinstance(identity, str) or not identity:
+                continue
+            row = conn.execute(f"SELECT * FROM {OUTBOX_TABLE} WHERE notice_id=?", (identity,)).fetchone()
+            parent = object_json(row["metadata"]).get("folded_into_notice_id") if row is not None else None
+            if isinstance(parent, str) and parent in lineage:
+                member_rows.append((row, recipient, carrier_path))
+                matched.add(identity)
+            else:
+                measure(recipient, cohort(recipient), "front_desk_held", (), "held_source_unattributed",
+                        occurrence=(carrier_id, identity), carrier_path=carrier_path)
+    member_rows.extend((row, row["recipient_stream_id"], None)
+                       for row in rows if row["notice_id"] not in carriers | matched)
+    return member_rows
 
 
 def _source_notices(conn, since, measure, cohort, start):
-    # A member can settle with a retained carrier on a different physical seat.
-    rows = conn.execute(f"""SELECT * FROM {OUTBOX_TABLE}
-        WHERE delivered_at IS NOT NULL AND julianday(delivered_at)>=julianday(?) ORDER BY rowid""", (since,)).fetchall()
-    settled = {row["notice_id"]: row for row in rows}
-    carriers = {}
-    for row in rows:
-        meta = object_json(row["metadata"])
-        if (meta.get("front_desk_digest") or meta.get("typed_digest")
-                or row["kind"] == "lane_digest" and meta.get("member_notice_ids")):
-            carriers[row["notice_id"]] = (row, meta)
-    for carrier_id, (carrier, meta) in carriers.items():
-        members = meta.get("member_notice_ids")
-        if not isinstance(members, list):
-            continue
-        recipient = carrier["recipient_stream_id"]
-        for member_id in members:
-            if not isinstance(member_id, str) or not member_id:
-                continue
-            member = settled.get(member_id)
-            parent_id = object_json(member["metadata"]).get("folded_into_notice_id") if member is not None else None
-            if parent_id != carrier_id:
-                measure(recipient, cohort(recipient), "front_desk_held", (), "held_source_unattributed",
-                        occurrence=(carrier_id, member_id), carrier_path=meta.get("delivery_path"))
+    rows = _notice_source_rows(conn, since, measure, cohort)
     holds = _retained_holds(conn, start, {
-        row["notice_id"]: row for row in rows if row["kind"] == "front_desk_held"
+        row["notice_id"]: row for row, _, _ in rows if row["kind"] == "front_desk_held"
     })
-    for row in rows:
+    for row, recipient, carrier_path in rows:
         identity, path = row["notice_id"], row["kind"]
-        if identity in carriers:
-            continue
-        endpoint, carrier_path = row, None
-        if carrier := _carrier_for(row, carriers):
-            endpoint, meta = carrier
-            carrier_path = meta.get("delivery_path")
-        recipient = endpoint["recipient_stream_id"]
         subjects = outbound_subjects(conn, row)
         gap = "notice_source_unclassified"
         sender_kind = None
