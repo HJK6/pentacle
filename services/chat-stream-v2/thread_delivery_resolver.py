@@ -6,6 +6,7 @@ from account_notices import PRIMARY_KINDS
 from assistant_lane_rulings import _ACTION_KINDS
 from store_lifecycle_authority import front_desk_principal, front_desk_spec
 from store_work_lanes import _session_conn, qualified_lead_lane_conn, work_lane_lead_qualifies
+from thread_placement import ASSIGNMENT
 from thread_source_events import AUTHORITY_RESTORE_NOTICES, RULING_PREFIXES
 
 TIMING_ORDER = {"immediate": 0, "next_wake": 1, "record_only": 2, "dropped": 3}
@@ -56,6 +57,7 @@ class Event:
     position: int
     address_rule: str | None = None
     address: tuple | None = None
+    recipient_lane_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,8 +113,18 @@ def _precedence(row):
 
 
 def resolve(event, rows, *, desk, owner, led, parent):
+    selected = []
     if event.address_rule and event.address:
-        return (Delivery("direct", event.address, "immediate", event.address_rule),)
+        direct = Delivery("direct", event.address, "immediate", event.address_rule)
+        # A filed blocker to its own lane lead can also admit a managed desk copy.
+        if ((event.address_rule, event.kind, event.detail) != ("addressed_tell", "tell", "blocker")
+                or event.place.get("basis") != ASSIGNMENT
+                or event.recipient_lane_id != event.place.get("lane")
+                or not led or event.address != owner):
+            return (direct,)
+        selected.append(direct)
+        rows = (row for row in rows if row["role"] == "desk" and not row["is_default"]
+                and row["selector"] in {"lane", "all_led_lanes"})
     if event.subject[0] == "delivery" or event.kind == "delivery":
         return ()
 
@@ -122,8 +134,8 @@ def resolve(event, rows, *, desk, owner, led, parent):
     # A matching user-set row replaces its subscriber's defaults for this event.
     chosen = {row["role"] for row in applicable if not row["is_default"]}
     applicable = [row for row in applicable if not (row["is_default"] and row["role"] in chosen)]
-    selected = []
-    roles, seats = set(), set()
+    roles = set()
+    seats = {item.seat[0] for item in selected}
     for row in sorted(applicable, key=_precedence):
         role = row["role"]
         target = bindings[role]

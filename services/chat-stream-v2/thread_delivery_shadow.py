@@ -288,7 +288,7 @@ def _observe(conn, row, rules, composite, desk):
     subject = tuple(row[key] for key in ("subject_kind", "subject_stream", "subject_id"))
     pointer = sources.object_json(row["pointer_json"])
     event = resolver.Event(subject, row["entry_kind"], row["detail"], _placement(conn, row, subject, pointer),
-                           row["author"], row["entry_position"])
+                           row["author"], row["entry_position"], recipient_lane_id=pointer.get("recipient_lane_id"))
     if event.kind == "request" and (stored := requests.stored_decisions(conn, subject)) is not None:
         # The request path already decided by the resolver; record that decision, not a later one.
         decisions = [{"role": item["role"], "recipient": item["recipient"], "timing": item["timing"],

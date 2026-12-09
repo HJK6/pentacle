@@ -74,6 +74,29 @@ def test_shadow_compares_real_direct_and_queued_delivery(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
+def test_addressed_blocker_requires_eligible_desk_copy():
+    from dataclasses import replace
+    from thread_delivery_resolver import Delivery, Event, resolve
+    from thread_placement import ASSIGNMENT
+
+    lead = ("fixture:lead", "lead-generation")
+    desk = ("fixture:desk", "desk-generation")
+    lane = "wl-fixture"
+    event = Event(("tell", lead[0], "tell:fixture"), "tell", "blocker",
+                  {"lane": lane, "basis": ASSIGNMENT}, "fixture:sender", 6,
+                  "addressed_tell", lead, recipient_lane_id=lane)
+    row = dict(id="desk-copy", role="desk", selector="all_led_lanes", selector_value="",
+               kind="tell", detail="blocker", timing="immediate", after_position=5, is_default=False)
+    direct = (Delivery("direct", lead, "immediate", "addressed_tell"),)
+    options = dict(desk=desk, owner=lead, led=True, parent=None)
+
+    assert resolve(replace(event, position=5), [row], **options) == direct
+    assert resolve(replace(event, recipient_lane_id="wl-other"), [row], **options) == direct
+    assert resolve(replace(event, place={"lane": lane}), [row], **options) == direct
+    assert resolve(event, [row | {"is_default": True, "selector": "any"}], **options) == direct
+    assert resolve(event, [row], **(options | {"desk": lead})) == direct
+
+
 @pytest.mark.parametrize("selector,value", [("goal", "epic_fixture"), ("work_item", "spec_fixture")])
 def test_exact_place_selector_survives_missing_lane(selector, value):
     from dataclasses import replace
@@ -516,5 +539,88 @@ def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path,
         assert (await ledger.request("setting.set", {**setting, "value": "on"}, OPERATOR))["value"] == "on"
         assert await file_blocker("switch-after") == (True, 1, True)
         assert h.inputs_at(SEAT_B) == 3
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("kind,detail,timing", [
+    ("tell", "blocker", "immediate"),
+    ("lane_update", "lane_blocked", "immediate"),
+    ("lane_update", "lane_unblocked", "next_wake"),
+    ("lane_update", "milestone", "next_wake"),
+    ("lane_update", "major_decision", "next_wake"),
+    ("spec_completion", None, "next_wake"),
+])
+def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, detail, timing):
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_brief import LANE
+    from test_thread_filing import insert_lane_event
+    from test_thread_peer_ingress import _bind_lane_lead
+    from thread_delivery_shadow import TABLE
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_ENABLED", "1")
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_S", "3600")
+
+    async def journey(h):
+        ledger, _ = await setup_filing(h)
+        filing = ThreadLedgerFiling(ledger, delivery_sources=SourceJoins(outbound_subjects, inline_subject))
+        await _bind_lane_lead(h, SEAT_B)
+        row = await ledger.request("subscription.set", {
+            "all_led_lanes": True, "kind": kind, "detail": detail, "timing": timing,
+        }, OPERATOR)
+        assert row["effective_timing"] == timing
+        identity = "stored-row-fixture"
+        stream = h.composite.config.stream_id
+
+        def seed_source(conn):
+            with conn:
+                if kind == "spec_completion":
+                    insert_lane_event(conn, identity, lane=LANE, happened=timestamp())
+                    return "spec_completion", "", identity
+                update = {"lane_id": LANE, "summary": "Fixture lane publication", "kind": detail,
+                          "source": {"id": identity}, "update_id": identity}
+                conn.execute("""INSERT INTO v2_assistant_composite_publications
+                    (publication_key,stream_id,payload_digest,canonical_payload_json,
+                     dispatch_id,publish_kind,event_id,created_at)
+                    VALUES (?,?,'fixture',?,'','lane_update',41,?)""",
+                             (identity, stream, json.dumps({"lane_update": update}), timestamp()))
+                insert_lane_event(conn, identity, lane=LANE, operation="update",
+                                  update_kind=detail, publication=41, happened=timestamp())
+                return "publication", stream, identity
+
+        if kind == "tell":
+            original = await h.tell(to_stream_id=SEAT_B, tell_id=identity, text="BLOCKER Row fixture")
+            assert original["submission_confirmed"]
+            subject = ("tell", SEAT_B, "tell:" + identity)
+        else:
+            subject = await h.store.submit(seed_source)
+
+        await filing.tick()
+        await ledger.shadow.task
+
+        def readback(conn):
+            notice, = conn.execute("""SELECT * FROM v2_outbound_notices
+                WHERE recipient_stream_id=? AND kind IN ('spec_completion_subscription','front_desk_held')""",
+                (SEAT_A,)).fetchall()
+            notice_id = notice["notice_id"]
+            row = conn.execute("""SELECT pointer_json FROM v2_thread_entries
+                WHERE subject_kind='delivery' AND subject_stream='' AND subject_id=?""", (notice_id,)).fetchone()
+            assert row is not None
+            actual = json.loads(row[0])
+            assert actual["sources"] == [list(subject)]
+            assert actual["disposition"] == timing
+            shadow = conn.execute(f"""SELECT observation FROM {TABLE}
+                WHERE subject_kind=? AND subject_stream=? AND subject_id=?""", subject).fetchone()
+            assert shadow is not None
+            return notice_id, actual["path"], json.loads(shadow[0])["decisions"]
+
+        notice_id, path, decisions = await h.store.read_feature(readback)
+        expected = [("desk", [SEAT_A, h.gen[SEAT_A]], timing, notice_id)]
+        if kind == "tell":
+            expected.insert(0, ("direct", [SEAT_B, h.gen[SEAT_B]], "immediate", subject[2]))
+        assert [(d["role"], d["recipient"], d["timing"], d["delivery_id"]) for d in decisions] == expected
+        comparison = (await ledger.request("audit", {}, OPERATOR))["delivery_shadow"]["paths"][path]
+        assert (comparison["agree"], comparison["actual_only"], comparison["shadow_only"]) == (1, 0, 0)
 
     _run(tmp_path, journey, front_desk=True)
