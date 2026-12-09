@@ -1585,6 +1585,19 @@
     "not_applicable": null
   },
   {
+    "command": "work resolve-owed",
+    "argv": [
+      "work",
+      "resolve-owed",
+      "00000000000000000000000000000000",
+      "--under",
+      "fixture:lead"
+    ],
+    "handler": "agent_orch.work_lane_cli.cmd_resolve_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "work unattended",
     "argv": [
       "work",

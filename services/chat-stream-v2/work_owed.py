@@ -3,8 +3,12 @@ from __future__ import annotations
 
 from collections import Counter
 import copy
+import hashlib
 import json
 from pathlib import PurePath
+import re
+import time
+import uuid
 
 from store_specs import effective_assignment, task_owner, _hydrate_spec_row, _row
 from store_work_index import _state_conn
@@ -109,7 +113,7 @@ def reconcile_dispositions_conn(conn, now):
             episode["seat_role"] = owners[key][2].get("role")
             continue
         if episode["spec_id"] not in specs and not _disposed(episode, observation):
-            registry["owed"][key] = {**episode, "closed_at": timestamp(now)}
+            registry["owed"][key] = {**episode, "closed_at": timestamp(now), "owed_id": uuid.uuid4().hex}
         del registry["episodes"][key]
     for key, (spec, stream, row) in owners.items():
         if key not in registry["episodes"]:
@@ -183,6 +187,95 @@ def disposition_root_conn(conn, root, now):
     _save(conn, state, registry)
 
 
+def _owed_id(debt):
+    if debt.get("owed_id"):
+        return debt["owed_id"]
+    fields = ("spec_id", "closing_stream_id", "session_generation", "started_at", "closed_at")
+    identity = json.dumps([debt[field] for field in fields], separators=(",", ":"))
+    return hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+def _custodian(debt, root):
+    if root and debt.get("front_desk_owned"):
+        return tuple(root)
+    return debt.get("parent_stream_id"), debt.get("parent_generation")
+
+
+def resolve_owed_conn(conn, msg, auth):
+    from sessions import VerbError
+    from store_lifecycle_authority import _actor, configured, front_desk_principal
+    from store_work_index import effective_membership_conn
+    from store_work_lanes import _session_conn
+    from work_item_tracking import item_lead_conn
+    from work_lane_progress import seat_live
+
+    owed_id, under = msg.get("owed_id"), msg.get("under")
+    if not isinstance(owed_id, str) or not re.fullmatch(r"[a-f0-9]{32}", owed_id) or not isinstance(under, str) or not under:
+        raise VerbError("work_owed_resolution_invalid", "an owed ID and continuing stream are required")
+    kind, actor, generation = _actor(auth)
+    caller = _session_conn(conn, actor) if kind == "seat" else None
+    if (not seat_live(caller) or caller["session_generation"] != generation
+            or auth.get("scoped_principal") or auth.get("dot_principal")):
+        raise VerbError("work_owed_unauthorized", "requires a verified current work seat")
+
+    state = _state_conn(conn)
+    registry = _registry(state)
+    key, debt = next(((key, row) for key, row in registry["owed"].items() if _owed_id(row) == owed_id), (None, None))
+    receipt = None
+    if debt is None:
+        record = conn.execute("SELECT receipt_json FROM v2_work_owed_resolutions WHERE owed_id=?", (owed_id,)).fetchone()
+        if record is None:
+            raise VerbError("work_owed_not_found", "no owed assignment has this ID")
+        prior = json.loads(record[0])
+        debt, receipt = prior["custody"], prior["resolution"]
+
+    spec = debt["spec_id"]
+    snapshot = effective_membership_conn(conn, spec_ids=[spec])
+    member = snapshot["members"].get(spec) or {}
+    fresh = snapshot["state"]["available"] and member.get("observation", {}).get("quality") == "fresh"
+    lead = item_lead_conn(conn, spec, snapshot) if fresh else None
+    try:
+        desk = front_desk_principal(conn, configured(conn))
+    except ValueError:
+        desk = None
+    desk_pair = (desk["stream_id"], desk["session_generation"]) if desk else None
+    custody = desk_pair if debt.get("front_desk_owned") else _custodian(debt, desk_pair)
+    if (actor, generation) not in (custody, lead, desk_pair):
+        raise VerbError("work_owed_unauthorized", "requires the current custodian, bound lane lead or front desk")
+
+    if receipt is not None:
+        if receipt["continuing_stream_id"] != under:
+            raise VerbError("work_owed_resolution_conflict", "this occurrence already names a continuing seat")
+        return {"resolution": receipt, "duplicate": True}
+    if not fresh or member.get("status") != "in_progress" or not _observation(conn, state, spec)["known"]:
+        raise VerbError("work_owed_source_unready", "requires a current in-progress item")
+    continuing = _session_conn(conn, under)
+    if not seat_live(continuing) or (
+            (under, continuing["session_generation"]) != lead and effective_assignment(continuing) != spec):
+        raise VerbError("work_owed_continuation_invalid", "name a live seat assigned to the item or its bound lead")
+
+    receipt = {"owed_id": owed_id, "spec_id": spec, "closing_stream_id": debt["closing_stream_id"],
+               "closing_generation": debt["session_generation"], "closed_at": debt["closed_at"],
+               "continuing_stream_id": under, "continuing_generation": continuing["session_generation"],
+               "resolved_by": actor, "resolved_by_generation": generation, "resolved_at": timestamp(time.time()),
+               "status": member["status"]}
+    custody_fields = ("spec_id", "parent_stream_id", "parent_generation", "front_desk_owned")
+    saved = {"resolution": receipt, "custody": {field: debt.get(field) for field in custody_fields}}
+    conn.execute("INSERT INTO v2_work_owed_resolutions (owed_id,receipt_json) VALUES (?,?)",
+                 (owed_id, json.dumps(saved, separators=(",", ":"))))
+    del registry["owed"][key]
+    _save(conn, state, registry)
+    return {"resolution": receipt, "duplicate": False}
+
+
+def owed_handlers(store):
+    async def resolve(msg):
+        return {"type": "work.resolve_owed.ok", **await store._external_work_txn(
+            lambda conn: resolve_owed_conn(conn, msg, msg.get("_auth_context") or {}))}
+
+    return {"work.resolve_owed": resolve}
+
+
 def owed_dispositions_conn(conn, *, now=None, root_binding=None, spec_id=None):
     state = _state_conn(conn)
     registry = _registry(state)
@@ -195,10 +288,9 @@ def owed_dispositions_conn(conn, *, now=None, root_binding=None, spec_id=None):
             continue
         observation = _observation(conn, state, debt["spec_id"])
         unknown = not debt["baseline_known"] or not observation["known"]
-        parent = root[0] if root and debt.get("front_desk_owned") else debt.get("parent_stream_id")
-        parent_generation = root[1] if root and debt.get("front_desk_owned") else debt.get("parent_generation")
+        parent, parent_generation = _custodian(debt, root)
         stem = PurePath(observation.get("path") or debt["spec_id"].removeprefix("spec_")).name
-        items.append({"spec_id": debt["spec_id"], "closing_stream_id": debt["closing_stream_id"],
+        items.append({"owed_id": _owed_id(debt), "spec_id": debt["spec_id"], "closing_stream_id": debt["closing_stream_id"],
             "session_generation": debt["session_generation"], "parent_stream_id": parent,
             "parent_generation": parent_generation,
             "started_at": debt["started_at"], "closed_at": debt["closed_at"], "seat_role": debt.get("seat_role"),

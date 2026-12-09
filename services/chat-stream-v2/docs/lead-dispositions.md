@@ -35,3 +35,11 @@ query command. Nonempty debt recurs after prior delivery. Pending digests keep
 their retries. A fresh empty population returns to change-only delivery after
 one clearing update. Child report-ready notices include
 `owes_disposition_on_close`.
+
+When the item continues in progress under a live seat, choose the ended
+assignment's ID from `agent-orch work owed --json` and run
+`agent-orch work resolve-owed <owed_id> --under <stream_id>`. The entry's
+current custodian, bound lane lead, or front desk can record this disposition.
+Name a live seat assigned to the item or its bound lead. The receipt identifies
+the ended occurrence, continuing seat and recording actor. The item keeps its
+in-progress status. A later ended assignment can produce an owed entry of its own.

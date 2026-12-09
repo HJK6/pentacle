@@ -34,6 +34,7 @@ DDL = (
     "PRIMARY KEY(spec_id,gate))",
     "CREATE TABLE IF NOT EXISTS v2_work_item_observations (spec_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS v2_work_index_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), state_json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS v2_work_owed_resolutions (owed_id TEXT PRIMARY KEY, receipt_json TEXT NOT NULL)",
 )
 # Lane reads filter observations on these two JSON paths; the expressions
 # match their statements exactly, so neither decodes every record_json.

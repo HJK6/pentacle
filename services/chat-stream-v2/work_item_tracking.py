@@ -300,6 +300,7 @@ def collect(conn, lanes, stamp, *, spec_id=None, question_specs=None):
         identity = hashlib.sha256(json.dumps([(i["closing_stream_id"], i["session_generation"], i["closed_at"])
                                               for i in items]).encode()).hexdigest()
         text = "Read agent-orch work owed --json and record the ended assignment’s disposition."
+        text += " If work continues, run agent-orch work resolve-owed <owed_id> --under <stream_id>."
         if any(i["quality"] == "unknown" for i in items):
             text += " Verify the source status and the assignment baseline first."
         causes[spec]["owed"] = cause("owed", "assignment_ended", identity, actor=debt["closing_stream_id"],
