@@ -1,4 +1,4 @@
-"""Subscription policy for filed events. The shadow observer is its only caller."""
+"""Subscription policy for filed events, used by the shadow observer and request delivery."""
 
 from dataclasses import dataclass
 
@@ -41,6 +41,9 @@ def defaults():
     yield "lane_owner", "notice", "work_item_tracking", "immediate"
     yield "parent", "report", "done", "immediate"
     yield "parent", "failure", "report", "immediate"
+    yield "lane_owner", "request", "none", "immediate"
+    yield "lane_owner", "request", "blocked", "immediate"
+    yield "desk", "request", "blocked", "immediate"
 
 
 @dataclass(frozen=True)
@@ -114,8 +117,11 @@ def resolve(event, rows, *, desk, owner, led, parent):
         return ()
 
     bindings = {"desk": desk, "lane_owner": owner, "parent": parent}
-    applicable = (row for row in rows if _matches(event, row, led)
-                  and (event.subject[0] != "report" or row["role"] == "parent"))
+    applicable = [row for row in rows if _matches(event, row, led)
+                  and (event.subject[0] != "report" or row["role"] == "parent")]
+    # A matching user-set row replaces its subscriber's defaults for this event.
+    chosen = {row["role"] for row in applicable if not row["is_default"]}
+    applicable = [row for row in applicable if not (row["is_default"] and row["role"] in chosen)]
     selected = []
     roles, seats = set(), set()
     for row in sorted(applicable, key=_precedence):

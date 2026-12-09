@@ -282,7 +282,7 @@ def outbound_subjects(conn, row):
     if kind == "notification_answer":
         identity = _identity(meta.get("question_id"))
         return (("answer", "", identity),) if identity else ()
-    if kind in {"front_desk_held", "spec_completion_subscription"}:
+    if kind in {"front_desk_held", "spec_completion_subscription", "thread_delivery"}:
         subject = meta.get("thread_subject")
         if (isinstance(subject, list) and len(subject) == 3 and all(isinstance(part, str) for part in subject)
                 and subject[0] and subject[2]):
