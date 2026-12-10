@@ -70,7 +70,7 @@ def test_agent_never_started_failure_leaves_live_pane_open() -> None:
     assert reply["delivery_evidence"] == "agent_never_started"
 
 
-def test_claude_trust_dialog_is_a_first_poll_readiness_failure_without_input(
+def test_claude_trust_dialog_uses_existing_readiness_failure_without_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run() -> tuple[object, Tmux]:
