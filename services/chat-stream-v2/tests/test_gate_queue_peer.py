@@ -86,8 +86,7 @@ class FakePeers:
         lock = "absent"
         if self.lock_owner is not None:
             lock = "kept"
-            if (release_lock and not remaining and self.lock_owner == hold_id
-                    and "identity_mismatch" not in results.values()):
+            if release_lock and not remaining and self.lock_owner == hold_id:
                 self.lock_owner, lock = None, "removed"
         return {"results": results, "lock": lock, "remaining": remaining}
 
@@ -370,12 +369,50 @@ def test_mismatched_identity_is_never_signalled_and_pending_cleanup_keeps_admiss
         h.advance(20)
         await h.poll(waiting)
         # The pid is reused by an unrelated process before the end.
-        h.peers.processes = [{**p, "identity": "boot-1:reused"} if p["pid"] == 910 else p
-                             for p in h.peers.processes]
+        h.peers.processes.clear()
+        h.peers.run(910, "/fixture/unrelated-process", identity="boot-1:reused")
         await h.release(waiting, 0)
         cleanup = (await h.call("status", {"id": waiting["id"]}))["request"]["peer_cleanup"]
         assert cleanup["state"] == "identity_mismatch"
         assert any(p["pid"] == 910 for p in h.peers.processes)
+    run(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("surviving_carrier", [False, True])
+def test_ending_hold_releases_only_its_owned_lock_after_identity_mismatch(tmp_path, surviving_carrier):
+    async def scenario(h):
+        request = await h.peer_ask(101)
+        hold = (await h.poll(request))["hold_id"]
+        h.peers.lock_owner = hold
+        h.peers.run(900, f"python3 -c <peer> {hold}", identity="boot-1:777")
+        h.advance(20)
+        await h.poll(request)
+        assert (await h.call("status", {"id": request["id"]}))["request"]["peer_process"]["identity"] == "boot-1:777"
+
+        h.peers.processes.clear()
+        h.peers.run(900, "/fixture/unrelated-process", identity="boot-1:reused")
+        unrelated = h.peers.processes[0].copy()
+        if surviving_carrier:
+            h.peers.run(930, "/fixture/surviving-carrier", window=hold)
+            h.peers.immortal.add(930)
+        await h.release(request, 0)
+
+        record = (await h.call("status", {"id": request["id"]}))["request"]
+        assert record["state"] == "ended"
+        cleanup = record["peer_cleanup"]
+        assert cleanup["results"]["900"] == "identity_mismatch"
+        if surviving_carrier:
+            assert (cleanup["state"], cleanup["reason"], cleanup["remaining"]) == ("pending", "carrier_remaining", [930])
+            assert cleanup["lock"] == "kept" and h.peers.lock_owner == hold
+            h.peers.processes = [unrelated]
+            h.advance(30)
+            await h.queue.reconcile()
+            cleanup = (await h.call("status", {"id": request["id"]}))["request"]["peer_cleanup"]
+
+        assert (cleanup["state"], cleanup["lock"]) == ("identity_mismatch", "removed")
+        assert h.peers.lock_owner is None and h.peers.processes == [unrelated]
+        assert request["id"] not in (await h.call("status", {"host": PEER}))["pending_cleanup"]
+        assert (await h.poll(await h.peer_ask(102)))["state"] == "granted"
     run(tmp_path, scenario)
 
 
