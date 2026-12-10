@@ -22,7 +22,7 @@ LOCAL = {"peer_loopback": True}
 PEER = "peerbox"
 PROFILE = "v2-merge-capacity"
 PEER_BIND_SECONDS = 180
-PEER_GATE = "/home/fixture/venv/bin/python /tmp/peer-gate-x/repo/services/chat-stream-v2/tools/run_gate.py merge"
+PEER_GATE = "/opt/fixture/venv/bin/python /tmp/peer-gate-x/repo/services/chat-stream-v2/tools/run_gate.py merge"
 
 
 class FakePeers:
