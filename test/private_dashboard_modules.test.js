@@ -186,3 +186,46 @@ test('a module that fails after headers is cut off, and a silent one times out',
   await new Promise(resolve => setTimeout(resolve, 120));
   assert.equal(quiet.destroyed, true, 'no bytes for the idle bound destroys the response');
 });
+
+test('a module cannot loosen the cache policy, and empty writes do not hold a response open', async t => {
+  const root = temp(t);
+  const loose = path.join(root, 'loose-module.cjs');
+  fs.writeFileSync(loose, `module.exports.create = () => (req, res, subpath) => {
+    if (subpath === 'set') res.setHeader('Cache-Control', 'public, max-age=60');
+    if (subpath === 'array') return res.writeHead(200, ['Cache-Control', 'public', 'content-type', 'text/plain']).end('a');
+    res.writeHead(200, { 'Cache-Control': 'public, max-age=60' }).end('ok');
+  };\n`);
+  const trickle = path.join(root, 'trickle-module.cjs');
+  fs.writeFileSync(trickle, 'module.exports.create = () => (req, res) => { res.writeHead(200); const tick = setInterval(() => { if (res.destroyed) clearInterval(tick); else res.write(""); }, 10); };\n');
+  const profile = writeProfile(root, { dashboards: { serverModules: [{ id: 'loose', path: loose, options: {} }] } });
+  await withProfileHost(profile, tailnetArgs(operator, true), async ({ port }) => {
+    for (const sub of ['object', 'set', 'array']) {
+      const res = await operatorGet(port, '/dashboards/private-api/loose/' + sub);
+      assert.equal(res.status, 200, sub);
+      assert.equal(res.headers['cache-control'], 'private, no-store', sub);
+    }
+  });
+  const { route } = unitRoute([{ id: 'trickle', path: trickle }], { idleMs: 60 });
+  const res = await unitGet(route, '/dashboards/private-api/trickle/x');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(res.destroyed, true, 'zero-byte writes are not progress');
+});
+
+test('an identity host serves private catalog files to the operator only', async t => {
+  const root = temp(t), version = '0.0.1';
+  const board = 'window.DASHBOARDS = window.DASHBOARDS || [];\n';
+  fs.mkdirSync(path.join(root, 'catalog', version, 'web'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'catalog', version, 'web', 'board.js'), board);
+  fs.writeFileSync(path.join(root, 'catalog', version, 'catalog.json'), JSON.stringify({ schema_version: 1, catalog_version: version,
+    boards: [{ id: 'board', name: 'Board', kind: 'web-adapter', web: { script: 'web/board.js',
+      sha256: require('node:crypto').createHash('sha256').update(board).digest('hex') } }] }));
+  const profile = writeProfile(root, { dashboards: { catalogRoot: path.join(root, 'catalog') } });
+  const file = `/dashboards/private/${version}/web/board.js`;
+  await withProfileHost(profile, tailnetArgs(operator, true), async ({ port }) => {
+    assert.equal((await operatorGet(port, file)).status, 200, 'control: the operator reads the file');
+  });
+  await withProfileHost(profile, tailnetArgs(operator, false), async ({ port }) => {
+    assert.equal((await operatorGet(port, file)).status, 404, 'no operator binding, no private files');
+    assert.equal((await operatorGet(port, `/x/..${file}`)).status, 404, 'a normalized alias is refused too');
+  });
+});

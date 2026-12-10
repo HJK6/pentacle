@@ -60,11 +60,6 @@ const PUSH_EVENTS = [
 const UNIMPLEMENTED = {
   'chat-stream:chat-pop-out': 'no handler on either transport; web popout (window.open) deferred to the web-mode popout follow-up spec',
   'chat-stream:chat-dock': 'no handler on either transport; paired with chat-pop-out, deferred to the web-mode popout follow-up spec',
-  'dashboard:business-stats': 'no dashboard provider in the public desktop',
-  'dashboard:pentacle-mobile-testing-stats': 'no dashboard provider in the public desktop',
-  'dashboard:set-batch-gate': 'no dashboard provider in the public desktop',
-  'dashboard:0dte-stats': 'no dashboard provider in the public desktop',
-  'dashboard:0dte-list-traders': 'no dashboard provider in the public desktop',
 };
 
 // Handlers with no `window.cc` caller. `dashboard:list` is the board-discovery

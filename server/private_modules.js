@@ -18,6 +18,7 @@ const ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const METHOD = /^[A-Z]+$/;
 const DEFAULT_METHODS = ['GET', 'HEAD'];
 const IDLE_MS = 30_000;
+const CACHE_POLICY = 'private, no-store';
 // Encoded dot, slash, backslash or NUL at any encoding depth (`%2e`, `%252e`, …).
 const ENCODED_TRAVERSAL = /%(?:25)*(?:2e|2f|5c|00)/i;
 
@@ -76,7 +77,28 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
     res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', ...headers }).end(text);
   };
 
-  // Bounds a module's response: destroyed after `idleMs` with no bytes written.
+  // A module cannot loosen the cache policy: every header path keeps
+  // `cache-control: private, no-store`.
+  function pinCachePolicy(res) {
+    const isCache = name => String(name).toLowerCase() === 'cache-control';
+    const setHeader = res.setHeader;
+    res.setHeader = function (name, value) { return setHeader.call(this, name, isCache(name) ? CACHE_POLICY : value); };
+    const writeHead = res.writeHead;
+    res.writeHead = function (status, ...rest) {
+      const at = rest.findIndex(item => item && typeof item === 'object');
+      if (at >= 0) {
+        const headers = rest[at];
+        rest[at] = Array.isArray(headers)
+          ? headers.reduce((out, value, index) => (index % 2 || isCache(value) ? out : out.concat([value, headers[index + 1]])), [])
+          : Object.fromEntries(Object.entries(headers).filter(([name]) => !isCache(name)));
+      }
+      return writeHead.call(this, status, ...rest);
+    };
+    res.setHeader('cache-control', CACHE_POLICY);
+  }
+
+  // Bounds a module's response: destroyed after `idleMs` with no bytes
+  // written. Headers and empty chunks do not count as progress.
   function watchIdle(res) {
     let timer = null;
     const arm = () => {
@@ -84,9 +106,10 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
       timer = setTimeout(() => res.destroy(), idleMs);
       timer.unref?.();
     };
+    const bytes = chunk => chunk != null && typeof chunk !== 'function' && (typeof chunk === 'string' ? chunk.length : chunk.byteLength) > 0;
     for (const name of ['write', 'end']) {
       const original = res[name];
-      if (typeof original === 'function') res[name] = function (...args) { arm(); return original.apply(this, args); };
+      if (typeof original === 'function') res[name] = function (chunk, ...args) { if (bytes(chunk)) arm(); return original.call(this, chunk, ...args); };
     }
     const stop = () => clearTimeout(timer);
     res.on?.('finish', stop);
@@ -96,7 +119,7 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
   }
 
   async function handle(req, res, rawPath, viewer) {
-    res.setHeader('cache-control', 'private, no-store');
+    pinCachePolicy(res);
     const rest = rawPath.slice(ROUTE_PREFIX.length);
     const slash = rest.indexOf('/');
     const module = slash > 0 ? modules.get(rest.slice(0, slash)) : null;

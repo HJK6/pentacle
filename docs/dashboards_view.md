@@ -29,8 +29,11 @@ private, host-local source and reach a host only through its
 including by direct URL.
 
 **New web menu.** Dashboards on `/` lists Design, then the catalog's visible
-`hosted-view` and `web-adapter` entries in catalog order. Without a configured
-catalog the menu is Design alone. A web-adapter entry mounts in the dash card
+`hosted-view` entries and the `web-adapter` entries it can host, in catalog
+order. The new web grants only the asset actions (`assetList`, `assetGet`); a
+board that needs host context such as `household`, `assistantState`, `lanes` or
+`navigate` stays on `/legacy/`. Without a configured catalog the menu is Design
+alone. A web-adapter entry mounts in the dash card
 through the shared catalog loader (SRI, versioned `/dashboards/private/<v>/`
 files, register-only-own-id) with its loading, error and unavailable states, and
 unmounts on close or switch. The adapter receives
@@ -61,13 +64,19 @@ logged. The list never reaches `/api/config` or the page config.
 - A viewer that is not the verified operator gets 403. A method outside
   `methods` gets 405. Any method other than GET or HEAD also needs the proxy's
   Origin, the same check as the `/cc` upgrade; otherwise 403.
-- Every response carries `cache-control: private, no-store`. A module that fails
+- Every response carries `cache-control: private, no-store`; a module cannot
+  replace it. A module that fails
   to load answers 503 for its id only and the host still starts. A throw or
   rejection answers 503 before headers and otherwise destroys the response. A
-  response with no bytes written for 30 seconds is destroyed.
+  response with no bytes written for 30 seconds is destroyed; headers and empty
+  writes are not progress.
 
 Requests without a verified identity get 401 at the identity gate, before any
-dashboard route. The gate's viewer lives in `server/operator_viewer.js`.
+dashboard route. On an identity host, `/dashboards/private/<v>/` files also
+answer only the operator viewer; a host without `--operator-login` serves none.
+Token and loopback hosts are single-user by construction
+([server README § Security](../server/README.md)) and serve the files to their
+one authenticated user. The gate's viewer lives in `server/operator_viewer.js`.
 
 ## Local configuration
 

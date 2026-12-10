@@ -26,14 +26,22 @@ const REMOVED = [
   'server/models.js', 'main/foreclosure_envelope.js', 'tools/notifications_dashboard_harness.js',
   'test/e2e/lib/model_library_fixture.cjs', 'test/e2e/lib/model_library_fixture_host.cjs',
   'test/e2e/lib/model_library_scenario.cjs', 'test/e2e/lib/next_forge_scenarios.cjs', 'test/fixtures/model_library.cjs',
-  'vendor/dashboard-library',
+  'vendor/dashboard-library', 'renderer/designs.html', 'renderer/designs_entry.js',
+  'docs/specs_dashboard.md', 'docs/lead_lock_dashboard.md', 'renderer/docs/pi_control.md',
+  ...['notifications_board', 'notifications_run_command', 'specs_board', 'ui_review_board', 'zdte_board']
+    .map(name => `test/e2e/scenarios/${name}.js`),
 ];
 
 // Word-bounded identifiers of the personal dashboards. Bare "composer" and "forge"
 // are not matched: the chat composer and "forged" access tests are generic.
 const IDENTIFIERS = ['createComposerViewer', 'createForgeViewer', 'createForeclosureViewer', 'composer_viewer',
   'forge_entitlement', 'model_library', '/api/melody', '/api/models', '/model-media', 'dashboard:pipeline-stats',
-  'PENTACLE_MODEL_LIBRARY_ROOT', 'PENTACLE_MELODY_FEATURED_FILE', 'foreclosureAvailable'];
+  'PENTACLE_MODEL_LIBRARY_ROOT', 'PENTACLE_MELODY_FEATURED_FILE', 'foreclosureAvailable',
+  // Retired classic board channels, bridge methods and the shared board library.
+  'dashboard:business-stats', 'dashboard:pentacle-mobile-testing-stats', 'dashboard:set-batch-gate',
+  'dashboard:0dte-stats', 'dashboard:0dte-list-traders', 'ui-review:list-artifacts', 'getBusinessPipelineStats',
+  'getPentacleMobileTestingStats', 'setBatchGate', 'get0dteStats', 'list0dteTraders', 'listUiReviewArtifacts',
+  'getPipelineStats', 'TriforceDashboards', 'PublicDashboardLibrary', 'pi-control'];
 // This guard, and the access tests that prove the former routes are refused.
 const NAMES_REMOVED = new Set(['test/next_dashboard_packaging.test.js', 'test/private_dashboard_modules.test.js',
   'test/e2e/lib/next_dashboards_design_only_scenario.cjs']);

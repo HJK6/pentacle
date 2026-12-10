@@ -8,15 +8,21 @@
 const catalogLoader = require('../dashboards/catalog_loader.js');
 
 const API_ROOT = '/dashboards/private-api/';
+// Host actions the new web can grant: the daemon asset reads. Boards that need
+// host context only the classic page supplies (household, lanes, navigation)
+// stay on /legacy/.
+const NEXT_ACTIONS = new Set(['assetList', 'assetGet']);
+const runsHere = board => board.kind === 'hosted-view' || (board.actions || []).every(action => NEXT_ACTIONS.has(action));
 
 function hostedEntries(catalog) {
   return catalogEntries(catalog).filter(entry => entry.kind === 'hosted-view');
 }
 
-// The menu's catalog rows: visible hosted views and web-adapter boards, in catalog order.
+// The menu's catalog rows: visible hosted views and the web-adapter boards the
+// new web can host, in catalog order.
 function catalogEntries(catalog) {
   return (catalog?.boards || [])
-    .filter(board => (board.kind === 'hosted-view' || board.kind === 'web-adapter') && board.visible !== false)
+    .filter(board => (board.kind === 'hosted-view' || board.kind === 'web-adapter') && board.visible !== false && runsHere(board))
     .map(board => board.kind === 'hosted-view'
       ? { id: board.id, name: board.name, kind: board.kind, url: board.hosted.url }
       : { id: board.id, name: board.name, kind: board.kind });
@@ -45,7 +51,7 @@ function createHostedDashboards({ specId, loader = catalogLoader.createLoader(),
         if (result?.status === 'superseded') return;
         entries = catalogEntries(result?.catalog);
         adapters = new Map((loader.merge?.(result || {}, [], {}).boards || [])
-          .filter(board => board.kind === 'web-adapter').map(board => [board.id, board]));
+          .filter(board => board.kind === 'web-adapter' && runsHere(board)).map(board => [board.id, board]));
         failed = result?.status !== 'ready';
       }, () => { failed = true; })
       .finally(() => { reading = null; onChange(); });

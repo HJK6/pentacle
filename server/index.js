@@ -27,7 +27,7 @@ const { createMicRequest } = require('../main/mic_request');
 const { createCcHandlers, createCollector } = require(path.join(ROOT, 'main', 'cc_handlers'));
 const { createWsBridge } = require('./ws_bridge');
 const { freezeWebDist, webHealthIdentity } = require('./web_build_id');
-const { createPrivateDashboardRoute } = require('./private_dashboards');
+const { createPrivateDashboardRoute, ROUTE_PREFIX: PRIVATE_FILES_PREFIX } = require('./private_dashboards');
 const { createDesignRoutes } = require('./designs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
@@ -601,6 +601,12 @@ async function main(argv = process.argv.slice(2)) {
       const to = urlPath === '/legacy' ? '/legacy/' : '/';
       const { search } = new URL(req.url, 'http://localhost');
       res.writeHead(302, { location: to + search, 'cache-control': 'no-store' }).end();
+      return;
+    }
+    // An identity host serves private catalog files to the operator viewer only.
+    // Token and loopback hosts are single-user by construction (README § Security).
+    if (identityAuth && urlPath.startsWith(PRIVATE_FILES_PREFIX) && !viewers.isOperator(viewer)) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('not found');
       return;
     }
     if (privateDashboards.handle(req, res, urlPath)) return;

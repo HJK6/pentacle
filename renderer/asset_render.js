@@ -98,12 +98,12 @@ function renderMarkdownHtml(markdown) {
 }
 
 function numericClassName(classPrefix) {
-  const prefix = classPrefix || 'pi-control';
-  return prefix === 'pi-control' ? 'numeric' : `${prefix}-numeric`;
+  const prefix = classPrefix || 'asset';
+  return prefix === 'asset' ? 'numeric' : `${prefix}-numeric`;
 }
 
-function renderTablePreview(doc, payload, classPrefix = 'pi-control') {
-  const prefix = classPrefix || 'pi-control';
+function renderTablePreview(doc, payload, classPrefix = 'asset') {
+  const prefix = classPrefix || 'asset';
   const columns = Array.isArray(payload && payload.columns) ? payload.columns : [];
   const rows = Array.isArray(payload && payload.rows) ? payload.rows : [];
   const numeric = columns.map((_, index) => {
@@ -138,7 +138,7 @@ function renderTablePreview(doc, payload, classPrefix = 'pi-control') {
   return wrap;
 }
 
-function renderRawJsonFallback(doc, payload, classPrefix = 'pi-control', message = 'This desktop cannot render this asset type yet.') {
+function renderRawJsonFallback(doc, payload, classPrefix = 'asset', message = 'This desktop cannot render this asset type yet.') {
   const wrap = doc.createElement('div');
   wrap.className = `${classPrefix}-raw-json-fallback`;
   const banner = doc.createElement('div');
@@ -152,7 +152,7 @@ function renderRawJsonFallback(doc, payload, classPrefix = 'pi-control', message
 }
 
 function renderAsset(doc, contentType, payload, options = {}) {
-  const classPrefix = options.classPrefix || 'pi-control';
+  const classPrefix = options.classPrefix || 'asset';
   if (contentType === 'markdown') {
     const markdown = doc.createElement('div');
     markdown.className = `${classPrefix}-markdown-preview`;

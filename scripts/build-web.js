@@ -43,7 +43,7 @@ const EXTERNAL_CSS = {
 // Scripts that stay <script src> tags instead of entering the bundle. They are
 // already browser-ready IIFEs/UMDs that publish window globals, and a bundler's
 // CommonJS wrapper is exactly what breaks them: a UMD sees `module.exports` and
-// assigns there instead of to `window`, so `window.TriforceDashboards` and
+// assigns there instead of to `window`, so globals such as
 // `window.PentacleChatCore` would silently never appear. Keeping them external
 // preserves their browser-ready global exports.
 const EXTERNAL_SCRIPTS = {

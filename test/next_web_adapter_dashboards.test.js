@@ -12,11 +12,12 @@ const catalog = {
     { id: 'view-b', name: 'View B', kind: 'hosted-view', hosted: { url: 'https://b.example-tailnet.ts.net:8444/' } },
     { id: 'board-hidden', name: 'Hidden', kind: 'web-adapter', visible: false, web: { script: 'web/h.js', sha256: 'b'.repeat(64) } },
     { id: 'report-c', name: 'Report C', kind: 'report' },
-    { id: 'board-d', name: 'Board D', kind: 'web-adapter', web: { script: 'web/board-d.js', sha256: 'c'.repeat(64) } },
+    { id: 'board-d', name: 'Board D', kind: 'web-adapter', actions: ['assetList'], web: { script: 'web/board-d.js', sha256: 'c'.repeat(64) } },
+    { id: 'board-classic', name: 'Classic only', kind: 'web-adapter', actions: ['lanes', 'navigate'], web: { script: 'web/e.js', sha256: 'd'.repeat(64) } },
   ],
 };
 
-test('catalog entries are the visible web-adapter and hosted-view boards in catalog order', () => {
+test('catalog entries are the visible hosted views and the web adapters the new web can host, in catalog order', () => {
   assert.deepEqual(catalogEntries(catalog).map(entry => [entry.id, entry.kind]),
     [['board-a', 'web-adapter'], ['view-b', 'hosted-view'], ['board-d', 'web-adapter']]);
 });
@@ -63,7 +64,7 @@ test('an adapter that is not in the catalog stays unavailable and mounts nothing
   const loader = fakeLoader();
   const hosted = createHostedDashboards({ specId: 'spec', loader });
   await hosted.read();
-  for (const id of ['board-hidden', 'view-b', 'missing']) {
+  for (const id of ['board-hidden', 'view-b', 'missing', 'board-classic']) {
     const container = { dataset: {}, textContent: '' };
     hosted.unmountAdapter(hosted.mountAdapter(id, container, {}));
     assert.equal(container.dataset.boardState, 'unavailable', id);

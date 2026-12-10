@@ -601,7 +601,6 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-app .slot-chat-send-status .slot-chat-send-retry{color:var(--accent);margin-left:6px}
 .next-app .slot-chat-send-status .slot-chat-send-discard{color:var(--faint);margin-left:10px}
 .next-app .next-send-glyph.alert{color:var(--amber);margin-right:0}
-/* Forge */
 .popover .dashboard-choice[aria-pressed=true]{background:var(--hover);color:var(--accent)}
 
 .dash-home-heading{margin:9px 0 11px;color:var(--faint);font:500 12.5px/1.4 var(--label);text-transform:var(--label-case);letter-spacing:var(--label-track)}
