@@ -390,6 +390,15 @@ def test_a_late_no_header_enqueue_promotes_nothing(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_late_no_header_queued_command_settles_receipt(tmp_path):
+    await _check_late_queued_command(tmp_path, peer=False)
+
+
+@pytest.mark.asyncio
+async def test_replayed_peer_enqueue_waits_for_a_new_structured_echo(tmp_path):
+    await _check_late_queued_command(tmp_path, peer=True)
+
+
+async def _check_late_queued_command(tmp_path, *, peer):
     import json
     from datetime import datetime, timezone
 
@@ -398,8 +407,11 @@ async def test_late_no_header_queued_command_settles_receipt(tmp_path):
     tmux = SilentTmux()
     comms, store, sessions = _new_comms(tmux, tmp_path)
     path = tmp_path / "queued.jsonl"
-    request = "send-late-bare-queue"
+    request = "send-late-queue"
     body = "Follow up when the current turn ends."
+    auth = {"stream_id": SENDER, "token_verified": True} if peer else OPERATOR
+    fields = {"from_stream_id": SENDER} if peer else {}
+    expected = wire(request, body) if peer else body
     published = []
 
     async def broadcast(frame):
@@ -425,27 +437,43 @@ async def test_late_no_header_queued_command_settles_receipt(tmp_path):
         await ingest.run_pass()
         assert any(event["kind"] == "ASSIST_TEXT" for event in published)
 
+        if peer:
+            # Preserve an actual historical enqueue in the unread transcript suffix
+            # before admission. A resumed reader must not promote this request.
+            for state in ingest._streams.values():
+                ingest_module._close_stream(state)
+            append_record({**enqueue(expected), "timestamp": now()})
+            ingest = Ingest(store, sessions, tmux, broadcast, local_host=HOST, recent_limit=64)
+            ingest.queue_map.on_unclaimed = comms.promote_queued_send
+            comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+
         started = time.monotonic()
-        result = await comms.send(_send(comms, request, body, _auth_context=OPERATOR))
+        result = await comms.send(_send(comms, request, body, _auth_context=auth, **fields))
         assert time.monotonic() - started >= comms_module.TRANSCRIPT_PROOF_BOUND_S
         assert result["delivery"] == "committed_pending_proof"
         pending = await store.get_send_receipt(STREAM, request)
         assert (pending["delivery"], pending["reason"], pending["attempts"]) == (
             "committed_pending_proof", "submit_unconfirmed", 1,
         )
-        assert tmux.pastes == [body]
+        assert tmux.pastes == [expected]
 
-        append_record({**enqueue(body), "timestamp": now()})
+        if not peer:
+            append_record({**enqueue(body), "timestamp": now()})
         await ingest.run_pass()
+        if peer:
+            assert ingest._streams[STREAM].resume_reason == "resumed"
+            assert ingest.queue_map.snapshot(STREAM) == 1
+            assert not comms._background_promotions
         assert await store.get_send_receipt(STREAM, request) == pending
 
         attachment = {"type": "attachment", "uuid": "queued-echo", "timestamp": now(),
-                      "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "prompt": body}}
+                      "attachment": {"type": "queued_command", "origin": {"kind": "human"}, "prompt": expected}}
         append_record(attachment)
         await ingest.run_pass()
         [echo] = [event for event in published if event["kind"] == "USER"]
         assert echo["raw"]["subtype"] == "queued-command"
-        assert (echo["request_id"], echo["receipt_id"]) == (request, pending["receipt_id"])
+        owner = echo.get("request_id"), echo.get("receipt_id")
+        assert owner == ((None, None) if peer else (request, pending["receipt_id"]))
         receipt = await store.get_send_receipt(STREAM, request)
         assert (receipt["state"], receipt["delivery"], receipt["reason"], receipt["attempts"],
                 receipt["submission_confirmed"]) == ("landed", "landed", "provider_queued", 1, True)
@@ -456,7 +484,7 @@ async def test_late_no_header_queued_command_settles_receipt(tmp_path):
             "SELECT reason, json_extract(meta_json, '$._input_proof.proof_event_id') "
             "FROM v2_send_receipts WHERE request_id=? AND state='landed'", (request,))])
         assert rows == [("provider_queued", None)]
-        assert tmux.pastes == [body]
+        assert tmux.pastes == [expected]
     finally:
         for state in ingest._streams.values():
             ingest_module._close_stream(state)
