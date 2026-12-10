@@ -627,7 +627,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
     // daemon's own asset DB through the production AssetStore.
     const catalogEnv = { python: args.python, assetsDb: path.join(scratch, 'assets.db'), scratch };
     const catalogFixture = fixture ? catalogFixtures.buildCatalogFixture(scratch, { hostedUrl: runtime.modelerFixture.url }) : null;
-    const configureModeler = fixture ? async configured => {
+    const configureModeler = fixture ? async (configured, page = '/legacy/') => {
       // Membership comes from the real seeded catalog; mode comes from the
       // real host's auth factory behind a scratch trusted identity proxy.
       if (configured !== null) {
@@ -644,7 +644,7 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       writeProfile(scratch, daemon.port, runtime.modelerFixture.url, configured === null ? null : catalogFixture);
       hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
       await restartHost();
-      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/legacy/' : url });
+      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + page : url });
     } : null;
     const catalog = catalogFixture ? {
       fixture: catalogFixture,
