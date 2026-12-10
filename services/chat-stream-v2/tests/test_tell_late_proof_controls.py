@@ -105,6 +105,86 @@ def test_late_proof_survives_store_and_comms_restart_and_live_tail_churn(tmp_pat
     asyncio.run(run())
 
 
+
+async def delivered_receipt_fixture(store, request, *, delivery_fields=None, reply_fields=None,
+                                    envelope_fields=None):
+    """Recreate an ordinary tell whose paste completed before confirmation."""
+    def update(conn):
+        row = conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id=?", (request["tell_id"],)).fetchone()
+        payload = json.loads(row["reply"])
+        for part in ("reply", "delivery"):
+            payload[part].update(delivery_status="delivered", confirmation_pending=True,
+                                 submission_confirmed=False, confirmation_status="pending")
+        payload["delivery"].update(delivery_fields or {})
+        payload["reply"].update(reply_fields or {})
+        payload.update(envelope_fields or {})
+        conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                     (json.dumps(payload), request["tell_id"]))
+        conn.commit()
+        return payload["payload_digest"]
+
+    return await store.submit(update)
+
+
+def test_delivered_unconfirmed_duplicate_confirms_without_a_second_input(tmp_path):
+    async def run():
+        store, _, comms, tmux, request = await setup(tmp_path / "late-confirmation.db")
+        try:
+            first = await comms.tell(request)
+            assert first["delivery_status"] == "committed_pending_proof"
+            await delivered_receipt_fixture(store, request, delivery_fields={"outbound_notice": False})
+            stored = await store.get_tell_delivery(request["tell_id"])
+            assert stored["reply"]["submission_confirmed"] is False
+
+            await append(store, request["stream_id"], tmux.pastes[0])
+            refreshed = await comms.tell(request)
+            assert refreshed["duplicate"] and refreshed["submission_confirmed"]
+            assert refreshed["confirmation_pending"] is False
+            assert refreshed["confirmation_status"] == "confirmed"
+            assert refreshed["delivery_ack_at"] and refreshed["proof_event_id"]
+            stored = await store.get_tell_delivery(request["tell_id"])
+            assert stored["delivery"]["submission_confirmed"] is True
+            assert stored["delivery"]["delivery_ack_at"] == refreshed["delivery_ack_at"]
+            assert stored["delivery"]["proof_event_id"] == refreshed["proof_event_id"]
+            assert tmux.pastes == [request["message"]] and tmux.enter_only == 0
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("part,key,value", [
+    ("delivery", "notification_answer_generation", "generation"),
+    ("delivery", "subscription_notice_id", "subscription"),
+    ("delivery", "outbound_notice", True),
+    ("delivery", "outbound_notice_id", "notice"),
+    ("delivery", "front_desk_attachment", {"batch_ids": ["batch"]}),
+    ("delivery", "front_desk_hold_id", "hold"),
+    ("delivery", "front_desk_no_input", True),
+    ("envelope", "advisor_rule_intent", {"intent": "fixture"}),
+    ("envelope", "advisor_rule_tombstone", {"intent": "fixture"}),
+    ("reply", "submission_confirmed", True),
+])
+def test_delivered_proof_refresh_keeps_existing_custody(part, key, value):
+    async def run():
+        store, _, comms, tmux, request = await setup()
+        try:
+            first = await comms.tell(request)
+            assert first["delivery_status"] == "committed_pending_proof"
+            digest = await delivered_receipt_fixture(store, request, **{part + "_fields": {key: value}})
+            await append(store, request["stream_id"], tmux.pastes[0])
+            await store.promote_tell_delivery(request["tell_id"], digest, reconcile=True)
+
+            stored = await store.get_tell_delivery(request["tell_id"])
+            assert stored["delivery"]["submission_confirmed"] is False
+            assert stored["reply"]["submission_confirmed"] is (part == "reply")
+            assert tmux.pastes == [request["message"]] and tmux.enter_only == 0
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
 def test_overlapping_identical_bare_inputs_cannot_share_one_user_proof():
     async def run():
         store, sessions, comms, tmux, request = await setup()
