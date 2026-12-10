@@ -98,7 +98,7 @@ test('renderTablePreview renders headers, rows, numeric cells, and ragged rows',
     ],
   });
 
-  assert.equal(node.className, 'pi-control-preview-table-wrap');
+  assert.equal(node.className, 'asset-preview-table-wrap');
   assert.deepEqual(Array.from(node.querySelectorAll('th')).map((th) => th.textContent), ['Name', 'Count', 'Notes']);
   assert.deepEqual(Array.from(node.querySelectorAll('tbody tr')).map((tr) => Array.from(tr.children).map((td) => td.textContent)), [
     ['alpha', '3', 'ok'],

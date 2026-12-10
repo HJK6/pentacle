@@ -90,6 +90,7 @@
         "v2-unit": {
           "kind": "run_gate",
           "gate": "unit",
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "needs": [
             "python",
             "node",
@@ -103,6 +104,7 @@
         "v2-contract": {
           "kind": "run_gate",
           "gate": "contract",
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "needs": ["python", "node", "tmux"],
           "capabilities": "v2_host",
           "timeout_s": 300,
@@ -125,6 +127,7 @@
         "v2-merge": {
           "kind": "run_gate",
           "gate": "merge",
+          "pass_env": ["PENTACLE_GATE_WINDOW"],
           "needs": [
             "python",
             "node",

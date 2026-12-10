@@ -382,39 +382,47 @@ def test_answer_needs_a_question_owner_generation(tmp_path):
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("publication_position,lane_position,selected", [(40, 60, False), (60, 40, True)])
-def test_lane_update_cutoff_uses_publication_position(tmp_path, publication_position, lane_position, selected):
+async def test_lane_update_cutoff_uses_publication_position(tmp_path, publication_position, lane_position, selected):
     from dataclasses import replace
+    from retention import initialize_history_pair
+    from store import Store
     from test_thread_filing import insert_lane_event
     from thread_delivery_resolver import Event, resolve
     from thread_delivery_shadow import _source_witness
 
-    async def journey(h):
-        await setup_filing(h)
-        stream = h.composite.config.stream_id
-        identity = "cutoff-publication"
-        event = Event(("publication", stream, identity), "lane_update", "milestone",
-                      {"lane": "wl-cutoff"}, "daemon", 0)
+    stream, identity = "fixture:assistant", "cutoff-publication"
+    event = Event(("publication", stream, identity), "lane_update", "milestone",
+                  {"lane": "wl-cutoff"}, "daemon", 0)
 
-        def seed(conn):
-            with conn:
-                insert_lane_event(conn, "cutoff-lane-event")
-                conn.execute("UPDATE v2_work_lane_events SET rowid=? WHERE event_id='cutoff-lane-event'",
-                             (lane_position,))
-                conn.execute("""INSERT INTO v2_assistant_composite_publications
-                    (rowid,publication_key,stream_id,payload_digest,canonical_payload_json,
-                     dispatch_id,publish_kind,event_id,created_at)
-                    VALUES (?,?,?,'fixture','{}','','lane_update',2,?)""",
-                    (publication_position, identity, stream, timestamp()))
+    def seed(conn):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            initialize_history_pair(conn)
+            assert conn.history_archive_path.is_file()
+            insert_lane_event(conn, "cutoff-lane-event")
+            conn.execute("UPDATE v2_work_lane_events SET rowid=? WHERE event_id='cutoff-lane-event'",
+                         (lane_position,))
+            conn.execute("""INSERT INTO v2_assistant_composite_publications
+                (rowid,publication_key,stream_id,payload_digest,canonical_payload_json,
+                 dispatch_id,publish_kind,event_id,created_at)
+                VALUES (?,?,?,'fixture','{}','','lane_update',2,?)""",
+                (publication_position, identity, stream, timestamp()))
             return _source_witness(conn, event, {"lane_event_id": "cutoff-lane-event"}, None)
-        witness = await h.store.submit(seed)
-        rule = dict(id="cutoff-rule", role="desk", selector="lane", selector_value="wl-cutoff",
-                    kind="lane_update", detail="milestone", timing="immediate", after_position=50, is_default=False)
-        predicted = resolve(replace(event, position=witness.position), [rule],
-                            desk=(SEAT_A, h.gen[SEAT_A]), owner=None, led=False, parent=None)
-        assert bool(predicted) is selected
 
-    _run(tmp_path, journey, front_desk=True)
+    store = Store(str(tmp_path / "sessions.db"))
+    store.start()
+    try:
+        witness = await store.submit(seed)
+    finally:
+        store.stop()
+    assert witness.position == publication_position
+    rule = dict(id="cutoff-rule", role="desk", selector="lane", selector_value="wl-cutoff",
+                kind="lane_update", detail="milestone", timing="immediate", after_position=50, is_default=False)
+    predicted = resolve(replace(event, position=witness.position), [rule],
+                        desk=(SEAT_A, "generation"), owner=None, led=False, parent=None)
+    assert bool(predicted) is selected
 
 
 def test_rebuild_does_not_pull_old_history_into_shadow_or_replace_observers(tmp_path):
@@ -594,6 +602,7 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
                              (identity, stream, json.dumps({"lane_update": update}), timestamp()))
                 insert_lane_event(conn, identity, lane=LANE, operation="update",
                                   update_kind=detail, publication=41, happened=timestamp())
+                conn.execute("UPDATE v2_work_lane_events SET stream_id=? WHERE event_id=?", (stream, identity))
                 return "publication", stream, identity
 
         if kind == "tell":
@@ -610,6 +619,7 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
             notice, = conn.execute("""SELECT * FROM v2_outbound_notices
                 WHERE recipient_stream_id=? AND kind IN ('spec_completion_subscription','front_desk_held')""",
                 (SEAT_A,)).fetchall()
+            assert outbound_subjects(conn, notice) == (subject,)
             notice_id = notice["notice_id"]
             row = conn.execute("""SELECT pointer_json FROM v2_thread_entries
                 WHERE subject_kind='delivery' AND subject_stream='' AND subject_id=?""", (notice_id,)).fetchone()
