@@ -34,8 +34,9 @@ const REMOVED = [
 const IDENTIFIERS = ['createComposerViewer', 'createForgeViewer', 'createForeclosureViewer', 'composer_viewer',
   'forge_entitlement', 'model_library', '/api/melody', '/api/models', '/model-media', 'dashboard:pipeline-stats',
   'PENTACLE_MODEL_LIBRARY_ROOT', 'PENTACLE_MELODY_FEATURED_FILE', 'foreclosureAvailable'];
-// This guard, and the access test that proves the former routes answer 401.
-const NAMES_REMOVED = new Set(['test/next_dashboard_packaging.test.js', 'test/private_dashboard_modules.test.js']);
+// This guard, and the access tests that prove the former routes are refused.
+const NAMES_REMOVED = new Set(['test/next_dashboard_packaging.test.js', 'test/private_dashboard_modules.test.js',
+  'test/e2e/lib/next_dashboards_design_only_scenario.cjs']);
 
 test('the menu bundles Design alone when no catalog is configured', () => {
   const { dashboardChoices } = require('../renderer/next/dashboard_choices');
