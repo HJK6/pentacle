@@ -6742,7 +6742,23 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     return _decode_tell_envelope(conn.execute(
                         "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
                         (tell_id,)).fetchone())
-                if reconcile and delivery.get("delivery_status") == "delivered":
+                refresh_delivered = reconcile and delivery.get("delivery_status") == "delivered"
+                confirm_delivered = (
+                    refresh_delivered
+                    and reply.get("delivery_status") == "delivered"
+                    and reply.get("submission_confirmed") is False
+                    and delivery.get("submission_confirmed") is False
+                    and reply.get("tell_id") == delivery.get("tell_id") == tell_id
+                    and reply.get("to_stream_id") == delivery.get("to_stream_id")
+                    and not any(delivery.get(field) for field in (
+                        "notification_answer_generation", "subscription_notice_id",
+                        "outbound_notice", "outbound_notice_id", "front_desk_attachment",
+                        "front_desk_hold_id",
+                    ))
+                    and "advisor_rule_intent" not in payload
+                    and "advisor_rule_tombstone" not in payload
+                )
+                if refresh_delivered and not confirm_delivered:
                     from tell_proof import retained_proof
                     exact = retained_proof(conn, payload)
                     if exact is None:
@@ -6756,7 +6772,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     return _decode_tell_envelope(conn.execute(
                         "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
                         (tell_id,)).fetchone())
-                if (
+                if not confirm_delivered and (
                     reply.get("delivery_status") not in COMMITTED_PENDING_PROOF_STATUSES
                     or delivery.get("delivery_status") not in COMMITTED_PENDING_PROOF_STATUSES
                 ):
