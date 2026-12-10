@@ -208,6 +208,8 @@ import getpass, json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
 value = lambda name: args[args.index(name) + 1]
 assert args[:3] == ["run", "--profile", "pentacle"], args
+# The declared window reaches gate_env so its subject's whole tree carries the hold.
+assert value("--pass-env") == "PENTACLE_GATE_WINDOW" and os.environ["PENTACLE_GATE_WINDOW"] == value("--series")
 evidence = pathlib.Path(value("--evidence-dir"))
 attempt = evidence / "attempts" / "a1"
 attempt.mkdir(parents=True)
@@ -302,6 +304,22 @@ def test_gate_env_tier_keeps_originals_and_manifest_before_transfer(candidate, m
     assert 12600 in timeouts
 
 
+def test_gate_env_declares_the_peer_window_for_the_peer_tiers():
+    import json
+    targets = json.loads((peer.ROOT / "scripts/gate-env.json").read_text())["profiles"]["pentacle"]["targets"]
+    for name in peer.TIMEOUTS:
+        assert "PENTACLE_GATE_WINDOW" in targets["v2-" + name]["pass_env"], name
+
+
+def test_failed_run_is_still_sealed_with_a_manifest(candidate, monkeypatch, tmp_path, capsys):
+    gate_env_candidate(candidate, tmp_path, monkeypatch)
+    candidate[candidate.index("--venv") + 1] = str(tmp_path / "no-venv")
+    assert peer.main(candidate) != 0
+    manifest = manifest_matches(tmp_path / "state" / HOLD)
+    assert (manifest["exit_code"], manifest["outcome"]) == (None, None)
+    assert not (tmp_path / "pentacle-peer-gate.lock").exists()
+
+
 def test_cancelled_run_still_leaves_its_terminal_and_manifest(candidate, monkeypatch, tmp_path, capsys):
     gate_env_candidate(candidate, tmp_path, monkeypatch, "cancel")
     assert peer.main(candidate) != 0
@@ -330,6 +348,9 @@ def test_inspect_verifies_and_forget_removes_only_an_idle_run(candidate, monkeyp
     root = tmp_path / "state" / HOLD
     monkeypatch.delenv("PENTACLE_GATE_WINDOW")
     monkeypatch.delenv("PENTACLE_GATE_HOST")
+    sent = []
+    transport = peer.machines.ssh_command
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda target, remote, **kw: (sent.append(remote), transport(target, remote, **kw))[1])
     assert peer.main(["--peer", "x", "--inspect", HOLD]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is True and report["outcome"] == "pass" and report["root"].endswith(HOLD)
@@ -343,6 +364,14 @@ def test_inspect_verifies_and_forget_removes_only_an_idle_run(candidate, monkeyp
     assert root.is_dir()
     (lock / "owner").unlink()
     lock.rmdir()
+    carrier = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", HOLD])
+    try:
+        assert peer.main(["--peer", "x", "--forget", HOLD]) != 0
+        assert root.is_dir()
+    finally:
+        carrier.kill()
+        carrier.wait()
+    assert sent and all(HOLD not in remote for remote in sent)
     assert peer.main(["--peer", "x", "--forget", HOLD]) == 0
     assert not root.exists()
     monkeypatch.setattr(peer.machines, "ssh_command", lambda *a, **k: pytest.fail("unexpected SSH"))

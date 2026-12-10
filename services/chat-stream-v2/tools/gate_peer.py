@@ -86,17 +86,28 @@ if tool_bin:
     tool_bin = (home / relative).resolve()
     if relative.is_absolute() or not tool_bin.is_relative_to(home) or not tool_bin.is_dir():
         raise ValueError("invalid tool-bin")
-# The queue's cleanup signals this whole group. gate_env answers that signal by
-# stopping its subject and writing its terminal, so this wrapper outlives it to
-# keep the terminal and the manifest; the cleanup's SIGKILL still bounds a hang.
-signal.signal(signal.SIGTERM, lambda *_: None)
-
 def created(path):
     try:
         return float(json.loads((path / "manifest.json").read_text())["created_at"])
     except (OSError, ValueError, KeyError, TypeError):
         return path.stat().st_mtime
 
+def seal(exit_code, output):
+    """Write runner.log and the manifest of every original, before anything leaves the root."""
+    if output is not None:
+        (root / "runner.log").write_bytes(output)
+    terminal = next(iter(sorted(evidence.glob("attempts/*/[0-9][0-9][0-9][0-9]-terminal.json"))), None)
+    try:
+        outcome = json.loads(terminal.read_text()).get("outcome") if terminal else None
+    except ValueError:
+        outcome = None
+    manifest = {"schema": "pentacle.peer-gate-retained.v1", "run_id": run_id, "commit": commit, "tier": tier,
+                "target": TARGETS.get(tier, "file"), "attempt_id": terminal.parent.name if terminal else None,
+                "outcome": outcome, "exit_code": exit_code, "created_at": started, "finished_at": time.time(),
+                "files": {name: {"sha256": digest(path), "bytes": path.stat().st_size} for name, path in listing(root).items()}}
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+
+root = sealed = None
 lock = Path("/tmp") / "pentacle-peer-gate.lock"
 try:
     lock.mkdir(mode=0o700)
@@ -114,9 +125,9 @@ try:
     for path in RETAIN.iterdir():
         if RUN.match(path.name) and path.name != run_id and path.is_dir() and started - created(path) > KEEP_SECONDS:
             shutil.rmtree(path, ignore_errors=True)
+    evidence = RETAIN / run_id / "evidence"
+    (RETAIN / run_id).mkdir(mode=0o700)  # one invocation per run id: an existing root would mix two runs
     root = RETAIN / run_id
-    root.mkdir(mode=0o700)  # an existing root would mix two runs' originals
-    evidence = root / "evidence"
     with tempfile.TemporaryDirectory(prefix="peer-gate-", dir="/tmp") as directory:
         scratch = Path(directory)
         repo = scratch / "repo"
@@ -154,29 +165,24 @@ try:
             cwd = repo / "services/chat-stream-v2"
         else:
             # gate_env resolves its own toolchain from this PATH and builds its own
-            # closed environment; the run id as its series carries the hold in argv.
+            # closed environment. The run id as its series carries the hold in its
+            # argv, and the declared window makes its subject's whole tree carriers.
             cmd = [str(Path(venv) / "bin/python"), str(repo / "scripts/gate_env.py"), "run", "--profile", "pentacle",
                    "--workspace", str(scratch / "w"), "--target", TARGETS[tier], "--evidence-dir", str(evidence),
                    "--attempt-manifest", str(root / "attempts.json"), "--series", run_id, "--purpose", purpose,
-                   *(["--spec", spec] if spec else [])]
+                   "--pass-env", "PENTACLE_GATE_WINDOW", *(["--spec", spec] if spec else [])]
             user = getpass.getuser()
             env = {"PATH": os.pathsep.join([*([str(tool_bin)] if tool_bin else []), str(Path(venv) / "bin"), os.defpath]),
                    "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"), "LANG": "C.UTF-8",
-                   "USER": user, "LOGNAME": user}
+                   "USER": user, "LOGNAME": user, "PENTACLE_GATE_WINDOW": window}
             cwd = repo
+        # From here the queue's cleanup signals this whole group. gate_env answers by
+        # stopping its subject and writing its terminal, so this wrapper outlives the
+        # signal to seal the root; the cleanup's SIGKILL still bounds a hang.
+        signal.signal(signal.SIGTERM, lambda *_: None)
         result = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=limit, umask=0o022)  # same as run_gate.py
-        (root / "runner.log").write_bytes(result.stdout + result.stderr)
-        terminal = next(iter(sorted(evidence.glob("attempts/*/[0-9][0-9][0-9][0-9]-terminal.json"))), None)
-        try:
-            outcome = json.loads(terminal.read_text()).get("outcome") if terminal else None
-        except ValueError:
-            outcome = None
-        files = listing(root)
-        manifest = {"schema": "pentacle.peer-gate-retained.v1", "run_id": run_id, "commit": commit, "tier": tier,
-                    "target": TARGETS.get(tier, "file"), "attempt_id": terminal.parent.name if terminal else None,
-                    "outcome": outcome, "exit_code": result.returncode, "created_at": started, "finished_at": time.time(),
-                    "files": {name: {"sha256": digest(path), "bytes": path.stat().st_size} for name, path in files.items()}}
-        (root / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+        seal(result.returncode, result.stdout + result.stderr)
+        sealed = True
         gate = evidence / "gate"
         if tier == "file":
             chosen = [p for p in sorted(evidence.iterdir()) if p.is_file() and (p.name == "file-junit.xml" or p.suffix == ".json")]
@@ -201,6 +207,11 @@ except Exception as exc:
     print("peer failure: " + str(reason), file=sys.stderr)
     sys.exit(1)
 finally:
+    if root is not None and not sealed:
+        try:
+            seal(None, None)  # a failed or timed-out run still names what it left behind
+        except OSError:
+            pass
     try:
         if (lock / "owner").read_text() == run_id:
             (lock / "owner").unlink()
@@ -214,6 +225,7 @@ finally:
 MAINTAIN = _RETAIN_COMMON + r'''
 import subprocess
 action, wanted = sys.argv[1:]
+SHOWN = "~/.local/state/pentacle-peer-gate/"  # never the peer's absolute home, which names its user
 root = next((p for p in RETAIN.iterdir() if RUN.match(p.name) and hashlib.sha256(p.name.encode()).hexdigest() == wanted),
             None) if RETAIN.is_dir() else None
 if root is None:
@@ -250,7 +262,7 @@ if action == "forget":
         print(json.dumps({"retained": True, "removed": False, "reason": "live"}))
         sys.exit(75)
     shutil.rmtree(root)
-    print(json.dumps({"retained": True, "removed": True, "root": str(root)}))
+    print(json.dumps({"retained": True, "removed": True, "root": SHOWN + root.name}))
     sys.exit(0)
 files = listing(root)
 try:
@@ -263,7 +275,7 @@ mismatched = sorted(name for name, entry in recorded.items()
                     if name in files and entry != {"sha256": digest(files[name]), "bytes": files[name].stat().st_size})
 missing = sorted(set(recorded) - set(files))
 extra = sorted(set(files) - set(recorded))
-report = {"root": str(root), "manifest_sha256": hashlib.sha256(raw).hexdigest() if raw else None,
+report = {"root": SHOWN + root.name, "manifest_sha256": hashlib.sha256(raw).hexdigest() if raw else None,
           "ok": raw is not None and not (mismatched or missing or extra), "mismatched": mismatched,
           "missing": missing, "extra": extra, "live": live(),
           **{key: manifest.get(key) for key in ("run_id", "commit", "tier", "target", "attempt_id", "outcome", "exit_code")}}
@@ -281,7 +293,10 @@ def _maintain(args):
     if not RUN_ID.match(hold):
         print("peer failure: invalid run id", file=sys.stderr)
         return 2
-    peer = next(m for m in machines.load_machines() if m.name == args.peer and m.ssh_target)
+    peer = next((m for m in machines.load_machines() if m.name == args.peer and m.ssh_target), None)
+    if peer is None:
+        print("peer failure: unknown peer " + args.peer, file=sys.stderr)
+        return 2
     command = shlex.join(["python3", "-c", "import os, shutil, sys\nfrom pathlib import Path\n" + MAINTAIN,
                           "inspect" if args.inspect else "forget", hashlib.sha256(hold.encode()).hexdigest()])
     try:
@@ -300,7 +315,7 @@ def main(argv=None):
     parser.add_argument("--peer", required=True)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--inspect", metavar="RUN", help="verify a retained run against its manifest (read-only)")
-    action.add_argument("--forget", metavar="RUN", help="remove a retained run once verified; refused while it is live")
+    action.add_argument("--forget", metavar="RUN", help="remove a retained run; refused while it is live, so verify it with --inspect first")
     maintaining = bool({"--inspect", "--forget"} & {arg.split("=", 1)[0] for arg in (argv or sys.argv[1:])})
     for name in ("bundle", "commit", "venv"):
         parser.add_argument("--" + name, required=not maintaining)
