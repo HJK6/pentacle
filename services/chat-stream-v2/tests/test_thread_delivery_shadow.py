@@ -9,7 +9,7 @@ import time
 import pytest
 
 from outbound_notices import OutboundNoticeQueue
-from test_assistant_composite_addressing import SEAT_A, _run
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_thread_brief import OPERATOR
 from test_thread_peer_ingress import setup_filing
 from thread_delivery_events import SourceJoins
@@ -26,6 +26,8 @@ def test_shadow_compares_real_direct_and_queued_delivery(tmp_path, monkeypatch):
         filing = ThreadLedgerFiling(ledger, delivery_sources=SourceJoins(outbound_subjects, inline_subject))
         told = await h.tell(tell_id="shadow-tell", text="GATE Shadow fixture")
         assert told["submission_confirmed"]
+        other = await h.tell(tell_id="shadow-other-tell", to_stream_id=SEAT_B, text="BLOCKER Direct")
+        assert other["submission_confirmed"]
 
         monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_A)
 
@@ -48,7 +50,7 @@ def test_shadow_compares_real_direct_and_queued_delivery(tmp_path, monkeypatch):
         assert queued["created"]
         assert await queue.deliver_now("shadow-due"), await h.store.outbound_notice_for_dedupe("shadow-due")
         await filing.tick()
-        assert h.inputs_at(SEAT_A) == 2
+        assert h.inputs_at(SEAT_A) == 2 and h.inputs_at(SEAT_B) == 1
 
         direct = ["tell", SEAT_A, "tell:shadow-tell"]
         notice = ["notice", "", "shadow-due"]
@@ -58,6 +60,8 @@ def test_shadow_compares_real_direct_and_queued_delivery(tmp_path, monkeypatch):
         actual = {row["subject_id"]: json.loads(row["pointer_json"])
                   for row in entries if row["entry_kind"] == "delivery"}
         assert actual["tell:shadow-tell"]["sources"] == [direct]
+        assert actual["tell:shadow-other-tell"]["sources"] == [["tell", SEAT_B, "tell:shadow-other-tell"]]
+        assert actual["tell:shadow-other-tell"]["cohort"] == "other"
         assert actual["shadow-due"]["sources"] == [notice]
         assert {item["disposition"] for item in actual.values()} == {"immediate"}
 
@@ -67,7 +71,8 @@ def test_shadow_compares_real_direct_and_queued_delivery(tmp_path, monkeypatch):
         result = await ledger.request("audit", {}, OPERATOR)
         assert "delivery_shadow" in result, "audit omitted the shadow comparison"
         shadow = result["delivery_shadow"]
-        assert shadow["paths"]["tell"]["agree"] == 1
+        assert shadow["paths"]["tell"]["agree"] == 2
+        assert not shadow["reasons"].get("address_unproved")
         assert shadow["paths"]["outbox"]["agree"] == 1
         assert shadow["coverage"]["missing"] == 0
 
@@ -92,6 +97,8 @@ def test_addressed_blocker_requires_eligible_desk_copy():
 
     assert resolve(replace(event, position=5), [row], **options) == direct
     assert resolve(replace(event, recipient_lane_id="wl-other"), [row], **options) == direct
+    assert resolve(replace(event, recipient_lane_id=None), [row], **options) == direct
+    assert resolve(replace(event, recipient_lane_id=None, place={"lane": None}), [row], **options) == direct
     assert resolve(replace(event, place={"lane": lane}), [row], **options) == direct
     assert resolve(event, [row | {"is_default": True, "selector": "any"}], **options) == direct
     assert resolve(event, [row], **(options | {"desk": lead})) == direct

@@ -95,11 +95,25 @@ The first enabled filing tick records when peer ingress begins. Filing reads
 confirmed tells from `v2_tell_deliveries` and the first proved send delivery
 from the winning request in `v2_send_receipts`. Pending tells are rechecked
 by ID in bounded rounds because confirmation can update the same source row.
-Authenticated peer tells and sends to the front desk or a generation-proved
-bound lead file under their respective identities. For an input retained by
-a hold or drop, the original receipt can establish its source even before
-pane delivery. Outbox wrappers link to the underlying event. Self-input and
-pre-activation history stay in their original records.
+Authenticated direct peer tells file for every recipient when the confirmed
+receipt retains the original recipient stream, generation and session birth.
+Peer sends keep their front-desk and generation-proved lead scope. A hold or
+drop can establish its source before pane delivery through the original
+receipt. Outbox wrappers link to the underlying event. The direct tell source
+and delivery use the same native tell ID. Verified self-tells keep their
+delivery and have a named source exception.
+
+The one-time direct tell replay visits retained exact receipt keys through
+the prior filing cursors, starting at the existing rollout and ingress
+activation boundary. The audit reports replay progress separately. The replay
+keeps original occurrence times and uses the existing source and delivery
+identity. It also reads sealed receipt exports in the
+`direct-tell-receipt-sources` directory beside the daemon's SQLite database.
+The release owner installs those files under their SHA256 filenames. Each
+archived entry retains the file hash and exact receipt key for rebuild.
+A receipt present in both places has one source and one delivery entry.
+An ordinary tell to another recipient has no lane admission or subscription
+action.
 
 Both verbs use the `tell` kind. A tell's leading START, GATE, BLOCKER or END
 becomes its detail. An unlabelled tell or a send has detail `none`. The
@@ -181,6 +195,11 @@ that matches the retained witness. Notice attribution requires an exact retained
 routing key or notice proof. The audit counts other inputs as unattributed by
 candidate notice kind, or as `unknown` if no kind survives. Tell receipt counts
 include the sender kind and its authenticated service identity when recorded.
+The direct peer tell census starts from confirmed physical receipts across all
+recipient streams. It reports source and delivery coverage independently of
+whether the filing decision ran. A missing recipient binding remains visible
+as a coverage gap. The census shows retained event anchors and receipt-only
+confirmation separately.
 Generation-fenced queue inputs retain the queue notice ID before the first
 possible paste. Earlier unstamped inputs during the Slice 1 rollout have a
 separate count by notice kind, bounded by the filing and receipt-stamp rollout
