@@ -583,7 +583,7 @@ def assemble_server(**kwargs) -> Server:
     from host_transfer import HostTransfer
     from household import Household
     from seat_token_telemetry import SeatTokenTelemetry
-    from thread_delivery_cutover import attachment_allowed
+    from thread_delivery_cutover import attachment_allowed, role_binding
     from thread_delivery_shadow import DeliveryShadow
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
     from thread_source_events import report_accepted
@@ -613,6 +613,7 @@ def assemble_server(**kwargs) -> Server:
     if server.store is not None:
         server.store.report_accepted_projection = report_accepted
         server.store.attachment_intent_check = attachment_allowed
+        server.store.subscriber_role_binding = role_binding
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
     server.desk_heartbeat = DeskHeartbeat(server)

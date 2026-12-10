@@ -1,5 +1,6 @@
 """Observable cutover journeys using the existing temporary daemon harness."""
 
+import hashlib
 import json
 
 import pytest
@@ -333,6 +334,137 @@ def test_existing_wake_cannot_attach_a_role_batch_after_rebind_in_same_tick(tmp_
         assert coverage["delivery_wake_paths"] == [
             {"lane": LANE, "path": "genuine_wake", "batches": 1, "members": 1, "role": "lane_owner"},
         ]
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
+async def _reserved_role_wake(h):
+    ledger, _ = await setup_filing(h)
+    await _bind_lane_lead(h, SEAT_B)
+    for switch in ("thread.delivery.request.enabled", SUBSCRIBER_TIMING):
+        await ledger.request("setting.set", {"name": switch, "value": "on"}, OPERATOR)
+    await ledger.request("rows.set", {
+        "lane": LANE, "kind": "request", "detail": "none", "timing": "next_wake",
+    }, {"token_verified": True, "stream_id": SEAT_B, "session_generation": h.gen[SEAT_B]})
+    await ledger.request("request", {"words": "Hold this exact lane member", "request_id": "held-member"}, h.peer())
+    digest = h.composite.front_desk_digest
+    await digest.tick()
+    notice_id, = digest.offers
+    offer = digest.offers[notice_id]
+    assert (offer["target"], offer["generation"]) == (SEAT_B, h.gen[SEAT_B])
+    return digest, notice_id, offer
+
+
+@pytest.mark.parametrize("trigger", ["answer", "send"])
+def test_rejected_lane_attachment_keeps_one_bare_trigger_receipt(tmp_path, monkeypatch, trigger):
+    import time
+    from types import SimpleNamespace
+
+    from message_envelopes import build_message_envelope
+    from outbound_notices import NOTICE_KIND_NOTIFICATION_ANSWER, OutboundNoticeQueue
+    import thread_tags as tags
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+
+    async def journey(h):
+        digest, batch_id, offer = await _reserved_role_wake(h)
+        await _bind_lane_lead(h, SEAT_A)
+        assert digest.offers[batch_id] == offer  # Rebind precedes the next digest tick.
+        original_check = h.store.attachment_intent_check
+        checks = []
+
+        def check(conn, target, generation, attachment):
+            allowed = original_check(conn, target, generation, attachment)
+            checks.append((target, generation, attachment["batch_ids"], allowed))
+            return allowed
+
+        monkeypatch.setattr(h.store, "attachment_intent_check", check)
+        request_id = f"bare-{trigger}-trigger"
+        body = "Proceed with the original trigger"
+        if trigger == "answer":
+            queue = OutboundNoticeQueue(h.store, h.comms)
+            queue.front_desk_digest = digest
+            notice = await queue.enqueue(
+                kind=NOTICE_KIND_NOTIFICATION_ANSWER, dedupe_key=request_id, recipient_stream_id=SEAT_B,
+                body=body, tell_id=request_id, metadata={"producer_session_generation": h.gen[SEAT_B]},
+            )
+            bare_wire = notice["body"]
+        else:
+            bare_wire = build_message_envelope(
+                "peer_delivery", from_stream_id=SENDER, anchor="send", anchor_id=request_id, payload=body,
+            )
+        wire_sha256 = hashlib.sha256(bare_wire.encode()).hexdigest()
+        inputs = []
+        admitted = []
+
+        async def paste(name, text, *, on_enter=None, **kwargs):
+            inputs.append((name, text))
+            if trigger == "answer":
+                admitted.append((await h.tell_records(), await h.store.get_tell_delivery(request_id)))
+            else:
+                admitted.extend(await h.store.read_feature(lambda conn: conn.execute(
+                    "SELECT receipt_id, meta_json FROM v2_send_receipts WHERE request_id=? AND state='accepted' "
+                    "AND delivery='accepted' AND json_extract(meta_json,'$._input_proof') IS NOT NULL",
+                    (request_id,),
+                ).fetchall()))
+            if on_enter:
+                on_enter(time.monotonic())
+            await h.store.append_session_event(SEAT_B, {
+                "stream_id": SEAT_B, "kind": "USER", "provider": "claude",
+                "text": text, "timestamp": tags.timestamp(),
+            }, identity=request_id, limit=100)
+
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target == SEAT_B)
+        h.comms.ingest = SimpleNamespace(hint=lambda *_: False, generation_of=lambda row: row["session_generation"])
+        monkeypatch.setattr(h.tmux, "paste", paste)
+        if trigger == "answer":
+            assert await queue.deliver_now(notice["notice_id"])
+            (receipt_count, envelope), = admitted
+            assert receipt_count == 1
+            receipt = envelope["delivery"]
+            assert receipt["submission_attempts"] == 0
+            assert hashlib.sha256(receipt["text"].encode()).hexdigest() == wire_sha256
+            assert "front_desk_attachment" not in receipt
+            assert await h.tell_records() == 1
+            receipt = (await h.store.get_tell_delivery(request_id))["delivery"]
+            assert hashlib.sha256(receipt["text"].encode()).hexdigest() == wire_sha256
+        else:
+            result = await h.send(to_stream_id=SEAT_B, text=body, request_id=request_id, inbox={
+                "schema_version": "v1", "msg_id": 101, "from": SENDER, "to": SEAT_B,
+                "phase": None, "role_hint": None, "task": body, "inputs": {}, "extras": {},
+            })
+            receipt, = admitted
+            assert receipt["receipt_id"] == result["receipt_id"]
+            proof = json.loads(receipt["meta_json"])["_input_proof"]
+            assert proof["wire_sha256"] == wire_sha256
+            assert proof["wire_text"] == bare_wire
+            assert "front_desk_attachment" not in proof
+            assert (await h.receipts(SEAT_B))[0] == 1
+        assert checks == [(SEAT_B, h.gen[SEAT_B], [batch_id], False)]
+        assert inputs == [(SEAT_B.split(":")[1], bare_wire)]
+        await digest.tick()
+        replacement = digest.offers[batch_id]
+        assert (replacement["target"], replacement["generation"]) == (SEAT_A, h.gen[SEAT_A])
+        assert replacement["deadline"] == offer["deadline"]
+        assert replacement["metadata"]["member_notice_ids"] == offer["metadata"]["member_notice_ids"]
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
+@pytest.mark.parametrize("wired", [False, True], ids=["unset", "wired"])
+def test_lane_deadline_claim_only_retargets_with_binding_hook(tmp_path, monkeypatch, wired):
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+
+    async def journey(h):
+        digest, notice_id, offer = await _reserved_role_wake(h)
+        await digest.tick(now=offer["deadline"] + 1)
+        await _bind_lane_lead(h, SEAT_A)
+        if not wired:
+            monkeypatch.setattr(h.store, "subscriber_role_binding", None)
+        claimed = await h.store.claim_outbound_notice(notice_id, owner="claim-probe", lease_s=1, force=True)
+        expected = SEAT_A if wired else SEAT_B
+        assert claimed["recipient_stream_id"] == expected
+        assert json.loads(claimed["metadata"])["root_generation"] == h.gen[expected]
 
     _run(tmp_path, journey, front_desk=True, digest=True)
 

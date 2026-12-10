@@ -319,7 +319,12 @@ def _insert_outbound_notice_conn(
 # Retry interval for a logical FD notice while no front desk is eligible.
 FRONT_DESK_NOTICE_DEFER_S = 30.0
 
-def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -> str | None:
+def _retarget_front_desk_notice_conn(
+    conn: sqlite3.Connection,
+    notice_id: str,
+    *,
+    subscriber_role_binding: Callable | None = None,
+) -> str | None:
     """Resolve a claimed FD-purpose notice's logical recipient to the current FD.
 
     Only a notice addressed to a proved primary-bound seat qualifies: a
@@ -353,11 +358,11 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
     principal = None
     subscriber_lane = metadata.get("subscriber_lane") if row["kind"] == "lane_digest" else None
     if subscriber_lane and metadata.get("front_desk_digest"):
-        from thread_delivery_cutover import role_binding
-
+        if not callable(subscriber_role_binding):
+            return None
         if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
             return None
-        target = role_binding(conn, subscriber_lane)
+        target = subscriber_role_binding(conn, subscriber_lane)
         if not target:
             return "defer"
         if (row["recipient_stream_id"], metadata.get("root_generation")) == target:
@@ -3042,7 +3047,9 @@ class _RoutingStoreMixin:
             if cur.rowcount != 1:
                 conn.commit()
                 return None
-            if _retarget_front_desk_notice_conn(conn, notice_id) == "defer":
+            if _retarget_front_desk_notice_conn(
+                conn, notice_id, subscriber_role_binding=self.subscriber_role_binding,
+            ) == "defer":
                 # Nothing is sent; the attempt is returned until a front desk
                 # is eligible again.
                 conn.execute(

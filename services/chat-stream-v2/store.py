@@ -2936,6 +2936,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         self.account_control_closed = None
         self.report_accepted_projection = None
         self.attachment_intent_check = None
+        self.subscriber_role_binding = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
