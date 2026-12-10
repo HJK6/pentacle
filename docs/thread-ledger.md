@@ -333,6 +333,24 @@ disagreement classes and lane lookup differences. Tracking's repeat
 escalation has its own `notice:work_item_tracking_desk` event and keeps
 its backlink to the primary reminder.
 
+## Resolver cutover
+
+Two settings default to `off`:
+
+- `thread.delivery.subscriptions.enabled` uses the managed desk rows and
+  tracking defaults. An addressed blocker still reaches its named seat.
+  Its separate desk copy requires proved lane and recipient evidence.
+  Next-wake desk members retain their original delivery identities.
+- `thread.delivery.parent_report.enabled` uses the parent role for the
+  existing synchronous child-ready notice. A placed failure also reaches
+  the lane owner immediately, with one copy when the two seats coincide.
+
+The audit's `delivery_cutover` section compares active admissions against
+their retained legacy decisions. A batch carrier proves transport for its
+exact members and does not count as a second decision. Switching off
+returns new admissions to the old path. Before installing an older
+binary, turn both settings off and settle the candidate's queued work.
+
 ## Requests
 
 A seat that needs something, or is blocked, files a request and names no

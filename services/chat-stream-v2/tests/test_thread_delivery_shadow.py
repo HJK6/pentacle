@@ -496,7 +496,7 @@ def test_default_classes_have_exact_kind_and_detail(kind, detail, role, timing):
     from thread_delivery_resolver import defaults
     rules = list(defaults())
     assert [(subscriber, selected) for subscriber, event_kind, event_detail, selected in rules
-            if (event_kind, event_detail) == (kind, detail)] == [(role, timing)]
+            if (event_kind, event_detail, subscriber) == (kind, detail, role)] == [(role, timing)]
 
 
 def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path, monkeypatch):
@@ -566,7 +566,8 @@ def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path,
     ("lane_update", "major_decision", "next_wake"),
     ("spec_completion", None, "next_wake"),
 ])
-def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, detail, timing):
+@pytest.mark.parametrize("switched", [False, True])
+def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, detail, timing, switched):
     from test_assistant_composite_addressing import SEAT_B
     from test_thread_brief import LANE
     from test_thread_filing import insert_lane_event
@@ -579,6 +580,9 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
 
     async def journey(h):
         ledger, _ = await setup_filing(h)
+        if switched:
+            await ledger.request("setting.set", {"name": "thread.delivery.subscriptions.enabled", "value": "on"},
+                                 OPERATOR)
         filing = ThreadLedgerFiling(ledger, delivery_sources=SourceJoins(outbound_subjects, inline_subject))
         await _bind_lane_lead(h, SEAT_B)
         row = await ledger.request("subscription.set", {
@@ -616,9 +620,10 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
         await ledger.shadow.task
 
         def readback(conn):
+            expected_kind = ("front_desk_held" if timing == "next_wake"
+                             else "thread_delivery" if switched else "spec_completion_subscription")
             notice, = conn.execute("""SELECT * FROM v2_outbound_notices
-                WHERE recipient_stream_id=? AND kind IN ('spec_completion_subscription','front_desk_held')""",
-                (SEAT_A,)).fetchall()
+                WHERE recipient_stream_id=? AND kind=?""", (SEAT_A, expected_kind)).fetchall()
             assert outbound_subjects(conn, notice) == (subject,)
             notice_id = notice["notice_id"]
             row = conn.execute("""SELECT pointer_json FROM v2_thread_entries
@@ -637,7 +642,10 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
         if kind == "tell":
             expected.insert(0, ("direct", [SEAT_B, h.gen[SEAT_B]], "immediate", subject[2]))
         assert [(d["role"], d["recipient"], d["timing"], d["delivery_id"]) for d in decisions] == expected
-        comparison = (await ledger.request("audit", {}, OPERATOR))["delivery_shadow"]["paths"][path]
+        audit = await ledger.request("audit", {}, OPERATOR)
+        if switched:
+            assert audit["delivery_cutover"]["subscription"]["agree"] == 1
+        comparison = audit["delivery_shadow"]["paths"][path]
         assert (comparison["agree"], comparison["actual_only"], comparison["shadow_only"]) == (1, 0, 0)
 
     _run(tmp_path, journey, front_desk=True)

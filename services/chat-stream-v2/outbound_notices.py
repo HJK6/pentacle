@@ -13,6 +13,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
+import json
 import logging
 import os
 import time
@@ -355,12 +356,21 @@ class OutboundNoticeQueue:
 
     async def _deliver_claimed(self, row: dict[str, Any], *, lock_held: bool = False) -> str:
         kind = str(row.get("kind") or "")
+        metadata = row.get("metadata") or {}
+        metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+        from work_item_tracking import resolved_notice
+
+        tracking = kind == "work_item_tracking" or resolved_notice(row, metadata)
+        watch_report = kind == "thread_delivery" and bool(metadata.get("report_id"))
+        desk_copy = (kind == "spec_completion_subscription"
+                     or kind == "thread_delivery" and metadata.get("managed_desk_copy") is True)
+        guard_kind = NOTICE_KIND_REPORT if watch_report else kind
         if not lock_held:
-            lock_factory = self._lock_factories.get(kind)
+            lock_factory = self._lock_factories.get(guard_kind)
             if lock_factory is not None:
                 async with lock_factory(row):
                     return await self._deliver_claimed(row, lock_held=True)
-        guard = self._guards.get(kind)
+        guard = self._guards.get(guard_kind)
         if guard is not None:
             try:
                 decision = await guard(row)
@@ -391,7 +401,8 @@ class OutboundNoticeQueue:
             if self.comms is None:
                 raise RuntimeError("outbound transport unavailable")
             message = {
-                "_outbound_notice_kind": kind,
+                # The old desk-only input fence still owns managed copies.
+                "_outbound_notice_kind": "spec_completion_subscription" if desk_copy else kind,
                 "_outbound_notice_id": str(row["notice_id"]),
                 "tell_id": str(row["tell_id"]),
                 "stream_id": str(row["recipient_stream_id"]),
@@ -399,9 +410,6 @@ class OutboundNoticeQueue:
                 "message": str(row["body"]),
                 "urgent": kind in _URGENT_KINDS,
             }
-            import json
-            metadata = row.get('metadata') or '{}'
-            metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
             if kind in {"account_cap_reminder","account_cap_blocker"}:
                 from account_pool_control import NOTICE_TOKEN
                 message.update(_pool_notice_token=NOTICE_TOKEN,_pool_notice_metadata=metadata,_pool_notice_kind=kind)
@@ -437,7 +445,7 @@ class OutboundNoticeQueue:
             if kind == NOTICE_KIND_LANE_DIGEST or metadata.get('front_desk_digest'):
                 from front_desk_digest import DIGEST_TOKEN
                 message['_front_desk_digest_token'] = DIGEST_TOKEN
-            if kind == "work_item_tracking":
+            if tracking:
                 message["_tracking_input_token"] = TRACKING_INPUT_TOKEN
                 if metadata.get("goal_tracking"):
                     message["_tracking_goal_notice"] = True
@@ -463,15 +471,9 @@ class OutboundNoticeQueue:
             if kind == "owed_due":
                 message["_notification_answer_generation"] = metadata["generation"]
             if kind == NOTICE_KIND_NOTIFICATION_ANSWER:
-                import json
-                metadata = row.get("metadata") or "{}"
-                metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
                 message["_notification_answer_generation"] = metadata["producer_session_generation"]
             if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
                         NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT}:
-                import json
-                metadata = row.get("metadata") or "{}"
-                metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
                 message["_assistant_authority_request_token"] = ASSISTANT_AUTHORITY_REQUEST_TOKEN
                 message["_assistant_authority_request_generation"] = metadata["authority_generation"]
                 # A lane-ruling request/result wakes its own bound target (the
@@ -512,7 +514,7 @@ class OutboundNoticeQueue:
         except Exception as exc:  # noqa: BLE001 - durable failure state below
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
-            if kind == "spec_completion_subscription" and code in {"subscription_binding_changed", "unknown_session"}:
+            if desk_copy and code in {"subscription_binding_changed", "unknown_session"}:
                 await self.store.fail_outbound_notice(
                     str(row["notice_id"]), owner=self.owner, error=code,
                     next_attempt_at=time.time() + NOTICE_INTERVAL_S,
@@ -523,7 +525,7 @@ class OutboundNoticeQueue:
                 await self.store.fail_outbound_notice(str(row['notice_id']),owner=self.owner,error=code,
                     next_attempt_at=time.time()+NOTICE_INTERVAL_S,next_action='wait for fresh autonomous evidence',count_attempt=False)
                 return "retry"
-            if kind == "work_item_tracking":
+            if tracking:
                 return await self._retry(row, reason, "recheck the item, current front desk and original tell receipt")
             if code in _TERMINAL_CODES:
                 await self._terminal(
@@ -552,7 +554,7 @@ class OutboundNoticeQueue:
                 and reply.get("proof_state") == "row_missing"
                 and self._past_proof_floor(row)
                 and not self._pending_digest(row)
-                and kind != "work_item_tracking"
+                and not tracking
             ):
                 await self._terminal(
                     row,
@@ -596,7 +598,11 @@ class OutboundNoticeQueue:
         authoritative_negative: bool = False, digest_readback: bool = True,
     ) -> str:
         attempts = max(1, int(row.get("attempts") or 1))
-        if row.get("kind") == "work_item_tracking":
+        from work_item_tracking import resolved_notice
+
+        metadata = row.get("metadata") or {}
+        metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+        if row.get("kind") == "work_item_tracking" or resolved_notice(row, metadata):
             # Keep one intent through an extended outage. The generation-fenced
             # transport checks existing proof before any input.
             attempts = min(attempts, 6)

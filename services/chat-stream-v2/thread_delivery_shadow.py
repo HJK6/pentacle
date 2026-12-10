@@ -290,6 +290,16 @@ def _observe(conn, row, rules, composite, desk):
     pointer = sources.object_json(row["pointer_json"])
     event = resolver.Event(subject, row["entry_kind"], row["detail"], _placement(conn, row, subject, pointer),
                            row["author"], row["entry_position"], recipient_lane_id=pointer.get("recipient_lane_id"))
+    if event.detail in {"work_item_tracking", "work_item_tracking_desk"}:
+        from thread_delivery_cutover import recorded
+
+        if saved := recorded(conn, "tracking", subject):
+            selected = saved["decision"]
+            result = {"role": selected["role"], "recipient": selected["seat"], "timing": selected["timing"],
+                      "rule": selected["rule"], "default": selected["is_default"],
+                      "delivery_id": subject[2], "path": "outbox"}
+            return {"decisions": [result], "legacy": saved["legacy"], "kind": event.kind,
+                    "detail": event.detail, "lookup": {}, "mode": "active"}
     if event.kind == "request" and (stored := requests.stored_decisions(conn, subject)) is not None:
         # The request path already decided by the resolver; record that decision, not a later one.
         decisions = [{"role": item["role"], "recipient": item["recipient"], "timing": item["timing"],
@@ -304,10 +314,16 @@ def _observe(conn, row, rules, composite, desk):
     decisions = []
     for decision in deliveries:
         subscribed = decision.role == "desk" and not decision.is_default
+        new_floor = decision.role == "lane_owner" and (event.kind, event.detail) == ("failure", "report")
+        identity = witness.delivery_id
+        path = witness.path
+        if subscribed:
+            identity, path = _subscription_id(event, pointer), "subscription"
+        if new_floor:
+            identity, path = requests.delivery_id(event.subject, decision.role), "outbox"
         decisions.append({"role": decision.role, "recipient": decision.seat, "timing": decision.timing,
                           "rule": decision.rule, "default": decision.is_default,
-                          "delivery_id": _subscription_id(event, pointer) if subscribed else witness.delivery_id,
-                          "path": "subscription" if subscribed else witness.path})
+                          "delivery_id": identity, "path": path})
     reason = witness.reason
     if not decisions and reason is None:
         if event.subject[0] == "report" and event.detail in {"done", "report"}:
