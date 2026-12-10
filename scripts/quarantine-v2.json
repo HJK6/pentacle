@@ -1,11 +1,4 @@
 {
   "version": 2,
-  "nonblocking_tests": [
-    {
-      "id": "daemon::tests/test_tmux_observation_delimiter.py::test_private_tmux_terminal_pane_refuses_anchor_and_preserves_foreign_sentinel[status]",
-      "owner": "front desk",
-      "reason": "Pane timeout in status parameter",
-      "expires": "2026-12-16"
-    }
-  ]
+  "nonblocking_tests": []
 }
