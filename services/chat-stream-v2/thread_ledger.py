@@ -485,6 +485,7 @@ class ThreadLedger:
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
         self.available = False
+        self.subscriber_timing = False
 
     @property
     def store(self):
@@ -515,6 +516,8 @@ class ThreadLedger:
                 initialize_notice_cursor(conn)
                 suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
             self.store.no_reply_final_suffix = suffix
+            self.subscriber_timing = (tags.setting(conn, tags.FILING) == "on"
+                                      and tags.setting(conn, tags.SUBSCRIBER_TIMING) == "on")
         try:
             await self.write(initialize_tables)
             if self.shadow is not None:
@@ -622,6 +625,18 @@ class ThreadLedger:
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
                                      kinds=(entry_kind,) if entry_kind else None)
+                for row in rows:
+                    if row["subject_kind"] != "delivery":
+                        continue
+                    for source in row["pointer"].get("sources", ()):
+                        if source[0] != "request":
+                            continue
+                        saved = thread_request.stored_decisions(conn, tuple(source))
+                        timing = next((item for item in (saved or {}).get("deliveries", ())
+                                       if item["delivery_id"] == row["subject_id"] and item.get("timing_reason")), None)
+                        if timing:
+                            row["timing_fallback"] = {"requested": timing["requested_timing"],
+                                                      "reason": timing["timing_reason"], "row": timing["rule"]}
                 result["entries"] = rows
                 lines = [entry_line(row) for row in rows]
             elif action == "audit":
@@ -631,9 +646,11 @@ class ThreadLedger:
                 reports = source_events.audit_reports(conn, since)
                 coverage = delivery.audit(conn, since, outbound_subjects=source_events.outbound_subjects,
                                           inline_subject=source_events.inline_subject)
-                from thread_delivery_cutover import audit as cutover_audit
+                from thread_delivery_cutover import audit as cutover_audit, wake_paths
 
-                result["delivery_cutover"] = cutover_audit(conn, _date(since) if since is not None else None)
+                delivery_since = _date(since) if since is not None else None
+                result["delivery_cutover"] = cutover_audit(conn, delivery_since)
+                result["delivery_wake_paths"] = wake_paths(conn, delivery_since)
                 result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement,
                               report_coverage=reports, notice_coverage=notices,
                               input_source_coverage={"groups": input_groups}, delivery_coverage=coverage,
@@ -649,6 +666,10 @@ class ThreadLedger:
                 for surface, comparison in result["delivery_cutover"].items():
                     lines.append(f"resolver active {surface}: {comparison['admitted']} admissions, "
                                  f"{comparison['agree']} agree, {comparison['different']} differ")
+                for timing in result["delivery_wake_paths"]:
+                    subscriber = timing["lane"] or timing["role"]
+                    lines.append(f"next wake {subscriber} {timing['path']}: "
+                                 f"{timing['batches']} batches, {timing['members']} members")
                 if self.shadow is not None:
                     import thread_shadow_audit
                     if self.shadow.available:
@@ -675,6 +696,9 @@ class ThreadLedger:
                     result = operation(conn)
                 if action == "setting.set" and result["name"] == tags.REQUIRED:
                     self.store.no_reply_final_suffix = tags.TAG_ARGUMENT if result["value"] == "on" else ""
+                if action == "setting.set" and result["name"] in {tags.FILING, tags.SUBSCRIBER_TIMING}:
+                    self.subscriber_timing = (tags.setting(conn, tags.FILING) == "on"
+                                              and tags.setting(conn, tags.SUBSCRIBER_TIMING) == "on")
                 return result
             try:
                 return await self.write(mutate)

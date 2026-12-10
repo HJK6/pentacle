@@ -10,13 +10,15 @@ from thread_placement import ASSIGNMENT
 from thread_source_events import AUTHORITY_RESTORE_NOTICES, RULING_PREFIXES
 
 TIMING_ORDER = {"immediate": 0, "next_wake": 1, "record_only": 2, "dropped": 3}
+UPGRADED_DESK_IMMEDIATE = {"gate_queue", "screen_monitor", "wmi_daily_brief"}
 # The ruling projection below only specializes typed result carriers. Those
 # bypass desk digest admission unless the actual result is a clean spawn.
-IMMEDIATE_NOTICES = PRIMARY_KINDS | set(RULING_PREFIXES.values()) | AUTHORITY_RESTORE_NOTICES | {
+IMMEDIATE_NOTICES = PRIMARY_KINDS | set(RULING_PREFIXES.values()) | AUTHORITY_RESTORE_NOTICES | UPGRADED_DESK_IMMEDIATE | {
     "account_cap_blocker", "account_pool_cap_warning", "account_pool_meter_problem",
     "account_pool_meter_recovered", "dispatch_no_reply", "external_work_due",
     "fleet_snapshot", "guidelines", "operator_close_children", "owed_due", "screen_lease_contended",
-    "screen_lease_revoked", "spawn_delivery_failed", "wake_missed", "work_item_tracking_desk",
+    "screen_lease_revoked", "spawn_delivery_failed", "wake", "wake_missed",
+    "wake_urgent", "work_item_tracking_desk",
     "assistant_lane_ruling_overdue",
 }
 HELD_NOTICES = {
@@ -24,9 +26,9 @@ HELD_NOTICES = {
     "account_control_summary", "asset_review", "assistant_composite_authority",
     "assistant_composite_authority_request", "assistant_lane_ruling_request",
     "assistant_restore", "codex_capacity_exhausted",
-    "context_advisory", "daemon_restart", "error_alert", "fd_turn_budget", "gate_queue",
-    "heartbeat_silence", "reconciler", "role_baseline", "screen_monitor", "send_swept",
-    "status_card", "status_card_combined", "watch", "wmi_daily_brief",
+    "context_advisory", "daemon_restart", "error_alert", "fd_turn_budget",
+    "heartbeat_silence", "reconciler", "role_baseline", "send_swept",
+    "status_card", "status_card_combined", "watch",
 } - IMMEDIATE_NOTICES
 
 
@@ -36,6 +38,7 @@ def defaults():
     for detail in sorted(HELD_NOTICES):
         yield "desk", "notice", detail, "next_wake"
     yield "desk", "notice", "tree_idle", "dropped"
+    yield "desk", "notice", "context_advisory:other_seat", "dropped"
     for action in sorted(_ACTION_KINDS):
         for verdict in ("approve", "revise", "deny"):
             yield "desk", "ruling", f"{action}:{verdict}", "immediate"
@@ -43,6 +46,8 @@ def defaults():
     yield "parent", "report", "done", "immediate"
     yield "parent", "failure", "report", "immediate"
     yield "lane_owner", "failure", "report", "immediate"
+    yield "lane_owner", "lane_update", "lane_blocked", "immediate"
+    yield "desk", "notice", "error_alert:immediate", "immediate"
     yield "lane_owner", "request", "none", "immediate"
     yield "lane_owner", "request", "blocked", "immediate"
     yield "desk", "request", "blocked", "immediate"

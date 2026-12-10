@@ -25,6 +25,7 @@ SOURCE_TABLES = {
     "spec_completion": tags.LANE_EVENT_TABLE,
     "lane_update": tags.PUBLICATION_TABLE,
     "tell": "v2_tell_deliveries",
+    "notice": "v2_outbound_notices",
 }
 INVALID = "thread_subscription_invalid"
 
@@ -121,16 +122,23 @@ def delete_lane_row(conn, lane, kind, detail):
     return identity if conn.execute(f"DELETE FROM {TABLE} WHERE id=?", (identity,)).rowcount else None
 
 
-def notify(conn, notice_id, subject, recipient, body, *, kind, event):
-    """Queue one immediate, generation-fenced copy of a filed event for one seat."""
+def notify(conn, notice_id, subject, recipient, body, *, kind, event, timing="immediate", lane=None):
+    """Queue or stage a generation-fenced decision without altering its source."""
     stream, generation = recipient
+    metadata = {"thread_subject": list(subject), "root_generation": generation,
+                "logical_delivery_id": notice_id, "thread_event_kind": event[0], "thread_event_detail": event[1]}
+    if timing != "immediate":
+        metadata["delivery_disposition"] = timing
+    if timing == "next_wake":
+        metadata.update(front_desk_reserved=True, subscriber_lane=lane)
     _insert_outbound_notice_conn(conn, notice_id=notice_id, tell_id=notice_id, dedupe_key=notice_id,
-        kind=kind, recipient_stream_id=stream, body=ensure_notice_marker(notice_id, body),
-        metadata={"thread_subject": list(subject), "root_generation": generation,
-                  "logical_delivery_id": notice_id, "thread_event_kind": event[0], "thread_event_detail": event[1]})
+        kind=kind, recipient_stream_id=stream, body=ensure_notice_marker(notice_id, body), metadata=metadata)
+    if timing in {"record_only", "dropped"}:
+        conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='resolved_without_input'
+            WHERE notice_id=? AND terminal_at IS NULL""", (tags.timestamp(), notice_id))
 
 
-def add_defaults(conn, defaults):
+def add_defaults(conn, defaults, *, upgrade_desk_immediate=()):
     stamp = tags.timestamp()
     conn.executemany(f"""INSERT INTO {TABLE}
         (id,role,selector,selector_value,kind,detail,timing,after_position,set_by,set_at,is_default)
@@ -138,6 +146,9 @@ def add_defaults(conn, defaults):
         ON CONFLICT(id) DO NOTHING""",
         [(_row_id(role, "any", "", kind, detail, True), role, kind, detail, timing, stamp)
          for role, kind, detail, timing in defaults])
+    conn.executemany(f"""UPDATE {TABLE} SET timing='immediate'
+        WHERE id=? AND role='desk' AND kind='notice' AND is_default=1 AND timing='next_wake'""",
+        [(_row_id("desk", "any", "", "notice", detail, True),) for detail in upgrade_desk_immediate])
 
 
 def rows(conn, *, defaults=False, all_roles=False):
@@ -170,7 +181,7 @@ def _desk_recipient(conn, composite):
 
 
 def _timing_available(digest, timing):
-    return timing == "immediate" or (digest.mode == "on" and digest.enabled() and digest.deadline_s() == 3600)
+    return timing != "next_wake" or (digest.mode == "on" and digest.enabled() and digest.deadline_s() == 3600)
 
 
 def _delivery_id(identity, namespace=""):
@@ -202,14 +213,16 @@ def _get_decision(conn, identity):
     return {"decision": decision, "event_id": identity}
 
 
-def _validate_filters(lane, all_led, kind, detail, timing):
+def _validate_filters(lane, all_led, kind, detail, timing, *, typed_timing=False):
+    details = DETAILS | {"notice": None} if typed_timing else DETAILS
+    timings = TIMINGS | {"record_only", "dropped"} if typed_timing else TIMINGS
     if (type(all_led) is not bool or (all_led and lane is not None)
             or (lane is not None and (not isinstance(lane, str) or not tags.LANE_ID.fullmatch(lane)))
-            or (kind is not None and (not isinstance(kind, str) or kind not in DETAILS))
-            or (timing is not None and (not isinstance(timing, str) or timing not in TIMINGS))
+            or (kind is not None and (not isinstance(kind, str) or kind not in details))
+            or (timing is not None and (not isinstance(timing, str) or timing not in timings))
             or (detail is not None and (kind is None or not isinstance(detail, str)
                                         or not tags.GENERIC_ID.fullmatch(detail)
-                                        or (DETAILS[kind] is not None and detail not in DETAILS[kind])))):
+                                        or (details[kind] is not None and detail not in details[kind])))):
         raise ValueError(INVALID)
 
 
@@ -254,7 +267,10 @@ def request(conn, composite, action, args, *, actor="operator"):
     saved = rows(conn)
     lane, kind, detail, timing = (args.get(key) for key in ("lane", "kind", "detail", "timing"))
     all_led = args.get("all_led_lanes", False)
-    _validate_filters(lane, all_led, kind, detail, timing)
+    from thread_delivery_cutover import enabled
+
+    typed_timing = enabled(conn, tags.SUBSCRIBER_TIMING)
+    _validate_filters(lane, all_led, kind, detail, timing, typed_timing=typed_timing or action != "subscription.set")
 
     if action == "subscription.list":
         recipient = _desk_recipient(conn, composite)
@@ -366,13 +382,17 @@ def queue_copy(conn, entry, recipient, timing, *, lane_id, position, event_id, r
         label = f"{entry.kind}:{entry.detail}" if entry.detail else entry.kind
         body = f"{label} in {lane_id}\n{entry.text}\nSource: {identity}"
     kind = HELD_KIND if timing == "next_wake" else "thread_delivery" if resolved else NOTICE_KIND
-    source = ({"thread_subject": list(entry.subject)} if resolved or not event_id
-              else {"lane_event_id": event_id})
-    metadata = {**source, "root_generation": generation, "logical_delivery_id": notice_id}
-    if kind == "thread_delivery":
-        metadata["managed_desk_copy"] = True
-    _insert_outbound_notice_conn(conn, notice_id=notice_id, tell_id=notice_id, dedupe_key=notice_id,
-        kind=kind, recipient_stream_id=target, body=ensure_notice_marker(notice_id, body), metadata=metadata)
+    if timing in {"record_only", "dropped"}:
+        notify(conn, notice_id, entry.subject, recipient, body, kind=kind, event=(entry.kind, entry.detail),
+               timing=timing)
+    else:
+        source = ({"thread_subject": list(entry.subject)} if resolved or not event_id
+                  else {"lane_event_id": event_id})
+        metadata = {**source, "root_generation": generation, "logical_delivery_id": notice_id}
+        if kind == "thread_delivery":
+            metadata["managed_desk_copy"] = True
+        _insert_outbound_notice_conn(conn, notice_id=notice_id, tell_id=notice_id, dedupe_key=notice_id,
+            kind=kind, recipient_stream_id=target, body=ensure_notice_marker(notice_id, body), metadata=metadata)
     conn.execute("""INSERT INTO v2_thread_filing_state
         (source,subject_stream,subject_id,position,happened_at,reply_state) VALUES (?,?,?,?,?,?)""",
         (NOTICE_KIND, namespace, identity, position, tags.timestamp(), timing))

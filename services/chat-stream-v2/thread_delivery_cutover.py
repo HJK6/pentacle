@@ -94,8 +94,9 @@ def report(conn, row, notice_id):
     decisions = resolver.resolve(event, (rule for rule in rules if rule["role"] == "parent"),
                                  desk=None, owner=None, led=False, parent=parent)
     parent_decision = next(iter(decisions), None)
-    legacy = (parent, "immediate") if parent else None
-    result = record(conn, "parent", entry.subject, parent_decision, legacy, delivery_id=notice_id)
+    legacy = ((parent_stream, parent[1] if parent else None), "immediate") if parent_stream else None
+    reason = {"reason": "report_parent_binding_unavailable"} if parent_stream and not parent else {}
+    result = record(conn, "parent", entry.subject, parent_decision, legacy, delivery_id=notice_id, **reason)
 
     if entry.kind == "failure" and (lane := place.get("lane")):
         from store_lifecycle_authority import configured, front_desk_principal
@@ -125,6 +126,130 @@ def report_for_announcement(conn, row):
     return recorded(conn, "parent", ("report", row["from_stream_id"], row["report_id"]))
 
 
+def lead_timing(conn, timing, digest):
+    """Existing held work keeps its reservation. Only new decisions can fall back."""
+    if timing != "next_wake":
+        return timing, None
+    if not enabled(conn, tags.SUBSCRIBER_TIMING):
+        return "immediate", "subscriber_timing_off"
+    if digest is None or not digest.enabled() or digest.mode == "off":
+        return "immediate", "digest_off"
+    if digest.mode == "observe":
+        return "immediate", "digest_observe"
+    return timing, None
+
+
+def role_binding(conn, lane):
+    from store_lifecycle_authority import configured, front_desk_principal
+
+    try:
+        principal = front_desk_principal(conn, configured(conn))
+    except ValueError:
+        principal = None
+    desk = (principal["stream_id"], principal["session_generation"]) if principal else None
+    return resolver.lane_owner(conn, lane, desk)[0]
+
+
+def lane_update(conn, composite, entry, lane, position):
+    if (entry.detail != "lane_blocked" or not lane or not enabled(conn, tags.SUBSCRIBER_TIMING)
+            or recorded(conn, "lane_floor", entry.subject) is not None):
+        return
+    from thread_request import delivery_id
+
+    desk = resolver.desk_binding(conn, composite)
+    owner, led = resolver.lane_owner(conn, lane, desk)
+    event = resolver.Event(entry.subject, entry.kind, entry.detail, {"lane": lane}, entry.author, position)
+    rules = [row for row in subscriptions.rows(conn, defaults=True) if row["role"] == "lane_owner"]
+    selected = next(iter(resolver.resolve(event, rules, desk=desk, owner=owner, led=led, parent=None)), None)
+    if selected:
+        identity = delivery_id(entry.subject, selected.role)
+        record(conn, "lane_floor", entry.subject, selected, None, delivery_id=identity)
+        subscriptions.notify(conn, identity, entry.subject, selected.seat,
+                             f"Lane blocked in {lane}\n{entry.text}", kind="thread_delivery",
+                             event=(entry.kind, entry.detail))
+
+
+def desk_notice_timing(conn, row, metadata, desk, old):
+    """Resolve only timing for an already addressed, source-backed desk notice."""
+    if not enabled(conn, tags.SUBSCRIBER_TIMING) or row["recipient_stream_id"] != desk[0]:
+        return None
+    from store_work_lanes import _session_conn
+    from thread_source_events import _notice, _notice_placement, outbound_subjects
+
+    target = _session_conn(conn, desk[0])
+    if not target or target.get("session_generation") != desk[1]:
+        return None
+    identity = row["notice_id"]
+    if row["kind"] == "assistant_lane_ruling_result":
+        subjects = outbound_subjects(conn, row)
+        if len(subjects) == 1 and subjects[0][0] == "ruling":
+            return _desk_ruling_timing(conn, subjects[0], identity, metadata, desk, old)
+    pinned = metadata.get("root_generation") or metadata.get("recipient_generation") or metadata.get("owner_generation")
+    if pinned and pinned != desk[1]:
+        return None
+    if row["kind"] == "notification_answer":
+        if (metadata.get("schema") == "v2_notification_answer_v1"
+                and (metadata.get("producer_stream_id"), metadata.get("producer_session_generation")) == desk
+                and (question_id := metadata.get("question_id"))):
+            return "immediate", ("answer", "", question_id)
+        return None
+    if row["kind"] == "report":
+        subjects = outbound_subjects(conn, row)
+        return ("immediate", subjects[0]) if len(subjects) == 1 else None
+    source = _notice(conn, row, metadata)
+    if source is None:
+        return None
+    table_row = conn.execute("SELECT rowid FROM v2_outbound_notices WHERE notice_id=?",
+                             (identity,)).fetchone()
+    if table_row is None:
+        return None
+    if saved := recorded(conn, "desk_timing", source.subject):
+        decision = saved["decision"]
+        return (decision["timing"], source.subject) if decision else None
+
+    from store_work_index import effective_membership_ids_conn
+
+    placement = _notice_placement(conn, source, row, metadata, effective_membership_ids_conn(conn))
+    detail = ("error_alert:immediate" if source.detail == "error_alert" and metadata.get("policy_mode") == "immediate"
+              else source.detail)
+    _, led = resolver.lane_owner(conn, placement.get("lane"), desk)
+    event = resolver.Event(source.subject, "notice", detail, placement, "daemon", table_row[0])
+    rules = subscriptions.rows(conn) + subscriptions.rows(conn, defaults=True)
+    applicable = (rule for rule in rules if rule["role"] == "desk")
+    decision = next(iter(resolver.resolve(event, applicable, desk=desk, owner=None, led=led, parent=None)), None)
+    record(conn, "desk_timing", source.subject, decision, (desk, old), delivery_id=identity)
+    return (decision.timing, source.subject) if decision else None
+
+
+def _desk_ruling_timing(conn, subject, identity, metadata, desk, old):
+    ruling = conn.execute(f"""SELECT action,ruling,requester_stream_id,requester_generation
+        FROM {tags.RULING_TABLE} WHERE ruling_request_id=?""", (subject[2],)).fetchone()
+    if ruling is None or tuple(ruling)[2:] != desk or metadata.get("authority_generation") != desk[1]:
+        record(conn, "desk_timing", ("notice", "", identity), None, (desk, old),
+               delivery_id=identity, reason="ruling_requester_mismatch")
+        return None
+    if not ruling["ruling"]:
+        return None
+    if saved := recorded(conn, "desk_timing", subject):
+        decision = saved["decision"]
+        return (decision["timing"], subject) if decision else None
+    event = resolver.Event(subject, "ruling", f"{ruling['action']}:{ruling['ruling']}", {}, "daemon", 0)
+    rules = (rule for rule in subscriptions.rows(conn, defaults=True) if rule["role"] == "desk")
+    decision = next(iter(resolver.resolve(event, rules, desk=desk, owner=None, led=False, parent=None)), None)
+    record(conn, "desk_timing", subject, decision, (desk, old), delivery_id=identity)
+    return (decision.timing, subject) if decision else None
+
+
+def attachment_allowed(conn, target, generation, attachment):
+    """Reject a stale lane-owner offer before the existing input intent is written."""
+    for identity in attachment["batch_ids"]:
+        row = conn.execute("""SELECT json_extract(metadata,'$.subscriber_lane')
+            FROM v2_outbound_notices WHERE notice_id=? AND kind='lane_digest'""", (identity,)).fetchone()
+        if row is not None and (lane := row[0]) and role_binding(conn, lane) != (target, generation):
+            return False
+    return True
+
+
 def audit(conn, since=None):
     """Read active admissions and their old decisions without relanding anything."""
     clauses = ["source LIKE 'delivery_cutover:%'"]
@@ -140,7 +265,8 @@ def audit(conn, since=None):
     for key, stream, identifier, raw in rows:
         _, surface, kind = key.split(":", 2)
         group = groups.setdefault(surface, {
-            "admitted": 0, "agree": 0, "different": 0, "approved_additions": 0, "examples": [], "by_kind": {},
+            "admitted": 0, "agree": 0, "different": 0, "approved_additions": 0, "examples": [],
+            "abstentions": [], "by_kind": {},
         })
         group["admitted"] += 1
         group["by_kind"][kind] = group["by_kind"].get(kind, 0) + 1
@@ -153,6 +279,78 @@ def audit(conn, since=None):
             group["approved_additions"] += 1
         else:
             group["different"] += 1
+            if data.get("reason") == "ruling_requester_mismatch":
+                group["abstentions"].append({"delivery_id": data["delivery_id"], "reason": data["reason"]})
             if len(group["examples"]) < 10:
                 group["examples"].append({"subject": [kind, stream, identifier], **data})
     return groups
+
+
+def inline_notice_source(message):
+    """Read the existing producer type, never a prefix from its message body."""
+    from thread_source_events import INLINE_KINDS, INTERNAL_TELL_SOURCES
+
+    from screen_monitor_principal import ACTOR as SCREEN_MONITOR_ACTOR
+    from wmi_brief_producer import is_actor as is_wmi_actor
+
+    auth = message.get("_auth_context") or {}
+    if auth.get("token_verified") is True or auth.get("operator_authenticated") is True:
+        return None
+    identity = message.get("_delivery_policy_id")
+    if not identity:
+        return None
+    actor = auth.get("service_actor") if auth.get("service_authenticated") is True else None
+    if actor is None and isinstance(message.get("_wmi_brief_ingress_body"), str):
+        # The existing composite replay brings this authenticated producer stamp.
+        actor = message.get("_service_ingress_actor")
+    if actor:
+        if actor == SCREEN_MONITOR_ACTOR:
+            return "screen_monitor", identity, None
+        if is_wmi_actor(actor):
+            return "wmi_daily_brief", identity, None
+        return None
+    producer = message.get("_notice_source")
+    if isinstance(producer, dict) and producer.get("detail") in INLINE_KINDS:
+        return producer["detail"], identity, producer.get("subject_stream")
+    source = INTERNAL_TELL_SOURCES.get(message.get("from_stream_id"))
+    if source is not None and identity.startswith(source[1]):
+        return source[0], identity, None
+    return None
+
+
+def inline_desk_timing(conn, source, desk, old):
+    if not enabled(conn, tags.SUBSCRIBER_TIMING):
+        return None
+    from store_work_lanes import _session_conn
+
+    target = _session_conn(conn, desk[0])
+    if not target or target.get("session_generation") != desk[1]:
+        return None
+    detail, tell_id, subject_stream = source
+    subject = ("notice", "", f"{detail}:{tell_id}")
+    if saved := recorded(conn, "inline_timing", subject):
+        decision = saved["decision"]
+        return (decision["timing"], subject) if decision else None
+    if detail == "context_advisory" and subject_stream and subject_stream != desk[0]:
+        detail = "context_advisory:other_seat"
+    event = resolver.Event(subject, "notice", detail, {}, "daemon", 0)
+    rules = (row for row in subscriptions.rows(conn, defaults=True) if row["role"] == "desk")
+    decision = next(iter(resolver.resolve(event, rules, desk=desk, owner=None, led=False, parent=None)), None)
+    record(conn, "inline_timing", subject, decision, (desk, old))
+    return (decision.timing, subject) if decision else None
+
+
+def wake_paths(conn, since=None):
+    """Count proved batch paths per logical subscriber and retain member counts."""
+    where = "AND delivered_at>=?" if since is not None else ""
+    args = (since,) if since is not None else ()
+    rows = conn.execute(f"""SELECT json_extract(metadata,'$.subscriber_lane') AS lane,
+        json_extract(metadata,'$.delivery_path') AS path, count(*) AS batches,
+        sum(json_array_length(json_extract(metadata,'$.member_notice_ids'))) AS members
+        FROM v2_outbound_notices
+        WHERE delivered_at IS NOT NULL AND kind='lane_digest'
+          AND json_extract(metadata,'$.front_desk_digest')=1
+          AND json_type(metadata,'$.proof_event_id')='integer'
+          AND json_extract(metadata,'$.delivery_path') IN ('genuine_wake','deadline') {where}
+        GROUP BY lane,path ORDER BY lane,path""", args)
+    return [dict(row) | {"role": "lane_owner" if row["lane"] else "desk"} for row in rows]
