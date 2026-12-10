@@ -271,6 +271,24 @@ def _notice(conn, row, meta):
     return Notice(kind, identity, spec, goal, lane, related)
 
 
+def _lane_event_subjects(conn, identity):
+    event = conn.execute(f"SELECT * FROM {tags.LANE_EVENT_TABLE} WHERE event_id=?", (identity,)).fetchone()
+    if event is None:
+        return ()
+    if entry := tags.completion_entry(event):
+        return (entry.subject,)
+    publication_id = event["publication_event_id"]
+    if publication_id is None:
+        return ()
+    publications = conn.execute(f"""SELECT * FROM {tags.PUBLICATION_TABLE}
+        WHERE event_id=? AND stream_id=? AND publish_kind='lane_update'
+          AND merged_into_event_id IS NULL LIMIT 2""", (publication_id, event["stream_id"])).fetchall()
+    if len(publications) != 1:
+        return ()
+    entry = tags.publication_entry(conn, publications[0])
+    return (entry.subject,) if entry is not None and entry.pointer.get("lane_event_id") == identity else ()
+
+
 def outbound_subjects(conn, row):
     """Resolve the canonical source; carriers without a source return no triple."""
     meta = object_json(row["metadata"])
@@ -288,7 +306,7 @@ def outbound_subjects(conn, row):
                 and subject[0] and subject[2]):
             return (tuple(subject),)
         if identity := _identity(meta.get("lane_event_id")):
-            return (("spec_completion", "", identity),)
+            return _lane_event_subjects(conn, identity)
     if kind == "assistant_lane_ruling_result" and row["notice_id"].startswith("assistant-lane-ruling-result:"):
         identity = row["notice_id"].removeprefix("assistant-lane-ruling-result:").partition(":")[0]
         proved = conn.execute(f"SELECT 1 FROM {tags.RULING_AUDIT_TABLE} "
