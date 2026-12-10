@@ -148,18 +148,26 @@ def test_private_tmux_terminal_pane_refuses_anchor_and_preserves_foreign_sentine
             live = await tmux.close_pane_identity("v2-owned")
             assert live is not None
             assert live["server_version"] in {"3.4", "3.7c"}
-            # This server is private. Latch the actual retained-pane exit before
-            # triggering it, so scheduler load cannot exhaust a polling guess.
-            rc, _ = await tmux.run("set-hook", "-g", "pane-died",
-                                   "wait-for -S owned-pane-exited")
-            assert rc == 0
             # Only the pane's own code exits or signals itself. No foreign PID reuse.
             marker.touch()
-            rc, _ = await tmux.run("wait-for", "owned-pane-exited", timeout=120.0)
-            assert rc == 0
-            rc, out = await tmux.run("list-panes", "-s", "-t", "=v2-owned:", "-F",
-                                     "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}")
-            assert rc == 0
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 120.0
+            out = ""
+            while True:
+                remaining = deadline - loop.time()
+                assert remaining > 0, f"owned pane did not become terminal; last list-panes={out!r}"
+                rc, out = await tmux.run(
+                    "list-panes", "-s", "-t", "=v2-owned:", "-F",
+                    "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}",
+                    timeout=min(10.0, remaining),
+                )
+                assert rc == 0, f"owned pane query failed: rc={rc}, output={out!r}"
+                rows = out.splitlines()
+                fields = rows[0].split("|") if len(rows) == 1 else []
+                assert len(fields) == 3 and fields[0] in {"0", "1"}, out
+                if fields[0] == "1":
+                    break
+                await asyncio.sleep(min(0.1, max(0.0, deadline - loop.time())))
             dead, terminal = out.rstrip("\n").split("|", 1)
             assert dead == "1"
             assert (terminal == "0|" if exit_kind == "status" else
