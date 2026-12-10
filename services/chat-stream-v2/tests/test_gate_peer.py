@@ -236,7 +236,7 @@ sys.exit({"pass": 0, "fail": 1, "cancel": 130}[mode])
 def gate_env_candidate(candidate, tmp_path, monkeypatch, mode="pass"):
     repo = tmp_path / "source"
     (repo / "scripts").mkdir()
-    (repo / "scripts/gate_env.py").write_text(FAKE_GATE_ENV)
+    (repo / "scripts/gate_env.py").write_text(FAKE_GATE_ENV.replace('os.environ.get("FAKE_MODE", "pass")', repr(mode)))
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x",
                     "commit", "-m", "fixture"], check=True, capture_output=True)
@@ -249,7 +249,6 @@ def gate_env_candidate(candidate, tmp_path, monkeypatch, mode="pass"):
     python.parent.mkdir(parents=True)
     python.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
     python.chmod(0o755)
-    monkeypatch.setenv("FAKE_MODE", mode)
     candidate[candidate.index("--tier") + 1] = "merge"
     candidate[candidate.index("--commit") + 1] = sha
     candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
@@ -299,7 +298,7 @@ def test_gate_env_tier_keeps_originals_and_manifest_before_transfer(candidate, m
     assert (evidence / "unit.junit.xml").read_text() == "user=[redacted]"
     assert (evidence / "manifest.json").read_bytes() == (root / "manifest.json").read_bytes()
     digest = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
-    assert f"peer manifest sha256={digest}" in out
+    assert f"peer manifest sha256={digest}" in out and f"peer run id={HOLD}" in out
     assert 12600 in timeouts
 
 
