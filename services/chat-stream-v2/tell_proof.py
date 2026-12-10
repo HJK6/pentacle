@@ -567,12 +567,28 @@ def is_structured_claude_queued_user(event):
             and not raw.get("is_sidechain"))
 
 
+def queued_peer_wire_matches(event, delivery):
+    """Only a daemon-admitted peer envelope can identify an unstamped queued echo."""
+    from message_envelopes import parse_peer_delivery
+    from queue_map import header_markers
+
+    wire = delivery["text"]
+    if (delivery_wire(event) != wire or delivery.get("sender_verified") is not True
+            or delivery.get("sender_kind") != "peer"):
+        return False
+    header = parse_peer_delivery(wire)
+    return bool(header and header["anchor"] == "send"
+                and header["sender"] == delivery.get("from_stream_id")
+                and header["id"] == delivery.get("_send_request_id")
+                and header_markers(wire) == ["send:" + header["id"]])
+
+
 def _send_user_group_agreement(members, delivery, digests, claim_time, caption, owns, anchor, *, queued=False):
     from receipt_proof import epoch
 
     target, wire = delivery["to_stream_id"], delivery["text"]
     generation = delivery["proof_generation"]
-    stamp, stamped, occurrence = None, {}, None
+    stamp, owned, occurrence = None, {}, None
     for local_id, row in members.items():
         encoded = row["event_json"]
         if hashlib.sha256(encoded.encode("utf-8")).hexdigest() != row["event_key"]:
@@ -605,18 +621,20 @@ def _send_user_group_agreement(members, delivery, digests, claim_time, caption, 
         occurrence = description
         owner = (event.get("request_id"), event.get("receipt_id"))
         if owner == (None, None):
+            if queued and queued_peer_wire_matches(event, delivery):
+                owned[local_id] = event["timestamp"]
             continue
         if (not all(isinstance(key, str) and key for key in owner) or not owns(event)
                 or (stamp is not None and owner != stamp)):
             return None
         stamp = owner
-        stamped[local_id] = event["timestamp"]
-    if not stamped:
+        owned[local_id] = event["timestamp"]
+    if not owned:
         return None
-    chosen = min(stamped) if anchor is None else anchor
-    if chosen not in stamped:
+    chosen = min(owned) if anchor is None else anchor
+    if chosen not in owned:
         return None
-    return SendUserOccurrence(chosen, min(members), frozenset(members), stamped[chosen])
+    return SendUserOccurrence(chosen, min(members), frozenset(members), owned[chosen])
 
 
 def send_user_occurrence(conn, delivery, claim_time, caption, owns, *, queued=False):

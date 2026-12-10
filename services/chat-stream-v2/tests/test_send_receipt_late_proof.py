@@ -146,6 +146,48 @@ def test_native_user_settles_only_its_original_send(tmp_path, case):
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["wrong_sender", "unverified", "wrong_request", "wrong_stamp",
+                                  "multiple_headers", "rival", "old_event", "prior_watermark"])
+async def test_peer_queue_echo_rejects_unowned_or_historical_input(tmp_path, case):
+    store = Store(str(tmp_path / "sessions.db"))
+    store.start()
+    sender, request, receipt = "fixture:sender", "send-native", "receipt-native"
+    wire = f"[from {sender}] [send:{request}]\n{BODY}"
+    if case == "multiple_headers":
+        wire += f"\n[from {sender}] [send:other]\nsecond message"
+    event = dict(kind="USER", provider="claude", stream_id=TARGET, text=wire,
+                 timestamp=BIRTH if case == "old_event" else EVENT_TIME,
+                 raw={"subtype": "queued-command", "source": "structured", "transport": "claude-jsonl"})
+    if case == "wrong_stamp":
+        event.update(request_id=request, receipt_id="other-receipt")
+    try:
+        await store.open_session(*TARGET.split(":"), created_at=BIRTH, session_generation=GENERATION)
+        watermark = 0
+        if case == "prior_watermark":
+            watermark = await store.append_session_event(TARGET, event, identity="queued-user", limit=100)
+        proof = dict(to_stream_id=TARGET, proof_session_created_at=BIRTH, proof_generation=GENERATION,
+                     proof_watermark=watermark, proof_watermark_state="reachable", wire_text=wire,
+                     wire_length=len(wire), wire_sha256=hashlib.sha256(wire.encode()).hexdigest(),
+                     from_stream_id="fixture:other" if case == "wrong_sender" else sender,
+                     sender_verified=case != "unverified", sender_kind="peer")
+        if case == "wrong_request":
+            request = "different-request"
+        row = dict(to_stream_id=TARGET, request_id=request, receipt_id=receipt, state="accepted",
+                   wire_text=wire, display_text=BODY, attachments=[], submission_confirmed=False,
+                   delivery="committed_pending_proof", attempts=1, created_at=CLAIM,
+                   meta_json=json.dumps({"_input_proof": proof}))
+        await store.append_send_receipt(**row)
+        if case == "rival":
+            await store.append_send_receipt(**{**row, "request_id": "rival", "receipt_id": "rival-receipt"})
+        await store.append_session_event(TARGET, event, identity="queued-user", limit=100)
+        pending = await store.get_send_receipt(TARGET, request)
+        assert (pending["state"], pending["delivery"], pending["attempts"]) == (
+            "accepted", "committed_pending_proof", 1)
+    finally:
+        store.stop()
+
+
 def test_transcript_replay_settles_legacy_bound_pending_receipt(tmp_path):
     """Reopen the three receipt rows written by the prior native-input binder."""
     async def run():
