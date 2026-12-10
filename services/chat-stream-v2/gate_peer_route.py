@@ -194,7 +194,7 @@ if os.path.isdir(LOCK):
             owner = handle.read()
     except OSError:
         owner = None
-    if (release and owner is not None and not remaining and "identity_mismatch" not in results.values()
+    if (release and owner is not None and not remaining
             and hashlib.sha256(owner.encode()).hexdigest() == digest):
         os.unlink(os.path.join(LOCK, "owner"))
         os.rmdir(LOCK)

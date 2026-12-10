@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import platform
@@ -73,7 +74,6 @@ def test_cleanup_kills_a_verified_group_and_removes_only_its_own_lock(tmp_path, 
     reply = run_json(gate_peer_route.CLEANUP, lock, json.dumps([stale]), "0" * 64, "1")
     assert reply == {"results": {str(run.pid): "identity_mismatch"}, "lock": "kept", "remaining": []}
     assert run.poll() is None
-    import hashlib
     digest = hashlib.sha256(HOLD.encode()).hexdigest()
     reply = run_json(gate_peer_route.CLEANUP, lock, json.dumps([target]), digest, "1")
     assert reply == {"results": {str(run.pid): "killed"}, "lock": "removed", "remaining": []}
@@ -89,6 +89,45 @@ def test_cleanup_keeps_a_foreign_lock_and_reports_a_gone_target(tmp_path):
     reply = run_json(gate_peer_route.CLEANUP, lock, json.dumps([gone]), "0" * 64, "1")
     assert reply == {"results": {str(gone["pid"]): "gone"}, "lock": "kept", "remaining": []}
     assert (lock / "owner").read_text() == "someone-else"
+
+
+@pytest.mark.parametrize(("owner", "survivor", "release", "expected_lock"), [
+    pytest.param(HOLD, False, True, "removed", id="owned-empty"),
+    pytest.param(HOLD, True, True, "kept", id="owned-with-carrier"),
+    pytest.param("someone-else", False, True, "kept", id="foreign"),
+    pytest.param(None, False, True, "kept", id="missing-owner"),
+    pytest.param(HOLD, False, False, "kept", id="release-disabled"),
+])
+def test_cleanup_checks_lock_custody_independently_of_identity_mismatch(tmp_path, owner, survivor, release, expected_lock):
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    if owner is not None:
+        (lock / "owner").write_text(owner)
+    env = os.environ.copy()
+    env.pop("PENTACLE_GATE_WINDOW", None)
+    sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+    unrelated = subprocess.Popen(sleep, env=env, start_new_session=True)
+    processes = [unrelated]
+    try:
+        remaining = []
+        if survivor:
+            carrier = subprocess.Popen([*sleep, HOLD], env=env, start_new_session=True)
+            processes.append(carrier)
+            remaining.append(carrier.pid)
+        stale = {"pid": unrelated.pid, "pgid": unrelated.pid, "identity": "not-this-process"}
+        digest = hashlib.sha256(HOLD.encode()).hexdigest()
+        reply = run_json(gate_peer_route.CLEANUP, lock, json.dumps([stale]), digest, str(int(release)))
+        assert reply == {"results": {str(unrelated.pid): "identity_mismatch"},
+                         "lock": expected_lock, "remaining": remaining}
+        assert all(process.poll() is None for process in processes)
+        assert lock.exists() == (expected_lock == "kept")
+        if expected_lock == "kept" and owner is not None:
+            assert (lock / "owner").read_text() == owner
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
 
 def test_gate_runner_configuration_is_remote_only_and_validated():
@@ -122,7 +161,6 @@ def test_route_uses_a_dedicated_bounded_connection_and_hashes_the_lock_owner():
 
 
 def test_cleanup_keeps_the_lock_while_an_untargeted_carrier_lives(tmp_path, run):
-    import hashlib
     lock = tmp_path / "lock"
     lock.mkdir()
     (lock / "owner").write_text(HOLD)

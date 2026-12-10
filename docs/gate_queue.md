@@ -229,8 +229,10 @@ per group, through its leader when the leader is still alive. Before
 signalling, it re-verifies the pid and identity on the peer: TERM first, then
 KILL after 60 seconds. It removes the lock only when the lock's owner is that
 hold and no carrier of the hold remains. The outcome is `done`, `not_running`,
-`identity_mismatch` (never signalled) or `pending`. A pending outcome carries
-the route error or `carrier_remaining` with the surviving pids. Pending cleanup
+`identity_mismatch` (signal refused for that target) or `pending`. The receipt
+records signal results and lock disposition separately. A pending outcome carries
+the route error or `carrier_remaining` with the surviving pids, including when
+another target had an identity mismatch. Pending cleanup
 is retried. It keeps `runner_process` closed while the run survives. A
 duplicate in the bound run's own process group is recorded as
 `shares_bound_group` and never signalled. A reconcile task starts with the
