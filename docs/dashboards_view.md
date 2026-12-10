@@ -68,9 +68,7 @@ logged. The list never reaches `/api/config` or the page config.
   gate's 401, carries `cache-control: private, no-store`. The host applies it
   when headers are written, so a module cannot replace or remove it. A module that fails
   to load answers 503 for its id only and the host still starts. A throw or
-  rejection answers 503 before headers and otherwise destroys the response. A
-  response with no body bytes written for 30 seconds is destroyed. Headers, empty
-  writes and writes to a bodyless response (HEAD, 204, 304) are not progress.
+  rejection answers 503 before headers and otherwise destroys the response.
 
 Requests without a verified identity get 401 at the identity gate, before any
 dashboard route. On an identity host, `/dashboards/private/<v>/` files also

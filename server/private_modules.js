@@ -17,7 +17,6 @@ const ROUTE_PREFIX = '/dashboards/private-api/';
 const ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const METHOD = /^[A-Z]+$/;
 const DEFAULT_METHODS = ['GET', 'HEAD'];
-const IDLE_MS = 30_000;
 const CACHE_POLICY = 'private, no-store';
 const PINNED = Symbol('pentacle.privateApiCachePinned');
 // Encoded dot, slash, backslash or NUL at any encoding depth (`%2e`, `%252e`, …).
@@ -64,7 +63,7 @@ function load(entry, log) {
 
 // `enabled` is true only on an identity-auth host with an operator login; when
 // false no module loads and every private-api path answers 404.
-function createPrivateModules({ entries = [], enabled = false, isOperator, originAllowed, log = () => {}, idleMs = IDLE_MS }) {
+function createPrivateModules({ entries = [], enabled = false, isOperator, originAllowed, log = () => {} }) {
   const modules = new Map();
   if (enabled) {
     for (const entry of validEntries(entries, log)) {
@@ -99,29 +98,6 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
     };
   }
 
-  // Bounds a module's response: destroyed after `idleMs` with no body bytes
-  // written. Headers, empty chunks and writes to a bodyless response (HEAD,
-  // 204, 304), which Node discards, do not count as progress.
-  function watchIdle(req, res) {
-    let timer = null;
-    const arm = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => res.destroy(), idleMs);
-      timer.unref?.();
-    };
-    const bodyless = () => req.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;
-    const bytes = chunk => chunk != null && typeof chunk !== 'function' && (typeof chunk === 'string' ? chunk.length : chunk.byteLength) > 0;
-    for (const name of ['write', 'end']) {
-      const original = res[name];
-      if (typeof original === 'function') res[name] = function (chunk, ...args) { if (bytes(chunk) && !bodyless()) arm(); return original.call(this, chunk, ...args); };
-    }
-    const stop = () => clearTimeout(timer);
-    res.on?.('finish', stop);
-    res.on?.('close', stop);
-    arm();
-    return () => { if (res.writableEnded || res.finished || res.destroyed) stop(); };
-  }
-
   async function handle(req, res, rawPath, viewer) {
     pinCachePolicy(res);
     const rest = rawPath.slice(ROUTE_PREFIX.length);
@@ -133,15 +109,12 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
     if (!module.methods.has(req.method)) return reply(res, 405, 'method not allowed', { allow: [...module.methods].join(', ') });
     if (req.method !== 'GET' && req.method !== 'HEAD' && !originAllowed(req)) return reply(res, 403, 'origin_refused');
     if (!module.handle) return reply(res, 503, 'unavailable');
-    const settle = watchIdle(req, res);
     try {
       await module.handle(req, res, subpath);
     } catch (error) {
       log(`[private-api] ${module.id} failed: ${error?.code || error?.message || 'error'}`);
       if (!res.headersSent) reply(res, 503, 'unavailable');
       else res.destroy();
-    } finally {
-      settle();
     }
   }
 

@@ -175,23 +175,17 @@ test('invalid, duplicate and unsafe entries disable only their own id', async t 
   assert.ok(lines.every(line => !line.includes(root)), 'logs name ids, not paths');
 });
 
-test('a module that fails after headers is cut off, and a silent one times out', async t => {
+test('a module that fails after headers is cut off', async t => {
   const root = temp(t);
   const late = path.join(root, 'late-module.cjs');
   fs.writeFileSync(late, 'module.exports.create = () => async (req, res) => { res.writeHead(200); res.write("a"); throw new Error("late"); };\n');
-  const silent = path.join(root, 'silent-module.cjs');
-  fs.writeFileSync(silent, 'module.exports.create = () => (req, res) => { res.writeHead(200); };\n');
-  const { route } = unitRoute([{ id: 'late', path: late }, { id: 'silent', path: silent }], { idleMs: 50 });
+  const { route } = unitRoute([{ id: 'late', path: late }]);
   const cut = await unitGet(route, '/dashboards/private-api/late/x');
   assert.equal(cut.status, 200);
   assert.equal(cut.destroyed, true);
-  const quiet = await unitGet(route, '/dashboards/private-api/silent/x');
-  assert.equal(quiet.destroyed, false);
-  await new Promise(resolve => setTimeout(resolve, 120));
-  assert.equal(quiet.destroyed, true, 'no bytes for the idle bound destroys the response');
 });
 
-test('a module cannot loosen the cache policy, and empty writes do not hold a response open', async t => {
+test('a module cannot loosen the cache policy', async t => {
   const root = temp(t);
   const loose = path.join(root, 'loose-module.cjs');
   fs.writeFileSync(loose, `module.exports.create = () => (req, res, subpath) => {
@@ -201,8 +195,6 @@ test('a module cannot loosen the cache policy, and empty writes do not hold a re
     if (subpath === 'array') return res.writeHead(200, ['Cache-Control', 'public', 'content-type', 'text/plain']).end('a');
     res.writeHead(200, { 'Cache-Control': 'public, max-age=60' }).end('ok');
   };\n`);
-  const trickle = path.join(root, 'trickle-module.cjs');
-  fs.writeFileSync(trickle, 'module.exports.create = () => (req, res) => { res.writeHead(200); const tick = setInterval(() => { if (res.destroyed) clearInterval(tick); else res.write(""); }, 10); };\n');
   const profile = writeProfile(root, { dashboards: { serverModules: [{ id: 'loose', path: loose, options: {} }] } });
   await withProfileHost(profile, tailnetArgs(operator, true), async ({ port }) => {
     for (const sub of ['object', 'set', 'array', 'remove', 'implicit']) {
@@ -211,48 +203,6 @@ test('a module cannot loosen the cache policy, and empty writes do not hold a re
       assert.equal(res.headers['cache-control'], 'private, no-store', sub);
     }
   });
-  const { route } = unitRoute([{ id: 'trickle', path: trickle }], { idleMs: 60 });
-  const res = await unitGet(route, '/dashboards/private-api/trickle/x');
-  await new Promise(resolve => setTimeout(resolve, 150));
-  assert.equal(res.destroyed, true, 'zero-byte writes are not progress');
-});
-
-// Real ServerResponse: Node discards HEAD body writes, so they are not progress.
-test('the idle bound counts only body bytes on the wire: HEAD, empty GET and steady GET', async t => {
-  const http = require('node:http');
-  const { createPrivateModules } = require('../server/private_modules');
-  const root = temp(t);
-  const ticker = path.join(root, 'ticker-module.cjs');
-  fs.writeFileSync(ticker, `module.exports.create = () => (req, res, subpath) => {
-    res.writeHead(200, { 'content-type': 'text/plain' });
-    const chunk = subpath === 'empty' ? '' : 'x', started = Date.now();
-    const tick = setInterval(() => {
-      if (res.destroyed) return clearInterval(tick);
-      if (Date.now() - started > 400) { clearInterval(tick); return res.end(); }
-      res.write(chunk);
-    }, 20);
-  };\n`);
-  const route = createPrivateModules({ entries: [{ id: 'ticker', path: ticker, methods: ['GET', 'HEAD'] }], enabled: true,
-    isOperator: () => true, originAllowed: () => true, idleMs: 100 });
-  const server = http.createServer((req, res) => route.handle(req, res, req.url, {}));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  const { port } = server.address();
-  const fetchRaw = (method, url) => new Promise(resolve => {
-    const req = http.request({ hostname: '127.0.0.1', port, path: url, method }, res => {
-      let bytes = 0;
-      res.on('data', chunk => { bytes += chunk.length; });
-      res.on('end', () => resolve({ outcome: 'done', bytes }));
-      res.on('aborted', () => resolve({ outcome: 'cut', bytes }));
-      res.on('error', () => resolve({ outcome: 'cut', bytes }));
-    });
-    req.on('error', () => resolve({ outcome: 'cut', bytes: 0 }));
-    req.end();
-  });
-  assert.equal((await fetchRaw('HEAD', '/dashboards/private-api/ticker/full')).outcome, 'cut', 'HEAD writes send nothing');
-  assert.equal((await fetchRaw('GET', '/dashboards/private-api/ticker/empty')).outcome, 'cut', 'empty writes send nothing');
-  const steady = await fetchRaw('GET', '/dashboards/private-api/ticker/full');
-  assert.deepEqual([steady.outcome, steady.bytes > 0], ['done', true], 'steady body bytes keep the response alive');
 });
 
 test('an identity host serves private catalog files to the operator only', async t => {
