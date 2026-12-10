@@ -39,6 +39,7 @@ def fake_ssh(monkeypatch, tmp_path, takeover=False, mismatch=False):
         parts = shlex.split(remote)
         code = parts[2].replace('Path("/tmp")', f'Path({str(tmp_path)!r})')
         code = code.replace('dir="/tmp"', f'dir={str(tmp_path)!r}')
+        code = code.replace('Path.home() / ".local/state/pentacle-peer-gate"', f'Path({str(tmp_path / "state")!r})')
         if takeover:
             code = code.replace('(lock / "owner").write_text(run_id)',
                                 '(lock / "owner").write_text(run_id)\n    (lock / "owner").write_text("other")')
@@ -201,17 +202,41 @@ def test_file_evidence_rejects_archive_member_with_path(candidate, monkeypatch, 
     assert not (tmp_path / "x.json").exists()
 
 
-@pytest.mark.parametrize("passed", [True, False])
-def test_merge_tier_returns_tier_junit_and_logs(candidate, monkeypatch, tmp_path, capsys, passed):
+HOLD = "hold-" + "0123456789abcdef" * 2
+FAKE_GATE_ENV = r"""
+import getpass, json, os, pathlib, signal, subprocess, sys, time
+args = sys.argv[1:]
+value = lambda name: args[args.index(name) + 1]
+assert args[:3] == ["run", "--profile", "pentacle"], args
+evidence = pathlib.Path(value("--evidence-dir"))
+attempt = evidence / "attempts" / "a1"
+attempt.mkdir(parents=True)
+(attempt / "0001-started.json").write_text(json.dumps({"series": value("--series"), "target": value("--target")}))
+mode = os.environ.get("FAKE_MODE", "pass")
+outcome = "pass" if mode == "pass" else "test_failure"
+if mode == "cancel":
+    # The queue's cleanup signals the whole group; the wrapper must outlive it.
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(0.5)
+    outcome = "cancelled"
+sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+gate = evidence / "gate"
+gate.mkdir()
+(gate / "v2-merge-evidence.json").write_text(json.dumps({"sha": sha, "passed": mode == "pass"}))
+for name in ("unit.junit.xml", "smoke.log"):
+    (gate / name).write_text("user=" + getpass.getuser())
+(gate / "unit.progress.jsonl").write_text("{}")
+(evidence / "test-attempts.v1.json").write_text(json.dumps({"attempts": [{"attempt_id": "a1"}]}))
+(attempt / "0002-terminal.json").write_text(json.dumps({"kind": "terminal", "outcome": outcome}))
+print("[gate-env] outcome=%s attempt=a1" % outcome)
+sys.exit({"pass": 0, "fail": 1, "cancel": 130}[mode])
+"""
+
+
+def gate_env_candidate(candidate, tmp_path, monkeypatch, mode="pass"):
     repo = tmp_path / "source"
     (repo / "scripts").mkdir()
-    (repo / "scripts/gate_env.py").write_text('''
-def load_config():
-    return {"profiles": {"pentacle": {"targets": {"v2-contract": {}}}},
-            "search_path": {"darwin": [], "linux": []}, "system_path": []}
-def build_env(config, profile, target, **kw):
-    return {"PATH": "/usr/bin:/bin"}
-''')
+    (repo / "scripts/gate_env.py").write_text(FAKE_GATE_ENV)
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=x", "-c", "user.email=x",
                     "commit", "-m", "fixture"], check=True, capture_output=True)
@@ -222,31 +247,107 @@ def build_env(config, profile, target, **kw):
     subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD"], check=True, capture_output=True)
     python = tmp_path / "venv/bin/python"
     python.parent.mkdir(parents=True)
-    python.write_text(f'''#!{sys.executable}
-import getpass, json, pathlib, sys
-assert sys.argv[1].endswith("tools/run_gate.py") and sys.argv[2:5] == ["merge", "--unit-workers", "2"]
-evidence = pathlib.Path(sys.argv[sys.argv.index("--evidence-dir") + 1])
-(evidence / "v2-merge-evidence.json").write_text(json.dumps({{"sha": {sha!r}, "passed": {passed!r}}}))
-for name in ("unit.junit.xml", "unit-advisory.junit.xml", "smoke.log", "daemon_contract.log"):
-    (evidence / name).write_text("user=" + getpass.getuser())
-(evidence / "unit.progress.jsonl").write_text("{{}}")
-sys.exit(0 if {passed!r} else 1)
-''')
+    python.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
     python.chmod(0o755)
-    timeouts = []
-    run = subprocess.run
-    monkeypatch.setattr(peer.subprocess, "run", lambda *a, **kw: (timeouts.append(kw.get("timeout")), run(*a, **kw))[1])
+    monkeypatch.setenv("FAKE_MODE", mode)
     candidate[candidate.index("--tier") + 1] = "merge"
     candidate[candidate.index("--commit") + 1] = sha
     candidate[candidate.index("--venv") + 1] = str(python.parent.parent)
+    monkeypatch.setenv("PENTACLE_GATE_WINDOW", HOLD)
+    monkeypatch.setenv("PENTACLE_GATE_HOST", "x")
     fake_ssh(monkeypatch, tmp_path)
+    return sha
+
+
+def manifest_matches(root):
+    import hashlib, json
+    manifest = json.loads((root / "manifest.json").read_text())
+    for name, entry in manifest["files"].items():
+        data = (root / name).read_bytes()
+        assert entry == {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}, name
+    on_disk = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != "manifest.json")
+    assert sorted(manifest["files"]) == on_disk
+    return manifest
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_gate_env_tier_keeps_originals_and_manifest_before_transfer(candidate, monkeypatch, tmp_path, capsys, passed):
+    import getpass, hashlib, json, stat
+    sha = gate_env_candidate(candidate, tmp_path, monkeypatch, "pass" if passed else "fail")
+    timeouts = []
+    run = subprocess.run
+    monkeypatch.setattr(peer.subprocess, "run", lambda *a, **kw: (timeouts.append(kw.get("timeout")), run(*a, **kw))[1])
     assert peer.main(candidate) == (0 if passed else 1)
-    assert ("merge PASS" in capsys.readouterr().out) == passed
-    assert 11400 in timeouts
+    out = capsys.readouterr().out
+    assert ("merge PASS" in out) == passed
+    base = tmp_path / "state"
+    root = base / HOLD
+    assert stat.S_IMODE(base.stat().st_mode) == 0o700 and stat.S_IMODE(root.stat().st_mode) == 0o700
+    # The originals stay unredacted on the peer, with the gate_env attempt and its terminal.
+    assert (root / "evidence/gate/unit.junit.xml").read_text() == "user=" + getpass.getuser()
+    assert json.loads((root / "evidence/attempts/a1/0001-started.json").read_text()) == {
+        "series": HOLD, "target": "v2-merge"}
+    manifest = manifest_matches(root)
+    assert {k: manifest[k] for k in ("run_id", "commit", "tier", "target", "attempt_id", "outcome")} == {
+        "run_id": HOLD, "commit": sha, "tier": "merge", "target": "v2-merge", "attempt_id": "a1",
+        "outcome": "pass" if passed else "test_failure"}
+    assert "evidence/attempts/a1/0002-terminal.json" in manifest["files"] and "runner.log" in manifest["files"]
+    # The transferred copy is redacted; the manifest crosses unchanged and is named centrally.
     evidence = tmp_path / "evidence"
-    assert sorted(p.name for p in evidence.iterdir()) == ["daemon_contract.log", "runner.log", "smoke.log",
-        "unit-advisory.junit.xml", "unit.junit.xml", "v2-merge-evidence.json"]
+    assert sorted(p.name for p in evidence.iterdir()) == ["0001-started.json", "0002-terminal.json", "manifest.json",
+        "runner.log", "smoke.log", "test-attempts.v1.json", "unit.junit.xml", "v2-merge-evidence.json"]
     assert (evidence / "unit.junit.xml").read_text() == "user=[redacted]"
+    assert (evidence / "manifest.json").read_bytes() == (root / "manifest.json").read_bytes()
+    digest = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+    assert f"peer manifest sha256={digest}" in out
+    assert 12600 in timeouts
+
+
+def test_cancelled_run_still_leaves_its_terminal_and_manifest(candidate, monkeypatch, tmp_path, capsys):
+    gate_env_candidate(candidate, tmp_path, monkeypatch, "cancel")
+    assert peer.main(candidate) != 0
+    manifest = manifest_matches(tmp_path / "state" / HOLD)
+    assert manifest["outcome"] == "cancelled"
+    assert not (tmp_path / "pentacle-peer-gate.lock").exists()
+
+
+def test_retention_prunes_only_expired_runs(candidate, monkeypatch, tmp_path):
+    import json, time
+    gate_env_candidate(candidate, tmp_path, monkeypatch)
+    base = tmp_path / "state"
+    old, recent, foreign = base / ("hold-" + "a" * 32), base / ("hold-" + "b" * 32), base / "notes"
+    for path, age_days in ((old, 8), (recent, 1), (foreign, 30)):
+        path.mkdir(parents=True)
+        (path / "manifest.json").write_text(json.dumps({"created_at": time.time() - age_days * 86400}))
+    assert peer.main(candidate) == 0
+    assert not old.exists() and recent.is_dir() and foreign.is_dir() and (base / HOLD).is_dir()
+
+
+def test_inspect_verifies_and_forget_removes_only_an_idle_run(candidate, monkeypatch, tmp_path, capsys):
+    import json
+    gate_env_candidate(candidate, tmp_path, monkeypatch)
+    assert peer.main(candidate) == 0
+    capsys.readouterr()
+    root = tmp_path / "state" / HOLD
+    monkeypatch.delenv("PENTACLE_GATE_WINDOW")
+    monkeypatch.delenv("PENTACLE_GATE_HOST")
+    assert peer.main(["--peer", "x", "--inspect", HOLD]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True and report["outcome"] == "pass" and report["root"].endswith(HOLD)
+    (root / "evidence/gate/smoke.log").write_text("changed")
+    assert peer.main(["--peer", "x", "--inspect", HOLD]) != 0
+    assert json.loads(capsys.readouterr().out)["mismatched"] == ["evidence/gate/smoke.log"]
+    lock = tmp_path / "pentacle-peer-gate.lock"
+    lock.mkdir()
+    (lock / "owner").write_text(HOLD)
+    assert peer.main(["--peer", "x", "--forget", HOLD]) != 0
+    assert root.is_dir()
+    (lock / "owner").unlink()
+    lock.rmdir()
+    assert peer.main(["--peer", "x", "--forget", HOLD]) == 0
+    assert not root.exists()
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *a, **k: pytest.fail("unexpected SSH"))
+    assert peer.main(["--peer", "x", "--forget", "../etc"]) != 0
 
 
 def test_lease_window_names_the_remote_run_and_host_must_match(candidate, monkeypatch, tmp_path, capsys):
