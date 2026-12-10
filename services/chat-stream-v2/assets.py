@@ -138,6 +138,22 @@ class Assets:
             raise ValueError("asset_unauthorized")
         return {**row, "stream_id": sid}
 
+    async def _catalog_front_desk(self, msg: dict) -> dict:
+        seat = self._catalog_writer(msg)
+        generation = msg["_auth_context"].get("session_generation")
+        if not isinstance(generation, str) or not generation or self._assistant_binding is None:
+            raise ValueError("asset_unauthorized")
+        try:
+            binding = await self._assistant_binding()
+        except Exception:
+            raise ValueError("asset_unauthorized") from None
+        stream_id = seat["stream_id"]
+        if (not isinstance(binding, dict) or binding.get("stream_id") != stream_id
+                or binding.get("generation") != generation):
+            raise ValueError("asset_unauthorized")
+        self._catalog_seat(stream_id, generation)
+        return {"kind": "front_desk", "identity": stream_id, "generation": generation}
+
     async def transfer_catalog_owner(self, msg: dict[str, Any]) -> dict[str, Any]:
         request_id = str(msg.get("request_id") or "")
         try:
@@ -168,18 +184,7 @@ class Assets:
             if connection_operator:
                 actor = {"kind": "operator", "identity": auth["operator_principal"], "generation": None}
             else:
-                self._catalog_writer(msg)
-                actor_generation = auth.get("session_generation")
-                if not isinstance(actor_generation, str) or not actor_generation or self._assistant_binding is None:
-                    raise ValueError("asset_unauthorized")
-                try:
-                    binding = await self._assistant_binding()
-                except Exception:
-                    raise ValueError("asset_unauthorized") from None
-                if (not isinstance(binding, dict) or binding.get("stream_id") != auth["stream_id"]
-                        or binding.get("generation") != actor_generation):
-                    raise ValueError("asset_unauthorized")
-                actor = {"kind": "front_desk", "identity": auth["stream_id"], "generation": actor_generation}
+                actor = await self._catalog_front_desk(msg)
             before, record, outcome = await self._run(self._transfer_catalog_checked, msg, actor, reason.strip())
         except AssetNotFound:
             return self._dashboard_error(request_id, "dashboard_catalog_missing")
@@ -513,7 +518,7 @@ class Assets:
         return sorted(scoped)
 
     async def _asset_get(self, msg: dict, request_id: str) -> dict:
-        record = await self._require_record(msg)
+        record = await self._require_record(msg, allow_front_desk_catalog=True)
         return {"type": "asset.get.ok", "request_id": request_id,
                 "session_key": self._record_key(record),
                 "asset": {**record, "read": bool(record.get("read_at"))}}
@@ -624,7 +629,7 @@ class Assets:
 
     # -- helpers -----------------------------------------------------------
 
-    async def _require_record(self, msg: dict) -> dict:
+    async def _require_record(self, msg: dict, *, allow_front_desk_catalog: bool = False) -> dict:
         asset_id = _asset_id(msg)
         if not asset_id:
             raise InvalidAsset("asset_id is required")
@@ -664,28 +669,30 @@ class Assets:
                 (candidate for candidate in records if self._record_in_session(candidate, target)),
                 None,
             )
-            if record is None:
-                raise ValueError("asset_unauthorized")
-            if self._record_in_session(record, owner_key):
+            if record is not None and (self._record_in_session(record, owner_key)
+                                       or _nullable_text(record.get("spec_id")) in owner_spec_ids):
                 return record
-            if _nullable_text(record.get("spec_id")) in owner_spec_ids:
-                return record
-            raise ValueError("asset_unauthorized")
+        else:
+            # Without a target the caller's own row wins before the shared-spec fallback.
+            for record in records:
+                if self._record_in_session(record, owner_key):
+                    return record
+            authorized = [record for record in records if _nullable_text(record.get("spec_id")) in owner_spec_ids]
+            if len(authorized) > 1:
+                raise ValueError("asset_spec_ambiguous")
+            if authorized:
+                return authorized[0]
 
-        # With no selected target the owner's own row is deterministic and
-        # wins before shared-spec fallback, regardless of same-ID collisions.
-        for record in records:
-            if self._record_in_session(record, owner_key):
-                return record
-        authorized = [
-            record for record in records
-            if _nullable_text(record.get("spec_id")) in owner_spec_ids
-        ]
-        if not authorized:
-            raise ValueError("asset_unauthorized")
-        if len(authorized) > 1:
-            raise ValueError("asset_spec_ambiguous")
-        return authorized[0]
+        if allow_front_desk_catalog and asset_id == "dashboard-catalog":
+            catalogs = [record for record in records if record.get("spec_id") == self._catalog_spec_id
+                        and record.get("content_type") == "dashboard-catalog"]
+            if len(catalogs) == 1:
+                catalog = catalogs[0]
+                # The CLI supplies the caller's seat when no target is requested.
+                if target is None or target == owner_key or self._record_in_session(catalog, target):
+                    await self._catalog_front_desk(msg)
+                    return catalog
+        raise ValueError("asset_unauthorized")
 
     @staticmethod
     def _stream_session_key(stream_id: str) -> dict | None:
