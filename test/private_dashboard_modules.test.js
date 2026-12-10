@@ -1,0 +1,141 @@
+'use strict';
+// Private server modules: profile-declared, operator-only, isolated (docs/dashboards_view.md#packaging-and-access).
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { operator, general, origin, tailnetArgs, proxy, temp, writeProfile, request, withProfileHost } = require('./fixtures/identity_host.cjs');
+
+const CALLS = Symbol.for('pentacle.test.privateModuleCalls');
+const calls = () => globalThis[CALLS] || (globalThis[CALLS] = []);
+
+function writeModules(root) {
+  const fixture = path.join(root, 'fixture-module.cjs');
+  fs.writeFileSync(fixture, `module.exports.create = ({ options }) => (req, res, subpath) => {
+    globalThis[Symbol.for('pentacle.test.privateModuleCalls')].push([options.tag, req.method, subpath]);
+    res.writeHead(200, { 'content-type': 'text/plain' }).end(options.tag + ':' + subpath);
+  };\n`);
+  const boom = path.join(root, 'boom-module.cjs');
+  fs.writeFileSync(boom, 'module.exports.create = () => async () => { throw new Error("boom"); };\n');
+  return { fixture, boom, missing: path.join(root, 'absent-module.cjs') };
+}
+
+function profileFor(root, modules) {
+  return writeProfile(root, { dashboards: { serverModules: [
+    { id: 'fixture', path: modules.fixture, options: { tag: 'fixture-option-value' }, methods: ['GET', 'HEAD', 'POST'] },
+    { id: 'boom', path: modules.boom, options: {} },
+    { id: 'absent', path: modules.missing, options: {} },
+  ] } });
+}
+
+const operatorGet = (port, url, extra = {}) => request(port, url, { headers: { ...proxy(operator), ...extra } });
+
+test('RED: the operator reaches a profile-declared module; a throw or a missing module answers 503 for its id only', async t => {
+  const root = temp(t), modules = writeModules(root);
+  await withProfileHost(profileFor(root, modules), tailnetArgs(operator, true), async ({ port }) => {
+    calls().length = 0;
+    const ok = await operatorGet(port, '/dashboards/private-api/fixture/x?y=1');
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.toString(), 'fixture-option-value:x');
+    assert.equal(ok.headers['cache-control'], 'private, no-store');
+    assert.equal((await operatorGet(port, '/dashboards/private-api/boom/x')).status, 503);
+    assert.equal((await operatorGet(port, '/dashboards/private-api/absent/x')).status, 503);
+    assert.equal((await operatorGet(port, '/dashboards/private-api/fixture/')).status, 200, 'the module root is allowed');
+    assert.deepEqual(calls().map(call => call[2]), ['x', '']);
+  });
+});
+
+test('RED: methods and Origin are enforced before a module runs', async t => {
+  const root = temp(t), modules = writeModules(root);
+  await withProfileHost(profileFor(root, modules), tailnetArgs(operator, true), async ({ port }) => {
+    calls().length = 0;
+    const post = headers => request(port, '/dashboards/private-api/fixture/write', { method: 'POST', headers: { ...proxy(operator), ...headers } });
+    assert.equal((await post({ origin: 'https://elsewhere.example.test' })).status, 403);
+    const noOrigin = { ...proxy(operator) }; delete noOrigin.origin;
+    assert.equal((await request(port, '/dashboards/private-api/fixture/write', { method: 'POST', headers: noOrigin })).status, 403);
+    assert.equal((await request(port, '/dashboards/private-api/fixture/write', { method: 'PUT', headers: proxy(operator) })).status, 405);
+    assert.equal((await request(port, '/dashboards/private-api/boom/write', { method: 'POST', headers: proxy(operator) })).status, 405);
+    assert.equal((await post({ origin })).status, 200);
+    assert.deepEqual(calls().map(call => call[1]), ['POST']);
+  });
+});
+
+test('RED: serverModules never reaches the browser config', async t => {
+  const root = temp(t), modules = writeModules(root);
+  await withProfileHost(profileFor(root, modules), tailnetArgs(operator, true), async ({ port }) => {
+    for (const url of ['/api/config', '/']) {
+      const body = (await operatorGet(port, url)).body.toString();
+      for (const secret of ['serverModules', modules.fixture, 'fixture-option-value', 'boom-module']) {
+        assert.equal(body.includes(secret), false, `${url} exposed ${secret}`);
+      }
+    }
+  });
+});
+
+test('RED: a verified non-operator viewer is refused and the module never runs', async t => {
+  const { createOperatorViewer } = require('../server/operator_viewer');
+  const { createTailscaleAuth } = require('../server/index.js');
+  const { createPrivateModules } = require('../server/private_modules');
+  const root = temp(t), modules = writeModules(root);
+  // A real host admits exactly one login; two are constructed here as defense in depth.
+  const auth = createTailscaleAuth({ allowLogins: [operator, general], origin });
+  const viewers = createOperatorViewer(operator);
+  const viewerFor = login => viewers.viewerFor({ socket: { remoteAddress: '127.0.0.1' }, rawHeaders: Object.entries(proxy(login)).flat() }, auth);
+  const route = createPrivateModules({ entries: [{ id: 'fixture', path: modules.fixture, options: { tag: 't' } }],
+    enabled: true, isOperator: viewers.isOperator, originAllowed: () => true });
+  const reply = () => {
+    const res = { headersSent: false, status: 0, headers: {}, body: '',
+      setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+      writeHead(status, headers = {}) { this.status = status; Object.assign(this.headers, headers); this.headersSent = true; return this; },
+      end(body = '') { this.body += body; this.finished = true; return this; }, on() {}, destroy() { this.destroyed = true; } };
+    return res;
+  };
+  calls().length = 0;
+  const raw = '/dashboards/private-api/fixture/x';
+  const req = { method: 'GET', url: raw, headers: proxy(general), on() {} };
+  const refused = reply();
+  await route.handle(req, refused, raw, viewerFor(general));
+  assert.equal(refused.status, 403);
+  const forgedObject = reply();
+  await route.handle(req, forgedObject, raw, { login: operator });
+  assert.equal(forgedObject.status, 403, 'an unminted viewer object is not the operator');
+  assert.deepEqual(calls(), []);
+  const ok = reply();
+  await route.handle({ ...req, headers: proxy(operator) }, ok, raw, viewerFor(operator));
+  assert.equal(ok.status, 200);
+});
+
+test('paired controls: traversal and an inactive hook answer 404 without running the module', async t => {
+  const root = temp(t), modules = writeModules(root), profile = profileFor(root, modules);
+  await withProfileHost(profile, tailnetArgs(operator, true), async ({ port }) => {
+    calls().length = 0;
+    assert.equal((await operatorGet(port, '/dashboards/private-api/fixture/ok')).status, 200, 'control: the hook is wired');
+    for (const url of ['/dashboards/private-api/fixture/%2e%2e/x', '/dashboards/private-api/fixture/%2E%2E%2Fx',
+      '/dashboards/private-api/fixture/%252e%252e/x', '/dashboards/private-api/fixture/a//b',
+      '/dashboards/private-api/fixture/../x', '/dashboards/private-api/fixture/a%5cb', '/dashboards/private-api/fixture/a%00',
+      '/dashboards/private-api/fixture/a\\b', '/dashboards/private-api/Fixture/x', '/dashboards/private-api/nope/x',
+      '/x/../dashboards/private-api/fixture/x']) {
+      assert.equal((await operatorGet(port, url)).status, 404, url);
+    }
+    assert.deepEqual(calls().map(call => call[2]), ['ok']);
+  });
+  await withProfileHost(profile, tailnetArgs(operator, false), async ({ port }) => {
+    calls().length = 0;
+    assert.equal((await operatorGet(port, '/dashboards/private-api/fixture/x')).status, 404);
+    assert.deepEqual(calls(), []);
+  });
+});
+
+test('guard: forged and missing identities get 401 on private files, private modules and former personal routes', async t => {
+  const root = temp(t), modules = writeModules(root);
+  await withProfileHost(profileFor(root, modules), tailnetArgs(operator, true), async ({ port }) => {
+    calls().length = 0;
+    const anonymous = { 'x-forwarded-proto': 'https', origin };
+    for (const url of ['/dashboards/private/0.0.1/web/board.js', '/dashboards/private-api/fixture/x', '/next/forge',
+      '/next/embed/forge', '/api/models', '/model-media/a/b', '/api/melody/featured', '/api/config']) {
+      assert.equal((await request(port, url, { headers: proxy(general) })).status, 401, 'forged ' + url);
+      assert.equal((await request(port, url, { headers: anonymous })).status, 401, 'anonymous ' + url);
+    }
+    assert.deepEqual(calls(), []);
+  });
+});
