@@ -18,6 +18,8 @@ const { createDesignViewer } = require('./design_viewer');
 const { buildForgePath, initialForgeRoute, replaceForgeAddress } = require('./forge_location');
 const { createForgeViewer } = require('./forge_viewer');
 const { dashboardChoices } = require('./dashboard_choices');
+const { createHostedDashboards } = require('./hosted_dashboards');
+const hostedPanel = require('../dashboards/modeler-3d');
 const { initialDesignRoute, replaceDesignAddress } = require('./design_location');
 const { hydrateDesignPreviews, markDesignLinks } = require('./design_links');
 const { createImageAttachments } = require('./image_attachments');
@@ -209,6 +211,30 @@ foreclosureClose.onclick = closeDashboard;
 foreclosureHead.append(foreclosureFull, foreclosureClose);
 const foreclosureBody = node('div', 'foreclosure-body', foreclosureCard);
 let foreclosureViewer;
+// Hosted dashboards are this host's private catalog entries, opened in the classic hosted panel.
+const hostedCard = node('section', 'card hosted-dashboard', stage);
+hostedCard.setAttribute('aria-label', 'Hosted dashboard');
+hostedCard.dataset.pane = 'dash';
+hostedCard.hidden = true;
+const hostedHead = node('header', 'hosted-head', hostedCard);
+hostedHead.dataset.grab = 'dash';
+const hostedTitle = node('h1', '', hostedHead);
+const hostedFull = button('Full screen', icons.full, 'icon-button');
+hostedFull.onclick = toggleDashboardFullScreen;
+const hostedClose = button('Close dashboard', icons.close, 'icon-button');
+hostedClose.onclick = closeDashboard;
+hostedHead.append(hostedFull, hostedClose);
+const hostedBody = node('div', 'hosted-body', hostedCard);
+let hostedMounted = null;
+const hostedDashboards = createHostedDashboards({
+  specId: config.dashboards?.catalogSpecId || null,
+  onChange: () => {
+    if (state.popover === 'dashboards') renderPopover();
+    // A board no longer in the catalog closes; an outage keeps the cached entries.
+    const open = state.layout.dash?.startsWith('hosted:') ? state.layout.dash.slice(7) : null;
+    if (open && !hostedDashboards.find(open)) closeDashboard();
+  },
+});
 let forgeViewer;
 let forgeOpen = false;
 let lastForgeTarget = null;
@@ -796,14 +822,21 @@ function renderPopover() {
   if (state.popover === 'dashboards') {
     const actions = { Design: openDesign, Forge: openForge, Foreclosure: openForeclosure, Composer: openComposer };
     const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
-    for (const { name, active } of dashboardChoices(innerWidth, visible ? state.layout.dash : null, { foreclosure: foreclosureAvailable })) {
-      const row = button(name, name, 'dashboard-choice');
-      row.setAttribute('aria-pressed', String(active));
-      row.onclick = () => {
-        closePopover();
-        if (active) closeDashboard();
-        else actions[name]();
-      };
+    const choices = dashboardChoices(innerWidth, visible ? state.layout.dash : null, { foreclosure: foreclosureAvailable, hosted: hostedDashboards.state });
+    for (const { name, active, hostedId, retry } of choices) {
+      const row = button(name, '', retry ? 'dashboard-choice dashboard-retry' : 'dashboard-choice');
+      row.textContent = name;
+      if (retry) {
+        row.onclick = () => { void hostedDashboards.read(); };
+      } else {
+        row.setAttribute('aria-pressed', String(active));
+        row.onclick = () => {
+          closePopover();
+          if (active) closeDashboard();
+          else if (hostedId) openHosted(hostedId);
+          else actions[name]();
+        };
+      }
       popover.append(row);
     }
   } else if (state.popover === 'questions') {
@@ -928,7 +961,18 @@ function syncLayout(admitted = null) {
       foreclosureViewer.show();
     } else foreclosureViewer?.hide();
   }
-  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || composerVisible || foreclosureVisible;
+  const hostedId = visible.cards.includes('dash') && state.layout.dash?.startsWith('hosted:') ? state.layout.dash.slice(7) : null;
+  const hostedEntry = hostedId ? hostedDashboards.find(hostedId) : null;
+  if ((hostedMounted?.id ?? null) !== (hostedEntry?.id ?? null)) {
+    if (hostedMounted) hostedPanel.unmount(hostedMounted.refs);
+    hostedMounted = null;
+    if (hostedEntry) {
+      hostedTitle.textContent = hostedEntry.name;
+      hostedMounted = { id: hostedEntry.id, refs: hostedPanel.mount(hostedBody, { hostedUrl: hostedEntry.url, name: hostedEntry.name }) };
+    }
+  }
+  hostedCard.hidden = !hostedMounted;
+  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || composerVisible || foreclosureVisible || !hostedCard.hidden;
   forgeViewer?.setFullScreen(state.layout.solo === 'dash');
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
@@ -943,6 +987,9 @@ function syncLayout(admitted = null) {
   foreclosureFull.hidden = innerWidth < layout.PHONE_WIDTH;
   foreclosureFull.setAttribute('aria-label', fullLabel);
   foreclosureFull.title = fullLabel;
+  hostedFull.hidden = innerWidth < layout.PHONE_WIDTH;
+  hostedFull.setAttribute('aria-label', fullLabel);
+  hostedFull.title = fullLabel;
   full.setAttribute('aria-label', fullLabel);
   full.title = fullLabel;
   pictureFull.hidden = innerWidth < layout.PHONE_WIDTH;
@@ -1069,6 +1116,12 @@ function openComposer() {
   history.replaceState(history.state, '', '/#composer');
 }
 
+function openHosted(id) {
+  closePopover();
+  state.layout = layout.show(state.layout, 'dash', 'hosted:' + id, innerWidth);
+  syncLayout();
+}
+
 function closeDashboard() {
   state.layout = layout.shut(state.layout, 'dash', innerWidth);
   syncLayout();
@@ -1076,7 +1129,7 @@ function closeDashboard() {
 
 const stageLayout = mountStageLayout({
   stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !composerCard.hidden ? composerCard : !foreclosureCard.hidden ? foreclosureCard : designCard, lanes: lanesCard }),
+    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !composerCard.hidden ? composerCard : !foreclosureCard.hidden ? foreclosureCard : !hostedCard.hidden ? hostedCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -1154,6 +1207,7 @@ function setLanesVisible(visible) {
 lanesButton.onclick = () => setLanesVisible(!lanesVisible());
 dashboardsButton.onclick = () => {
   togglePopover('dashboards');
+  if (state.popover === 'dashboards') void hostedDashboards.read();
   dashboardsButton.setAttribute('aria-expanded', String(state.popover === 'dashboards'));
 };
 function showShellView(destination) {
@@ -1171,6 +1225,7 @@ function showShellView(destination) {
         else closePopover();
       } else {
         showPopover('dashboards');
+        void hostedDashboards.read();
         dashboardsButton.setAttribute('aria-expanded', 'true');
       }
       break;
@@ -1223,7 +1278,7 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, forgeCard, composerCard, foreclosureCard]) {
+for (const dashboard of [designCard, forgeCard, composerCard, foreclosureCard, hostedCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
