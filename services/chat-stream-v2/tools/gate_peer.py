@@ -210,7 +210,7 @@ finally:
     if root is not None and not sealed:
         try:
             seal(None, None)  # a failed or timed-out run still names what it left behind
-        except OSError:
+        except Exception:  # never at the cost of releasing the lock below
             pass
     try:
         if (lock / "owner").read_text() == run_id:

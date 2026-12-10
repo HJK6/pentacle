@@ -131,8 +131,10 @@ The command receives `PENTACLE_GATE_WINDOW` and `PENTACLE_GATE_HOST`.
 `gate_peer.py` refuses a different `--peer`. It uses the hold ID as the remote
 run ID and as the owner of `/tmp/pentacle-peer-gate.lock`. The unit, contract
 and merge tiers run the `pentacle` gate_env profile on the peer with the hold ID
-as the attempt series. The file tier runs its selected test with the hold ID as
-`PENTACLE_GATE_WINDOW`.
+as the attempt series. They pass the hold ID to the subject as
+`PENTACLE_GATE_WINDOW` through the targets' declared `--pass-env`, so the whole
+subject tree carries it. The file tier runs its selected test with the same
+window.
 
 **Retained originals.** Each peer run keeps its originals unredacted in
 `~/.local/state/pentacle-peer-gate/<run ID>/` on the peer, mode 0700, outside
