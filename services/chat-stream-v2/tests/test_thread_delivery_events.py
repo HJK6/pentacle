@@ -448,6 +448,50 @@ def _capture_notice_proof(h, monkeypatch, target=SEAT_A):
     monkeypatch.setattr(h.tmux, "paste", paste)
 
 
+@pytest.mark.parametrize("kind", ["report", "watch", "wake"])
+def test_ordinary_queue_receipt_keeps_exact_origin(tmp_path, monkeypatch, kind):
+    from outbound_notices import OutboundNoticeQueue
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_peer_ingress import _bind_lane_lead
+    from thread_delivery_events import audit
+
+    async def journey(h):
+        _, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        _capture_notice_proof(h, monkeypatch, SEAT_B)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        paste = h.tmux.paste
+        before_input = []
+
+        async def capture_prepared(name, text, **kwargs):
+            prepared = await h.store.get_tell_delivery("queued-tell")
+            before_input.append(prepared["delivery"])
+            await paste(name, text, **kwargs)
+
+        monkeypatch.setattr(h.tmux, "paste", capture_prepared)
+        await h.store.enqueue_outbound_notice(notice_id="physical-notice", kind=kind,
+                                             dedupe_key="physical-notice", tell_id="queued-tell",
+                                             recipient_stream_id=SEAT_B, body="Queued input to the lead")
+        assert await queue.deliver_now("physical-notice")
+        receipt = (await h.store.get_tell_delivery("queued-tell"))["delivery"]
+        assert receipt["submission_confirmed"] and receipt["proof_state"] == "proven"
+        assert receipt.get("notification_answer_generation") is None
+        assert h.inputs_at(SEAT_B) == 1
+        [prepared] = before_input
+        assert prepared["submission_confirmed"] is False
+        assert prepared.get("outbound_notice_id") == "physical-notice"
+        assert receipt.get("outbound_notice_id") == "physical-notice"
+
+        await filing.tick()
+        observed = await h.store.read_feature(audit)
+        [group] = observed["groups"]
+        assert (group["path"], group["total"], group["delivery_filed"]) == ("outbox", 1, 1)
+        assert observed["unattributed_by_notice_kind"] == {}
+        assert not await queue.deliver_now("physical-notice") and h.inputs_at(SEAT_B) == 1
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
 @pytest.mark.parametrize("kind", ["owed_due", "heartbeat_silence", "error_alert", "thread_delivery"])
 def test_generation_fenced_queue_receipt_keeps_exact_origin(tmp_path, monkeypatch, kind):
     from outbound_notices import OutboundNoticeQueue
@@ -589,6 +633,63 @@ def test_pre_fix_unstamped_queue_receipts_use_exact_bounded_cohort(tmp_path, mon
             assert (group["path"], group["total"], group["delivery_filed"]) == (expected, 1, int(expected == "outbox"))
             assert observed["pre_fix_unstamped_by_notice_kind"] == (
                 {"error_alert": 1} if expected == "pre_fix_unstamped" else {})
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
+def test_pre_fix_ordinary_queue_receipts_have_a_separate_bounded_count(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from outbound_notices import OutboundNoticeQueue
+    from test_assistant_composite_addressing import SEAT_B
+    from test_thread_peer_ingress import _bind_lane_lead
+    import thread_delivery_events as delivery
+    import thread_tags as tags
+    from thread_ledger import _delivery_audit_lines
+
+    async def journey(h):
+        _, filing = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        _capture_notice_proof(h, monkeypatch, SEAT_B)
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        await queue.enqueue(kind="watch", dedupe_key="legacy-watch", recipient_stream_id=SEAT_B,
+                            body="Before the ordinary receipt fix", tell_id="legacy-watch")
+        assert await queue.deliver_now("legacy-watch") and h.inputs_at(SEAT_B) == 1
+        await filing.tick()
+        repaired_at = datetime.now(timezone.utc) - timedelta(seconds=4)
+        rollout = repaired_at - timedelta(seconds=30)
+        monkeypatch.setattr(delivery, "OUTBOX_ROLLOUT_AT", rollout)
+
+        def retained_receipt(conn, created, stamp, marker):
+            with conn:
+                conn.execute("""INSERT OR REPLACE INTO v2_thread_filing_state(source,happened_at)
+                    VALUES (?,?)""", ("delivery_ordinary_receipt_rollout", tags.timestamp(repaired_at)))
+                conn.execute("""UPDATE v2_tell_deliveries
+                    SET created_at=?,reply=json_set(reply,
+                        '$.delivery.outbound_notice_id',?,
+                        '$.delivery.outbound_notice',json(?))
+                    WHERE tell_id='legacy-watch'""",
+                             (created.timestamp(), stamp, json.dumps(marker)))
+
+        for created, stamp, marker, expected in (
+            (rollout - timedelta(microseconds=1), None, True, "unattributed"),
+            (rollout, None, True, "pre_fix_ordinary_unstamped"),
+            (repaired_at - timedelta(microseconds=1), None, True, "pre_fix_ordinary_unstamped"),
+            (repaired_at, None, True, "unattributed"),
+            (rollout, None, None, "unattributed"),
+            (rollout, "wrong-notice", True, "unattributed"),
+            (rollout, "legacy-watch", True, "outbox"),
+        ):
+            await h.store.submit(lambda conn: retained_receipt(conn, created, stamp, marker))
+            observed = await h.store.read_feature(delivery.audit)
+            [group] = observed["groups"]
+            assert (group["path"], group["total"], group["delivery_filed"]) == (
+                expected, 1, int(expected == "outbox"))
+            assert observed.get("pre_fix_ordinary_unstamped_by_notice_kind", {}) == (
+                {"watch": 1} if expected == "pre_fix_ordinary_unstamped" else {})
+            assert observed["pre_fix_unstamped_by_notice_kind"] == {}
+            assert ("  pre-fix unstamped ordinary notice kind watch 1" in _delivery_audit_lines(observed)) == (
+                expected == "pre_fix_ordinary_unstamped")
 
     _run(tmp_path, journey, front_desk=True, digest=True)
 
@@ -861,6 +962,8 @@ def test_conflicting_notice_never_owns_the_confirmed_direct_tell(tmp_path):
         wrapper = await h.store.outbound_notice_for_dedupe("conflicting-wrapper")
         assert wrapper["delivered_at"] is None
         assert json.loads(wrapper["metadata"])["terminal_transport_code"] == "tell_id_conflict"
+        receipt = await h.store.get_tell_delivery("reused-tell-id")
+        assert "outbound_notice_id" not in receipt["delivery"]
         await filing.tick()
         groups = (await h.store.read_feature(audit))["groups"]
         assert {(g["unit"], g["path"], g["total"], tuple(g["outcomes"])) for g in groups} == {
@@ -917,7 +1020,7 @@ def test_audit_counts_receipt_without_exact_notice_binding_as_unattributed(tmp_p
         def legacy(conn):
             with conn:
                 conn.execute("""UPDATE v2_tell_deliveries SET reply=json_remove(reply, '$.delivery.front_desk_delivery',
-                    '$.delivery.outbound_notice') WHERE tell_id='old-notice'""")
+                    '$.delivery.outbound_notice', '$.delivery.outbound_notice_id') WHERE tell_id='old-notice'""")
                 if direct_marker is False:
                     conn.execute("""UPDATE v2_tell_deliveries SET reply=json_set(
                         reply,'$.delivery.outbound_notice',json('false')) WHERE tell_id='old-notice'""")
@@ -953,8 +1056,8 @@ def test_audit_uses_trusted_status_notice_event_binding(tmp_path, monkeypatch):
         def legacy(conn):
             with conn:
                 conn.execute("""UPDATE v2_tell_deliveries
-                    SET reply=json_remove(reply,'$.delivery.front_desk_delivery','$.delivery.outbound_notice')
-                    WHERE tell_id=?""", (identity,))
+                    SET reply=json_remove(reply,'$.delivery.front_desk_delivery',
+                        '$.delivery.outbound_notice', '$.delivery.outbound_notice_id') WHERE tell_id=?""", (identity,))
 
         await h.store.submit(legacy)
         await filing.tick()
@@ -983,6 +1086,7 @@ def test_matching_notice_text_cannot_reassign_an_independent_tell(tmp_path, same
         await filing.tick()
         direct = await h.store.get_tell_delivery(identity)
         assert direct["delivery"]["outbound_notice"] is False
+        assert "outbound_notice_id" not in direct["delivery"]
         target = SEAT_A if same_recipient else SEAT_B
         wrapper = await h.store.enqueue_outbound_notice(
             notice_id="new-claim", kind="wake", dedupe_key="new-claim", tell_id=identity,

@@ -22,10 +22,11 @@ REQUIRED = "thread.tags.required"
 KINDS = "thread.tags.kinds"
 FILING = "thread.filing.enabled"
 DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
+REQUEST_DELIVERY = "thread.delivery.request.enabled"
 HEARTBEAT_MODE = "heartbeat.mode"
 HEARTBEAT_IDLE = "heartbeat.idle_minutes"
 DEFAULTS = {
-    REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on",
+    REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
 }
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
@@ -36,7 +37,7 @@ GENERIC_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 REASON_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 QUESTION_KINDS = {"question", "answer"}
 SUBJECT_KINDS = {"operator_message", "publication", "direct_message", "direct_reply", "tell", "spec_completion",
-                 "ruling", "spec_change", "report", "notice", "delivery"} | QUESTION_KINDS
+                 "ruling", "spec_change", "report", "notice", "delivery", "request"} | QUESTION_KINDS
 SUBJECT_MATCH = "subject_kind=? AND subject_stream=? AND subject_id=?"
 NONE = ("none", "")
 BARE_KINDS = frozenset({"management", "idea", "issue"})
@@ -695,6 +696,9 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
     if kind == "tell":
         from thread_peer_ingress import resolve as resolve_peer
         return resolve_peer(conn, identity, stream)
+    if kind == "request" and stream:
+        from thread_request import resolve as resolve_request
+        return resolve_request(conn, identity, stream)
     if kind in {"report", "notice"}:
         from thread_source_events import resolve as resolve_source
         return resolve_source(conn, kind, identity, stream)

@@ -18,6 +18,7 @@ SUBJECT = "delivery"
 OUTBOX_CURSOR = "delivery_outbox"
 OUTBOX_ROLLOUT_AT = datetime(2026, 12, 9, 18, 36, 1, tzinfo=timezone.utc)
 OUTBOX_ROLLOUT_STATE = "delivery_outbox_rollout"
+ORDINARY_RECEIPT_ROLLOUT_STATE = "delivery_ordinary_receipt_rollout"
 OUTBOX_WAIT = "delivery_outbox_pending"
 TELL_CURSOR = "delivery_tells"
 TELL_WAIT = "delivery_tells_pending"
@@ -29,8 +30,11 @@ PAGE = 200
 def initialize(conn):
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_record_only_send
         ON session_event_tail(event_id) WHERE identity GLOB 'assistant-ingress:send:*'""")
+    started_at = tags.timestamp()
+    conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at)
+        VALUES (?,?)""", (ORDINARY_RECEIPT_ROLLOUT_STATE, started_at))
     initialized = conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at)
-        VALUES (?,?)""", (OUTBOX_ROLLOUT_STATE, tags.timestamp())).rowcount
+        VALUES (?,?)""", (OUTBOX_ROLLOUT_STATE, started_at)).rowcount
     if initialized:
         cursor = _state(conn, OUTBOX_CURSOR)
         position = outbox_rollout_position(conn, cursor["position"] if cursor else 0)
@@ -872,18 +876,30 @@ def _has_held_alias(conn, notice_id):
         LIMIT 1""", (notice_id, notice_id)).fetchone() is not None
 
 
-def _unmatched_receipt_path(row, fact, fixed_at):
-    if (row is not None and fixed_at is not None and fact.get("notification_answer_generation")
-            and not fact.get("outbound_notice_id")
-            and (created := _when(row["created_at"])) is not None and OUTBOX_ROLLOUT_AT <= created < fixed_at):
-        return "pre_fix_unstamped"
+def _unmatched_receipt_path(row, fact, notice, fenced_fixed_at, ordinary_fixed_at):
+    if row is None or fact.get("outbound_notice_id"):
+        return "unattributed"
+    created = _when(row["created_at"])
+    if created is None or created < OUTBOX_ROLLOUT_AT:
+        return "unattributed"
+    if fact.get("notification_answer_generation"):
+        if fenced_fixed_at is not None and created < fenced_fixed_at:
+            return "pre_fix_unstamped"
+    elif (fact.get("outbound_notice") is True and notice is not None
+          and fact.get("tell_id") == notice["tell_id"]
+          and ordinary_fixed_at is not None and created < ordinary_fixed_at):
+        # The older receipt marks queue transport without proving which
+        # notice owned it. Count the gap without crediting the wrapper.
+        return "pre_fix_ordinary_unstamped"
     return "unattributed"
 
 
 def _seen_deliveries(conn, start, joins):
     stamp = tags.timestamp(start)
     rollout = _state(conn, OUTBOX_ROLLOUT_STATE)
-    fixed_at = _when(rollout["happened_at"]) if rollout else None
+    fenced_fixed_at = _when(rollout["happened_at"]) if rollout else None
+    ordinary_rollout = _state(conn, ORDINARY_RECEIPT_ROLLOUT_STATE)
+    ordinary_fixed_at = _when(ordinary_rollout["happened_at"]) if ordinary_rollout else None
     witnessed_notices = set()
     for row in _retained_tells(conn, start):
         fact, reply = _tell_payload(row)
@@ -908,7 +924,7 @@ def _seen_deliveries(conn, start, joins):
             decision = tell_decision(conn, row, start, joins, notice_key_checked=True)
             path = "tell"
         else:
-            decision, path = None, _unmatched_receipt_path(row, fact, fixed_at)
+            decision, path = None, _unmatched_receipt_path(row, fact, owner, fenced_fixed_at, ordinary_fixed_at)
             notice_kind = owner["kind"] if owner is not None else None
             if owner is not None and owner["delivered_at"]:
                 # An overlapping settled wrapper cannot prove a second paste.
@@ -972,7 +988,8 @@ def _seen_deliveries(conn, start, joins):
             fact, _ = _tell_payload(receipt) if receipt else ({}, {})
             matched = receipt is not None and _notice_receipt_matches(row, fact)
             if unit == "physical" and not matched:
-                path, decision = _unmatched_receipt_path(receipt, fact, fixed_at), None
+                path = _unmatched_receipt_path(receipt, fact, row, fenced_fixed_at, ordinary_fixed_at)
+                decision = None
             sender_kind = fact.get("sender_kind") if matched else None
             service = fact.get("sender_service_id") if matched else None
             yield cohort, path, unit, target, decision, sender_kind, service, matched, row["kind"]
@@ -1030,11 +1047,12 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
     start = _when(since) if since is not None else _when(started["happened_at"]) if started else None
     if start is None:
         return {"groups": [], "native_gaps": {}, "decision_outcomes": {}, "unattributed_by_notice_kind": {},
-                "pre_fix_unstamped_by_notice_kind": {}}
+                "pre_fix_unstamped_by_notice_kind": {}, "pre_fix_ordinary_unstamped_by_notice_kind": {}}
     joins = SourceJoins(outbound_subjects, inline_subject)
     groups = {}
     unattributed = Counter()
     pre_fix_unstamped = Counter()
+    pre_fix_ordinary_unstamped = Counter()
     for cohort, path, unit, target, decision, sender, service, tell_receipt, notice_kind in _seen_deliveries(
         conn, start, joins
     ):
@@ -1054,8 +1072,11 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
                 unattributed[notice_kind or "unknown"] += 1
             elif path == "pre_fix_unstamped":
                 pre_fix_unstamped[notice_kind or "unknown"] += 1
+            elif path == "pre_fix_ordinary_unstamped":
+                pre_fix_ordinary_unstamped[notice_kind or "unknown"] += 1
             reason = {"legacy_suppression": "legacy_suppression_evidence_unavailable",
                       "pre_fix_unstamped": "queue_receipt_stamp_missing_before_fix",
+                      "pre_fix_ordinary_unstamped": "ordinary_queue_receipt_stamp_missing_before_fix",
                       "unattributed": "receipt_ownership_unattributed"}.get(path, "delivery_identity_unavailable")
             group["reasons"][reason] += 1
             group["outcomes"]["unverified"] += 1
@@ -1111,4 +1132,5 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
     return {"since": tags.timestamp(start), "groups": list(groups.values()),
             "native_gaps": _native_gaps(conn, start), "decision_outcomes": dict(decision_outcomes),
             "unattributed_by_notice_kind": dict(unattributed),
-            "pre_fix_unstamped_by_notice_kind": dict(pre_fix_unstamped)}
+            "pre_fix_unstamped_by_notice_kind": dict(pre_fix_unstamped),
+            "pre_fix_ordinary_unstamped_by_notice_kind": dict(pre_fix_ordinary_unstamped)}
