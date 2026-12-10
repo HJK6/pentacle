@@ -131,12 +131,36 @@ a `gate_runner` object. Load the entry at daemon start.
 `profiles` lists the qualified profiles. `hostname` is optional and defaults to
 the machine name, compared case-insensitively with the peer's reported
 hostname. An invalid object leaves the peer ineligible. The launcher still runs
-on the daemon host, and normally its command is `tools/gate_peer.py`:
+on the daemon host. Prepare a fresh pin for each native peer merge from the
+clean, reviewed subject checkout before submitting the request. Use a new
+private directory for the pin and bundle:
+
+```sh
+BOOKING_DIR=$(mktemp -d)
+COMMIT_SHA=$(git rev-parse HEAD)
+SUBJECT_TREE=$(git rev-parse 'HEAD^{tree}')
+python3 services/chat-stream-v2/tools/gate_base.py "$BOOKING_DIR/base-pin.json"
+TARGET_REF=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["fetched_ref"])' "$BOOKING_DIR/base-pin.json")
+git bundle create "$BOOKING_DIR/candidate.bundle" HEAD "$TARGET_REF"
+git bundle verify "$BOOKING_DIR/candidate.bundle"
+git bundle list-heads "$BOOKING_DIR/candidate.bundle"
+BASE_PIN=$(python3 -c 'import base64, pathlib, sys; print(base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode())' "$BOOKING_DIR/base-pin.json")
+BUNDLE_SHA256=$(shasum -a 256 "$BOOKING_DIR/candidate.bundle" | cut -d ' ' -f 1)
+```
+
+Stop if any preparation command fails. Confirm the bundle advertises `HEAD`
+at `COMMIT_SHA` and the pin's named ref at its recorded target tip. Record the
+launcher revision and blob, subject tree, pin and bundle hashes, target tip,
+merge base, spec, host and profile in the booking evidence. Submit the pinned
+inputs with the existing peer command and retain the request and granted hold:
 
 ```sh
 agent-orch gate run --host peerbox --profile v2-merge-capacity --spec "$SPEC_ID" \
   --commit "$COMMIT_SHA" --expect-seconds 1200 -- \
-  python3 services/chat-stream-v2/tools/gate_peer.py --peer peerbox --tier merge ...
+  python3 services/chat-stream-v2/tools/gate_peer.py --peer peerbox --tier merge \
+  --bundle "$BOOKING_DIR/candidate.bundle" --commit "$COMMIT_SHA" \
+  --base-pin "$BASE_PIN" --bundle-sha256 "$BUNDLE_SHA256" --subject-tree "$SUBJECT_TREE" \
+  --venv "$PEER_VENV" --evidence-dir "$EVIDENCE_DIR" --spec "$SPEC_ID"
 ```
 
 An unconfigured host is refused with `gate_host_unsupported`. A profile not
@@ -154,12 +178,21 @@ as the attempt series. They pass the hold ID to the subject as
 subject tree carries it. The file tier runs its selected test with the same
 window.
 
+For a held merge, the peer imports the named target and exact subject from the
+verified bundle into the isolated clone. It passes the original pin through
+`gate_env.py run --base-pin` so the runner verifies candidate, ref, tip and
+ancestry locally. A later advance of public main leaves the booked comparator
+unchanged. A missing or mismatched pin or bundle stops setup with
+`gate_base_mismatch`. A direct diagnostic resolves a fresh comparator.
+
 **Retained originals.** Each peer run keeps its originals unredacted in
 `~/.local/state/pentacle-peer-gate/<run ID>/` on the peer, mode 0700, outside
 any checkout. This covers the gate_env attempt and its terminal record, the tier
 outputs and `runner.log`. Before anything is copied, redacted or deleted, the
 peer writes `manifest.json` there, with the SHA-256 and size of every original,
-plus the commit, target, attempt ID, outcome and exit code. A cancelled run
+plus the commit, target, attempt ID, outcome and exit code. For a held merge,
+the manifest includes the booking's bundle digest and subject tree, and hashes
+the original `base-pin.json`. A cancelled run
 still writes its terminal and manifest, because the wrapper outlives the
 cleanup's SIGTERM while gate_env stops. The launcher receives redacted copies
 and a byte-exact manifest, and prints the manifest's SHA-256.
