@@ -528,10 +528,9 @@ def test_combined_thread_audit_counts_physical_coverage_and_named_gaps(tmp_path,
         assert groups["unattributed", "unknown", "wake"]["delivery_filed"] == 0
         assert coverage["unattributed_by_notice_kind"] == {"wake": 1}
         assert groups["tell", "service", None]["service_id"] == "service:fixture"
-        assert groups["tell", "operator", None]["reasons"]["operator_tell_source_out_of_scope"] == 1
+        assert groups["tell", "operator", None]["both_filed"] == 1
         assert h.inputs_at(SEAT_A) == sum(group["total"] for group in groups.values()) == 5
         assert "unattributed notice kind wake 1" in result["text"]
-        assert "source gap operator_tell_source_out_of_scope 1" in result["text"]
         assert "source gap untyped_service_tell_source_out_of_scope 1" in result["text"]
         assert "native startup prompt gap 0" in result["text"]
         assert "heartbeat paste gap confirmed 0, uncertain 0" in result["text"]
@@ -1005,9 +1004,7 @@ def test_input_audit_reports_bound_lead_and_authenticated_tell_gaps(tmp_path):
         assert groups["front_desk", "tell", "peer"]["filed"] == 1
         assert groups["bound_lead", "tell", "peer"]["filed"] == 1
         assert groups["bound_lead", "send", "peer"]["filed"] == 1
-        # The direct non-peer route retains sender authority and target generation
-        # without claiming a desk binding for the receipt.
-        assert groups["unattributed", "tell", "operator"]["reasons"] == {"operator_tell_source_out_of_scope": 1}
+        assert groups["other", "operator_tell", "operator"]["filed"] == 1
         service = groups["unattributed", "tell", "service"]
         assert service["service_id"] == "daemon:fixture"
         assert service["reasons"] == {"untyped_service_tell_source_out_of_scope": 1}

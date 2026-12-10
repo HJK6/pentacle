@@ -1,7 +1,6 @@
-"""Bounded, evidence-only retirement of an old open-recipient lane digest.
+"""Evidence-only settlement of leased lane digests and attempted desk copies.
 
-The original tell remains immutable on a negative. No caller can supply an
-absence verdict, and this module has no transport/input capability.
+This module cannot send input or change native tell evidence.
 """
 from __future__ import annotations
 
@@ -12,6 +11,8 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime
+import math
 from pathlib import Path
 
 from receipt_proof import ARCHIVE_SECONDS, ARCHIVE_USER_LIMIT, HOT_ROW_LIMIT
@@ -115,7 +116,6 @@ def _current(conn, nid, owner, max_attempts):
         raise ValueError('notice_lease_changed')
     if row['attempts'] < max_attempts:
         raise ValueError('retry_bound_not_reached')
-    from datetime import datetime
     created = datetime.fromisoformat(row['created_at'].replace('Z', '+00:00')).timestamp()
     if time.time() - created < PROOF_TERMINAL_BOUND_S:
         raise ValueError('age_bound_not_reached')
@@ -159,11 +159,198 @@ def _current(conn, nid, owner, max_attempts):
     return dict(row), meta, target, birth, anchor, tip, digest, tell['reply']
 
 
-async def reconcile(store, notice_id, owner, *, max_attempts):
+def _managed_receipt(conn, tell_id):
+    row = conn.execute(
+        "SELECT rowid,created_at,reply FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,),
+    ).fetchone()
+    return tuple(row) if row is not None else None
+
+
+def _active_managed_claim(conn, claim, owner, now):
+    row = conn.execute(
+        "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (claim["notice_id"],),
+    ).fetchone()
+    if (row is None or dict(row) != claim or row["lease_owner"] != owner
+            or (row["lease_until"] or 0) <= now or row["delivered_at"] or row["terminal_at"]):
+        return None
+    return row
+
+
+def managed_claim_receipt(conn, claim, owner):
+    row = _active_managed_claim(conn, claim, owner, time.time())
+    return (True, _managed_receipt(conn, row["tell_id"])) if row is not None else (False, None)
+
+
+def _epoch(value):
+    try:
+        if type(value) in (float, int):
+            return float(value) if math.isfinite(value) else None
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def managed_envelope(row, meta, receipt):
+    """Match the original marked request and native attempt before using evidence."""
+    from tell_proof import trigger_wire
+
+    if receipt is None:
+        return None, "native_receipt_missing"
+    rowid, _, encoded = receipt
+    try:
+        payload = json.loads(encoded)
+    except (TypeError, ValueError):
+        return None, "native_receipt_malformed"
+    if not isinstance(payload, dict):
+        return None, "native_receipt_malformed"
+    delivery, reply = payload.get("delivery"), payload.get("reply")
+    if not isinstance(delivery, dict) or not isinstance(reply, dict):
+        return None, "native_receipt_incomplete"
+
+    target, generation = row["recipient_stream_id"], meta.get("root_generation")
+    notice_id, tell_id = row["notice_id"], row["tell_id"]
+    digest = hashlib.sha256((target + "\0" + row["body"]).encode()).hexdigest()
+    if (not generation
+            or (delivery.get("outbound_notice_id"), delivery.get("subscription_notice_id")) != (notice_id, notice_id)
+            or (delivery.get("proof_generation"), delivery.get("notification_answer_generation")) != (generation, generation)
+            or not isinstance(delivery.get("proof_session_created_at"), str)
+            or _epoch(delivery["proof_session_created_at"]) is None
+            or payload.get("payload_digest") != digest or delivery.get("request_payload_hash") != digest
+            or trigger_wire(delivery) != row["body"]
+            or any(type(part.get("ledger_row_id")) is not int
+                   or (part.get("tell_id"), part.get("to_stream_id"), part["ledger_row_id"])
+                   != (tell_id, target, rowid) for part in (delivery, reply))):
+        return None, "native_receipt_binding_unverified"
+
+    # A bound native confirmation survives gaps in preparation-only fields.
+    if all(part.get("delivery_status") == "delivered" and part.get("submission_confirmed") is True
+           for part in (delivery, reply)):
+        return payload, "delivered"
+
+    watermark = delivery.get("proof_watermark")
+    if (type(watermark) is not int or watermark < 0 or watermark >= 2**63
+            or any(part.get("proof_watermark_state") != "reachable"
+                   or type(part.get("proof_watermark")) is not int
+                   or part["proof_watermark"] != watermark for part in (delivery, reply))):
+        return payload, "native_watermark_unverified"
+    if all(part.get("delivery_status") == "proof_unavailable"
+           and part.get("submission_confirmed") is False
+           and type(part.get("submission_attempts")) is int and part["submission_attempts"] == 0
+           and part.get("proof_event_id") is None for part in (delivery, reply)):
+        return payload, "prepared"
+    return payload, "native_confirmation_unverified"
+
+
+def _original_closed(conn, row, delivery, now):
+    host, sep, name = row["recipient_stream_id"].partition(":")
+    if not sep:
+        return False
+    session = conn.execute(
+        "SELECT s.created_at,s.status,s.closed_at,g.generation FROM sessions s "
+        "JOIN v2_session_generations g USING(host,session_name) "
+        "WHERE s.host=? AND s.session_name=?", (host, name),
+    ).fetchone()
+    if (session is None or session["status"] != "closed"
+            or (session["created_at"], session["generation"])
+            != (delivery["proof_session_created_at"], delivery["proof_generation"])):
+        return False
+    closed = _epoch(session["closed_at"])
+    return closed is not None and _epoch(session["created_at"]) <= closed <= now
+
+
+def _settle_managed(conn, claim, owner, receipt, max_attempts, retry_at, positive_only):
+    from tell_proof import retained_proof
+    from thread_delivery_events import managed_failure_source
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        row = _active_managed_claim(conn, claim, owner, now)
+        if row is None or _managed_receipt(conn, row["tell_id"]) != receipt:
+            return unknown("notice_lease_or_receipt_changed")
+        meta = json.loads(row["metadata"])
+        if not (row["kind"] == "spec_completion_subscription"
+                or row["kind"] == "thread_delivery" and meta.get("managed_desk_copy") is True):
+            return unknown("notice_kind_changed")
+
+        payload, state = managed_envelope(row, meta, receipt)
+        if state == "delivered":
+            conn.execute(
+                "UPDATE v2_outbound_notices SET delivered_at=?,last_error=NULL,next_action=NULL,"
+                "lease_owner=NULL,lease_until=NULL WHERE notice_id=?", (iso_now(), row["notice_id"]),
+            )
+            return {"state": "delivered"}
+        if positive_only:
+            return unknown("positive_proof_fence_changed")
+
+        prepared = state == "prepared"
+        if prepared and retained_proof(conn, payload) is not None:
+            return {"state": "proven"}
+        # Missing or unverifiable native timestamps start one durable age floor.
+        notice_at = _epoch(row["created_at"])
+        attempt_at = _epoch(receipt[1]) if prepared else None
+        if attempt_at is None or notice_at is None or not notice_at <= attempt_at <= now:
+            attempt_at = _epoch(meta.get("submission_uncertainty_observed_at"))
+            if attempt_at is None:
+                attempt_at = now
+                meta["submission_uncertainty_observed_at"] = now
+        floor = max(notice_at, attempt_at) + PROOF_TERMINAL_BOUND_S if notice_at is not None else None
+        count_reached = row["attempts"] >= max_attempts
+        bounded = count_reached and floor is not None and now >= floor
+        closed = prepared and _original_closed(conn, row, payload["delivery"], now)
+        if not (closed or bounded):
+            if count_reached and floor is not None:
+                retry_at = min(retry_at, floor)
+            conn.execute(
+                "UPDATE v2_outbound_notices SET last_error='submission_proof_pending',next_action=?,"
+                "next_attempt_at=?,metadata=?,lease_owner=NULL,lease_until=NULL WHERE notice_id=?",
+                ("retry evidence-only recipient readback", retry_at,
+                 json.dumps(meta, sort_keys=True), row["notice_id"]),
+            )
+            return {"state": "retry"}
+
+        evidence = {
+            "tell_id": row["tell_id"], "recipient_stream_id": row["recipient_stream_id"],
+            "recipient_generation": meta.get("root_generation"), "admitted_at": row["created_at"],
+            "settlement_basis": "original_binding_closed" if closed else "retry_bound_exhausted",
+            "proof_gap": "eligible_original_proof_unavailable" if prepared else state,
+            **managed_failure_source(conn, row, meta),
+        }
+        if receipt is not None:
+            evidence["tell_rowid"] = receipt[0]
+        if payload is not None:
+            delivery = payload["delivery"]
+            evidence.update(
+                recipient_birth=delivery["proof_session_created_at"],
+                request_sha256=payload["payload_digest"],
+                wire_sha256=hashlib.sha256(delivery["text"].encode()).hexdigest(),
+                native_confirmation={
+                    part: payload[part]["submission_confirmed"] for part in ("delivery", "reply")
+                    if type(payload[part].get("submission_confirmed")) is bool
+                },
+            )
+        if prepared:
+            evidence.update(watermark=delivery["proof_watermark"], submission_attempts=0)
+        meta.update(delivery_undeliverable=True, attempted_delivery_failure=evidence)
+        conn.execute(
+            "UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='submission_proof_unavailable',"
+            "last_error='submission_proof_unavailable',next_action=?,metadata=?,"
+            "lease_owner=NULL,lease_until=NULL WHERE notice_id=?",
+            (iso_now(), "inspect the original recipient evidence; retain the original notice and tell",
+             json.dumps(meta, sort_keys=True), row["notice_id"]),
+        )
+        return {"state": "terminal"}
+
+
+async def reconcile(store, notice_id, owner, *, max_attempts, managed_claim=None,
+                    receipt=None, retry_at=None, positive_only=False):
     """Return proven/terminal/typed unknown, using the existing notice lease."""
     deadline = time.monotonic() + ARCHIVE_SECONDS
 
     def snapshot(conn):
+        if managed_claim is not None:
+            return _settle_managed(conn, managed_claim, owner, receipt, max_attempts, retry_at, positive_only)
         values = _current(conn, notice_id, owner, max_attempts)
         row, meta, target, birth, anchor, tip, digest, tell = values
         rows = _read_rows(conn, target, birth, anchor, tip, HOT_ROW_LIMIT, deadline)
@@ -172,7 +359,10 @@ async def reconcile(store, notice_id, owner, *, max_attempts):
         return values, rows, path, _archive_binding(conn, path)
 
     try:
-        values, hot, archive_path, binding = await store.submit(snapshot)
+        result = await store.submit(snapshot)
+        if managed_claim is not None:
+            return result
+        values, hot, archive_path, binding = result
         row, meta, target, birth, anchor, tip, digest, tell = values
         archived, archive_identity = await asyncio.to_thread(
             _archive_rows, archive_path, target, birth, anchor, tip, deadline, binding)

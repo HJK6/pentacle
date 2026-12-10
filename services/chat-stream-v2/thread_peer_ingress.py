@@ -42,18 +42,36 @@ class PeerMessage:
     unknown: str | None
 
 
+@dataclass(frozen=True)
+class DirectInput:
+    recipient: str
+    generation: str
+    birth: str
+    actor: str
+    actor_generation: str | None = None
+    producer: str | None = None
+
+
 def activation(conn):
     row = conn.execute("""SELECT happened_at,position FROM v2_thread_filing_state
         WHERE source=? AND subject_stream='' AND subject_id=''""", (ACTIVATION,)).fetchone()
     return Activation(*row) if row else None
 
 
+def direct_input_start(conn):
+    row = conn.execute("""SELECT happened_at FROM v2_thread_filing_state
+        WHERE source='direct_input_started' AND subject_stream='' AND subject_id=''""").fetchone()
+    return _instant(row[0]) if row else None
+
+
+def direct_send_started(conn, first_receipt):
+    row = conn.execute("""SELECT position FROM v2_thread_filing_state
+        WHERE source='direct_input_started' AND subject_stream='' AND subject_id=''""").fetchone()
+    return row is not None and int(first_receipt["receipt_rowid"]) > row[0]
+
+
 def activate(conn, when):
-    floor = conn.execute(f"""SELECT max(
-        coalesce((SELECT high_water FROM v2_send_receipt_sequence WHERE singleton=1),0),
-        coalesce((SELECT max(rowid) FROM {tags.RECEIPT_TABLE}),0),
-        coalesce((SELECT position FROM v2_thread_filing_state WHERE source='receipts'
-                  AND subject_stream='' AND subject_id=''),0))""").fetchone()[0]
+    floor = tags.send_receipt_high_water(conn)
     conn.execute("INSERT INTO v2_thread_filing_state(source,happened_at,position) VALUES (?,?,?)",
                  (ACTIVATION, tags.timestamp(when), floor))
     conn.execute(f"""INSERT INTO v2_thread_filing_state(source,position)
@@ -100,18 +118,69 @@ def direct_tell_transport(payload, source):
                      or payload.get("advisor_rule_intent")))
 
 
-def direct_tell_recipient(row, payload, source, reply):
-    """Verify retained recipient identity without consulting current routing."""
+def _recipient_proof(source, before):
     target = source.get("to_stream_id")
     generation = source.get("proof_generation")
     birth = _instant(source.get("proof_session_created_at"))
-    if (not direct_tell_transport(payload, source) or not authenticated_peer(source)
-            or not isinstance(target, str) or not target or target != reply.get("to_stream_id")
-            or source.get("tell_id") != row["tell_id"] or reply.get("tell_id") != row["tell_id"]
-            or not isinstance(generation, str) or not generation
-            or birth is None or birth.timestamp() > row["created_at"]):
+    if (isinstance(target, str) and target and isinstance(generation, str) and generation
+            and birth is not None and birth.timestamp() <= before):
+        return target, generation, source["proof_session_created_at"]
+    return None
+
+
+def _direct_tell_proof(row, payload, source, reply):
+    if (not direct_tell_transport(payload, source) or source.get("to_stream_id") != reply.get("to_stream_id")
+            or source.get("tell_id") != row["tell_id"] or reply.get("tell_id") != row["tell_id"]):
         return None
-    return target, generation
+    return _recipient_proof(source, row["created_at"])
+
+
+def direct_tell_recipient(row, payload, source, reply):
+    """Verify retained recipient identity without consulting current routing."""
+    if authenticated_peer(source) and (recipient := _direct_tell_proof(row, payload, source, reply)):
+        return recipient[:2]
+    return None
+
+
+def operator_tell_input(row, payload, source, reply):
+    if source.get("sender_kind") == "operator" and source.get("sender_verified") is True:
+        if recipient := _direct_tell_proof(row, payload, source, reply):
+            return DirectInput(*recipient, actor="operator")
+    return None
+
+
+def direct_send_input(rows, landed):
+    """Read the authenticated actor and recipient from the selected physical attempt."""
+    if not landed_send(landed) or landed["actor_trusted"] != 1:
+        return None
+    attempt = [row for row in rows if row["receipt_id"] == landed["receipt_id"]
+               and row["receipt_rowid"] <= landed["receipt_rowid"]]
+    target, actor = landed["to_stream_id"], landed["actor_stream_id"]
+    if not actor or not attempt or any(
+            row["to_stream_id"] != target or row["request_id"] != landed["request_id"]
+            or row["actor_trusted"] != 1 or row["actor_stream_id"] != actor for row in attempt):
+        return None
+    meta = _decode(landed["meta_json"])
+    proof = _object(meta.get("_input_proof"))
+    at = _instant(landed["created_at"])
+    if not at or proof.get("to_stream_id") != target or not (recipient := _recipient_proof(proof, at.timestamp())):
+        return None
+    metadata = [_decode(row["meta_json"]) for row in attempt]
+    for item in metadata:
+        previous = _object(item.get("_input_proof"))
+        if previous and _recipient_proof(previous, at.timestamp()) != recipient:
+            return None
+    if actor.startswith("operator:") and proof.get("sender_kind") == "operator" and proof.get("sender_verified") is True:
+        return DirectInput(*recipient, actor="operator")
+    if actor != target or any(row["from_stream_id"] not in {None, "", actor} for row in attempt):
+        return None
+    origin = _object(meta.get("_direct_input_origin"))
+    producer = origin.get("producer")
+    generation = origin.get("actor_generation")
+    if (producer and origin.get("actor_stream_id") == actor and generation == recipient[1]
+            and all(item.get("_direct_input_origin") == origin for item in metadata)):
+        return DirectInput(*recipient, actor=actor, actor_generation=generation, producer=producer)
+    return DirectInput(*recipient, actor=actor)
 
 
 def _message(verb, native, target, time, text, detail, source, *, sender, trusted, pointer,
@@ -156,7 +225,19 @@ def _admitted_peer(verb, native, target, body, fact, *, sender, generation, poin
                     pointer={**pointer, "admission_id": fact["id"], "admission_timing": timing})
 
 
-def tell_status(row, start):
+def _direct_message(kind, native, time, text, binding, pointer):
+    pointer = {**pointer, "recipient_stream_id": binding.recipient,
+               "recipient_generation": binding.generation, "recipient_birth": binding.birth,
+               "sender_generation": binding.actor_generation, "direct_input": True}
+    if binding.producer:
+        pointer["producer"] = binding.producer
+    entry = tags.Entry((kind, binding.recipient, native), kind, tags.timestamp(time),
+                       binding.actor, text, pointer)
+    unknown = "sender_generation_unavailable" if kind == "tell" and not binding.actor_generation else None
+    return PeerMessage(entry, binding.actor_generation, unknown)
+
+
+def tell_status(row, start, *, direct_since=None):
     """Return a message or a pending indicator. Terminal exclusions return neither."""
     if row is None or row["created_at"] < tags.instant(start.time).timestamp() or inline_entry(row) is not None:
         return None, False
@@ -167,6 +248,18 @@ def tell_status(row, start):
     trusted = source.get("sender_verified") is True and source.get("sender_kind") == "peer"
     lead = _object(source.get("lane_lead_binding"))
     lead_lane = lead.get("lane_id") if trusted and lead.get("generation") == source.get("proof_generation") else None
+    if (direct_since is not None and row["created_at"] >= direct_since.timestamp()
+            and (operator := operator_tell_input(row, payload, source, reply))):
+        status = source.get("delivery_status")
+        if not (status == reply.get("delivery_status") == "delivered"
+                and source.get("submission_confirmed") is reply.get("submission_confirmed") is True):
+            return None, status in COMMITTED_PENDING_PROOF_STATUSES | {"delivered"}
+        time = (_instant(source.get("proof_event_at")) or _instant(source.get("delivery_ack_at"))
+                or _instant(source.get("delivered_at")))
+        if time is None or time < start.second:
+            return None, False
+        return _direct_message("direct_message", f"tell:{native}", time, trigger_wire(source) or "", operator,
+                               {"tell_id": native, "tell_rowid": row["filing_rowid"]}), False
     if (not isinstance(target, str) or not target or source.get("tell_id") != native
             or reply.get("tell_id") != native
             or source.get("outbound_notice") or source.get("notification_answer_generation")
@@ -213,8 +306,8 @@ def _admitted_send(row):
     return row["state"] == "accepted" and row["delivery"] == "persisted" and row["reason"] == "front_desk_held"
 
 
-def _send_message(conn, rows, start):
-    if not rows or rows[0]["receipt_rowid"] <= start.receipt_position:
+def _send_message(conn, rows, start, *, replay=False):
+    if not rows or (not replay and rows[0]["receipt_rowid"] <= start.receipt_position):
         return None
     landed = next((row for row in rows if landed_send(row)), None)
     if landed is None:
@@ -234,6 +327,10 @@ def _send_message(conn, rows, start):
     if time is None or time < start.second:
         return None
     target, native, attempt = (landed[key] for key in ("to_stream_id", "request_id", "receipt_id"))
+    if ((replay or direct_send_started(conn, rows[0]))
+            and (direct := direct_send_input(rows, landed)) and direct.actor != "operator"):
+        return _direct_message("tell", f"send:{native}", time, landed["display_text"], direct,
+                               {"request_id": native, "receipt_rowid": landed["receipt_rowid"], "receipt_id": attempt})
     for row in rows:
         if row["receipt_id"] != attempt or row["receipt_rowid"] > landed["receipt_rowid"]:
             continue
@@ -278,6 +375,16 @@ def retained_tell(conn, native, receipt_source=None):
     return row
 
 
+def resolve_operator_tell(conn, identity, stream):
+    start = activation(conn)
+    verb, _, native = identity.partition(":")
+    if start is not None and verb == "tell" and native:
+        message, _ = tell_status(retained_tell(conn, native), start, direct_since=direct_input_start(conn))
+        if message and message.entry.subject[0] == "direct_message" and stream in (None, message.entry.subject[1]):
+            return message.entry
+    return None
+
+
 def resolve(conn, identity, stream):
     start = activation(conn)
     verb, _, native = identity.partition(":")
@@ -301,7 +408,20 @@ def resolve(conn, identity, stream):
         groups = defaultdict(list)
         for row in tags.receipt_rows(conn, native, stream):
             groups[row["to_stream_id"]].append(row)
-        entries = [message.entry for rows in groups.values() if (message := _send_message(conn, rows, start))]
+        entries = []
+        for target, rows in groups.items():
+            old = conn.execute(f"SELECT pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}",
+                               ("tell", target, identity)).fetchone()
+            pointer = _decode(old[0]) if old else {}
+            digest = pointer.get("send_replay_sha")
+            replay_key = tell_archive.send_key(conn, digest,
+                (target, native, pointer.get("receipt_id"), pointer.get("receipt_rowid"))) if digest else None
+            if digest and replay_key is None:
+                continue
+            if message := _send_message(conn, rows, start, replay=replay_key is not None):
+                if replay_key and message.entry.pointer.get("receipt_rowid") != replay_key.receipt_rowid:
+                    continue
+                entries.append(message.entry)
         if len(entries) > 1:
             raise ValueError("thread_subject_ambiguous")
         return entries[0] if entries else None
@@ -312,10 +432,18 @@ def file_messages(conn, messages, *, snapshot=None):
     filed = []
     for message in messages:
         entry = message.entry
+        if entry.kind == "direct_message":
+            kind, target, identity = entry.subject
+            selected = tags.resolve(conn, kind, identity, target)
+            if selected is None or selected.pointer.get("tell_id") != entry.pointer.get("tell_id"):
+                continue
         existing = conn.execute(f"SELECT pointer_json FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}",
                                 entry.subject).fetchone()
         pointer = _decode(existing["pointer_json"]) if existing else {}
-        if "placement" in pointer:
+        migrating_self = (entry.pointer.get("direct_input") is True and entry.kind == "tell"
+                          and pointer.get("receipt_rowid") == entry.pointer.get("receipt_rowid")
+                          and pointer.get("placement", {}).get("unknown") == "sender_unauthenticated")
+        if "placement" in pointer and not migrating_self:
             receipt_source = entry.pointer.get("receipt_source")
             if (not receipt_source or pointer.get("receipt_source")
                     or pointer.get("tell_rowid") != receipt_source["rowid"]):
@@ -329,7 +457,7 @@ def file_messages(conn, messages, *, snapshot=None):
                                        unknown=message.unknown)
             entry = replace(entry, pointer={**entry.pointer, "placement": placement})
         conn.execute(tags.INSERT_ENTRY + """ ON CONFLICT DO UPDATE SET
-            pointer_json=excluded.pointer_json, detail=excluded.detail,
+            pointer_json=excluded.pointer_json, detail=excluded.detail, author=excluded.author,
             source_missing=0, written_at=excluded.written_at""",
                      entry.values(tags.timestamp()))
         if not tags.live_tags(conn, entry.subject):
@@ -349,7 +477,7 @@ def audit(conn, since, *, on_send=None):
     for row in conn.execute("""SELECT subject_stream,subject_id,pointer_json FROM v2_thread_entries
             WHERE subject_kind='tell' AND happened_at>=?""", (tags.timestamp(after),)):
         pointer = _decode(row["pointer_json"])
-        if not pointer.get("admission_id") and (placement := pointer.get("placement")):
+        if not (pointer.get("admission_id") or pointer.get("direct_input")) and (placement := pointer.get("placement")):
             entries[("tell", row["subject_stream"], row["subject_id"])] = placement
     missing = set()
     for row in conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {TELL_TABLE}
@@ -364,7 +492,8 @@ def audit(conn, since, *, on_send=None):
             AND submission_confirmed=1""", (start.receipt_position, tags.timestamp(after)[:19])).fetchall()
         for row in rows:
             message = send_message(conn, row, start)
-            if message and tags.instant(message.entry.happened_at) >= after:
+            if (message and not message.entry.pointer.get("direct_input")
+                    and tags.instant(message.entry.happened_at) >= after):
                 if on_send is not None:
                     on_send(message)
                 if message.entry.subject not in entries:

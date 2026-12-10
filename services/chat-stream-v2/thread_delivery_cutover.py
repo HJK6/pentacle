@@ -169,6 +169,13 @@ def lane_update(conn, composite, entry, lane, position):
                              event=(entry.kind, entry.detail))
 
 
+def _record_desk_timing(conn, surface, subject, decision, legacy, **facts):
+    # These timing lookups run as standalone writer callbacks. The decision
+    # must be committed before Comms starts the next writer transaction.
+    with conn:
+        record(conn, surface, subject, decision, legacy, **facts)
+
+
 def desk_notice_timing(conn, row, metadata, desk, old):
     """Resolve only timing for an already addressed, source-backed desk notice."""
     if not enabled(conn, tags.SUBSCRIBER_TIMING) or row["recipient_stream_id"] != desk[0]:
@@ -217,7 +224,7 @@ def desk_notice_timing(conn, row, metadata, desk, old):
     rules = subscriptions.rows(conn) + subscriptions.rows(conn, defaults=True)
     applicable = (rule for rule in rules if rule["role"] == "desk")
     decision = next(iter(resolver.resolve(event, applicable, desk=desk, owner=None, led=led, parent=None)), None)
-    record(conn, "desk_timing", source.subject, decision, (desk, old), delivery_id=identity)
+    _record_desk_timing(conn, "desk_timing", source.subject, decision, (desk, old), delivery_id=identity)
     return (decision.timing, source.subject) if decision else None
 
 
@@ -225,8 +232,10 @@ def _desk_ruling_timing(conn, subject, identity, metadata, desk, old):
     ruling = conn.execute(f"""SELECT action,ruling,requester_stream_id,requester_generation
         FROM {tags.RULING_TABLE} WHERE ruling_request_id=?""", (subject[2],)).fetchone()
     if ruling is None or tuple(ruling)[2:] != desk or metadata.get("authority_generation") != desk[1]:
-        record(conn, "desk_timing", ("notice", "", identity), None, (desk, old),
-               delivery_id=identity, reason="ruling_requester_mismatch")
+        _record_desk_timing(
+            conn, "desk_timing", ("notice", "", identity), None, (desk, old),
+            delivery_id=identity, reason="ruling_requester_mismatch",
+        )
         return None
     if not ruling["ruling"]:
         return None
@@ -236,7 +245,7 @@ def _desk_ruling_timing(conn, subject, identity, metadata, desk, old):
     event = resolver.Event(subject, "ruling", f"{ruling['action']}:{ruling['ruling']}", {}, "daemon", 0)
     rules = (rule for rule in subscriptions.rows(conn, defaults=True) if rule["role"] == "desk")
     decision = next(iter(resolver.resolve(event, rules, desk=desk, owner=None, led=False, parent=None)), None)
-    record(conn, "desk_timing", subject, decision, (desk, old), delivery_id=identity)
+    _record_desk_timing(conn, "desk_timing", subject, decision, (desk, old), delivery_id=identity)
     return (decision.timing, subject) if decision else None
 
 
@@ -336,7 +345,7 @@ def inline_desk_timing(conn, source, desk, old):
     event = resolver.Event(subject, "notice", detail, {}, "daemon", 0)
     rules = (row for row in subscriptions.rows(conn, defaults=True) if row["role"] == "desk")
     decision = next(iter(resolver.resolve(event, rules, desk=desk, owner=None, led=False, parent=None)), None)
-    record(conn, "inline_timing", subject, decision, (desk, old))
+    _record_desk_timing(conn, "inline_timing", subject, decision, (desk, old))
     return (decision.timing, subject) if decision else None
 
 

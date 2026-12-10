@@ -7,6 +7,7 @@ from retention import RetentionError
 from store_assistant_binding import front_desk_aliases_conn
 from store_lifecycle_authority import configured
 from store_work_lanes import qualified_lead_lane_conn
+import thread_delivery_events as delivery_events
 import thread_peer_ingress as peer
 from thread_source_events import TELL_TABLE, OUTBOX_TABLE, inline_entry, object_json, outbound_subjects
 import thread_tags as tags
@@ -230,6 +231,7 @@ def _confirmed_tells(conn, since):
 def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
     origins = Counter()
     unattributed = 0
+    direct_since = peer.direct_input_start(conn)
     for row in _confirmed_tells(conn, since):
         payload = object_json(row["reply"])
         delivery, reply = object_json(payload.get("delivery")), object_json(payload.get("reply"))
@@ -240,14 +242,16 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
         if delivery.get("tell_id") != native or reply.get("tell_id") != native:
             unattributed += 1
             continue
-        message, _ = peer.tell_status(row, start) if start is not None else (None, False)
+        message, _ = (peer.tell_status(row, start, direct_since=direct_since)
+                      if start is not None else (None, False))
         proof = message.entry.pointer if message else {}
         generation = proof.get("recipient_generation", delivery.get("proof_generation"))
         if peer.desk_binding_matches(delivery):
             area = "front_desk"
         elif generation and proof.get("recipient_lane_id"):
             area = "bound_lead"
-        elif message and message.unknown is None and peer.direct_tell_recipient(row, payload, delivery, reply):
+        elif message and message.unknown is None and (proof.get("direct_input")
+                or peer.direct_tell_recipient(row, payload, delivery, reply)):
             area = "other"
         else:
             area = "unattributed"
@@ -281,6 +285,12 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
             if gap is None:
                 gap = "tell_recipient_unproved" if area == "unattributed" else "tell_source_unclassified"
             subjects = (message.entry.subject,) if area != "unattributed" and message and not message.unknown else ()
+            if subjects and message.entry.kind == "direct_message":
+                path = "operator_tell"
+                kind, stream, identity = message.entry.subject
+                owner = tags.resolve(conn, kind, identity, stream)
+                if owner is None or owner.pointer.get("tell_id") != native:
+                    subjects, gap = (), "direct_message_identity_collision"
             direct_coverage.measure(recipient, area, path, subjects, gap, occurrence=native,
                                     sender_kind=sender_kind, service_id=service)
         origins[recipient, area, path, sender_kind, service] += 1
@@ -288,6 +298,64 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
                "service_id": service, "total": count}
               for (recipient, area, path, sender_kind, service), count in origins.items()]
     return groups, unattributed
+
+
+def _direct_send_sources(conn, since, coverage):
+    counts, seen = Counter(), set()
+    rows = tags.history_query(conn, f"""SELECT rowid AS receipt_rowid,* FROM {tags.RECEIPT_TABLE}
+        WHERE created_at>=? AND state='landed' AND delivery='landed' AND submission_confirmed=1
+          AND actor_trusted=1 AND (actor_stream_id LIKE 'operator:%' OR actor_stream_id=to_stream_id)
+          AND COALESCE(reason,'') NOT LIKE 'coalesced_replay:%' ORDER BY rowid""", (since[:19],))
+    for row in rows:
+        if (tags.instant(row["created_at"]) < tags.instant(since)
+                or delivery_events.canonical_dispatch_subject(conn, row)):
+            continue
+        target, request = row["to_stream_id"], row["request_id"]
+        identity = target, request
+        if identity in seen:
+            continue
+        seen.add(identity)
+        attempts = tags.receipt_rows(conn, request, target).fetchall()
+        first = next((candidate for candidate in attempts if peer.landed_send(candidate)), None)
+        if first is None or first["receipt_rowid"] != row["receipt_rowid"]:
+            continue
+        binding = peer.direct_send_input(attempts, row)
+        operator = row["actor_stream_id"].startswith("operator:")
+        kind = "operator_send" if operator else "authenticated_self_input"
+        subject = ("direct_message", target, request) if operator else ("tell", target, "send:" + request)
+        proof = object_json(object_json(row["meta_json"]).get("_input_proof"))
+        at = tags.instant(row["created_at"])
+        desk = object_json(proof.get("front_desk_binding"))
+        lead = object_json(proof.get("lane_lead_binding"))
+        generation = proof.get("proof_generation")
+        area = delivery_events._cohort(conn, target, generation, at,
+                                       desk=bool(generation and desk.get("generation") == generation
+                                                 and desk.get("stream_id") == target),
+                                       lead=bool(generation and lead.get("generation") == generation
+                                                 and lead.get("lane_id"))) or "other"
+        named = ("operator" if operator else "self")
+        if binding is None:
+            coverage.measure(target, area, kind, (), "direct_send_authority_unproved",
+                             occurrence=row["receipt_id"], sender_kind=named)
+            continue
+        if not operator:
+            counts["compact_producer_proved" if binding.producer == "compact" else "compact_producer_unproved"] += 1
+        if operator and request.startswith("tell:"):
+            owner = tags.resolve(conn, "direct_message", request, target)
+            if owner and owner.pointer.get("tell_id"):
+                coverage.measure(target, area, kind, (), "direct_message_identity_collision",
+                                 occurrence=row["receipt_id"], sender_kind=named)
+                continue
+        if not operator:
+            stored = conn.execute(f"SELECT author FROM v2_thread_entries WHERE {tags.SUBJECT_MATCH}",
+                                           subject).fetchone()
+            if stored is not None and stored["author"] != binding.actor:
+                coverage.measure(target, area, kind, (), "self_input_source_author_unproved",
+                                 occurrence=row["receipt_id"], sender_kind=named)
+                continue
+        coverage.measure(target, area, kind, (subject,), "direct_send_source_unclassified",
+                         occurrence=row["receipt_id"], sender_kind=named)
+    return dict(counts)
 
 
 def _native_witnesses(conn, since):
@@ -335,6 +403,10 @@ def audit(conn, since):
                            sender_kind="legacy", occurrence=entry.subject)
 
     ingress = peer.audit(conn, since, on_send=measure_send)
+    try:
+        ingress["direct_send_provenance"] = _direct_send_sources(conn, after, inputs)
+    except RetentionError:
+        ingress["direct_send_provenance"] = {"status": "unavailable"}
     native, witnesses = _native_witnesses(conn, after)
     return ingress, {"groups": list(notices.groups.values()), "tell_origins": origins,
                      "tell_receipt_unattributed": unattributed,

@@ -315,7 +315,10 @@ def test_activation_fences_history_and_excludes_non_peer_delivery(tmp_path):
         assert (await h.send(request_id="real", text="GATE After activation"))["submission_confirmed"]
         await filing.tick()
         entries = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
-        assert {row["subject_id"] for row in entries} == {"tell:real", "send:real", "tell:held", "send:held"}
+        assert {row["subject_id"] for row in entries} == {"tell:real", "send:real", "tell:held", "send:held", "send:self"}
+        self_input = next(row for row in entries if row["subject_id"] == "send:self")
+        assert self_input["pointer"]["direct_input"] is True
+        assert "producer" not in self_input["pointer"]
         admissions = [row for row in entries if row["subject_id"].endswith(":held")]
         assert all(row["pointer"]["admission_timing"] == "next_wake" for row in admissions)
         assert h.inputs_at(SEAT_A) == 8

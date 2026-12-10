@@ -4950,6 +4950,8 @@ class Server:
             "request_id": send_request_id,
             "text": CONTEXT_COMPACT_COMMAND if row.get("provider") == "claude" else "/compact",
             "_self_compact_stream_id": caller,
+            "_direct_input_origin": {"producer": "compact", "actor_stream_id": caller,
+                                     "actor_generation": auth.get("session_generation")},
             # Preserve the trusted actor in receipts, without a peer-message
             # sender field that would wrap the slash command in an envelope.
             "_auth_context": auth,
