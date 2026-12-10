@@ -142,12 +142,8 @@ def test_report_projection_failure_rolls_back_only_the_filing(tmp_path, monkeypa
      "assistant_lane_ruling_overdue", "assistant-lane-ruling-overdue:r1"),
     ("assistant_lane_ruling_result", "assistant-lane-ruling:r1:overdue:g1", {"ruling_request_id": "r1"},
      "assistant_lane_ruling_overdue", "assistant-lane-ruling:r1:overdue"),
-    *(("assistant_lane_ruling_result", f"assistant-lane-ruling-{event}:r1:fixture", {},
-       f"assistant_lane_ruling_{event}", f"assistant-lane-ruling-{event}:r1:fixture")
-      for event in ("withdrawn", "unruled", "unproven")),
     ("assistant_lane_ruling_result", "advisor-session-failed:r1:target:g1", {},
      "advisor_session_failed", "advisor-session-failed:r1"),
-    ("assistant_lane_ruling_result", "advisor-answer:r1:fixture", {}, "advisor_answer", "advisor-answer:r1:fixture"),
     ("assistant_lane_ruling_result", "assistant-authority-lost:authority:g1:1", {},
      "assistant_authority_lost", "assistant-authority-lost:authority:g1:1"),
     *(("assistant_lane_ruling_result", f"authority-restore:{event}:episode:1", {},
@@ -184,6 +180,11 @@ def test_report_projection_failure_rolls_back_only_the_filing(tmp_path, monkeypa
     ("operator_close_children", "close-children-fixture", {}, "operator_close_children", "close-children-fixture"),
     ("status_card", "card:fixture", {}, "status_card", "card:fixture"),
     ("status_card_combined", "card-combined:fixture", {}, "status_card_combined", "card-combined:fixture"),
+    # Append cases so pytest's positional IDs for existing metadata stay stable.
+    *(("assistant_lane_ruling_result", f"assistant-lane-ruling-{event}:r1:fixture", {},
+       f"assistant_lane_ruling_{event}", f"assistant-lane-ruling-{event}:r1:fixture")
+      for event in ("withdrawn", "unruled", "unproven")),
+    ("assistant_lane_ruling_result", "advisor-answer:r1:fixture", {}, "advisor_answer", "advisor-answer:r1:fixture"),
 ])
 def test_typed_outbox_source_rebuild(tmp_path, raw_kind, producer_id, metadata, detail, expected_id):
     from thread_source_events import outbound_subjects
