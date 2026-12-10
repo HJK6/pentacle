@@ -255,7 +255,7 @@ def _legacy_lookups(conn, event, composite, owner, desk):
     eligible_copy = bool(old_subscription and qualified and qualified != desk)
     comparison = {
         "lane_store": qualified,
-        "thread_brief": bound if thread_brief._lead(conn, lane) else None,
+        "thread_brief": bound if thread_brief._legacy_lead(conn, lane) else None,
         "subscription": qualified if eligible_copy else None,
     }
     if event.address_rule == "addressed_tell" and event.address:
@@ -314,7 +314,9 @@ def _observe(conn, row, rules, composite, desk):
     decisions = []
     for decision in deliveries:
         subscribed = decision.role == "desk" and not decision.is_default
-        new_floor = decision.role == "lane_owner" and (event.kind, event.detail) == ("failure", "report")
+        new_floor = decision.role == "lane_owner" and (event.kind, event.detail) in {
+            ("failure", "report"), ("lane_update", "lane_blocked"),
+        }
         identity = witness.delivery_id
         path = witness.path
         if subscribed:
@@ -362,7 +364,7 @@ class DeliveryShadow:
         self.available = False
 
     def seed_defaults(self, conn):
-        subscriptions.add_defaults(conn, resolver.defaults())
+        subscriptions.add_defaults(conn, resolver.defaults(), upgrade_desk_immediate=resolver.UPGRADED_DESK_IMMEDIATE)
 
     async def start(self, ledger):
         def initialize(conn):

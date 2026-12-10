@@ -943,7 +943,7 @@ class Ledger:
             if inserted:
                 self._settle_waiters(row)
             if announce:
-                row["_notice_delivery"] = await self._announce_child_report_ready(row)
+                row["_notice_delivery"] = await self._announce_child_report_ready(row, inserted=inserted)
         return row
 
     @staticmethod
@@ -976,7 +976,9 @@ class Ledger:
 
     # -- child_report_ready, both paths (design L13) -----------------------
 
-    async def _announce_child_report_ready(self, row: dict[str, Any]) -> dict[str, Any] | None:
+    async def _announce_child_report_ready(
+        self, row: dict[str, Any], *, inserted: bool = False,
+    ) -> dict[str, Any] | None:
         """Path 1 is the top-level WS frame (v1 `:19252`); path 2 is the pane
         tell routed down handoff lineage (v1 `:19139`). Both are addressed to
         the reporting stream's PARENT, so a report from a parentless stream
@@ -1040,10 +1042,7 @@ class Ledger:
 
         admitted = await self.store.read_feature(lambda conn: report_for_announcement(conn, row))
         if admitted is not None:
-            if admitted["decision"] is None:
-                return _notice_delivery_failure(
-                    to_stream_id=parent, tell_id=notice_id, error_code="report_parent_binding_unavailable")
-            notice_row = {"notice_id": admitted["delivery_id"], "created": bool(row.get("_report_inserted"))}
+            notice_row = {"notice_id": admitted["delivery_id"], "created": inserted}
         else:
             notice_row = await self.outbound.enqueue(
                 kind=NOTICE_KIND_REPORT,
@@ -1064,6 +1063,9 @@ class Ledger:
                 if row.get(field) is not None:
                     frame[field] = row[field]
             await self._broadcast(frame)
+        if admitted is not None and admitted["decision"] is None:
+            return _notice_delivery_failure(
+                to_stream_id=parent, tell_id=notice_id, error_code="report_parent_binding_unavailable")
         if self.outbound.comms is None:
             return _notice_delivery_failure(
                 to_stream_id=parent,

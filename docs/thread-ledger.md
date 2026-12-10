@@ -335,21 +335,40 @@ its backlink to the primary reminder.
 
 ## Resolver cutover
 
-Two settings default to `off`:
+Three independent settings default to `off`:
 
 - `thread.delivery.subscriptions.enabled` uses the managed desk rows and
   tracking defaults. An addressed blocker still reaches its named seat.
-  Its separate desk copy requires proved lane and recipient evidence.
-  Next-wake desk members retain their original delivery identities.
+  Its separately subscribed desk copy requires proved lane and recipient
+  evidence. Next-wake desk members retain their original delivery IDs.
 - `thread.delivery.parent_report.enabled` uses the parent role for the
   existing synchronous child-ready notice. A placed failure also reaches
   the lane owner immediately, with one copy when the two seats coincide.
+- `thread.delivery.subscriber_timing.enabled` lets an authorized subscriber
+  choose timing from rows. A typed notice retains a proved named recipient.
+  A notice addressed to the desk takes its timing from the matching desk
+  row. Direct peer tells preserve their existing desk admission.
 
-The audit's `delivery_cutover` section compares active admissions against
-their retained legacy decisions. A batch carrier proves transport for its
-exact members and does not count as a second decision. Switching off
-returns new admissions to the old path. Before installing an older
-binary, turn both settings off and settle the candidate's queued work.
+For the desk or a lane owner, a next-wake member rides an admitted
+non-digest input to the idle current generation. A working seat’s batch
+waits for the next idle input or the deadline 3,600 seconds after the
+oldest member was held. The audit counts proved deadline carriers and
+genuine-wake attachments separately for each subscriber. Unattempted batches follow the logical lane
+through rebind. Possible input and receipt recovery keep their original
+generation. If next wake is unavailable, new requests go immediately and
+the decision records the requested timing and fallback reason.
+
+Existing desk subscription commands can set a typed notice row to
+`record_only` for an exact lane. The source and decision are retained
+without provider input. Removing the row restores the default for new
+occurrences. The lane owner's structured blocker and failure rows keep
+their immediate floor.
+
+The audit's `delivery_cutover` section compares each active admission
+against its retained legacy decision. A batch carrier proves transport
+for its exact members and does not count as a second member decision.
+Switch-off returns new admissions to the old path. Before reinstalling an
+older binary, turn all switches off and settle the candidate's queued work.
 
 ## Requests
 
@@ -404,8 +423,8 @@ agent-orch thread-ledger rows remove --lane <id> --kind request --detail none
 
 The bound lead may manage its own lane's rows, and the desk and the
 operator may manage any lane's. A row has kind `request`, an exact detail
-and a timing of `immediate`, `record_only` or `dropped`. Next wake is
-refused until lane owners have next-wake delivery. The lane owner's
+and a timing of `immediate`, `record_only` or `dropped`. With subscriber
+timing active, `next_wake` is also available. The lane owner's
 `request:blocked` must stay `immediate`, and default rows cannot be
 removed.
 

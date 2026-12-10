@@ -62,9 +62,9 @@ def register(subparsers, handler):
         scope.add_argument("--lane", help="Select an exact work lane")
         scope.add_argument("--all-led-lanes", action="store_true", default=None,
                            help="Select every lane with a bound lead")
-        command.add_argument("--kind", choices=("spec_completion", "lane_update", "tell", "failure"))
+        command.add_argument("--kind", choices=("spec_completion", "lane_update", "tell", "failure", "notice"))
         command.add_argument("--detail", help="Select an exact entry detail")
-        command.add_argument("--timing", required=name == "set", choices=("immediate", "next_wake"))
+        command.add_argument("--timing", required=name == "set", choices=("immediate", "next_wake", "record_only", "dropped"))
 
     rows = actions.add_parser("rows", help="Manage a lane owner's request rows").add_subparsers(required=True)
     for name, help_text in (("list", "List a lane's rows and the defaults they override"),
@@ -73,10 +73,10 @@ def register(subparsers, handler):
         command = verb(rows, name, help_text, f"rows.{name}")
         command.add_argument("--lane", required=True, help="The exact work lane")
         if name != "list":
-            command.add_argument("--kind", required=True, choices=("request",))
-            command.add_argument("--detail", required=True, choices=("none", "blocked"))
+            command.add_argument("--kind", required=True, choices=("request", "failure", "lane_update"))
+            command.add_argument("--detail", required=True, choices=("none", "blocked", "report", "lane_blocked"))
         if name == "set":
-            command.add_argument("--timing", required=True, choices=("immediate", "record_only", "dropped"))
+            command.add_argument("--timing", required=True, choices=("immediate", "next_wake", "record_only", "dropped"))
 
     request = verb(subparsers, "request", "File a need or a block with no recipient; the daemon routes it")
     request.add_argument("words", help="What you need, in plain words")

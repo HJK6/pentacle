@@ -147,6 +147,17 @@ class WatchWake:
             metadata = row.get("metadata")
             if isinstance(metadata, str):
                 metadata = json.loads(metadata)
+            if (metadata or {}).get('front_desk_digest') and metadata.get('subscriber_lane'):
+                # Claim resolved the logical lane. Under the existing delivery
+                # lock, keep the deadline carrier on that exact generation.
+                if await self.store.get_tell_delivery(row['tell_id']):
+                    return None
+                host, _, name = row['recipient_stream_id'].partition(':')
+                target = await self.store.fetch_session(host, name)
+                if (not target or target.get('status') != 'open'
+                        or target.get('session_generation') != metadata.get('root_generation')):
+                    return NoticeDecision.defer("subscriber_generation_changed")
+                return None
             if (metadata or {}).get('front_desk_digest'):
                 env = None
             else:

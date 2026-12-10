@@ -319,7 +319,12 @@ def _insert_outbound_notice_conn(
 # Retry interval for a logical FD notice while no front desk is eligible.
 FRONT_DESK_NOTICE_DEFER_S = 30.0
 
-def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -> str | None:
+def _retarget_front_desk_notice_conn(
+    conn: sqlite3.Connection,
+    notice_id: str,
+    *,
+    subscriber_role_binding: Callable | None = None,
+) -> str | None:
     """Resolve a claimed FD-purpose notice's logical recipient to the current FD.
 
     Only a notice addressed to a proved primary-bound seat qualifies: a
@@ -340,11 +345,34 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
         return None
     row = dict(row)
     metadata = json.loads(row.get("metadata") or "{}")
+    if not isinstance(metadata, dict):
+        return None
     from work_item_tracking import resolved_notice
     tracking = row["kind"] == "work_item_tracking" or resolved_notice(row, metadata)
     completion = (row["kind"] == "spec_completion_subscription"
                   or row["kind"] == "thread_delivery" and metadata.get("managed_desk_copy") is True)
+    report_id = metadata.get("report_id")
+    report = row["kind"] == "report" or (
+        row["kind"] == "thread_delivery" and isinstance(report_id, str) and bool(report_id)
+        and metadata.get("thread_subject") == ["report", row["source_stream_id"], report_id]
+        and row["dedupe_key"] == f"report:{report_id}" and row["notice_id"] == row["tell_id"]
+    )
     principal = None
+    subscriber_lane = metadata.get("subscriber_lane") if row["kind"] == "lane_digest" else None
+    if subscriber_lane and metadata.get("front_desk_digest"):
+        if not callable(subscriber_role_binding):
+            return None
+        if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
+            return None
+        target = subscriber_role_binding(conn, subscriber_lane)
+        if not target:
+            return "defer"
+        if (row["recipient_stream_id"], metadata.get("root_generation")) == target:
+            return None
+        metadata["root_generation"] = target[1]
+        conn.execute("UPDATE v2_outbound_notices SET recipient_stream_id=?,metadata=? WHERE notice_id=?",
+                     (target[0], json.dumps(metadata, sort_keys=True), notice_id))
+        return "retargeted"
     if completion and not front_desk:
         # A retained pre-input receipt still belongs to the original seat.
         attempted = conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone()
@@ -370,7 +398,7 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
             principal = {"stream_id": recipient[0], "session_generation": recipient[1]}
     elif not front_desk:
         return None
-    if not (tracking or completion or row["kind"] in {"report", "assistant_lane_ruling_result", "operator_close_children"}
+    if not (tracking or completion or report or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
     if not tracking and ((not completion and row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk))
@@ -3021,7 +3049,9 @@ class _RoutingStoreMixin:
             if cur.rowcount != 1:
                 conn.commit()
                 return None
-            if _retarget_front_desk_notice_conn(conn, notice_id) == "defer":
+            if _retarget_front_desk_notice_conn(
+                conn, notice_id, subscriber_role_binding=self.subscriber_role_binding,
+            ) == "defer":
                 # Nothing is sent; the attempt is returned until a front desk
                 # is eligible again.
                 conn.execute(

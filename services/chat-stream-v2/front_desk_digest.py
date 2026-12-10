@@ -6,6 +6,7 @@ Ready batches can accompany an immediate input or become due notices.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -58,6 +59,12 @@ def legacy_sanitize_source(msg, body):
     return raw if raw != body and sanitize_injectable(raw) == body else None
 
 
+@dataclass(frozen=True)
+class ResolvedTiming:
+    timing: str
+    subject: tuple
+
+
 class FrontDeskDigest:
     def __init__(self, store, config, sessions=lambda: None):
         self.store = store
@@ -70,6 +77,7 @@ class FrontDeskDigest:
         self.offer_revision = 0
         self.last_binding = None
         self.observed = None
+        self.thread_ledger = None
         self.served_revision = None
         # (target, sender stream, sender generation) -> (lane, monotonic expiry).
         self.lead_tells = {}
@@ -161,7 +169,21 @@ class FrontDeskDigest:
     async def ingress(self, *, target_stream_id, body, msg, verb):
         if not self.matches(target_stream_id):
             return None
-        if not self.enabled():
+        resolved = msg.get("_thread_desk_timing")
+        if (resolved is None and self.thread_ledger is not None and self.thread_ledger.subscriber_timing
+                and verb == "tell" and not msg.get("_outbound_notice_kind")):
+            from thread_delivery_cutover import inline_desk_timing, inline_notice_source
+
+            source = inline_notice_source(msg)
+            desk = self.binding()
+            if source and desk and desk[0] == target_stream_id:
+                old = self._legacy_disposition(target_stream_id, body, msg, verb)
+                old_timing = {"bypass": "immediate", "hold": "next_wake", "drop": "dropped"}[old]
+                selected = await self.thread_ledger.write(lambda conn: inline_desk_timing(conn, source, desk, old_timing))
+                if selected:
+                    resolved = msg["_thread_desk_timing"] = ResolvedTiming(*selected)
+        if not self.enabled() and not (isinstance(resolved, ResolvedTiming)
+                                       and resolved.timing in {"record_only", "dropped"}):
             return None
         # Only marked sends come from Comms.send_assistant_backend. Composite
         # peer tells also carry this marker, but are not operator dispatches.
@@ -183,7 +205,11 @@ class FrontDeskDigest:
                 return held
         if verb == 'tell':
             await self._note_lead_tell(target_stream_id, msg)
-        decision = self._disposition(target_stream_id, body, msg, verb)
+        if isinstance(resolved, ResolvedTiming):
+            decision = {"immediate": "bypass", "next_wake": "hold", "dropped": "drop",
+                        "record_only": "record_only"}[resolved.timing]
+        else:
+            decision = self._disposition(target_stream_id, body, msg, verb)
         if decision == 'bypass':
             return None
         identity = str(msg.get('tell_id') or msg.get('request_id') or hashlib.sha256(body.encode()).hexdigest())
@@ -193,6 +219,8 @@ class FrontDeskDigest:
             metadata = {'root_generation': self.binding()[1]}
             if notice_id := msg.get('_outbound_notice_id'):
                 metadata['logical_delivery_id'] = notice_id
+            if isinstance(resolved, ResolvedTiming):
+                metadata['thread_subject'] = list(resolved.subject)
             try:
                 await self.store.enqueue_outbound_notice(notice_id=nid, tell_id=nid,
                     kind=HELD_KIND, dedupe_key=dedupe, recipient_stream_id=target_stream_id,
@@ -246,6 +274,9 @@ class FrontDeskDigest:
         return bool(entry and entry[1] > time.monotonic())
 
     def _disposition(self, target_stream_id, body, msg, verb):
+        return self._legacy_disposition(target_stream_id, body, msg, verb)
+
+    def _legacy_disposition(self, target_stream_id, body, msg, verb):
         kind = msg.get('_outbound_notice_kind')
         # The authenticated service dispatcher retains its sanitized original
         # before stamping. Queue replay carries explicit durable provenance;
@@ -285,7 +316,10 @@ class FrontDeskDigest:
 
     def take_context(self, target, generation, trigger, classification_body, msg, verb, delivery):
         """Take ready batches without I/O. The receipt owns them after possible input."""
-        if (self.mode == 'off' or not self.enabled() or self.binding() != (target, generation)
+        desk = self.binding() == (target, generation)
+        lead_offer = any((offer['target'], offer['generation']) == (target, generation)
+                         for offer in self.offers.values())
+        if (self.mode == 'off' or not self.enabled() or not (desk or lead_offer)
                 or msg.get('_front_desk_digest_token') is DIGEST_TOKEN
                 or msg.get('_outbound_notice_kind') == 'lane_digest'
                 or msg.get('_self_compact_stream_id') == target):
@@ -297,7 +331,11 @@ class FrontDeskDigest:
                 or msg.get('_assistant_operator_authenticated') is True
                 or msg.get('_outbound_notice_id') or msg.get('_front_desk_wake_token') is WAKE_TOKEN):
             return None
-        if not dispatch and self._disposition(target, classification_body, msg, verb) != 'bypass':
+        timing = msg.get("_thread_desk_timing")
+        if isinstance(timing, ResolvedTiming):
+            if timing.timing != "immediate":
+                return None
+        elif desk and not dispatch and self._disposition(target, classification_body, msg, verb) != 'bypass':
             return None
         if self.mode == 'observe':
             if self.observed and self.observed[0] == (target, generation):
@@ -309,7 +347,12 @@ class FrontDeskDigest:
         now = time.time()
         extra = ''
         ids = []
+        desk_offer = desk and any((offer['target'], offer['generation']) == (target, generation)
+                                  and not offer['metadata'].get('subscriber_lane') and offer['deadline'] > now
+                                  for offer in self.offers.values())
         for nid, offer in self.offers.items():
+            if desk_offer and offer['metadata'].get('subscriber_lane'):
+                continue
             if (offer['generation'] != generation or offer['target'] != target
                     or offer['deadline'] <= now):
                 continue
@@ -330,7 +373,10 @@ class FrontDeskDigest:
         for nid in ids:
             self.inflight[nid] = self.offers.pop(nid)
         self.offer_revision += 1
-        return wire, {'batch_ids': ids, 'trigger_id': (delivery or {}).get('id'),
+        trigger_id = (delivery or {}).get('id')
+        if not desk:
+            trigger_id = msg.get('_outbound_notice_id') or msg.get('tell_id') or msg.get('request_id')
+        return wire, {'batch_ids': ids, 'trigger_id': trigger_id,
                       'trigger_bytes': len(trigger_bytes),
                       'trigger_sha256': hashlib.sha256(trigger_bytes).hexdigest()}
 
@@ -415,18 +461,23 @@ class FrontDeskDigest:
         return f'\n\n[held front-desk context: {len(body.encode())} bytes]\n{body}'
 
     @staticmethod
-    def _held(conn, target):
-        """Typed and plain held rows for the binding, oldest first."""
-        import store_lifecycle_authority
-        from store_assistant_binding import front_desk_aliases_conn
-        # Held rows were never attempted, so rows held for a proved former
-        # FD seat fold for the current binding with their original deadline.
-        recipients = sorted({target} | front_desk_aliases_conn(conn, store_lifecycle_authority.configured(conn)))
-        marks = ','.join('?' * len(recipients))
+    def _held(conn, target, lane=None):
+        """Read members for one logical subscriber without touching other batches."""
+        if lane is None:
+            import store_lifecycle_authority
+            from store_assistant_binding import front_desk_aliases_conn
+
+            recipients = sorted({target} | front_desk_aliases_conn(conn, store_lifecycle_authority.configured(conn)))
+            marks = ','.join('?' * len(recipients))
+            query = (f"kind=? AND recipient_stream_id IN ({marks}) "
+                     "AND json_extract(metadata,'$.subscriber_lane') IS NULL")
+            args = (HELD_KIND, *recipients)
+        else:
+            query = "kind='thread_delivery' AND json_extract(metadata,'$.subscriber_lane')=?"
+            args = (lane,)
         pending = [dict(row) for row in conn.execute(
-            f"SELECT * FROM v2_outbound_notices WHERE kind=? AND recipient_stream_id IN ({marks}) "
-            "AND delivered_at IS NULL AND terminal_at IS NULL ORDER BY created_at,notice_id",
-            (HELD_KIND, *recipients))]
+            f"SELECT * FROM v2_outbound_notices WHERE {query} AND delivered_at IS NULL AND terminal_at IS NULL "
+            "ORDER BY created_at,notice_id", args)]
         typed, plain = [], []
         for row in pending:
             metadata = json.loads(row['metadata'])
@@ -535,12 +586,12 @@ class FrontDeskDigest:
             [(stamp, nid, int(delivered), stamp, member) for member in ids],
         )
 
-    def _tick_plan(self, conn, binding, now, deadline_s, inflight):
-        typed, pending = self._held(conn, binding[0])
+    def _tick_plan(self, conn, binding, now, deadline_s, inflight, lane=None):
+        typed, pending = self._held(conn, binding[0], lane) if lane else self._held(conn, binding[0])
         reserved = list(conn.execute(
             "SELECT * FROM v2_outbound_notices WHERE delivered_at IS NULL AND terminal_at IS NULL "
             "AND kind='lane_digest' AND json_extract(metadata,'$.front_desk_reserved')=1 "
-            "ORDER BY created_at,notice_id"
+            "AND json_extract(metadata,'$.subscriber_lane') IS ? ORDER BY created_at,notice_id", (lane,)
         ))
         attempts = self._attempts(conn, min(datetime.fromisoformat(r['created_at']).timestamp()
                                            for r in reserved) - 1) if reserved else {}
@@ -567,7 +618,7 @@ class FrontDeskDigest:
         return {'body': body, 'deadline': metadata['deadline'], 'target': binding[0],
                 'generation': binding[1], 'metadata': metadata}
 
-    def _reserve(self, conn, rows, binding, deadline, *, due, reservations):
+    def _reserve(self, conn, rows, binding, deadline, *, due, reservations, lane=None):
         # Preserve the oldest unattempted identity when adding new members.
         # A previously fenced draft can become unattempted again after a
         # definite no-input outcome. Merge those drafts before any delivery.
@@ -591,6 +642,8 @@ class FrontDeskDigest:
                     'oldest_created_at': rows[0]['created_at'], 'front_desk_reserved': not due,
                     'event_kind': 'delivery', 'event_detail': 'next_wake',
                     'logical_recipient': self.config().stream_id}
+        if lane is not None:
+            metadata['subscriber_lane'] = lane
         if due:
             metadata['delivery_path'] = 'deadline'
         if tail:
@@ -662,84 +715,115 @@ class FrontDeskDigest:
                 log.info('subsystem=front_desk_digest action=mode mode=%s effective=%s master=%s '
                          'owner=%s binding=%s pid=%s revision=%s', self.mode, effective, self.enabled(),
                          self.config().stream_id, binding, os.getpid(), self.served_revision)
-            if not binding:
-                self.offers.clear()
-                return
             now = time.time() if now is None else now
-            deadline_s = self.deadline_s()
-            # Expired or replaced offers stop being available before the I/O.
+            try:
+                subscribers = await self.store.read_feature(self._subscriber_bindings)
+            except Exception:
+                subscribers = await self.store.submit(self._subscriber_bindings)
+            plans = ([(None, binding)] if binding else []) + subscribers
+            current = dict(plans)
             self.offers = {nid: offer for nid, offer in self.offers.items()
                            if effective == 'on' and offer['deadline'] > now
-                           and (offer['target'], offer['generation']) == binding}
-            revision = self.offer_revision
-            inflight = frozenset(self.inflight)
-            try:
-                typed, pending, ready, reservations, proved = await self.store.read_feature(
-                    lambda conn: self._tick_plan(conn, binding, now, deadline_s, inflight))
-                if effective == 'observe':
-                    self.observed = ((binding, [row['notice_id'] for row in pending], self._deadline(pending, deadline_s))
-                                     if pending else None)
-                changed, _, _ = self._draft_changes(pending, reservations, binding, now, deadline_s)
-                if not (proved or changed or self._due(typed, now, deadline_s)):
-                    if self.offer_revision == revision:
-                        self.offers = ready
-                    return
-            except Exception:
-                pass
+                           and current.get(offer['metadata'].get('subscriber_lane'))
+                           == (offer['target'], offer['generation'])}
 
-            # Withdraw offers before the writer may amend a draft. A take
-            # that already happened is in-flight or has a durable receipt.
-            self.offers.clear()
-            revision = self.offer_revision
-            inflight = frozenset(self.inflight)
+            # Attribute the plan's reader and writer to this digest tick.
+            async def read_tick_plan(lane, target, deadline_s, inflight):
+                return await self.store.read_feature(
+                    lambda conn: self._tick_plan(conn, target, now, deadline_s, inflight, lane))
 
-            def op(conn):
-                with conn:
-                    current = self.binding()
-                    if current != binding:
-                        return {}, []
-                    typed, pending, ready, reservations, proved = self._tick_plan(
-                        conn, current, now, deadline_s, inflight)
-                    self._fold_errors(conn, typed, *current, now, deadline_s)
-                    records = []
-                    for row, metadata, proof, attempt in proved:
-                        self._settle_reservation(conn, row, metadata, proof, attempt)
-                        target = attempt['to_stream_id']
-                        records.append((row['notice_id'], target, metadata, 'settled', {
-                            'delivery_path': 'genuine_wake', 'receipt_id': metadata['trigger_receipt_id'],
-                            'receipt_kind': metadata['trigger_receipt_kind'],
-                            'trigger_id': metadata['trigger_id'], 'proof_event_id': proof,
-                            'late_proof': current != (target, attempt['proof_generation']) or now >= metadata['deadline'],
+            for lane, target in plans:
+                prepared = await self._prepare_subscriber(lane, target, now, effective, read_tick_plan)
+                if prepared is None:
+                    continue
+                revision, write = prepared
+                offers, records = await self.store.submit(lambda conn: write(conn))
+                for nid, receiver, metadata, disposition, data in records:
+                    self._record_batch(nid, receiver, metadata, disposition, **data)
+                if self.offer_revision == revision:
+                    self._replace_offers(lane, offers)
+
+    @staticmethod
+    def _subscriber_bindings(conn):
+        from thread_delivery_cutover import role_binding
+
+        rows = conn.execute("""SELECT DISTINCT json_extract(metadata,'$.subscriber_lane')
+            FROM v2_outbound_notices
+            WHERE terminal_at IS NULL AND delivered_at IS NULL AND kind IN ('thread_delivery','lane_digest')
+              AND json_extract(metadata,'$.subscriber_lane') IS NOT NULL""")
+        return [(lane, binding) for (lane,) in rows if (binding := role_binding(conn, lane)) is not None]
+
+    def _replace_offers(self, lane, replacement):
+        self.offers = {nid: offer for nid, offer in self.offers.items()
+                       if offer['metadata'].get('subscriber_lane') != lane}
+        self.offers.update(replacement)
+
+    async def _prepare_subscriber(self, lane, binding, now, effective, read_tick_plan):
+        from thread_delivery_cutover import role_binding
+
+        deadline_s = 3600.0 if lane is not None else self.deadline_s()
+        revision = self.offer_revision
+        inflight = frozenset(self.inflight)
+        try:
+            typed, pending, ready, reservations, proved = await read_tick_plan(lane, binding, deadline_s, inflight)
+            if effective == 'observe' and lane is None:
+                self.observed = ((binding, [row['notice_id'] for row in pending], self._deadline(pending, deadline_s))
+                                 if pending else None)
+            changed, _, _ = self._draft_changes(pending, reservations, binding, now, deadline_s)
+            if not (proved or changed or self._due(typed, now, deadline_s)):
+                if self.offer_revision == revision:
+                    self._replace_offers(lane, ready)
+                return
+        except Exception:
+            pass
+
+        self._replace_offers(lane, {})
+        revision = self.offer_revision
+        inflight = frozenset(self.inflight)
+
+        def op(conn):
+            with conn:
+                current = role_binding(conn, lane) if lane else self.binding()
+                if current != binding:
+                    return {}, []
+                typed, pending, ready, reservations, proved = self._tick_plan(
+                    conn, current, now, deadline_s, inflight, lane)
+                self._fold_errors(conn, typed, *current, now, deadline_s)
+                records = []
+                for row, metadata, proof, attempt in proved:
+                    self._settle_reservation(conn, row, metadata, proof, attempt)
+                    target = attempt['to_stream_id']
+                    records.append((row['notice_id'], target, metadata, 'settled', {
+                        'delivery_path': 'genuine_wake', 'receipt_id': metadata['trigger_receipt_id'],
+                        'receipt_kind': metadata['trigger_receipt_kind'],
+                        'trigger_id': metadata['trigger_id'], 'proof_event_id': proof,
+                        'late_proof': current != (target, attempt['proof_generation']) or now >= metadata['deadline'],
+                    }))
+                changed, deadline, due = self._draft_changes(pending, reservations, current, now, deadline_s)
+                if changed:
+                    rows = list(pending)
+                    if reservations:
+                        ids = [row['notice_id'] for row, _ in reservations]
+                        marks = ','.join('?' * len(ids))
+                        rows.extend(dict(row) for row in conn.execute(
+                            "SELECT * FROM v2_outbound_notices WHERE kind IN (?, 'thread_delivery') AND terminal_at IS NULL "
+                            f"AND json_extract(metadata,'$.reserved_into_notice_id') IN ({marks})",
+                            (HELD_KIND, *ids)))
+                        rows.sort(key=lambda row: (row['created_at'], row['notice_id']))
+                        reservations.sort(key=lambda pair: (pair[1]['deadline'], pair[0]['notice_id']))
+                    nid, offer = self._reserve(conn, rows, current, deadline, due=due, reservations=reservations, lane=lane)
+                    records.append((nid, current[0], offer['metadata'], 'deadline_ready' if due else 'reserved', {
+                        'custody': 'outbox' if due else 'held_members', 'delivery_path': 'deadline' if due else None,
+                    }))
+                    for retired, metadata in reservations[1:]:
+                        records.append((retired['notice_id'], retired['recipient_stream_id'], metadata, 'folded', {
+                            'folded_into_id': nid,
                         }))
-                    changed, deadline, due = self._draft_changes(pending, reservations, current, now, deadline_s)
-                    if changed:
-                        rows = list(pending)
-                        if reservations:
-                            ids = [row['notice_id'] for row, _ in reservations]
-                            marks = ','.join('?' * len(ids))
-                            rows.extend(dict(row) for row in conn.execute(
-                                "SELECT * FROM v2_outbound_notices WHERE kind=? AND terminal_at IS NULL "
-                                f"AND json_extract(metadata,'$.reserved_into_notice_id') IN ({marks})",
-                                (HELD_KIND, *ids)))
-                            rows.sort(key=lambda row: (row['created_at'], row['notice_id']))
-                            reservations.sort(key=lambda pair: (pair[1]['deadline'], pair[0]['notice_id']))
-                        nid, offer = self._reserve(conn, rows, current, deadline, due=due, reservations=reservations)
-                        records.append((nid, current[0], offer['metadata'], 'deadline_ready' if due else 'reserved', {
-                            'custody': 'outbox' if due else 'held_members', 'delivery_path': 'deadline' if due else None,
-                        }))
-                        for retired, metadata in reservations[1:]:
-                            records.append((retired['notice_id'], retired['recipient_stream_id'], metadata, 'folded', {
-                                'folded_into_id': nid,
-                            }))
-                        ready.clear()
-                        if not due and effective == 'on':
-                            ready[nid] = offer
-                    return ready, records
-            offers, records = await self.store.submit(op)
-            for nid, target, metadata, disposition, data in records:
-                self._record_batch(nid, target, metadata, disposition, **data)
-            if self.offer_revision == revision:
-                self.offers = offers
+                    ready.clear()
+                    if not due and effective == 'on':
+                        ready[nid] = offer
+                return ready, records
+        return revision, op
 
     def _fold_errors(self, conn, rows, target, generation, now, deadline_s):
         """Bound typed members separately; commit digest and member links together."""
