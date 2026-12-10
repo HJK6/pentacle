@@ -587,6 +587,7 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
                              (identity, stream, json.dumps({"lane_update": update}), timestamp()))
                 insert_lane_event(conn, identity, lane=LANE, operation="update",
                                   update_kind=detail, publication=41, happened=timestamp())
+                conn.execute("UPDATE v2_work_lane_events SET stream_id=? WHERE event_id=?", (stream, identity))
                 return "publication", stream, identity
 
         if kind == "tell":
@@ -603,6 +604,7 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
             notice, = conn.execute("""SELECT * FROM v2_outbound_notices
                 WHERE recipient_stream_id=? AND kind IN ('spec_completion_subscription','front_desk_held')""",
                 (SEAT_A,)).fetchall()
+            assert outbound_subjects(conn, notice) == (subject,)
             notice_id = notice["notice_id"]
             row = conn.execute("""SELECT pointer_json FROM v2_thread_entries
                 WHERE subject_kind='delivery' AND subject_stream='' AND subject_id=?""", (notice_id,)).fetchone()

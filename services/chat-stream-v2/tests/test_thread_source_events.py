@@ -12,6 +12,7 @@ from outbound_notices import OutboundNoticeQueue
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_thread_brief import GOAL, LANE, MEMBER, OPERATOR
 from test_thread_peer_ingress import _bind_lane_lead, setup_filing
+from thread_source_events import NOTICE_KINDS, outbound_subjects
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -141,8 +142,12 @@ def test_report_projection_failure_rolls_back_only_the_filing(tmp_path, monkeypa
      "assistant_lane_ruling_overdue", "assistant-lane-ruling-overdue:r1"),
     ("assistant_lane_ruling_result", "assistant-lane-ruling:r1:overdue:g1", {"ruling_request_id": "r1"},
      "assistant_lane_ruling_overdue", "assistant-lane-ruling:r1:overdue"),
+    *(("assistant_lane_ruling_result", f"assistant-lane-ruling-{event}:r1:fixture", {},
+       f"assistant_lane_ruling_{event}", f"assistant-lane-ruling-{event}:r1:fixture")
+      for event in ("withdrawn", "unruled", "unproven")),
     ("assistant_lane_ruling_result", "advisor-session-failed:r1:target:g1", {},
      "advisor_session_failed", "advisor-session-failed:r1"),
+    ("assistant_lane_ruling_result", "advisor-answer:r1:fixture", {}, "advisor_answer", "advisor-answer:r1:fixture"),
     ("assistant_lane_ruling_result", "assistant-authority-lost:authority:g1:1", {},
      "assistant_authority_lost", "assistant-authority-lost:authority:g1:1"),
     *(("assistant_lane_ruling_result", f"authority-restore:{event}:episode:1", {},
@@ -214,8 +219,7 @@ def test_typed_outbox_source_rebuild(tmp_path, raw_kind, producer_id, metadata, 
 def test_outbox_wrappers_reuse_their_canonical_sources(tmp_path):
     import time
 
-    from test_thread_filing import ruling_audit, seed_ruling
-    from thread_source_events import outbound_subjects
+    from test_thread_filing import insert_lane_event, ruling_audit, seed_ruling
 
     async def body(h):
         ledger, filing = await setup_filing(h)
@@ -230,11 +234,13 @@ def test_outbox_wrappers_reuse_their_canonical_sources(tmp_path):
                 audit_id = ruling_audit(conn, "ruling-fixture", verdict="approve")
                 conn.execute("UPDATE v2_assistant_lane_ruling_audit SET created_at=? WHERE id=?",
                              (time.time(), audit_id))
+                insert_lane_event(conn, "complete")
 
         await h.store.submit(verdict)
         queue = OutboundNoticeQueue(h.store, h.comms)
         cases = {
             "report": ({"report_id": "wrapped"}, (("report", SENDER, "wrapped"),)),
+            "assistant_composite_authority": ({"completion_report_id": "wrapped"}, (("report", SENDER, "wrapped"),)),
             "notification_answer": ({"question_id": "q1"}, (("answer", "", "q1"),)),
             "spec_completion_subscription": ({"lane_event_id": "complete"}, (("spec_completion", "", "complete"),)),
             "front_desk_held": ({"thread_subject": ["tell", SEAT_B, "tell:blocker"]}, (("tell", SEAT_B, "tell:blocker"),)),
@@ -259,6 +265,65 @@ def test_outbox_wrappers_reuse_their_canonical_sources(tmp_path):
 
     _run(tmp_path, body, front_desk=True)
 
+
+
+@pytest.mark.parametrize("subject", [
+    ("answer", "", "question-id"),
+    ("delivery", "", "logical-delivery-id"),
+    ("direct_message", SEAT_B, "send-request-id"),
+    ("direct_reply", SEAT_B, "42"),
+    ("heartbeat_failure", SEAT_B, "failure-id"),
+    ("heartbeat_run", SEAT_B, "timer-run-id"),
+    ("notice", "", "notice-occurrence-id"),
+    ("operator_message", "assistant:fixture", "input-id"),
+    ("publication", "assistant:fixture", "publication-key"),
+    ("question", "", "question-id"),
+    ("report", SEAT_B, "report-id"),
+    ("request", SEAT_B, "assistant-request-id"),
+    ("ruling", "", "ruling-request-id"),
+    ("spec_change", "", "spec_example__one@" + "a" * 40),
+    ("spec_completion", "", "lane-completion-event-id"),
+    ("tell", SEAT_B, "tell:tell-id"),
+])
+def test_outbox_explicit_source_triple(subject):
+    row = {"kind": "thread_delivery", "metadata": {"thread_subject": list(subject)}}
+    assert outbound_subjects(None, row) == (subject,)
+
+
+@pytest.mark.parametrize("kind", sorted(NOTICE_KINDS - {"assistant_lane_ruling_request"}))
+def test_outbox_notice_uses_producer_occurrence_key(kind):
+    row = {"kind": kind, "metadata": {}, "dedupe_key": "producer-occurrence", "notice_id": "physical-copy"}
+    assert outbound_subjects(None, row) == (("notice", "", "producer-occurrence"),)
+
+
+@pytest.mark.parametrize("case", ["no-event", "no-publication", "two-publications", "wrong-lane", "not-complete"])
+def test_outbox_lane_source_requires_exact_unique_publication_or_completion(tmp_path, case):
+    import json
+
+    from test_thread_filing import insert_lane_event
+
+    async def body(h):
+        def resolve(conn):
+            with conn:
+                if case == "not-complete":
+                    insert_lane_event(conn, "legacy", lane=LANE, status="in_progress")
+                elif case != "no-event":
+                    insert_lane_event(conn, "legacy", lane=LANE, operation="update",
+                                      update_kind="milestone", publication=41)
+                for number in range({"two-publications": 2, "wrong-lane": 1}.get(case, 0)):
+                    lane = "unrelated-lane" if case == "wrong-lane" else LANE
+                    payload = {"lane_update": {"lane_id": lane, "source": {"id": "legacy"},
+                                               "summary": "Fixture", "kind": "milestone"}}
+                    conn.execute("""INSERT INTO v2_assistant_composite_publications
+                        (publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,
+                         publish_kind,event_id,created_at) VALUES (?,'fixture:assistant','fixture',?,'',
+                         'lane_update',41,'2026-01-02T00:00:00Z')""", (f"publication-{number}", json.dumps(payload)))
+                row = {"kind": "front_desk_held", "metadata": {"lane_event_id": "legacy"}}
+                return outbound_subjects(conn, row)
+
+        assert await h.store.submit(resolve) == ()
+
+    _run(tmp_path, body, front_desk=True)
 
 
 def test_error_alert_rebind_preserves_occurrence_not_recipient_key(tmp_path):
