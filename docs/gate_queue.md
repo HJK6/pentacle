@@ -129,8 +129,26 @@ without `--host` protects only the daemon host's runner.
 
 The command receives `PENTACLE_GATE_WINDOW` and `PENTACLE_GATE_HOST`.
 `gate_peer.py` refuses a different `--peer`. It uses the hold ID as the remote
-run ID, as the owner of `/tmp/pentacle-peer-gate.lock` and as the remote
-`PENTACLE_GATE_WINDOW`, which `run_gate.py` records in its evidence.
+run ID and as the owner of `/tmp/pentacle-peer-gate.lock`. The unit, contract
+and merge tiers run the `pentacle` gate_env profile on the peer with the hold ID
+as the attempt series. They pass the hold ID to the subject as
+`PENTACLE_GATE_WINDOW` through the targets' declared `--pass-env`, so the whole
+subject tree carries it. The file tier runs its selected test with the same
+window.
+
+**Retained originals.** Each peer run keeps its originals unredacted in
+`~/.local/state/pentacle-peer-gate/<run ID>/` on the peer, mode 0700, outside
+any checkout. This covers the gate_env attempt and its terminal record, the tier
+outputs and `runner.log`. Before anything is copied, redacted or deleted, the
+peer writes `manifest.json` there, with the SHA-256 and size of every original,
+plus the commit, target, attempt ID, outcome and exit code. A cancelled run
+still writes its terminal and manifest, because the wrapper outlives the
+cleanup's SIGTERM while gate_env stops. The launcher receives redacted copies
+and a byte-exact manifest, and prints the manifest's SHA-256.
+`gate_peer.py --peer <peer> --inspect <run ID>` rechecks a retained run against
+its manifest, read-only. `--forget <run ID>` removes it and is refused while the
+run still owns the lock or any process carries its ID. Both name the run to the
+peer only by digest. The next run prunes roots older than seven days.
 
 **Admission.** A poll or release is authenticated before anything is read from
 the peer. Each poll or status for a peer request reads one fresh observation over the daemon's SSH route to that peer. The route uses a
