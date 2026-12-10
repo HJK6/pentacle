@@ -511,6 +511,83 @@ def test_desk_can_record_typed_notice_then_restore_its_default(tmp_path, monkeyp
     _run(tmp_path, journey, front_desk=True, digest=True)
 
 
+@pytest.mark.parametrize("switched", [False, True], ids=["legacy", "switched"])
+@pytest.mark.parametrize("producer", ["gate_queue", "guidelines"])
+def test_desk_timing_commits_before_native_input(tmp_path, monkeypatch, switched, producer):
+    from assistant_guidelines import AssistantGuidelines, DELIVERY_TOKEN
+    from capacity_retry import CapacityRetry
+    from front_desk_digest import WAKE_TOKEN
+    from outbound_notices import OutboundNoticeQueue
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+
+    async def journey(h):
+        ledger, _ = await setup_filing(h)
+        digest = h.composite.front_desk_digest
+        digest.thread_ledger = ledger
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        queue.front_desk_digest = digest
+        queue.thread_ledger = ledger
+        CapacityRetry(h.store, h.sessions, h.comms, h.comms.hosts)
+        h.comms.guidelines = AssistantGuidelines(h.store, h.composite, None, h.comms)
+        paste = h.tmux.paste
+
+        async def native_input(name, text):
+            assert not await h.store.submit(lambda conn: conn.in_transaction)
+            await paste(name, text)
+            await h.store.append_session_event(SEAT_A, {
+                "stream_id": SEAT_A, "session_id": h.gen[SEAT_A], "provider": "claude",
+                "kind": "USER", "text": text,
+            }, identity="desk-timing-fixture-input", limit=500)
+
+        monkeypatch.setattr(h.tmux, "paste", native_input)
+        if switched:
+            await ledger.request("setting.set", {"name": SUBSCRIBER_TIMING, "value": "on"}, OPERATOR)
+
+        watermark = await h.comms.submission_proof.watermark(SEAT_A)
+        if producer == "gate_queue":
+            identity = "gate:gate-desk-proof-fixture:quiet_window"
+            body = f"[pentacle-notice:{identity}]\nGate gate-desk-proof-fixture is waiting for its window."
+            await queue.enqueue(kind=producer, dedupe_key=identity, tell_id=identity, body=body,
+                                recipient_stream_id=SEAT_A, metadata={})
+            ok = await queue.deliver_now(identity)
+            notice = await h.store.outbound_notice_for_dedupe(identity)
+            assert ok, notice["last_error"]
+        else:
+            identity = "guidelines:desk-proof-fixture"
+            await h.comms.tell({
+                "to_stream_id": SEAT_A, "from_stream_id": "daemon:guidelines",
+                "text": "[role baseline: assistant]\nFixture guideline update.", "tell_id": identity,
+                "sanitize": True, "_front_desk_wake_token": WAKE_TOKEN,
+                "_guidelines_token": DELIVERY_TOKEN, "_guidelines_role": "front_desk",
+                "_guidelines_generation": h.gen[SEAT_A],
+            })
+
+        receipt = await h.store.get_tell_delivery(identity)
+        assert receipt["reply"]["submission_confirmed"]
+        assert not await h.store.submit(lambda conn: conn.in_transaction)
+        assert h.inputs_at(SEAT_A) == 1
+        _, wire = h.tmux.inputs[0]
+        proof = await h.comms.submission_proof.lookup(SEAT_A, expected_text=wire, watermark=watermark)
+        assert proof.proven
+        if producer == "gate_queue":
+            assert receipt["delivery"]["proof_event_id"] == proof.event_id
+
+        def timing_rows(conn):
+            return conn.execute("SELECT reply_state FROM v2_thread_filing_state "
+                                "WHERE source LIKE 'delivery_cutover:%timing:notice'").fetchall()
+
+        rows = await h.store.read_feature(timing_rows)
+        if switched:
+            choice, = [json.loads(row["reply_state"]) for row in rows]
+            assert choice["decision"]["timing"] == "immediate"
+            assert [choice["decision"]["seat"], "immediate"] == choice["legacy"]
+        else:
+            assert not rows
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
 def test_desk_named_wakes_use_typed_immediate_defaults(tmp_path, monkeypatch):
     from outbound_notices import OutboundNoticeQueue
     from thread_delivery_cutover import recorded
@@ -577,6 +654,7 @@ def test_desk_ruling_timing_requires_exact_recorded_requester(tmp_path, matching
         subject = ("ruling", "", rid)
         seat = SEAT_A, h.gen[SEAT_A]
         decision = await ledger.write(lambda conn: desk_notice_timing(conn, row, metadata, seat, "immediate"))
+        assert not await h.store.submit(lambda conn: conn.in_transaction)
         if matching_requester:
             assert decision == ("immediate", subject)
             saved = await h.store.read_feature(lambda conn: recorded(conn, "desk_timing", subject))
