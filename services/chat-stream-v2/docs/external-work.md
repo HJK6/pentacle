@@ -92,6 +92,9 @@ Repeating a `request_id` with the same payload returns the stored reply with
 | `version_conflict` | `expected_version` is not the current version |
 | `unavailable` | the store could not serve the request |
 
+For a malformed record, `error_detail` names the invalid field or constraint.
+It exposes schema field names and fixed explanations only.
+
 ## Deadlines
 
 Reasons are derived on every tick, `show` and `record`:
