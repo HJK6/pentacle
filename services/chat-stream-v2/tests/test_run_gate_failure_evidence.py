@@ -350,9 +350,9 @@ def test_deadline_refuses_between_tiers(tmp_path: Path, monkeypatch) -> None:
         clock[0] += 5.0 if tier == "contract" else 50.0  # unit overrun leaves too little for smoke
         return run_gate._result(tier, code=0, passed=True)
 
-    def base(timeout):
+    def base(repo, sha, pin, window, timeout):
         clock[0] += timeout
-        return "b" * 40
+        return {"merge_base": "b" * 40}
 
     def check(evidence, base, timeout):
         clock[0] += timeout
@@ -361,7 +361,7 @@ def test_deadline_refuses_between_tiers(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, 'quarantine_list', SimpleNamespace(load_quarantine=lambda root: {}))
     monkeypatch.setitem(sys.modules, 'select_tests', SimpleNamespace(check_coverage=lambda *a, **kw: clock.__setitem__(0, clock[0] + kw['timeout'])))
     monkeypatch.setattr(run_gate, '_preflight', lambda *a, **kw: (0, False))
-    monkeypatch.setattr(run_gate, "_merge_contract_base", base)
+    monkeypatch.setattr(run_gate, "resolve_gate_base", base)
     monkeypatch.setattr(run_gate, "_run_daemon_contract", check)
     monkeypatch.setattr(run_gate, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(run_gate, "_run_tier", fake_tier)

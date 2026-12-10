@@ -686,7 +686,7 @@ def classify_run_gate(evidence_json: Path, returncode: int, timed_out: bool, can
         return "cancelled", ff, secondary
     if reason == "deadline_envelope_exceeded":
         return "setup_failure", ff, secondary
-    if reason in ("ambient_tmux", "tmux_missing", "preflight_failed", "dirty_worktree", "live_daemon_host_needs_window", "invalid_soak_tier", "invalid_basetemp", "quarantine_invalid") or reason.startswith("manifest_error"):
+    if reason in ("ambient_tmux", "tmux_missing", "preflight_failed", "dirty_worktree", "live_daemon_host_needs_window", "invalid_soak_tier", "invalid_basetemp", "quarantine_invalid", "gate_base_mismatch", "gate_base_unavailable") or reason.startswith("manifest_error"):
         return "setup_failure", ff, secondary
     if reason == "timeout":
         return "timeout_unclassified", ff, secondary
@@ -698,7 +698,7 @@ def classify_run_gate(evidence_json: Path, returncode: int, timed_out: bool, can
         return "product_failure", ff, secondary
     if reason == "coverage_inconclusive":
         return "harness_failure", ff, secondary
-    if reason in ("missing_junit", "invalid_junit", "no_tests_collected", "source_changed_during_gate", "contract_skipped", "soak_skipped", "evidence_incomplete", "usage_manifest_invalid", "usage_manifest_timeout"):
+    if reason in ("missing_junit", "invalid_junit", "no_tests_collected", "source_changed_during_gate", "contract_skipped", "contract_launch_failed", "soak_skipped", "evidence_incomplete", "usage_manifest_invalid", "usage_manifest_timeout"):
         return "harness_failure", ff, secondary
     return "unknown", ff, secondary
 
@@ -897,6 +897,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--target")
     parser.add_argument("--select", action="append", default=[], help="run only: test files/nodes; required for pytest targets (never defaults to the full suite)")
     parser.add_argument("--changed-tests", action="store_true")
+    parser.add_argument("--base-pin", type=Path, help="authoritative base pin created before booking a queued gate")
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--pass-env", action="append", default=[], metavar="NAME")
@@ -1020,6 +1021,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if target is None:  # prepare without a target: the union of every target's needs
             target = {"kind": "prepare", "needs": sorted({n for t in profile["targets"].values() for n in t.get("needs", [])}),
                       "npm_ci": any(t.get("npm_ci") for t in profile["targets"].values()), "timeout_s": 600, "max_timeout_s": 600}
+        if args.base_pin is not None and (target["kind"] != "run_gate" or not (target.get("gate") == "merge" or args.changed_tests)):
+            raise SetupFailure([fail("selection", "--base-pin requires the daemon merge gate or --changed-tests")])
         identity["identities"]["config"] = ga.digest_of(config)
         identity["identities"]["profile"] = ga.digest_of(profile)
         timeout_s = args.timeout_seconds if args.timeout_seconds is not None else target["timeout_s"]
@@ -1115,6 +1118,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         evidence=evidence, attempt_id=attempt_id, pass_env=pass_env, ambient=dict(os.environ))
         if runner_preflight:
             env["PENTACLE_GATE_PREFLIGHT_DONE"] = str(os.getpid())
+            window = os.environ.get("PENTACLE_GATE_WINDOW", "")
+            if re.fullmatch(r"hold-[0-9a-f]{32}", window):
+                env["PENTACLE_GATE_WINDOW"] = window
         service_dir = checkout / profile["service_dir"]
         # Preflight from the child's own context; every independent fault in one pass.
         failures += check_scratch(evidence, home, tmp, config["min_free_mb"], timeout_s, config["reserve_s"])
@@ -1182,6 +1188,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                              **({"changed_tests": True} if args.changed_tests else {}),
                                              **({"shard_index": args.shard_index, "shard_count": args.shard_count}
                                                 if args.shard_index is not None else {}))
+            if args.base_pin is not None:
+                command.extend(("--base-pin", str(args.base_pin.absolute())))
             if target["kind"] == "pytest_files":  # establish ownership before claiming a subject start
                 owner = OwnedProcesses(service_dir, basetemp / ".owned.json")
                 env[OwnedProcesses.ENV] = str(owner.path)
