@@ -284,7 +284,7 @@ def test_filing_off_and_failed_page_leave_transport_outcomes_intact(tmp_path, mo
     _run(tmp_path, body, front_desk=True)
 
 
-def test_activation_fences_history_and_separates_self_inputs(tmp_path):
+def test_activation_fences_history_and_excludes_non_peer_delivery(tmp_path):
     async def body(h):
         ledger, filing = await setup_filing(h, enabled=False)
         def schema(conn):
