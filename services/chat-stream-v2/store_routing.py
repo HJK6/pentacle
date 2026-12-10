@@ -351,6 +351,9 @@ def _retarget_front_desk_notice_conn(
     tracking = row["kind"] == "work_item_tracking" or resolved_notice(row, metadata)
     completion = (row["kind"] == "spec_completion_subscription"
                   or row["kind"] == "thread_delivery" and metadata.get("managed_desk_copy") is True)
+    if completion and row["last_error"] == "submission_proof_pending":
+        # The attempted pair remains fenced even after native receipt loss.
+        return None
     report_id = metadata.get("report_id")
     report = row["kind"] == "report" or (
         row["kind"] == "thread_delivery" and isinstance(report_id, str) and bool(report_id)

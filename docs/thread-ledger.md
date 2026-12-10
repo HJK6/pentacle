@@ -214,6 +214,15 @@ It also keeps the recipient, the original tell, send or notice reference and
 the underlying subjects. A terminal undeliverable decision appears as
 `failure:delivery` under its original delivery subject.
 
+An attempted immediate managed desk copy stays bound to the original tell and
+recipient generation. The daemon settles it as delivered when native proof
+confirms the original input. If the exact binding closes or the retry count
+and age bounds expire with proof still unavailable, the source lane shows one
+`failure:delivery`. Its pointer keeps the original source, admission time and
+attempted pair, with the verified sender and lane when available. The failure
+records uncertainty and the condition that ended retries. The daemon sends
+no successor copy.
+
 An attachment records the existing wake receipt and its held members. A
 deadline batch records its own notice and attempt. Logical batch and member
 rows are distinct from physical pane inputs. Retargeting and retries keep the
