@@ -19,7 +19,7 @@ function loaded() { return { ...observation(), state: 'loaded', text: 'Loaded', 
 function chat() { return { sameNodes: true, sameStream: true, sameTranscript: true, sameDraft: true, chatsVisible: true, dashboardsHidden: true, frames: 0 }; }
 
 test('web gate collects the dashboard scenarios before destructive journeys', () => {
-  assert.ok(SCENARIOS.some(([name]) => name === 'design-gallery'));
+  assert.ok(SCENARIOS.some(([name]) => name === 'next-dashboards-design-only'));
   assert.ok(SCENARIOS.some(([name]) => name === 'composer-draft-per-chat'));
   const names = SCENARIOS.map(([name]) => name);
   const optimistic = names.indexOf('optimistic-reload');
@@ -49,8 +49,8 @@ test('dashboard gate accepts complete synthetic observations for both states and
 });
 for (const [label, group, index, mutate] of [
   ['hidden dashboard view', 'list', 0, o => { o.visible = false; }],
-  ['retired foreclosure visible', 'list', 2, o => { o.ids.push('foreclosure-pipeline'); }],
-  ['retired scraper visible', 'list', 2, o => { o.ids.push('scraper-bot'); }],
+  ['retired board A visible', 'list', 2, o => { o.ids.push('retired-board-a'); }],
+  ['retired board B visible', 'list', 2, o => { o.ids.push('retired-board-b'); }],
   ['missing modeler', 'list', 3, o => { o.ids = ['shared-demo']; }],
   ['wrong unconfigured state', 'unconfigured', 0, o => { o.state = 'loaded'; }],
   ['missing setup key', 'unconfigured', 0, o => { o.text = 'not configured'; }],
@@ -103,12 +103,15 @@ test('hermetic profile enables dashboards and uses catalog membership without a 
   }
   const off = read(null);
   assert.equal(off.features.dashboards, true); assert.equal(off.dashboards?.modeler3d?.url, undefined);
-  assert.equal(off.dashboardHub.scraperBotUrl, fixtureUrl);
+  assert.equal(off.dashboardHub.url, fixtureUrl);
   const on = read({ specId: 'example__catalog', root: '/scratch/catalog' });
   assert.equal(on.dashboards.catalogSpecId, 'example__catalog');
   assert.equal(on.dashboards.catalogRoot, '/scratch/catalog');
   assert.equal(on.dashboards.modeler3d, undefined);
   assert.equal(read(null).dashboards?.catalogSpecId, undefined);
+  const modules = [{ id: 'fixture-board', path: '/scratch/module.cjs', options: {} }];
+  assert.deepEqual(read({ specId: 'example__catalog', root: '/scratch/catalog', serverModules: modules }).dashboards.serverModules, modules);
+  assert.equal(on.dashboards.serverModules, undefined);
 });
 test('viewer server binds loopback and serves only the actual self-contained fixture', async t => {
   const fixture = await startModelerFixture(); t.after(() => fixture.close());

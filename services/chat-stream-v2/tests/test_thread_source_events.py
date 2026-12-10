@@ -12,6 +12,7 @@ from outbound_notices import OutboundNoticeQueue
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, SENDER, _run
 from test_thread_brief import GOAL, LANE, MEMBER, OPERATOR
 from test_thread_peer_ingress import _bind_lane_lead, setup_filing
+from thread_source_events import NOTICE_KINDS, outbound_subjects
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
 
@@ -179,6 +180,11 @@ def test_report_projection_failure_rolls_back_only_the_filing(tmp_path, monkeypa
     ("operator_close_children", "close-children-fixture", {}, "operator_close_children", "close-children-fixture"),
     ("status_card", "card:fixture", {}, "status_card", "card:fixture"),
     ("status_card_combined", "card-combined:fixture", {}, "status_card_combined", "card-combined:fixture"),
+    # Append cases so pytest's positional IDs for existing metadata stay stable.
+    *(("assistant_lane_ruling_result", f"assistant-lane-ruling-{event}:r1:fixture", {},
+       f"assistant_lane_ruling_{event}", f"assistant-lane-ruling-{event}:r1:fixture")
+      for event in ("withdrawn", "unruled", "unproven")),
+    ("assistant_lane_ruling_result", "advisor-answer:r1:fixture", {}, "advisor_answer", "advisor-answer:r1:fixture"),
 ])
 def test_typed_outbox_source_rebuild(tmp_path, raw_kind, producer_id, metadata, detail, expected_id):
     from thread_source_events import outbound_subjects
@@ -214,8 +220,7 @@ def test_typed_outbox_source_rebuild(tmp_path, raw_kind, producer_id, metadata, 
 def test_outbox_wrappers_reuse_their_canonical_sources(tmp_path):
     import time
 
-    from test_thread_filing import ruling_audit, seed_ruling
-    from thread_source_events import outbound_subjects
+    from test_thread_filing import insert_lane_event, ruling_audit, seed_ruling
 
     async def body(h):
         ledger, filing = await setup_filing(h)
@@ -230,11 +235,13 @@ def test_outbox_wrappers_reuse_their_canonical_sources(tmp_path):
                 audit_id = ruling_audit(conn, "ruling-fixture", verdict="approve")
                 conn.execute("UPDATE v2_assistant_lane_ruling_audit SET created_at=? WHERE id=?",
                              (time.time(), audit_id))
+                insert_lane_event(conn, "complete")
 
         await h.store.submit(verdict)
         queue = OutboundNoticeQueue(h.store, h.comms)
         cases = {
             "report": ({"report_id": "wrapped"}, (("report", SENDER, "wrapped"),)),
+            "assistant_composite_authority": ({"completion_report_id": "wrapped"}, (("report", SENDER, "wrapped"),)),
             "notification_answer": ({"question_id": "q1"}, (("answer", "", "q1"),)),
             "spec_completion_subscription": ({"lane_event_id": "complete"}, (("spec_completion", "", "complete"),)),
             "front_desk_held": ({"thread_subject": ["tell", SEAT_B, "tell:blocker"]}, (("tell", SEAT_B, "tell:blocker"),)),
@@ -259,6 +266,65 @@ def test_outbox_wrappers_reuse_their_canonical_sources(tmp_path):
 
     _run(tmp_path, body, front_desk=True)
 
+
+
+@pytest.mark.parametrize("subject", [
+    ("answer", "", "question-id"),
+    ("delivery", "", "logical-delivery-id"),
+    ("direct_message", SEAT_B, "send-request-id"),
+    ("direct_reply", SEAT_B, "42"),
+    ("heartbeat_failure", SEAT_B, "failure-id"),
+    ("heartbeat_run", SEAT_B, "timer-run-id"),
+    ("notice", "", "notice-occurrence-id"),
+    ("operator_message", "assistant:fixture", "input-id"),
+    ("publication", "assistant:fixture", "publication-key"),
+    ("question", "", "question-id"),
+    ("report", SEAT_B, "report-id"),
+    ("request", SEAT_B, "assistant-request-id"),
+    ("ruling", "", "ruling-request-id"),
+    ("spec_change", "", "spec_example__one@" + "a" * 40),
+    ("spec_completion", "", "lane-completion-event-id"),
+    ("tell", SEAT_B, "tell:tell-id"),
+])
+def test_outbox_explicit_source_triple(subject):
+    row = {"kind": "thread_delivery", "metadata": {"thread_subject": list(subject)}}
+    assert outbound_subjects(None, row) == (subject,)
+
+
+@pytest.mark.parametrize("kind", sorted(NOTICE_KINDS - {"assistant_lane_ruling_request"}))
+def test_outbox_notice_uses_producer_occurrence_key(kind):
+    row = {"kind": kind, "metadata": {}, "dedupe_key": "producer-occurrence", "notice_id": "physical-copy"}
+    assert outbound_subjects(None, row) == (("notice", "", "producer-occurrence"),)
+
+
+@pytest.mark.parametrize("case", ["no-event", "no-publication", "two-publications", "wrong-lane", "not-complete"])
+def test_outbox_lane_source_requires_exact_unique_publication_or_completion(tmp_path, case):
+    import json
+
+    from test_thread_filing import insert_lane_event
+
+    async def body(h):
+        def resolve(conn):
+            with conn:
+                if case == "not-complete":
+                    insert_lane_event(conn, "legacy", lane=LANE, status="in_progress")
+                elif case != "no-event":
+                    insert_lane_event(conn, "legacy", lane=LANE, operation="update",
+                                      update_kind="milestone", publication=41)
+                for number in range({"two-publications": 2, "wrong-lane": 1}.get(case, 0)):
+                    lane = "unrelated-lane" if case == "wrong-lane" else LANE
+                    payload = {"lane_update": {"lane_id": lane, "source": {"id": "legacy"},
+                                               "summary": "Fixture", "kind": "milestone"}}
+                    conn.execute("""INSERT INTO v2_assistant_composite_publications
+                        (publication_key,stream_id,payload_digest,canonical_payload_json,dispatch_id,
+                         publish_kind,event_id,created_at) VALUES (?,'fixture:assistant','fixture',?,'',
+                         'lane_update',41,'2026-01-02T00:00:00Z')""", (f"publication-{number}", json.dumps(payload)))
+                row = {"kind": "front_desk_held", "metadata": {"lane_event_id": "legacy"}}
+                return outbound_subjects(conn, row)
+
+        assert await h.store.submit(resolve) == ()
+
+    _run(tmp_path, body, front_desk=True)
 
 
 def test_error_alert_rebind_preserves_occurrence_not_recipient_key(tmp_path):
@@ -603,11 +669,14 @@ def test_audit_lead_cohort_uses_each_tells_own_recipient_proof(tmp_path):
         assert markers == {"pre-bind": None, "post-bind": h.gen[SEAT_B]}
         await filing.tick()
         rows = (await ledger.request("timeline", {"stream": SEAT_B}, OPERATOR))["entries"]
-        assert [row["subject_id"] for row in rows] == ["tell:post-bind"]
+        assert {row["subject_id"] for row in rows} == {"tell:pre-bind", "tell:post-bind"}
         audit = await ledger.request("audit", {}, OPERATOR)
         groups = {group["cohort"]: group for group in audit["input_source_coverage"]["groups"]}
-        assert (groups["bound_lead"]["filed"], groups["bound_lead"]["total"]) == (1, 1)
-        assert groups["unattributed"]["reasons"] == {"tell_recipient_unproved": 1}
+        assert set(groups) == {"bound_lead", "other"}
+        assert all(group["filed"] == group["total"] == 1 for group in groups.values())
+        direct = audit["delivery_coverage"]["direct_peer_receipts"]
+        assert direct["confirmed"] == direct["both_filed"] == direct["receipt_only"] == 2
+        assert direct["missing"] == direct["anchored"] == 0
 
     _run(tmp_path, body, front_desk=True)
 
@@ -741,6 +810,15 @@ def test_audit_preserves_partial_placement_and_missing_native_witness(tmp_path, 
 @pytest.mark.parametrize("carrier_path", ["genuine_wake", "deadline"])
 @pytest.mark.parametrize("second_verb", ["tell", "send"])
 def test_held_audit_counts_original_sources_once(tmp_path, monkeypatch, carrier_path, second_verb):
+    _check_held_audit_sources(tmp_path, monkeypatch, carrier_path, second_verb)
+
+
+def test_held_audit_keeps_previous_second_send_receipt(tmp_path, monkeypatch):
+    _check_held_audit_sources(tmp_path, monkeypatch, "genuine_wake", "send", previous_second=True)
+
+
+def _check_held_audit_sources(tmp_path, monkeypatch, carrier_path, second_verb, *, previous_second=False):
+    from datetime import timedelta
     import time
 
     import thread_tags as tags
@@ -788,6 +866,25 @@ def test_held_audit_counts_original_sources_once(tmp_path, monkeypatch, carrier_
         await filing.tick()
         entries = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
         assert {"tell:held-one", f"{second_verb}:held-two"} <= {entry["subject_id"] for entry in entries}
+        if previous_second:
+            def set_receipt_boundary(conn):
+                first_stamp, = conn.execute("SELECT created_at FROM v2_outbound_notices WHERE notice_id=?",
+                                            (first_hold_id,)).fetchone()
+                first_second = tags.instant(first_stamp).replace(microsecond=0)
+                receipt, = conn.execute("""
+                    SELECT rowid, json_extract(meta_json,'$._front_desk_delivery.id') AS hold_id
+                    FROM v2_send_receipts WHERE request_id='held-two' AND reason='front_desk_held'
+                      AND state='accepted' AND delivery='persisted'
+                """).fetchall()
+                # A clock tick can stamp the send receipt one second before its own hold.
+                with conn:
+                    conn.execute("UPDATE v2_outbound_notices SET created_at=? WHERE notice_id=?",
+                                 (tags.timestamp(first_second + timedelta(seconds=1, microseconds=8)),
+                                  receipt["hold_id"]))
+                    conn.execute("UPDATE v2_send_receipts SET created_at=? WHERE rowid=?",
+                                 (first_second.strftime("%Y-%m-%dT%H:%M:%SZ"), receipt["rowid"]))
+
+            await h.store.submit(set_receipt_boundary)
         audit = await ledger.request("audit", {}, OPERATOR)
         group, = audit["notice_coverage"]["groups"]
         assert (group["path"], group["carrier_path"], group["total"], group["filed"]) == (

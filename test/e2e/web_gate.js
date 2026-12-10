@@ -20,7 +20,7 @@ const { headlessChromeArgs } = require('./lib/chrome_launch.cjs');
 
 const fs = require('fs');
 const net = require('net');
-const { randomBytes } = require('crypto');
+const { createHash, randomBytes } = require('crypto');
 const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
@@ -306,18 +306,37 @@ class Report {
 // `mic` (one scenario only): { micServerUrl, hostNames } enables the MIC panel
 // against an unused loopback port, with no start command, so no mic service
 // can run; hostNames names the web host for the room Source label.
+// A catalog web-adapter board and its private server module for the dashboard scenarios.
+const FIXTURE_BOARD = `(window.DASHBOARDS = window.DASHBOARDS || []).push({ id: 'fixture-board', name: 'Fixture Board',
+  mount(container, ctx) {
+    const node = container.ownerDocument.createElement('p');
+    node.dataset.fixtureBoard = ''; node.dataset.apiBase = ctx.apiBase; node.textContent = 'loading';
+    container.append(node);
+    fetch(ctx.apiBase + 'ping').then(r => r.text()).then(text => { node.textContent = text; }, () => { node.textContent = 'failed'; });
+    return { node };
+  },
+  unmount(refs) { refs.node.remove(); } });
+`;
+const FIXTURE_BOARD_SHA256 = createHash('sha256').update(FIXTURE_BOARD).digest('hex');
+const FIXTURE_BOARD_MODULE = `module.exports.create = ({ options }) => (req, res, subpath) => {
+  if (subpath !== 'ping') return res.writeHead(404).end();
+  res.writeHead(200, { 'content-type': 'text/plain' }).end(options.reply);
+};
+`;
+
 function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = null, mic = null, singleHost = false) {
   const dashboards = {
     ...(fs.existsSync(path.join(scratch, 'design-library')) ? { designLibraryRoot: path.join(scratch, 'design-library') } : {}),
     // Dashboard scenarios opt in to a seeded catalog; the default gate
     // profile has no catalog (the public empty default).
     ...(catalog ? { catalogSpecId: catalog.specId, catalogRoot: catalog.root } : {}),
+    ...(catalog?.serverModules ? { serverModules: catalog.serverModules } : {}),
   };
   const config = {
     appName: 'Pentacle',
     features: { mic: !!mic, chatUi: true, inputBar: true, dashboards: true, assistantRole: 'web-gate-chat-tools-protected' },
     ...(mic ? { micServerUrl: mic.micServerUrl, hostNames: mic.hostNames } : {}),
-    ...(modelerFixtureUrl ? { dashboardHub: { url: modelerFixtureUrl, scraperBotUrl: modelerFixtureUrl } } : {}),
+    ...(modelerFixtureUrl ? { dashboardHub: { url: modelerFixtureUrl } } : {}),
     ...(Object.keys(dashboards).length ? { dashboards } : {}),
     tmux: 'tmux',
     // Contrast scenarios exercise real machine glyphs, which require multiple hosts.
@@ -436,23 +455,6 @@ async function startDaemon(args, scratch, runtime, fixtures = [
 }
 
 async function run(args) {
-  // These scenarios own their local stores, sandboxed browser and web hosts.
-  // When selected alone they need no POSIX daemon/process group or tmux setup,
-  // so the same fixture command can run on native Windows.
-  if (!args.profile && !args.servedUrl && !process.env.PENTACLE_WEB_GATE_CONSUMER_ROOT &&
-      args.scenarios?.length && args.scenarios.every(name => name.startsWith('next-forge-') || ['model-library-publish', 'model-library-picture'].includes(name))) {
-    const report = new Report(allocateReportDir());
-    const chromeBin = resolveChrome({ required: false, absolute: true });
-    const failed = []; let passed = 0;
-    for (const [name, scenario] of scenarios.SCENARIOS.filter(([name]) => args.scenarios.includes(name))) {
-      console.log(`\n▸ ${name}`);
-      try { await scenario({ report, chromeBin }); passed++; }
-      catch (error) { failed.push(name); report.note(`scenario ${name} FAILED: ${error.message}`); }
-    }
-    const verdict = report.write({ failedScenarios: failed.length, scenarios_passed: passed, scenarios_failed: failed.length, failed_scenarios: failed });
-    console.log(`\n◀ web_gate: ${verdict.status}\n  artifacts: ${report.dir}`);
-    return verdict.status === 'PASS' ? 0 : 1;
-  }
   return withRuntimeDirectory((runtimeDir, cleanupRuntime) => runIsolated(args, runtimeDir, cleanupRuntime));
 }
 
@@ -569,7 +571,6 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
       runtime.fakeCosmo = await startFakeCosmo();
       runtime.modelerFixture = await startHostedModelerFixture(scratch, () => hostPort);
       daemon = await startDaemon(args, scratch, runtime);
-      if (!args.scenarios.length || args.scenarios.includes('design-gallery')) await require('./lib/design_gallery_fixture.cjs').buildDesignGalleryFixture(scratch);
       if (!args.scenarios.length || args.scenarios.some(scenario => scenario.startsWith('next-design-'))) {
         fs.mkdirSync(path.join(scratch, 'design-library'), { recursive: true });
       }
@@ -627,24 +628,30 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
     // daemon's own asset DB through the production AssetStore.
     const catalogEnv = { python: args.python, assetsDb: path.join(scratch, 'assets.db'), scratch };
     const catalogFixture = fixture ? catalogFixtures.buildCatalogFixture(scratch, { hostedUrl: runtime.modelerFixture.url }) : null;
-    const configureModeler = fixture ? async configured => {
+    const configureModeler = fixture ? async (configured, page = '/legacy/') => {
       // Membership comes from the real seeded catalog; mode comes from the
       // real host's auth factory behind a scratch trusted identity proxy.
       if (configured !== null) {
         const modelerCatalog = { schema_version: 1, catalog_version: 'modeler-gate',
           package: { repo: 'example/dashboards', commit: 'a'.repeat(40) }, requires: { host_api: 2 },
-          boards: [{ id: 'foreclosure-pipeline', name: 'Foreclosure Pipeline', kind: 'built-in', visible: false },
-            { id: 'scraper-bot', name: 'Scraper Bot', kind: 'built-in', visible: false },
+          boards: [{ id: 'retired-board-a', name: 'Retired Board A', kind: 'built-in', visible: false },
+            { id: 'retired-board-b', name: 'Retired Board B', kind: 'built-in', visible: false },
+            { id: 'fixture-board', name: 'Fixture Board', kind: 'web-adapter', web: { script: 'web/fixture-board.js', sha256: FIXTURE_BOARD_SHA256 } },
             { id: 'modeler-3d', name: '3D Modeler', kind: 'hosted-view', hosted: { url: runtime.modelerFixture.url } }] };
         const dir = path.join(catalogFixture.root, modelerCatalog.catalog_version);
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(path.join(dir, 'web'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'web', 'fixture-board.js'), FIXTURE_BOARD);
         fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify(modelerCatalog));
+        // The board's private server module, declared in the profile (operator identity only).
+        const fixtureModule = path.join(scratch, 'fixture-board-module.cjs');
+        fs.writeFileSync(fixtureModule, FIXTURE_BOARD_MODULE);
+        catalogFixture.serverModules = [{ id: 'fixture-board', path: fixtureModule, options: { reply: 'pong' } }];
         catalogFixtures.publishBody(catalogFixture, catalogEnv, JSON.stringify(modelerCatalog));
       }
       writeProfile(scratch, daemon.port, runtime.modelerFixture.url, configured === null ? null : catalogFixture);
-      hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
+      hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--operator-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
       await restartHost();
-      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + '/legacy/' : url });
+      await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + page : url });
     } : null;
     const catalog = catalogFixture ? {
       fixture: catalogFixture,

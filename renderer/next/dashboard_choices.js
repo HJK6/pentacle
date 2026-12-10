@@ -1,13 +1,15 @@
 'use strict';
 
-const { PHONE_WIDTH } = require('./layout');
-
-function dashboardChoices(width, visibleSlot, { foreclosure = false } = {}) {
+// Design is the only bundled dashboard. `hosted` is the host's catalog state
+// ({ entries, failed }) or null when none is configured; its hosted-view and
+// web-adapter entries follow Design in catalog order.
+function dashboardChoices(width, visibleSlot, { hosted = null } = {}) {
   return [
     { name: 'Design', active: visibleSlot?.startsWith('design:') ?? false },
-    { name: 'Forge', active: visibleSlot?.startsWith('forge:') ?? false },
-    ...(foreclosure ? [{ name: 'Foreclosure', active: visibleSlot === 'foreclosure' }] : []),
-    ...(width >= PHONE_WIDTH ? [{ name: 'Composer', active: visibleSlot === 'composer' }] : []),
+    ...(hosted?.entries || []).map(entry => entry.kind === 'web-adapter'
+      ? { name: entry.name, adapterId: entry.id, active: visibleSlot === 'adapter:' + entry.id }
+      : { name: entry.name, hostedId: entry.id, active: visibleSlot === 'hosted:' + entry.id }),
+    ...(hosted?.failed ? [{ name: 'Hosted dashboards unavailable. Retry', retry: true, active: false }] : []),
   ];
 }
 

@@ -11,10 +11,6 @@
   --text:#edf1ef;--dim:#a2aca7;--faint:#69736e;--icon:#838d88;
   /* accent (from the logo) and attention; --ink is text set on either */
   --accent:#4ee6ac;--accent-hi:#7bf0c2;--accent-soft:rgba(78,230,172,.11);--accent-glow:rgba(78,230,172,.3);--accent-line:rgba(78,230,172,.4);--amber:#ffd84d;--amber-soft:rgba(255,216,77,.11);--amber-line:rgba(255,216,77,.42);--ink:#05130d;
-  /* Foreclosure keeps the original pipeline palette. */
-  --foreclosure-canvas:#0c1310;--foreclosure-surface:#121e18;--foreclosure-line:#254432;
-  --foreclosure-text:#e2eee5;--foreclosure-dim:#a2b8a9;--foreclosure-confirmed:#56d364;
-  --foreclosure-warning:#eac358;--foreclosure-error:#f47067;
   /* terminal, shadows */
   --term-bg:#050706;--term-text:#c3cbc7;--term-strong:#edf1ef;--shade:rgba(0,0,0,.35);--shade-pop:rgba(0,0,0,.6);
   /* type: body, titles, small labels, code */
@@ -28,9 +24,6 @@ html[data-theme=light],.sw-light{
   --hover:rgba(16,28,22,.06);--press:rgba(16,28,22,.1);--line:rgba(16,28,22,.12);--line-strong:rgba(16,28,22,.28);--edge:rgba(16,28,22,.1);
   --text:#171c19;--dim:#434d47;--faint:#5a655f;--icon:#535e58;
   --accent:#07694a;--accent-hi:#055a3f;--accent-soft:rgba(7,105,74,.12);--accent-glow:rgba(7,105,74,.28);--accent-line:rgba(7,105,74,.45);--amber:#7d5100;--amber-soft:rgba(125,81,0,.12);--amber-line:rgba(125,81,0,.45);--ink:#f6f8f5;
-  --foreclosure-canvas:#dfe5e0;--foreclosure-surface:#eaeeea;--foreclosure-line:#c2d1c6;
-  --foreclosure-text:#16271d;--foreclosure-dim:#4b6556;--foreclosure-confirmed:#0f6e43;
-  --foreclosure-warning:#885b05;--foreclosure-error:#b33329;
   --term-bg:#141816;--term-text:#c3cbc7;--term-strong:#f2f5f3;--shade:rgba(20,30,25,.12);--shade-pop:rgba(20,30,25,.22);
   --logo-blend:normal}
 html[data-theme=cosmic],.sw-cosmic{
@@ -47,27 +40,6 @@ html[data-theme=cosmic],.sw-cosmic{
     radial-gradient(1px 1px at 61% 72%,rgba(189,255,224,.5) 50%,transparent 51%),radial-gradient(1.2px 1.2px at 69% 22%,rgba(189,255,224,.4) 50%,transparent 51%),radial-gradient(1px 1px at 77% 91%,rgba(189,255,224,.35) 50%,transparent 51%),
     radial-gradient(1.4px 1.4px at 85% 38%,rgba(189,255,224,.5) 50%,transparent 51%),radial-gradient(1px 1px at 93% 58%,rgba(189,255,224,.4) 50%,transparent 51%),radial-gradient(1px 1px at 13% 92%,rgba(189,255,224,.3) 50%,transparent 51%),
     radial-gradient(1.1px 1.1px at 3% 44%,rgba(189,255,224,.4) 50%,transparent 51%),radial-gradient(1px 1px at 57% 16%,rgba(189,255,224,.35) 50%,transparent 51%)}
-
-/* Forge picture wells. Shared with the offline model recorder. */
-:root {
-  --forge-well-dark: #0c0e0d;
-  --forge-well-light: #eef0ed;
-  --forge-well-cosmic: #09100d;
-  --forge-view-background: var(--forge-well-dark);
-  --forge-view-grid: #24302a;
-  --forge-view-edge: #151b18;
-  --forge-view-outline: var(--accent);
-}
-html[data-theme=light] {
-  --forge-view-background: var(--forge-well-light);
-  --forge-view-grid: #d1d9d2;
-  --forge-view-edge: #48514c;
-}
-html[data-theme=cosmic] {
-  --forge-view-background: var(--forge-well-cosmic);
-  --forge-view-grid: #20372c;
-  --forge-view-edge: #12281c;
-}
 
 /* Theme tokens end here. */
 *{box-sizing:border-box}html,body,#app{height:100%;margin:0}body{background-color:var(--bg);background-image:var(--sky);color:var(--text);font:15px/1.55 var(--font);overflow:hidden}button,textarea,select{font:inherit;color:inherit}button{border:0;background:none;cursor:pointer}button:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--accent)}[hidden]{display:none!important}
@@ -340,7 +312,7 @@ div.design-empty{padding:15vh 0 0;color:var(--text)}
   .next-app>.stage{position:relative;gap:var(--fluid-gap,12px);padding-right:12px;min-height:0}
   .stage>.card{min-width:312px;margin-left:0}
   .stage>.lanes-card{min-width:344px}
-  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.forge-card,.stage>.melody-card,.stage>.foreclosure-dashboard{position:relative}
+  .stage>.chat-card,.stage>.lanes-card,.stage>.design-card,.stage>.hosted-dashboard{position:relative}
   .stage>.grip{position:absolute;width:12px;top:12px;bottom:12px;margin:0}
   .stage>.fluid-lifted,.stage>.fluid-landing{z-index:4;pointer-events:none}
   .stage>.fluid-lifted{box-shadow:0 12px 40px var(--shade-pop)}
@@ -459,8 +431,7 @@ body :where(*:not(.terminal,.terminal *,.design-tabs,.design-tabs *))::-webkit-s
 }
 .thread{scrollbar-gutter:stable both-edges;padding-inline:10px}
 .chat-card .thread{padding-inline:2px}
-:is(.next-lanes-scroll,.design-home,.design-outline,.melody-scroll,.melody-load-list,.new-chat-host){scrollbar-gutter:stable}
-:is(.next-lanes-scroll,.design-home,.design-outline,.melody-scroll,.melody-load-list,.new-chat-host)::-webkit-scrollbar-track{margin-bottom:14px}
+
 .popover.next-chat-list-popover::-webkit-scrollbar,.next-composer-input::-webkit-scrollbar{width:10px;height:10px}
 .popover.next-chat-list-popover::-webkit-scrollbar-thumb,.next-composer-input::-webkit-scrollbar-thumb{border-width:3px}
 .popover.next-chat-list-popover::-webkit-scrollbar-thumb:hover,.popover.next-chat-list-popover::-webkit-scrollbar-thumb:active{border-width:2px}
@@ -630,34 +601,8 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .next-app .slot-chat-send-status .slot-chat-send-retry{color:var(--accent);margin-left:6px}
 .next-app .slot-chat-send-status .slot-chat-send-discard{color:var(--faint);margin-left:10px}
 .next-app .next-send-glyph.alert{color:var(--amber);margin-right:0}
-/* Forge */
 .popover .dashboard-choice[aria-pressed=true]{background:var(--hover);color:var(--accent)}
-.card.forge-card{min-width:312px;overflow:hidden}
-.forge-card{display:flex;flex-direction:column;position:relative;min-height:0;container-type:inline-size}
-.forge-embed{height:100dvh}
-.forge-bar{display:flex;flex:none;align-items:center;gap:6px;min-height:46px;padding:4px 12px}
-.forge-bar strong{margin-right:auto}
-@media(max-width:599px){.card.forge-card{min-width:0}}
-.forge-bar :is(.forge-home-bar,.forge-model-bar,.forge-search-area,.forge-actions){display:flex;align-items:center;gap:5px;min-width:0}
-.forge-bar :is(.forge-home-bar,.forge-model-bar){flex:1 1 auto}
-.forge-bar .forge-actions{flex:none;margin-left:auto}
-.forge-bar .icon-button{flex:none;display:grid;place-items:center;width:32px;height:32px;padding:0;border-radius:9px;color:var(--dim)}
-.forge-bar .icon-button:hover,.forge-bar .icon-button[aria-expanded=true]{color:var(--text);background:var(--hover)}
-.forge-title,.forge-filter,.forge-project-crumb,.forge-model-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:9px;padding:5px 8px}
-.forge-title,.forge-model-name{font-weight:var(--title-weight)}
-.forge-filter{display:flex;align-items:center;gap:8px;background:var(--hover);color:var(--dim);font-size:13px}
-.forge-filter span:first-child{overflow:hidden;text-overflow:ellipsis}
-.forge-project-crumb,.forge-divider,.forge-chevron{color:var(--faint)}
-.forge-project-crumb:hover,.forge-filter[aria-expanded=true]{color:var(--accent)}
-.forge-model-name:hover,.forge-title:hover{background:var(--hover)}
-.forge-search-area:has(.forge-search:not([hidden])){flex:1 1 180px;max-width:230px}
-.forge-bar:not(:has(.forge-home-bar:not([hidden]),.forge-model-bar:not([hidden]))) .forge-search-area{max-width:none}
-.forge-search{width:100%;min-width:0;height:32px;border:0;border-radius:9px;padding:0 10px;background:var(--hover);color:var(--text);font:13px var(--font)}
-.forge-search::placeholder{color:var(--faint)}
-.forge-search:focus-visible{outline:1px solid var(--accent)}
-.forge-home{flex:1 1 0;min-height:0;overflow:auto;overscroll-behavior:contain;padding:10px 16px 22px}
-.forge-notice{margin:10px 0;color:var(--dim)}
-.forge-retry{padding:5px 12px;border-radius:8px;background:var(--hover);color:var(--accent)}
+
 .dash-home-heading{margin:9px 0 11px;color:var(--faint);font:500 12.5px/1.4 var(--label);text-transform:var(--label-case);letter-spacing:var(--label-track)}
 .dash-home-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:22px 18px;margin-bottom:19px}
 .dash-home-recent{grid-template-rows:auto;grid-auto-rows:0;row-gap:0;overflow:hidden}
@@ -672,193 +617,34 @@ div.slot-chat-disclosure,.slot-chat-disclosure>summary{display:flex;align-items:
 .dash-home-title{margin:6px 2px 1px;font-size:14px;font-weight:var(--title-weight)}
 .dash-home-tile small{margin:0 2px;color:var(--faint);font-size:12px}
 .dash-home-changed{display:inline-block;width:6px;height:6px;margin:0 6px 2px 0;border-radius:50%;background:var(--accent)}
-.forge-popup{position:absolute;z-index:6;top:47px;left:12px;max-width:calc(100% - 24px);max-height:calc(100% - 60px);overflow:auto;padding:7px;border-radius:13px;background:var(--float);box-shadow:0 0 0 1px var(--line),0 10px 32px var(--shade)}
-.forge-popup[data-kind=menu]:has(.forge-menu-row){width:190px}
-.forge-menu-row,.dash-project-choice{width:100%;padding:7px 9px;border-radius:8px;text-align:left}
-.forge-menu-row:hover,.dash-project-choice:hover{background:var(--hover)}
+
+.dash-project-choice{width:100%;padding:7px 9px;border-radius:8px;text-align:left}
+.dash-project-choice:hover{background:var(--hover)}
 .dash-project-choice{display:flex;justify-content:space-between;align-items:center;gap:9px;line-height:1.35}
 .dash-project-choice small{color:var(--faint);font-variant-numeric:tabular-nums}
 .dash-project-choice[aria-pressed=true]{color:var(--accent);background:var(--accent-soft)}
-.forge-filter-list{width:min(260px,75cqw)}
-.forge-switch-columns{display:grid;grid-template-columns:minmax(125px,2fr) minmax(140px,3fr);gap:7px;width:min(434px,calc(100cqw - 38px))}
-.forge-project-find{margin-bottom:5px}
-.forge-switch-models{display:grid;align-content:start;gap:4px;padding-left:7px;border-left:1px solid var(--line)}
-.forge-switch-models .dash-home-tile{display:grid;grid-template-columns:54px minmax(0,1fr);grid-template-rows:1fr 1fr;align-items:center;column-gap:7px;padding:4px}
-.forge-switch-models .dash-home-tile:hover{background:var(--hover)}
-.forge-switch-models .dash-home-pictures{grid-row:span 2;border-radius:6px}
-.forge-switch-models .dash-home-title{margin:0;align-self:end}
-.forge-switch-models .dash-home-tile small{margin:0;align-self:start}
-.forge-phone .forge-home{padding-inline:12px}
-.forge-phone .dash-home-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 12px}
-.forge-phone :is(.forge-project-crumb,.forge-divider,.forge-scale,.forge-switch-columns .forge-project-find){display:none}
-.forge-phone .forge-bar{padding-inline:7px}
-.forge-phone .forge-switch-columns{grid-template-columns:minmax(0,1fr);width:min(450px,calc(100cqw - 38px))}
-.forge-phone .forge-switch-models{border-left:0;border-top:1px solid var(--line);padding:5px 0 0}
-.forge-phone .forge-switch-columns .forge-project-options{display:flex;overflow:auto}
-.forge-phone .forge-switch-columns .dash-project-choice{width:auto;flex:none}
-.forge-model{display:flex;flex:1 1 0;min-height:0;position:relative;overflow:hidden}
-.forge-well{position:relative;flex:1 1 0;min-width:0;min-height:0;background:var(--forge-view-background);overflow:hidden}
-.forge-drawing,.forge-picture,.forge-canvas{position:absolute;inset:0;width:100%;height:100%}
-.forge-picture{object-fit:contain;opacity:.48}
-.forge-canvas{display:block;touch-action:none;cursor:grab}
-.forge-canvas:active{cursor:grabbing}
-.forge-scale{position:absolute;bottom:19px;left:13px;display:flex;align-items:center;gap:6px;color:var(--faint);font-size:12px;pointer-events:none}
-.forge-scale::before{content:'';width:9px;height:9px;border:1px solid currentColor}
-.forge-pill{position:absolute;bottom:10px;display:flex;align-items:center;gap:2px;padding:3px;border-radius:24px;background:var(--float);box-shadow:0 0 0 1px var(--line),0 7px 18px var(--shade)}
-.forge-stepper{left:50%;transform:translateX(-50%);max-width:calc(100% - 24px)}
-.forge-tools{right:10px}
-.forge-icon,.forge-view-name{padding:0 7px;flex:none;display:flex;align-items:center;justify-content:center;min-width:31px;height:31px;border-radius:18px;color:var(--dim)}
-.forge-icon:hover,.forge-view-name:hover{background:var(--hover);color:var(--text)}
-.forge-icon[aria-pressed=true]{color:var(--accent);background:var(--accent-soft)}
-.forge-view-name{gap:7px;min-width:0;flex:1;white-space:nowrap;overflow:hidden;font-size:13px}
-.forge-view-name small,.forge-view-list small{color:var(--faint);white-space:nowrap;font-variant-numeric:tabular-nums}
-.forge-view-list{position:absolute;left:50%;bottom:58px;transform:translateX(-50%);width:min(270px,90%);max-height:45%;overflow:auto;padding:5px;border-radius:13px;background:var(--float);box-shadow:0 0 0 1px var(--line),0 10px 25px var(--shade);z-index:2}
-.forge-view-list button{display:flex;justify-content:space-between;gap:7px}
-.forge-view-list button[aria-pressed=true]{color:var(--accent);background:var(--accent-soft)}
-.forge-explode{width:clamp(48px,12cqw,96px);accent-color:var(--accent)}
-.forge-mesh-error{position:absolute;left:50%;top:44%;transform:translate(-50%,-50%);padding:10px 16px;border-radius:12px;background:var(--float);box-shadow:0 0 0 1px var(--line);text-align:center}
-.forge-mesh-error p{margin:0 0 7px}
-.forge-details{flex:0 0 clamp(230px,35cqw,316px);min-width:0;overflow:auto;padding:15px 17px 22px;background:var(--surface)}
-.forge-details :is(h1,h2,h3,p,dl,dd,ul){margin:0}
-.forge-details h1{font:var(--title-weight) 18px/1.25 var(--display);font-size-adjust:var(--display-adjust);letter-spacing:var(--display-track)}
-.forge-details .forge-date{margin-top:4px;color:var(--faint);font-size:13px}
-.forge-details .forge-summary{margin-top:11px;font-size:14px;line-height:1.45}
-.forge-details h2{display:flex;align-items:center;justify-content:space-between;margin:20px 0 7px;color:var(--faint);font:500 12.5px/1.4 var(--label);text-transform:var(--label-case);letter-spacing:var(--label-track)}
-.forge-details h3{margin:10px 5px 4px;color:var(--faint);font-size:12px;font-weight:400}
-.forge-details .forge-facts{display:grid;grid-template-columns:minmax(50px,1fr) minmax(0,1.55fr);gap:5px 12px;font-size:13.5px;overflow-wrap:anywhere}
-.forge-details-head + .forge-facts{margin-top:17px}
-.forge-facts :is(dt,s),.forge-details small{color:var(--faint)}
-.forge-facts s{margin-right:8px}
-.forge-facts a{color:inherit;text-underline-offset:3px}
-.forge-facts a:hover{color:var(--accent)}
-.forge-unverified{padding-left:17px;color:var(--dim);font-size:13.5px}
-.forge-parts{list-style:none;padding:0}
-.forge-part{display:flex;align-items:center;gap:3px}
-.forge-part-choice{display:flex;align-items:center;min-width:0;flex:1;gap:6px;padding:6px;border-radius:8px;text-align:left;font-size:13px}
-.forge-part-choice:disabled{opacity:.58;cursor:default}
-.forge-part-choice:hover:not(:disabled),.forge-part-eye:hover,.forge-show-all:hover{background:var(--hover)}
-.forge-part-choice[aria-pressed=true]{background:var(--accent-soft)}
-.forge-swatch{width:10px;height:10px;flex:none;border-radius:3px;box-shadow:inset 0 0 0 1px var(--line-strong)}
-.forge-part-size{margin-left:auto;white-space:nowrap}
-.forge-part-eye{display:grid;place-items:center;flex:none;width:27px;height:27px;border-radius:7px;color:var(--faint);padding:0}
-.forge-part-eye[aria-pressed=true],.forge-show-all{color:var(--accent)}
-.forge-show-all{padding:3px 6px;border-radius:6px;text-transform:none;letter-spacing:normal;font:12px var(--font)}
-@container (max-width:520px){
-  .forge-card:not(.forge-phone) .forge-details{position:absolute;inset:0 0 0 auto;width:min(316px,83%);z-index:3;box-shadow:-12px 0 32px var(--shade)}
-  .forge-scale{bottom:55px}
-  .forge-stepper{bottom:55px}
-  .forge-view-list{bottom:103px}
-}
-.forge-phone .forge-details{position:absolute;inset:auto 0 0;max-height:68%;z-index:3;border-radius:17px 17px 0 0;box-shadow:0 -10px 32px var(--shade)}
-.forge-phone .forge-details-toggle{display:none}
-.forge-part-label{position:absolute;z-index:2;width:min(268px,calc(100% - 24px));padding:10px 12px 12px;border-radius:13px;background:var(--float);box-shadow:0 0 0 1px var(--line),0 9px 28px var(--shade);overflow-wrap:anywhere}
-.forge-label-head{display:flex;align-items:center;gap:5px}
-.forge-label-head b{flex:1;min-width:0;font-size:14px}
-.forge-label-head .forge-icon{width:25px;min-width:25px;height:27px;padding:0;color:var(--faint)}
-.forge-label-head .forge-icon:hover{color:var(--text)}
-.forge-part-label p{margin:5px 0;font-size:13.5px;line-height:1.45}
-.forge-part-label small{font-size:12px;color:var(--faint)}
-.forge-part-dot{position:absolute;width:8px;height:8px;transform:translate(-50%,-50%);border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--forge-view-background);pointer-events:none}
-.forge-card:has(.forge-model-bar:not([hidden])) .forge-popup:is([data-kind=menu],[data-kind=controls]){left:auto;right:12px}
-.forge-controls{display:grid;grid-template-columns:minmax(120px,1fr) auto;gap:4px 14px;margin:0;padding:5px;font-size:13px}
-.forge-controls dd{margin:0;color:var(--dim);text-align:right}
-.forge-version{z-index:4;top:10px;left:12px;bottom:auto;padding:3px 4px 3px 10px;font-size:13px;color:var(--dim)}
-.forge-version-show{padding:3px 8px;border-radius:12px;color:var(--accent)}
-.forge-version-show:hover{background:var(--hover)}
-.forge-sheet-grip{display:none}
-.forge-phone .forge-details{padding-top:0;min-height:0}
-.forge-phone .forge-sheet-grip{display:block;width:100%;height:24px;padding:0;touch-action:none}
-.forge-sheet-grip::before{content:'';display:block;width:34px;height:4px;margin:auto;border-radius:8px;background:var(--line-strong)}
-.forge-phone .forge-details-head{cursor:pointer}
-.forge-phone .forge-tools{bottom:calc(var(--forge-peek,80px) + 8px)}
-.forge-phone .forge-stepper{bottom:calc(var(--forge-peek,80px) + 52px)}
-.forge-phone .forge-view-list{bottom:calc(var(--forge-peek,80px) + 100px)}
-.forge-phone [data-sheet=peek] .forge-details{overflow:hidden;padding-bottom:15px}
-.forge-phone [data-sheet=peek] .forge-details-body>:not(.forge-details-head),
-.forge-phone [data-sheet=peek] .forge-details-head .forge-summary{display:none}
-.forge-part-sheet .forge-label-head h1{flex:1}
-.forge-sheet-actions{display:flex;gap:8px;margin-top:12px}
-.forge-sheet-actions button{background:var(--raised);border-radius:9px;flex:1;padding:7px}
-.forge-sheet-actions button:hover{color:var(--accent)}
+
 .next-shell{display:flex;flex-direction:column}.next-shell>.next-app{height:auto;flex:1;min-height:0}
 .version-notice:not([hidden]){flex:none;padding:10px 16px;background:var(--amber);color:var(--ink);text-align:center;font:600 14px var(--font)}
 
-.card.foreclosure-dashboard{
-  --bg2:var(--foreclosure-surface);--border:var(--foreclosure-line);
-  --fg:var(--foreclosure-text);--fg-dim:var(--foreclosure-dim);
-  --green:var(--foreclosure-confirmed);--blue:var(--foreclosure-confirmed);
-  --yellow:var(--foreclosure-warning);--red:var(--foreclosure-error);
-  min-width:312px;min-height:0;overflow:hidden;display:flex;flex-direction:column;
-  background:var(--foreclosure-canvas);color:var(--fg);container-type:inline-size;
-}
-.foreclosure-head{display:flex;align-items:center;gap:4px;padding:12px max(16px,3%);border-bottom:1px solid var(--border)}
-.foreclosure-head h1{font-size:18px;letter-spacing:.02em;margin:0 auto 0 0}
-.foreclosure-body{overflow:auto;min-height:0;flex:1;padding:clamp(16px,3.5cqw,44px) max(16px,4%) 26px}
-.foreclosure-content,.foreclosure-message{max-width:1200px;margin:0 auto}
-.foreclosure-body p:empty{display:none}
-.foreclosure-content .pipeline-header{align-items:flex-start;gap:12px;margin-bottom:10px}
-.foreclosure-content .pipeline-title{margin:0;font-size:clamp(18px,2.4cqw,28px)}
-.foreclosure-content .pipeline-updated{color:var(--fg-dim);font-size:12px;margin:5px 0 0}
-.foreclosure-content .pipeline-status{
-  border:1px solid var(--border);border-radius:999px;color:var(--fg);
-  font-size:12px;padding:5px 9px;white-space:nowrap
-}
-.foreclosure-content .pipeline-status:is([data-status=awaiting_propertyradar],[data-status=blocked]){color:var(--foreclosure-warning);border-color:currentColor}
-.foreclosure-content .pipeline-status:is([data-status=success],[data-status=verified],[data-status=scraping],[data-status=qualifying]){color:var(--foreclosure-confirmed);border-color:currentColor}
-.foreclosure-flow .pipeline-flow{
-  display:grid;align-items:stretch;grid-template-columns:repeat(4,minmax(0,1fr) 20px) minmax(0,1fr);gap:8px;
-  padding:12px 4px 16px;overflow:visible
-}
-.foreclosure-flow .pipeline-flow .pipeline-stage{
-  color:var(--fg);font:inherit;cursor:pointer;min-width:0;max-width:none;min-height:114px;
-  padding:16px 8px 14px;display:grid;align-content:center;justify-items:center;gap:4px
-}
-.foreclosure-flow .pipeline-stage:focus-visible,.foreclosure-details summary:focus-visible{outline:2px solid var(--foreclosure-confirmed);outline-offset:3px}
-.foreclosure-flow .pipeline-stage:is(:hover,:focus-visible){background:color-mix(in srgb,var(--bg2) 91%,var(--foreclosure-confirmed))}
-.foreclosure-flow .pipeline-stage.waiting .pipeline-stage-pulse{--stage-color:var(--foreclosure-warning)}
-.foreclosure-flow .stage-label{color:var(--fg);font-weight:700;overflow-wrap:anywhere}
-.foreclosure-flow .stage-secondary{margin:0;font-variant-numeric:tabular-nums}
-.foreclosure-flow .pipeline-flow .pipeline-arrow{align-self:center;width:auto;padding:0;font-size:20px}
-.foreclosure-coverage{border:1px solid var(--border);border-radius:9px;padding:11px 13px;background:var(--bg2)}
-.foreclosure-coverage>div{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;font-size:13px}
-.foreclosure-coverage span{color:var(--fg-dim);font-variant-numeric:tabular-nums}
-.foreclosure-coverage progress{display:block;appearance:none;width:100%;height:5px;margin-top:10px;border:0;border-radius:4px;overflow:hidden}
-.foreclosure-coverage progress::-webkit-progress-bar{background:var(--border)}
-.foreclosure-coverage progress::-webkit-progress-value{background:var(--foreclosure-confirmed);transition:width .3s ease}
-.foreclosure-body dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));gap:9px 14px;margin:0}
-.foreclosure-body dt{color:var(--fg-dim);font-size:12px}
-.foreclosure-body dd{margin:3px 0 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-.foreclosure-content .foreclosure-totals{grid-template-columns:repeat(4,minmax(0,1fr));margin:12px 0 18px}
-.foreclosure-totals>div{border:1px solid var(--border);border-radius:8px;background:var(--bg2);padding:10px 12px}
-.foreclosure-totals dd{font:700 22px var(--mono)}
-.foreclosure-details{display:grid;gap:8px}
-.foreclosure-details>details{margin:0}
-.foreclosure-details summary.pipeline-section-header{margin:0;color:var(--fg);cursor:pointer;font-size:12px}
-.foreclosure-details details[open] summary{margin-bottom:12px}
-.foreclosure-panel-body h3{font-size:13px;margin:0 0 8px}
-.foreclosure-panel-body section+section{margin-top:16px}
-.foreclosure-source-scroll{overflow-x:auto}
-.foreclosure-body table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:12px}
-.foreclosure-body :is(th,td){text-align:left;padding:6px 8px;border-bottom:1px solid var(--border)}
-.foreclosure-body td{white-space:nowrap}
-@container (max-width:740px){
-  .foreclosure-flow .pipeline-flow{display:flex;flex-direction:column;gap:5px}
-  .foreclosure-flow .pipeline-flow .pipeline-stage{
-    width:100%;min-height:48px;padding:8px 11px;grid-template-columns:29px minmax(0,1fr) minmax(0,1fr);
-    align-items:center;justify-items:start;column-gap:8px;text-align:left
-  }
-  .foreclosure-flow .pipeline-stage .stage-icon{font-size:20px;justify-self:center}
-  .foreclosure-flow .pipeline-stage .stage-label{margin-top:0}
-  .foreclosure-flow .stage-secondary{justify-self:end;text-align:right}
-  .foreclosure-flow .pipeline-flow .pipeline-arrow{transform:rotate(90deg);height:10px;line-height:10px;font-size:14px}
-  .foreclosure-content .foreclosure-totals{grid-template-columns:repeat(2,minmax(0,1fr))}
-}
-@media(max-width:599px){.card.foreclosure-dashboard{min-width:0}}
-@media(prefers-reduced-motion:reduce){
-  .foreclosure-flow :is(.pipeline-stage,.stage-icon,.pipeline-stage-pulse),.foreclosure-coverage progress::-webkit-progress-value{
-    animation:none!important;transition:none!important
-  }
-}
+/* Hosted dashboards: the host's private catalog boards in the classic hosted panel. */
+.card.hosted-dashboard{min-width:312px;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.hosted-head{display:flex;align-items:center;gap:4px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.hosted-head h1{font-size:18px;letter-spacing:.02em;margin:0 auto 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hosted-body{flex:1;min-height:0;display:flex}
+.hosted-body .modeler-3d{flex:1;min-height:0;display:flex;flex-direction:column}
+.hosted-body .modeler-header{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:8px 16px 0}
+.hosted-body .modeler-header h1{display:none}
+.hosted-body .modeler-controls{display:flex;gap:8px}
+.hosted-body .modeler-controls button{background:var(--raised);color:var(--text);border-radius:9px;padding:5px 10px;font:inherit;font-size:13px}
+.hosted-body .modeler-controls button:hover{color:var(--accent)}
+.hosted-body .modeler-status,.hosted-body .modeler-open-error{margin:6px 16px 0;color:var(--dim);font-size:12px}
+.hosted-body .modeler-open-error{color:var(--amber)}
+.hosted-body .modeler-3d[data-modeler-state=loaded] .modeler-status{display:none}
+.hosted-body .modeler-viewport{flex:1;min-height:0;display:flex;margin-top:8px}
+.hosted-body .modeler-viewport iframe{flex:1;width:100%;height:100%;border:0;background:var(--surface)}
+.popover .dashboard-retry{color:var(--amber)}
+@media(max-width:599px){.card.hosted-dashboard{min-width:0}}
 
 .next-lanes-member-stage{grid-column:2/4;grid-row:3;margin-top:4px;color:var(--dim);font-size:11px}
 .next-question-actions{justify-content:space-between}

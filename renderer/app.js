@@ -1046,7 +1046,7 @@ function providerLabelForHero(provider) {
 }
 
 function focusStreamId(streamId) {
-  // Specs dashboard nav-to-leader entry point. Reuses the existing
+  // Dashboard nav-to-chat entry point. Reuses the existing
   // assignToSlot affordance the Chats sidebar already uses.
   if (!streamId) return false;
   const streamSession = (state.chatStream.sessions || []).find(
@@ -2139,9 +2139,9 @@ function applyChatStreamPayload(payload) {
     return;
   }
   if (payload.type === 'specs.changed') {
-    // Push event from chat_streamd's filesystem watcher. The Specs dashboard
-    // registers a listener via window.__pentacleSpecsChangedListeners on
-    // mount; the polling fallback covers the case where this push is lost.
+    // Push event from chat_streamd's filesystem watcher. A dashboard adapter
+    // can register a listener via window.__pentacleSpecsChangedListeners on
+    // mount; its polling fallback covers the case where this push is lost.
     const listeners = window.__pentacleSpecsChangedListeners || [];
     for (const cb of listeners.slice()) {
       try { cb(payload); } catch (e) { console.warn('[specs.changed listener]', e); }
@@ -7845,7 +7845,7 @@ function startDashboardPolling() {
     if (state.dashboardPollToken !== token) return;
     inFlight = true;
     try {
-      // Pass refs so dashboards that need state (e.g. 0DTE selected trader)
+      // Pass refs so dashboards that need state (e.g. a selected row)
       // can read it without going through localStorage on every tick.
       const data = await db.pollFn(state.dashboardRefs);
       if (state.dashboardPollToken !== token) return; // stale generation

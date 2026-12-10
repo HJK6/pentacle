@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Desktop Cosmic Chat — visual states</title>
+  <style>
+    body { margin: 0; padding: 28px; background: #080b0a; color: #e6fff2; font-family: system-ui, sans-serif; }
+    h1 { font-size: 20px; letter-spacing: 0.5px; }
+    p { color: #9dc4b3; max-width: 680px; line-height: 1.5; }
+    ul { list-style: none; padding: 0; display: grid; gap: 10px; max-width: 520px; }
+    li { display: flex; align-items: baseline; justify-content: space-between; padding: 12px 14px; border: 1px solid rgba(120,255,160,0.16); }
+    a { color: #3dff66; text-decoration: none; font-size: 15px; }
+    .state-id { color: #7fa896; font-family: monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Desktop Cosmic Chat — visual state examples</h1>
+  <p>Baseline states of the cosmic-themed desktop chat surface. Each links a
+  self-contained page rendered with the shared cosmic CSS + renderers; the
+  PNG baselines under this directory are captured from these pages. The
+  structural hard gate is <code>npm run test:cosmic-visual</code>.</p>
+  <ul>
+    <li>
+        <a href="empty.html">Empty transcript</a>
+        <span class="state-id">empty</span>
+      </li>
+<li>
+        <a href="populated.html">Populated conversation</a>
+        <span class="state-id">populated</span>
+      </li>
+<li>
+        <a href="working.html">Working (no tool-row leak)</a>
+        <span class="state-id">working</span>
+      </li>
+<li>
+        <a href="question_single.html">Question — single select</a>
+        <span class="state-id">question_single</span>
+      </li>
+<li>
+        <a href="question_multiselect.html">Question — multiSelect</a>
+        <span class="state-id">question_multiselect</span>
+      </li>
+<li>
+        <a href="markdown_code.html">Markdown — code block</a>
+        <span class="state-id">markdown_code</span>
+      </li>
+<li>
+        <a href="markdown_table.html">Markdown — table</a>
+        <span class="state-id">markdown_table</span>
+      </li>
+  </ul>
+</body>
+</html>

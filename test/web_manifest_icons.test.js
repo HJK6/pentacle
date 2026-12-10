@@ -21,7 +21,7 @@ test('PWA icon artwork changes also change its manifest URL', () => {
 test('favicon and touch icons are versioned consistently across web windows', () => {
   const renderer = path.join(__dirname, '..', 'renderer');
   const main = fs.readFileSync(path.join(renderer, 'index.html'), 'utf8');
-  for (const file of ['index.html', 'asset_popout.html', 'designs.html']) {
+  for (const file of ['index.html', 'asset_popout.html']) {
     const html = fs.readFileSync(path.join(renderer, file), 'utf8');
     const links = [...html.matchAll(/<link rel="(?:icon|apple-touch-icon)"[^>]*href="([^"\n]+)"/g)];
     assert.ok(links.length > 0, `${file} declares an icon`);

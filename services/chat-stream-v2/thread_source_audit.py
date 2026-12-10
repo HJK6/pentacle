@@ -1,6 +1,7 @@
 """Source coverage from retained notice settlements and authenticated input receipts."""
 
 from collections import Counter, defaultdict
+from datetime import timedelta
 
 from retention import RetentionError
 from store_assistant_binding import front_desk_aliases_conn
@@ -117,10 +118,12 @@ def _retained_holds(conn, start, members):
 
     if start is None:
         return witnesses
+    # The receipt's whole-second clock can trail the held notice clock by one second.
+    send_floor = tags.timestamp(earliest - timedelta(seconds=1))[:19]
     try:
         sends = tags.history_query(conn, f"""SELECT rowid AS filing_rowid,* FROM {tags.RECEIPT_TABLE}
             WHERE rowid>? AND created_at>=? AND state='accepted' AND delivery='persisted'
-            AND reason='front_desk_held'""", (start.receipt_position, tags.timestamp(earliest)[:19])).fetchall()
+            AND reason='front_desk_held'""", (start.receipt_position, send_floor)).fetchall()
         for row in sends:
             hold = object_json(object_json(row["meta_json"]).get("_front_desk_delivery")).get("id")
             if isinstance(hold, str) and hold in members:
@@ -240,13 +243,12 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
         message, _ = peer.tell_status(row, start) if start is not None else (None, False)
         proof = message.entry.pointer if message else {}
         generation = proof.get("recipient_generation", delivery.get("proof_generation"))
-        desk = object_json(delivery.get("front_desk_binding"))
-        desk_proved = (generation and desk.get("generation") == generation
-                       and desk.get("stream_id") == recipient and type(desk.get("revision")) is int)
-        if desk_proved:
+        if peer.desk_binding_matches(delivery):
             area = "front_desk"
         elif generation and proof.get("recipient_lane_id"):
             area = "bound_lead"
+        elif message and message.unknown is None and peer.direct_tell_recipient(row, payload, delivery, reply):
+            area = "other"
         else:
             area = "unattributed"
         sender_kind = delivery.get("sender_kind")
@@ -274,6 +276,8 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
             gap = ({"operator": "operator_tell_source_out_of_scope",
                     "service": "untyped_service_tell_source_out_of_scope"}.get(sender_kind)
                    if verified else None)
+            if peer.authenticated_peer(delivery) and delivery["from_stream_id"] == recipient:
+                gap = peer.SELF_TELL_SOURCE_GAP
             if gap is None:
                 gap = "tell_recipient_unproved" if area == "unattributed" else "tell_source_unclassified"
             subjects = (message.entry.subject,) if area != "unattributed" and message and not message.unknown else ()

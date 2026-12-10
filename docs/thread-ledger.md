@@ -95,11 +95,25 @@ The first enabled filing tick records when peer ingress begins. Filing reads
 confirmed tells from `v2_tell_deliveries` and the first proved send delivery
 from the winning request in `v2_send_receipts`. Pending tells are rechecked
 by ID in bounded rounds because confirmation can update the same source row.
-Authenticated peer tells and sends to the front desk or a generation-proved
-bound lead file under their respective identities. For an input retained by
-a hold or drop, the original receipt can establish its source even before
-pane delivery. Outbox wrappers link to the underlying event. Self-input and
-pre-activation history stay in their original records.
+Authenticated direct peer tells file for every recipient when the confirmed
+receipt retains the original recipient stream, generation and session birth.
+Peer sends keep their front-desk and generation-proved lead scope. A hold or
+drop can establish its source before pane delivery through the original
+receipt. Outbox wrappers link to the underlying event. The direct tell source
+and delivery use the same native tell ID. Verified self-tells keep their
+delivery and have a named source exception.
+
+The one-time direct tell replay visits retained exact receipt keys through
+the prior filing cursors, starting at the existing rollout and ingress
+activation boundary. The audit reports replay progress separately. The replay
+keeps original occurrence times and uses the existing source and delivery
+identity. It also reads sealed receipt exports in the
+`direct-tell-receipt-sources` directory beside the daemon's SQLite database.
+The release owner installs those files under their SHA256 filenames. Each
+archived entry retains the file hash and exact receipt key for rebuild.
+A receipt present in both places has one source and one delivery entry.
+An ordinary tell to another recipient has no lane admission or subscription
+action.
 
 Both verbs use the `tell` kind. A tell's leading START, GATE, BLOCKER or END
 becomes its detail. An unlabelled tell or a send has detail `none`. The
@@ -157,6 +171,40 @@ reconstructed from the report store and notice entries from the retained
 outbox or typed tell receipt. Rebuild keeps existing tag episodes. A source
 that has aged out stays visible as missing.
 
+### Outbox source joins
+
+An explicit `thread_subject` carries the exact kind, stream and ID of an
+existing source. The audit then checks that the source entry is filed. Older
+subscription copies with only `lane_event_id` need a unique retained lane
+publication, or a retained event that records a real completion.
+
+| Source | Retained identity | Fixture |
+| --- | --- | --- |
+| Tell | Recipient stream and `tell:<tell_id>` or `send:<request_id>` in `thread_subject` | `test_outbox_explicit_source_triple` and the tell case in `test_stored_desk_row_matches_filed_delivery` |
+| Report, including a filed report failure | Accepted `report_id` and reporter stream. Authority wrappers use `completion_report_id` with the retained report or legacy composite report. | `test_outbox_wrappers_reuse_their_canonical_sources` |
+| Typed notice | Producer occurrence from `dedupe_key`, with `notice_id` as its fallback. Each ordinary outbox kind has its own case. | `test_outbox_notice_uses_producer_occurrence_key` |
+| Fleet snapshot | Independent digest `notice_id`, with the retained original ID for a trimmed legacy digest | `test_typed_outbox_source_rebuild` |
+| Error alert | Notification ID, revision and awareness flag. An error digest resolves its original member sources. | `test_error_alert_rebind_preserves_occurrence_not_recipient_key` and `test_typed_error_digest_audits_its_original_alert_source` |
+| Work item tracking and desk copy | Reminder occurrence and retained `lead_notice_id` for an escalated copy | `test_tracking_rebuild_uses_retained_desk_copy` |
+| Ruling and authority notices | Retained ruling request ID or the producer's occurrence key, according to the notice detail | `test_typed_outbox_source_rebuild` |
+| Lane update | Lane event ID, publication event ID, stream, and exact lane and source IDs identify the canonical `publication_key` | Four lane-update cases in `test_stored_desk_row_matches_filed_delivery` |
+| Spec completion | `lane_event_id` of a first transition to completed, or the explicit completion subject | `test_outbox_wrappers_reuse_their_canonical_sources` and the completion case in `test_stored_desk_row_matches_filed_delivery` |
+| Spec change | `spec_id@commit_sha` in `thread_subject` | `test_outbox_explicit_source_triple` |
+| Request | Requester stream and request ID in `thread_subject` | `test_outbox_explicit_source_triple` |
+| Direct message | Recipient stream and send request ID in `thread_subject` | `test_outbox_explicit_source_triple` |
+| Direct reply | Recipient stream and reply event ID in `thread_subject` | `test_outbox_explicit_source_triple` |
+| Operator message | Composite stream and original input ID in `thread_subject` | `test_outbox_explicit_source_triple` |
+| Publication | Composite stream and publication key in `thread_subject` | `test_outbox_explicit_source_triple` |
+| Question and answer | Question ID. A notification-answer wrapper uses its retained `question_id`. | `test_outbox_explicit_source_triple` and `test_outbox_wrappers_reuse_their_canonical_sources` |
+| Ruling | Ruling request ID with a retained verdict, or an explicit ruling subject | `test_outbox_wrappers_reuse_their_canonical_sources` |
+| Heartbeat run and failure | Stream and run or failure ID in `thread_subject` | `test_outbox_explicit_source_triple` |
+| Delivery | Existing logical delivery ID in `thread_subject` | `test_outbox_explicit_source_triple` |
+
+`test_outbox_lane_source_requires_exact_unique_publication_or_completion`
+keeps absent events, missing or conflicting publications, and non-completion
+transitions unresolved. A carrier without its own source uses its exact
+member or admission links.
+
 ## Delivery decisions
 
 With filing enabled, delivery entries record the daemon's disposition for
@@ -181,6 +229,11 @@ that matches the retained witness. Notice attribution requires an exact retained
 routing key or notice proof. The audit counts other inputs as unattributed by
 candidate notice kind, or as `unknown` if no kind survives. Tell receipt counts
 include the sender kind and its authenticated service identity when recorded.
+The direct peer tell census starts from confirmed physical receipts across all
+recipient streams. It reports source and delivery coverage independently of
+whether the filing decision ran. A missing recipient binding remains visible
+as a coverage gap. The census shows retained event anchors and receipt-only
+confirmation separately.
 Generation-fenced queue inputs retain the queue notice ID before the first
 possible paste. Earlier unstamped inputs during the Slice 1 rollout have a
 separate count by notice kind, bounded by the filing and receipt-stamp rollout

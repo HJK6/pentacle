@@ -83,7 +83,7 @@ def _tell(conn, subject, pointer):
     identity = pointer.get("tell_id")
     if pointer.get("request_id"):
         return _send(conn, subject, pointer)
-    row = _tell_row(conn, identity) if identity else None
+    row = peer.retained_tell(conn, identity, pointer.get("receipt_source")) if identity else None
     receipt, _ = actual._tell_payload(row) if row is not None else ({}, {})
     logical_id = receipt.get("front_desk_hold_id") or (f"tell:{identity}" if row is not None else None)
     address = _peer_address(conn, subject, pointer)
@@ -200,7 +200,8 @@ def _source_witness(conn, event, pointer, desk):
     if event.kind == "ruling":
         return Witness("outbox", "assistant-lane-ruling-result:" + event.subject[2])
     if event.kind == "lane_update":
-        row = tags.history_query(conn, f"""SELECT rowid FROM {tags.PUBLICATION_TABLE}
+        # Publication positions use the hot table that filing reads.
+        row = conn.execute(f"""SELECT rowid FROM {tags.PUBLICATION_TABLE}
             WHERE stream_id=? AND publication_key=?""", event.subject[1:]).fetchone()
         return Witness("subscription", position=row[0] if row is not None else 0)
     if identity := pointer.get("lane_event_id"):

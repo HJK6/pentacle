@@ -646,9 +646,6 @@ const SCENARIOS = [
   ['web-voice-answers', webVoiceAnswers],
   ['web-dashboards-revamp', webDashboardsRevamp],
   ['dashboard_catalog', dashboardCatalog],
-  ['model-library-publish', require('./model_library_scenario.cjs').modelLibraryPublish],
-  ['model-library-picture', require('./model_library_scenario.cjs').modelLibraryPicture],
-  ['design-gallery', require('./design_gallery_scenario.cjs').designGallery],
   // Reloads the page at both ends and injects only the frozen lane wire fixture; runs before closed-chat-slot.
   ['web-work-lanes', webWorkLanes],
   // Drives the sidebar Scheduled section against the seeded rule and one-shot; leaves them as found except the edited time.
@@ -662,7 +659,8 @@ const SCENARIOS = [
   ['composer-draft-retire', composerDraftRetire],
   ...require('./next_design_scenarios.cjs'),
   ...require('./next_picture_scenarios.cjs'),
-  ['next-composer', require('./next_scenarios').composer],
+  ['next-hosted-dashboards', require('./next_hosted_dashboards_scenario.cjs').nextHostedDashboards],
+  ['next-dashboards-design-only', require('./next_dashboards_design_only_scenario.cjs').nextDashboardsDesignOnly],
   ['next-settings-width', require('./next_settings_scenarios').width],
   ['next-settings-mic', require('./next_settings_scenarios').mic],
   ['next-settings-scrollbars', require('./next_settings_scenarios').scrollbars],
@@ -718,9 +716,6 @@ const SCENARIOS = [
   ['next-scroll-focus', require('./next_scenarios').scrollAndFocus],
   ['next-new-chat-parity', require('./next_scenarios').newChatParity],
   ['closed-chat-slot', closedChatSlot],
-  // Forge owns additional Chrome processes for its renderer and publisher.
-  // Run those fixtures after the shared workspace's frame-timing checks.
-  ...require('./next_forge_scenarios.cjs'),
   // Host-restart walk runs LAST: it tears the host process (and briefly the
   // daemon) down, so it must not disturb the deterministic scenarios above.
   ['reliability-viewport-fixture', require('./reliability_fixtures').viewportReliability],
