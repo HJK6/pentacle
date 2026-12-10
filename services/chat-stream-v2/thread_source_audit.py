@@ -1,6 +1,7 @@
 """Source coverage from retained notice settlements and authenticated input receipts."""
 
 from collections import Counter, defaultdict
+from datetime import timedelta
 
 from retention import RetentionError
 from store_assistant_binding import front_desk_aliases_conn
@@ -117,10 +118,12 @@ def _retained_holds(conn, start, members):
 
     if start is None:
         return witnesses
+    # The receipt's whole-second clock can trail the held notice clock by one second.
+    send_floor = tags.timestamp(earliest - timedelta(seconds=1))[:19]
     try:
         sends = tags.history_query(conn, f"""SELECT rowid AS filing_rowid,* FROM {tags.RECEIPT_TABLE}
             WHERE rowid>? AND created_at>=? AND state='accepted' AND delivery='persisted'
-            AND reason='front_desk_held'""", (start.receipt_position, tags.timestamp(earliest)[:19])).fetchall()
+            AND reason='front_desk_held'""", (start.receipt_position, send_floor)).fetchall()
         for row in sends:
             hold = object_json(object_json(row["meta_json"]).get("_front_desk_delivery")).get("id")
             if isinstance(hold, str) and hold in members:

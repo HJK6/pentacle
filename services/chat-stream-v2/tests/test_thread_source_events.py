@@ -810,6 +810,15 @@ def test_audit_preserves_partial_placement_and_missing_native_witness(tmp_path, 
 @pytest.mark.parametrize("carrier_path", ["genuine_wake", "deadline"])
 @pytest.mark.parametrize("second_verb", ["tell", "send"])
 def test_held_audit_counts_original_sources_once(tmp_path, monkeypatch, carrier_path, second_verb):
+    _check_held_audit_sources(tmp_path, monkeypatch, carrier_path, second_verb)
+
+
+def test_held_audit_keeps_previous_second_send_receipt(tmp_path, monkeypatch):
+    _check_held_audit_sources(tmp_path, monkeypatch, "genuine_wake", "send", previous_second=True)
+
+
+def _check_held_audit_sources(tmp_path, monkeypatch, carrier_path, second_verb, *, previous_second=False):
+    from datetime import timedelta
     import time
 
     import thread_tags as tags
@@ -857,6 +866,25 @@ def test_held_audit_counts_original_sources_once(tmp_path, monkeypatch, carrier_
         await filing.tick()
         entries = (await ledger.request("timeline", {"stream": SEAT_A}, OPERATOR))["entries"]
         assert {"tell:held-one", f"{second_verb}:held-two"} <= {entry["subject_id"] for entry in entries}
+        if previous_second:
+            def set_receipt_boundary(conn):
+                first_stamp, = conn.execute("SELECT created_at FROM v2_outbound_notices WHERE notice_id=?",
+                                            (first_hold_id,)).fetchone()
+                first_second = tags.instant(first_stamp).replace(microsecond=0)
+                receipt, = conn.execute("""
+                    SELECT rowid, json_extract(meta_json,'$._front_desk_delivery.id') AS hold_id
+                    FROM v2_send_receipts WHERE request_id='held-two' AND reason='front_desk_held'
+                      AND state='accepted' AND delivery='persisted'
+                """).fetchall()
+                # A clock tick can stamp the send receipt one second before its own hold.
+                with conn:
+                    conn.execute("UPDATE v2_outbound_notices SET created_at=? WHERE notice_id=?",
+                                 (tags.timestamp(first_second + timedelta(seconds=1, microseconds=8)),
+                                  receipt["hold_id"]))
+                    conn.execute("UPDATE v2_send_receipts SET created_at=? WHERE rowid=?",
+                                 (first_second.strftime("%Y-%m-%dT%H:%M:%SZ"), receipt["rowid"]))
+
+            await h.store.submit(set_receipt_boundary)
         audit = await ledger.request("audit", {}, OPERATOR)
         group, = audit["notice_coverage"]["groups"]
         assert (group["path"], group["carrier_path"], group["total"], group["filed"]) == (
