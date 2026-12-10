@@ -12,11 +12,7 @@ const { Unicode11Addon } = require('@xterm/addon-unicode11');
 const { WebglAddon } = require('@xterm/addon-webgl');
 const layout = require('./layout');
 const pictures = require('./picture');
-const { createComposerViewer } = require('./composer_viewer');
-const { createForeclosureViewer } = require('./foreclosure_viewer');
 const { createDesignViewer } = require('./design_viewer');
-const { buildForgePath, initialForgeRoute, replaceForgeAddress } = require('./forge_location');
-const { createForgeViewer } = require('./forge_viewer');
 const { dashboardChoices } = require('./dashboard_choices');
 const { createHostedDashboards } = require('./hosted_dashboards');
 const hostedPanel = require('../dashboards/modeler-3d');
@@ -187,31 +183,8 @@ const designViewer = createDesignViewer(designCard, {
   onClose: closeDashboard,
 });
 designCard.querySelector('.design-bar').dataset.grab = 'dash';
-const composerCard = node('section', 'card composer-card', stage);
-composerCard.setAttribute('aria-label', 'Composer');
-composerCard.dataset.pane = 'dash';
-composerCard.hidden = true;
-const forgeCard = node('section', 'card forge-card', stage);
-forgeCard.setAttribute('aria-label', 'Forge');
-forgeCard.dataset.pane = 'dash';
-forgeCard.hidden = true;
-const foreclosureAvailable = config.dashboards?.foreclosureAvailable === true;
-const foreclosureCard = node('section', 'card foreclosure-dashboard', stage);
-foreclosureCard.setAttribute('aria-label', 'Foreclosure Pipeline');
-foreclosureCard.dataset.pane = 'dash';
-foreclosureCard.hidden = true;
-const foreclosureHead = node('header', 'foreclosure-head', foreclosureCard);
-foreclosureHead.dataset.grab = 'dash';
-const foreclosureTitle = node('h1', '', foreclosureHead);
-foreclosureTitle.textContent = 'Foreclosure Pipeline';
-const foreclosureFull = button('Full screen', icons.full, 'icon-button');
-foreclosureFull.onclick = toggleDashboardFullScreen;
-const foreclosureClose = button('Close foreclosure dashboard', icons.close, 'icon-button');
-foreclosureClose.onclick = closeDashboard;
-foreclosureHead.append(foreclosureFull, foreclosureClose);
-const foreclosureBody = node('div', 'foreclosure-body', foreclosureCard);
-let foreclosureViewer;
-// Hosted dashboards are this host's private catalog entries, opened in the classic hosted panel.
+// Catalog dashboards are this host's private catalog entries: hosted views open in the
+// classic hosted panel, web-adapter boards mount through the catalog loader.
 const hostedCard = node('section', 'card hosted-dashboard', stage);
 hostedCard.setAttribute('aria-label', 'Hosted dashboard');
 hostedCard.dataset.pane = 'dash';
@@ -231,14 +204,21 @@ const hostedDashboards = createHostedDashboards({
   onChange: () => {
     if (state.popover === 'dashboards') renderPopover();
     // A board no longer in the catalog closes; an outage keeps the cached entries.
-    const open = state.layout.dash?.startsWith('hosted:') ? state.layout.dash.slice(7) : null;
-    if (open && !hostedDashboards.find(open)) closeDashboard();
+    const open = catalogSlotId(state.layout.dash);
+    if (open && catalogSlot(hostedDashboards.find(open)) !== state.layout.dash) closeDashboard();
   },
 });
-let forgeViewer;
-let forgeOpen = false;
-let lastForgeTarget = null;
-let composerViewer;
+const catalogSlot = entry => entry ? (entry.kind === 'web-adapter' ? 'adapter:' : 'hosted:') + entry.id : null;
+const catalogSlotId = slot => /^(?:hosted|adapter):/.test(slot || '') ? slot.slice(slot.indexOf(':') + 1) : null;
+function mountCatalogEntry(entry) {
+  if (entry.kind === 'web-adapter') {
+    const mounted = hostedDashboards.mountAdapter(entry.id, hostedBody,
+      { mode: 'interactive', width: hostedBody.clientWidth, onClose: closeDashboard, onFullScreen: toggleDashboardFullScreen });
+    return () => { hostedDashboards.unmountAdapter(mounted); hostedBody.replaceChildren(); delete hostedBody.dataset.boardState; };
+  }
+  const refs = hostedPanel.mount(hostedBody, { hostedUrl: entry.url, name: entry.name });
+  return () => hostedPanel.unmount(refs);
+}
 let designOpen = false;
 let currentDesignPath = null;
 const pictureCard = node('section', 'card picture-card', stage);
@@ -820,10 +800,9 @@ function renderPopover() {
   if (state.popover === 'limits' && limitsControl) { limitsControl.update({ limits: store.getLimits(), hosts: state.hosts }); return; }
   popover.replaceChildren();
   if (state.popover === 'dashboards') {
-    const actions = { Design: openDesign, Forge: openForge, Foreclosure: openForeclosure, Composer: openComposer };
     const visible = layout.fits(state.layout, innerWidth).cards.includes('dash');
-    const choices = dashboardChoices(innerWidth, visible ? state.layout.dash : null, { foreclosure: foreclosureAvailable, hosted: hostedDashboards.state });
-    for (const { name, active, hostedId, retry } of choices) {
+    const choices = dashboardChoices(innerWidth, visible ? state.layout.dash : null, { hosted: hostedDashboards.state });
+    for (const { name, active, hostedId, adapterId, retry } of choices) {
       const row = button(name, '', retry ? 'dashboard-choice dashboard-retry' : 'dashboard-choice');
       row.textContent = name;
       if (retry) {
@@ -833,8 +812,9 @@ function renderPopover() {
         row.onclick = () => {
           closePopover();
           if (active) closeDashboard();
-          else if (hostedId) openHosted(hostedId);
-          else actions[name]();
+          else if (hostedId) openCatalog('hosted:' + hostedId);
+          else if (adapterId) openCatalog('adapter:' + adapterId);
+          else openDesign();
         };
       }
       popover.append(row);
@@ -940,53 +920,25 @@ function syncLayout(admitted = null) {
     card.setVisible(visible.cards.includes(key), state.layout.solo === key, overlay);
   }
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
-  const composerVisible = visible.cards.includes('dash') && state.layout.dash === 'composer';
-  if (composerVisible === composerCard.hidden) {
-    composerCard.hidden = !composerVisible;
-    if (composerVisible) {
-      composerViewer ??= createComposerViewer(composerCard, { onFullScreen: toggleDashboardFullScreen, onClose: closeDashboard, loadFeatured: loadFeaturedMelody });
-      composerViewer.show();
-      composerCard.querySelector('.composer-head').dataset.grab = 'dash';
-    } else {
-      composerViewer?.hide();
-    }
-  }
-  const forgeSelected = state.layout.dash?.startsWith('forge:');
-  forgeCard.hidden = !visible.cards.includes('dash') || !forgeSelected;
-  const foreclosureVisible = visible.cards.includes('dash') && state.layout.dash === 'foreclosure';
-  if (foreclosureVisible === foreclosureCard.hidden) {
-    foreclosureCard.hidden = !foreclosureVisible;
-    if (foreclosureVisible) {
-      foreclosureViewer ??= createForeclosureViewer(foreclosureBody, () => cc.getPipelineStats());
-      foreclosureViewer.show();
-    } else foreclosureViewer?.hide();
-  }
-  const hostedId = visible.cards.includes('dash') && state.layout.dash?.startsWith('hosted:') ? state.layout.dash.slice(7) : null;
-  const hostedEntry = hostedId ? hostedDashboards.find(hostedId) : null;
-  if ((hostedMounted?.id ?? null) !== (hostedEntry?.id ?? null)) {
-    if (hostedMounted) hostedPanel.unmount(hostedMounted.refs);
+  const catalogId = visible.cards.includes('dash') ? catalogSlotId(state.layout.dash) : null;
+  const catalogEntry = catalogId ? hostedDashboards.find(catalogId) : null;
+  const openSlot = catalogSlot(catalogEntry) === state.layout.dash ? state.layout.dash : null;
+  if ((hostedMounted?.slot ?? null) !== openSlot) {
+    hostedMounted?.unmount();
     hostedMounted = null;
-    if (hostedEntry) {
-      hostedTitle.textContent = hostedEntry.name;
-      hostedMounted = { id: hostedEntry.id, refs: hostedPanel.mount(hostedBody, { hostedUrl: hostedEntry.url, name: hostedEntry.name }) };
+    if (openSlot) {
+      hostedTitle.textContent = catalogEntry.name;
+      hostedCard.hidden = false;
+      hostedMounted = { slot: openSlot, unmount: mountCatalogEntry(catalogEntry) };
     }
   }
   hostedCard.hidden = !hostedMounted;
-  const dashboardVisible = !designCard.hidden || !forgeCard.hidden || composerVisible || foreclosureVisible || !hostedCard.hidden;
-  forgeViewer?.setFullScreen(state.layout.solo === 'dash');
+  const dashboardVisible = !designCard.hidden || !hostedCard.hidden;
   stage.classList.toggle('has-design', dashboardVisible);
   pictureCard.hidden = !visible.cards.includes('dash') || !layout.isPicture(state.layout.dash);
   stage.classList.toggle('has-picture', !pictureCard.hidden);
   const full = designCard.querySelector('.design-full');
   const fullLabel = state.layout.solo === 'dash' ? 'Leave full screen' : 'Full screen';
-  const composerFull = composerCard.querySelector('[data-action="fullscreen"]');
-  if (composerFull) {
-    composerFull.setAttribute('aria-label', fullLabel);
-    composerFull.title = fullLabel;
-  }
-  foreclosureFull.hidden = innerWidth < layout.PHONE_WIDTH;
-  foreclosureFull.setAttribute('aria-label', fullLabel);
-  foreclosureFull.title = fullLabel;
   hostedFull.hidden = innerWidth < layout.PHONE_WIDTH;
   hostedFull.setAttribute('aria-label', fullLabel);
   hostedFull.title = fullLabel;
@@ -1021,15 +973,7 @@ function syncLayout(admitted = null) {
     designViewer.close();
     history.replaceState(history.state, '', '/');
   }
-  if (forgeOpen && !forgeSelected) {
-    forgeOpen = false;
-    forgeViewer.close();
-    history.replaceState(history.state, '', '/');
-  }
   if (state.popover === 'dashboards') renderPopover();
-  if (state.layout.dash !== 'composer' && location.hash === '#composer') {
-    history.replaceState(history.state, '', '/');
-  }
   if (switchSeat && cards[switchSeat].element.hidden) closePopover();
   paintChatStatus();
   anchorPopover();
@@ -1080,45 +1024,9 @@ function toggleDashboardFullScreen() {
   syncLayout();
 }
 
-function openForge(target = lastForgeTarget) {
+function openCatalog(slot) {
   closePopover();
-  const path = buildForgePath(target, 'workspace');
-  state.layout = layout.show(state.layout, 'dash', 'forge:' + path, innerWidth);
-  syncLayout();
-  forgeViewer ??= createForgeViewer(forgeCard, {
-    onNavigate(next) {
-      lastForgeTarget = next;
-      state.layout = { ...state.layout, dash: 'forge:' + buildForgePath(next, 'workspace') };
-      replaceForgeAddress(window, next, 'workspace');
-    },
-    onFullScreen: toggleDashboardFullScreen,
-    onClose: closeDashboard,
-  });
-  forgeOpen = true;
-  forgeViewer.setFullScreen(state.layout.solo === 'dash');
-  void forgeViewer.open(target);
-}
-
-function openForeclosure() {
-  closePopover();
-  state.layout = layout.show(state.layout, 'dash', 'foreclosure', innerWidth);
-  if (state.layout.solo !== 'dash') state.layout = layout.toggleFullScreen(state.layout, 'dash', innerWidth);
-  syncLayout();
-}
-
-// The starter composition an authenticated host can offer; it is stored in Melody's one-voice format.
-const loadFeaturedMelody = () => fetch('/api/melody/featured', { cache: 'no-store' }).then(response => response.ok ? response.json() : null);
-
-function openComposer() {
-  closePopover();
-  state.layout = layout.show(state.layout, 'dash', 'composer', innerWidth);
-  syncLayout();
-  history.replaceState(history.state, '', '/#composer');
-}
-
-function openHosted(id) {
-  closePopover();
-  state.layout = layout.show(state.layout, 'dash', 'hosted:' + id, innerWidth);
+  state.layout = layout.show(state.layout, 'dash', slot, innerWidth);
   syncLayout();
 }
 
@@ -1129,7 +1037,7 @@ function closeDashboard() {
 
 const stageLayout = mountStageLayout({
   stage, brand, onAssistantDrop: () => { if (!assistant.hidden) assistantComposerControl?.focus(); }, panes: () => ({ assistant, chat: cards.chat.element, chat2: cards.chat2.element,
-    dash: !pictureCard.hidden ? pictureCard : !forgeCard.hidden ? forgeCard : !composerCard.hidden ? composerCard : !foreclosureCard.hidden ? foreclosureCard : !hostedCard.hidden ? hostedCard : designCard, lanes: lanesCard }),
+    dash: !pictureCard.hidden ? pictureCard : !hostedCard.hidden ? hostedCard : designCard, lanes: lanesCard }),
   getState: () => state.layout,
   onLayout: next => { state.layout = next; syncLayout(); },
   onLift: () => { closePopover(); dismissOverlay(); },
@@ -1259,10 +1167,6 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     return;
   }
-  if (!forgeCard.hidden && (forgeCard.contains(event.target) || event.target === document.body) && forgeViewer?.handleKey(event)) {
-    event.preventDefault();
-    return;
-  }
   if (event.key === 'Escape' && state.layout.solo && innerWidth >= layout.PHONE_WIDTH) {
     state.layout = layout.toggleFullScreen(state.layout, state.layout.solo, innerWidth);
     syncLayout();
@@ -1278,7 +1182,7 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', () => { stageLayout.cancel(); syncLayout(); });
 assistant.addEventListener('focusin', () => usePane('assistant'));
 assistant.addEventListener('pointerdown', () => usePane('assistant'));
-for (const dashboard of [designCard, forgeCard, composerCard, foreclosureCard, hostedCard]) {
+for (const dashboard of [designCard, hostedCard]) {
   dashboard.addEventListener('pointerdown', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
   dashboard.addEventListener('focusin', () => { state.layout = layout.markUsed(state.layout, 'dash'); });
 }
@@ -1349,10 +1253,7 @@ cc.onDisconnect?.(({ epoch }) => {
 });
 cc.onReconnect?.(({ epoch }) => { recoveryEpoch = epoch; inventoryIds = null; void loadSnapshot().catch(() => {}); checkForUpdate(); });
 const designRoute = initialDesignRoute(window, 'workspace');
-const forgeRoute = initialForgeRoute(window, 'workspace');
 if (designRoute) openDesign(designRoute.target);
-else if (forgeRoute) openForge(forgeRoute.target);
-else if (location.hash === '#composer' || location.hash === '#melody') openComposer();
 else syncLayout();
 document.addEventListener('visibilitychange', paintChatStatus);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });

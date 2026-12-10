@@ -60,7 +60,6 @@ const PUSH_EVENTS = [
 const UNIMPLEMENTED = {
   'chat-stream:chat-pop-out': 'no handler on either transport; web popout (window.open) deferred to the web-mode popout follow-up spec',
   'chat-stream:chat-dock': 'no handler on either transport; paired with chat-pop-out, deferred to the web-mode popout follow-up spec',
-  'dashboard:pipeline-stats': 'requires a configured foreclosure reader on the operator web host',
   'dashboard:business-stats': 'no dashboard provider in the public desktop',
   'dashboard:pentacle-mobile-testing-stats': 'no dashboard provider in the public desktop',
   'dashboard:set-batch-gate': 'no dashboard provider in the public desktop',
@@ -151,7 +150,6 @@ function createCcHandlers({
   buildId = null,
   hostedDashboardAuthMode = 'unknown',
   authorizeLaneShow = () => false,
-  readForeclosure = null,
   monotonicNow = () => performance.now(),
   wallNow = () => Date.now(),
 }) {
@@ -228,10 +226,8 @@ function createCcHandlers({
   function publicConfig() {
     const { token, tokenPath, ...chatStream } = CONFIG.chatStream || {};
     const { startCommand, ...mic } = CONFIG.mic || {};
-    // Keep private paths and hub settings on the host. Only the presence of
-    // an enabled foreclosure reader is sent to the browser.
-    const { catalogRoot, designLibraryRoot, foreclosure, foreclosureAvailable, ...dashboards } = CONFIG.dashboards || {};
-    if (readForeclosure) dashboards.foreclosureAvailable = true;
+    // Keep private paths, server modules and hub settings on the host.
+    const { catalogRoot, designLibraryRoot, serverModules, ...dashboards } = CONFIG.dashboards || {};
     return { ...CONFIG, mic, chatStream, ...(CONFIG.dashboards ? { dashboards } : {}), hostIds: CONFIG.chatStream?.hosts || ['local'], platform: process.platform,
       hostname: os.hostname(), isClient: Boolean(CONFIG.remote), configError: configError?.message || null, configWarnings,
       buildId, hostedDashboardAuthMode };
@@ -436,9 +432,7 @@ function createCcHandlers({
       }
     });
 
-    if (readForeclosure) target.handle('dashboard:pipeline-stats', (event, batch) => readForeclosure(event.sender, batch));
     target.handle('dashboard:list', () => ({ ok: true, boards: [] }));
-    target.handle('ui-review:list-artifacts', () => []);
     target.handle('specs:list', (_event, filter) => command(() => chatStreamClient.specsList(filter)));
     target.handle('specs:get', (_event, id) => command(() => chatStreamClient.specsGet(id)));
     target.handle('specs:drive', (_event, id, options, caller) => command(() => chatStreamClient.specsDrive(id, options, caller)));

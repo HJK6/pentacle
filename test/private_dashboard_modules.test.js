@@ -139,3 +139,50 @@ test('guard: forged and missing identities get 401 on private files, private mod
     assert.deepEqual(calls(), []);
   });
 });
+
+function fakeReply() {
+  const listeners = {};
+  return { headersSent: false, status: 0, headers: {}, body: '', destroyed: false,
+    setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+    writeHead(status, headers = {}) { this.status = status; Object.assign(this.headers, headers); this.headersSent = true; return this; },
+    write(chunk) { this.body += chunk; return true; },
+    end(body = '') { this.body += body; this.writableEnded = true; listeners.finish?.(); return this; },
+    on(name, fn) { listeners[name] = fn; }, destroy() { this.destroyed = true; listeners.close?.(); } };
+}
+const unitRoute = (entries, extra = {}) => {
+  const lines = [];
+  const { createPrivateModules } = require('../server/private_modules');
+  return { lines, route: createPrivateModules({ entries, enabled: true, isOperator: () => true, originAllowed: () => true, log: line => lines.push(line), ...extra }) };
+};
+const unitGet = (route, url) => { const res = fakeReply(); return route.handle({ method: 'GET', url, headers: {} }, res, url, {}).then(() => res); };
+
+test('invalid, duplicate and unsafe entries disable only their own id', async t => {
+  const root = temp(t), modules = writeModules(root);
+  const writable = path.join(root, 'writable-module.cjs');
+  fs.copyFileSync(modules.fixture, writable); fs.chmodSync(writable, 0o666);
+  const { lines, route } = unitRoute([
+    { id: 'Bad_Id', path: modules.fixture }, { id: 'twice', path: modules.fixture }, { id: 'twice', path: modules.fixture },
+    { id: 'relative', path: 'fixture-module.cjs' }, { id: 'bad-methods', path: modules.fixture, methods: 'GET' },
+    { id: 'writable', path: writable, options: { tag: 'w' } }, { id: 'fine', path: modules.fixture, options: { tag: 'ok' } }]);
+  for (const id of ['twice', 'relative', 'bad-methods']) assert.equal((await unitGet(route, `/dashboards/private-api/${id}/x`)).status, 404, id);
+  assert.equal((await unitGet(route, '/dashboards/private-api/writable/x')).status, 503, 'a writable module never loads');
+  assert.equal((await unitGet(route, '/dashboards/private-api/fine/x')).status, 200);
+  assert.ok(lines.some(line => line.includes('duplicate id')) && lines.some(line => line.includes('invalid id')));
+  assert.ok(lines.every(line => !line.includes(root)), 'logs name ids, not paths');
+});
+
+test('a module that fails after headers is cut off, and a silent one times out', async t => {
+  const root = temp(t);
+  const late = path.join(root, 'late-module.cjs');
+  fs.writeFileSync(late, 'module.exports.create = () => async (req, res) => { res.writeHead(200); res.write("a"); throw new Error("late"); };\n');
+  const silent = path.join(root, 'silent-module.cjs');
+  fs.writeFileSync(silent, 'module.exports.create = () => (req, res) => { res.writeHead(200); };\n');
+  const { route } = unitRoute([{ id: 'late', path: late }, { id: 'silent', path: silent }], { idleMs: 50 });
+  const cut = await unitGet(route, '/dashboards/private-api/late/x');
+  assert.equal(cut.status, 200);
+  assert.equal(cut.destroyed, true);
+  const quiet = await unitGet(route, '/dashboards/private-api/silent/x');
+  assert.equal(quiet.destroyed, false);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(quiet.destroyed, true, 'no bytes for the idle bound destroys the response');
+});

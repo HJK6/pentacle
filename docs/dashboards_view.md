@@ -15,6 +15,60 @@ There is no separate retired group or profile visibility override. Chat and room
 controls are unchanged; `panel-dashboards`, `dashboard-list` and
 `dashboard-content` remain stable DOM IDs.
 
+## Packaging and access
+
+Design is the only dashboard shipped with public Pentacle. Public source keeps
+generic dashboard support: the registry, the catalog loader with its SRI
+web-adapter loader, the report board, the hosted panel, the authenticated
+private file route, the private server-module hook, the catalog schema and
+commands, and Design. Public Design does not publish private boards or mockups.
+
+Every other dashboard's implementation, assets and catalog entry live in a
+private, host-local source and reach a host only through its
+[runtime catalog](#runtime-catalog). Only the operator identity reaches them,
+including by direct URL.
+
+**New web menu.** Dashboards on `/` lists Design, then the catalog's visible
+`hosted-view` and `web-adapter` entries in catalog order. Without a configured
+catalog the menu is Design alone. A web-adapter entry mounts in the dash card
+through the shared catalog loader (SRI, versioned `/dashboards/private/<v>/`
+files, register-only-own-id) with its loading, error and unavailable states, and
+unmounts on close or switch. The adapter receives
+`{ mode: 'interactive', width, onClose, onFullScreen, apiBase, actions }`;
+`apiBase` is `/dashboards/private-api/<board id>/`. The card supplies the board
+name, Full screen and Close.
+
+**Private server modules.** The profile's `dashboards.serverModules` lists
+`{ id, path, options, methods? }` entries. `id` matches
+`^[a-z0-9][a-z0-9-]{0,40}$` and is unique; `path` is absolute and its realpath is
+a regular file that is not group- or world-writable; `methods` defaults to
+`["GET","HEAD"]`. An invalid or duplicate entry disables that id only and is
+logged. The list never reaches `/api/config` or the page config.
+
+- Modules load at host start only with `--auth tailscale` and
+  `--operator-login`. Otherwise none loads and every private-api path answers 404.
+- A module exports `create({ options, log })`, which returns
+  `handle(req, res, subpath)` (sync or async). `subpath` is the raw, undecoded
+  path below the module root without the query string; the module parses the
+  query from `req.url`, decodes the subpath once and keeps file access inside its
+  own root by realpath.
+- The route sits directly after the identity gate. It matches
+  `/dashboards/private-api/<id>/` on the raw request path only, so a normalized
+  alias falls through to the static 404. A raw subpath containing an encoded dot,
+  slash, backslash or NUL at any encoding depth, `..`, a backslash, NUL or an
+  empty segment answers 404 without calling the module. An empty subpath (the
+  module root) is allowed.
+- A viewer that is not the verified operator gets 403. A method outside
+  `methods` gets 405. Any method other than GET or HEAD also needs the proxy's
+  Origin, the same check as the `/cc` upgrade; otherwise 403.
+- Every response carries `cache-control: private, no-store`. A module that fails
+  to load answers 503 for its id only and the host still starts. A throw or
+  rejection answers 503 before headers and otherwise destroys the response. A
+  response with no bytes written for 30 seconds is destroyed.
+
+Requests without a verified identity get 401 at the identity gate, before any
+dashboard route. The gate's viewer lives in `server/operator_viewer.js`.
+
 ## Local configuration
 
 Use the existing exported configuration object in a private file selected by

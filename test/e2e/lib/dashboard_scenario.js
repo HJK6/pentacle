@@ -1,7 +1,8 @@
 'use strict';
-const fs = require('node:fs');
 const path = require('node:path');
 const { reportChecks } = require('./web_voice_scenario');
+
+const RETIRED = ['retired-board-a', 'retired-board-b'];
 
 // The same DOM reader is serialized into Chromium and tested with synthetic DOM.
 function readDashboardObservation(doc = document) {
@@ -27,7 +28,7 @@ function listChecks(observation, retiredRegistered) {
   return [
     ['Dashboards view is visible', observation.visible, observation],
     ['retired production adapters registered in the synthetic profile', retiredRegistered, { retiredRegistered }],
-    ['retired boards are absent from the dashboard list', !observation.ids.includes('foreclosure-pipeline') && !observation.ids.includes('scraper-bot'), { ids: observation.ids }],
+    ['retired boards are absent from the dashboard list', RETIRED.every(id => !observation.ids.includes(id)), { ids: observation.ids }],
     ['3D Modeler is present in the dashboard list', observation.ids.includes('modeler-3d'), { ids: observation.ids }],
   ];
 }
@@ -110,18 +111,18 @@ async function webDashboardsRevamp(ctx) {
   const { session, report, fixture, configureModeler, modelerFixtureUrl } = ctx;
   if (!fixture) { report.note('no hermetic profile: skipping dashboard fixture journey'); return; }
   if (!configureModeler || !modelerFixtureUrl) throw new Error('Hermetic dashboard fixture hooks are missing');
-  const adapters = ['foreclosure.js', 'scraper-bot.js'].map(file => fs.readFileSync(path.join(__dirname, '../../../renderer/dashboards', file), 'utf8'));
+  // Test-local retired adapters: they register like real adapters and must stay out of the list.
+  const adapters = RETIRED.map(id => `window.DASHBOARDS.push({ id: ${JSON.stringify(id)}, name: ${JSON.stringify(id)}, retired: true, mount() {}, unmount() {} });`);
   let retiredRegistered = false;
   async function ready() {
     await reloadDashboardPage(ctx);
     await session.waitFor(`window.cc.getChatStreamState().then(s => s.connected && s.sessions.some(x => x.stream_id === ${JSON.stringify(fixture.streamId)}))`);
-    // Real adapter manifests with synthetic profile configuration; without this,
-    // retired-absent would pass vacuously because they are not bundled by default.
+    // Without registered retired adapters, retired-absent would pass vacuously.
     for (const source of adapters) await session.eval(source);
     // Catalog membership replaces the rendered registry on view entry. Prove
     // the real retired implementations registered before that merge, so their
     // absence from the list cannot pass through missing adapter setup.
-    retiredRegistered = await session.eval("['foreclosure-pipeline', 'scraper-bot'].every(id => window.DASHBOARDS.some(d => d.id === id && d.retired === true))");
+    retiredRegistered = await session.eval(`${JSON.stringify(RETIRED)}.every(id => window.DASHBOARDS.some(d => d.id === id && d.retired === true))`);
     await session.eval(`window.focusStreamId(${JSON.stringify(fixture.streamId)})`);
     await session.waitFor("!!document.querySelector('[id^=header-] [data-mode=chat]')");
     await session.eval("document.querySelectorAll('[id^=header-] [data-mode=chat]').forEach(button => button.click())");

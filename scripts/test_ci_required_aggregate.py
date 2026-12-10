@@ -180,7 +180,6 @@ class WorkflowControls(unittest.TestCase):
         for command in ('python3 scripts/test_check_public_residue.py', 'python3 scripts/check_public_residue.py'):
             self.assertEqual(runs.count(command), 1)
         self.assertEqual(sum('PYTHONPATH=mic-server python3 -m pytest mic-server/test' in command for command in runs), 1)
-        self.assertIn(('vendor/dashboard-library', 'npm run build\nnpm run check:dist\nnpm test\n'), commands)
         self.assertIn('python3 -m pip install pytest==8.4.2 numpy==2.5.3 scipy==1.18.1', '\n'.join(runs))
 
 

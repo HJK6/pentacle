@@ -1,6 +1,9 @@
 'use strict';
 
-function createForgeEntitlement(operatorLogin) {
+// The verified viewer behind the identity gate. `viewerFor` mints one frozen
+// viewer per request from the auth's verified login; only a minted viewer can
+// pass `isOperator`, so a look-alike object never does.
+function createOperatorViewer(operatorLogin) {
   const viewers = new WeakMap();
   const minted = new WeakSet();
   function viewerFor(req, auth) {
@@ -12,10 +15,10 @@ function createForgeEntitlement(operatorLogin) {
     }
     return viewers.get(req);
   }
-  function canReadForge(verifiedViewer) {
+  function isOperator(verifiedViewer) {
     return Boolean(operatorLogin && minted.has(verifiedViewer) && verifiedViewer.login === operatorLogin);
   }
-  return { viewerFor, canReadForge };
+  return { viewerFor, isOperator };
 }
 
-module.exports = { createForgeEntitlement };
+module.exports = { createOperatorViewer };

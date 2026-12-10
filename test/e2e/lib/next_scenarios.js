@@ -698,44 +698,6 @@ async function newChatParity(ctx) {
 }
 module.exports.newChatParity=isolated(newChatParity);
 
-module.exports.composer = isolated(async ctx => {
-  const { session, report } = ctx;
-  const count = selector => session.eval(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
-  const press = async selector => {
-    const point = await session.eval(`(() => {
-      const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-    })()`);
-    await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 });
-    await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
-  };
-  const keys = async (type, ...names) => { for (const key of names) await session.send('Input.dispatchKeyEvent', { type, key, code: `Key${key.toUpperCase()}` }); };
-  await visit(ctx);
-  await session.click('[aria-label="Dashboards"]');
-  await session.click('.popover [aria-label="Composer"]');
-  await session.waitFor("!!document.querySelector('.composer-card [data-midi=\"60\"]')", { timeoutMs: ctx.timeoutMs });
-  await session.eval("document.querySelector('.composer-body').focus()");
-  await keys('keyDown', 'a', 'd');
-  report.ok('Two computer keys sound together', await count('.composer-key.is-down') === 2);
-  await keys('keyUp', 'a', 'd');
-  await session.waitFor("!!document.querySelector('.composer-seg.take')", { timeoutMs: ctx.timeoutMs });
-  await session.click('[data-action="keep-take"]');
-  report.ok('Keeping what was played makes a two-note segment',
-    await session.eval("(() => { const card = document.querySelector('.composer-seg[data-segment]'); return card.querySelector('.composer-seg-name').textContent === 'Take 1' && card.querySelectorAll('rect').length === 2; })()"));
-  await session.click('.composer-seg[data-segment] [data-action="seg-add"]');
-  report.ok('Adding the segment places one clip', await count('.composer-clip[data-clip]') === 1);
-  await press('.composer-clip[data-clip]');
-  report.ok('Clicking the clip opens its notes for editing',
-    await session.eval("document.querySelector('[data-tab=\"edit\"]').getAttribute('aria-selected') === 'true'") && await count('.composer-roll-grid .composer-note') === 2);
-  await session.type('.composer-bench [data-field="fadeIn"]', '0.5');
-  report.ok('A fade in is drawn on the clip', await count('.composer-clip[data-clip] polyline') === 1);
-  await session.screenshot(path.join(report.dir, 'next-composer.png'));
-  await session.click('.composer-bar [data-action="play"]');
-  report.ok('Play starts the transport', await session.eval("document.querySelector('.composer-bar [data-action=\"play\"]').textContent.includes('Stop')"));
-  await session.click('.composer-bar [data-action="play"]');
-  report.ok('Stop returns to Play', await session.eval("document.querySelector('.composer-bar [data-action=\"play\"]').textContent.includes('Play')"));
-});
-
 const fluidA = 'local:web-gate-1';
 const fluidB = 'local:web-gate-survivor';
 const pane = key => `.stage>[data-pane="${key}"]:not([hidden])`;
@@ -743,7 +705,7 @@ const activeChats = '.stage>.chat-card:not([hidden])';
 const bounds = (s, selector) => s.eval(`document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect().toJSON()`);
 const railClick = (s, name) => name === 'Chats' ? s.click('.rail .chats-button') : s.click(`.rail [aria-label="${name}"]`);
 const chooseChat = async (s, id) => { await railClick(s, 'Chats'); await s.click(`.popover [data-stream-id="${id}"]`); };
-const chooseComposer = async s => { await railClick(s, 'Dashboards'); await s.click('.popover [aria-label=Composer]'); };
+const chooseDashboard = async s => { await railClick(s, 'Dashboards'); await s.click('.popover [aria-label=Design]'); };
 const closeFluid = (s, key) => s.click(`${pane(key)} [aria-label=Close]`);
 const esc = s => s.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
 const mouse = (s, type, x, y, button = 'left') => s.send('Input.dispatchMouseEvent',
@@ -837,11 +799,11 @@ module.exports.fluidBartSwitch = isolated(async ctx => {
   await mark(); await useFluid(s,`${pane('chat2')} .card-title`); fluidCheck(ctx,'outside press dismisses overlay', !(await read()).overlay);
   await mark(); await s.click('[aria-label="Put Assistant Fixture on the page"]');
   fluidCheck(ctx,'Keep preserves the chat used last', (await read()).keys.join() === 'assistant,chat2' && (await read()).streams.chat2 === fluidB);
-  await useFluid(s,`${pane('chat2')} .card-title`); await chooseComposer(s); await mark();
+  await useFluid(s,`${pane('chat2')} .card-title`); await chooseDashboard(s); await mark();
   fluidCheck(ctx,'mark overlays chat in front of dashboard', (await read()).overlay && (await read()).keys.join() === 'chat2,dash');
   await s.click('[aria-label="Put Assistant Fixture on the page"]');
   fluidCheck(ctx,'Keep restores Assistant without losing the waiting chat', (await read()).keys.join() === 'assistant,dash');
-  await s.click('.composer-card [aria-label="Close dashboard"]');
+  await s.click('.design-card [aria-label="Close"]');
   fluidCheck(ctx,'waiting chat returns beside Assistant', (await read()).keys.join() === 'assistant,chat2');
   await s.click(`${pane('chat2')} [aria-label="Full screen"]`); await mark();
   fluidCheck(ctx,'mark overlays while card remains full screen', (await read()).overlay && (await read()).keys.join() === 'chat2');
@@ -977,7 +939,7 @@ module.exports.fluidTwoChats = isolated(async ctx => {
     await s.click('.assistant-overlay [data-next-voice-cancel]'); await s.click('.rail .brand');
   } finally { await s.eval("Promise.all(window.__fluidAudio.map(a=>{a.osc.stop();a.stream.getTracks().forEach(t=>t.stop());return a.context.close()})).then(()=>true)"); }
   await recordFluidTerminals(ctx);
-  await useFluid(s,`${pane('chat2')} .card-title`); await chooseComposer(s);
+  await useFluid(s,`${pane('chat2')} .card-title`); await chooseDashboard(s);
   fluidCheck(ctx,'dashboard replaces unused chat, keeping last-used second seat', (await fluidRead(s)).keys.join() === 'chat2,dash');
   await chooseChat(s,fluidA);
   fluidCheck(ctx,'while dashboard is last used, a new chat replaces chat', (await fluidRead(s)).streams.chat2 === fluidA && (await fluidRead(s)).keys.join() === 'chat2,dash');
@@ -1001,12 +963,12 @@ module.exports.fluidTwoChats = isolated(async ctx => {
     fluidCheck(ctx, 'fixture admits two distinct chats for closing control', false);
   }
   await closeFluid(s,'chat2');
-  await chooseComposer(s);
+  await chooseDashboard(s);
   await chooseChat(s,fluidA);
   fluidCheck(ctx,'dashboard-used admission puts chat beside dashboard', (await fluidRead(s)).keys.join() === 'chat,dash');
-  await s.click('.composer-card [aria-label="Close dashboard"]');
+  await s.click('.design-card [aria-label="Close"]');
   await closeFluid(s,'chat');
-  await chooseComposer(s);
+  await chooseDashboard(s);
   await useFluid(s,'.assistant-head');
   // Allow deferred pointer-release work to run before admitting the chat.
   await s.eval("new Promise(resolve => setTimeout(resolve, 0))");
@@ -1328,14 +1290,14 @@ module.exports.assistantCarry = isolated(async ctx => {
   await esc(s); await mouse(s,'mouseReleased',box.left+160,box.top+200);
   fluidCheck(ctx,'the list stays closed after cancellation',await s.eval("document.querySelector('.popover').hidden"));
   for (const target of ['chat','dash']) {
-    await fluidVisit(ctx); await chooseChat(s,fluidA); await useFluid(s,`${pane('chat')} .card-title`); await chooseComposer(s);
+    await fluidVisit(ctx); await chooseChat(s,fluidA); await useFluid(s,`${pane('chat')} .card-title`); await chooseDashboard(s);
     mark=await bounds(s,'.rail .brand'); box=await bounds(s,'.stage'); const selected=await bounds(s,pane(target));
     origin=[mark.left+mark.width/2,mark.top+mark.height/2];
     const dest=[selected.left+selected.width/2,box.top+box.height/2]; await dragFluid(s,origin,dest);
     const placed=await fluidRead(s);
     if (target==='chat') {
       fluidCheck(ctx,'chat-side drop keeps the dashboard',placed.keys.includes('assistant')&&placed.keys.includes('dash'),placed);
-      await s.click('.composer-card [aria-label="Close dashboard"]');
+      await s.click('.design-card [aria-label="Close"]');
       fluidCheck(ctx,'linked chat returns when dashboard closes',(await fluidRead(s)).streams.chat===fluidA);
     } else fluidCheck(ctx,'dashboard-side drop keeps chat and closes dashboard',placed.keys.includes('assistant')&&placed.keys.includes('chat')&&!placed.keys.includes('dash'),placed);
   }

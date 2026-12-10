@@ -27,12 +27,9 @@ const { createMicRequest } = require('../main/mic_request');
 const { createCcHandlers, createCollector } = require(path.join(ROOT, 'main', 'cc_handlers'));
 const { createWsBridge } = require('./ws_bridge');
 const { freezeWebDist, webHealthIdentity } = require('./web_build_id');
-const { serveFeaturedScore } = require('./melody');
 const { createPrivateDashboardRoute } = require('./private_dashboards');
-const { createForeclosureDashboardReader } = require('./foreclosure_dashboard');
 const { createDesignRoutes } = require('./designs');
 const { parseDesignRoute } = require('../lib/design_routes.cjs');
-const { parseForgeRoute } = require('../lib/forge_routes.cjs');
 const chatStreamClient = require(path.join(ROOT, 'main', 'chat_stream_client'));
 
 const DEFAULT_PORT = 7795;
@@ -62,8 +59,8 @@ const CONTENT_TYPES = {
   '.wasm': 'application/wasm',
 };
 
-const { createForgeEntitlement } = require('./forge_entitlement');
-const { createModelRoutes, isModelPath } = require('./models');
+const { createOperatorViewer } = require('./operator_viewer');
+const { createPrivateModules } = require('./private_modules');
 const upgradedViewers = new WeakMap();
 
 function parseArgs(argv) {
@@ -403,7 +400,6 @@ function resolveProfilePath(profile) {
 }
 
 const DESIGN_EMBED_ENTRY = '/next/design-embed.html';
-const FORGE_EMBED_ENTRY = '/next/forge-embed.html';
 
 function classifyDesignPath(pathname) {
   // Reserve malformed paths in the Design namespaces and the internal HTML
@@ -414,16 +410,9 @@ function classifyDesignPath(pathname) {
   return match[1] || match[2] ? 'embed' : 'workspace';
 }
 
-function classifyForgePath(pathname) {
-  const match = /^\/+next\/+(?:(embed\/+)?forge(?=\/|$)|(forge-embed\.html)$)/
-    .exec(pathname.replace(/\\/g, '/'));
-  if (!match) return null;
-  return match[1] || match[2] ? 'embed' : 'workspace';
-}
-
 function serveStatic(res, urlPath, configJson, frozen) {
   const rel = urlPath === '/' ? 'next/index.html' : urlPath === '/legacy/' ? 'web.html'
-    : urlPath === '/designs/' ? 'designs.html' : urlPath.replace(/^\/+/, '');
+    : urlPath.replace(/^\/+/, '');
   // Path traversal guard — a request must not escape the frozen bundle.
   if (path.isAbsolute(rel) || rel.split('/').includes('..')) {
     res.writeHead(403).end('forbidden');
@@ -454,45 +443,6 @@ function serveStatic(res, urlPath, configJson, frozen) {
     'content-type': CONTENT_TYPES[ext] || 'application/octet-stream',
     'cache-control': 'no-cache',
   }).end(body);
-}
-
-// A store may be provisioned after host startup. Resolve every existing
-// ancestor rather than trusting a lexical comparison or requiring the leaf
-// to exist. Unresolvable aliases (including dangling links) fail closed.
-function canonicalStorePath(input) {
-  let current = path.resolve(input);
-  const suffix = [];
-  for (;;) {
-    try { return path.resolve(fs.realpathSync.native(current), ...suffix); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    try {
-      fs.lstatSync(current);
-      throw new Error('unresolvable path');
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const parent = path.dirname(current);
-    if (parent === current) throw new Error('unresolvable path');
-    suffix.unshift(path.basename(current));
-    current = parent;
-  }
-}
-
-function checkedModelRoot(input) {
-  if (!input) return null;
-  let root, publicRoot;
-  try {
-    root = canonicalStorePath(input);
-    publicRoot = canonicalStorePath(WEB_DIST);
-  } catch {
-    throw new Error('could not resolve the model library or public web directory');
-  }
-  const within = (base, target) => {
-    const rel = path.relative(base, target);
-    return !rel || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
-  };
-  if (within(WEB_DIST, path.resolve(input)) || within(publicRoot, root)) {
-    throw new Error('model library root must be outside the public web directory');
-  }
-  return root;
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -549,19 +499,11 @@ async function main(argv = process.argv.slice(2)) {
     CONFIG.chatStream = { ...(CONFIG.chatStream || {}), tokenPath: args.tokenPath };
   }
 
-  const modelRoot = checkedModelRoot(process.env.PENTACLE_MODEL_LIBRARY_ROOT);
-
   // Freeze the served dist and derive the build id once, before any request.
   const frozen = freezeWebDist(WEB_DIST);
   let bridge;
-  // --operator-login requires identity auth with exactly one allowlisted login.
-  const foreclosureReader = args.operatorLogin ? createForeclosureDashboardReader(CONFIG) : null;
-  const readForeclosure = foreclosureReader && ((sender, batch) =>
-    bridge?.isAuthorizedSender(sender) === true && batch == null
-      ? foreclosureReader() : { ok: false });
   const ccHandlers = createCcHandlers({ CONFIG, chatStreamClient, configError, configWarnings,
     authorizeLaneShow: sender => bridge?.isAuthorizedSender(sender) === true,
-    readForeclosure,
     hostedDashboardAuthMode: hostedDashboardAuthMode(auth),
     startMicServer: createMicStarter(CONFIG),
     micRequest: createMicRequest(CONFIG),
@@ -584,36 +526,38 @@ async function main(argv = process.argv.slice(2)) {
     log: (line) => console.warn(line),
   });
   const designs = createDesignRoutes({ libraryRoot: CONFIG.dashboards?.designLibraryRoot || process.env.PENTACLE_DESIGN_LIBRARY_ROOT || null });
-  const forge = createForgeEntitlement(args.operatorLogin);
-  const models = createModelRoutes(args.operatorLogin && modelRoot, forge.canReadForge);
-  const loginLimiter = createLoginLimiter();
+  const viewers = createOperatorViewer(args.operatorLogin);
   const identityAuth = auth?.mode === 'tailscale';
+  // Profile-declared private server modules load only on an identity host with
+  // an operator login (server/private_modules.js).
+  const privateModules = createPrivateModules({
+    entries: CONFIG.dashboards?.serverModules,
+    enabled: identityAuth && Boolean(args.operatorLogin),
+    isOperator: viewers.isOperator,
+    originAllowed: req => auth.originAllowed(req),
+    log: (line) => console.warn(line),
+  });
+  const loginLimiter = createLoginLimiter();
   const server = http.createServer((req, res) => {
     // Keep a malformed Design path from normalizing into another route. Also
     // reserve normalized aliases so they cannot reach the static file lookup.
     const rawPath = req.url.split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/\\]*/i, '');
     if (!auth && !loopbackRequestAllowed(req)) {
-      if (isModelPath(rawPath)) res.writeHead(401, { 'content-type': CONTENT_TYPES['.json'], 'cache-control': 'private, no-store' })
-        .end(JSON.stringify({ error: 'authentication required' }));
-      else res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('origin_refused');
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('origin_refused');
       return;
     }
     const rawDesignMode = classifyDesignPath(rawPath);
-    const rawForgeMode = classifyForgePath(rawPath);
-    const urlPath = rawDesignMode || rawForgeMode ? rawPath : new URL(req.url, 'http://localhost').pathname;
+    const urlPath = rawDesignMode ? rawPath : new URL(req.url, 'http://localhost').pathname;
     const designMode = rawDesignMode || classifyDesignPath(urlPath);
-    const forgeMode = rawForgeMode || classifyForgePath(urlPath);
-    const modelPath = isModelPath(rawPath) ? rawPath : isModelPath(urlPath) ? urlPath : null;
-    const viewer = forge.viewerFor(req, auth);
-    if (modelPath) res.setHeader('cache-control', 'private, no-store');
-    if ((designMode === 'embed' || forgeMode === 'embed') && !identityAuth) {
+    const viewer = viewers.viewerFor(req, auth);
+    if (designMode === 'embed' && !identityAuth) {
       res.writeHead(404).end('not found');
       return;
     }
     // Token-authenticated navigation uses the existing login flow.
     if (identityAuth) {
       if (!viewer) {
-        res.writeHead(401, { 'content-type': CONTENT_TYPES['.json'], 'cache-control': modelPath ? 'private, no-store' : 'no-store' })
+        res.writeHead(401, { 'content-type': CONTENT_TYPES['.json'], 'cache-control': 'no-store' })
           .end(JSON.stringify({ error: 'tailnet identity required' }));
         return;
       }
@@ -621,7 +565,7 @@ async function main(argv = process.argv.slice(2)) {
     } else if (auth) {
       if (urlPath === '/login') { handleLogin(req, res, auth, loginLimiter); return; }
       if (!auth.isAuthed(req)) {
-        if (req.method === 'GET' && !modelPath && !urlPath.startsWith('/api/')) {
+        if (req.method === 'GET' && !urlPath.startsWith('/api/')) {
           res.writeHead(302, { location: '/login', 'cache-control': 'no-store' }).end();
         } else {
           res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' }).end('authentication required');
@@ -629,17 +573,8 @@ async function main(argv = process.argv.slice(2)) {
         return;
       }
     }
-    if (modelPath) { models(req, res, modelPath, viewer); return; }
-    if (forgeMode) {
-      const route = parseForgeRoute(req.url);
-      if (!route) { res.writeHead(404).end('not found'); return; }
-      if (route.mode === 'embed' && req.method !== 'GET') {
-        res.writeHead(405, { allow: 'GET' }).end('method not allowed');
-        return;
-      }
-      serveStatic(res, route.mode === 'embed' ? FORGE_EMBED_ENTRY : '/', configJson, frozen);
-      return;
-    }
+    // Matched on the raw path only: a normalized alias falls through to the static 404.
+    if (privateModules.matches(rawPath)) { void privateModules.handle(req, res, rawPath, viewer); return; }
     if (designMode) {
       const route = parseDesignRoute(req.url);
       if (!route) { res.writeHead(404).end('not found'); return; }
@@ -648,10 +583,6 @@ async function main(argv = process.argv.slice(2)) {
         return;
       }
       serveStatic(res, route.mode === 'embed' ? DESIGN_EMBED_ENTRY : '/', configJson, frozen);
-      return;
-    }
-    if (urlPath === '/api/melody/featured') {
-      void serveFeaturedScore(req, res, auth && process.env.PENTACLE_MELODY_FEATURED_FILE);
       return;
     }
     if (urlPath === '/api/config') {
@@ -666,7 +597,6 @@ async function main(argv = process.argv.slice(2)) {
       return;
     }
     if (designs.handle(req, res, urlPath)) return;
-    if (urlPath === '/designs') { res.writeHead(302, { location: '/designs/' }).end(); return; }
     if (urlPath === '/next' || urlPath === '/next/' || urlPath === '/legacy') {
       const to = urlPath === '/legacy' ? '/legacy/' : '/';
       const { search } = new URL(req.url, 'http://localhost');
@@ -688,7 +618,7 @@ async function main(argv = process.argv.slice(2)) {
     // other origin cannot ride the operator's cookie or tailnet identity.
     verifyClient: auth
       ? (info, done) => {
-        if (!(identityAuth ? forge.viewerFor(info.req, auth) : auth.isAuthed(info.req))) return done(false, 401, 'authentication required');
+        if (!(identityAuth ? viewers.viewerFor(info.req, auth) : auth.isAuthed(info.req))) return done(false, 401, 'authentication required');
         if (!auth.originAllowed(info.req)) return done(false, 403, 'origin_refused');
         return done(true);
       }
@@ -696,7 +626,7 @@ async function main(argv = process.argv.slice(2)) {
         ? done(true) : done(false, 403, 'origin_refused'),
   });
   wss.on('connection', (socket, req) => {
-    upgradedViewers.set(socket, forge.viewerFor(req, auth));
+    upgradedViewers.set(socket, viewers.viewerFor(req, auth));
     bridge.addSocket(socket, { micStartAllowed: micStartSameOrigin(req) });
     socket.on('message', (raw) => { bridge.handleMessage(socket, raw.toString()); });
     socket.on('close', () => bridge.removeSocket(socket));
@@ -735,7 +665,7 @@ async function main(argv = process.argv.slice(2)) {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  return { server, wss, bridge, handlers: collector.table, close, canReadForge: forge.canReadForge, port: actual.port, url: `http://${args.bind}:${actual.port}` };
+  return { server, wss, bridge, handlers: collector.table, close, isOperator: viewers.isOperator, port: actual.port, url: `http://${args.bind}:${actual.port}` };
 }
 
 module.exports = { main, parseArgs, resolveProfilePath, serveStatic, WEB_DIST, isLoopbackBind, createAuth, COOKIE_NAME,

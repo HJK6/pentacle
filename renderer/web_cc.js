@@ -444,7 +444,6 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     specsDrive: (specId, options, callerStreamId) => call('specs:drive', specId, options || {}, callerStreamId || null),
     specsCapabilities: () => call('specs:capabilities'),
 
-    getPipelineStats: (batch) => call('dashboard:pipeline-stats', batch),
     getBusinessPipelineStats: () => call('dashboard:business-stats'),
     getPentacleMobileTestingStats: () => call('dashboard:pentacle-mobile-testing-stats'),
     setBatchGate: (batch, gate, setting) => call('dashboard:set-batch-gate', { batch, gate, setting }),
@@ -452,7 +451,6 @@ function buildCc(transport, { clipboard, chatPopoutContext, assetPopoutContext =
     list0dteTraders: () => call('dashboard:0dte-list-traders'),
     getChatStreamState: () => call('chat-stream:get-state'),
     getAssistantBinding: () => call('chat-stream:assistant-binding'),
-    listUiReviewArtifacts: () => call('ui-review:list-artifacts'),
 
     // The HTML menu fires assign-slot / action events into app.js listeners.
     showContextMenu: (sessionName, displayName, hostId) => {

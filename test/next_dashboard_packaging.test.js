@@ -34,7 +34,8 @@ const REMOVED = [
 const IDENTIFIERS = ['createComposerViewer', 'createForgeViewer', 'createForeclosureViewer', 'composer_viewer',
   'forge_entitlement', 'model_library', '/api/melody', '/api/models', '/model-media', 'dashboard:pipeline-stats',
   'PENTACLE_MODEL_LIBRARY_ROOT', 'PENTACLE_MELODY_FEATURED_FILE', 'foreclosureAvailable'];
-const SELF = 'test/next_dashboard_packaging.test.js';
+// This guard, and the access test that proves the former routes answer 401.
+const NAMES_REMOVED = new Set(['test/next_dashboard_packaging.test.js', 'test/private_dashboard_modules.test.js']);
 
 test('the menu bundles Design alone when no catalog is configured', () => {
   const { dashboardChoices } = require('../renderer/next/dashboard_choices');
@@ -53,7 +54,7 @@ test('no tracked public file names a personal dashboard identifier', () => {
   const pattern = new RegExp(IDENTIFIERS.map(word => `(?<![\\w-])${escape(word)}(?![\\w-])`).join('|'));
   const hits = [];
   for (const file of tracked) {
-    if (file === SELF || !/\.(c?js|mjs|ts|tsx|py|html|css|json|md|sh)$/.test(file)) continue;
+    if (NAMES_REMOVED.has(file) || !/\.(c?js|mjs|ts|tsx|py|html|css|json|md|sh)$/.test(file)) continue;
     const match = pattern.exec(fs.readFileSync(path.join(root, file), 'utf8'));
     if (match) hits.push(`${file}: ${match[0]}`);
   }
