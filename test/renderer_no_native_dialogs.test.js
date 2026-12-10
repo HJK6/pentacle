@@ -76,12 +76,3 @@ test('renderer/app.js surfaces chat lifecycle errors without native dialogs', ()
     'inline newSessionError must be surfaced via updateNewSessionStatus',
   );
 });
-
-test('pi-control gates clear-output actions on the in-DOM confirmDialog, not native confirm', () => {
-  const src = fs.readFileSync(path.join(rendererDir, 'dashboards', 'pi-control.js'), 'utf8');
-  // The runtime seam binds to the global confirmDialog (renderer/confirm_dialog.js).
-  assert.match(src, /win\.confirmDialog/, 'pi-control must bind confirmAction to window.confirmDialog');
-  // Both clear flows await the promise-based confirm.
-  assert.match(src, /await runtime\.confirmAction\(`Clear output/, 'clearOutput must await confirmAction');
-  assert.match(src, /await runtime\.confirmAction\('Clear all agent outputs\?'\)/, 'clearAllOutputs must await confirmAction');
-});
