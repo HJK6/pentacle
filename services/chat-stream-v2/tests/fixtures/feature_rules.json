@@ -74,6 +74,8 @@
   "front_desk_digest:FrontDeskDigest._retained_tell_hold": "feature_write",
   "front_desk_digest:FrontDeskDigest._rows": "feature_write",
   "front_desk_digest:FrontDeskDigest.tick": "feature_write",
+  "gate_queue:GateQueue._record_cleanup": "feature_write",
+  "gate_queue:GateQueue.reconcile": "feature_write",
   "gate_queue:GateQueue.request.locals.execute": "feature_write",
   "host_transfer:HostTransfer.cleanup_preparations": "feature_write",
   "host_transfer:HostTransfer.commit": "feature_write",

@@ -51,6 +51,10 @@ class MachineConfig:
     # Private, host-scoped native qualification; absent/invalid disables only
     # remote queued-send control, leaving the peer's ordinary routes intact.
     queued_send_now_qualifications: tuple[tuple[str, str, str], ...] = ()
+    # A peer the gate queue may lease as a runner, for these qualified
+    # profiles only; absent or invalid leaves the peer ineligible.
+    gate_runner_profiles: tuple[str, ...] = ()
+    gate_runner_hostname: str | None = None
 
     @property
     def is_local(self) -> bool:
@@ -94,6 +98,19 @@ def _queued_send_now_qualifications(raw: object) -> tuple[tuple[str, str, str], 
             return ()
         pins.append((provider, version, digest))
     return tuple(pins)
+
+
+def _gate_runner(raw: object, is_remote: bool) -> tuple[tuple[str, ...], str | None]:
+    """Accept {"profiles": [name, ...], "hostname"?: name} on a remote entry only."""
+    if not is_remote or not isinstance(raw, dict) or set(raw) - {"profiles", "hostname"}:
+        return (), None
+    profiles, hostname = raw.get("profiles"), raw.get("hostname")
+    names = (r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+    if (not isinstance(profiles, list) or not profiles
+            or not all(isinstance(item, str) and re.fullmatch(names, item) for item in profiles)
+            or (hostname is not None and not (isinstance(hostname, str) and re.fullmatch(names, hostname)))):
+        return (), None
+    return tuple(profiles), hostname
 
 
 def _machine_from_dict(raw: dict) -> MachineConfig:
@@ -151,6 +168,8 @@ def _machine_from_dict(raw: dict) -> MachineConfig:
         label=str(raw["label"]).strip() if raw.get("label") else None,
         queued_send_now_qualifications=_queued_send_now_qualifications(
             raw.get("queued_send_now_qualifications")),
+        gate_runner_profiles=_gate_runner(raw.get("gate_runner"), is_remote)[0],
+        gate_runner_hostname=_gate_runner(raw.get("gate_runner"), is_remote)[1],
     )
 
 

@@ -71,8 +71,10 @@ the request and hold rows.
 
 ## Controls
 
-`agent-orch gate status [--json]` shows the live lease or manual hold, waiting
-order, projected cleanup, quiet windows and current host sample. Authenticated
+`agent-orch gate status [--host PEER | --id REQUEST] [--json]` shows the live lease
+or manual hold, waiting order, projected cleanup, quiet windows and current host
+sample of one runner, the daemon host's by default. `--id` returns one request in
+any state, including its terminal record. Authenticated
 callers can read it. The bound front desk and operator credentials can make
 these changes.
 
@@ -81,7 +83,7 @@ these changes.
 - `agent-orch gate resume REQUEST`
 - `agent-orch gate approve REQUEST --check NAME --reason TEXT`
 - `agent-orch gate cancel REQUEST --reason TEXT`
-- `agent-orch gate quiet add --daily HH:MM-HH:MM --reason TEXT`
+- `agent-orch gate quiet add --daily HH:MM-HH:MM --reason TEXT [--host PEER]`
 - `agent-orch gate quiet remove ID`
 
 An approval skips that named check for one request. A hold on an individual
@@ -95,3 +97,80 @@ The queue coordinates cooperating launchers. An independently started
 reserved command appears as a `runner_process` check failure. The nightly soak
 uses its existing admission path and takes priority once its scheduled
 launcher starts.
+
+## Peer runners
+
+The same queue and store can lease a configured peer as a runner. The run host
+is a parameter of the runner resource, `gate-runner:<host>`. The daemon host
+remains the default runner, and nothing changes for a request without `--host`.
+A peer is eligible only when its `machines.json` entry, on the daemon host, has
+a `gate_runner` object. Load the entry at daemon start.
+
+```json
+{"name": "peerbox", "ssh_target": "user@peer", "gate_runner": {"profiles": ["v2-merge-capacity"], "hostname": "PeerBox"}}
+```
+
+`profiles` lists the qualified profiles. `hostname` is optional and defaults to
+the machine name, compared case-insensitively with the peer's reported
+hostname. An invalid object leaves the peer ineligible. The launcher still runs
+on the daemon host, and normally its command is `tools/gate_peer.py`:
+
+```sh
+agent-orch gate run --host peerbox --profile v2-merge-capacity --spec "$SPEC_ID" \
+  --commit "$COMMIT_SHA" --expect-seconds 1200 -- \
+  python3 services/chat-stream-v2/tools/gate_peer.py --peer peerbox --tier merge ...
+```
+
+An unconfigured host is refused with `gate_host_unsupported`. A profile not
+listed for that peer is refused with `gate_profile_ineligible`. One launcher can
+hold only one request across all runners. Line order, holds, approvals,
+cancellation, notices and quiet windows apply per runner. A window added
+without `--host` protects only the daemon host's runner.
+
+The command receives `PENTACLE_GATE_WINDOW` and `PENTACLE_GATE_HOST`.
+`gate_peer.py` refuses a different `--peer`. It uses the hold ID as the remote
+run ID, as the owner of `/tmp/pentacle-peer-gate.lock` and as the remote
+`PENTACLE_GATE_WINDOW`, which `run_gate.py` records in its evidence.
+
+**Admission.** A poll or release is authenticated before anything is read from
+the peer. Each poll or status for a peer request reads one fresh observation over the daemon's SSH route to that peer. The route uses a
+dedicated connection with an 8-second bound and runs outside the daemon host's
+snapshot lock. The observation carries hostname, boot ID, one-minute load,
+logical cores, peer clock, the process table and the lock owner. On Linux, a
+process identity is the boot ID and the `/proc` start tick. On Darwin it is
+`lstart`. An unreachable, malformed, wrong-host or clock-skewed (over 90
+seconds) observation fails `host_load` and `runner_process` with
+`source: unavailable`, and an approval cannot waive that. Otherwise
+`runner_process` reads the peer's reserved processes and any live holder of the
+peer lock, and `host_load` compares peer load with peer cores. A lock whose
+owner matches no live process is reported but does not block. Launcher
+liveness still uses the daemon host's own snapshot.
+
+**Binding.** A peer process carries a hold when its argv contains the hold ID,
+or on Linux when its `PENTACLE_GATE_WINDOW` equals it. The first launched run
+with an argv carrier, whose parent is not one, becomes the request's
+`peer_process`. A later launched run for the same hold is recorded in
+`peer_duplicates` and killed. If no run appears within 180 seconds of the grant,
+the request ends `peer_unbound`. A changed boot ID ends it `peer_lost`.
+
+**Cleanup.** Every peer request that ends records `peer_cleanup: pending` in
+the ending transaction, including a normal command exit. The daemon then reads
+the peer again and signals each live process group that carries the hold, once
+per group, through its leader when the leader is still alive. Before
+signalling, it re-verifies the pid and identity on the peer: TERM first, then
+KILL after 60 seconds. It removes the lock only when the lock's owner is that
+hold and no carrier of the hold remains. The outcome is `done`, `not_running`,
+`identity_mismatch` (never signalled) or `pending`. A pending outcome carries
+the route error or `carrier_remaining` with the surviving pids. Pending cleanup
+is retried. It keeps `runner_process` closed while the run survives. A
+duplicate in the bound run's own process group is recorded as
+`shares_bound_group` and never signalled. A reconcile task starts with the
+daemon when a peer is configured. It ticks every 30 seconds and acts only on
+peer requests that are running or owe cleanup. A dead launcher, a dropped SSH
+session or a daemon restart therefore does not need another poller.
+
+`agent-orch gate status --host PEER` shows the peer lease, the line, the
+current observation, the lock owner and any pending cleanup.
+`agent-orch gate status --id REQUEST` gives the request, its hold, the grant
+observation, `peer_process`, duplicates, end cause, exit code and cleanup
+outcome from the issuing queue.

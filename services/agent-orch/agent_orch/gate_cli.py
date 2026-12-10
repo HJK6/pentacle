@@ -1,4 +1,4 @@
-"""Book and run one command on the daemon host's shared gate runner."""
+"""Book and run one command on the daemon host's shared gate runner or a configured peer runner."""
 from __future__ import annotations
 
 import argparse
@@ -42,11 +42,16 @@ def register(subparsers):
     run.add_argument("--commit", required=True)
     run.add_argument("--expect-seconds", type=int, required=True)
     run.add_argument("--max-seconds", type=int, default=8400)
+    run.add_argument("--host", help="configured peer runner; the daemon host's runner by default")
+    run.add_argument("--profile", help="qualified profile the peer runner is eligible for")
     run.add_argument("gate_command", nargs=argparse.REMAINDER, metavar="-- COMMAND ...")
     run.set_defaults(func=_run_command)
 
     status = commands.add_parser("status", help="show the current lease, line and quiet windows")
     status.add_argument("--json", action="store_true")
+    target = status.add_mutually_exclusive_group()
+    target.add_argument("--host", help="show a configured peer runner")
+    target.add_argument("--id", help="show one request in any state")
     status.set_defaults(func=_control_command)
 
     move = commands.add_parser("move")
@@ -82,6 +87,7 @@ def register(subparsers):
     add = windows.add_parser("add")
     add.add_argument("--daily", required=True, metavar="HH:MM-HH:MM")
     add.add_argument("--reason", required=True)
+    add.add_argument("--host", help="attach the window to a configured peer runner")
     add.set_defaults(func=_control_command, gate_action="quiet_add")
     remove = windows.add_parser("remove")
     remove.add_argument("id")
@@ -185,13 +191,15 @@ async def _stop_group(process, grace):
     await process.wait()
 
 
-async def _run_child(config, claim, hold_id, command, bound, interrupted, interval, grace):
+async def _run_child(config, claim, hold_id, command, bound, interrupted, interval, grace, run_host=None):
     if interrupted.is_set():
         return CANCELLED
     try:
-        process = await asyncio.create_subprocess_exec(
-            *command, env={**os.environ, "PENTACLE_GATE_WINDOW": hold_id}, start_new_session=True,
-        )
+        env = {**os.environ, "PENTACLE_GATE_WINDOW": hold_id}
+        env.pop("PENTACLE_GATE_HOST", None)
+        if run_host:
+            env["PENTACLE_GATE_HOST"] = run_host
+        process = await asyncio.create_subprocess_exec(*command, env=env, start_new_session=True)
     except OSError as exc:
         print(f"agent-orch gate: cannot start {command[0]}: {exc.strerror}", file=sys.stderr)
         return 127 if isinstance(exc, FileNotFoundError) else 126
@@ -234,10 +242,14 @@ async def _launch(config, actor, args, command, interval, grace):
         loop.add_signal_handler(signum, interrupted.set)
     try:
         try:
-            reply = await _ask(config, actor, {
+            fields = {
                 "spec": args.spec, "commit": args.commit, "expect_seconds": args.expect_seconds,
                 "max_seconds": args.max_seconds, "pid": os.getpid(), "process_start": _process_start(),
-            })
+            }
+            for key in ("host", "profile"):
+                if getattr(args, key, None):
+                    fields["run_host" if key == "host" else key] = getattr(args, key)
+            reply = await _ask(config, actor, fields)
         except (OSError, TimeoutError, subprocess.SubprocessError, WebSocketException,
                 SeatCredentialUnavailable, PermissionError) as exc:
             print(f"agent-orch gate: booking failed ({type(exc).__name__})", file=sys.stderr)
@@ -249,7 +261,8 @@ async def _launch(config, actor, args, command, interval, grace):
         result, hold_id = await _await_grant(config, claim, interrupted, interval)
         if result != 0:
             return result
-        code = await _run_child(config, claim, hold_id, command, args.max_seconds, interrupted, interval, grace)
+        code = await _run_child(config, claim, hold_id, command, args.max_seconds, interrupted, interval, grace,
+                                getattr(args, "host", None))
         await _release(config, claim, code, interval)
         return code
     finally:
@@ -279,7 +292,7 @@ def _run_command(args):
 
 async def _control(config, args):
     fields = {}
-    for key in ("id", "first", "before", "reason", "until", "check", "daily"):
+    for key in ("id", "first", "before", "reason", "until", "check", "daily", "host"):
         value = getattr(args, key, None)
         if value is not None and value is not False:
             fields[key] = value
@@ -319,10 +332,20 @@ def _print_status(reply):
         print(f'  {entry["id"]} would end on poll ({entry["end_cause"]})')
     for window in reply["quiet_windows"]:
         print(f'  {window["id"]}: {window["daily"]} UTC ({window["reason"]})')
-    if load := reply["host_load"]:
-        print(f'  Host load {load.get("cpu_load_1m")} at {load.get("sampled_at")}')
+    if (load := reply["host_load"]) and load.get("source") == "unavailable":
+        print(f'  Host load unavailable ({load.get("reason")})')
+    elif load:
+        print(f'  Host load {load.get("cpu_load_1m")} at {load.get("sampled_at") or load.get("observed_at")}'
+              + (f' on {load["host"]} boot {load.get("boot_id")} cores {load.get("logical_cores")}'
+                 if "observed_at" in load else ""))
     else:
         print("  Host load unavailable")
+    if "lock" in reply:
+        lock = reply["lock"]
+        print(f'  Peer lock {lock["owner"]}' if lock and lock.get("exists") else
+              "  Peer lock free" if lock else "  Peer lock unknown")
+    for ident in reply.get("pending_cleanup", ()):
+        print(f"  {ident} peer cleanup pending")
 
 
 def _control_command(args):
@@ -334,7 +357,7 @@ def _control_command(args):
     if error := _error(reply):
         print(f"agent-orch gate: {error}", file=sys.stderr)
         return REFUSED
-    if args.gate_action == "status" and not args.json:
+    if args.gate_action == "status" and not args.json and "request" not in reply:
         _print_status(reply)
     else:
         print(json.dumps(reply))

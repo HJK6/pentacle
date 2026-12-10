@@ -778,6 +778,9 @@ async def run(args: argparse.Namespace) -> int:
         spawnctl=spawnctl, comms=comms, local_host=args.local_host, binds=binds,
         hosts=hosts,
     )
+    if any(peer.gate_runner_profiles for peer in hosts.peers.values()):
+        from gate_peer_route import GatePeerRoute
+        server.gate_queue.peers = GatePeerRoute(hosts)
     from account_runtime import AccountRuntime, load_policy
     account_runtime = AccountRuntime(store, sessions,
         policy=load_policy(os.environ.get("PENTACLE_PROVIDER_ACCOUNT_POLICY")))
@@ -1491,6 +1494,9 @@ async def run(args: argparse.Namespace) -> int:
                   extra={"subsystem": "consent", "bug_ref": "mobile_faceid_privileged_consent_2026_09"})
     tasks.append(asyncio.create_task(
         _run_machine_stats(server, args.local_host), name="machine-stats"))
+    if server.gate_queue.peers is not None:
+        # Peer gate rows end and clean up even when no launcher is left to poll.
+        tasks.append(asyncio.create_task(server.gate_queue.run_reconciler(), name="gate-peer-reconcile"))
     if not args.disable_window_schedule and window_schedule.schema_health == "ok":
         tasks.append(asyncio.create_task(window_schedule.run_forever(), name="window-schedule"))
     if not args.disable_outbound_notices:
