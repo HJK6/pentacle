@@ -660,6 +660,7 @@ const SCENARIOS = [
   ...require('./next_design_scenarios.cjs'),
   ...require('./next_picture_scenarios.cjs'),
   ['next-hosted-dashboards', require('./next_hosted_dashboards_scenario.cjs').nextHostedDashboards],
+  ['next-dashboards-design-only', require('./next_dashboards_design_only_scenario.cjs').nextDashboardsDesignOnly],
   ['next-settings-width', require('./next_settings_scenarios').width],
   ['next-settings-mic', require('./next_settings_scenarios').mic],
   ['next-settings-scrollbars', require('./next_settings_scenarios').scrollbars],

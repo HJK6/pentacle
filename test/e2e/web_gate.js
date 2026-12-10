@@ -20,7 +20,7 @@ const { headlessChromeArgs } = require('./lib/chrome_launch.cjs');
 
 const fs = require('fs');
 const net = require('net');
-const { randomBytes } = require('crypto');
+const { createHash, randomBytes } = require('crypto');
 const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
@@ -306,12 +306,31 @@ class Report {
 // `mic` (one scenario only): { micServerUrl, hostNames } enables the MIC panel
 // against an unused loopback port, with no start command, so no mic service
 // can run; hostNames names the web host for the room Source label.
+// A catalog web-adapter board and its private server module for the dashboard scenarios.
+const FIXTURE_BOARD = `(window.DASHBOARDS = window.DASHBOARDS || []).push({ id: 'fixture-board', name: 'Fixture Board',
+  mount(container, ctx) {
+    const node = container.ownerDocument.createElement('p');
+    node.dataset.fixtureBoard = ''; node.dataset.apiBase = ctx.apiBase; node.textContent = 'loading';
+    container.append(node);
+    fetch(ctx.apiBase + 'ping').then(r => r.text()).then(text => { node.textContent = text; }, () => { node.textContent = 'failed'; });
+    return { node };
+  },
+  unmount(refs) { refs.node.remove(); } });
+`;
+const FIXTURE_BOARD_SHA256 = createHash('sha256').update(FIXTURE_BOARD).digest('hex');
+const FIXTURE_BOARD_MODULE = `module.exports.create = ({ options }) => (req, res, subpath) => {
+  if (subpath !== 'ping') return res.writeHead(404).end();
+  res.writeHead(200, { 'content-type': 'text/plain' }).end(options.reply);
+};
+`;
+
 function writeProfile(scratch, daemonPort, modelerFixtureUrl = null, catalog = null, mic = null, singleHost = false) {
   const dashboards = {
     ...(fs.existsSync(path.join(scratch, 'design-library')) ? { designLibraryRoot: path.join(scratch, 'design-library') } : {}),
     // Dashboard scenarios opt in to a seeded catalog; the default gate
     // profile has no catalog (the public empty default).
     ...(catalog ? { catalogSpecId: catalog.specId, catalogRoot: catalog.root } : {}),
+    ...(catalog?.serverModules ? { serverModules: catalog.serverModules } : {}),
   };
   const config = {
     appName: 'Pentacle',
@@ -617,14 +636,20 @@ async function runIsolated(args, runtimeDir, cleanupRuntime) {
           package: { repo: 'example/dashboards', commit: 'a'.repeat(40) }, requires: { host_api: 2 },
           boards: [{ id: 'retired-board-a', name: 'Retired Board A', kind: 'built-in', visible: false },
             { id: 'retired-board-b', name: 'Retired Board B', kind: 'built-in', visible: false },
+            { id: 'fixture-board', name: 'Fixture Board', kind: 'web-adapter', web: { script: 'web/fixture-board.js', sha256: FIXTURE_BOARD_SHA256 } },
             { id: 'modeler-3d', name: '3D Modeler', kind: 'hosted-view', hosted: { url: runtime.modelerFixture.url } }] };
         const dir = path.join(catalogFixture.root, modelerCatalog.catalog_version);
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(path.join(dir, 'web'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'web', 'fixture-board.js'), FIXTURE_BOARD);
         fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify(modelerCatalog));
+        // The board's private server module, declared in the profile (operator identity only).
+        const fixtureModule = path.join(scratch, 'fixture-board-module.cjs');
+        fs.writeFileSync(fixtureModule, FIXTURE_BOARD_MODULE);
+        catalogFixture.serverModules = [{ id: 'fixture-board', path: fixtureModule, options: { reply: 'pong' } }];
         catalogFixtures.publishBody(catalogFixture, catalogEnv, JSON.stringify(modelerCatalog));
       }
       writeProfile(scratch, daemon.port, runtime.modelerFixture.url, configured === null ? null : catalogFixture);
-      hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
+      hostAuthArgs = configured === true ? ['--auth', 'tailscale', '--allow-login', 'tester@example.test', '--operator-login', 'tester@example.test', '--origin', runtime.modelerFixture.origin] : [];
       await restartHost();
       await session.send('Page.navigate', { url: configured === true ? runtime.modelerFixture.origin + page : url });
     } : null;
