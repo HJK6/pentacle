@@ -558,15 +558,19 @@ def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path,
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("kind,detail,timing", [
-    ("tell", "blocker", "immediate"),
-    ("lane_update", "lane_blocked", "immediate"),
-    ("lane_update", "lane_unblocked", "next_wake"),
-    ("lane_update", "milestone", "next_wake"),
-    ("lane_update", "major_decision", "next_wake"),
-    ("spec_completion", None, "next_wake"),
+@pytest.mark.parametrize(("kind", "detail", "timing", "switched"), [
+    pytest.param(kind, detail, timing, switched,
+                 id=f"{kind}-{detail}-{timing}" + ("-switched" if switched else ""))
+    for kind, detail, timing in (
+        ("tell", "blocker", "immediate"),
+        ("lane_update", "lane_blocked", "immediate"),
+        ("lane_update", "lane_unblocked", "next_wake"),
+        ("lane_update", "milestone", "next_wake"),
+        ("lane_update", "major_decision", "next_wake"),
+        ("spec_completion", None, "next_wake"),
+    )
+    for switched in (False, True)
 ])
-@pytest.mark.parametrize("switched", [False, True])
 def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, detail, timing, switched):
     from test_assistant_composite_addressing import SEAT_B
     from test_thread_brief import LANE
