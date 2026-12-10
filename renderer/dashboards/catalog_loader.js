@@ -273,7 +273,8 @@
         refs.ready = loadAdapter(catalog, entry).then(adapter => {
           if (refs.disposed) return;
           refs.adapter = adapter;
-          refs.inner = adapter.mount(container, { ...ctx, actions: actions(entry, cc, undefined, ctx?.actions) });
+          // Each adapter's server module answers under its own private API base.
+          refs.inner = adapter.mount(container, { ...ctx, apiBase: `/dashboards/private-api/${entry.id}/`, actions: actions(entry, cc, undefined, ctx?.actions) });
           container.dataset.boardState = 'ready';
         }).catch(error => { if (!refs.disposed) errorCard(container, `Board failed to load: ${error.message || error}`); });
         return refs;

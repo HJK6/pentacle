@@ -38,8 +38,8 @@ async function nextHostedDashboards(ctx) {
     await openMenu();
     await session.waitFor(`${rows}.includes('3D Modeler')`, { timeoutMs });
     const listed = await session.eval(rows);
-    report.ok('menu keeps the built-ins first and appends the hosted catalog view',
-      listed[0] === 'Design' && listed[1] === 'Forge' && listed.at(-1) === '3D Modeler' && !listed.includes(retryName), { listed });
+    report.ok('menu lists Design first and appends the hosted catalog view',
+      listed[0] === 'Design' && listed.at(-1) === '3D Modeler' && !listed.includes(retryName), { listed });
 
     await choose('3D Modeler');
     await session.waitFor(`document.querySelector('${card} [data-modeler-state]')?.dataset.modelerState === 'loaded'`, { timeoutMs });

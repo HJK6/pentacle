@@ -678,7 +678,7 @@ function renderPanel(doc, context) {
 }
 
 function renderReport(doc, payload, options = {}) {
-  const prefix = options.classPrefix || 'pi-control';
+  const prefix = options.classPrefix || 'asset';
   const parsed = parsePayload(payload);
   const report = parsed.report;
   const root_ = doc.createElement('div');

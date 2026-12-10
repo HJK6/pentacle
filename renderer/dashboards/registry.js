@@ -1,6 +1,6 @@
 // ── Dashboard Registry ─────────────────────────────────────────
 // Dashboards self-register by pushing to window.DASHBOARDS.
-// Each dashboard file (0dte.js, example-board.js, etc.) pushes its own entry.
+// Each dashboard adapter file pushes its own entry.
 // Only loaded dashboards appear — absent files just don't register.
 
 window.DASHBOARDS = [];

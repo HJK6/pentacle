@@ -268,15 +268,13 @@
   </div>
 
   <!-- In-DOM confirm dialog (UMD global window.confirmDialog). MUST load before
-       any board that gates destructive actions (pi-control) so they never fall
+       any board that gates destructive actions so they never fall
        back to native window.confirm() and re-trap the Space key on Windows. -->
   <script src="confirm_dialog.js"></script>
-  <script src="../vendor/dashboard-library/dist/dashboard-library.js"></script>
 
   <!-- Shared dashboard definition layer (classic UMD global; MUST load before
        registry.js + boards so window.PublicDashDashboards exists at registration). -->
   <script src="dashboards/registry.js"></script>
-  <script src="dashboards/demo.js"></script>
   <script src="dashboards/catalog_loader.js"></script>
   <script src="dashboards/report_board.js"></script>
 
@@ -293,7 +291,6 @@
        Mirrors how dist/chat_core.bundle.js is loaded. -->
   <script src="dist/cosmic_tokens.bundle.js"></script>
   <script src="dist/cosmic_components.bundle.js"></script>
-  <script src="dashboards/ui-review.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
