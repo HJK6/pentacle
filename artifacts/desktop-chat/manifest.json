@@ -1,0 +1,59 @@
+{
+  "schema": "public.uiReview.v1",
+  "id": "desktop-chat",
+  "repo": "public-app",
+  "title": "Desktop Cosmic Chat (visual state examples)",
+  "summary": "Cosmic-themed desktop chat surface rendered with the shared cosmic CSS + renderers — one page (and PNG baseline) per state. Hard gate: npm run test:cosmic-visual.",
+  "entry": "index.html",
+  "createdAt": "2026-06-03T00:00:00Z",
+  "tags": [
+    "desktop",
+    "chat",
+    "cosmic",
+    "visual-example"
+  ],
+  "states": [
+    {
+      "state": "empty",
+      "title": "Empty transcript",
+      "page": "empty.html",
+      "png": "empty.png"
+    },
+    {
+      "state": "populated",
+      "title": "Populated conversation",
+      "page": "populated.html",
+      "png": "populated.png"
+    },
+    {
+      "state": "working",
+      "title": "Working (no tool-row leak)",
+      "page": "working.html",
+      "png": "working.png"
+    },
+    {
+      "state": "question_single",
+      "title": "Question — single select",
+      "page": "question_single.html",
+      "png": "question_single.png"
+    },
+    {
+      "state": "question_multiselect",
+      "title": "Question — multiSelect",
+      "page": "question_multiselect.html",
+      "png": "question_multiselect.png"
+    },
+    {
+      "state": "markdown_code",
+      "title": "Markdown — code block",
+      "page": "markdown_code.html",
+      "png": "markdown_code.png"
+    },
+    {
+      "state": "markdown_table",
+      "title": "Markdown — table",
+      "page": "markdown_table.html",
+      "png": "markdown_table.png"
+    }
+  ]
+}
