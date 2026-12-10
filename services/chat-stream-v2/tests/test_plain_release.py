@@ -84,22 +84,32 @@ domain = 'gui/' + str(os.getuid())
 label = domain + '/demo.daemon'
 if sys.argv[1] == 'print':
     assert sys.argv[2:] == [label]
+    if data.get('stop_delay', 0):
+        data['stop_delay'] -= 1
+        if not data['stop_delay']:
+            data['loaded'] = False
+        state.write_text(json.dumps(data))
     if not data.get('loaded', True):
+        print('Bad request.\\nCould not find service "demo.daemon" in fixture domain', file=sys.stderr)
         sys.exit(113)
     if data['pid']:
         print('  pid =', data['pid'])
     print('  stdout path =', os.environ['FIXTURE_LOG'])
     print('  inherited environment = {', '    ' + os.environ.get('FIXTURE_INHERITED_ENV', 'SSH_AUTH_SOCK => /private/agent'), '  }',
           '  default environment = {', '    PATH => /usr/bin:/bin', '  }', sep='\\n')
-    if 'FIXTURE_JOB_ENV' in os.environ:
-        print('  environment = {', *['    ' + line for line in os.environ['FIXTURE_JOB_ENV'].splitlines()], '  }', sep='\\n')
+    if 'job_env' in data or 'FIXTURE_JOB_ENV' in os.environ:
+        env = data.get('job_env', os.environ.get('FIXTURE_JOB_ENV', ''))
+        print('  environment = {', *['    ' + line for line in env.splitlines()], '  }', sep='\\n')
     sys.exit(0)
 data.setdefault('calls', []).append(sys.argv[1:])
 if sys.argv[1] == 'bootout':
     assert sys.argv[2:] == [label] and data.get('loaded', True)
     # linger: the old process outlives bootout; stays_loaded: bootout fails and the job stays loaded.
-    data['loaded'] = data['mode'] == 'stays_loaded'
-    if data['mode'] != 'linger':
+    data['loaded'] = data['mode'] in ('stays_loaded', 'delayed_label')
+    if data['mode'] == 'delayed_label':
+        data['stop_delay'] = 2
+    candidate_lingers = 'FIXTURE_CANDIDATE_LINGER' in os.environ and data['restarts']
+    if data['mode'] != 'linger' and not candidate_lingers:
         data['pid'] = None
     starts = False
 elif sys.argv[1] == 'bootstrap':
@@ -116,6 +126,17 @@ if starts:
         text=True,
     ).strip()
     data['restarts'].append(sha)
+    if 'FIXTURE_TRACK_PLIST' in os.environ:
+        import hashlib, plistlib, stat
+        plist = pathlib.Path(os.environ['FIXTURE_TRACK_PLIST'])
+        payload = plist.read_bytes()
+        env = plistlib.loads(payload)['EnvironmentVariables']
+        if sys.argv[1] == 'bootstrap':
+            data['job_env'] = '\\n'.join(f'{key} => {value}' for key, value in env.items())
+        data.setdefault('launch_configs', []).append({
+            'sha': sha, 'environment': data.get('job_env'),
+            'digest': hashlib.sha256(payload).hexdigest(), 'mode': stat.S_IMODE(plist.stat().st_mode),
+        })
     if 'FIXTURE_POLICY' in os.environ:
         policy = pathlib.Path(os.environ['FIXTURE_POLICY'])
         data.setdefault('policies', []).append(policy.read_text())
@@ -155,7 +176,14 @@ if pathlib.Path(sys.argv[1]).name == 'preimage_clone_pair.py':
     assert data['pid'] is None and not data.get('loaded', True), 'clone while the daemon runs'
     data.setdefault('calls', []).append(['clone', sys.argv[2]])
     data['clone_db'] = sys.argv[3:]
+    if 'FIXTURE_HELPER_PARENT' in os.environ:
+        pid = os.environ['FIXTURE_HELPER_PARENT']
+        held = subprocess.run(['/usr/sbin/lsof', '-t', '-a', '-p', pid, '--', sys.argv[3]],
+                              capture_output=True, text=True, timeout=5)
+        data['helper_db_readback'] = [int(pid), held.returncode, held.stdout, held.stderr]
     state.write_text(json.dumps(data))
+    if 'FIXTURE_HELPER_PARENT' in os.environ:
+        assert held.returncode == 1 and held.stdout == held.stderr == ''
     if 'FIXTURE_CLONE_SLEEP' in os.environ:
         import time
         time.sleep(float(os.environ['FIXTURE_CLONE_SLEEP']))
@@ -164,11 +192,26 @@ if pathlib.Path(sys.argv[1]).name == 'preimage_clone_pair.py':
         state.write_text(json.dumps(data))
     if 'FIXTURE_CLONE_FAIL' in os.environ:
         sys.exit('STOP: sessions.db-journal present')
+    if 'FIXTURE_DRIFT_PLIST' in os.environ:
+        pathlib.Path(os.environ['FIXTURE_TRACK_PLIST']).write_text('changed outside this release')
     pathlib.Path(sys.argv[2]).mkdir()
     print(json.dumps({'dest': sys.argv[2], 'files': [{'name': 'sessions.db', 'bytes': 4096}]}))
     sys.exit(0)
 if pathlib.Path(sys.argv[1]).name == 'helper_release.py':
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+if pathlib.Path(sys.argv[1]).name == 'release_launchd.py':
+    if 'FIXTURE_FAST_STOP' not in os.environ:
+        os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+    import itertools
+    script = pathlib.Path(sys.argv[1])
+    sys.path.insert(0, str(script.parent))
+    import release_launchd
+    ticks = itertools.count()
+    release_launchd.monotonic = lambda: next(ticks)
+    release_launchd.sleep = lambda _: None
+    sys.argv = sys.argv[1:]
+    release_launchd.main()
+    sys.exit(0)
 assert pathlib.Path(sys.argv[1]).name == 'welcome_probe.py'
 assert sys.argv[2] == 'ws://127.0.0.1:12345'
 print(data['serving'])
@@ -187,7 +230,7 @@ print(n if sys.argv[1] == '+%s' else '00:00:00')
            "FIXTURE_STATE": str(state), "FIXTURE_CLOCK": str(clock), "FIXTURE_LOG": str(log),
            PREFIX + "RUNTIME_CHECKOUT": str(rt), PREFIX + "LAUNCHD_LABEL": "demo.daemon",
            PREFIX + "RUNTIME_PYTHON": str(probe), PREFIX + "DAEMON_URL": "ws://127.0.0.1:12345"}
-    for setting in ("PUTBACK_WORK", "RECORD_DIR", "PROBE_TARGET", "PREIMAGE_DIR"):
+    for setting in ("PUTBACK_WORK", "RECORD_DIR", "PROBE_TARGET", "PREIMAGE_DIR", "CANDIDATE_PLIST"):
         env.pop(PREFIX + setting, None)
     return env, rt, state, {"prior": prior, "target": target, "diverged": diverged,
                             "changed_requirements": changed_requirements, "only_local": only_local, "helper_change": helper_change}
@@ -649,9 +692,10 @@ def test_preimage_target_failure_after_clone_puts_prior_back(rig, tmp_path, mode
 
 def test_preimage_old_pid_outliving_bootout_needs_a_human_without_clone(rig, tmp_path):
     env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    env["FIXTURE_FAST_STOP"] = "1"
     change(state, mode="linger")
     result = invoke(env, shas["target"])
-    assert result.returncode == 5 and "still running after bootout" in result.stdout, result
+    assert result.returncode == 5 and "still running after bootout" in result.stderr, result
     assert git(rt, "rev-parse", "HEAD") == shas["prior"]
     observed = json.loads(state.read_text())
     assert observed["calls"] == [calls["bootout"]] and not observed["restarts"]
@@ -796,17 +840,17 @@ def test_preimage_signal_while_old_pid_lingers_checks_out_prior(rig, tmp_path):
     assert "prior checked out, nothing started" in only_record(records)["preimage_recovery"]
 
 
-def test_preimage_job_still_loaded_after_bootout_starts_prior_and_refuses(rig, tmp_path):
+def test_preimage_job_still_loaded_after_bootout_holds_without_a_second_start(rig, tmp_path):
     env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    env["FIXTURE_FAST_STOP"] = "1"
     change(state, mode="stays_loaded")
     result = invoke(env, shas["target"])
-    assert result.returncode == 2 and "REFUSED: preimage clone failed" in result.stdout, result
+    assert result.returncode == 5 and "still loaded after bootout" in result.stderr, result
     assert git(rt, "rev-parse", "HEAD") == shas["prior"]
     observed = json.loads(state.read_text())
-    assert observed["calls"] == [calls["bootout"], calls["kickstart"]]
-    assert observed["restarts"] == [shas["prior"]] and observed["serving"] == shas["prior"]
+    assert observed["calls"] == [calls["bootout"]] and not observed["restarts"]
     record = only_record(records)
-    assert record["preimage_rc"] == 1 and "still loaded after bootout" in record["preimage"]
+    assert record["preimage_rc"] is None and record["outcome"] == "needs_human"
 
 
 @pytest.mark.parametrize("failure", ["clone", "target_bootstrap"])
@@ -881,3 +925,119 @@ def test_preimage_clone_pair_guards(tmp_path):
     refused = run(tmp_path / "second")
     assert refused.returncode == 1 and "sessions.db-journal present" in refused.stderr
     assert not (tmp_path / "second").exists()
+
+
+def changing_plist(rig, tmp_path, prior_mode):
+    env, rt, state, shas, records, calls = preimage_rig(rig, tmp_path)
+    plist = Path(calls["bootstrap"][2])
+    config = plistlib.loads(plist.read_bytes())
+    config["Label"] = "demo.daemon"
+    key = "PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE"
+    config["EnvironmentVariables"][key] = prior_mode
+    prior = plistlib.dumps(config, fmt=plistlib.FMT_BINARY)
+    plist.write_bytes(prior)
+    plist.chmod(0o640)
+    env["FIXTURE_JOB_ENV"] = f"{key} => {prior_mode}"
+    env["FIXTURE_TRACK_PLIST"] = str(plist)
+    config["EnvironmentVariables"][key] = "on" if prior_mode == "off" else "off"
+    candidate = tmp_path / "candidate.plist"
+    candidate.write_bytes(plistlib.dumps(config))
+    env[PREFIX + "CANDIDATE_PLIST"] = str(candidate)
+    return env, rt, state, shas, records, calls, plist, prior, candidate, key
+
+
+@pytest.mark.parametrize("prior_mode", ("off", "on"))
+@pytest.mark.parametrize("failure", (None, "clone", "timeout"))
+def test_changed_launchagent_boots_and_puts_back_exact_bytes(rig, tmp_path, prior_mode, failure):
+    from hashlib import sha256
+
+    env, rt, state, shas, records, calls, plist, prior, candidate, key = changing_plist(rig, tmp_path, prior_mode)
+    if failure == "clone":
+        env["FIXTURE_CLONE_FAIL"] = "1"
+    if failure == "timeout":
+        change(state, mode="putback")
+    result = invoke(env, shas["target"])
+    assert result.returncode == {None: 0, "clone": 2, "timeout": 4}[failure], result
+    observed = json.loads(state.read_text())
+    before = {"sha": shas["prior"], "environment": f"PATH => /usr/bin\n{key} => {prior_mode}",
+              "digest": sha256(prior).hexdigest(), "mode": 0o640}
+    candidate_env = plistlib.loads(candidate.read_bytes())["EnvironmentVariables"][key]
+    after = {"sha": shas["target"], "environment": f"PATH => /usr/bin\n{key} => {candidate_env}",
+             "digest": sha256(candidate.read_bytes()).hexdigest(), "mode": 0o640}
+    assert observed["launch_configs"] == {None: [after], "clone": [before], "timeout": [after, before]}[failure]
+    expected = [calls["bootout"], calls["clone"], calls["bootstrap"]]
+    assert observed["calls"] == expected + ([calls["bootout"], calls["bootstrap"]] if failure == "timeout" else [])
+    current = "target" if failure is None else "prior"
+    assert git(rt, "rev-parse", "HEAD") == observed["serving"] == shas[current]
+    assert only_record(records)["new_pid"] == observed["pid"] != 100
+    assert plist.read_bytes() == (candidate.read_bytes() if failure is None else prior)
+    preimage = tmp_path / "preimage.launchd"
+    assert (preimage / "prior.plist").read_bytes() == prior
+    assert preimage.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("case", ("no_preimage", "different_program", "loaded_mode_drift", "valid_dry_run"))
+def test_changed_launchagent_preflight_does_not_mutate(rig, tmp_path, case):
+    env, rt, state, shas, _, _, plist, prior, candidate, _ = changing_plist(rig, tmp_path, "off")
+    if case == "no_preimage":
+        del env[PREFIX + "PREIMAGE_DIR"]
+    if case == "different_program":
+        config = plistlib.loads(candidate.read_bytes())
+        config["ProgramArguments"][0] = "changed"
+        candidate.write_bytes(plistlib.dumps(config))
+    if case == "loaded_mode_drift":
+        env["FIXTURE_JOB_ENV"] = "PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE => on"
+    result = invoke(env, shas["target"], "--dry-run")
+    assert result.returncode == (0 if case == "valid_dry_run" else 2), result
+    clean_prior(rt, state, shas["prior"])
+    assert plist.read_bytes() == prior
+    assert not (tmp_path / "preimage.launchd").exists()
+
+
+def test_preimage_waits_for_delayed_label_before_clone(rig, tmp_path):
+    env, _, state, shas, _, calls = preimage_rig(rig, tmp_path)
+    change(state, mode="delayed_label")
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0, result
+    assert json.loads(state.read_text())["calls"] == [calls["bootout"], calls["clone"], calls["bootstrap"]]
+
+
+def test_candidate_pid_that_lingers_prevents_prior_start(rig, tmp_path):
+    env, rt, state, shas, records, calls, plist, _, candidate, _ = changing_plist(rig, tmp_path, "off")
+    env.update(FIXTURE_CANDIDATE_LINGER="1", FIXTURE_FAST_STOP="1")
+    change(state, mode="putback")
+    result = invoke(env, shas["target"])
+    assert result.returncode == 5 and "still running after bootout" in result.stderr, result
+    assert json.loads(state.read_text())["calls"] == [
+        calls["bootout"], calls["clone"], calls["bootstrap"], calls["bootout"],
+    ]
+    assert git(rt, "rev-parse", "HEAD") == shas["target"]
+    assert plist.read_bytes() == candidate.read_bytes()
+    assert only_record(records)["outcome"] == "needs_human"
+
+
+def test_drifted_plist_prevents_any_bootstrap(rig, tmp_path):
+    env, _, state, shas, records, calls, plist, _, _, _ = changing_plist(rig, tmp_path, "off")
+    env["FIXTURE_DRIFT_PLIST"] = "1"
+    result = invoke(env, shas["target"])
+    assert result.returncode == 5 and "has drifted" in result.stderr, result
+    assert json.loads(state.read_text())["calls"] == [calls["bootout"], calls["clone"]]
+    assert plist.read_text() == "changed outside this release"
+    assert only_record(records)["outcome"] == "needs_human"
+
+
+def test_changed_launchagent_signal_keeps_original_pid_after_label_disappears(rig, tmp_path):
+    import signal
+
+    env, _, state, shas, records, calls, plist, prior, _, _ = changing_plist(rig, tmp_path, "off")
+    change(state, mode="linger")
+    proc = subprocess.Popen([str(DEPLOY / "plain_release.sh"), shas["target"]], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for_call(state, calls["bootout"], proc)
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=50)
+    assert proc.returncode == 5 and "could not safely start or prove the captured prior" in out, (out, err)
+    data = json.loads(state.read_text())
+    assert data["calls"] == [calls["bootout"]] and data["pid"] == 100
+    assert plist.read_bytes() == prior
+    assert only_record(records)["outcome"] == "needs_human"

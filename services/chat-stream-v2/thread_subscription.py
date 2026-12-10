@@ -99,6 +99,37 @@ def _delete_desk_row(conn, row):
     conn.execute(f"DELETE FROM {TABLE} WHERE id=?", (row["id"],))
 
 
+def lane_rows(conn, lane):
+    return [dict(row) for row in conn.execute(f"""SELECT * FROM {TABLE} WHERE role='lane_owner'
+        AND selector='lane' AND selector_value=? AND is_default=0 ORDER BY rowid""", (lane,))]
+
+
+def save_lane_row(conn, lane, kind, detail, timing, actor):
+    """Set a lane owner's exact row. An edit keeps its cutoff; a new row starts after the newest entry."""
+    identity = _row_id("lane_owner", "lane", lane, kind, detail)
+    after = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM v2_thread_entries").fetchone()[0]
+    conn.execute(f"""INSERT INTO {TABLE}
+        (id,role,selector,selector_value,kind,detail,timing,after_position,set_by,set_at,is_default)
+        VALUES (?,'lane_owner','lane',?,?,?,?,?,?,?,0)
+        ON CONFLICT(id) DO UPDATE SET timing=excluded.timing,set_by=excluded.set_by,set_at=excluded.set_at""",
+                 (identity, lane, kind, detail, timing, after, actor, tags.timestamp()))
+    return dict(conn.execute(f"SELECT * FROM {TABLE} WHERE id=?", (identity,)).fetchone())
+
+
+def delete_lane_row(conn, lane, kind, detail):
+    identity = _row_id("lane_owner", "lane", lane, kind, detail)
+    return identity if conn.execute(f"DELETE FROM {TABLE} WHERE id=?", (identity,)).rowcount else None
+
+
+def notify(conn, notice_id, subject, recipient, body, *, kind, event):
+    """Queue one immediate, generation-fenced copy of a filed event for one seat."""
+    stream, generation = recipient
+    _insert_outbound_notice_conn(conn, notice_id=notice_id, tell_id=notice_id, dedupe_key=notice_id,
+        kind=kind, recipient_stream_id=stream, body=ensure_notice_marker(notice_id, body),
+        metadata={"thread_subject": list(subject), "root_generation": generation,
+                  "logical_delivery_id": notice_id, "thread_event_kind": event[0], "thread_event_detail": event[1]})
+
+
 def add_defaults(conn, defaults):
     stamp = tags.timestamp()
     conn.executemany(f"""INSERT INTO {TABLE}

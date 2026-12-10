@@ -368,6 +368,8 @@ class SendPlan:
     optimistic_id: str | None
     meta: dict[str, Any] = field(default_factory=dict)
     lifecycle: tuple[str | None, str] | None = None
+    #: Bind classification to the proof path chosen before paste, even during startup.
+    use_transcript_proof: bool = False
     #: The send was proven by its queue-map entry (S2 PR 2): provider_queued.
     queued_proof: bool = False
 
@@ -1131,6 +1133,7 @@ class Comms:
             "route_hops": list(route.get("hops") or []),
             **self._logical_receipt(msg.get("_logical_front_desk")),
             "outbound_notice": bool(native_notice or msg.get("_outbound_notice_kind")),
+            **self._queue_receipt_fields(msg),
             "text": wire,
             **({"front_desk_delivery": fact} if fact is not None else {}),
             **({"front_desk_attachment": attachment} if attachment is not None else {}),
@@ -1185,6 +1188,7 @@ class Comms:
             **self._logical_receipt(msg.get("_logical_front_desk")),
             "outbound_notice": bool(msg.get("_durable_notice_proof") or msg.get("_outbound_notice_kind")
                                     or msg.get("_advisor_rule_dispatch")),
+            **self._queue_receipt_fields(msg),
             "from_stream_id":str(msg.get("from_stream_id") or msg.get("actor_stream_id") or ""),
             **self._tell_sender_provenance(msg),
             "delivery_status":"proof_unavailable", "submission_confirmed":False, "submission_attempts":0,
@@ -1416,6 +1420,11 @@ class Comms:
             or auth.get("operator_authenticated")
         )
         return from_stream_id, actor_stream_id, actor_trusted
+
+    @staticmethod
+    def _queue_receipt_fields(msg: dict[str, Any]) -> dict[str, Any]:
+        notice_id = msg.get("_outbound_notice_id")
+        return {"outbound_notice_id": notice_id} if notice_id else {}
 
     @staticmethod
     def _tell_sender_provenance(msg: dict[str, Any]) -> dict[str, Any]:
@@ -1747,8 +1756,7 @@ class Comms:
                     "submission_attempts": 0, "delivered_at": None,
                     "request_payload_hash": payload_digest(target, body),
                     **watermark_fields(watermark)}
-        if notice_id := msg.get("_outbound_notice_id"):
-            delivery["outbound_notice_id"] = notice_id
+        delivery.update(self._queue_receipt_fields(msg))
         if msg.get("_outbound_notice_kind") == "spec_completion_subscription":
             delivery.update(subscription_notice_id=msg["_outbound_notice_id"], outbound_notice=True,
                             proof_generation=msg["_notification_answer_generation"])
@@ -2290,8 +2298,8 @@ class Comms:
 
         # A local Claude or Codex seat proves from its transcript; every other
         # seat, a remote one included, keeps the pane baseline (S2 PR 2).
-        local_transcript = provider in ("codex", "claude") and self._ingest_reads(target)
-        if not local_transcript:
+        plan.use_transcript_proof = provider in ("codex", "claude") and self._ingest_reads(target)
+        if not plan.use_transcript_proof:
             before = before if before is not None else await tmux.capture(name)
         observation: list[str] = []
         if provider not in SUBMIT_PREDICATES:
@@ -2317,7 +2325,7 @@ class Comms:
             watermark = (int(persisted.get("proof_watermark") or 0)
                          if persisted.get("proof_watermark_state") == "reachable"
                          else await self._submission_watermark(target))
-        if local_transcript:
+        if plan.use_transcript_proof:
             confirmed, pane_mode_reason, plan.queued_proof = await self._transcript_submit(
                 target, plan.wire_text, getattr(timing, "started", None),
                 lambda on_enter: measure("paste_ms", tmux.paste, name, plan.wire_text, on_enter=on_enter),
@@ -2593,7 +2601,7 @@ class Comms:
                 # writes none and a remote seat feeds no queue map, so they keep
                 # one capture after Enter (Queued Send now needs it).
                 provider_queued = plan.queued_proof or (
-                    (provider != "claude" or not self._ingest_reads(target))
+                    (provider != "claude" or not plan.use_transcript_proof)
                     and pane_mode_reason is None
                     and await self._prompt_in_native_queue(target, provider, plan.wire_text)
                 )

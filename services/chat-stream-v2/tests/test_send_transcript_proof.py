@@ -680,6 +680,54 @@ def test_with_no_ingest_a_local_claude_send_keeps_the_pane_proof(tmp_path, mid_t
     asyncio.run(go())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ingest_ready", "busy"), [
+    pytest.param(False, True, id="busy-during-startup"),
+    pytest.param(True, True, id="busy-after-startup"),
+    pytest.param(False, False, id="direct-during-startup"),
+])
+async def test_send_queue_classification_across_ingest_startup(tmp_path, monkeypatch, ingest_ready, busy):
+    from test_send_semantics import ClaudeQueueTmux
+
+    tmux = ClaudeQueueTmux() if busy else FakeTmux()
+    comms, store, sessions = _new_comms(tmux, tmp_path)
+    ingest = bare_ingest(sessions)
+
+    def attach_ingest():
+        comms.ingest, comms.queue_map, comms.proof_wake = ingest, ingest.queue_map, ingest.proof_wake
+
+    paste = tmux.paste
+
+    async def paste_with_ingest(name, text, *, on_enter=None):
+        await paste(name, text)
+        if on_enter is not None:
+            on_enter(time.monotonic())
+        if not ingest_ready:
+            attach_ingest()
+        if busy:
+            ingest._take_queue_records(STREAM, _StreamIngest(replay_complete=True), [enqueue(text)], [100])
+
+    monkeypatch.setattr(tmux, "paste", paste_with_ingest)
+    try:
+        await sessions.open(HOST, NAME, provider="claude", bootstrap_state="ready")
+        if ingest_ready:
+            attach_ingest()
+        request_id, body = "send-ingest-startup", "work during startup"
+        result = await comms.send(_send(comms, request_id, body))
+        receipt = await store.get_send_receipt(STREAM, request_id)
+        assert tmux.pastes == [body]
+        assert (result["delivery"], result["submission_confirmed"]) == ("landed", True)
+        assert (receipt["state"], receipt["attempts"]) == ("landed", 1)
+        assert result.get("provider_queued", False) is busy
+        landed_reasons = await store.submit(lambda db: [row[0] for row in db.execute(
+            "SELECT reason FROM v2_send_receipts WHERE to_stream_id=? AND request_id=? AND state='landed'",
+            (STREAM, request_id),
+        )])
+        assert landed_reasons == ["provider_queued" if busy else None]
+    finally:
+        store.stop()
+
+
 # -- the transcript path's counts, under a real ingest (repair 5) ---------------
 
 def _counted_world(tmp_path):

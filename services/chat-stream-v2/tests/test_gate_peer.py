@@ -247,3 +247,32 @@ sys.exit(0 if {passed!r} else 1)
     assert sorted(p.name for p in evidence.iterdir()) == ["daemon_contract.log", "runner.log", "smoke.log",
         "unit-advisory.junit.xml", "unit.junit.xml", "v2-merge-evidence.json"]
     assert (evidence / "unit.junit.xml").read_text() == "user=[redacted]"
+
+
+def test_lease_window_names_the_remote_run_and_host_must_match(candidate, monkeypatch, tmp_path, capsys):
+    seen = []
+
+    def command(_target, remote, **_kwargs):
+        seen.append(shlex.split(remote))
+        return [sys.executable, "-c", "import sys; sys.exit(1)"]
+
+    monkeypatch.setattr(peer.machines, "ssh_command", command)
+    monkeypatch.setenv("PENTACLE_GATE_WINDOW", "hold-0123456789abcdef")
+    monkeypatch.setenv("PENTACLE_GATE_HOST", "other")
+    assert peer.main(candidate) != 0
+    assert seen == [] and "host" in capsys.readouterr().err.lower()
+    monkeypatch.setenv("PENTACLE_GATE_HOST", "x")
+    peer.main(candidate)
+    assert seen and "hold-0123456789abcdef" in seen[0][3:]
+    monkeypatch.delenv("PENTACLE_GATE_HOST")
+    monkeypatch.delenv("PENTACLE_GATE_WINDOW")
+    seen.clear()
+    peer.main(candidate)
+    assert "hold-0123456789abcdef" not in seen[0]
+
+
+def test_closed_environment_carries_the_lease_window(tmp_path):
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / "scripts").symlink_to(peer.ROOT / "scripts", target_is_directory=True)
+    env = peer.closed_env(tmp_path, tmp_path / "venv", window="hold-0123456789abcdef")
+    assert env["PENTACLE_GATE_WINDOW"] == "hold-0123456789abcdef"

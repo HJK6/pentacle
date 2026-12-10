@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import websockets
@@ -35,7 +36,7 @@ def test_gate_parser_requires_expectation_and_preserves_child_flags():
     ]) == 2
 
 
-async def launch(tmp_path, handler, *command, max_seconds=7):
+async def launch(tmp_path, handler, *command, max_seconds=7, run_args=()):
     async with websockets.serve(handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         env = {
@@ -48,7 +49,7 @@ async def launch(tmp_path, handler, *command, max_seconds=7):
         }
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "agent_orch.cli", "gate", "run", "--spec", "fixture", "--commit", "a" * 40,
-            "--expect-seconds", "1", "--max-seconds", str(max_seconds), "--", *command, env=env,
+            "--expect-seconds", "1", "--max-seconds", str(max_seconds), *run_args, "--", *command, env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -154,3 +155,50 @@ def test_cancellation_while_waiting_does_not_spawn_or_release(tmp_path):
     assert code == CANCELLED, stderr
     assert not marker.exists()
     assert [frame["type"] for frame in daemon.requests] == [PREFIX + "ask", PREFIX + "poll"]
+
+
+def test_peer_run_host_and_profile_reach_ask_and_the_child(tmp_path):
+    daemon = ScriptedDaemon()
+    marker = tmp_path / "env"
+    child = ('import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text('
+             'os.environ["PENTACLE_GATE_WINDOW"] + " " + os.environ.get("PENTACLE_GATE_HOST", "-"))')
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, sys.executable, "-c", child, str(marker),
+                                         run_args=("--host", "peerbox", "--profile", "v2-merge-capacity")))
+    assert code == 0, stderr
+    ask = daemon.requests[0]
+    assert (ask["run_host"], ask["profile"]) == ("peerbox", "v2-merge-capacity")
+    assert marker.read_text() == "hold-fixture peerbox"
+
+
+def test_local_run_sends_no_run_host_and_no_host_env(tmp_path):
+    daemon = ScriptedDaemon()
+    marker = tmp_path / "env"
+    child = 'import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(os.environ.get("PENTACLE_GATE_HOST", "-"))'
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, sys.executable, "-c", child, str(marker)))
+    assert code == 0, stderr
+    assert {"run_host", "profile"}.isdisjoint(daemon.requests[0])
+    assert marker.read_text() == "-"
+
+
+@pytest.mark.parametrize("argv,fields", [
+    (["gate", "status", "--host", "peerbox"], {"host": "peerbox"}),
+    (["gate", "status", "--id", "gate-x"], {"id": "gate-x"}),
+    (["gate", "status"], {}),
+    (["gate", "quiet", "add", "--daily", "15:00-16:00", "--reason", "r", "--host", "peerbox"],
+     {"daily": "15:00-16:00", "reason": "r", "host": "peerbox"}),
+])
+def test_control_host_and_id_fields(monkeypatch, argv, fields):
+    from agent_orch import gate_cli
+    sent = []
+
+    async def capture(config, payload, timeout):
+        sent.append(payload)
+        return {"ok": True}
+
+    monkeypatch.setattr(gate_cli, "coordination_once", capture)
+    monkeypatch.setattr(gate_cli, "env_stream_id", lambda: None)
+    monkeypatch.setattr(gate_cli, "resolve_outbound_identity", lambda actor: SimpleNamespace(kind="service"))
+    args = cli.build_parser().parse_args(argv)
+    asyncio.run(gate_cli._control(object(), args))
+    payload = {k: v for k, v in sent[0].items() if k not in {"type", "request_id"}}
+    assert payload == fields
