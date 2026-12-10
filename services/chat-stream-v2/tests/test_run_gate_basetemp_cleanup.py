@@ -21,7 +21,7 @@ def capable_host(monkeypatch):
 def merge_checks(monkeypatch):
     # Cleanup tests inject tier outcomes. Supply the successful prerequisite
     # stages explicitly so the receipt still exercises the merge sequence.
-    monkeypatch.setattr(run_gate, "_merge_contract_base", lambda timeout: "b" * 40)
+    monkeypatch.setattr(run_gate, "resolve_gate_base", lambda *args: {"merge_base": "b" * 40})
     monkeypatch.setitem(sys.modules, "select_tests", SimpleNamespace(check_coverage=lambda *args, **kwargs: None))
     monkeypatch.setattr(run_gate, "_run_daemon_contract", lambda evidence, base, timeout:
                         run_gate._result("daemon_contract", code=0, passed=True))

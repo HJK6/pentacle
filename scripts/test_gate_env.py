@@ -1491,10 +1491,8 @@ raise SystemExit(int(red))
 
 
 class LiveDaemonHost(Tmp):
-    def test_unit_and_merge_are_refused_without_a_window_through_the_closed_env(self):
-        """The wrapper gives its child a scratch HOME and drops both the window and the test-only
-        account-home override. The runner reads the account's passwd home, which the override
-        stands in for here; only the tier command is a fixture, so nothing heavy runs even unrefused."""
+    def test_daemon_gate_accepts_only_a_queue_window_through_the_closed_env(self):
+        """Check the real wrapper-to-runner handoff with a disposable checkout and no test tiers."""
         account = self.tmp / "account"
         (account / ".config/pentacle-stream").mkdir(parents=True)
         (account / ".config/pentacle-stream/runtime-checkout").write_text("/runtime/checkout\n")
@@ -1503,6 +1501,9 @@ class LiveDaemonHost(Tmp):
         (checkout / "services/chat-stream-v2/tests/test_fixture.py").touch()
         (checkout / "services/chat-stream-v2/tools").mkdir()
         shutil.copyfile(HERE.parent / "services/chat-stream-v2/tools/run_gate.py", checkout / "services/chat-stream-v2/tools/run_gate.py")
+        (checkout / "scripts").mkdir()
+        shutil.copyfile(HERE / "gate-env.json", checkout / "scripts/gate-env.json")
+        (checkout / "scripts/quarantine-v2.json").write_text('{"version": 2, "nonblocking_tests": []}')
         (checkout / ".gitignore").write_text("__pycache__/\n")
         for args in (("init", "-q"), ("add", "."), ("-c", "user.name=Fixture", "-c",
                       "user.email=fixture@example.test", "commit", "-qm", "fixture")):
@@ -1510,14 +1511,17 @@ class LiveDaemonHost(Tmp):
         driver = """
 import os, sys
 from pathlib import Path
-account, service, root, home = sys.argv[1:5]
-assert os.environ['HOME'] == home and not {'PENTACLE_GATE_WINDOW', 'PENTACLE_TEST_ACCOUNT_HOME'} & set(os.environ), os.environ
+account, service, root, home, window, base_pin = sys.argv[1:7]
+assert os.environ['HOME'] == home and 'PENTACLE_TEST_ACCOUNT_HOME' not in os.environ
+assert os.environ.get('PENTACLE_GATE_WINDOW', '') == window
+if base_pin:
+    assert sys.argv[sys.argv.index('--base-pin') + 1] == base_pin
 os.environ['PENTACLE_TEST_ACCOUNT_HOME'] = account
-sys.path.insert(0, service)
+sys.path[:0] = [service, str(Path(service).parents[1] / 'scripts')]
 from tools import run_gate
 run_gate.REPO_ROOT, run_gate.SERVICE_DIR = Path(root), Path(root) / 'services/chat-stream-v2'
 run_gate._tier_command = lambda tier, junit, basetemp: [sys.executable, '-c', 'raise SystemExit(3)']
-sys.argv = ['run_gate.py', *sys.argv[5:]]
+sys.argv = ['run_gate.py', *sys.argv[7:]]
 raise SystemExit(run_gate.main())
 """
         tool = {"path": sys.executable, "realpath": sys.executable, "version": "3.13.1", "sha256": "fixture"}
@@ -1528,27 +1532,37 @@ raise SystemExit(run_gate.main())
         def build(config, target, venv, root, service, evidence, basetemp, selection, timeout, env, **kw):
             command, results = real_build(config, target, venv, root, service, evidence, basetemp, selection, timeout, env, **kw)
             return [sys.executable, "-c", driver, str(account), str(HERE.parent / "services/chat-stream-v2"), str(root), env["HOME"],
-                    *command[2:]], dict(results, wall_s=30)
+                    expected_window, str(expected_pin or ""), *command[2:]], dict(results, wall_s=30)
 
         scratch_dir = tempfile.TemporaryDirectory(prefix="gel-", dir="/tmp")
         self.addCleanup(scratch_dir.cleanup)
-        hostile = {"PENTACLE_GATE_WINDOW": "ambient", "PENTACLE_TEST_ACCOUNT_HOME": str(account)}
-        with mock.patch.dict(os.environ, hostile), mock.patch.multiple(ge, load_config=lambda *a: cfg, build_command=build,
+        pin = self.tmp / "invalid-pin.json"
+        pin.write_text("{}")
+        hold = "hold-" + "b" * 32
+        with mock.patch.multiple(ge, load_config=lambda *a: cfg, build_command=build,
                 resolve_toolchain=lambda *a: (dict.fromkeys(("python", "node", "tmux"), tool), []),
                 pick_locale=lambda *a: ("C.UTF-8", None), check_host_tools=lambda *a, **k: ({}, []),
                 ensure_python_env=lambda *a: (Path(sys.prefix), {"reused": True}, []),
                 run_preflight_script=lambda *a, **k: [], check_scratch=lambda *a: [],
                 check_node_npm=lambda *a: [], check_dependencies=lambda *a: [], check_capabilities=lambda *a: []):
-            for route in ("v2-unit", "v2-merge"):
-                with self.subTest(target=route):
-                    ev = self.tmp / route
+            cases = [
+                ("v2-unit", "ambient", "", None, "live_daemon_host_needs_window"),
+                ("v2-merge", "ambient", "", None, "live_daemon_host_needs_window"),
+                ("v2-merge", hold, hold, None, "gate_base_mismatch"),
+                ("v2-merge", hold, hold, pin, "gate_base_mismatch"),
+            ]
+            for index, (route, window, expected_window, expected_pin, failure) in enumerate(cases):
+                with self.subTest(target=route, window=window, pin=expected_pin), mock.patch.dict(
+                        os.environ, {"PENTACLE_GATE_WINDOW": window, "PENTACLE_TEST_ACCOUNT_HOME": str(account)}):
+                    ev = self.tmp / f"attempt-{index}"
+                    opts = ["--base-pin", str(expected_pin)] if expected_pin else []
                     code = ge.main(["run", "--profile", "pentacle", "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(ev),
                                     "--checkout", str(checkout), "--tmp-root", str(Path(scratch_dir.name).resolve()),
-                                    "--target", route, "--spec", "fixture", "--series", "live-daemon", "--purpose", "negative_control"])
+                                    "--target", route, "--spec", "fixture", "--series", "live-daemon", "--purpose", "negative_control", *opts])
                     terminal_path, = ev.glob("attempts/*/*-terminal.json")
                     terminal = json.loads(terminal_path.read_text())
                     self.assertEqual((terminal["outcome"], terminal["first_failure"]["code"], code),
-                                     ("setup_failure", "live_daemon_host_needs_window", ge.EXIT["setup_failure"]), terminal)
+                                     ("setup_failure", failure, ge.EXIT["setup_failure"]), terminal)
 
 
 class ScratchRetention(Tmp):
