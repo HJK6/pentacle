@@ -65,11 +65,14 @@ import uuid
 from typing import Any, Awaitable, Callable, NamedTuple
 
 from boot_ready import (
+    CLAUDE_FOLDER_TRUST_REQUIRED,
     CODEX_RESET_BLOCKED,
     READY_PREDICATES,
     SUBMIT_PREDICATES,
+    claude_tui_readiness,
     codex_reset_interstitial_visible,
     codex_tui_readiness,
+    redacted_boot_screen,
 )
 from prockill import ProcessTableUnavailable, canonical_start, process_records, process_tree
 from session_names import is_ephemeral_probe_session
@@ -224,6 +227,11 @@ class BootReadyOutcome(NamedTuple):
     elapsed_s: float
     polls: int
     reason: str | None = None
+
+
+def _boot_not_ready(message: str, observation: list[str]) -> VerbError:
+    pane_text = observation[0] if observation else ""
+    return VerbError("boot_not_ready", message, last_screen=redacted_boot_screen(pane_text))
 
 
 class TranscriptInconclusive(Exception):
@@ -1474,7 +1482,7 @@ class SpawnCtl:
 
     async def _await_provider_ready(
         self, name: str, provider: str, tmux: "tmux_transport.Tmux",
-        *, absolute_deadline: float | None = None,
+        *, absolute_deadline: float | None = None, observation: list[str] | None = None,
     ) -> "BootReadyOutcome":
         """Poll readiness against one absolute deadline."""
         predicate = READY_PREDICATES[provider]
@@ -1496,11 +1504,19 @@ class SpawnCtl:
                     raise
                 # A capture timeout is transport ambiguity, not a dead pane.
             now = time.monotonic()
-            if provider == "codex" and pane_text:
-                if codex_tui_readiness(pane_text) == CODEX_RESET_BLOCKED:
+            if pane_text:
+                if observation is not None:
+                    observation[:] = [pane_text]
+                if provider == "claude":
+                    readiness = claude_tui_readiness(pane_text)
+                    if readiness == CLAUDE_FOLDER_TRUST_REQUIRED:
+                        return _outcome(False, reason=readiness)
+                    if readiness == "ready":
+                        return _outcome(True)
+                elif provider == "codex" and codex_tui_readiness(pane_text) == CODEX_RESET_BLOCKED:
                     return _outcome(False, reason=CODEX_RESET_BLOCKED)
-            if pane_text and predicate(pane_text):
-                return _outcome(True)
+                elif predicate(pane_text):
+                    return _outcome(True)
             if await self._session_state_for_wait(name, tmux) == "gone":
                 return _outcome(False)
             if now >= deadline:
@@ -1605,7 +1621,7 @@ class SpawnCtl:
             except VerbError as exc:
                 if exc.code != "tmux_timeout":
                     raise
-            if observation is not None:
+            if observation is not None and raw_capture:
                 observation[:] = [raw_capture]
             if reset_guard and raw_capture and codex_reset_interstitial_visible(raw_capture):
                 raise VerbError(
@@ -2790,9 +2806,8 @@ class SpawnCtl:
                 created[0] = False
                 try:
                     if not await self._clear_auth_context_marker(host, name, provider):
-                        raise VerbError(
-                            "boot_not_ready",
-                            "Claude boot could not establish the auth-context clear fence",
+                        raise _boot_not_ready(
+                            "Claude boot could not establish the auth-context clear fence", [],
                         )
                     if provider == "codex":
                         if boot_semaphore is None:
@@ -2823,6 +2838,12 @@ class SpawnCtl:
                     retryable = isinstance(exc, VerbError) and exc.code in {
                         "boot_not_ready", "tmux_timeout",
                     }
+                    if isinstance(exc, VerbError) and exc.code == "boot_not_ready":
+                        log.warning(
+                            "boot_not_ready screen for %s:%s attempt %d/%d: %r",
+                            host, name, attempt + 1, total_attempts,
+                            exc.extra.get("last_screen", "[unavailable]"),
+                        )
                     if isinstance(exc, VerbError) and exc.code == CODEX_RESET_BLOCKED:
                         # A reset offer is terminal for this readiness attempt.
                         # Do not enter the ordinary admitted-live retry branch:
@@ -3024,6 +3045,12 @@ class SpawnCtl:
                         "delivery_evidence": "failed",
                         "delivery_receipt": delivery_receipt,
                     }
+                if reason == "boot_not_ready" and isinstance(exc, VerbError):
+                    delivery_receipt = {
+                        **delivery_receipt,
+                        "last_screen": exc.extra.get("last_screen", "[unavailable]"),
+                    }
+                    outcome_fields["delivery_receipt"] = delivery_receipt
                 # Admission owns the pane, but a missing proof is not proof that it
                 # failed. Preserve its handle until a definitive observation arrives.
                 proof_preserved = False
@@ -3620,6 +3647,7 @@ class SpawnCtl:
             provider == "codex"
             and str(delivery_receipt.get("transport") or "") == "native_argv"
         )
+        boot_observation: list[str] = []
         if native_initial_prompt:
             # Native argv delivery begins while Codex is booting, so an idle
             # composer is neither expected nor useful. First USER-event ingest
@@ -3627,9 +3655,14 @@ class SpawnCtl:
             pass
         elif provider in READY_PREDICATES and not msg.get("ready_marker"):
             outcome = await self._await_provider_ready(
-                name, provider, tmux, absolute_deadline=release_deadline,
+                name, provider, tmux, absolute_deadline=release_deadline, observation=boot_observation,
             )
             if not outcome.ready:
+                if outcome.reason == CLAUDE_FOLDER_TRUST_REQUIRED:
+                    raise VerbError(
+                        CLAUDE_FOLDER_TRUST_REQUIRED,
+                        "Claude requires folder trust for this workspace before it can start",
+                    )
                 if await self._auth_context_marker_observed(host, name, provider):
                     raise VerbError(
                         AUTH_CONTEXT_FAILURE_MARKER.removesuffix(":"),
@@ -3647,11 +3680,11 @@ class SpawnCtl:
                         startup_input_blocked=True,
                         do_not_retry=True,
                     )
-                raise VerbError(
-                    "boot_not_ready",
+                raise _boot_not_ready(
                     f"{provider} TUI not ready after {outcome.elapsed_s:.1f}s "
                     f"(budget {BOOT_READY_HARD_DEADLINE_S:.0f}s; {outcome.polls} polls; "
                     f"attempt {attempt + 1}/{total_attempts})",
+                    boot_observation,
                 )
         elif not await self._await_marker(
             name,
@@ -3660,10 +3693,11 @@ class SpawnCtl:
             tmux=tmux,
             reset_guard=provider == "codex",
             absolute_deadline=release_deadline,
+            observation=boot_observation,
         ):
-            raise VerbError(
-                "boot_not_ready",
+            raise _boot_not_ready(
                 f"no '{ready_marker}' within {BOOT_READY_HARD_DEADLINE_S:.0f}s",
+                boot_observation,
             )
 
         receipt = dict(delivery_receipt)
@@ -3718,7 +3752,7 @@ class SpawnCtl:
                 or not readable
                 or current_nonce != nonce
             ):
-                raise VerbError("boot_not_ready", "Codex promptless pane identity is not verified")
+                raise _boot_not_ready("Codex promptless pane identity is not verified", boot_observation)
 
         # Delivery is a readiness-confirmed *advisory* event, not admission.
         # If it fails, the outer handler closes the already-addressable row
@@ -6029,7 +6063,7 @@ class SpawnCtl:
                 **self._unknown_prompt_fields(outcome.get("delivery_receipt")),
             }
         error_code = str(outcome.get("reason") or "").split(":", 1)[0]
-        if error_code not in {"spawn_queue_timeout", "spawn_queue_evicted"}:
+        if error_code not in {"spawn_queue_timeout", "spawn_queue_evicted", CLAUDE_FOLDER_TRUST_REQUIRED}:
             error_code = "spawn_failed"
         return {"type": "await_spawn.error", "ok": False, "error_code": error_code,
                 "error": outcome.get("reason") or "spawn failed", **base}
