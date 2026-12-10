@@ -9351,12 +9351,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         an ingest envelope alone never establishes delivery.
         """
         from queue_map import header_markers
-        from tell_proof import delivery_wire, is_structured_claude_queued_user, retained_proof, send_proofs
+        from tell_proof import (delivery_wire, is_structured_claude_queued_user, queued_peer_wire_matches,
+                                retained_proof, send_proofs)
 
         target = str(event.get("stream_id") or "")
         wire = delivery_wire(event)
-        queued = (is_structured_claude_queued_user(event)
-                  and all(isinstance(event.get(key), str) and event[key] for key in ("request_id", "receipt_id")))
+        queued = is_structured_claude_queued_user(event)
 
         def bind_send_occurrence(conn):
             from receipt_proof import PENDING_DELIVERIES
@@ -9411,11 +9411,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         delivery["proof_session_created_at"], delivery["proof_generation"]):
                     continue
                 if queued and pending and latest["delivery"] == COMMITTED_PENDING_PROOF:
-                    # The no-header queue map has no request key to promote.
-                    # Check the durable echo without recording ordinary USER proof.
-                    if (not header_markers(occurrence_wire)
-                            and _send_event_matches_source(conn, target, event, _send_pair(row))
-                            and _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)):
+                    # Bare echoes require their existing receipt stamp. A structured
+                    # peer echo can instead carry its authenticated physical request.
+                    stamped = _send_event_matches_source(conn, target, event, _send_pair(row))
+                    if header_markers(occurrence_wire):
+                        unstamped = event.get("request_id") is None and event.get("receipt_id") is None
+                        eligible = (unstamped or stamped) and queued_peer_wire_matches(event, delivery)
+                    else:
+                        eligible = stamped
+                    if (eligible and _proved_send_user_conn(conn, physical[0], delivery, deliveries, queued=True)):
                         _insert_provider_queued_send_receipt(conn, latest)
                         continue
                 occurrence = _proved_send_user_conn(conn, physical[0], delivery, deliveries)
