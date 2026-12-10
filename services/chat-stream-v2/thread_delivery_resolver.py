@@ -42,6 +42,7 @@ def defaults():
     yield "lane_owner", "notice", "work_item_tracking", "immediate"
     yield "parent", "report", "done", "immediate"
     yield "parent", "failure", "report", "immediate"
+    yield "lane_owner", "failure", "report", "immediate"
     yield "lane_owner", "request", "none", "immediate"
     yield "lane_owner", "request", "blocked", "immediate"
     yield "desk", "request", "blocked", "immediate"
@@ -130,13 +131,15 @@ def resolve(event, rows, *, desk, owner, led, parent):
 
     bindings = {"desk": desk, "lane_owner": owner, "parent": parent}
     applicable = [row for row in rows if _matches(event, row, led)
-                  and (event.subject[0] != "report" or row["role"] == "parent")]
+                  and (event.subject[0] != "report" or row["role"] == "parent"
+                       or (row["role"] == "lane_owner" and event.kind == "failure" and event.place.get("lane")))]
     # A matching user-set row replaces its subscriber's defaults for this event.
     chosen = {row["role"] for row in applicable if not row["is_default"]}
     applicable = [row for row in applicable if not (row["is_default"] and row["role"] in chosen)]
     roles = set()
     seats = {item.seat[0] for item in selected}
-    for row in sorted(applicable, key=_precedence):
+    for row in sorted(applicable, key=lambda row: (event.subject[0] == "report" and row["role"] != "parent",
+                                                   _precedence(row))):
         role = row["role"]
         target = bindings[role]
         if not target or role in roles or target[0] in seats:

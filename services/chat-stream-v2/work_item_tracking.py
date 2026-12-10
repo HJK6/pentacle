@@ -9,6 +9,9 @@ import os
 import re
 import uuid
 
+import thread_delivery_resolver as resolver
+import thread_tags as tags
+
 from outbound_notices import ensure_notice_marker
 from store_lifecycle_authority import configured, front_desk_principal
 from store_routing import _insert_outbound_notice_conn
@@ -334,9 +337,8 @@ def _lane_recipient(lane):
     return (lane["bound_stream_id"], lane["bound_generation"]) if lane["_qualifies"] else None
 
 
-def item_lead_conn(conn, spec, snapshot=None):
+def _item_lane(conn, spec, snapshot):
     from store_work_index import effective_membership_ids_conn
-    from store_work_lanes import _session_conn, work_lane_lead_qualifies
 
     if snapshot is None:
         snapshot = effective_membership_ids_conn(conn)
@@ -344,11 +346,34 @@ def item_lead_conn(conn, spec, snapshot=None):
         "SELECT lane_id,work_state,parked_at,bound_stream_id,bound_generation FROM v2_assistant_composite_lanes")
         if spec in snapshot["membership"].get(row["lane_id"], ())]
     matching = [lane for lane in matching if _open_lane(lane)]
-    if len(matching) == 1:
-        lane = matching[0]
-        if work_lane_lead_qualifies(lane, _session_conn(conn, lane["bound_stream_id"])):
-            return lane["bound_stream_id"], lane["bound_generation"]
+    return matching[0] if len(matching) == 1 else None
+
+
+def item_lead_conn(conn, spec, snapshot=None):
+    from store_work_lanes import _session_conn, work_lane_lead_qualifies
+
+    lane = _item_lane(conn, spec, snapshot)
+    if lane and work_lane_lead_qualifies(lane, _session_conn(conn, lane["bound_stream_id"])):
+        return lane["bound_stream_id"], lane["bound_generation"]
     return None
+
+
+def resolved_notice(row, metadata):
+    notice_id = row.get("notice_id") if isinstance(row, dict) else row["notice_id"]
+    return (row["kind"] == "thread_delivery" and metadata.get("tracking_resolved") is True
+            and metadata.get("thread_subject") == ["notice", "", notice_id]
+            and isinstance(metadata.get("occurrence"), int)
+            and isinstance(metadata.get("spec_id"), str))
+
+
+def _tracking_decision(conn, notice_id, spec, lane, desk, owner, led, *, escalation=False):
+    import thread_subscription as subscriptions
+
+    detail = "work_item_tracking_desk" if escalation else KIND
+    event = resolver.Event(("notice", "", notice_id), "notice", detail,
+                           {"lane": lane, "work_item": spec}, "daemon", 0)
+    return next(iter(resolver.resolve(event, subscriptions.rows(conn, defaults=True),
+                                      desk=desk, owner=owner, led=led, parent=None)), None)
 
 
 def mutate_deferral_conn(conn, msg, auth, stamp):
@@ -420,8 +445,18 @@ def notice_recipient_conn(conn, notice_id, meta, desk, snapshot=None):
                         "AND verified=1 AND cleared_at IS NULL", (meta["spec_id"], primary_id)).fetchone()
     if not item:
         return None
-    lead = item_lead_conn(conn, meta["spec_id"], snapshot)
     desk_pair = (desk["stream_id"], desk["session_generation"]) if desk else None
+    if meta.get("tracking_resolved") is True:
+        lane = _item_lane(conn, meta["spec_id"], snapshot)
+        lane_id = lane["lane_id"] if lane else None
+        escalation = "lead_notice_id" in meta
+        owner, led = resolver.lane_owner(conn, lane_id, desk_pair)
+        if escalation and (not led or owner != tuple(meta["lane_lead"])):
+            return None
+        decision = _tracking_decision(conn, notice_id, meta["spec_id"], lane_id, desk_pair,
+                                      owner, led, escalation=escalation)
+        return decision.seat if decision else None
+    lead = item_lead_conn(conn, meta["spec_id"], snapshot)
     if "lead_notice_id" in meta:
         return desk_pair if lead == tuple(meta["lane_lead"]) else None
     return lead or desk_pair
@@ -434,7 +469,8 @@ def _prior_repeats(conn, last, metadata):
     first, repeats = conn.execute("""SELECT MIN(delivered_at),
         COUNT(CASE WHEN json_extract(metadata,'$.delivery_type')='repeat' THEN 1 END)
         FROM v2_outbound_notices
-        WHERE kind=? AND episode_id=? AND delivered_at IS NOT NULL""", (KIND, last["episode_id"])).fetchone()
+        WHERE (kind=? OR (kind='thread_delivery' AND json_extract(metadata,'$.tracking_resolved')=1))
+        AND episode_id=? AND delivered_at IS NOT NULL""", (KIND, last["episode_id"])).fetchone()
     return repeats, first
 
 
@@ -446,17 +482,31 @@ def _retire_desk_copy(conn, primary_id, stamp):
             (stamp, primary_id + ":desk"))
 
 
-def _copy_to_desk(conn, last, meta, lead, desk, stamp):
+def _copy_to_desk(conn, last, meta, lead, desk, stamp, *, resolved, lane):
     notice_id = last["notice_id"] + ":desk"
     if conn.execute("SELECT 1 FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone():
         return False
     text = f"Lane lead {lead[0]} received this reminder. The incident is still open.\n" + "\n".join(
         last["body"].splitlines()[1:])
-    _insert_outbound_notice_conn(conn, notice_id=notice_id, tell_id=notice_id, kind=KIND,
-        dedupe_key=notice_id, recipient_stream_id=desk["stream_id"], episode_id=last["episode_id"],
-        body=ensure_notice_marker(notice_id, text), created_at=stamp,
-        metadata=dict(meta, lead_notice_id=last["notice_id"], lane_lead=list(lead),
-                      root_generation=desk["session_generation"]))
+    desk_pair = (desk["stream_id"], desk["session_generation"])
+    decision = (_tracking_decision(conn, notice_id, meta["spec_id"], lane, desk_pair, lead, True, escalation=True)
+                if resolved else None)
+    if resolved and decision is None:
+        return False
+    recipient = decision.seat if decision else desk_pair
+    details = dict(meta, lead_notice_id=last["notice_id"], lane_lead=list(lead), root_generation=recipient[1])
+    details.pop("tracking_resolved", None)
+    details.pop("thread_subject", None)
+    if decision:
+        from thread_delivery_cutover import record
+
+        subject = ("notice", "", notice_id)
+        record(conn, "tracking", subject, decision, (desk_pair, "immediate"))
+        details.update(tracking_resolved=True, thread_subject=list(subject))
+    _insert_outbound_notice_conn(conn, notice_id=notice_id, tell_id=notice_id,
+        kind="thread_delivery" if decision else KIND,
+        dedupe_key=notice_id, recipient_stream_id=recipient[0], episode_id=last["episode_id"],
+        body=ensure_notice_marker(notice_id, text), created_at=stamp, metadata=details)
     return True
 
 
@@ -470,19 +520,25 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None):
         desk = front_desk_principal(conn, configured(conn))
     except ValueError:
         desk = None
+    from thread_delivery_cutover import enabled as delivery_enabled, record
+
+    resolved = delivery_enabled(conn, tags.SUBSCRIPTION_DELIVERY)
     lane_recipients = defaultdict(list)
     for lane in lanes:
         if _open_lane(lane):
             for member in lane["_members"]:
-                lane_recipients[member["spec_id"]].append(_lane_recipient(lane))
+                lane_recipients[member["spec_id"]].append((lane["lane_id"], _lane_recipient(lane)))
     desk_pair = (desk["stream_id"], desk["session_generation"]) if desk else None
     from work_attendance import assigned_owners_conn
     owners = assigned_owners_conn(conn) if observed else {}
     for spec in sorted(opened.keys() | observed.keys()):
         state = opened.get(spec)
         recipients = lane_recipients.get(spec, ())
-        lead = recipients[0] if len(recipients) == 1 and recipients[0] != desk_pair else None
-        recipient = lead or desk_pair
+        lane_id, legacy_lead = recipients[0] if len(recipients) == 1 else (None, None)
+        legacy_recipient = legacy_lead or desk_pair
+        lane_owner, led = resolver.lane_owner(conn, lane_id, desk_pair) if resolved else (legacy_lead, bool(legacy_lead))
+        lead = lane_owner if led and lane_owner != desk_pair else None
+        recipient = lane_owner if resolved else legacy_recipient
         fresh = observed.get(spec, {})
         previous = json.loads(state["causes"]) if state else {}
         if any(key in previous and key not in fresh for key in
@@ -553,7 +609,7 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None):
                 if (last["notice_id"] == state["notice_id"] and desk and same_lead
                         and last_meta["delivery_type"] == "repeat"
                         and last_meta.get("repeat_number", 0) >= DESK_COPY_REPEAT
-                        and _copy_to_desk(conn, last, last_meta, lead, desk, stamp)):
+                        and _copy_to_desk(conn, last, last_meta, lead, desk, stamp, resolved=resolved, lane=lane_id)):
                     continue
                 if not same_lead:
                     _retire_desk_copy(conn, state["notice_id"], stamp)
@@ -577,11 +633,21 @@ def reconcile(conn, lanes, stamp, repeat_seconds=None, *, question_specs=None):
         label = f"repeat {repeats}, first sent {first_sent}" if delivery == "repeat" else delivery
         body = ensure_notice_marker(nid, f"Work tracking {label} for {spec} (owner or last known owner: {owner})\n" + "\n".join(lines))
         _retire_desk_copy(conn, state["notice_id"], stamp)
-        _insert_outbound_notice_conn(conn, notice_id=nid, tell_id=nid, kind=KIND, dedupe_key=nid,
-            recipient_stream_id=recipient[0], episode_id=f"{spec}/{occurrence}", body=body, created_at=stamp,
-            metadata=dict(spec_id=spec, occurrence=occurrence, delivery_type=delivery, owner=owner,
-                          root_generation=recipient[1], tracking_causes=events,
-                          repeat_number=repeats, first_sent_at=first_sent))
+        decision = _tracking_decision(conn, nid, spec, lane_id, desk_pair, lane_owner, led) if resolved else None
+        if resolved and decision is None:
+            continue
+        if decision:
+            recipient = decision.seat
+            record(conn, "tracking", ("notice", "", nid), decision, (legacy_recipient, "immediate"))
+        details = dict(spec_id=spec, occurrence=occurrence, delivery_type=delivery, owner=owner,
+                       root_generation=recipient[1], tracking_causes=events,
+                       repeat_number=repeats, first_sent_at=first_sent)
+        if decision:
+            details.update(tracking_resolved=True, thread_subject=["notice", "", nid])
+        _insert_outbound_notice_conn(conn, notice_id=nid, tell_id=nid,
+            kind="thread_delivery" if decision else KIND, dedupe_key=nid,
+            recipient_stream_id=recipient[0], episode_id=f"{spec}/{occurrence}", body=body,
+            created_at=stamp, metadata=details)
         conn.execute("UPDATE v2_item_tracking SET sequence=?,notice_id=? WHERE spec_id=?", (seq, nid, spec))
 
 
@@ -590,13 +656,15 @@ def check_input(conn, notice_id, target, generation, external_config=None, *, qu
     from store_work_index import effective_membership_conn
     from store_work_lanes import _activity_packets_conn, enrich_latest_reports_conn, _now
     from sessions import VerbError
-    row = conn.execute("""SELECT metadata,tell_id FROM v2_outbound_notices
-        WHERE notice_id=? AND kind=? AND terminal_at IS NULL AND delivered_at IS NULL""", (notice_id, KIND)).fetchone()
+    row = conn.execute("""SELECT metadata,tell_id,notice_id,kind FROM v2_outbound_notices
+        WHERE notice_id=? AND terminal_at IS NULL AND delivered_at IS NULL""", (notice_id,)).fetchone()
     if not active(conn) or not row:
+        raise VerbError("tracking_changed", "tracking incident changed")
+    meta = json.loads(row["metadata"])
+    if row["kind"] != KIND and not resolved_notice(row, meta):
         raise VerbError("tracking_changed", "tracking incident changed")
     if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
         raise VerbError("tracking_input_owned", "reconcile the existing input receipt")
-    meta = json.loads(row["metadata"])
     try:
         desk = front_desk_principal(conn, configured(conn))
     except ValueError:

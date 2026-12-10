@@ -1036,20 +1036,29 @@ class Ledger:
         # watch_fact routes the fallback through coalesce_notice_conn, where
         # cache-only context is built on the insertion connection. Existing
         # report-id notices retain their first durable body and dedupe identity.
-        notice_row = await self.outbound.enqueue(
-            kind=NOTICE_KIND_REPORT,
-            dedupe_key=f"report:{row['report_id']}",
-            recipient_stream_id=parent,
-            tell_id=notice_id,
-            body=envelope_body,
-            watch_fact=row,
-            source_stream_id=str(row.get("from_stream_id") or ""),
-            metadata={
-                "report_id": row.get("report_id"),
-                "ledger_row_id": row.get("ledger_row_id"),
-                "msg_id": row.get("msg_id"),
-            },
-        )
+        from thread_delivery_cutover import report_for_announcement
+
+        admitted = await self.store.read_feature(lambda conn: report_for_announcement(conn, row))
+        if admitted is not None:
+            if admitted["decision"] is None:
+                return _notice_delivery_failure(
+                    to_stream_id=parent, tell_id=notice_id, error_code="report_parent_binding_unavailable")
+            notice_row = {"notice_id": admitted["delivery_id"], "created": bool(row.get("_report_inserted"))}
+        else:
+            notice_row = await self.outbound.enqueue(
+                kind=NOTICE_KIND_REPORT,
+                dedupe_key=f"report:{row['report_id']}",
+                recipient_stream_id=parent,
+                tell_id=notice_id,
+                body=envelope_body,
+                watch_fact=row,
+                source_stream_id=str(row.get("from_stream_id") or ""),
+                metadata={
+                    "report_id": row.get("report_id"),
+                    "ledger_row_id": row.get("ledger_row_id"),
+                    "msg_id": row.get("msg_id"),
+                },
+            )
         if self._broadcast is not None and (notice_row.get("created") is True or row.get("_watch_notice_created") is True):
             for field in ("effective_model", "effective_effort"):
                 if row.get(field) is not None:

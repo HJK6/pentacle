@@ -319,14 +319,14 @@ def request(conn, composite, action, args, *, actor="operator"):
     return result
 
 
-def admit(conn, composite, entry, selected, *, lane_id, position, event_id=None):
+def legacy_decision(conn, composite, entry, selected, *, lane_id, position):
     if not selected or lane_id is None or entry.kind not in DETAILS:
         return
     details = DETAILS[entry.kind]
     if details is not None and entry.detail not in details:
         return
     timings = {row["timing"] for row in selected
-               if row["lane"] in (None, lane_id) and row["kind"] == entry.kind
+               if row["timing"] in TIMINGS and row["lane"] in (None, lane_id) and row["kind"] == entry.kind
                and row["detail"] in (None, entry.detail) and position > row["after_position"]}
     if not timings:
         return
@@ -342,13 +342,20 @@ def admit(conn, composite, entry, selected, *, lane_id, position, event_id=None)
     if not _timing_available(composite.front_desk_digest, timing):
         return
 
-    if event_id is not None:
-        namespace, identity = "", event_id
-        source = {"lane_event_id": identity}
-    else:
-        subject_kind, stream, identity = entry.subject
-        namespace = json.dumps([subject_kind, stream])
-        source = {"thread_subject": list(entry.subject)}
+    return recipient, timing
+
+
+def admit(conn, composite, entry, selected, *, lane_id, position, event_id=None):
+    decision = legacy_decision(conn, composite, entry, selected, lane_id=lane_id, position=position)
+    if decision is not None:
+        queue_copy(conn, entry, *decision, lane_id=lane_id, position=position, event_id=event_id)
+
+
+def queue_copy(conn, entry, recipient, timing, *, lane_id, position, event_id, resolved=False):
+    target, generation = recipient
+    subject_kind, stream, subject_id = entry.subject
+    namespace = "" if event_id is not None else json.dumps([subject_kind, stream])
+    identity = event_id if event_id is not None else subject_id
     if _admitted(conn, identity, namespace):
         return
 
@@ -358,10 +365,14 @@ def admit(conn, composite, entry, selected, *, lane_id, position, event_id=None)
     else:
         label = f"{entry.kind}:{entry.detail}" if entry.detail else entry.kind
         body = f"{label} in {lane_id}\n{entry.text}\nSource: {identity}"
+    kind = HELD_KIND if timing == "next_wake" else "thread_delivery" if resolved else NOTICE_KIND
+    source = ({"thread_subject": list(entry.subject)} if resolved or not event_id
+              else {"lane_event_id": event_id})
+    metadata = {**source, "root_generation": generation, "logical_delivery_id": notice_id}
+    if kind == "thread_delivery":
+        metadata["managed_desk_copy"] = True
     _insert_outbound_notice_conn(conn, notice_id=notice_id, tell_id=notice_id, dedupe_key=notice_id,
-        kind=NOTICE_KIND if timing == "immediate" else HELD_KIND, recipient_stream_id=target,
-        body=ensure_notice_marker(notice_id, body), metadata={**source, "root_generation": generation,
-                             "logical_delivery_id": notice_id})
+        kind=kind, recipient_stream_id=target, body=ensure_notice_marker(notice_id, body), metadata=metadata)
     conn.execute("""INSERT INTO v2_thread_filing_state
         (source,subject_stream,subject_id,position,happened_at,reply_state) VALUES (?,?,?,?,?,?)""",
         (NOTICE_KIND, namespace, identity, position, tags.timestamp(), timing))

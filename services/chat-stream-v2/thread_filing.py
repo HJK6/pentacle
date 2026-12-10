@@ -8,6 +8,7 @@ import logging
 import store_lifecycle_authority
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
+import thread_delivery_cutover
 import thread_subscription
 import thread_source_events as source_events
 import thread_tags as tags
@@ -355,13 +356,13 @@ class ThreadLedgerFiling:
                     if publication:
                         entry, lane = publication
                         if identity := entry.pointer.get("lane_event_id"):
-                            thread_subscription.admit(conn, self.ledger.composite, entry, selected,
+                            thread_delivery_cutover.subscription(conn, self.ledger.composite, entry, selected,
                                 lane_id=lane, position=row["filing_rowid"], event_id=identity)
                 elif source == "receipts":
                     _file_receipt(conn, row, started, front_desk, snapshot)
                 elif source == "lane_events":
                     if entry := _file_completion(conn, row, state):
-                        thread_subscription.admit(conn, self.ledger.composite, entry, selected,
+                        thread_delivery_cutover.subscription(conn, self.ledger.composite, entry, selected,
                             lane_id=row["lane_id"], position=row["filing_rowid"], event_id=row["event_id"])
                 elif source == "routes":
                     if entry := message_entry(conn, source, row, stream):
@@ -599,7 +600,7 @@ class ThreadLedgerFiling:
             lane = entry.pointer["placement"]["lane"]
             if (entry.pointer["placement"]["basis"] == ASSIGNMENT and lane
                     and lane == entry.pointer.get("recipient_lane_id")):
-                thread_subscription.admit(conn, self.ledger.composite, entry, selected,
+                thread_delivery_cutover.subscription(conn, self.ledger.composite, entry, selected,
                     lane_id=lane, position=entry.pointer["tell_rowid"])
         conn.executemany("DELETE FROM v2_thread_filing_state WHERE source=? AND subject_stream='' AND subject_id=?",
                          finished)

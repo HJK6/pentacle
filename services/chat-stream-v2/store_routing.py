@@ -340,8 +340,10 @@ def _retarget_front_desk_notice_conn(conn: sqlite3.Connection, notice_id: str) -
         return None
     row = dict(row)
     metadata = json.loads(row.get("metadata") or "{}")
-    tracking = row["kind"] == "work_item_tracking"
-    completion = row["kind"] == "spec_completion_subscription"
+    from work_item_tracking import resolved_notice
+    tracking = row["kind"] == "work_item_tracking" or resolved_notice(row, metadata)
+    completion = (row["kind"] == "spec_completion_subscription"
+                  or row["kind"] == "thread_delivery" and metadata.get("managed_desk_copy") is True)
     principal = None
     if completion and not front_desk:
         # A retained pre-input receipt still belongs to the original seat.
@@ -1040,7 +1042,9 @@ class _RoutingStoreMixin:
         target = delivery["to_stream_id"]
         generation = delivery["notification_answer_generation"]
         notice = conn.execute("""SELECT recipient_stream_id, json_extract(metadata,'$.root_generation')
-            FROM v2_outbound_notices WHERE notice_id=? AND tell_id=? AND kind='spec_completion_subscription'
+            FROM v2_outbound_notices WHERE notice_id=? AND tell_id=?
+            AND (kind='spec_completion_subscription'
+                 OR (kind='thread_delivery' AND json_extract(metadata,'$.managed_desk_copy')=1))
             AND delivered_at IS NULL AND terminal_at IS NULL""",
             (delivery["subscription_notice_id"], tell_id)).fetchone()
         try:

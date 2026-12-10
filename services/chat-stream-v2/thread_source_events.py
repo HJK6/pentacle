@@ -229,6 +229,11 @@ def _ruling_notice(identity, kind, meta):
 def _notice(conn, row, meta):
     kind = row["kind"]
     identity = row["dedupe_key"] or row["notice_id"]
+    if kind == "thread_delivery" and meta.get("tracking_resolved") is True:
+        from work_item_tracking import resolved_notice
+
+        if resolved_notice(row, meta):
+            kind = "work_item_tracking"
     spec = _identity(meta.get("spec_id")) or _identity(meta.get("work_item"))
     goal, lane = _identity(meta.get("epic_id")), _identity(meta.get("lane_id"))
     related = None

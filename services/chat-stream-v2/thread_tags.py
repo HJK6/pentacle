@@ -23,10 +23,13 @@ KINDS = "thread.tags.kinds"
 FILING = "thread.filing.enabled"
 DELIVERY_SHADOW = "thread.delivery.shadow.enabled"
 REQUEST_DELIVERY = "thread.delivery.request.enabled"
+SUBSCRIPTION_DELIVERY = "thread.delivery.subscriptions.enabled"
+PARENT_REPORT_DELIVERY = "thread.delivery.parent_report.enabled"
 HEARTBEAT_MODE = "heartbeat.mode"
 HEARTBEAT_IDLE = "heartbeat.idle_minutes"
 DEFAULTS = {
     REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
+    SUBSCRIPTION_DELIVERY: "off", PARENT_REPORT_DELIVERY: "off",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
 }
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"

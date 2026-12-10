@@ -140,7 +140,7 @@ def _fact_notice(conn, owner, owner_generation, child, child_generation, kind, s
 
 def coalesce_notice_conn(conn, notice, report=None, *, enrich_report=True):
     """Insert/find and consume in one caller-owned transaction, even on replay."""
-    if report and notice.get("kind") == "report":
+    if report:
         prior = conn.execute("SELECT body FROM v2_outbound_notices WHERE notice_id=?", (notice["notice_id"],)).fetchone()
         if prior is not None:
             # Optional cached facts can advance after ingest. Replay retains the
@@ -193,7 +193,7 @@ def coalesce_notice_conn(conn, notice, report=None, *, enrich_report=True):
         # and deliverable — watch_notice_valid over zero facts is True).
         # Reconciler close/death notices keep the one-per-generation suppression
         # so a close after a terminal report does not double-notify the parent.
-        if notice.get("kind") == "report":
+        if report:
             return _insert_outbound_notice_conn(conn, **notice)
         return prior
     result = _insert_outbound_notice_conn(conn, **notice)
@@ -247,9 +247,9 @@ def report_notice_body_conn(conn, report):
 def report_watch_conn(conn, report):
     """Accepted-report hook; called after D1's append, before the shared commit."""
     owner, child = report.get("to_stream_id"), report["from_stream_id"]
-    if not owner:
-        return False
     if report["status"] == "progress":
+        if not owner:
+            return False
         rows = conn.execute("""SELECT * FROM v2_watch_wake WHERE owner=? AND child=?
             AND child_generation=? AND state='active' AND kind='watch'""",
             (owner, child, report["session_generation"])).fetchall()
@@ -263,13 +263,25 @@ def report_watch_conn(conn, report):
     if report["status"] not in {"done", "aborted", "error"}:
         return False
     from ledger import child_report_ready_tell_id
+    from thread_delivery_cutover import report as route_report
+
     nid = child_report_ready_tell_id(report["report_id"])
+    chosen = route_report(conn, report, nid)
+    kind = "report"
+    metadata = {"report_id": report["report_id"], "ledger_row_id": report["ledger_row_id"],
+                "msg_id": report["msg_id"]}
+    if chosen is not None:
+        if chosen["decision"] is None:
+            return False
+        owner, generation = chosen["decision"]["seat"]
+        kind = "thread_delivery"
+        metadata.update(root_generation=generation, thread_subject=["report", child, report["report_id"]])
+    if not owner:
+        return False
     body = report_notice_body_conn(conn, report)
-    result = coalesce_notice_conn(conn, dict(notice_id=nid, tell_id=nid, kind="report",
+    result = coalesce_notice_conn(conn, dict(notice_id=nid, tell_id=nid, kind=kind,
         dedupe_key=f"report:{report['report_id']}", recipient_stream_id=owner, source_stream_id=child,
-        body=body,
-        metadata={"report_id": report["report_id"], "ledger_row_id": report["ledger_row_id"],
-                  "msg_id": report["msg_id"]}), report, enrich_report=False)
+        body=body, metadata=metadata), report, enrich_report=False)
     return result.get("created", False)
 
 
@@ -442,6 +454,11 @@ def move_watch_custody_conn(conn, source, generation, target, target_generation,
             continue
         if metadata.get("owner_generation") == generation:
             metadata["owner_generation"] = target_generation
+        if (notice["kind"] == "thread_delivery" and metadata.get("report_id")
+                and metadata.get("root_generation") == generation):
+            if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (notice["tell_id"],)).fetchone():
+                continue
+            metadata["root_generation"] = target_generation
         encoded = _json(metadata)
         digest = _outbound_notice_digest(notice["kind"], notice["dedupe_key"], target, notice["tell_id"],
             notice["body"], encoded, notice["source_stream_id"] or "", notice["episode_id"] or "")

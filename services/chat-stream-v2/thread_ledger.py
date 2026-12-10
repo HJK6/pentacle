@@ -631,6 +631,9 @@ class ThreadLedger:
                 reports = source_events.audit_reports(conn, since)
                 coverage = delivery.audit(conn, since, outbound_subjects=source_events.outbound_subjects,
                                           inline_subject=source_events.inline_subject)
+                from thread_delivery_cutover import audit as cutover_audit
+
+                result["delivery_cutover"] = cutover_audit(conn, _date(since) if since is not None else None)
                 result.update(categories=categories, rollback_wait=waiting, peer_ingress=placement,
                               report_coverage=reports, notice_coverage=notices,
                               input_source_coverage={"groups": input_groups}, delivery_coverage=coverage,
@@ -643,6 +646,9 @@ class ThreadLedger:
                 lines.extend(_source_coverage_lines("retained input source coverage", input_groups))
                 lines.extend(_delivery_audit_lines(coverage))
                 lines.extend(thread_request.audit_lines(result["request_coverage"]))
+                for surface, comparison in result["delivery_cutover"].items():
+                    lines.append(f"resolver active {surface}: {comparison['admitted']} admissions, "
+                                 f"{comparison['agree']} agree, {comparison['different']} differ")
                 if self.shadow is not None:
                     import thread_shadow_audit
                     if self.shadow.available:
