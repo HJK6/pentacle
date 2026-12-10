@@ -463,32 +463,33 @@ checks and the exact rollback transaction. The old standalone activation helper
 is retired; activation needs an owner-reviewed plan for the current artifact.
 
 Daemon summary inventories contain active sessions and omit persistence lifecycle fields. The host's `ChatStreamClient.snapshot()` materializes `status: 'open'` only when the wire row has no status property; explicit values, including `null` or `closed`, remain intact. Strict consumers such as microphone wake delivery can use that known active membership without treating bootstrap `state` as lifecycle or changing the daemon wire contract.
-# Mockups gallery
+# Design library
 
-`/designs/` opens the shared Mockups gallery directly. Configure the private
-`dashboards.designLibraryRoot` profile setting or `PENTACLE_DESIGN_LIBRARY_ROOT`.
-The existing host authentication gates `/api/designs`, prepared-document JSON
-and allowlisted `/design-media/` routes. Media supports HEAD and byte ranges;
-original exports are not executable public files. See
-[design library](../docs/design-library.md) for the drop format, offline sandbox,
-agent edit/publish/rollback procedure, dependency pins and sync verification.
+Configure the private `dashboards.designLibraryRoot` profile setting or
+`PENTACLE_DESIGN_LIBRARY_ROOT`. The existing host authentication gates
+`/api/designs`, prepared-document JSON and allowlisted `/design-media/` routes.
+Media supports HEAD and byte ranges; original exports are not executable public
+files. See [design library](../docs/design-library.md) for the drop format,
+offline sandbox, agent edit/publish/rollback procedure, dependency pins and sync
+verification.
 
-### Forge read binding
+### Operator binding and private dashboards
 
-Forge starts closed. To enable it, use `--auth tailscale` with exactly one
-parsed `--allow-login` entry and a matching, case-sensitive
-`--operator-login <login>`. Repeating the same allow-list entry is still two
-entries. Point `PENTACLE_MODEL_LIBRARY_ROOT` at the verified model library. Keep the library outside the public web
-directory. Startup refuses roots inside it, even through a path alias or
-with Forge access disabled.
-These values stay server-side. The proxy must overwrite supplied identity and
-forwarded headers and exclusively control access to the loopback identity
-listener. Neither a token cookie nor anonymous loopback grants Forge access.
+Private server modules (`/dashboards/private-api/`) need `--auth tailscale`
+with exactly one parsed `--allow-login` entry and a matching, case-sensitive
+`--operator-login <login>`. On such an identity host the private catalog files
+(`/dashboards/private/`) also answer only the operator; token and loopback hosts
+are single-user and serve those files to their one authenticated user. Repeating the same allow-list entry is still two
+entries. These values stay server-side. The proxy must overwrite supplied
+identity and forwarded headers and exclusively control access to the loopback
+identity listener. Neither a token cookie nor anonymous loopback reaches a
+private server module. See
+[Packaging and access](../docs/dashboards_view.md#packaging-and-access) for
+`dashboards.serverModules` and the `/dashboards/private-api/<id>/` rules.
 
 **The process guard is not host isolation.** Every admitted login can reach
 the full `/cc` bridge, including host terminals. The operator must be the
 sole admitted login on **any** Pentacle instance or other execution path on the
-web host while Forge is enabled. The startup check only sees its own process
-configuration. Otherwise, leave the binding unset and Forge closed. General
-logins, including Design viewers, need per-viewer host-capability gating or
-host isolation before deployment. See [Model library](../docs/model-library.md).
+web host while the binding is set. The startup check only sees its own process
+configuration. General logins, including Design viewers, need per-viewer
+host-capability gating or host isolation before deployment.

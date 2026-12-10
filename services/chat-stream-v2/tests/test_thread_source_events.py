@@ -669,11 +669,14 @@ def test_audit_lead_cohort_uses_each_tells_own_recipient_proof(tmp_path):
         assert markers == {"pre-bind": None, "post-bind": h.gen[SEAT_B]}
         await filing.tick()
         rows = (await ledger.request("timeline", {"stream": SEAT_B}, OPERATOR))["entries"]
-        assert [row["subject_id"] for row in rows] == ["tell:post-bind"]
+        assert {row["subject_id"] for row in rows} == {"tell:pre-bind", "tell:post-bind"}
         audit = await ledger.request("audit", {}, OPERATOR)
         groups = {group["cohort"]: group for group in audit["input_source_coverage"]["groups"]}
-        assert (groups["bound_lead"]["filed"], groups["bound_lead"]["total"]) == (1, 1)
-        assert groups["unattributed"]["reasons"] == {"tell_recipient_unproved": 1}
+        assert set(groups) == {"bound_lead", "other"}
+        assert all(group["filed"] == group["total"] == 1 for group in groups.values())
+        direct = audit["delivery_coverage"]["direct_peer_receipts"]
+        assert direct["confirmed"] == direct["both_filed"] == direct["receipt_only"] == 2
+        assert direct["missing"] == direct["anchored"] == 0
 
     _run(tmp_path, body, front_desk=True)
 

@@ -161,7 +161,6 @@ and `test/e2e/web_chat_width_gate.cjs`. Neither changes the reference flow.
 | `mic-server/test/` | 24 | Public checks contracts explicitly runs `PYTHONPATH=mic-server python3 -m pytest mic-server/test`. |
 | `scripts/` | 6 | CI explicitly runs `test_check_public_residue.py` and `test_ci_required_aggregate.py`; `test_gate_env.py`, `test_select_tests.py` and two pushguard shell proofs have separate entries, not blanket CI inclusion. |
 | Other | 2 | The filename candidates `services/_shared/test_resource_ledger.py` and `services/chat-stream-v2/tools/test_attempt_metrics.py` are support modules, not standalone test suites. The former is imported by CLI conftest/tests; the latter is tested by daemon `tests/test_test_attempt_metrics.py` and used by `tools/usage_rollup.py`. Historical filename counts remain unchanged. |
-| `vendor/dashboard-library/tests/` | 1 | Vendor `npm test`, explicitly invoked by Public checks frontend. |
 
 [`gate_env.py`](../scripts/gate_env.py) maps the closed target list and provisions
 the declared dependencies. Daemon `v2-pytest` adds four capability invariants to
@@ -229,7 +228,7 @@ assertion completeness, uninspected fake boundaries and runtime cost are UNKNOWN
 | Release/deploy invocation | Daemon `test_deploy*`, `test_nightly_release_path.py`; selector `deploy_invocation`; root hook tests | Selector records subprocess invocation, refusal/evidence and rollback fixture checks. Source fixtures do not activate installed services or prove host health. Root [`pre_push_hook.test.js`](../test/pre_push_hook.test.js) protects hook behavior separately. |
 | Voice, audio and microphone | `mic-server/test/`, daemon `test_voice*`, root `test/*voice*`/`test/*mic*`, browser voice/mic registry | Separate contracts pytest, daemon, root and browser entries. Synthetic audio/state/service fixtures do not establish physical microphone or remote ASR behavior. Per-file assertion/fake-boundary audit UNKNOWN. |
 | Selection, environment and cleanup | [`test_select_tests.py`](../scripts/test_select_tests.py), [`test_gate_env.py`](../scripts/test_gate_env.py), daemon [`test_harness_reaping.py`](../services/chat-stream-v2/tests/test_harness_reaping.py); explicit self-tests / daemon unit | Inspected selector tests use real disposable Git objects and synthetic files to check mapping, rename/shared/missing-evidence fallback and invalid input refusal. Reaping tests inspect real owned processes, identity-safe refusal and a 60s hermetic isolation observation. That intentional cost alone is not BLOAT. |
-| Dashboard and optional adapters | Vendor [`public_boards.test.js`](../vendor/dashboard-library/tests/public_boards.test.js), browser dashboard registry; other convention candidates in census | Vendor package/CI and browser entries are distinct. Optional integrations and unclassified filenames remain UNKNOWN until assertions and dependencies are inspected. |
+| Dashboard support | Browser dashboard registry, catalog loader, hosted dashboards and private server modules; other convention candidates in census | Design is the only bundled dashboard. Optional integrations and unclassified filenames remain UNKNOWN until assertions and dependencies are inspected. |
 
 Two additional disconnect/task-lifetime references in
 [`test_inbound_admission_bounds.py`](../services/chat-stream-v2/tests/test_inbound_admission_bounds.py)

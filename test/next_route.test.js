@@ -47,7 +47,7 @@ for (const mode of ['loopback', 'token', 'identity']) {
     const request = (route, options = {}) => fetch(new URL(route, base), { redirect: 'manual', headers, ...options });
 
     if (mode !== 'loopback') {
-      for (const route of ['/', '/next', '/next/', '/legacy', '/legacy/', '/designs/']) {
+      for (const route of ['/', '/next', '/next/', '/legacy', '/legacy/']) {
         const denied = await request(route);
         assert.equal(denied.status, mode === 'token' ? 302 : 401, route);
         assert.equal(denied.headers.get('location'), mode === 'token' ? '/login' : null, route);
@@ -66,7 +66,6 @@ for (const mode of ['loopback', 'token', 'identity']) {
       ['/next', '/'], ['/next/', '/'], ['/legacy', '/legacy/'],
       ['/next/?lane=fixture', '/?lane=fixture'],
       ['/legacy?context=fixture', '/legacy/?context=fixture'],
-      ['/designs', '/designs/'],
     ]) {
       const redirect = await request(from);
       assert.equal(redirect.status, 302, from);
@@ -82,7 +81,7 @@ for (const mode of ['loopback', 'token', 'identity']) {
     const shell = await read('/', 'text/html');
     assert.match(shell, /src="\/next\/bundle\.js"/);
     assert.match(shell, /window\.__PENTACLE_CONFIG__=.*"appName":"RoutingFixture"/);
-    for (const [dashboard, resource] of [['design', 'board'], ['forge', 'model']]) {
+    for (const [dashboard, resource] of [['design', 'board']]) {
       for (const suffix of ['', `/project/${resource}`, `/project/${resource}/view`]) {
         assert.equal(await read(`/next/${dashboard}${suffix}`, 'text/html'), shell);
         const embed = `/next/embed/${dashboard}${suffix}`;
@@ -94,9 +93,10 @@ for (const mode of ['loopback', 'token', 'identity']) {
         }
       }
     }
+    // Design is the only bundled dashboard; no other dashboard has an address.
+    for (const route of ['/next/forge', '/next/embed/forge', '/designs/']) assert.equal((await request(route)).status, 404, route);
     await read('/next/bundle.js', 'text/javascript');
     await read('/next/style.css', 'text/css');
-    assert.match(await read('/designs/', 'text/html'), /designs\.bundle\.js/);
 
     const legacy = await read('/legacy/', 'text/html');
     assert.match(legacy, /id="session-list"/);

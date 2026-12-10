@@ -10,6 +10,8 @@ import json
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
 import store_lifecycle_authority
 from store_work_lanes import OPEN_WORK_STATES, _session_conn, other_open_lane_conn, work_lane_lead_qualifies
+import thread_direct_tell_archive as tell_archive
+import thread_peer_ingress as peer
 import thread_tags as tags
 
 OUTBOX = "v2_outbound_notices"
@@ -22,6 +24,7 @@ ORDINARY_RECEIPT_ROLLOUT_STATE = "delivery_ordinary_receipt_rollout"
 OUTBOX_WAIT = "delivery_outbox_pending"
 TELL_CURSOR = "delivery_tells"
 TELL_WAIT = "delivery_tells_pending"
+DIRECT_TELL_BACKFILL = "direct_tell_recipient_backfill"
 HOLD_LINK = "delivery_held_receipt"
 RECORD_ONLY_CURSOR = "delivery_record_only_events"
 PAGE = 200
@@ -266,6 +269,8 @@ def _tell_sources(conn, row, fact, target, joins):
     typed = joins.inline(conn, row)
     if typed:
         return (typed,), None
+    if peer.authenticated_peer(fact) and fact["from_stream_id"] == target:
+        return (), peer.SELF_TELL_SOURCE_GAP
     if fact.get("sender_kind") == "operator":
         return (), "operator_tell_source_out_of_scope"
     if fact.get("sender_kind") == "service" and fact.get("sender_verified") is True:
@@ -308,17 +313,24 @@ def tell_decision(conn, row, start, joins, *, notice_key_checked=False):
     if at is None or (outcome != "held" and at < start and (settled is None or settled < start)):
         return None
     generation = fact.get("proof_generation") or origin.get("generation")
-    desk_binding = _object(fact.get("front_desk_binding"))
     lead_binding = _object(fact.get("lane_lead_binding"))
     cohort = _cohort(conn, target, generation, settled or at,
-                     desk=(bool(generation) and desk_binding.get("stream_id") == target
-                           and desk_binding.get("generation") == generation)
+                     desk=peer.desk_binding_matches(fact, require_revision=False)
                      or bool(origin.get("logical_recipient")),
                      lead=bool(generation and lead_binding.get("generation") == generation
                                and lead_binding.get("lane_id")),
                      current_lead=fact.get("sender_kind") != "peer")
+    witness = {"tell_id": row["tell_id"], "proof": _proof_fields(fact)}
+    if "filing_rowid" in row.keys():
+        witness["tell_rowid"] = row["filing_rowid"]
+    if "receipt_source" in row.keys():
+        witness["receipt_source"] = row["receipt_source"]
     if cohort is None:
-        return None
+        if (outcome not in {"delivered", "pending"} or joins.inline(conn, row)
+                or not peer.direct_tell_recipient(row, _object(row["reply"]), fact, reply)):
+            return None
+        cohort = "other"
+        witness["recipient_birth"] = fact["proof_session_created_at"]
     sources, gap = _tell_sources(conn, row, fact, target, joins)
     hold = fact.get("front_desk_hold_id")
     # The held outbox row is the admission. The direct receipt proves the
@@ -327,7 +339,7 @@ def tell_decision(conn, row, start, joins, *, notice_key_checked=False):
     sender_kind = fact.get("sender_kind") or "unknown"
     service_id = fact.get("sender_service_id")
     return Decision(identity, at, target, generation, cohort, disposition, outcome, "tell", sources,
-                    {"tell_id": row["tell_id"], "proof": _proof_fields(fact)}, sender_kind, service_id, gap,
+                    witness, sender_kind, service_id, gap,
                     settled_at=settled)
 
 
@@ -595,6 +607,12 @@ def _placement(conn, decision):
 
 
 def _write_decision(conn, decision):
+    if decision.witness.get("tell_rowid") and "receipt_source" not in decision.witness:
+        old = _entry_row(conn, decision.subject)
+        receipt_source = _object(_object(old["pointer_json"]).get("receipt_source")) if old else {}
+        if (receipt_source.get("rowid"), receipt_source.get("tell_id")) == (
+                decision.witness["tell_rowid"], decision.witness.get("tell_id")):
+            decision = replace(decision, witness={**decision.witness, "receipt_source": receipt_source})
     targets, placement = _placement(conn, decision)
     entry = decision.entry(placement)
     conn.execute(tags.INSERT_ENTRY + """ ON CONFLICT DO UPDATE SET
@@ -655,6 +673,76 @@ def _new_rows(conn, table, cursor):
     position = saved["position"] if saved else 0
     return conn.execute(f"SELECT rowid AS filing_rowid,* FROM {table} WHERE rowid>? ORDER BY rowid LIMIT ?",
                         (position, PAGE)).fetchall()
+
+
+def _direct_backfill_bounds(conn, activation):
+    ceiling = conn.execute("""SELECT COALESCE(MAX(position), 0) FROM v2_thread_filing_state
+        WHERE source IN (?, ?) AND subject_stream='' AND subject_id=''""", (peer.TELL_CURSOR, TELL_CURSOR)).fetchone()[0]
+    floor = max(tags.instant(activation.time), OUTBOX_ROLLOUT_AT).timestamp()
+    first = conn.execute(f"""SELECT rowid FROM {TELLS} WHERE rowid<=? AND created_at>=?
+        ORDER BY rowid LIMIT 1""", (ceiling, floor)).fetchone()
+    return (first[0] - 1 if first else ceiling), ceiling, floor
+
+
+def _file_direct_backfill_row(conn, row, activation, joins, floor):
+    if row["created_at"] < floor:
+        return None
+    payload = _object(row["reply"])
+    fact, reply = _object(payload.get("delivery")), _object(payload.get("reply"))
+    if not peer.direct_tell_recipient(row, payload, fact, reply):
+        return None
+    archived = "receipt_source" in row.keys()
+    previous = _entry_row(conn, _subject("tell:" + row["tell_id"]))
+    pointer = _object(previous["pointer_json"]) if previous else {}
+    if archived:
+        hot = conn.execute(f"SELECT rowid FROM {TELLS} WHERE tell_id=?", (row["tell_id"],)).fetchone()
+        if (hot is not None and hot[0] != row["filing_rowid"]
+                or pointer.get("tell_rowid", row["filing_rowid"]) != row["filing_rowid"]):
+            return "key_conflict"
+        if pointer.get("receipt_source"):
+            return None
+    elif pointer.get("outcome") == "delivered":
+        source = _entry_row(conn, ("tell", fact["to_stream_id"], "tell:" + row["tell_id"]))
+        if source is not None and not source["source_missing"]:
+            return None
+    message, pending = peer.tell_status(row, activation)
+    decision = tell_decision(conn, row, _when(activation.time), joins)
+    if decision and decision.cohort == "other" and decision.outcome == "delivered" and message:
+        peer.file_messages(conn, [message])
+        _write_decision(conn, decision)
+        return "linked" if archived and pointer.get("outcome") == "delivered" else "filed"
+    if pending and (decision is None or decision.cohort == "other"):
+        if not archived or hot is not None:
+            _put_state(conn, peer.TELL_WAIT, row["tell_id"])
+            _put_state(conn, TELL_WAIT, row["tell_id"])
+        return None if archived else "pending"
+    return None
+
+
+def _direct_backfill_page(conn, activation, joins, position, state):
+    ceiling, floor = state["ceiling"], state["floor"]
+    rows = conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {TELLS}
+        WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?""", (position, ceiling, PAGE)).fetchall()
+    counts = Counter(state.get("counts", {}))
+    for row in rows:
+        if result := _file_direct_backfill_row(conn, row, activation, joins, floor):
+            counts[result] += 1
+    progress = rows[-1]["filing_rowid"] if len(rows) == PAGE else ceiling
+    _put_state(conn, DIRECT_TELL_BACKFILL, "", position=progress,
+               data=json.dumps({**state, "counts": counts}, sort_keys=True))
+
+
+def _archive_backfill_page(conn, activation, joins, page):
+    digest, position, rows, complete = page
+    saved = _state(conn, tell_archive.CURSOR, digest)
+    state = _object(saved["reply_state"]) if saved else {}
+    counts = Counter(state.get("counts", {}))
+    floor = max(tags.instant(activation.time), OUTBOX_ROLLOUT_AT).timestamp()
+    for row in rows:
+        if result := _file_direct_backfill_row(conn, row, activation, joins, floor):
+            counts[result] += 1
+    _put_state(conn, tell_archive.CURSOR, digest, position=position,
+               data=json.dumps({"complete": complete, "counts": counts}, sort_keys=True))
 
 
 def _waiting_rows(conn, table, key, source, after):
@@ -734,12 +822,31 @@ class DeliveryFiling:
         self.after_tell = ""
 
     async def tick(self, joins):
-        def process(conn, write=False):
+        def process(conn, write=False, *, initial_backfill=None, archive_page=None):
             current = self.after_notice, self.after_tell
             if tags.setting(conn, tags.FILING) != "on" or not (started := _state(conn, "started")):
-                return False, current
+                return False, current, None, None
 
             start = tags.instant(started["happened_at"])
+            activation = peer.activation(conn)
+            replay = _state(conn, DIRECT_TELL_BACKFILL)
+            replay_state = _object(replay["reply_state"]) if replay else {}
+            replay_pending = bool(replay and replay["position"] < replay_state.get("ceiling", 0))
+            if not write and activation:
+                archive_page = tell_archive.next_page(conn, PAGE)
+                if replay is None:
+                    initial_backfill = _direct_backfill_bounds(conn, activation)
+            if write and activation:
+                if replay is None and initial_backfill is not None:
+                    position, ceiling, floor = initial_backfill
+                    replay_state = {"ceiling": ceiling, "floor": floor}
+                    if position < ceiling:
+                        _direct_backfill_page(conn, activation, joins, position, replay_state)
+                    else:
+                        _put_state(conn, DIRECT_TELL_BACKFILL, "", position=position,
+                                   data=json.dumps(replay_state, sort_keys=True))
+                elif replay_pending:
+                    _direct_backfill_page(conn, activation, joins, replay["position"], replay_state)
             # Peer filing uses a separate activation high-water mark. Delivery
             # custody includes inputs received before the first filing tick.
             tells = _new_rows(conn, TELLS, TELL_CURSOR)
@@ -750,13 +857,15 @@ class DeliveryFiling:
             waiting_notices = _waiting_rows(conn, OUTBOX, "notice_id", OUTBOX_WAIT, self.after_notice)
             after = _next_waiting(waiting_notices), _next_waiting(waiting_tells)
             if not write:
-                return bool(tells or notices or events or any(
+                changed = bool(archive_page or replay_pending or initial_backfill is not None
+                               or tells or notices or events or any(
                     not _tell_pending(row) for row in waiting_tells
                 ) or any(
                     not _outbox_rollout_eligible(row) or _settled_notice(conn, row)
                     or _changed(conn, notice_decision(conn, row, start, joins))
                     for row in waiting_notices
-                )), after
+                ))
+                return changed, after, initial_backfill, archive_page
 
             for row in (*tells, *waiting_tells):
                 if row["tell_id"] is not None:
@@ -783,16 +892,18 @@ class DeliveryFiling:
                                       (RECORD_ONLY_CURSOR, events, "event_id")):
                 if page:
                     _put_state(conn, cursor, "", position=page[-1][key])
-            return True, after
+            if activation and archive_page:
+                _archive_backfill_page(conn, activation, joins, archive_page)
+            return True, after, None, None
 
         def write(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                return process(conn, write=True)
+                return process(conn, write=True, initial_backfill=initial_backfill, archive_page=archive_page)
 
-        changed, after = await self.ledger.store.read_feature(process)
+        changed, after, initial_backfill, archive_page = await self.ledger.store.read_feature(process)
         if changed:
-            _, after = await self.ledger.write(write)
+            _, after, _, _ = await self.ledger.write(write)
         self.after_notice, self.after_tell = after
 
 
@@ -822,7 +933,7 @@ def resolve(conn, identity):
         decision = (_record_only_send(conn, row, start)
                     if row and row["identity"] == pointer.get("event_identity") else None)
     elif pointer.get("tell_id"):
-        row = conn.execute(f"SELECT * FROM {TELLS} WHERE tell_id=?", (pointer["tell_id"],)).fetchone()
+        row = peer.retained_tell(conn, pointer["tell_id"], pointer.get("receipt_source"))
         decision = tell_decision(conn, row, start, SourceJoins())
     else:
         return None
@@ -894,7 +1005,73 @@ def _unmatched_receipt_path(row, fact, notice, fenced_fixed_at, ordinary_fixed_a
     return "unattributed"
 
 
-def _seen_deliveries(conn, start, joins):
+def _measure_direct_tell(conn, row, payload, fact, reply, notice_owned, joins, counts):
+    """Count physical receipt facts independently of the filing decision."""
+    if notice_owned or not peer.direct_tell_transport(payload, fact):
+        counts["excluded"]["notice_or_non_direct"] += 1
+        return
+    if joins.inline(conn, row):
+        counts["excluded"]["typed_inline"] += 1
+        return
+    kind = fact.get("sender_kind")
+    if kind != "peer":
+        counts["excluded"][kind if kind in {"operator", "service"} else "sender_kind_unproved"] += 1
+        return
+    counts["examined"] += 1
+    if not (fact.get("submission_confirmed") is True and reply.get("submission_confirmed") is True
+            and fact.get("delivery_status") == reply.get("delivery_status") == "delivered"):
+        status = fact.get("delivery_status")
+        counts["excluded"]["pending" if status in COMMITTED_PENDING_PROOF_STATUSES
+                           or status == "delivered" else "not_confirmed"] += 1
+        return
+    target = fact.get("to_stream_id")
+    native = row["tell_id"]
+    if (not isinstance(target, str) or not target or target != reply.get("to_stream_id")
+            or fact.get("tell_id") != native or reply.get("tell_id") != native):
+        counts["excluded"]["receipt_identity_mismatch"] += 1
+        return
+    verified = peer.authenticated_peer(fact)
+    if verified and fact["from_stream_id"] == target:
+        counts["excluded"][peer.SELF_TELL_SOURCE_GAP] += 1
+        return
+    counts["confirmed"] += 1
+    anchor, watermark = fact.get("proof_event_id"), fact.get("proof_watermark")
+    anchored = (fact.get("proof_state") == "proven" and fact.get("proof_watermark_state") == "reachable"
+                and type(anchor) is int and type(watermark) is int and 0 <= watermark < anchor)
+    counts["anchored" if anchored else "receipt_only"] += 1
+    evidence = peer.direct_tell_recipient(row, payload, fact, reply)
+    if evidence is None:
+        counts["missing"] += 1
+        counts["reasons"]["recipient_unverified" if verified else "sender_unauthenticated"] += 1
+        return
+    _, generation = evidence
+    identity = "tell:" + native
+    source = _entry_row(conn, ("tell", target, identity))
+    entry = _entry_row(conn, _subject(identity))
+    source_pointer = _object(source["pointer_json"]) if source else {}
+    pointer = _object(entry["pointer_json"]) if entry else {}
+    source_filed = bool(source and not source["source_missing"] and source["author"] == fact["from_stream_id"]
+                        and source_pointer.get("recipient_generation") == generation)
+    delivery_filed = bool(entry and not entry["source_missing"] and pointer.get("outcome") == "delivered"
+                          and pointer.get("recipient_stream_id") == target
+                          and pointer.get("recipient_generation") == generation)
+    counts["source_filed"] += source_filed
+    counts["delivery_filed"] += delivery_filed
+    counts["both_filed"] += source_filed and delivery_filed
+    counts["missing"] += not (source_filed and delivery_filed)
+    if not source_filed:
+        counts["reasons"]["source_unfiled"] += 1
+    if not delivery_filed:
+        counts["reasons"]["delivery_unfiled"] += 1
+
+
+def _direct_receipt_counts():
+    return {**dict.fromkeys(("examined", "confirmed", "anchored", "receipt_only", "source_filed",
+                             "delivery_filed", "both_filed", "missing"), 0),
+            "reasons": Counter(), "excluded": Counter({peer.SELF_TELL_SOURCE_GAP: 0})}
+
+
+def _seen_deliveries(conn, start, joins, direct):
     stamp = tags.timestamp(start)
     rollout = _state(conn, OUTBOX_ROLLOUT_STATE)
     fenced_fixed_at = _when(rollout["happened_at"]) if rollout else None
@@ -902,18 +1079,21 @@ def _seen_deliveries(conn, start, joins):
     ordinary_fixed_at = _when(ordinary_rollout["happened_at"]) if ordinary_rollout else None
     witnessed_notices = set()
     for row in _retained_tells(conn, start):
-        fact, reply = _tell_payload(row)
-        if not (fact.get("submission_confirmed") is True and reply.get("submission_confirmed") is True
-                and fact.get("delivery_status") == reply.get("delivery_status") == "delivered"):
-            continue
+        payload = _object(row["reply"])
+        fact, reply = _object(payload.get("delivery")), _object(payload.get("reply"))
         at = (_when(fact.get("proof_event_at")) or _when(fact.get("delivery_ack_at"))
               or _when(fact.get("delivered_at")) or _when(row["created_at"]))
         if at is None or at < start:
             continue
-        target = fact.get("to_stream_id") or reply.get("to_stream_id")
         owner = _outbox_for_tell(conn, row["tell_id"])
+        notice_owned = _notice_receipt_matches(owner, fact)
+        _measure_direct_tell(conn, row, payload, fact, reply, notice_owned, joins, direct)
+        if not (fact.get("submission_confirmed") is True and reply.get("submission_confirmed") is True
+                and fact.get("delivery_status") == reply.get("delivery_status") == "delivered"):
+            continue
+        target = fact.get("to_stream_id") or reply.get("to_stream_id")
         notice_kind = None
-        if _notice_receipt_matches(owner, fact):
+        if notice_owned:
             decision = notice_decision(conn, owner, start, joins, confirmed_at=at)
             path = decision.path if decision else "outbox"
             notice_kind = owner["kind"]
@@ -1045,8 +1225,10 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
     """Compare retained physical inputs to ledger rows, with logical members separate."""
     started = _state(conn, "started")
     start = _when(since) if since is not None else _when(started["happened_at"]) if started else None
+    direct = _direct_receipt_counts()
     if start is None:
         return {"groups": [], "native_gaps": {}, "decision_outcomes": {}, "unattributed_by_notice_kind": {},
+                "direct_peer_receipts": direct, "direct_tell_backfill": {},
                 "pre_fix_unstamped_by_notice_kind": {}, "pre_fix_ordinary_unstamped_by_notice_kind": {}}
     joins = SourceJoins(outbound_subjects, inline_subject)
     groups = {}
@@ -1054,7 +1236,7 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
     pre_fix_unstamped = Counter()
     pre_fix_ordinary_unstamped = Counter()
     for cohort, path, unit, target, decision, sender, service, tell_receipt, notice_kind in _seen_deliveries(
-        conn, start, joins
+        conn, start, joins, direct
     ):
         if decision:
             target = decision.recipient
@@ -1129,7 +1311,15 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
                             (tags.timestamp(start),)):
         pointer = _object(row["pointer_json"])
         decision_outcomes[pointer.get("disposition", row["detail"])][pointer.get("outcome", "unknown")] += 1
+    replay = _state(conn, DIRECT_TELL_BACKFILL)
+    replay_report = {**_object(replay["reply_state"]), "position": replay["position"]} if replay else {}
+    archive_counts = Counter()
+    for row in conn.execute("SELECT reply_state FROM v2_thread_filing_state WHERE source=?", (tell_archive.CURSOR,)):
+        archive_counts.update(_object(row["reply_state"]).get("counts", {}))
+    if archive_counts:
+        replay_report["archive_counts"] = archive_counts
     return {"since": tags.timestamp(start), "groups": list(groups.values()),
+            "direct_peer_receipts": direct, "direct_tell_backfill": replay_report,
             "native_gaps": _native_gaps(conn, start), "decision_outcomes": dict(decision_outcomes),
             "unattributed_by_notice_kind": dict(unattributed),
             "pre_fix_unstamped_by_notice_kind": dict(pre_fix_unstamped),

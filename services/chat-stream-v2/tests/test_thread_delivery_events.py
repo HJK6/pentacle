@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from test_assistant_composite_addressing import SEAT_A, _run
+from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
 from test_thread_peer_ingress import setup_filing
 
 pytestmark = pytest.mark.usefixtures("virtual_submission_clock")
@@ -47,6 +47,233 @@ async def _decisions(h):
             for row in conn.execute("SELECT * FROM v2_thread_entries WHERE subject_kind='delivery'")
         }
     return await h.store.read_feature(read)
+
+
+def test_direct_tell_census_keeps_confirmed_keys_the_projector_rejects(tmp_path):
+    from test_thread_brief import OPERATOR
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        for identity in ("valid-unbound", "missing-birth"):
+            receipt = await h.tell(tell_id=identity, to_stream_id=SEAT_B)
+            assert receipt["submission_confirmed"]
+
+        def erase_birth(conn):
+            with conn:
+                conn.execute("""UPDATE v2_tell_deliveries
+                    SET reply=json_remove(reply, '$.delivery.proof_session_created_at')
+                    WHERE tell_id='missing-birth'""")
+
+        await h.store.submit(erase_birth)
+        await filing.tick()
+        audit = await ledger.request("audit", {}, OPERATOR)
+        raw = audit["delivery_coverage"]["direct_peer_receipts"]
+        assert raw["confirmed"] == raw["receipt_only"] == 2
+        assert raw["anchored"] == 0
+        assert raw["both_filed"] == raw["missing"] == 1
+        assert raw["reasons"] == {"recipient_unverified": 1}
+        assert set(await _decisions(h)) == {"tell:valid-unbound"}
+        assert h.inputs_at(SEAT_B) == 2
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_direct_tell_audit_distinguishes_retained_event_anchors(tmp_path):
+    from test_thread_brief import OPERATOR
+    from thread_tags import timestamp
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        for kind in ("USER", "TELL", None):
+            identity = "retained-" + (kind or "receipt-only")
+            receipt = await h.tell(tell_id=identity, to_stream_id=SEAT_B)
+            assert receipt["submission_confirmed"]
+            if kind is None:
+                continue
+            wire = (await h.store.get_tell_delivery(identity))["delivery"]["text"]
+            await h.store.append_session_event(SEAT_B, {
+                "kind": kind, "provider": "claude", "text": wire, "timestamp": timestamp(),
+                "raw": {"peer_wire_text": wire},
+            }, identity=identity, limit=100)
+
+            def bind_anchor(conn):
+                with conn:
+                    event = conn.execute("SELECT event_id FROM session_event_tail WHERE stream_id=? AND identity=?",
+                                         (SEAT_B, identity)).fetchone()
+                    conn.execute("""UPDATE v2_tell_deliveries
+                        SET reply=json_set(reply, '$.delivery.proof_event_id', ?)
+                        WHERE tell_id=?""", (event[0], identity))
+
+            await h.store.submit(bind_anchor)
+        await filing.tick()
+        audit = await ledger.request("audit", {}, OPERATOR)
+        direct = audit["delivery_coverage"]["direct_peer_receipts"]
+        assert direct["confirmed"] == direct["both_filed"] == 3 and direct["missing"] == 0
+        assert direct["anchored"] == 2 and direct["receipt_only"] == 1
+        assert h.inputs_at(SEAT_B) == 3
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_direct_tell_backfill_replays_only_bounded_keys_without_subscription(tmp_path, monkeypatch):
+    from test_thread_brief import OPERATOR
+    from thread_delivery_events import DIRECT_TELL_BACKFILL, OUTBOX_ROLLOUT_AT, TELL_CURSOR
+    from thread_peer_ingress import TELL_CURSOR as PEER_TELL_CURSOR
+    import thread_subscription
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        for identity in ("too-old", "retained-unbound"):
+            receipt = await h.tell(tell_id=identity, to_stream_id=SEAT_B, text="BLOCKER Direct peer")
+            assert receipt["submission_confirmed"]
+
+        def prior_release(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_thread_filing_state WHERE source=?", (DIRECT_TELL_BACKFILL,))
+                for cursor in (PEER_TELL_CURSOR, TELL_CURSOR):
+                    conn.execute("""INSERT INTO v2_thread_filing_state(source,position)
+                        SELECT ?, MAX(rowid) FROM v2_tell_deliveries WHERE 1
+                        ON CONFLICT(source,subject_stream,subject_id) DO UPDATE SET position=excluded.position""",
+                                 (cursor,))
+                conn.execute("UPDATE v2_tell_deliveries SET created_at=? WHERE tell_id='too-old'",
+                             (OUTBOX_ROLLOUT_AT.timestamp() - 1,))
+
+        await h.store.submit(prior_release)
+        def unexpected_admission(*args, **kwargs):
+            pytest.fail("an unattested direct recipient entered subscription admission")
+
+        monkeypatch.setattr(thread_subscription, "admit", unexpected_admission)
+        await filing.tick()
+        await filing.tick()
+        result = await ledger.request("timeline", {"stream": SEAT_B}, OPERATOR)
+        assert [row["subject_id"] for row in result["entries"]] == ["tell:retained-unbound"]
+        assert set(await _decisions(h)) == {"tell:retained-unbound"}
+        pointer = result["entries"][0]["pointer"]
+        assert "recipient_lane_id" not in pointer and "admission_id" not in pointer
+        audit = await ledger.request("audit", {}, OPERATOR)
+        backfill = audit["delivery_coverage"]["direct_tell_backfill"]
+        assert backfill["counts"] == {"filed": 1}
+        assert backfill["position"] == backfill["ceiling"]
+        await ledger.request("rebuild", {}, OPERATOR)
+        assert set(await _decisions(h)) == {"tell:retained-unbound"}
+        assert h.inputs_at(SEAT_B) == 2
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+
+def test_archived_direct_tells_share_filing_and_rebuild_without_hot_rows(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    from store import Store
+    from test_thread_brief import OPERATOR
+    import test_send_semantics
+
+    monkeypatch.setattr(test_send_semantics, "Store", lambda _: Store(tmp_path / "sessions.db"))
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        names = ("archived-only", "hot-and-archived")
+        for name in names:
+            result = await h.tell(tell_id=name, to_stream_id=SEAT_B)
+            assert result["submission_confirmed"]
+
+        def archive_rows(conn):
+            with conn:
+                rows = conn.execute("SELECT rowid AS filing_rowid,* FROM v2_tell_deliveries ORDER BY rowid").fetchall()
+                conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id='archived-only'")
+            return [dict(row) for row in rows]
+
+        rows = await h.store.submit(archive_rows)
+        content = json.dumps({"rows": rows}).encode()
+        digest = sha256(content).hexdigest()
+        directory = tmp_path / "direct-tell-receipt-sources"
+        directory.mkdir()
+        (directory / (digest + ".json")).write_bytes(content)
+        await filing.tick()
+        await filing.tick()
+
+        async def verify():
+            timeline = await ledger.request("timeline", {"stream": SEAT_B}, OPERATOR)
+            sources = {row["subject_id"]: row["pointer"] for row in timeline["entries"]}
+            deliveries = await _decisions(h)
+            assert set(sources) == set(deliveries) == {"tell:" + name for name in names}
+            for row in rows:
+                subject = "tell:" + row["tell_id"]
+                proof = {"sha256": digest, "rowid": row["filing_rowid"], "tell_id": row["tell_id"]}
+                assert sources[subject]["receipt_source"] == deliveries[subject][1]["receipt_source"] == proof
+                assert deliveries[subject][1]["outcome"] == "delivered"
+
+        await verify()
+        audit = await ledger.request("audit", {}, OPERATOR)
+        assert audit["delivery_coverage"]["direct_tell_backfill"]["archive_counts"] == {"filed": 1, "linked": 1}
+        def expire(conn):
+            with conn:
+                conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id='hot-and-archived'")
+
+        await h.store.submit(expire)
+        rebuilt = await ledger.request("rebuild", {}, OPERATOR)
+        assert not rebuilt["missing"]
+        await verify()
+        assert h.inputs_at(SEAT_B) == 2
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_verified_self_tell_has_a_named_source_exception(tmp_path):
+    from test_thread_brief import OPERATOR
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        receipt = await h.tell(
+            tell_id="self-tell", from_stream_id=SEAT_A, to_stream_id=SEAT_A,
+            _auth_context=h.peer(stream_id=SEAT_A, session_generation=h.gen[SEAT_A]),
+        )
+        assert receipt["submission_confirmed"]
+        await filing.tick()
+        _, pointer = (await _decisions(h))["tell:self-tell"]
+        assert pointer["sources"] == []
+        assert pointer["source_gap"] == "verified_self_tell_source_out_of_scope"
+        audit = await ledger.request("audit", {}, OPERATOR)
+        raw = audit["delivery_coverage"]["direct_peer_receipts"]
+        assert raw["confirmed"] == raw["missing"] == 0
+        assert raw["excluded"]["verified_self_tell_source_out_of_scope"] == 1
+        assert "source gap verified_self_tell_source_out_of_scope 1" in audit["text"]
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_replaced_recipient_cannot_finalize_the_prepared_direct_tell(tmp_path, monkeypatch):
+    from test_thread_brief import OPERATOR
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        promote = h.store.promote_tell_delivery
+
+        async def replace_generation(*args, **kwargs):
+            if kwargs.get("prepared_result") is not None:
+                def swap(conn):
+                    host, name = SEAT_B.split(":", 1)
+                    with conn:
+                        conn.execute("""UPDATE v2_session_generations SET generation='replacement'
+                            WHERE host=? AND session_name=?""", (host, name))
+
+                await h.store.submit(swap)
+            return await promote(*args, **kwargs)
+
+        monkeypatch.setattr(h.store, "promote_tell_delivery", replace_generation)
+        result = await h.tell(tell_id="generation-race", to_stream_id=SEAT_B)
+        assert result["submission_confirmed"] is False
+        assert h.inputs_at(SEAT_B) == 1
+        await filing.tick()
+        _, pointer = (await _decisions(h))["tell:generation-race"]
+        assert pointer["outcome"] == "pending"
+        audit = await ledger.request("audit", {}, OPERATOR)
+        raw = audit["delivery_coverage"]["direct_peer_receipts"]
+        assert raw["confirmed"] == 0
+        assert raw["excluded"]["pending"] == 1
+
+    _run(tmp_path, journey, front_desk=True)
 
 
 def test_operator_and_untyped_service_tells_keep_delivery_coverage(tmp_path):

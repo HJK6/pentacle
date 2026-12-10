@@ -1,6 +1,6 @@
 # Design library
 
-The Mockups dashboard and `/designs/` show live HTML/UI designs from a private,
+The operator's private Mockups dashboard shows live HTML/UI designs from a private,
 local design library. Views with prepared documents appear; screenshots and
 recorded videos remain archived assets and are never viewer content. A live view
 need not contain clickable interactions. Mobile previews use their recorded phone
@@ -349,19 +349,14 @@ keys when focus is outside editable controls and the prototype has not handled
 the key. Other viewers keep their normal keyboard behavior.
 
 ```sh
-node --test test/design_library.test.js test/design_library_http.test.js test/ui_review_artifacts.test.js
+node --test test/design_library.test.js test/design_library_http.test.js
 node test/e2e/design_library_probe.cjs --drop /private/design-drop \
   --dependencies /private/dependencies.json --out /private/probe-evidence
-node test/e2e/web_gate.js --scenario design-gallery
-npm --prefix vendor/dashboard-library run build
-npm --prefix vendor/dashboard-library run check:dist
-npm --prefix vendor/dashboard-library test
 npm run build:web
 ```
 
 Set `PENTACLE_TEST_DESIGN_DROP` to include a real private drop in the unit import
-check. The named web scenario covers 1440×900, 390×844 and 375×812, project/flow
-selection, media seeking, reload preservation, opaque sandbox and cleanup.
+check.
 Real-export capture/record evidence remains private. Mobile WebView integration,
 iOS Safari and phone-network auth belong to the separate mobile delivery.
 

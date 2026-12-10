@@ -60,10 +60,9 @@ test('selection, common reload and repeated view switches preserve draft and imp
  assert.equal(h.window.document.querySelector('input'), input); assert.equal(input.value, 'draft intact');
  assert.equal(h.calls.filter(([action,id]) => action === 'mount' && id === 'active-a').length, 3);
 });
-test('names and descriptions render as text and built-in retirement code stays registered', async t => {
+test('names and descriptions render as text', async t => {
  const h = setup({}, [{ id: 'active-a', name: '<img src=x>', description: '<script>bad()</script>', kind: 'built-in' }]); t.after(h.close);
  h.run("switchView('dashboards')"); await tick(); assert.equal(h.window.document.querySelector('#dashboard-list img, #dashboard-list script'), null);
- for (const file of ['foreclosure','scraper-bot']) assert.match(fs.readFileSync(require.resolve('../renderer/dashboards/'+file), 'utf8'), /retired:\s*true/);
 });
 
 for (const reportState of ['empty', 'partial']) test(`successful ${reportState} report has a loaded common state`, async t => {

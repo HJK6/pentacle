@@ -83,7 +83,7 @@ def _tell(conn, subject, pointer):
     identity = pointer.get("tell_id")
     if pointer.get("request_id"):
         return _send(conn, subject, pointer)
-    row = _tell_row(conn, identity) if identity else None
+    row = peer.retained_tell(conn, identity, pointer.get("receipt_source")) if identity else None
     receipt, _ = actual._tell_payload(row) if row is not None else ({}, {})
     logical_id = receipt.get("front_desk_hold_id") or (f"tell:{identity}" if row is not None else None)
     address = _peer_address(conn, subject, pointer)

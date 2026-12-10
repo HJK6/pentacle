@@ -57,18 +57,18 @@ test('concurrent reads share one request', async () => {
 
 const { dashboardChoices } = require('../renderer/next/dashboard_choices');
 
-test('the menu keeps its built-ins and appends hosted entries in catalog order', () => {
+test('the menu lists Design and appends hosted entries in catalog order', () => {
   const hosted = { entries: hostedEntries(catalog), failed: false };
   const rows = dashboardChoices(1440, 'hosted:example-b', { hosted });
-  assert.deepEqual(rows.map(row => row.name), ['Design', 'Forge', 'Composer', 'Example A', 'Example B']);
+  assert.deepEqual(rows.map(row => row.name), ['Design', 'Example A', 'Example B']);
   assert.deepEqual(rows.filter(row => row.active).map(row => row.hostedId), ['example-b']);
   assert.deepEqual(dashboardChoices(1440, 'design:/next/design', { hosted }).filter(row => row.active).map(row => row.name), ['Design']);
-  assert.deepEqual(dashboardChoices(1440, null, { hosted: null }).map(row => row.name), ['Design', 'Forge', 'Composer']);
+  assert.deepEqual(dashboardChoices(1440, null, { hosted: null }).map(row => row.name), ['Design']);
 });
 
 test('a failed catalog read adds one explicit Retry row after the entries it still has', () => {
-  const rows = dashboardChoices(1440, null, { foreclosure: true, hosted: { entries: hostedEntries(catalog).slice(0, 1), failed: true } });
-  assert.deepEqual(rows.map(row => row.name), ['Design', 'Forge', 'Foreclosure', 'Composer', 'Example A', 'Hosted dashboards unavailable. Retry']);
+  const rows = dashboardChoices(1440, null, { hosted: { entries: hostedEntries(catalog).slice(0, 1), failed: true } });
+  assert.deepEqual(rows.map(row => row.name), ['Design', 'Example A', 'Hosted dashboards unavailable. Retry']);
   assert.equal(rows.filter(row => row.retry).length, 1);
   assert.equal(rows.at(-1).active, false);
 });

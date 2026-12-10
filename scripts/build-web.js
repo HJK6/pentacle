@@ -43,14 +43,12 @@ const EXTERNAL_CSS = {
 // Scripts that stay <script src> tags instead of entering the bundle. They are
 // already browser-ready IIFEs/UMDs that publish window globals, and a bundler's
 // CommonJS wrapper is exactly what breaks them: a UMD sees `module.exports` and
-// assigns there instead of to `window`, so `window.TriforceDashboards` and
+// assigns there instead of to `window`, so globals such as
 // `window.PentacleChatCore` would silently never appear. Keeping them external
 // preserves their browser-ready global exports.
 const EXTERNAL_SCRIPTS = {
   'confirm_dialog.js': 'confirm_dialog.js',
-  '../vendor/dashboard-library/dist/dashboard-library.js': 'dashboard-library.js',
   'dashboards/registry.js': 'dashboards-registry.js',
-  'dashboards/demo.js': 'dashboards-demo.js',
   'dashboards/catalog_loader.js': 'dashboards-catalog-loader.js',
   'dashboards/report_board.js': 'dashboards-report-board.js',
   'dist/chat_core.bundle.js': 'chat_core.bundle.js',
@@ -211,12 +209,6 @@ async function build({ minify = false } = {}) {
   });
 
   const html = readIndexHtml();
-  await esbuild.build({
-    entryPoints: [path.join(RENDERER, 'designs_entry.js')], bundle: true,
-    format: 'iife', target: 'es2020', platform: 'browser',
-    outfile: path.join(OUT, 'designs.bundle.js'), minify, logLevel: 'warning',
-  });
-  fs.copyFileSync(path.join(RENDERER, 'designs.html'), path.join(OUT, 'designs.html'));
   fs.writeFileSync(path.join(OUT, 'web.html'), buildHtml(html));
   fs.writeFileSync(path.join(OUT, 'asset-popout.html'), buildAssetPopoutHtml(
     fs.readFileSync(path.join(RENDERER, 'asset_popout.html'), 'utf8')));
@@ -235,7 +227,7 @@ async function build({ minify = false } = {}) {
     outfile: path.join(nextOut, 'bundle.js'), minify,
     plugins: [rendererResolvePlugin()], logLevel: 'info',
   });
-  for (const name of ['design', 'forge']) {
+  for (const name of ['design']) {
     await esbuild.build({
       entryPoints: [path.join(nextSource, name + '-embed-entry.js')], bundle: true,
       format: 'iife', target: 'es2020', platform: 'browser',
@@ -243,14 +235,7 @@ async function build({ minify = false } = {}) {
     });
     fs.copyFileSync(path.join(nextSource, name + '-embed.html'), path.join(nextOut, name + '-embed.html'));
   }
-  await esbuild.build({
-    entryPoints: [path.join(nextSource, 'model_viewer.js')], bundle: true,
-    format: 'iife', globalName: 'PentacleModelViewer', target: 'chrome134',
-    banner: { js: '/*!\n' + fs.readFileSync(path.join(ROOT, 'node_modules', 'three', 'LICENSE'), 'utf8').trimEnd() + '\n*/' },
-    outfile: path.join(nextOut, 'model-viewer.bundle.js'), minify: true, logLevel: 'info',
-  });
   fs.copyFileSync(path.join(nextSource, 'index.html'), path.join(nextOut, 'index.html'));
-  fs.copyFileSync(path.join(nextSource, 'composer.css'), path.join(nextOut, 'composer.css'));
   fs.copyFileSync(path.join(nextSource, 'style.css'), path.join(nextOut, 'style.css'));
   fs.copyFileSync(path.join(ROOT, 'node_modules', '@xterm', 'xterm', 'css', 'xterm.css'), path.join(nextOut, 'xterm.css'));
   fs.copyFileSync(path.join(RENDERER, 'dist', 'chat_core.bundle.js'), path.join(nextOut, 'chat_core.bundle.js'));

@@ -243,13 +243,12 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
         message, _ = peer.tell_status(row, start) if start is not None else (None, False)
         proof = message.entry.pointer if message else {}
         generation = proof.get("recipient_generation", delivery.get("proof_generation"))
-        desk = object_json(delivery.get("front_desk_binding"))
-        desk_proved = (generation and desk.get("generation") == generation
-                       and desk.get("stream_id") == recipient and type(desk.get("revision")) is int)
-        if desk_proved:
+        if peer.desk_binding_matches(delivery):
             area = "front_desk"
         elif generation and proof.get("recipient_lane_id"):
             area = "bound_lead"
+        elif message and message.unknown is None and peer.direct_tell_recipient(row, payload, delivery, reply):
+            area = "other"
         else:
             area = "unattributed"
         sender_kind = delivery.get("sender_kind")
@@ -277,6 +276,8 @@ def _tell_sources(conn, since, notice_coverage, direct_coverage, start):
             gap = ({"operator": "operator_tell_source_out_of_scope",
                     "service": "untyped_service_tell_source_out_of_scope"}.get(sender_kind)
                    if verified else None)
+            if peer.authenticated_peer(delivery) and delivery["from_stream_id"] == recipient:
+                gap = peer.SELF_TELL_SOURCE_GAP
             if gap is None:
                 gap = "tell_recipient_unproved" if area == "unattributed" else "tell_source_unclassified"
             subjects = (message.entry.subject,) if area != "unattributed" and message and not message.unknown else ()
