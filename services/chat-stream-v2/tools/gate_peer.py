@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Run a bundled commit's gate on a configured peer."""
 import argparse
+import hashlib
 import inspect
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -19,7 +21,7 @@ sys.path.insert(0, str(SERVICE))
 import machines
 
 
-def closed_env(scratch, venv, tier="contract", tool_bin=None, window="gate-peer"):
+def closed_env(scratch, venv, tier="contract", tool_bin=None, window="gate-peer", evidence=None):
     sys.path.insert(0, str(scratch / "repo" / "scripts"))
     import gate_env
 
@@ -33,7 +35,7 @@ def closed_env(scratch, venv, tier="contract", tool_bin=None, window="gate-peer"
         config, profile, profile["targets"]["v2-pytest" if tier == "file" else "v2-contract"],
         checkout=scratch / "repo", toolchain=tools,
         venv=venv, home=scratch / "home", tmp=scratch / "tmp", locale_name=locale,
-        evidence=scratch / "evidence", attempt_id="peer", pass_env={}, ambient={},
+        evidence=evidence or scratch / "evidence", attempt_id="peer", pass_env={}, ambient={},
         # The peer serves no live daemon; the window records the queue lease, or that a direct run was deliberate.
         extra={"TMUX_TMPDIR": str(scratch / "tmp"), "PENTACLE_GATE_WINDOW": window},
     )
@@ -42,22 +44,70 @@ def closed_env(scratch, venv, tier="contract", tool_bin=None, window="gate-peer"
     return env
 
 
-REMOTE = r'''
+# The peer runs the gate_env profile and keeps its originals: attempt, terminal
+# and tier outputs stay unredacted in a private root named by the run id, with a
+# SHA-256 manifest written before anything is copied, redacted or deleted. The
+# FD reads them with --inspect and removes them with --forget, or the next run
+# prunes them after seven days.
+_RETAIN_COMMON = r'''
+import hashlib, json, re
+RETAIN = Path.home() / ".local/state/pentacle-peer-gate"
+KEEP_SECONDS = 7 * 86400
+RUN = re.compile(r"^(hold-)?[0-9a-f]{32}$")
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+def listing(root):
+    return {str(p.relative_to(root)): p for p in sorted(root.rglob("*")) if p.is_file() and p.name != "manifest.json"}
+'''
+
+REMOTE = _RETAIN_COMMON + r'''
 import getpass
 import io
+import signal
 import socket
 import subprocess
 import tarfile
 import tempfile
-from pathlib import Path
+import time
 sys.dont_write_bytecode = True
-venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin = sys.argv[1:]
+venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin, purpose, spec = sys.argv[1:]
+TARGETS = {"contract": "v2-contract", "unit": "v2-unit", "merge": "v2-merge"}
+if not RUN.match(run_id):
+    raise ValueError("invalid run id")
 if tool_bin:
     relative = Path(tool_bin)
     home = Path.home().resolve()
     tool_bin = (home / relative).resolve()
     if relative.is_absolute() or not tool_bin.is_relative_to(home) or not tool_bin.is_dir():
         raise ValueError("invalid tool-bin")
+def created(path):
+    try:
+        return float(json.loads((path / "manifest.json").read_text())["created_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return path.stat().st_mtime
+
+def seal(exit_code, output):
+    """Write runner.log and the manifest of every original, before anything leaves the root."""
+    if output is not None:
+        (root / "runner.log").write_bytes(output)
+    terminal = next(iter(sorted(evidence.glob("attempts/*/[0-9][0-9][0-9][0-9]-terminal.json"))), None)
+    try:
+        outcome = json.loads(terminal.read_text()).get("outcome") if terminal else None
+    except ValueError:
+        outcome = None
+    manifest = {"schema": "pentacle.peer-gate-retained.v1", "run_id": run_id, "commit": commit, "tier": tier,
+                "target": TARGETS.get(tier, "file"), "attempt_id": terminal.parent.name if terminal else None,
+                "outcome": outcome, "exit_code": exit_code, "created_at": started, "finished_at": time.time(),
+                "files": {name: {"sha256": digest(path), "bytes": path.stat().st_size} for name, path in listing(root).items()}}
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+
+root = sealed = None
 lock = Path("/tmp") / "pentacle-peer-gate.lock"
 try:
     lock.mkdir(mode=0o700)
@@ -69,10 +119,19 @@ try:
     (lock / "owner").write_text(run_id)
     if shutil.disk_usage("/tmp").free < int(min_free_mb) * 1048576:
         raise RuntimeError("insufficient scratch space")
+    RETAIN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    RETAIN.chmod(0o700)
+    started = time.time()
+    for path in RETAIN.iterdir():
+        if RUN.match(path.name) and path.name != run_id and path.is_dir() and started - created(path) > KEEP_SECONDS:
+            shutil.rmtree(path, ignore_errors=True)
+    evidence = RETAIN / run_id / "evidence"
+    (RETAIN / run_id).mkdir(mode=0o700)  # one invocation per run id: an existing root would mix two runs
+    root = RETAIN / run_id
     with tempfile.TemporaryDirectory(prefix="peer-gate-", dir="/tmp") as directory:
         scratch = Path(directory)
         repo = scratch / "repo"
-        for name in ("home", "tmp", "evidence"):
+        for name in ("home", "tmp"):
             (scratch / name).mkdir()
         bundle = scratch / "candidate.bundle"
         bundle.write_bytes(sys.stdin.buffer.read())
@@ -82,10 +141,11 @@ try:
                     ["git", "fetch", "-q", str(bundle), commit],
                     ["git", "checkout", "-q", "--detach", commit]):
             subprocess.run(cmd, cwd=repo if repo.exists() else scratch, env=git_env, check=True, capture_output=True)
-        runner = repo / "services/chat-stream-v2/tools/run_gate.py"
-        cmd = [str(Path(venv) / "bin/python"), str(runner), tier, "--unit-workers", workers,
-               "--evidence-dir", str(scratch / "evidence"), "--basetemp", str(scratch / "tmp/gate")]
+        window = run_id if run_id.startswith("hold-") else "gate-peer"
+        limit = None
         if tier == "file":
+            evidence.mkdir()
+            runner = repo / "services/chat-stream-v2/tools/run_gate.py"
             path = (repo / selected).resolve()
             suite = (repo / "services/chat-stream-v2/tests/soak").resolve()
             full_soak = selected == str(suite.relative_to(repo.resolve())) and path == suite and path.is_dir()
@@ -94,27 +154,49 @@ try:
             if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=git_env).strip() != commit.encode():
                 raise ValueError("checkout commit mismatch")
             cmd = [str(Path(venv) / "bin/python"), "-m", "pytest", str(path), "-q", "-p", "no:cacheprovider",
-                   "--junitxml", str(scratch / "evidence/file-junit.xml")]
+                   "--junitxml", str(evidence / "file-junit.xml")]
             limit = 15000 if full_soak else 2400
             if path.is_relative_to(suite):
                 cmd = [cmd[0], str(runner.with_name("scheduled_admission.py")), "--soak-sockets",
-                       "--envelope-s", str(limit), "--receipt", str(scratch / "evidence/soak-bound.json"),
+                       "--envelope-s", str(limit), "--receipt", str(evidence / "soak-bound.json"),
                        "--", *cmd, "-m", ""]
                 limit += 60  # Let the bounded runner finish socket cleanup before the outer timeout.
-        result = subprocess.run(cmd, cwd=repo / "services/chat-stream-v2" if tier == "file" else repo,
-                                env=closed_env(scratch, Path(venv), tier, tool_bin,
-                                               run_id if run_id.startswith("hold-") else "gate-peer"),
-                                capture_output=True,
-                                timeout=limit if tier == "file" else None, umask=0o022)  # same as run_gate.py
-        (scratch / "evidence" / "runner.log").write_bytes(result.stdout + result.stderr)
+            env = closed_env(scratch, Path(venv), tier, tool_bin, window, evidence)
+            cwd = repo / "services/chat-stream-v2"
+        else:
+            # gate_env resolves its own toolchain from this PATH and builds its own
+            # closed environment. The run id as its series carries the hold in its
+            # argv, and the declared window makes its subject's whole tree carriers.
+            cmd = [str(Path(venv) / "bin/python"), str(repo / "scripts/gate_env.py"), "run", "--profile", "pentacle",
+                   "--workspace", str(scratch / "w"), "--target", TARGETS[tier], "--evidence-dir", str(evidence),
+                   "--attempt-manifest", str(root / "attempts.json"), "--series", run_id, "--purpose", purpose,
+                   "--pass-env", "PENTACLE_GATE_WINDOW", *(["--spec", spec] if spec else [])]
+            user = getpass.getuser()
+            env = {"PATH": os.pathsep.join([*([str(tool_bin)] if tool_bin else []), str(Path(venv) / "bin"), os.defpath]),
+                   "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"), "LANG": "C.UTF-8",
+                   "USER": user, "LOGNAME": user, "PENTACLE_GATE_WINDOW": window}
+            cwd = repo
+        # From here the queue's cleanup signals this whole group. gate_env answers by
+        # stopping its subject and writing its terminal, so this wrapper outlives the
+        # signal to seal the root; the cleanup's SIGKILL still bounds a hang.
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        result = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=limit, umask=0o022)  # same as run_gate.py
+        seal(result.returncode, result.stdout + result.stderr)
+        sealed = True
+        gate = evidence / "gate"
+        if tier == "file":
+            chosen = [p for p in sorted(evidence.iterdir()) if p.is_file() and (p.name == "file-junit.xml" or p.suffix == ".json")]
+        else:
+            chosen = [p for p in (gate / ("v2-" + tier + "-evidence.json"), evidence / "test-attempts.v1.json") if p.is_file()]
+            chosen += sorted(evidence.glob("attempts/*/[0-9][0-9][0-9][0-9]-*.json"))
+            if tier == "merge" and gate.is_dir():
+                chosen += [p for p in sorted(gate.iterdir()) if p.is_file() and p.name.endswith((".junit.xml", ".log"))]
         with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
-            for path in (scratch / "evidence").iterdir():
-                if path.name not in ("v2-" + tier + "-evidence.json", "runner.log") and not (
-                    tier == "file" and (path.name == "file-junit.xml" or path.suffix == ".json")
-                ) and not (tier == "merge" and path.name.endswith((".junit.xml", ".log"))):
-                    continue
+            for path in [*chosen, root / "runner.log", root / "manifest.json"]:
                 data = path.read_bytes()
-                for item in (getpass.getuser(), socket.gethostname()):
+                # The manifest holds only ids, hashes and relative paths, and crosses
+                # byte-exact so its digest matches the retained original.
+                for item in (getpass.getuser(), socket.gethostname()) if path.name != "manifest.json" else ():
                     data = data.replace(item.encode(), b"[redacted]")
                 info = tarfile.TarInfo(path.name)
                 info.size = len(data)
@@ -125,6 +207,11 @@ except Exception as exc:
     print("peer failure: " + str(reason), file=sys.stderr)
     sys.exit(1)
 finally:
+    if root is not None and not sealed:
+        try:
+            seal(None, None)  # a failed or timed-out run still names what it left behind
+        except Exception:  # never at the cost of releasing the lock below
+            pass
     try:
         if (lock / "owner").read_text() == run_id:
             (lock / "owner").unlink()
@@ -133,17 +220,117 @@ finally:
         pass
 '''
 
+# Inspect and forget name the run only by digest, so neither is ever seen as a
+# process carrying the hold.
+MAINTAIN = _RETAIN_COMMON + r'''
+import subprocess
+action, wanted = sys.argv[1:]
+SHOWN = "~/.local/state/pentacle-peer-gate/"  # never the peer's absolute home, which names its user
+root = next((p for p in RETAIN.iterdir() if RUN.match(p.name) and hashlib.sha256(p.name.encode()).hexdigest() == wanted),
+            None) if RETAIN.is_dir() else None
+if root is None:
+    print(json.dumps({"retained": False}))
+    sys.exit(0 if action == "forget" else 1)
+
+def carries(tokens):
+    return any(hashlib.sha256(token).hexdigest() == wanted for token in tokens)
+
+def live():
+    try:
+        if carries([(Path("/tmp") / "pentacle-peer-gate.lock" / "owner").read_bytes()]):
+            return True
+    except OSError:
+        pass
+    if os.path.isdir("/proc/self"):
+        for name in os.listdir("/proc"):
+            try:
+                with open("/proc/%s/cmdline" % name, "rb") as handle:
+                    tokens = handle.read().split(b"\0")
+                with open("/proc/%s/environ" % name, "rb") as handle:
+                    tokens += [item.split(b"=", 1)[1] for item in handle.read().split(b"\0")
+                               if item.startswith(b"PENTACLE_GATE_WINDOW=")]
+            except OSError:
+                continue
+            if carries(tokens):
+                return True
+        return False
+    rows = subprocess.run(["/bin/ps", "-ax", "-ww", "-o", "command="], capture_output=True).stdout
+    return any(carries(line.split()) for line in rows.splitlines())
+
+if action == "forget":
+    if live():
+        print(json.dumps({"retained": True, "removed": False, "reason": "live"}))
+        sys.exit(75)
+    shutil.rmtree(root)
+    print(json.dumps({"retained": True, "removed": True, "root": SHOWN + root.name}))
+    sys.exit(0)
+files = listing(root)
+try:
+    raw = (root / "manifest.json").read_bytes()
+    manifest = json.loads(raw)
+except (OSError, ValueError):
+    raw, manifest = None, {"files": {}}
+recorded = manifest.get("files", {})
+mismatched = sorted(name for name, entry in recorded.items()
+                    if name in files and entry != {"sha256": digest(files[name]), "bytes": files[name].stat().st_size})
+missing = sorted(set(recorded) - set(files))
+extra = sorted(set(files) - set(recorded))
+report = {"root": SHOWN + root.name, "manifest_sha256": hashlib.sha256(raw).hexdigest() if raw else None,
+          "ok": raw is not None and not (mismatched or missing or extra), "mismatched": mismatched,
+          "missing": missing, "extra": extra, "live": live(),
+          **{key: manifest.get(key) for key in ("run_id", "commit", "tier", "target", "attempt_id", "outcome", "exit_code")}}
+print(json.dumps(report, indent=1, sort_keys=True))
+sys.exit(0 if report["ok"] else 1)
+'''
+
+RUN_ID = re.compile(r"^(hold-)?[0-9a-f]{32}$")  # a hold, or a direct run's random id
+ATTEMPT_RECORD = re.compile(r"^[0-9]{4}-(started|prepared|subject_started|terminal)\.json$")
+TIMEOUTS = {"contract": 1800, "unit": 18600, "merge": 12600}  # each includes gate_env's own prepare
+
+
+def _maintain(args):
+    hold = args.inspect or args.forget
+    if not RUN_ID.match(hold):
+        print("peer failure: invalid run id", file=sys.stderr)
+        return 2
+    peer = next((m for m in machines.load_machines() if m.name == args.peer and m.ssh_target), None)
+    if peer is None:
+        print("peer failure: unknown peer " + args.peer, file=sys.stderr)
+        return 2
+    command = shlex.join(["python3", "-c", "import os, shutil, sys\nfrom pathlib import Path\n" + MAINTAIN,
+                          "inspect" if args.inspect else "forget", hashlib.sha256(hold.encode()).hexdigest()])
+    try:
+        result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
+                                capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("peer failure: " + type(exc).__name__, file=sys.stderr)
+        return 1
+    sys.stdout.write(result.stdout.decode(errors="replace"))
+    sys.stderr.write(result.stderr.decode(errors="replace"))
+    return result.returncode
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog="Remove a stale lock only after owner verification.")
-    for name in ("peer", "bundle", "commit", "venv"):
-        parser.add_argument("--" + name, required=True)
-    parser.add_argument("--tier", choices=("unit", "contract", "file", "merge"), required=True)
+    parser.add_argument("--peer", required=True)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--inspect", metavar="RUN", help="verify a retained run against its manifest (read-only)")
+    action.add_argument("--forget", metavar="RUN", help="remove a retained run; refused while it is live, so verify it with --inspect first")
+    maintaining = bool({"--inspect", "--forget"} & {arg.split("=", 1)[0] for arg in (argv or sys.argv[1:])})
+    for name in ("bundle", "commit", "venv"):
+        parser.add_argument("--" + name, required=not maintaining)
+    parser.add_argument("--tier", choices=("unit", "contract", "file", "merge"), required=not maintaining)
     parser.add_argument("--path")
     parser.add_argument("--tool-bin", help="peer-home-relative tool directory")
-    parser.add_argument("--evidence-dir", type=Path, required=True)
-    parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--evidence-dir", type=Path, required=not maintaining)
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=2,
+                        help="accepted for compatibility; the gate_env target sets unit workers")
+    parser.add_argument("--purpose", choices=("acceptance", "diagnostic", "negative_control"),
+                        help="gate_env attempt purpose (default: acceptance under a lease, else diagnostic)")
+    parser.add_argument("--spec", help="gate_env attempt spec id")
     args = parser.parse_args(argv)
+    if args.inspect or args.forget:
+        return _maintain(args)
     try:
         if (args.tier == "file") != bool(args.path) or (args.path and
                 not args.path.startswith("services/chat-stream-v2/tests/")):
@@ -165,26 +352,35 @@ def main(argv=None):
         origin = subprocess.check_output(["git", "-C", str(ROOT), "remote", "get-url", "origin"], text=True).strip()
         code = "import os, shutil, sys\nfrom pathlib import Path\n" + inspect.getsource(closed_env) + "\n" + REMOTE
         floor = json.loads((ROOT / "scripts/gate-env.json").read_text())["min_free_mb"]
+        purpose = args.purpose or ("acceptance" if leased else "diagnostic")
+        if args.spec and not re.match(r"^[A-Za-z0-9._:-]{1,128}$", args.spec):
+            raise ValueError("invalid spec id")
         command = shlex.join(["python3", "-c", code, args.venv, origin, args.commit, args.tier,
-                              str(args.workers), run_id, str(floor), args.path or "", args.tool_bin or ""])
+                              str(args.workers), run_id, str(floor), args.path or "", args.tool_bin or "",
+                              purpose, args.spec or ""])
+        timeout = (15600 if args.path == "services/chat-stream-v2/tests/soak" else 2700) if args.tier == "file" \
+            else TIMEOUTS[args.tier]
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
-                                input=Path(args.bundle).read_bytes(), capture_output=True,
-                                timeout={"contract": 600, "unit": 18600, "file": 15600 if args.path == "services/chat-stream-v2/tests/soak" else 2700, "merge": 11400}[args.tier])
+                                input=Path(args.bundle).read_bytes(), capture_output=True, timeout=timeout)
         evidence = {}
         if result.stdout:
             args.evidence_dir.mkdir(parents=True, exist_ok=True)
             with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
                 for item in archive:
                     if item.isfile() and Path(item.name).name == item.name and (
-                        item.name in ("v2-" + args.tier + "-evidence.json", "runner.log") or
+                        item.name in ("v2-" + args.tier + "-evidence.json", "runner.log", "manifest.json") or
+                        (args.tier != "file" and (item.name == "test-attempts.v1.json" or ATTEMPT_RECORD.match(item.name))) or
                         (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json"))) or
                         (args.tier == "merge" and item.name.endswith((".junit.xml", ".log")))
                     ):
                         data = archive.extractfile(item).read()
-                        for name in (args.peer, peer.ssh_target):
+                        for name in (args.peer, peer.ssh_target) if item.name != "manifest.json" else ():
                             data = data.replace(name.encode(), b"[redacted]")
                         evidence[item.name] = data
                         (args.evidence_dir / item.name).write_bytes(data)
+        print("peer run id=" + run_id)
+        if "manifest.json" in evidence:
+            print("peer manifest sha256=" + hashlib.sha256(evidence["manifest.json"]).hexdigest())
         if args.tier == "file" and result.returncode != 73:
             junit = evidence.get("file-junit.xml")
             if result.returncode not in (0, 1) or not junit:
