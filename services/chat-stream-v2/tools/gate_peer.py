@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a bundled commit's gate on a configured peer."""
 import argparse
+import base64
 import hashlib
 import inspect
 import io
@@ -12,13 +13,16 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 
 SERVICE = Path(__file__).resolve().parents[1]
 ROOT = SERVICE.parents[1]
 sys.path.insert(0, str(SERVICE))
 import machines
+from tools.gate_base import AUTHORITY, PIN_REF, SHA, TARGET_REF
 
 
 def closed_env(scratch, venv, tier="contract", tool_bin=None, window="gate-peer", evidence=None):
@@ -67,6 +71,7 @@ def listing(root):
 '''
 
 REMOTE = _RETAIN_COMMON + r'''
+import base64
 import getpass
 import io
 import signal
@@ -76,7 +81,7 @@ import tarfile
 import tempfile
 import time
 sys.dont_write_bytecode = True
-venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin, purpose, spec = sys.argv[1:]
+venv, url, commit, tier, workers, run_id, min_free_mb, selected, tool_bin, purpose, spec, pin_arg, bundle_sha, subject_tree = sys.argv[1:]
 TARGETS = {"contract": "v2-contract", "unit": "v2-unit", "merge": "v2-merge"}
 if not RUN.match(run_id):
     raise ValueError("invalid run id")
@@ -105,7 +110,23 @@ def seal(exit_code, output):
                 "target": TARGETS.get(tier, "file"), "attempt_id": terminal.parent.name if terminal else None,
                 "outcome": outcome, "exit_code": exit_code, "created_at": started, "finished_at": time.time(),
                 "files": {name: {"sha256": digest(path), "bytes": path.stat().st_size} for name, path in listing(root).items()}}
+    if pin_arg:
+        manifest.update(bundle_sha256=bundle_sha, subject_tree=subject_tree)
     (root / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+
+def return_evidence(paths):
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
+        for path in [*paths, root / "runner.log", root / "manifest.json"]:
+            data = path.read_bytes()
+            # The manifest crosses byte-exact so its digest matches the original.
+            for item in (getpass.getuser(), socket.gethostname()) if path.name != "manifest.json" else ():
+                data = data.replace(item.encode(), b"[redacted]")
+            info = tarfile.TarInfo(path.name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+
+class BasePinMismatch(ValueError):
+    pass
 
 root = sealed = None
 lock = Path("/tmp") / "pentacle-peer-gate.lock"
@@ -137,10 +158,39 @@ try:
         bundle.write_bytes(sys.stdin.buffer.read())
         git_env = {"HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"), "PATH": os.defpath,
                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
-        for cmd in (["git", "clone", "-q", "--no-checkout", url, str(repo)],
-                    ["git", "fetch", "-q", str(bundle), commit],
-                    ["git", "checkout", "-q", "--detach", commit]):
-            subprocess.run(cmd, cwd=repo if repo.exists() else scratch, env=git_env, check=True, capture_output=True)
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo if repo.exists() else scratch,
+                                           env=git_env, stderr=subprocess.PIPE, text=True).strip()
+
+        pin_path = None
+        if pin_arg:
+            pin_bytes = base64.b64decode(pin_arg, validate=True)
+            pin = json.loads(pin_bytes)
+            pin_path = root / "base-pin.json"
+            pin_path.write_bytes(pin_bytes)
+            if digest(bundle) != bundle_sha:
+                raise BasePinMismatch("transported bundle digest does not match booking")
+            ref = pin["fetched_ref"]
+            if not re.fullmatch(r"refs/pentacle/gate-targets/[0-9a-f]{32}", ref):
+                raise BasePinMismatch("invalid bundled gate target ref")
+            advertised = {name: oid for oid, name in
+                          (line.split() for line in git("bundle", "list-heads", str(bundle)).splitlines())}
+            if advertised != {"HEAD": commit, ref: pin["target_tip"]}:
+                raise BasePinMismatch("transported bundle lacks the booked candidate or target ref")
+
+        git("clone", "-q", "--no-checkout", url, str(repo))
+        if pin_path:
+            try:
+                git("fetch", "-q", "--no-tags", "--no-write-fetch-head", str(bundle), commit, f"{ref}:{ref}")
+                git("checkout", "-q", "--detach", commit)
+                if (git("rev-parse", "HEAD", "HEAD^{tree}").splitlines() != [commit, subject_tree]
+                        or git("rev-parse", ref + "^{commit}") != pin["target_tip"]):
+                    raise BasePinMismatch("peer checkout or imported gate target does not match booking")
+            except subprocess.CalledProcessError as exc:
+                raise BasePinMismatch("could not import the booked candidate and gate target") from exc
+        else:
+            git("fetch", "-q", str(bundle), commit)
+            git("checkout", "-q", "--detach", commit)
         window = run_id if run_id.startswith("hold-") else "gate-peer"
         limit = None
         if tier == "file":
@@ -171,6 +221,8 @@ try:
                    "--workspace", str(scratch / "w"), "--target", TARGETS[tier], "--evidence-dir", str(evidence),
                    "--attempt-manifest", str(root / "attempts.json"), "--series", run_id, "--purpose", purpose,
                    "--pass-env", "PENTACLE_GATE_WINDOW", *(["--spec", spec] if spec else [])]
+            if pin_path:
+                cmd.extend(("--base-pin", str(pin_path)))
             user = getpass.getuser()
             env = {"PATH": os.pathsep.join([*([str(tool_bin)] if tool_bin else []), str(Path(venv) / "bin"), os.defpath]),
                    "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"), "LANG": "C.UTF-8",
@@ -191,17 +243,18 @@ try:
             chosen += sorted(evidence.glob("attempts/*/[0-9][0-9][0-9][0-9]-*.json"))
             if tier == "merge" and gate.is_dir():
                 chosen += [p for p in sorted(gate.iterdir()) if p.is_file() and p.name.endswith((".junit.xml", ".log"))]
-        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
-            for path in [*chosen, root / "runner.log", root / "manifest.json"]:
-                data = path.read_bytes()
-                # The manifest holds only ids, hashes and relative paths, and crosses
-                # byte-exact so its digest matches the retained original.
-                for item in (getpass.getuser(), socket.gethostname()) if path.name != "manifest.json" else ():
-                    data = data.replace(item.encode(), b"[redacted]")
-                info = tarfile.TarInfo(path.name)
-                info.size = len(data)
-                archive.addfile(info, io.BytesIO(data))
+        return_evidence(chosen)
         sys.exit(result.returncode)
+except BasePinMismatch as exc:
+    refusal = root / "peer-base-pin-refusal.json"
+    refusal.write_text(json.dumps({"reason": "gate_base_mismatch", "detail": str(exc),
+                                  "candidate_sha": commit, "window": run_id, "base_pin": dict(pin, verified=False),
+                                  "subject_started": False}) + "\n")
+    seal(2, ("gate_base_mismatch: " + str(exc) + "\n").encode())
+    sealed = True
+    return_evidence([refusal])
+    print("gate_base_mismatch: " + str(exc), file=sys.stderr)
+    sys.exit(2)
 except Exception as exc:
     reason = exc.cmd[1] if isinstance(exc, subprocess.CalledProcessError) else type(exc).__name__
     print("peer failure: " + str(reason), file=sys.stderr)
@@ -284,8 +337,80 @@ sys.exit(0 if report["ok"] else 1)
 '''
 
 RUN_ID = re.compile(r"^(hold-)?[0-9a-f]{32}$")  # a hold, or a direct run's random id
+HOLD_ID = re.compile(r"hold-[0-9a-f]{32}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+PIN_FIELDS = {"remote", "target_ref", "candidate_sha", "fetched_ref", "target_tip",
+              "merge_base", "pinned_at", "verified"}
 ATTEMPT_RECORD = re.compile(r"^[0-9]{4}-(started|prepared|subject_started|terminal)\.json$")
 TIMEOUTS = {"contract": 1800, "unit": 18600, "merge": 12600}  # each includes gate_env's own prepare
+
+
+def _check_pin(pin, candidate):
+    if not isinstance(pin, dict) or pin.keys() != PIN_FIELDS or pin["verified"] is not True:
+        raise ValueError("missing or unsuccessful pre-booking base pin")
+    if pin["remote"] != AUTHORITY or pin["target_ref"] != TARGET_REF:
+        raise ValueError("pin does not name the authoritative target")
+    if pin["candidate_sha"] != candidate:
+        raise ValueError("pin candidate does not match the booked commit")
+    for name, pattern in (("candidate_sha", SHA), ("target_tip", SHA), ("merge_base", SHA), ("fetched_ref", PIN_REF)):
+        if not isinstance(pin[name], str) or not pattern.fullmatch(pin[name]):
+            raise ValueError(f"invalid pin field {name}")
+    try:
+        if datetime.fromisoformat(pin["pinned_at"]).utcoffset() is None:
+            raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise ValueError("pin timestamp needs a timezone") from exc
+
+
+def _record_pin_refusal(args, pin, window, detail):
+    provenance = {"remote": AUTHORITY, "target_ref": TARGET_REF, "candidate_sha": args.commit,
+                  "target_tip": None, "merge_base": None, "fetched_ref": None, "verified": False}
+    if isinstance(pin, dict):
+        for name, pattern in (("target_tip", SHA), ("merge_base", SHA), ("fetched_ref", PIN_REF)):
+            value = pin.get(name)
+            if isinstance(value, str) and pattern.fullmatch(value):
+                provenance[name] = value
+    args.evidence_dir.mkdir(parents=True, exist_ok=True)
+    (args.evidence_dir / "peer-base-pin-refusal.json").write_text(json.dumps({
+        "reason": "gate_base_mismatch", "detail": detail, "window": window,
+        "base_pin": provenance, "subject_started": False,
+    }) + "\n")
+
+
+def _held_bundle(args, window, origin):
+    pin = None
+    try:
+        if not args.base_pin or len(args.base_pin) > 4096:
+            raise ValueError("held merge requires a pre-booking base pin")
+        pin = json.loads(base64.b64decode(args.base_pin, validate=True))
+        _check_pin(pin, args.commit)
+        if origin != AUTHORITY:
+            raise ValueError("held peer clone requires the authoritative repository")
+        if not SHA.fullmatch(args.subject_tree or ""):
+            raise ValueError("held merge requires the booked subject tree")
+        bundle = Path(args.bundle).read_bytes()
+        if not SHA256.fullmatch(args.bundle_sha256 or "") or hashlib.sha256(bundle).hexdigest() != args.bundle_sha256:
+            raise ValueError("bundle digest does not match booking")
+        # Verify the very bytes that cross SSH, even if the supplied path is later replaced.
+        with tempfile.TemporaryDirectory(prefix="peer-bundle-") as directory:
+            snapshot = Path(directory) / "candidate.bundle"
+            snapshot.write_bytes(bundle)
+            heads = _bundle_heads(snapshot)
+        if heads != {"HEAD": args.commit, pin["fetched_ref"]: pin["target_tip"]}:
+            raise ValueError("bundle lacks the booked candidate or target ref")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _record_pin_refusal(args, pin, window, str(exc))
+        raise ValueError("gate_base_mismatch: " + str(exc)) from exc
+    return bundle
+
+
+def _bundle_heads(path):
+    cmd = ["git", "-C", str(ROOT), "bundle"]
+    verify = subprocess.run([*cmd, "verify", path], capture_output=True)
+    heads = subprocess.run([*cmd, "list-heads", path], capture_output=True, text=True)
+    if verify.returncode or heads.returncode:
+        raise ValueError("bundle does not contain commit")
+    return {name: oid for oid, name in (line.split() for line in heads.stdout.splitlines())}
 
 
 def _maintain(args):
@@ -328,6 +453,9 @@ def main(argv=None):
     parser.add_argument("--purpose", choices=("acceptance", "diagnostic", "negative_control"),
                         help="gate_env attempt purpose (default: acceptance under a lease, else diagnostic)")
     parser.add_argument("--spec", help="gate_env attempt spec id")
+    parser.add_argument("--base-pin", help="base64-encoded original pin from before booking a held merge")
+    parser.add_argument("--bundle-sha256", help="SHA-256 of the bundle frozen before booking a held merge")
+    parser.add_argument("--subject-tree", help="tree SHA-1 of the subject frozen before booking a held merge")
     args = parser.parse_args(argv)
     if args.inspect or args.forget:
         return _maintain(args)
@@ -335,21 +463,28 @@ def main(argv=None):
         if (args.tier == "file") != bool(args.path) or (args.path and
                 not args.path.startswith("services/chat-stream-v2/tests/")):
             raise ValueError("invalid path for tier")
-        cmd = ["git", "-C", str(ROOT), "bundle"]
-        verify = subprocess.run([*cmd, "verify", args.bundle], capture_output=True)
-        heads = subprocess.run([*cmd, "list-heads", args.bundle], capture_output=True, text=True)
-        commits = [line.split()[0] for line in heads.stdout.splitlines()]
-        if verify.returncode or heads.returncode or args.commit not in commits:
-            raise ValueError("bundle does not contain commit")
         # Under a peer lease the hold id names the remote run, its lock and its window, which is
         # how the issuing queue binds and cleans up this execution.
         leased = os.environ.get("PENTACLE_GATE_HOST")
         if leased is not None and leased != args.peer:
             raise ValueError(f"gate host {leased} does not match --peer {args.peer}")
         window = os.environ.get("PENTACLE_GATE_WINDOW", "")
+        held_merge = args.tier == "merge" and (leased is not None or window.startswith("hold-"))
+        if held_merge and (not leased or not HOLD_ID.fullmatch(window)):
+            detail = "held peer merge requires a native host and hold"
+            _record_pin_refusal(args, None, window, detail)
+            raise ValueError("gate_base_mismatch: " + detail)
+        if not held_merge and any((args.base_pin, args.bundle_sha256, args.subject_tree)):
+            raise ValueError("base pin booking arguments require a held peer merge")
         run_id = window if leased and window.startswith("hold-") else os.urandom(16).hex()
-        peer = next(m for m in machines.load_machines() if m.name == args.peer and m.ssh_target)
         origin = subprocess.check_output(["git", "-C", str(ROOT), "remote", "get-url", "origin"], text=True).strip()
+        if held_merge:
+            bundle = _held_bundle(args, window, origin)
+        else:
+            if args.commit not in _bundle_heads(args.bundle).values():
+                raise ValueError("bundle does not contain commit")
+            bundle = Path(args.bundle).read_bytes()
+        peer = next(m for m in machines.load_machines() if m.name == args.peer and m.ssh_target)
         code = "import os, shutil, sys\nfrom pathlib import Path\n" + inspect.getsource(closed_env) + "\n" + REMOTE
         floor = json.loads((ROOT / "scripts/gate-env.json").read_text())["min_free_mb"]
         purpose = args.purpose or ("acceptance" if leased else "diagnostic")
@@ -357,18 +492,20 @@ def main(argv=None):
             raise ValueError("invalid spec id")
         command = shlex.join(["python3", "-c", code, args.venv, origin, args.commit, args.tier,
                               str(args.workers), run_id, str(floor), args.path or "", args.tool_bin or "",
-                              purpose, args.spec or ""])
+                              purpose, args.spec or "", args.base_pin or "", args.bundle_sha256 or "",
+                              args.subject_tree or ""])
         timeout = (15600 if args.path == "services/chat-stream-v2/tests/soak" else 2700) if args.tier == "file" \
             else TIMEOUTS[args.tier]
         result = subprocess.run(machines.ssh_command(peer.ssh_target, command, multiplex=False),
-                                input=Path(args.bundle).read_bytes(), capture_output=True, timeout=timeout)
+                                input=bundle, capture_output=True, timeout=timeout)
         evidence = {}
         if result.stdout:
             args.evidence_dir.mkdir(parents=True, exist_ok=True)
             with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
                 for item in archive:
                     if item.isfile() and Path(item.name).name == item.name and (
-                        item.name in ("v2-" + args.tier + "-evidence.json", "runner.log", "manifest.json") or
+                        item.name in ("v2-" + args.tier + "-evidence.json", "runner.log", "manifest.json",
+                                      "peer-base-pin-refusal.json") or
                         (args.tier != "file" and (item.name == "test-attempts.v1.json" or ATTEMPT_RECORD.match(item.name))) or
                         (args.tier == "file" and (item.name == "file-junit.xml" or item.name.endswith(".json"))) or
                         (args.tier == "merge" and item.name.endswith((".junit.xml", ".log")))

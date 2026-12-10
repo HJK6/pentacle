@@ -1,9 +1,30 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from tools.gate_selection import resolve
 from tools.run_gate import MERGE_TIERS
+
+
+def _run_changed_tests(repo, args, env):
+    # Use the fixture's main as its authority, with candidate commits on detached HEAD.
+    driver = """
+from pathlib import Path
+import runpy
+import sys
+
+tools = Path.cwd() / "services/chat-stream-v2/tools"
+sys.path.insert(0, str(tools.parent))
+from tools import gate_base
+gate_base.AUTHORITY = str(Path.cwd())
+sys.argv = [str(tools / "run_gate.py"), "unit", "--changed-tests", *sys.argv[1:]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    env = {**env, "PENTACLE_GATE_WINDOW": "pytest session"}
+    return subprocess.run([sys.executable, "-c", driver, *args], cwd=repo, env=env, text=True,
+                          capture_output=True, timeout=45)
 
 
 def test_resolves_import_chain_changed_test_table_and_unmapped(tmp_path):
@@ -48,13 +69,12 @@ def test_bare_helper_package_init_and_conftest_select_tests(tmp_path):
 def test_selected_empty_shard_passes_through_gate(tmp_path):
     import json
     import os
-    import subprocess
-    import sys
 
     source = Path(__file__).resolve().parents[3]
     repo = tmp_path / 'repo'
     subprocess.run(['git', 'clone', '--quiet', '--shared', str(source), str(repo)], check=True)
-    subprocess.run(['git', 'update-ref', 'refs/remotes/origin/main', 'HEAD'], cwd=repo, check=True)
+    subprocess.run(['git', 'update-ref', 'refs/heads/main', 'HEAD'], cwd=repo, check=True)
+    subprocess.run(['git', 'checkout', '--detach', '--quiet'], cwd=repo, check=True)
     test = repo / 'services/chat-stream-v2/tests/test_shard_fixture.py'
     test.write_text('def test_only(): pass\n')
     # Keep this the only selected test, so one of the two shards is empty.
@@ -68,10 +88,8 @@ def test_selected_empty_shard_passes_through_gate(tmp_path):
     empty = 0
     for shard in range(2):
         evidence = tmp_path / f'evidence-{shard}'
-        result = subprocess.run([sys.executable, str(repo / 'services/chat-stream-v2/tools/run_gate.py'),
-                                 'unit', '--changed-tests', '--shard-index', str(shard), '--shard-count', '2',
-                                 '--evidence-dir', str(evidence)], cwd=repo, env=env, text=True,
-                                capture_output=True, timeout=45)
+        result = _run_changed_tests(repo, ['--shard-index', str(shard), '--shard-count', '2',
+                                           '--evidence-dir', str(evidence)], env)
         assert result.returncode == 0, result.stdout + result.stderr
         empty += 'no selected tests for this shard' in result.stdout
         assert json.loads((evidence / 'v2-unit-evidence.json').read_text())['passed'] is True
@@ -122,13 +140,12 @@ UNNAMED = 'services/chat-stream-v2/tests/fixtures/' + '.'.join(['unnamed', 'json
 ])
 def test_empty_or_harness_stack_runs_full_unit_tier(tmp_path, changes, full):
     import os
-    import subprocess
-    import sys
 
     source = Path(__file__).resolve().parents[3]
     repo = tmp_path / 'repo'
     subprocess.run(['git', 'clone', '--quiet', '--shared', str(source), str(repo)], check=True)
-    subprocess.run(['git', 'update-ref', 'refs/remotes/origin/main', 'HEAD'], cwd=repo, check=True)
+    subprocess.run(['git', 'update-ref', 'refs/heads/main', 'HEAD'], cwd=repo, check=True)
+    subprocess.run(['git', 'checkout', '--detach', '--quiet'], cwd=repo, check=True)
     for path, text in changes.items():
         with open(repo / path, 'a') as handle:
             handle.write(text)
@@ -139,9 +156,7 @@ def test_empty_or_harness_stack_runs_full_unit_tier(tmp_path, changes, full):
     env['V2_PYTHON_BIN'] = sys.executable
     # Full collection is emptied so the full tier stays fast; an explicit selected path is still collected.
     env['PYTEST_ADDOPTS'] = '--ignore-glob=tests/test_*.py'
-    result = subprocess.run([sys.executable, str(repo / 'services/chat-stream-v2/tools/run_gate.py'),
-                             'unit', '--changed-tests', '--evidence-dir', str(tmp_path / 'evidence')],
-                            cwd=repo, env=env, text=True, capture_output=True, timeout=45)
+    result = _run_changed_tests(repo, ['--evidence-dir', str(tmp_path / 'evidence')], env)
     command = next((line for line in result.stdout.splitlines() if line.startswith('[v2-gate] unit: ')), '').split()
     if full:
         assert f'[v2-gate] full unit tier: {full}' in result.stdout, result.stdout + result.stderr
@@ -155,8 +170,6 @@ def test_empty_or_harness_stack_runs_full_unit_tier(tmp_path, changes, full):
 def test_unselected_empty_unit_collection_fails(tmp_path):
     import json
     import os
-    import subprocess
-    import sys
 
     repo = Path(__file__).resolve().parents[3]
     evidence = tmp_path / 'empty-evidence'

@@ -1,6 +1,9 @@
 """Exercise bundle admission and the peer's real lock through a fake SSH transport."""
+import base64
+import hashlib
 import importlib.util
 import io
+import json
 import os
 import shlex
 import subprocess
@@ -203,6 +206,7 @@ def test_file_evidence_rejects_archive_member_with_path(candidate, monkeypatch, 
 
 
 HOLD = "hold-" + "0123456789abcdef" * 2
+TARGET_PIN = "refs/pentacle/gate-targets/" + "b" * 32
 FAKE_GATE_ENV = r"""
 import getpass, json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
@@ -210,6 +214,10 @@ value = lambda name: args[args.index(name) + 1]
 assert args[:3] == ["run", "--profile", "pentacle"], args
 # The declared window reaches gate_env so its subject's whole tree carries the hold.
 assert value("--pass-env") == "PENTACLE_GATE_WINDOW" and os.environ["PENTACLE_GATE_WINDOW"] == value("--series")
+pin_path = pathlib.Path(value("--base-pin"))
+pin = json.loads(pin_path.read_bytes())
+assert subprocess.check_output(["git", "rev-parse", pin["fetched_ref"]], text=True).strip() == pin["target_tip"]
+assert not pin_path.is_relative_to(pathlib.Path.cwd())
 evidence = pathlib.Path(value("--evidence-dir"))
 attempt = evidence / "attempts" / "a1"
 attempt.mkdir(parents=True)
@@ -237,6 +245,8 @@ sys.exit({"pass": 0, "fail": 1, "cancel": 130}[mode])
 
 def gate_env_candidate(candidate, tmp_path, monkeypatch, mode="pass"):
     repo = tmp_path / "source"
+    target_tip = candidate[candidate.index("--commit") + 1]
+    subprocess.run(["git", "-C", str(repo), "update-ref", TARGET_PIN, target_tip], check=True)
     (repo / "scripts").mkdir()
     (repo / "scripts/gate_env.py").write_text(FAKE_GATE_ENV.replace('os.environ.get("FAKE_MODE", "pass")', repr(mode)))
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
@@ -244,9 +254,19 @@ def gate_env_candidate(candidate, tmp_path, monkeypatch, mode="pass"):
                     "commit", "-m", "fixture"], check=True, capture_output=True)
     sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True,
                          text=True).stdout.strip()
+    tree = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], check=True, capture_output=True,
+                          text=True).stdout.strip()
     bundle = tmp_path / "candidate.bundle"
     bundle.unlink()
-    subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "bundle", "create", str(bundle), "HEAD", TARGET_PIN],
+                   check=True, capture_output=True)
+    monkeypatch.setattr(peer, "AUTHORITY", str(repo))
+    pin = {"remote": str(repo), "target_ref": "refs/heads/main", "candidate_sha": sha,
+           "fetched_ref": TARGET_PIN, "target_tip": target_tip, "merge_base": target_tip,
+           "pinned_at": "2026-12-10T10:00:00+00:00", "verified": True}
+    candidate.extend(("--base-pin", base64.b64encode(json.dumps(pin).encode() + b"\n").decode(),
+                      "--bundle-sha256", hashlib.sha256(bundle.read_bytes()).hexdigest(),
+                      "--subject-tree", tree))
     python = tmp_path / "venv/bin/python"
     python.parent.mkdir(parents=True)
     python.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
@@ -293,6 +313,10 @@ def test_gate_env_tier_keeps_originals_and_manifest_before_transfer(candidate, m
         "run_id": HOLD, "commit": sha, "tier": "merge", "target": "v2-merge", "attempt_id": "a1",
         "outcome": "pass" if passed else "test_failure"}
     assert "evidence/attempts/a1/0002-terminal.json" in manifest["files"] and "runner.log" in manifest["files"]
+    assert (root / "base-pin.json").read_bytes() == base64.b64decode(candidate[candidate.index("--base-pin") + 1])
+    assert "base-pin.json" in manifest["files"]
+    assert manifest["bundle_sha256"] == candidate[candidate.index("--bundle-sha256") + 1]
+    assert manifest["subject_tree"] == candidate[candidate.index("--subject-tree") + 1]
     # The transferred copy is redacted; the manifest crosses unchanged and is named centrally.
     evidence = tmp_path / "evidence"
     assert sorted(p.name for p in evidence.iterdir()) == ["0001-started.json", "0002-terminal.json", "manifest.json",
@@ -302,6 +326,44 @@ def test_gate_env_tier_keeps_originals_and_manifest_before_transfer(candidate, m
     digest = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
     assert f"peer manifest sha256={digest}" in out and f"peer run id={HOLD}" in out
     assert 12600 in timeouts
+
+
+@pytest.mark.parametrize("corruption", ["missing pin", "wrong candidate", "wrong tip", "old booking", "wrong digest"])
+def test_held_merge_refuses_unbound_booking_before_ssh(candidate, monkeypatch, tmp_path, capsys, corruption):
+    gate_env_candidate(candidate, tmp_path, monkeypatch)
+    index = candidate.index("--base-pin")
+    pin = json.loads(base64.b64decode(candidate[index + 1]))
+    if corruption == "missing pin":
+        del candidate[index:index + 2]
+    elif corruption == "wrong digest":
+        candidate[candidate.index("--bundle-sha256") + 1] = "0" * 64
+    else:
+        field, value = {
+            "wrong candidate": ("candidate_sha", "a" * 40),
+            "wrong tip": ("target_tip", pin["candidate_sha"]),
+            "old booking": ("fetched_ref", "refs/pentacle/gate-targets/" + "c" * 32),
+        }[corruption]
+        pin[field] = value
+        candidate[index + 1] = base64.b64encode(json.dumps(pin).encode()).decode()
+    monkeypatch.setattr(peer.machines, "ssh_command", lambda *a, **kw: pytest.fail("unexpected SSH"))
+    assert peer.main(candidate) != 0
+    assert "gate_base_mismatch" in capsys.readouterr().err
+    refusal = json.loads((tmp_path / "evidence/peer-base-pin-refusal.json").read_text())
+    assert refusal["reason"] == "gate_base_mismatch"
+    assert refusal["subject_started"] is False
+    assert not (tmp_path / "state").exists()
+
+
+def test_peer_refuses_wrong_subject_tree_before_starting_wrapper(candidate, monkeypatch, tmp_path, capsys):
+    gate_env_candidate(candidate, tmp_path, monkeypatch)
+    candidate[candidate.index("--subject-tree") + 1] = "a" * 40
+    assert peer.main(candidate) != 0
+    assert "gate_base_mismatch" in capsys.readouterr().err
+    root = tmp_path / "state" / HOLD
+    manifest = manifest_matches(root)
+    refusal = json.loads((root / "peer-base-pin-refusal.json").read_text())
+    assert manifest["attempt_id"] is None and refusal["subject_started"] is False
+    assert not (root / "evidence").exists()
 
 
 def test_gate_env_declares_the_peer_window_for_the_peer_tiers():
