@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from argparse import Namespace
 import hashlib
 import json
 import sqlite3
@@ -17,6 +18,7 @@ from main import assemble_server
 from store import Store, STREAM_TOKEN_HASH_VERSION
 from sessions import Sessions
 from main import assemble_sessions
+from test_lifecycle_continuity import HOST as HANDOFF_HOST, SOURCE as HANDOFF_SOURCE, environment
 
 SPEC = "example__catalog"
 OWNER, TARGET, FD, WORKER = (f"node-a:{name}" for name in ("old", "new", "fd", "worker"))
@@ -178,6 +180,94 @@ def test_state_is_rechecked_after_binding_await(tmp_path, changed_seat):
         before = f.snapshot()
         assert (await f.transfer())["error_code"] == "dashboard_unauthorized"
         assert f.snapshot() == before
+    run(tmp_path, scenario)
+
+
+def test_bound_successor_reads_catalog_still_owned_by_predecessor(tmp_path):
+    from agent_orch.cli import _asset_session_payload_from_args
+
+    async def scenario():
+        async with environment() as (store, sessions, ctl, _server, _tmux, opened):
+            catalog_spec = "pentacle__dashboard_catalog_v2"
+            await store.update_session(HANDOFF_HOST, "source", pane_status="pane_alive")
+            source = await store.fetch_session(HANDOFF_HOST, "source")
+            env_binding = {"stream_id": HANDOFF_SOURCE, "generation": source["session_generation"]}
+
+            async def binding():
+                return await store.get_assistant_binding(env_binding=env_binding)
+
+            assets = Assets(str(tmp_path / "assets.db"), sessions=sessions, fleet_hosts={HANDOFF_HOST},
+                            catalog_spec_id=catalog_spec, assistant_binding=binding)
+            await assets.start()
+            try:
+                before = await assets._call(
+                    "publish_asset", host=HANDOFF_HOST, session_name="source", stream_id=HANDOFF_SOURCE,
+                    asset_id="dashboard-catalog", spec_id=catalog_spec, content_type="dashboard-catalog",
+                    title="Catalog", body=json.dumps(CATALOG),
+                )
+                outsider = await opened("outsider")
+                await assets._call(
+                    "publish_asset", host=HANDOFF_HOST, session_name="outsider", stream_id=outsider["stream_id"],
+                    asset_id="dashboard-catalog", spec_id="example__other_catalog", content_type="dashboard-catalog",
+                    title="Other catalog", body=json.dumps(CATALOG),
+                )
+                reply = await ctl.spawn({
+                    "command": "run", "session_name": "successor", "objective": "Continue fixture",
+                    "request_id": "catalog-handoff", "handoff": True, "handoff_from_stream_id": HANDOFF_SOURCE,
+                }, HANDOFF_HOST)
+                assert reply["handoff"]["state"] == "complete", reply
+                assert (await store.fetch_session(HANDOFF_HOST, "source"))["status"] == "closed"
+                successor = await store.fetch_session(HANDOFF_HOST, "successor")
+
+                async def read(seat, **selector):
+                    return await assets.asset({
+                        "type": "asset.get", "request_id": "catalog-get", "asset_id": "dashboard-catalog",
+                        "_auth_context": {"token_verified": True, "stream_id": seat["stream_id"],
+                                          "session_generation": seat["session_generation"]},
+                        **selector,
+                    })
+
+                cli_selector = _asset_session_payload_from_args(
+                    Namespace(session=None), caller_stream_id=successor["stream_id"], require_stream_id=True,
+                )
+                assert (await read(successor, **cli_selector))["error_code"] == "asset_unauthorized"
+                await store.rebind_assistant(
+                    env_binding=env_binding, actor_stream_id=successor["stream_id"],
+                    actor_generation=successor["session_generation"], target_stream_id=successor["stream_id"],
+                    target_generation=successor["session_generation"], request_id="catalog-rebind", expected_revision=0,
+                )
+                assert (await binding())["stream_id"] == successor["stream_id"]
+                for selector in ({}, cli_selector, {"stream_id": HANDOFF_SOURCE}):
+                    readback = await read(successor, **selector)
+                    assert readback["type"] == "asset.get.ok", readback
+                    assert readback["asset"]["stream_id"] == HANDOFF_SOURCE
+                    assert readback["asset"]["body"] == before["body"]
+                assert (await read(successor, stream_id=outsider["stream_id"]))["error_code"] == "asset_unauthorized"
+                assert (await read(outsider, stream_id=HANDOFF_SOURCE))["error_code"] == "asset_unauthorized"
+                after = await assets._call("get_asset", host=HANDOFF_HOST, session_name="source", asset_id="dashboard-catalog")
+                assert after == before
+            finally:
+                await assets.stop()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["stale_binding", "replaced_during_lookup", "scope"])
+def test_front_desk_catalog_read_requires_current_internal_generation(tmp_path, case):
+    async def scenario(f):
+        auth = f.auth()
+        if case == "stale_binding":
+            f.binding["generation"] = "retired"
+        elif case == "replaced_during_lookup":
+            async def reopen_during_lookup():
+                f.rows[FD]["session_generation"] = "replaced"
+                return f.binding
+            f.assets._assistant_binding = reopen_during_lookup
+        else:
+            auth["scope"] = "other"
+        reply = await f.assets.asset({
+            "type": "asset.get", "request_id": "catalog-get", "asset_id": "dashboard-catalog", "_auth_context": auth,
+        })
+        assert reply["error_code"] == "asset_unauthorized", reply
     run(tmp_path, scenario)
 
 
