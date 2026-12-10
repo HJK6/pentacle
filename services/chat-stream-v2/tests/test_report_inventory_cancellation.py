@@ -157,7 +157,8 @@ def test_report_notice_work_remains_cancellable_after_projection(tmp_path, monke
             reached, release = asyncio.Event(), asyncio.Event()
             requests, finished = observe_request(monkeypatch, server)
             notice_cancelled = []
-            async def paused_notice(row):
+            async def paused_notice(row, *, inserted):
+                assert inserted
                 reached.set()
                 try:
                     await release.wait()

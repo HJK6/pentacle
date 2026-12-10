@@ -716,18 +716,28 @@ class FrontDeskDigest:
                          'owner=%s binding=%s pid=%s revision=%s', self.mode, effective, self.enabled(),
                          self.config().stream_id, binding, os.getpid(), self.served_revision)
             now = time.time() if now is None else now
-            plans = ([(None, binding)] if binding else []) + await self.store.read_feature(self._subscriber_bindings)
+            try:
+                subscribers = await self.store.read_feature(self._subscriber_bindings)
+            except Exception:
+                subscribers = await self.store.submit(self._subscriber_bindings)
+            plans = ([(None, binding)] if binding else []) + subscribers
             current = dict(plans)
             self.offers = {nid: offer for nid, offer in self.offers.items()
                            if effective == 'on' and offer['deadline'] > now
                            and current.get(offer['metadata'].get('subscriber_lane'))
                            == (offer['target'], offer['generation'])}
+
+            # Attribute the plan's reader and writer to this digest tick.
+            async def read_tick_plan(lane, target, deadline_s, inflight):
+                return await self.store.read_feature(
+                    lambda conn: self._tick_plan(conn, target, now, deadline_s, inflight, lane))
+
             for lane, target in plans:
-                prepared = await self._prepare_subscriber(lane, target, now, effective)
+                prepared = await self._prepare_subscriber(lane, target, now, effective, read_tick_plan)
                 if prepared is None:
                     continue
                 revision, write = prepared
-                offers, records = await self.store.submit(write)
+                offers, records = await self.store.submit(lambda conn: write(conn))
                 for nid, receiver, metadata, disposition, data in records:
                     self._record_batch(nid, receiver, metadata, disposition, **data)
                 if self.offer_revision == revision:
@@ -748,15 +758,14 @@ class FrontDeskDigest:
                        if offer['metadata'].get('subscriber_lane') != lane}
         self.offers.update(replacement)
 
-    async def _prepare_subscriber(self, lane, binding, now, effective):
+    async def _prepare_subscriber(self, lane, binding, now, effective, read_tick_plan):
         from thread_delivery_cutover import role_binding
 
         deadline_s = 3600.0 if lane is not None else self.deadline_s()
         revision = self.offer_revision
         inflight = frozenset(self.inflight)
         try:
-            typed, pending, ready, reservations, proved = await self.store.read_feature(
-                lambda conn: self._tick_plan(conn, binding, now, deadline_s, inflight, lane))
+            typed, pending, ready, reservations, proved = await read_tick_plan(lane, binding, deadline_s, inflight)
             if effective == 'observe' and lane is None:
                 self.observed = ((binding, [row['notice_id'] for row in pending], self._deadline(pending, deadline_s))
                                  if pending else None)

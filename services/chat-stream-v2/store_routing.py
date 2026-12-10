@@ -345,6 +345,8 @@ def _retarget_front_desk_notice_conn(
         return None
     row = dict(row)
     metadata = json.loads(row.get("metadata") or "{}")
+    if not isinstance(metadata, dict):
+        return None
     from work_item_tracking import resolved_notice
     tracking = row["kind"] == "work_item_tracking" or resolved_notice(row, metadata)
     completion = (row["kind"] == "spec_completion_subscription"
