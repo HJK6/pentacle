@@ -583,6 +583,7 @@ def assemble_server(**kwargs) -> Server:
     from host_transfer import HostTransfer
     from household import Household
     from seat_token_telemetry import SeatTokenTelemetry
+    from thread_delivery_cutover import attachment_allowed
     from thread_delivery_shadow import DeliveryShadow
     from thread_ledger import LOCK_FREE_READS, ThreadLedger
     from thread_source_events import report_accepted
@@ -611,6 +612,7 @@ def assemble_server(**kwargs) -> Server:
     server.thread_ledger = ThreadLedger(server=server, shadow=DeliveryShadow())
     if server.store is not None:
         server.store.report_accepted_projection = report_accepted
+        server.store.attachment_intent_check = attachment_allowed
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
     server.desk_heartbeat = DeskHeartbeat(server)
@@ -978,6 +980,8 @@ async def run(args: argparse.Namespace) -> int:
     comms.assistant_ingress_policy = _assistant_ingress_policy
     comms.front_desk_digest = assistant_composite.front_desk_digest
     outbound.front_desk_digest = assistant_composite.front_desk_digest
+    outbound.thread_ledger = server.thread_ledger
+    assistant_composite.front_desk_digest.thread_ledger = server.thread_ledger
     # Cosmo reply push: one Expo push to the scoped CosmoPushTokens audience when
     # a DAFF reply commits.  Wired to the Daff composite ONLY — the primary must never
     # push to the Cosmo audience (a primary-scoped token would otherwise receive

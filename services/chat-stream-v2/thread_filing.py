@@ -358,6 +358,8 @@ class ThreadLedgerFiling:
                         if identity := entry.pointer.get("lane_event_id"):
                             thread_delivery_cutover.subscription(conn, self.ledger.composite, entry, selected,
                                 lane_id=lane, position=row["filing_rowid"], event_id=identity)
+                            thread_delivery_cutover.lane_update(conn, self.ledger.composite, entry,
+                                                               lane, row["filing_rowid"])
                 elif source == "receipts":
                     _file_receipt(conn, row, started, front_desk, snapshot)
                 elif source == "lane_events":

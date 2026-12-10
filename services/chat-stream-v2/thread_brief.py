@@ -70,12 +70,22 @@ def _member_counts(members):
     return ", ".join(f"{status} {n}" for status, n in sorted(counts.items())) or "none"
 
 
-def _lead(conn, lane):
+def _legacy_lead(conn, lane):
     if lane and lane.get("bound_stream_id"):
         seat = _session_conn(conn, lane["bound_stream_id"])
         if work_lane_lead_qualifies(lane, seat):
             return lane["bound_stream_id"]
     return None
+
+
+def _lead(conn, lane):
+    from thread_delivery_cutover import enabled
+    from thread_delivery_resolver import lane_owner
+
+    if not enabled(conn, tags.SUBSCRIBER_TIMING):
+        return _legacy_lead(conn, lane)
+    binding, _ = lane_owner(conn, lane.get("lane_id") if lane else None, None)
+    return binding[0] if binding else None
 
 
 def _header(conn, target, facts):

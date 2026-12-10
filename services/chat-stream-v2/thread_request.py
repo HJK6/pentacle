@@ -156,19 +156,26 @@ def file(conn, composite, args, *, role, actor, generation):
     rules = active_rows(conn, subscriptions.rows(conn, all_roles=True) + subscriptions.rows(conn, defaults=True), owner)
     event = resolver.Event(filed.subject, "request", filed.detail,
                            {key: placement.get(key) for key in ("lane", "goal", "work_item")}, actor, position)
+    from thread_delivery_cutover import enabled, lead_timing
+
+    timing_on = enabled(conn, tags.SUBSCRIBER_TIMING)
     deliveries = []
     for decision in resolver.resolve(event, rules, desk=desk, owner=owner, led=led, parent=None):
         if decision.seat[0] == actor:
             continue
-        notice = delivery_id(filed.subject, decision.role) if decision.timing == "immediate" else None
-        deliveries.append({"role": decision.role, "recipient": list(decision.seat), "timing": decision.timing,
-                           "rule": decision.rule, "default": decision.is_default, "delivery_id": notice})
+        timing, fallback = lead_timing(conn, decision.timing, composite.front_desk_digest)
+        notice = delivery_id(filed.subject, decision.role) if timing == "immediate" or timing_on else None
+        outcome = {"role": decision.role, "recipient": list(decision.seat), "timing": timing,
+                   "rule": decision.rule, "default": decision.is_default, "delivery_id": notice}
+        if fallback:
+            outcome.update(requested_timing=decision.timing, timing_reason=fallback)
+        deliveries.append(outcome)
         if notice:
             label = "Request blocked" if blocked else "Request"
             body = (f"{label} from {actor} in {_place_text(placement)}\n{words}\n"
                     f"Request {identity}. Answer with agent-orch tell {actor}.")
             subscriptions.notify(conn, notice, filed.subject, decision.seat, body, kind=NOTICE_KIND,
-                                 event=("request", filed.detail))
+                                 event=("request", filed.detail), timing=timing, lane=placement.get("lane"))
     reason = None
     if not deliveries:
         reason = "desk_unavailable" if desk is None else "sender_is_recipient" if desk[0] == actor else "rows_silenced"
@@ -218,15 +225,18 @@ def rows(conn, composite, action, args, *, role, actor, generation):
         return {"lane": lane, "rows": listed, "text": "\n".join(map(_row_line, listed))}
 
     kind, detail, timing = args.get("kind"), args.get("detail"), args.get("timing")
-    if kind not in ROW_KINDS:
-        raise ValueError("thread_rows_kind_unavailable: only request rows can be set in this version")
+    if kind not in ROW_KINDS and (kind, detail) not in {("failure", "report"), ("lane_update", "lane_blocked")}:
+        raise ValueError("thread_rows_kind_unavailable: this event kind has no editable lane rows")
     if not isinstance(detail, str) or not tags.GENERIC_ID.fullmatch(detail):
         raise ValueError("thread_rows_invalid")
-    floor = (kind, detail) == FLOOR
+    floor = (kind, detail) in {FLOOR, ("failure", "report"), ("lane_update", "lane_blocked")}
     if action == "rows.set":
-        if timing == "next_wake":
+        from thread_delivery_cutover import enabled
+
+        next_wake = timing == "next_wake" and enabled(conn, tags.SUBSCRIBER_TIMING)
+        if timing == "next_wake" and not next_wake:
             raise ValueError("thread_rows_timing_unavailable: next wake for lane owners is not available yet")
-        if timing not in ROW_TIMINGS:
+        if timing not in ROW_TIMINGS and not next_wake:
             raise ValueError("thread_rows_invalid")
         if floor and timing != "immediate":
             raise ValueError("thread_rows_floor: blocked requests always reach the lane owner immediately")
@@ -259,6 +269,7 @@ def request(conn, composite, action, args, *, role, actor, generation):
 def audit(conn, since=None):
     where, params = ("WHERE created_at>=?", (since,)) if since else ("", ())
     bases, reasons, deliveries, undelivered = Counter(), Counter(), Counter(), Counter()
+    timing_fallbacks = Counter()
     total = 0
     for row in conn.execute(f"SELECT placement,decisions FROM {TABLE} {where}", params):
         total += 1
@@ -268,10 +279,13 @@ def audit(conn, since=None):
             reasons[placement["unknown"]] += 1
         for item in decisions["deliveries"]:
             deliveries[f"{item['role']}:{item['timing']}"] += 1
+            if reason := item.get("timing_reason"):
+                timing_fallbacks[reason] += 1
         if decisions["reason"]:
             undelivered[decisions["reason"]] += 1
     return {"filed": total, "bases": dict(bases), "reasons": dict(reasons),
-            "deliveries": dict(deliveries), "undelivered": dict(undelivered)}
+            "deliveries": dict(deliveries), "undelivered": dict(undelivered),
+            "timing_fallbacks": dict(timing_fallbacks)}
 
 
 def audit_lines(coverage):
@@ -279,4 +293,5 @@ def audit_lines(coverage):
         return ", ".join(f"{key} {count}" for key, count in sorted(values.items())) or "none"
     return [f"requests filed {coverage['filed']}; placed by {counts(coverage['bases'])}",
             f"requests unplaced reasons {counts(coverage['reasons'])}",
-            f"request deliveries {counts(coverage['deliveries'])}; undelivered {counts(coverage['undelivered'])}"]
+            f"request deliveries {counts(coverage['deliveries'])}; undelivered {counts(coverage['undelivered'])}",
+            f"request timing fallbacks {counts(coverage['timing_fallbacks'])}"]

@@ -682,13 +682,15 @@ class Comms:
             await self._pool_ingress(str(route["final_target"]),msg)
             policy = self.assistant_ingress_policy
             if callable(policy):
-                # The policy sees the caller's tell_id only when one was supplied;
-                # a keyless tell keeps its request_id/body-hash policy identity.
+                # Expose the exact allocated identity only to ingress policy.
+                # A keyless tell still has no caller key for hold deduplication.
+                msg = {**msg, "_delivery_policy_id": tell_id}
+                if str(msg.get("tell_id") or "").strip():
+                    msg["tell_id"] = tell_id
                 suppressed = await policy(
-                    target_stream_id=str(route["final_target"]), body=body,
-                    msg={**msg, "tell_id": tell_id} if str(msg.get("tell_id") or "").strip() else msg,
-                    verb="tell",
+                    target_stream_id=str(route["final_target"]), body=body, msg=msg, verb="tell",
                 )
+                msg.pop("_delivery_policy_id", None)
                 if isinstance(suppressed, dict):
                     feature = self.front_desk_digest
                     fact = feature.delivery(str(route["final_target"]), msg, "tell", tell_id) if feature else None
@@ -1048,18 +1050,37 @@ class Comms:
                 msg["_front_desk_wire"] = wire
             return wire
 
+        def reject_attachment():
+            nonlocal attachment, wire
+            if attachment is None:
+                return None
+            feature.finish_context(attachment)
+            attachment = None
+            wire = body
+            msg.pop("_front_desk_attachment", None)
+            msg.pop("_front_desk_wire", None)
+            return wire
+
         async def before_paste(watermark):
             nonlocal prepared
-            await self._prepare_tell_input(msg, tell_id, route, wire, digest, original, watermark)
+            replacement = None
+            try:
+                await self._prepare_tell_input(msg, tell_id, route, wire, digest, original, watermark)
+            except VerbError as exc:
+                if exc.code != "attachment_intent_rejected" or (replacement := reject_attachment()) is None:
+                    raise
+                await self._prepare_tell_input(msg, tell_id, route, wire, digest, original, watermark)
             prepared = True
             if feature is not None:
                 feature.record(fact, "attempt", timing="immediate", receipt_id=tell_id,
                                batches=attachment["batch_ids"] if attachment else [])
                 if attachment is not None:
                     feature.record_attachment(attachment, tell_id, "tell")
+            return replacement
         try:
             confirmed, attempts, provider, proof, watermark, refusal_phase = await self._attempt_delivery(
                 msg, route, body, before_paste=before_paste, attach=attach, recovery_verb="tell",
+                reject_attachment=reject_attachment,
             )
         except VerbError as exc:
             if attachment is not None and exc.extra.get("phase") == "not_started":
@@ -1688,7 +1709,7 @@ class Comms:
 
     async def _attempt_delivery(
         self, msg: dict[str, Any], route: dict[str, Any], body: str,
-        *, before_paste=None, attach=None, recovery_verb=None,
+        *, before_paste=None, attach=None, recovery_verb=None, reject_attachment=None,
     ) -> tuple[bool, int, str, EventProof, EventWatermark, str | None]:
         """Deliver ``body`` and return proof, attempts, provider, and any refusal phase."""
         target = str(route["final_target"])
@@ -1708,19 +1729,26 @@ class Comms:
 
         async def prepare(watermark):
             if msg.get("_notification_answer_generation"):
-                await self._prepare_answer_input(msg, route, body, watermark)
+                replacement = None
+                try:
+                    await self._prepare_answer_input(msg, route, body, watermark)
+                except VerbError as exc:
+                    if (exc.code != "attachment_intent_rejected" or reject_attachment is None
+                            or (replacement := reject_attachment()) is None):
+                        raise
+                    await self._prepare_answer_input(msg, route, body, watermark)
                 if fact := msg.get("_front_desk_delivery"):
                     self.front_desk_digest.record(fact, "attempt", timing="immediate",
                                                   receipt_id=msg["tell_id"])
                 if attachment := msg.get("_front_desk_attachment"):
                     self.front_desk_digest.record_attachment(attachment, msg["tell_id"], "tell")
-                return
+                return replacement
             if overdue:
                 await self._validate_assistant_request_target(msg, route, before_input=True)
             elif proof_provider and (msg.get("_assistant_authority_request_generation") or msg.get("_guidelines_token")):
                 await self._validate_assistant_request_target(msg, route)
             if proof_provider and before_paste is not None:
-                await before_paste(watermark)
+                return await before_paste(watermark)
         token=_POOL_INPUT_MESSAGE.set(msg)
         try:
             confirmed, attempts, proof, watermark, refusal_phase = await self._inject_body(
@@ -1835,8 +1863,8 @@ class Comms:
             proof = EventProof("proven" if confirmed else "pending", stream_id, watermark.daemon_seq)
             return confirmed, 1, proof, watermark, None
         async with self._account_input_guard(stream_id, claim=True, execution=preserve_newlines, recovery_verb=recovery_verb):
-            if before_paste is not None:
-                await before_paste(watermark)
+            if before_paste is not None and isinstance(replacement := await before_paste(watermark), str):
+                body = replacement
             if preserve_newlines:
                 if urgent:
                     await tmux.run("send-keys", "-t", f"={name}:", "Escape")
@@ -2558,6 +2586,7 @@ class Comms:
                 # Persist the actual winning attempt's final-wire anchors before native input.
                 watermark = await self.submission_proof.watermark(target)
                 attachment = None
+                original_wire = plan.wire_text
                 offered = self._take_front_desk_context(
                     plan.route, current, watermark, plan.wire_text, plan.body, plan.message, "send",
                     plan.meta.get("_front_desk_delivery"),
@@ -2583,8 +2612,22 @@ class Comms:
                 held = [(target, locked[0])] if locked is not None else []
                 row_token = _LOCKED_ROW.set(held)
                 try:
-                    await self._append_send_receipt(plan, request_id=request_id, receipt_id=receipt_id,
-                        state="accepted", delivery="accepted", submission_confirmed=False, attempts=0)
+                    try:
+                        await self._append_send_receipt(plan, request_id=request_id, receipt_id=receipt_id,
+                            state="accepted", delivery="accepted", submission_confirmed=False, attempts=0)
+                    except VerbError as exc:
+                        if exc.code != "attachment_intent_rejected" or attachment is None:
+                            raise
+                        self.front_desk_digest.finish_context(attachment)
+                        attachment = None
+                        plan.wire_text = original_wire
+                        proof = plan.meta["_input_proof"]
+                        proof.pop("front_desk_attachment", None)
+                        proof.pop("front_desk_dispatch_id", None)
+                        proof.update(wire_text=original_wire, wire_length=len(original_wire.encode("utf-8")),
+                                     wire_sha256=hashlib.sha256(original_wire.encode("utf-8")).hexdigest())
+                        await self._append_send_receipt(plan, request_id=request_id, receipt_id=receipt_id,
+                            state="accepted", delivery="accepted", submission_confirmed=False, attempts=0)
                     if self.front_desk_digest is not None:
                         self.front_desk_digest.record(plan.meta.get("_front_desk_delivery"), "attempt",
                             timing="immediate", receipt_id=receipt_id,

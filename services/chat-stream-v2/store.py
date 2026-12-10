@@ -2935,6 +2935,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         # Accounts wire this synchronous observer into the account-close transaction.
         self.account_control_closed = None
         self.report_accepted_projection = None
+        self.attachment_intent_check = None
         # Primary direct-binding coordinates; set by AssistantPolicy.front_desk.
         self.lifecycle_front_desk: dict[str, Any] | None = None
         # Serializes primary binding changes with effects attributed to the
@@ -6553,6 +6554,22 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return {"lane_lead_binding": {"lane_id": lane, "generation": generation}}
         return {}
 
+    def _check_attachment_intent(self, conn, target, proof):
+        check = getattr(self, "attachment_intent_check", None)
+        attachment = proof.get("front_desk_attachment")
+        if check is None or not attachment:
+            return
+        try:
+            allowed = check(conn, target, proof.get("proof_generation"), attachment)
+        except Exception:
+            log.exception("attachment intent check failed")
+            allowed = False
+        if not allowed:
+            from sessions import VerbError
+
+            raise VerbError("attachment_intent_rejected", "the optional attachment is no longer current",
+                            phase="not_started")
+
     async def put_tell_delivery(self, tell_id: str, envelope: dict[str, Any], *, tracking_target=None, goal_questions=None) -> int:
         """Remember a tell delivery envelope so a retry replays it instead of
         injecting again, and return its ledger row id — the row's `rowid`, which
@@ -6569,6 +6586,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         def _op(conn: sqlite3.Connection) -> int:
             payload = envelope
             delivery = envelope.get("delivery")
+            if (isinstance(delivery, dict) and delivery.get("delivery_status") == "proof_unavailable"
+                    and delivery.get("submission_attempts") == 0):
+                self._check_attachment_intent(conn, delivery.get("to_stream_id"), delivery)
             if (isinstance(delivery, dict) and not delivery.get("logical_front_desk")
                     and not delivery.get("outbound_notice") and delivery.get("proof_generation")
                     and delivery.get("sender_kind") in {"peer", "unknown"}):
@@ -8580,6 +8600,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 except ValueError:
                     decoded = {}
                 proof = decoded.get("_input_proof") if isinstance(decoded, dict) else None
+                if isinstance(proof, dict):
+                    self._check_attachment_intent(conn, target, proof)
                 if isinstance(proof, dict) and proof.get("sender_kind") in {"peer", "unknown"}:
                     binding = self._input_recipient_binding(
                         conn, target, proof.get("proof_generation"), alias=alias_binding,

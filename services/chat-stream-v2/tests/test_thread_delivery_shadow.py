@@ -645,11 +645,16 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
         expected = [("desk", [SEAT_A, h.gen[SEAT_A]], timing, notice_id)]
         if kind == "tell":
             expected.insert(0, ("direct", [SEAT_B, h.gen[SEAT_B]], "immediate", subject[2]))
+        if detail == "lane_blocked":
+            from thread_request import delivery_id
+            expected.append(("lane_owner", [SEAT_B, h.gen[SEAT_B]], "immediate", delivery_id(subject, "lane_owner")))
         assert [(d["role"], d["recipient"], d["timing"], d["delivery_id"]) for d in decisions] == expected
         audit = await ledger.request("audit", {}, OPERATOR)
         if switched:
             assert audit["delivery_cutover"]["subscription"]["agree"] == 1
         comparison = audit["delivery_shadow"]["paths"][path]
-        assert (comparison["agree"], comparison["actual_only"], comparison["shadow_only"]) == (1, 0, 0)
+        assert (comparison["agree"], comparison["actual_only"], comparison["shadow_only"]) == (
+            1, 0, int(detail == "lane_blocked"),
+        )
 
     _run(tmp_path, journey, front_desk=True)

@@ -201,6 +201,7 @@ class OutboundNoticeQueue:
         self.error_alerts = None
         self.monotonic = time.monotonic
         self._error_alerts_reconciled_at: float | None = None
+        self.thread_ledger = None
         self._guards: dict[str, Guard] = {}
         self._terminal_callbacks: dict[str, TerminalCallback] = {}
         self._delivered_callbacks: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -500,6 +501,23 @@ class OutboundNoticeQueue:
                         message["_assistant_lane_ruling_overdue_check"] = partial(
                             overdue_recipient_is_current_conn, rid=rid, role=role,
                         )
+            from front_desk_digest import ResolvedTiming
+
+            digest = self.front_desk_digest
+            ledger = self.thread_ledger
+            switched_timing = ledger is not None and ledger.subscriber_timing
+            if kind == "thread_delivery" or (switched_timing and (desk_copy or tracking)):
+                # Claimable copies and reminders have already selected immediate.
+                message["_thread_desk_timing"] = ResolvedTiming("immediate", tuple(metadata.get("thread_subject", ())))
+            elif (digest is not None and switched_timing and not metadata.get("front_desk_digest")
+                  and (desk := digest.binding()) and desk[0] == row["recipient_stream_id"]):
+                from thread_delivery_cutover import desk_notice_timing
+
+                previous = digest._legacy_disposition(desk[0], message["message"], message, "notice")
+                old_timing = {"bypass": "immediate", "hold": "next_wake", "drop": "dropped"}[previous]
+                result = await ledger.write(lambda conn: desk_notice_timing(conn, row, metadata, desk, old_timing))
+                if result:
+                    message["_thread_desk_timing"] = ResolvedTiming(*result)
             deliver_notice = getattr(self.comms, "deliver_outbound_notice", None)
             if callable(deliver_notice):
                 reply = await deliver_notice(
@@ -538,7 +556,8 @@ class OutboundNoticeQueue:
 
         if isinstance(reply, dict) and reply.get("assistant_backend_ingress") == "persisted_suppressed":
             await self._terminal(row, "persisted_suppressed", "routine ingress persisted without provider delivery",
-                                 disposition=reply.get("front_desk_disposition") or "record_only")
+                                 disposition={"drop": "dropped", "hold": "next_wake"}.get(
+                                     reply.get("front_desk_disposition"), "record_only"))
             return "terminal"
         from account_pool_control import POOL_ERRORS
         if isinstance(reply,dict) and reply.get("error_code") in POOL_ERRORS:
