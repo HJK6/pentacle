@@ -58,13 +58,24 @@ test('no personal dashboard file is in public source', () => {
   assert.deepEqual(present, []);
 });
 
+const escape = word => word.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+const pattern = new RegExp(IDENTIFIERS.map(word => `(?<![\\w-])${escape(word)}(?![\\w-])`).join('|'));
+const findIdentifier = text => pattern.exec(text);
+
+// Retired classic board ids that no generic code uses ("business", "specs", "demo",
+// "notifications" and "chat-stream" are ordinary words here).
+const CLASSIC_IDS = ['0dte', 'zdte', 'foreclosure', 'pentacle-mobile-testing', 'pi-control', 'scraper-bot', 'ui-review'];
+
+test('the identifier guard catches every retired classic board id', () => {
+  const missed = CLASSIC_IDS.filter(id => !findIdentifier(`registerDashboard({ id: '${id}' });`));
+  assert.deepEqual(missed, []);
+});
+
 test('no tracked public file names a personal dashboard identifier', () => {
-  const escape = word => word.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-  const pattern = new RegExp(IDENTIFIERS.map(word => `(?<![\\w-])${escape(word)}(?![\\w-])`).join('|'));
   const hits = [];
   for (const file of tracked) {
     if (NAMES_REMOVED.has(file) || !/\.(c?js|mjs|ts|tsx|py|html|css|json|md|sh)$/.test(file)) continue;
-    const match = pattern.exec(fs.readFileSync(path.join(root, file), 'utf8'));
+    const match = findIdentifier(fs.readFileSync(path.join(root, file), 'utf8'));
     if (match) hits.push(`${file}: ${match[0]}`);
   }
   assert.deepEqual(hits, []);

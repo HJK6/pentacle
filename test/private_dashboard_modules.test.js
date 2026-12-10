@@ -136,6 +136,10 @@ test('guard: forged and missing identities get 401 on private files, private mod
       assert.equal((await request(port, url, { headers: proxy(general) })).status, 401, 'forged ' + url);
       assert.equal((await request(port, url, { headers: anonymous })).status, 401, 'anonymous ' + url);
     }
+    for (const headers of [proxy(general), anonymous]) {
+      const denied = await request(port, '/dashboards/private-api/fixture/x', { headers });
+      assert.equal(denied.headers['cache-control'], 'private, no-store', 'the identity denial keeps the namespace policy');
+    }
     assert.deepEqual(calls(), []);
   });
 });
@@ -192,6 +196,8 @@ test('a module cannot loosen the cache policy, and empty writes do not hold a re
   const loose = path.join(root, 'loose-module.cjs');
   fs.writeFileSync(loose, `module.exports.create = () => (req, res, subpath) => {
     if (subpath === 'set') res.setHeader('Cache-Control', 'public, max-age=60');
+    if (subpath === 'remove') { res.removeHeader('Cache-Control'); return res.end('r'); }
+    if (subpath === 'implicit') { res.setHeader('Cache-Control', 'public'); return res.end('i'); }
     if (subpath === 'array') return res.writeHead(200, ['Cache-Control', 'public', 'content-type', 'text/plain']).end('a');
     res.writeHead(200, { 'Cache-Control': 'public, max-age=60' }).end('ok');
   };\n`);
@@ -199,7 +205,7 @@ test('a module cannot loosen the cache policy, and empty writes do not hold a re
   fs.writeFileSync(trickle, 'module.exports.create = () => (req, res) => { res.writeHead(200); const tick = setInterval(() => { if (res.destroyed) clearInterval(tick); else res.write(""); }, 10); };\n');
   const profile = writeProfile(root, { dashboards: { serverModules: [{ id: 'loose', path: loose, options: {} }] } });
   await withProfileHost(profile, tailnetArgs(operator, true), async ({ port }) => {
-    for (const sub of ['object', 'set', 'array']) {
+    for (const sub of ['object', 'set', 'array', 'remove', 'implicit']) {
       const res = await operatorGet(port, '/dashboards/private-api/loose/' + sub);
       assert.equal(res.status, 200, sub);
       assert.equal(res.headers['cache-control'], 'private, no-store', sub);
@@ -209,6 +215,44 @@ test('a module cannot loosen the cache policy, and empty writes do not hold a re
   const res = await unitGet(route, '/dashboards/private-api/trickle/x');
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(res.destroyed, true, 'zero-byte writes are not progress');
+});
+
+// Real ServerResponse: Node discards HEAD body writes, so they are not progress.
+test('the idle bound counts only body bytes on the wire: HEAD, empty GET and steady GET', async t => {
+  const http = require('node:http');
+  const { createPrivateModules } = require('../server/private_modules');
+  const root = temp(t);
+  const ticker = path.join(root, 'ticker-module.cjs');
+  fs.writeFileSync(ticker, `module.exports.create = () => (req, res, subpath) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    const chunk = subpath === 'empty' ? '' : 'x', started = Date.now();
+    const tick = setInterval(() => {
+      if (res.destroyed) return clearInterval(tick);
+      if (Date.now() - started > 400) { clearInterval(tick); return res.end(); }
+      res.write(chunk);
+    }, 20);
+  };\n`);
+  const route = createPrivateModules({ entries: [{ id: 'ticker', path: ticker, methods: ['GET', 'HEAD'] }], enabled: true,
+    isOperator: () => true, originAllowed: () => true, idleMs: 100 });
+  const server = http.createServer((req, res) => route.handle(req, res, req.url, {}));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const fetchRaw = (method, url) => new Promise(resolve => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: url, method }, res => {
+      let bytes = 0;
+      res.on('data', chunk => { bytes += chunk.length; });
+      res.on('end', () => resolve({ outcome: 'done', bytes }));
+      res.on('aborted', () => resolve({ outcome: 'cut', bytes }));
+      res.on('error', () => resolve({ outcome: 'cut', bytes }));
+    });
+    req.on('error', () => resolve({ outcome: 'cut', bytes: 0 }));
+    req.end();
+  });
+  assert.equal((await fetchRaw('HEAD', '/dashboards/private-api/ticker/full')).outcome, 'cut', 'HEAD writes send nothing');
+  assert.equal((await fetchRaw('GET', '/dashboards/private-api/ticker/empty')).outcome, 'cut', 'empty writes send nothing');
+  const steady = await fetchRaw('GET', '/dashboards/private-api/ticker/full');
+  assert.deepEqual([steady.outcome, steady.bytes > 0], ['done', true], 'steady body bytes keep the response alive');
 });
 
 test('an identity host serves private catalog files to the operator only', async t => {
