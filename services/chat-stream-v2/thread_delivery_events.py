@@ -125,9 +125,13 @@ class Decision:
 
     def entry(self, placement):
         failure = self.outcome == "undeliverable"
+        words = f"{self.disposition.replace('_', ' ')} {self.path.replace('_', ' ')}"
+        if attempt := self.witness.get("attempted_delivery_failure"):
+            reason = attempt["settlement_basis"].replace("_", " ")
+            words = f"Delivery proof unavailable ({reason})"
         return tags.Entry(
             self.subject, "failure" if failure else SUBJECT, tags.timestamp(self.happened_at),
-            "daemon", f"{self.disposition.replace('_', ' ')} {self.path.replace('_', ' ')}",
+            "daemon", words,
             {**self.witness, "recipient_stream_id": self.recipient,
              "recipient_generation": self.generation, "cohort": self.cohort,
              "disposition": self.disposition, "outcome": self.outcome, "path": self.path,
@@ -496,6 +500,72 @@ def _admission_sources(conn, row, meta, joins):
     return tuple(joins.outbound(conn, row))
 
 
+def managed_failure_source(conn, row, meta):
+    """Freeze original source placement using the managed subscription admission."""
+    from thread_subscription import NOTICE_KIND, _delivery_id
+
+    subject = _source_tuple(meta.get("thread_subject"))
+    lane_event = meta.get("lane_event_id")
+    lane_event = lane_event if isinstance(lane_event, str) else None
+    tables = conn.execute("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN "
+                          "('v2_thread_entries','v2_thread_filing_state','v2_thread_tags')").fetchone()[0]
+    if tables != 3:
+        return {"source": subject, "source_id": subject[2] if subject else lane_event,
+                "source_gap": "managed_source_ledger_unavailable"}
+    if subject and subject[0] == "spec_completion" and subject[1] == "":
+        lane_event = subject[2]
+    if subject and subject[0] == "publication" and (publication := _entry_row(conn, subject)):
+        lane_event = _object(publication["pointer_json"]).get("lane_event_id")
+    source_id = lane_event or (subject[2] if subject else None)
+    evidence = {"source_id": subject[2] if subject else source_id}
+    if not isinstance(source_id, str) or not source_id:
+        return {**evidence, "source": subject, "source_gap": "managed_source_unavailable"}
+    namespace = "" if lane_event else json.dumps(list(subject[:2]))
+    notice_id = _delivery_id(source_id, namespace)
+    admission = conn.execute(
+        "SELECT reply_state,happened_at,position FROM v2_thread_filing_state "
+        "WHERE source=? AND subject_stream=? AND subject_id=?",
+        (NOTICE_KIND, namespace, source_id),
+    ).fetchone()
+    admitted_at = _when(admission["happened_at"]) if admission else None
+    created_at = _when(row["created_at"])
+    if (not (row["notice_id"] == row["dedupe_key"] == row["tell_id"]
+             == meta.get("logical_delivery_id") == notice_id)
+            or admitted_at is None or created_at is None or admitted_at < created_at
+            or admission["reply_state"] != "immediate" or admission["position"] <= 0):
+        return {**evidence, "source": subject, "source_gap": "managed_admission_unverified"}
+
+    sources = _admission_sources(conn, row, meta, SourceJoins())
+    source = sources[0] if sources else subject
+    if source is None:
+        return {**evidence, "source_gap": "managed_source_unavailable"}
+    entry = _entry_row(conn, source)
+    if entry is None or (source_at := _when(entry["happened_at"])) is None or source_at > admitted_at:
+        return {**evidence, "source": source, "source_gap": "managed_source_placement_unavailable"}
+    pointer = _object(entry["pointer_json"])
+    if source[0] == "tell" and (position := pointer.get("tell_rowid")) is not None:
+        if position != admission["position"]:
+            return {**evidence, "source": source, "source_gap": "managed_source_position_changed"}
+    placement = _object(pointer.get("placement"))
+    retained = [tag for tag in tags.episodes(conn, source)
+                if tag["target_kind"] in {"lane", "goal"}
+                and (since := _when(tag["set_at"])) is not None and since <= admitted_at
+                and ((until := _when(tag["retired_at"])) is None or until > admitted_at)]
+    targets = sorted({(tag["target_kind"], tag["target_id"]) for tag in retained})
+    lanes = {target for kind, target in targets if kind == "lane"}
+    lane = placement.get("lane")
+    if lane not in lanes:
+        lane = next(iter(lanes)) if len(lanes) == 1 else None
+    sender = entry["author"] if source[0] == "tell" and pointer.get("sender_generation") else None
+    gap = ("managed_source_lane_unverified" if lane is None else
+           "managed_source_sender_unverified" if source[0] == "tell" and not sender else None)
+    return {
+        **evidence, "source": source, "source_gap": gap, "lane_id": lane,
+        "sender_stream_id": sender, "placement_tags": targets,
+        "work_item": placement.get("work_item"),
+    }
+
+
 def _batch_sources(conn, row, joins):
     meta = _object(row["metadata"])
     members = meta.get("member_notice_ids")
@@ -575,6 +645,20 @@ def notice_decision(conn, row, start, joins, *, confirmed_at=None):
     settled = confirmed_at or _when(settled_row["delivered_at"] or settled_row["terminal_at"])
     if at is None or (at < start and (settled is None or settled < start)):
         return None
+    failure = _object(evidence.get("attempted_delivery_failure"))
+    if failure and row["terminal_reason"] == "submission_proof_unavailable":
+        source = _source_tuple(failure.get("source"))
+        return Decision(
+            row["notice_id"], at, failure["recipient_stream_id"], failure["recipient_generation"],
+            "front_desk" if failure.get("lane_id") else "unknown", "immediate", "undeliverable", "outbox",
+            (source,) if source else (),
+            {"notice_id": row["notice_id"], "notice_kind": row["kind"], "tell_id": row["tell_id"],
+             "terminal_reason": row["terminal_reason"], "attempted_delivery_failure": failure,
+             "source_id": failure.get("source_id"), "sender_stream_id": failure.get("sender_stream_id"),
+             "lane_id": failure.get("lane_id"), "admitted_at": failure["admitted_at"]},
+            "peer" if failure.get("sender_stream_id") else None,
+            gap=failure.get("source_gap"), settled_at=_when(row["terminal_at"]),
+        )
     receipt = conn.execute(f"SELECT * FROM {TELLS} WHERE tell_id=?", (settled_row["tell_id"],)).fetchone()
     fact, _ = _tell_payload(receipt) if receipt else ({}, {})
     if (carrier and outcome == "delivered" and not row["delivered_at"]
@@ -610,6 +694,10 @@ def notice_decision(conn, row, start, joins, *, confirmed_at=None):
 
 
 def _placement(conn, decision):
+    if failure := decision.witness.get("attempted_delivery_failure"):
+        targets = [tuple(tag) for tag in failure.get("placement_tags", ())]
+        slots = [failure["work_item"]] if failure.get("work_item") else []
+        return targets, {"work_items": slots, "unknown": None if targets or slots else decision.gap}
     targets, slots, reasons = set(), set(), set()
     for source in decision.sources:
         row = _entry_row(conn, source)
@@ -640,9 +728,11 @@ def _write_decision(conn, decision):
     entry = decision.entry(placement)
     conn.execute(tags.INSERT_ENTRY + """ ON CONFLICT DO UPDATE SET
         entry_kind=excluded.entry_kind,detail=excluded.detail,pointer_json=excluded.pointer_json,
+        opening_words=CASE WHEN ? THEN excluded.opening_words ELSE opening_words END,
         source_missing=0,written_at=excluded.written_at
         WHERE entry_kind IS NOT excluded.entry_kind OR detail IS NOT excluded.detail
-           OR pointer_json IS NOT excluded.pointer_json OR source_missing!=0""", entry.values(tags.timestamp()))
+           OR pointer_json IS NOT excluded.pointer_json OR source_missing!=0""",
+        (*entry.values(tags.timestamp()), "attempted_delivery_failure" in decision.witness))
     if targets and not tags.episodes(conn, entry.subject):
         tags.add_tags(conn, entry, targets, origin="event")
 

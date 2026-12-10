@@ -1327,3 +1327,129 @@ def test_matching_notice_text_cannot_reassign_an_independent_tell(tmp_path, same
         assert h.inputs_at(SEAT_B) == 0
 
     _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.parametrize("resolved", [False, True], ids=["legacy", "switched"])
+@pytest.mark.parametrize("lost_receipt", [False, True], ids=["retained", "lost"])
+def test_attempted_desk_failure_follows_authenticated_source_lane(
+        tmp_path, monkeypatch, resolved, lost_receipt):
+    import time
+    from types import SimpleNamespace
+
+    import digest_delivery_proof
+    from outbound_notices import OutboundNoticeConfig, OutboundNoticeQueue
+    from store import TELL_RETENTION
+    from submission_events import EventWatermark, PROOF_TERMINAL_BOUND_S
+    from test_assistant_composite_addressing import ALIAS, HOST, SENDER
+    from test_thread_brief import LANE, OPERATOR
+    from thread_filing import ThreadLedgerFiling
+    from thread_subscription import NOTICE_KIND, _delivery_id, queue_copy
+    from v2_runtime import iso_now
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        await h.tell(tell_id="source-blocker", text="BLOCKER Synthetic original source")
+        await filing.tick()
+        subject = ("tell", SEAT_A, "tell:source-blocker")
+        notice_id = _delivery_id(subject[2], json.dumps(list(subject[:2])))
+
+        def admit(conn):
+            with conn:
+                entry = SimpleNamespace(subject=subject, kind="tell", detail="blocker", text="Synthetic copy")
+                rowid = conn.execute("SELECT rowid FROM v2_tell_deliveries WHERE tell_id='source-blocker'").fetchone()[0]
+                queue_copy(conn, entry, (SEAT_A, h.gen[SEAT_A]), "immediate", lane_id=LANE,
+                           position=rowid, event_id=None, resolved=resolved)
+
+        await h.store.submit(admit)
+        await h.move_to_b()
+        config = OutboundNoticeConfig(lease_s=60, max_attempts=2)
+        queue = OutboundNoticeQueue(h.store, h.comms, config=config)
+        claim = await h.store.claim_outbound_notice(notice_id, owner=queue.owner, lease_s=60)
+        assert claim["kind"] == ("thread_delivery" if resolved else NOTICE_KIND)
+        assert (claim["recipient_stream_id"], json.loads(claim["metadata"])["root_generation"]) == (
+            SEAT_B, h.gen[SEAT_B],
+        )
+        route, wire = await h.comms._route({"stream_id": SEAT_B, "message": claim["body"]})
+        await h.comms._prepare_answer_input({
+            "tell_id": notice_id, "_outbound_notice_kind": NOTICE_KIND, "_outbound_notice_id": notice_id,
+            "_notification_answer_generation": h.gen[SEAT_B],
+        }, route, wire, EventWatermark(SEAT_B, 0, "reachable"))
+        assert await h.store.fail_outbound_notice(
+            notice_id, owner=queue.owner, error="submission_proof_pending", next_attempt_at=0, next_action="retry",
+        )
+        desk_c = f"{HOST}:seat-c"
+        new_seat = await h.sessions.open(HOST, "seat-c", provider="claude", pane_status="pane_alive")
+        generation_c = new_seat["session_generation"]
+        await h.store.recover_assistant_binding(name=ALIAS, target_stream_id=desk_c, target_generation=generation_c)
+        await h.composite.load_binding()
+        await h.store.mark_closed(HOST, "seat-b", closed_at=iso_now(), pane_status="pane_dead",
+                                  expected_generation=h.gen[SEAT_B])
+        await filing.tick()
+
+        if lost_receipt:
+            def remove_native(conn):
+                with conn:
+                    conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id=?", (notice_id,))
+
+            await h.store.submit(remove_native)
+            await queue.drain_once(force=True)
+            waiting = await h.store.outbound_notice_for_dedupe(notice_id)
+            observed_at = json.loads(waiting["metadata"])["submission_uncertainty_observed_at"]
+            assert waiting["last_error"] == "submission_proof_pending" and not waiting["terminal_at"]
+            assert waiting["recipient_stream_id"] == SEAT_B
+            queue = OutboundNoticeQueue(h.store, h.comms, config=config)
+            await queue.drain_once(force=True)
+            waiting = await h.store.outbound_notice_for_dedupe(notice_id)
+            assert not waiting["terminal_at"]
+            assert json.loads(waiting["metadata"])["submission_uncertainty_observed_at"] == observed_at
+            monkeypatch.setattr(digest_delivery_proof, "time", SimpleNamespace(
+                time=lambda: time.time() + PROOF_TERMINAL_BOUND_S + 1, monotonic=time.monotonic,
+            ))
+
+        await queue.drain_once(force=True)
+        stored = await h.store.outbound_notice_for_dedupe(notice_id)
+        assert stored["terminal_reason"] == "submission_proof_unavailable" and not stored["delivered_at"]
+        assert len(h.tmux.inputs) == 1
+        assert await h.store.list_outbound_notice_ids(kinds={claim["kind"]}, force=True) == []
+
+        desk = {"token_verified": True, "stream_id": desk_c, "session_generation": generation_c}
+
+        async def inspect_timeline():
+            result = await ledger.request("timeline", {"lane": LANE, "kind": "failure"}, desk)
+            [failure] = result["entries"]
+            witness = failure["pointer"]
+            assert (failure["subject_id"], failure["entry_kind"], failure["detail"]) == (
+                notice_id, "failure", "delivery",
+            )
+            assert witness["sources"] == [list(subject)]
+            assert witness["source_id"] == subject[2]
+            assert witness["sender_stream_id"] == SENDER
+            assert witness["lane_id"] == LANE and witness["admitted_at"] == claim["created_at"]
+            assert (witness["recipient_stream_id"], witness["recipient_generation"]) == (SEAT_B, h.gen[SEAT_B])
+            assert witness["cohort"] == "front_desk"
+            assert witness["terminal_reason"] == "submission_proof_unavailable"
+            assert "Delivery proof unavailable" in result["text"]
+            assert "Synthetic copy" not in result["text"]
+            return witness
+
+        await filing.tick()
+        original = await inspect_timeline()
+
+        if not lost_receipt and not resolved:
+            # A late matching USER occurrence cannot re-open the terminal copy.
+            late = {"stream_id": SEAT_B, "provider": "claude", "kind": "USER", "text": wire,
+                    "timestamp": iso_now(), "raw": {"jsonl_record_uuid": "late-original"}}
+            await h.store.append_session_event(SEAT_B, late, identity="late-original", limit=20)
+            assert (await h.store.get_tell_delivery(notice_id))["reply"]["submission_confirmed"] is False
+            assert await h.store.reconcile_prior_boot_tells() == 0
+            for index in range(TELL_RETENTION + 1):
+                await h.store.put_tell_delivery(f"retention-{index}", {"reply": {"delivery_status": "delivered"}})
+            assert await h.store.get_tell_delivery(notice_id) is None
+
+        await ledger.request("rebuild", {}, OPERATOR)
+        await ThreadLedgerFiling(ledger).tick()
+        assert await inspect_timeline() == original
+        assert await h.store.outbound_notice_for_dedupe(notice_id) == stored
+        assert len(h.tmux.inputs) == 1
+
+    _run(tmp_path, journey, front_desk=True)

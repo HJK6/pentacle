@@ -16,6 +16,7 @@ from functools import partial
 import json
 import logging
 import os
+import sqlite3
 import time
 from typing import Any, Awaitable, Callable, Iterable
 import uuid
@@ -371,6 +372,10 @@ class OutboundNoticeQueue:
             if lock_factory is not None:
                 async with lock_factory(row):
                     return await self._deliver_claimed(row, lock_held=True)
+        if desk_copy:
+            outcome = await self._attempted_desk_copy(row)
+            if outcome is not None:
+                return outcome
         guard = self._guards.get(guard_kind)
         if guard is not None:
             try:
@@ -530,6 +535,10 @@ class OutboundNoticeQueue:
                 # deliver_outbound_notice, which is where marker scans live.
                 reply = await self.comms.tell(message)
         except Exception as exc:  # noqa: BLE001 - durable failure state below
+            if desk_copy:
+                outcome = await self._attempted_desk_copy(row)
+                if outcome is not None:
+                    return outcome
             code = str(getattr(exc, "code", "") or "")
             reason = str(exc)[:400]
             if desk_copy and code in {"subscription_binding_changed", "unknown_session"}:
@@ -568,6 +577,8 @@ class OutboundNoticeQueue:
                 isinstance(reply, dict)
                 and reply.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
             )
+            if desk_copy and proof_pending:
+                return await self._attempted_desk_copy(row, proof_pending=True)
             if (
                 proof_pending
                 and reply.get("proof_state") == "row_missing"
@@ -611,6 +622,60 @@ class OutboundNoticeQueue:
         if callback is not None:
             await callback(row)
         return "delivered"
+
+    async def _attempted_desk_copy(self, row, *, proof_pending=False):
+        """Once attempted, enter only original-generation evidence reconciliation."""
+        from digest_delivery_proof import managed_claim_receipt, managed_envelope, reconcile
+        from sessions import VerbError
+
+        async def receipt():
+            return await self.store.read_feature(lambda conn: managed_claim_receipt(conn, row, self.owner))
+
+        async def promote(previous):
+            result = await self.comms.reconcile_notification_answer(
+                row["tell_id"], row["recipient_stream_id"], meta["root_generation"],
+            )
+            if result is not None and result["reply"]["delivery_status"] == "delivered":
+                _, current = await receipt()
+                if current is not None and current[:2] == previous[:2]:
+                    return current
+            return None
+
+        try:
+            owned, saved = await receipt()
+            if not owned:
+                return "retry"
+            if saved is None and not proof_pending and row.get("last_error") != "submission_proof_pending":
+                return None
+            meta = json.loads(row["metadata"])
+            retry_at = self._retry_at(min(row["attempts"], self.config.max_attempts - 1))
+            settle = partial(reconcile, self.store, row["notice_id"], self.owner,
+                             max_attempts=self.config.max_attempts, managed_claim=row, retry_at=retry_at)
+            if self.comms is not None and managed_envelope(row, meta, saved)[1] == "prepared":
+                promoted = await promote(saved)
+                if promoted is not None:
+                    outcome = await settle(receipt=promoted, positive_only=True)
+                else:
+                    outcome = await settle(receipt=saved)
+                    if outcome["state"] == "proven" and (promoted := await promote(saved)) is not None:
+                        outcome = await settle(receipt=promoted, positive_only=True)
+            else:
+                outcome = await settle(receipt=saved)
+        except (sqlite3.Error, TimeoutError, VerbError):
+            log.warning("managed desk notice evidence read failed notice=%s", row["notice_id"], exc_info=True)
+            return "retry"
+
+        state = outcome["state"]
+        if state == "delivered":
+            callback = self._delivered_callbacks.get(row["kind"])
+            if callback is not None:
+                await callback(row)
+        return state if state in {"delivered", "terminal"} else "retry"
+
+    @staticmethod
+    def _retry_at(attempts):
+        delay = min(NOTICE_BACKOFF_MAX_S, NOTICE_BACKOFF_BASE_S * (2 ** max(0, attempts - 1)))
+        return time.time() + delay
 
     async def _retry(
         self, row: dict[str, Any], error: str, next_action: str, *, proof_pending: bool = False,
@@ -667,15 +732,11 @@ class OutboundNoticeQueue:
                     "inspect transport and replay deliberately", undeliverable=True,
                 )
                 return "terminal"
-        delay = min(
-            NOTICE_BACKOFF_MAX_S,
-            NOTICE_BACKOFF_BASE_S * (2 ** max(0, attempts - 1)),
-        )
         await self.store.fail_outbound_notice(
             str(row["notice_id"]),
             owner=self.owner,
             error=error,
-            next_attempt_at=time.time() + delay,
+            next_attempt_at=self._retry_at(attempts),
             next_action=next_action,
         )
         return "retry"

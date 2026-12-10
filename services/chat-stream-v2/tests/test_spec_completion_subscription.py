@@ -430,3 +430,232 @@ def test_subscription_retry_uses_unique_native_claude_proof(tmp_path, proof_case
             assert provider.pastes == []
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("resolved", [False, True], ids=["legacy", "switched"])
+@pytest.mark.parametrize("binding,notice_age,attempt_age,claims,terminal", [
+    ("closed", 1, 0, 0, "original_binding_closed"),
+    ("open", 40, 0, 9, None),
+    ("open", 19, 18, 9, None),
+    ("open", 40, 39, 8, None),
+    ("open", 40, 39, 9, "retry_bound_exhausted"),
+    ("reopened", 1, 0, 0, None),
+    ("unknown", 40, 39, 9, "retry_bound_exhausted"),
+])
+def test_attempted_subscription_settlement_bounds(
+        tmp_path, resolved, binding, notice_age, attempt_age, claims, terminal):
+    from notification_answer_fixture import fixture
+    from outbound_notices import OutboundNoticeConfig
+    from thread_subscription import _delivery_id, queue_copy
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, comms, provider, sessions, store):
+            queue.config = OutboundNoticeConfig()
+            target = f"{HOST}:v2-test"
+            generation = sessions.get(target)["session_generation"]
+            desk = _desk(store, target, generation)
+            store.lifecycle_front_desk = front_desk_spec(desk)
+            await ThreadLedger(store, desk).initialize()
+            subject = ("tell", f"{HOST}:lead", "tell:fixture-blocker")
+            notice_id = _delivery_id(subject[2], json.dumps(list(subject[:2])))
+            entry = SimpleNamespace(subject=subject, kind="tell", detail="blocker", text="Synthetic source")
+
+            def admit(conn):
+                with conn:
+                    queue_copy(conn, entry, (target, generation), "immediate", lane_id=LANE,
+                               position=1, event_id=None, resolved=resolved)
+
+            await store.submit(admit)
+            claim = await store.claim_outbound_notice(notice_id, owner=queue.owner, lease_s=30)
+            route, body = await comms._route({"stream_id": target, "message": claim["body"]})
+            await comms._prepare_answer_input({
+                "tell_id": notice_id, "_outbound_notice_kind": NOTICE_KIND,
+                "_outbound_notice_id": notice_id, "_notification_answer_generation": generation,
+            }, route, body, EventWatermark(target, 0, "reachable"))
+            if binding == "reopened":
+                await _reopen_primary(sessions, store, generation)
+            elif binding == "closed":
+                await store.mark_closed(HOST, "v2-test", closed_at=_iso(time.time()),
+                                        pane_status="pane_dead", expected_generation=generation)
+
+            def age_attempt(conn):
+                now = time.time()
+                with conn:
+                    # Model a process that stopped after preparation and left its lease expired.
+                    conn.execute(
+                        "UPDATE v2_outbound_notices SET created_at=?,attempts=?,lease_until=0 "
+                        "WHERE notice_id=?", (_iso(now - notice_age), claims, notice_id))
+                    conn.execute("UPDATE v2_tell_deliveries SET created_at=? WHERE tell_id=?",
+                                 (now - attempt_age, notice_id))
+                    if binding == "unknown":
+                        conn.execute("DELETE FROM v2_session_generations WHERE host=? AND session_name='v2-test'",
+                                     (HOST,))
+
+            await store.submit(age_attempt)
+            restarted = OutboundNoticeQueue(store, comms, config=queue.config)
+            await restarted.drain_once(force=True)
+            saved = await store.outbound_notice_for_dedupe(notice_id)
+            meta = json.loads(saved["metadata"])
+            assert not saved["delivered_at"]
+            assert (saved["tell_id"], saved["recipient_stream_id"], meta["root_generation"]) == (
+                notice_id, target, generation,
+            )
+            assert saved["lease_owner"] is None
+            if terminal:
+                assert saved["terminal_reason"] == "submission_proof_unavailable"
+                evidence = meta["attempted_delivery_failure"]
+                assert evidence["settlement_basis"] == terminal
+                assert evidence["native_confirmation"] == {"delivery": False, "reply": False}
+                assert evidence["submission_attempts"] == 0
+                assert evidence["admitted_at"] == saved["created_at"]
+                assert len(evidence["request_sha256"]) == len(evidence["wire_sha256"]) == 64
+                assert not await restarted.deliver_now(notice_id)
+            else:
+                assert saved["terminal_at"] is None
+                assert saved["last_error"] == "submission_proof_pending"
+            assert not provider.pastes
+
+    asyncio.run(run())
+
+
+def test_attempted_subscription_rejects_stale_claim_and_keeps_racing_positive(tmp_path, monkeypatch):
+    from notification_answer_fixture import fixture
+    from outbound_notices import OutboundNoticeConfig
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, comms, provider, sessions, store):
+            queue.config = OutboundNoticeConfig()
+            target, generation, notice, body = await _prepare_subscription_retry(queue, comms, sessions, store)
+            notice_id = notice["notice_id"]
+            await store.mark_closed(HOST, "v2-test", closed_at=_iso(time.time()),
+                                    pane_status="pane_dead", expected_generation=generation)
+            stale = await store.claim_outbound_notice(notice_id, owner=queue.owner, lease_s=30)
+
+            def expire(conn):
+                with conn:
+                    conn.execute("UPDATE v2_outbound_notices SET lease_until=0 WHERE notice_id=?", (notice_id,))
+
+            await store.submit(expire)
+            assert await queue._deliver_claimed(stale) == "retry"
+            second = OutboundNoticeQueue(store, comms, config=queue.config)
+            active = await store.claim_outbound_notice(notice_id, owner=second.owner, lease_s=30)
+            assert active and await queue._deliver_claimed(stale) == "retry"
+            assert (await store.outbound_notice_for_dedupe(notice_id))["lease_owner"] == second.owner
+
+            promote = comms.reconcile_notification_answer
+            called = False
+
+            async def add_proof_after_lookup(*args):
+                nonlocal called
+                result = await promote(*args)
+                if not called:
+                    called = True
+                    await provider.user(body)
+                return result
+
+            monkeypatch.setattr(comms, "reconcile_notification_answer", add_proof_after_lookup)
+            seen = []
+
+            async def delivered(row):
+                seen.append(row["tell_id"])
+
+            second.register_kind(NOTICE_KIND, on_delivered=delivered)
+            assert await second._deliver_claimed(active) == "delivered"
+            saved = await store.outbound_notice_for_dedupe(notice_id)
+            assert saved["delivered_at"] and not saved["terminal_at"]
+            assert (await store.get_tell_delivery(notice_id))["reply"]["submission_confirmed"] is True
+            assert not await second.deliver_now(notice_id)
+            assert seen == [notice_id] and not provider.pastes
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("native_gap", ["missing", "malformed"])
+def test_attempted_subscription_persists_unknown_age_across_store_restart(tmp_path, monkeypatch, native_gap):
+    import digest_delivery_proof
+    from notification_answer_fixture import fixture
+    from outbound_notices import OutboundNoticeConfig
+    from submission_events import PROOF_TERMINAL_BOUND_S
+
+    config = OutboundNoticeConfig(lease_s=60, max_attempts=2)
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, comms, provider, sessions, store):
+            queue.config = config
+            target, generation, notice, _ = await _prepare_subscription_retry(queue, comms, sessions, store)
+            notice_id = notice["notice_id"]
+            assert not await queue.deliver_now(notice_id)
+            assert (await store.outbound_notice_for_dedupe(notice_id))["last_error"] == "submission_proof_pending"
+            await store.mark_closed(HOST, "v2-test", closed_at=_iso(time.time()),
+                                    pane_status="pane_dead", expected_generation=generation)
+
+            def lose_evidence(conn):
+                with conn:
+                    if native_gap == "missing":
+                        conn.execute("DELETE FROM v2_tell_deliveries WHERE tell_id=?", (notice_id,))
+                    else:
+                        conn.execute(
+                            "UPDATE v2_tell_deliveries SET reply=json_set(reply,'$.reply.proof_watermark',5) "
+                            "WHERE tell_id=?", (notice_id,),
+                        )
+
+            await store.submit(lose_evidence)
+            assert not await queue.deliver_now(notice_id)
+            waiting = await store.outbound_notice_for_dedupe(notice_id)
+            observed = json.loads(waiting["metadata"])["submission_uncertainty_observed_at"]
+            assert not waiting["terminal_at"] and not provider.pastes
+
+        async with fixture(tmp_path, host=HOST, reuse_session=True) as (_, queue, _, provider, _, store):
+            queue.config = config
+            assert not await queue.deliver_now(notice_id)
+            waiting = await store.outbound_notice_for_dedupe(notice_id)
+            assert json.loads(waiting["metadata"])["submission_uncertainty_observed_at"] == observed
+            assert not waiting["terminal_at"]
+            monkeypatch.setattr(digest_delivery_proof, "time", SimpleNamespace(
+                time=lambda: observed + PROOF_TERMINAL_BOUND_S + 1, monotonic=time.monotonic,
+            ))
+            assert not await queue.deliver_now(notice_id)
+            settled = await store.outbound_notice_for_dedupe(notice_id)
+            assert settled["terminal_reason"] == "submission_proof_unavailable"
+            evidence = json.loads(settled["metadata"])["attempted_delivery_failure"]
+            assert evidence["settlement_basis"] == "retry_bound_exhausted"
+            assert evidence["proof_gap"] == ("native_receipt_missing" if native_gap == "missing"
+                                             else "native_watermark_unverified")
+            assert not provider.pastes
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("missing_reply_watermark", [False, True], ids=["intact", "partial-reply"])
+def test_attempted_subscription_keeps_an_already_confirmed_original(tmp_path, missing_reply_watermark):
+    from notification_answer_fixture import fixture
+    from outbound_notices import OutboundNoticeConfig
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, comms, provider, sessions, store):
+            queue.config = OutboundNoticeConfig()
+            target, generation, notice, wire = await _prepare_subscription_retry(queue, comms, sessions, store)
+            notice_id = notice["notice_id"]
+            await provider.user(wire)
+            confirmed = await comms.reconcile_notification_answer(notice_id, target, generation)
+            assert confirmed["delivery"]["submission_confirmed"] is confirmed["reply"]["submission_confirmed"] is True
+            await store.mark_closed(HOST, "v2-test", closed_at=_iso(time.time()),
+                                    pane_status="pane_dead", expected_generation=generation)
+            if missing_reply_watermark:
+                def trim_reply(conn):
+                    with conn:
+                        conn.execute("UPDATE v2_tell_deliveries SET reply=json_remove(reply,'$.reply.proof_watermark') "
+                                     "WHERE tell_id=?", (notice_id,))
+
+                await store.submit(trim_reply)
+            original = await store.get_tell_delivery(notice_id)
+            assert ("proof_watermark" not in original["reply"]) is missing_reply_watermark
+            assert await queue.deliver_now(notice_id)
+            settled = await store.outbound_notice_for_dedupe(notice_id)
+            assert settled["delivered_at"] and not settled["terminal_at"]
+            assert settled["tell_id"] == notice_id and settled["recipient_stream_id"] == target
+            assert json.loads(settled["metadata"])["root_generation"] == generation
+            assert await store.get_tell_delivery(notice_id) == original
+            assert not provider.pastes
+
+    asyncio.run(run())
