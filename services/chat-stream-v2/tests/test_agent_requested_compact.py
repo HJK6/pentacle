@@ -156,3 +156,32 @@ def test_retirement_between_auth_and_route_never_compacts_successor(tmp_path, mo
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def test_ordinary_self_send_cannot_supply_compact_producer_stamp(tmp_path):
+    async def run():
+        server, tmux, store, sessions = await setup(tmp_path, provider="claude")
+        try:
+            generation = sessions.get(SID)["session_generation"]
+            result = await request(
+                server, type="send", request_id="compact:claimed", stream_id=SID, text="Plain input",
+                _direct_input_origin={"producer": "compact", "actor_stream_id": SID,
+                                      "actor_generation": generation},
+            )
+            assert result["submission_confirmed"]
+            assert len(tmux.pastes) == 1
+
+            def receipts(conn):
+                from thread_peer_ingress import direct_send_input
+                from thread_tags import receipt_rows
+
+                rows = receipt_rows(conn, "compact:claimed", SID).fetchall()
+                entry = direct_send_input(rows, rows[-1])
+                assert entry.actor == SID and entry.producer is None
+                assert all("_direct_input_origin" not in json.loads(row["meta_json"]) for row in rows)
+
+            await store.read_feature(receipts)
+        finally:
+            store.stop()
+
+    asyncio.run(run())

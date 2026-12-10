@@ -193,10 +193,21 @@ def set_setting(conn, name, value):
     return value
 
 
+def send_receipt_high_water(conn):
+    return conn.execute(f"""SELECT max(
+        coalesce((SELECT high_water FROM v2_send_receipt_sequence WHERE singleton=1),0),
+        coalesce((SELECT max(rowid) FROM {RECEIPT_TABLE}),0),
+        coalesce((SELECT position FROM v2_thread_filing_state WHERE source='receipts'
+                  AND subject_stream='' AND subject_id=''),0))""").fetchone()[0]
+
+
 def ensure_filing_started(conn):
-    first_second = timestamp()[:19] + "Z"
+    now = timestamp()
+    first_second = now[:19] + "Z"
     conn.execute("INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at) VALUES ('started',?)",
                  (first_second,))
+    conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at,position)
+        VALUES ('direct_input_started',?,?)""", (now, send_receipt_high_water(conn)))
 
 
 def parse_tag(value, kinds):
@@ -719,10 +730,20 @@ def resolve(conn, kind, identity, stream=None, *, question_db=None, memory_root=
             return result[0]
         return None
     if kind == "direct_message":
+        from thread_peer_ingress import resolve_operator_tell
         by_stream = {}
         for row in receipt_rows(conn, identity, stream):
             if row["to_stream_id"] not in by_stream and (entry := direct_message_entry(conn, row)):
                 by_stream[row["to_stream_id"]] = entry
+        if tell := resolve_operator_tell(conn, identity, stream):
+            recipient = tell.subject[1]
+            send = by_stream.get(recipient)
+            existing = conn.execute(f"SELECT pointer_json FROM v2_thread_entries WHERE {SUBJECT_MATCH}",
+                                    tell.subject).fetchone()
+            saved = json.loads(existing[0]) if existing else {}
+            if (send is None or saved.get("tell_id") == tell.pointer["tell_id"] or
+                    not saved.get("receipt_rowid") and instant(tell.happened_at) < instant(send.happened_at)):
+                by_stream[recipient] = tell
         if len(by_stream) > 1:
             raise ValueError("thread_subject_ambiguous")
         return next(iter(by_stream.values()), None)

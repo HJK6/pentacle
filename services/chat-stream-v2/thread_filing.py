@@ -186,7 +186,7 @@ def _file_receipt(conn, row, start, front_desk, snapshot):
     # A later landed row is the same request, including if the original
     # landing preceded the first enable or has already moved to the archive.
     entry = tags.resolve(conn, "direct_message", identity, stream)
-    if entry is None or tags.instant(entry.happened_at) < start:
+    if entry is None or entry.pointer.get("tell_id") or tags.instant(entry.happened_at) < start:
         return
     if not tags.live_tags(conn, entry.subject):
         targets = tags.seat_targets(conn, stream, front_desk=front_desk, snapshot=snapshot)
@@ -576,8 +576,10 @@ class ThreadLedgerFiling:
             WHERE p.source=? AND p.subject_stream='' AND p.subject_id>? AND p.subject_id<=?
             ORDER BY p.subject_id LIMIT ?""", (peer.TELL_WAIT, after or "", end, PAGE_SIZE)).fetchall()
         messages, finished = [], []
+        direct_since = peer.direct_input_start(conn)
         for row in waiting:
-            message, pending = peer.tell_status(row if row["filing_rowid"] is not None else None, start)
+            message, pending = peer.tell_status(row if row["filing_rowid"] is not None else None, start,
+                                                direct_since=direct_since)
             if message:
                 messages.append(message)
             if not pending:
@@ -590,7 +592,7 @@ class ThreadLedgerFiling:
         rows = conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {peer.TELL_TABLE}
             WHERE rowid>? ORDER BY rowid LIMIT ?""", (cursor, PAGE_SIZE)).fetchall()
         for row in rows:
-            message, pending = peer.tell_status(row, start)
+            message, pending = peer.tell_status(row, start, direct_since=direct_since)
             if message:
                 messages.append(message)
             if pending:

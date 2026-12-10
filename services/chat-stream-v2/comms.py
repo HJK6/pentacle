@@ -2161,6 +2161,17 @@ class Comms:
         # Attachments re-derive wire_text in _materialize_send_plan (re-stamped there).
         send_anchor = str(msg.get("request_id") or msg.get("msg_id") or "send")
         meta = normalize_send_meta(msg.get("meta"))
+        origin = msg.get("_direct_input_origin")
+        auth = msg.get("_auth_context") or {}
+        if isinstance(origin, dict) and auth.get("token_verified") is True:
+            actor = origin.get("actor_stream_id")
+            generation = origin.get("actor_generation")
+            producer = origin.get("producer")
+            if (actor == auth.get("stream_id") == route["final_target"]
+                    and generation and generation == auth.get("session_generation")
+                    and isinstance(producer, str) and producer):
+                meta["_direct_input_origin"] = {"producer": producer, "actor_stream_id": actor,
+                                                "actor_generation": generation}
         context = meta.get("voice", {}).get("context_v1")
         if context is not None:
             log.info("subsystem=voice bug_ref=voice_everywhere_context stage=send_prepared visits=%d truncated=%s",

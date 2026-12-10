@@ -115,6 +115,20 @@ A receipt present in both places has one source and one delivery entry.
 An ordinary tell to another recipient has no lane admission or subscription
 action.
 
+Confirmed operator sends use their existing direct-message source and exact
+recipient delivery. An authenticated operator tell uses a direct-message
+subject with ID `tell:<tell-id>` and keeps the tell delivery ID. If both verbs
+claim the same source key, the first filed receipt keeps it. A collision
+appears on the later delivery. Operator and self-input filing leaves lane and
+subscription admission governed by their existing proof.
+
+Authenticated compact commands retain their trusted actor and producer in the
+send receipt. Earlier exact self-input receipts can prove the actor while
+leaving the producer unproved. The separate send replay reads the release
+owner's SHA256-named exact key manifests under
+`direct-tell-receipt-sources/send-replay/`. Rebuild reuses those keys and
+the original delivery IDs.
+
 Both verbs use the `tell` kind. A tell's leading START, GATE, BLOCKER or END
 becomes its detail. An unlabelled tell or a send has detail `none`. The
 subject stream is the physical recipient recorded in the source. Use the tell
@@ -160,9 +174,10 @@ comes from the producer's work item, goal or lane when available.
 The report census in `thread-ledger audit` compares accepted reports to filed
 report entries. Notice source coverage compares retained outbox settlements and
 typed tell receipts with filed sources and placement by recipient and path.
-The input source coverage groups confirmed tells and proved peer sends by
-recipient, path, and sender kind. The audit lists authenticated service IDs
-and named gaps for operator tells and untyped service tells. A partial place
+The input source coverage groups confirmed tells and proved sends by
+recipient, path, and sender kind. It reports authenticated self-input and
+compact producer proof separately. The audit lists authenticated service IDs
+and named gaps for pre-activation operator tells and untyped service tells. A partial place
 can retain a work item or goal and still report an unresolved lane reason.
 Held notices count their proved sources once. The audit also counts retained
 startup and heartbeat paste gaps and describes the available witnesses.

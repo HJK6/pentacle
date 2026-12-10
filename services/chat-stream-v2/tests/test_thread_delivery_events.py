@@ -292,15 +292,14 @@ def test_operator_and_untyped_service_tells_keep_delivery_coverage(tmp_path):
             assert reply["submission_confirmed"]
         await filing.tick()
         rows = await _decisions(h)
-        assert {name: value[1]["source_gap"] for name, value in rows.items()} == {
-            "tell:operator": "operator_tell_source_out_of_scope",
-            "tell:service": "untyped_service_tell_source_out_of_scope",
-        }
+        assert "source_gap" not in rows["tell:operator"][1]
+        assert rows["tell:operator"][1]["sources"] == [["direct_message", SEAT_A, "tell:operator"]]
+        assert rows["tell:service"][1]["source_gap"] == "untyped_service_tell_source_out_of_scope"
         measured = await h.store.read_feature(audit)
         by_sender = {row["sender_kind"]: row for row in measured["groups"]}
         for sender in ("operator", "service"):
             row = by_sender[sender]
-            assert row["source_filed"] == 0
+            assert row["source_filed"] == int(sender == "operator")
             assert row["delivery_filed"] == row["total"] == 1
             assert row["unit"] == "physical"
         assert by_sender["service"]["service_id"] == "service:fixture"

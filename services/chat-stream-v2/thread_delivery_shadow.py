@@ -45,11 +45,13 @@ def _tell_row(conn, identity):
 
 
 def _peer_address(conn, subject, pointer):
-    entry = peer.resolve(conn, subject[2], subject[1])
+    entry = (peer.resolve_operator_tell(conn, subject[2], subject[1])
+             if subject[0] == "direct_message" else peer.resolve(conn, subject[2], subject[1]))
     if not entry or entry.subject != subject:
         return None
     proved = entry.pointer
-    if not proved.get("sender_generation") or pointer.get("placement", {}).get("unknown") in {
+    direct = proved.get("direct_input") is True and pointer.get("direct_input") is True
+    if (not direct and not proved.get("sender_generation")) or pointer.get("placement", {}).get("unknown") in {
         "recipient_unverified", "sender_unauthenticated",
     }:
         return None
@@ -183,6 +185,8 @@ def _source_witness(conn, event, pointer, desk):
     if event.kind == "tell":
         return _tell(conn, event.subject, pointer)
     if event.kind == "direct_message":
+        if pointer.get("tell_id"):
+            return _tell(conn, event.subject, pointer)
         return _send(conn, event.subject, pointer, operator=True)
     if event.kind == "operator_message":
         return _operator_dispatch(conn, event.subject, pointer, desk)

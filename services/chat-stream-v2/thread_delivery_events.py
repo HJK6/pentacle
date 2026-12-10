@@ -265,13 +265,19 @@ def _outbox_for_tell(conn, identity):
     return conn.execute(f"SELECT * FROM {OUTBOX} WHERE tell_id=?", (identity,)).fetchone()
 
 
-def _tell_sources(conn, row, fact, target, joins):
+def _tell_sources(conn, row, fact, target, joins, *, direct_operator=None):
     typed = joins.inline(conn, row)
     if typed:
         return (typed,), None
     if peer.authenticated_peer(fact) and fact["from_stream_id"] == target:
         return (), peer.SELF_TELL_SOURCE_GAP
     if fact.get("sender_kind") == "operator":
+        if direct_operator:
+            subject = ("direct_message", target, f"tell:{row['tell_id']}")
+            owner = tags.resolve(conn, subject[0], subject[2], subject[1])
+            if owner and owner.pointer.get("tell_id") == row["tell_id"]:
+                return (subject,), None
+            return (), "direct_message_identity_collision"
         return (), "operator_tell_source_out_of_scope"
     if fact.get("sender_kind") == "service" and fact.get("sender_verified") is True:
         return (), "untyped_service_tell_source_out_of_scope"
@@ -325,13 +331,18 @@ def tell_decision(conn, row, start, joins, *, notice_key_checked=False):
         witness["tell_rowid"] = row["filing_rowid"]
     if "receipt_source" in row.keys():
         witness["receipt_source"] = row["receipt_source"]
+    payload = _object(row["reply"])
+    direct_since = (peer.direct_input_start(conn)
+                    if fact.get("sender_kind") == "operator" and outcome == "delivered" else None)
+    direct_operator = (peer.operator_tell_input(row, payload, fact, reply)
+                       if direct_since is not None and at >= direct_since else None)
     if cohort is None:
         if (outcome not in {"delivered", "pending"} or joins.inline(conn, row)
-                or not peer.direct_tell_recipient(row, _object(row["reply"]), fact, reply)):
+                or not (direct_operator or peer.direct_tell_recipient(row, payload, fact, reply))):
             return None
         cohort = "other"
         witness["recipient_birth"] = fact["proof_session_created_at"]
-    sources, gap = _tell_sources(conn, row, fact, target, joins)
+    sources, gap = _tell_sources(conn, row, fact, target, joins, direct_operator=direct_operator)
     hold = fact.get("front_desk_hold_id")
     # The held outbox row is the admission. The direct receipt proves the
     # original source and only the carrier can settle that admission.
@@ -371,7 +382,7 @@ def _send_origin(rows, terminal):
     return proof
 
 
-def send_decision(conn, row, start):
+def send_decision(conn, row, start, *, replay=False):
     if (row["reason"] or "").startswith("coalesced_replay:") or _object(row["meta_json"]).get("assistant_composite"):
         return None
     if (not _landed_send(row) and row["delivery"] not in COMMITTED_PENDING_PROOF_STATUSES
@@ -400,17 +411,26 @@ def send_decision(conn, row, start):
                            and binding.get("generation") == generation)
                      or bool(origin.get("logical_recipient")),
                      lead=bool(generation and lead.get("generation") == generation and lead.get("lane_id")))
-    if cohort is None:
-        return None
     canonical = canonical_dispatch_subject(conn, actual)
+    direct = (peer.direct_send_input(rows, actual)
+              if not canonical and (replay or peer.direct_send_started(conn, rows[0])) else None)
+    if cohort is None:
+        if not direct:
+            return None
+        cohort = "other"
     sender_kind = proof.get("sender_kind") or (
         "operator" if str(actual["actor_stream_id"] or "").startswith("operator:") and actual["actor_trusted"]
         else "unknown"
     )
+    gap = None
     if canonical:
         path, sources = "operator_dispatch", (canonical,)
     elif sender_kind == "operator":
         path, sources = "send", (("direct_message", target, request),)
+        if request.startswith("tell:"):
+            owner = tags.resolve(conn, "direct_message", request, target)
+            if owner and owner.pointer.get("tell_id"):
+                sources, gap = (), "direct_message_identity_collision"
     else:
         path, sources = "send", (("tell", target, "send:" + request),)
     hold = actual["reason"] == "front_desk_held"
@@ -424,9 +444,12 @@ def send_decision(conn, row, start):
     # reuse the same request string. Its original physical claim ID cannot.
     identity = ("dispatch:" + request if canonical else
                 origin.get("id") or "send:" + rows[0]["receipt_id"])
+    witness = {"request_id": request, "receipt_id": actual["receipt_id"],
+               "receipt_stream": target, "proof": _proof_fields(proof)}
+    if direct and direct.actor != "operator":
+        witness.update(direct_input="self_input", producer=direct.producer, recipient_birth=direct.birth)
     return Decision(identity, at, target, generation, cohort, disposition, outcome, path, sources,
-                    {"request_id": request, "receipt_id": actual["receipt_id"],
-                     "receipt_stream": target, "proof": _proof_fields(proof)}, sender_kind,
+                    witness, sender_kind, gap=gap,
                     settled_at=observed if outcome not in {"held", "pending"} else None)
 
 
@@ -732,17 +755,51 @@ def _direct_backfill_page(conn, activation, joins, position, state):
                data=json.dumps({**state, "counts": counts}, sort_keys=True))
 
 
+def _file_archived_send(conn, activation, digest, key):
+    rows = tags.receipt_rows(conn, key.request_id, key.recipient).fetchall()
+    row = next((row for row in rows if row["receipt_rowid"] == key.receipt_rowid
+                and row["receipt_id"] == key.receipt_id), None)
+    if row is None:
+        return "exact_send_receipt_unavailable"
+    direct = peer.direct_send_input(rows, row)
+    if direct is None or (direct.actor == "operator") != (key.category == "operator_send"):
+        return "send_replay_actor_unproved"
+    decision = send_decision(conn, row, activation.second, replay=True)
+    if decision is None or decision.identity != key.delivery_id or decision.outcome != "delivered":
+        return "send_replay_delivery_identity_mismatch"
+    if len(decision.sources) != 1:
+        return decision.gap or "send_replay_source_unavailable"
+    if key.category == "operator_send":
+        source = tags.resolve(conn, "direct_message", key.request_id, key.recipient)
+        if source is None or source.pointer.get("receipt_rowid") != key.receipt_rowid:
+            return "send_replay_source_identity_mismatch"
+        tags.ensure_entry(conn, source)
+    else:
+        message = peer._send_message(conn, rows, activation, replay=True)
+        if message is None or message.entry.pointer.get("receipt_rowid") != key.receipt_rowid:
+            return "send_replay_source_identity_mismatch"
+        source = replace(message.entry, pointer={**message.entry.pointer, "send_replay_sha": digest})
+        peer.file_messages(conn, (replace(message, entry=source),))
+    witness = {**decision.witness, "send_replay_sha": digest, "receipt_rowid": key.receipt_rowid}
+    _write_decision(conn, replace(decision, witness=witness))
+    return "filed"
+
+
 def _archive_backfill_page(conn, activation, joins, page):
-    digest, position, rows, complete = page
-    saved = _state(conn, tell_archive.CURSOR, digest)
+    saved = _state(conn, page.cursor, page.digest)
     state = _object(saved["reply_state"]) if saved else {}
     counts = Counter(state.get("counts", {}))
     floor = max(tags.instant(activation.time), OUTBOX_ROLLOUT_AT).timestamp()
-    for row in rows:
-        if result := _file_direct_backfill_row(conn, row, activation, joins, floor):
-            counts[result] += 1
-    _put_state(conn, tell_archive.CURSOR, digest, position=position,
-               data=json.dumps({"complete": complete, "counts": counts}, sort_keys=True))
+    if page.cursor == tell_archive.SEND_CURSOR:
+        for key in page.rows:
+            counts[_file_archived_send(conn, activation, page.digest, key)] += 1
+        state.setdefault("opened_at", tags.timestamp())
+    else:
+        for row in page.rows:
+            if result := _file_direct_backfill_row(conn, row, activation, joins, floor):
+                counts[result] += 1
+    _put_state(conn, page.cursor, page.digest, position=page.position,
+               data=json.dumps({**state, "complete": page.complete, "counts": counts}, sort_keys=True))
 
 
 def _waiting_rows(conn, table, key, source, after):
@@ -912,6 +969,10 @@ def dispatch_shadow(conn, kind, identity, stream):
         identity = identity[5:]
     elif kind != "direct_message":
         return False
+    elif identity.startswith("tell:"):
+        entry = _entry_row(conn, (kind, stream, identity))
+        if entry is not None and _object(entry["pointer_json"]).get("tell_id"):
+            return False
     return any(canonical_dispatch_subject(conn, row) for row in tags.receipt_rows(conn, identity, stream)
                if _landed_send(row))
 
@@ -926,8 +987,22 @@ def resolve(conn, identity):
         row = _notice(conn, pointer["notice_id"])
         decision = notice_decision(conn, row, start, SourceJoins())
     elif pointer.get("request_id"):
-        rows = tags.receipt_rows(conn, pointer["request_id"], pointer.get("receipt_stream"))
-        decision = next((decision for row in rows if (decision := send_decision(conn, row, start))), None)
+        stream, request = pointer.get("receipt_stream"), pointer["request_id"]
+        rows = tags.receipt_rows(conn, request, stream)
+        replay = pointer.get("send_replay_sha")
+        if replay:
+            key = tell_archive.send_key(conn, replay, (stream, request, pointer.get("receipt_id"),
+                                                       pointer.get("receipt_rowid")))
+            if key is None or key.delivery_id != identity:
+                return None
+            row = next((row for row in rows if row["receipt_rowid"] == key.receipt_rowid
+                        and row["receipt_id"] == key.receipt_id), None)
+            decision = send_decision(conn, row, start, replay=True) if row is not None else None
+            if decision:
+                decision = replace(decision, witness={**decision.witness, "send_replay_sha": replay,
+                                                       "receipt_rowid": key.receipt_rowid})
+        else:
+            decision = next((decision for row in rows if (decision := send_decision(conn, row, start))), None)
     elif pointer.get("event_id"):
         row = tags.bound_event(conn, pointer["event_id"])
         decision = (_record_only_send(conn, row, start)
@@ -1318,8 +1393,15 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
         archive_counts.update(_object(row["reply_state"]).get("counts", {}))
     if archive_counts:
         replay_report["archive_counts"] = archive_counts
+    send_replay = {row["subject_id"]: {**_object(row["reply_state"]), "position": row["position"]}
+                   for row in conn.execute("""SELECT subject_id,position,reply_state
+                       FROM v2_thread_filing_state WHERE source=?""", (tell_archive.SEND_CURSOR,))}
+    manifest_known, manifest_gaps = tell_archive.send_manifest_status(conn, send_replay)
+    if peer.direct_input_start(conn) is not None and not manifest_known:
+        manifest_gaps["manifest"] = "send_replay_manifest_unavailable"
     return {"since": tags.timestamp(start), "groups": list(groups.values()),
             "direct_peer_receipts": direct, "direct_tell_backfill": replay_report,
+            "direct_send_replay": send_replay, "direct_send_replay_gaps": manifest_gaps,
             "native_gaps": _native_gaps(conn, start), "decision_outcomes": dict(decision_outcomes),
             "unattributed_by_notice_kind": dict(unattributed),
             "pre_fix_unstamped_by_notice_kind": dict(pre_fix_unstamped),

@@ -373,6 +373,12 @@ def _delivery_audit_lines(coverage):
             lines.append(f"    placement {basis} {count}")
     for gap, count in sorted(named_gaps.items()):
         lines.append(f"  source gap {gap} {count}")
+    send_replay = Counter()
+    for replay in coverage.get("direct_send_replay", {}).values():
+        send_replay.update(replay["counts"])
+    send_replay.update(coverage.get("direct_send_replay_gaps", {}).values())
+    for reason, count in sorted(send_replay.items()):
+        lines.append(f"  send replay {reason} {count}")
     for kind, count in sorted(coverage["unattributed_by_notice_kind"].items()):
         lines.append(f"  unattributed notice kind {kind} {count}")
     for kind, count in sorted(coverage["pre_fix_unstamped_by_notice_kind"].items()):
@@ -413,7 +419,8 @@ def _rebuild_rows(conn, cutoff, after, *, questions_path=None):
             if kind in tags.QUESTION_KINDS and question_db is None:
                 question_db = sources.enter_context(tags.open_questions(questions_path))
             entry = tags.resolve(conn, kind, identity, stream, question_db=question_db)
-            if entry is not None and kind != "tell":
+            retained_placement = kind == "tell" or (entry is not None and entry.pointer.get("tell_id"))
+            if entry is not None and not retained_placement:
                 writes.append(entry.values(cutoff))
                 continue
             old = conn.execute(
@@ -514,6 +521,8 @@ class ThreadLedger:
                     self.shadow.seed_defaults(conn)
                 delivery.initialize(conn)
                 initialize_notice_cursor(conn)
+                if tags.setting(conn, tags.FILING) == "on":
+                    tags.ensure_filing_started(conn)
                 suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
             self.store.no_reply_final_suffix = suffix
             self.subscriber_timing = (tags.setting(conn, tags.FILING) == "on"
