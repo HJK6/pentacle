@@ -16,6 +16,10 @@ from machines import resolve_ssh_control_path
 PROBE_TIMEOUT_S = 15
 
 
+def ssh_probe_path():
+    return resolve_ssh_control_path(f'probe-{uuid.uuid4().hex}', required=True)
+
+
 def command(args):
     result = subprocess.run(args, capture_output=True, text=True, timeout=PROBE_TIMEOUT_S)
     if result.returncode:
@@ -38,7 +42,7 @@ def main():
         operation = 'ssh executable'
         command(['ssh', '-V'])
         operation = 'ssh control socket'
-        target = resolve_ssh_control_path(f'probe-{uuid.uuid4().hex}', required=True)
+        target = ssh_probe_path()
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(str(target))

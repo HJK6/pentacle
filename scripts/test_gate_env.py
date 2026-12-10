@@ -8,6 +8,7 @@ injected runners); no real permission is weakened.
 from __future__ import annotations
 
 import importlib.util
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -1754,6 +1755,115 @@ class MigratedTargets(Tmp):
             self.assertEqual(result["cwd"],HERE.parent / folder)
             self.assertNotIn("--strict-capabilities",cmd)
             with self.assertRaises(ge.SetupFailure):ge.validate_selection(target,[],HERE.parent)
+
+
+class QueuedAdmission(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(sys.path.__setitem__, slice(None), sys.path[:])
+        sys.path.insert(0, str(HERE))
+
+    def quarantine(self, expiry="2026-12-10", owner="fixture:v2-owner"):
+        row = {"id": "daemon::tests/test_fixture.py::test_case", "owner": owner,
+               "reason": "fixture", "expires": expiry}
+        folder = self.tmp / "scripts"
+        folder.mkdir(exist_ok=True)
+        data = json.dumps({"version": 2, "nonblocking_tests": [row]})
+        (folder / "quarantine-v2.json").write_text(data)
+        return data
+
+    def test_utc_expiry_in_both_snapshots_and_a_candidate_repair(self):
+        import gate_prelease as prelease
+
+        main_data = self.quarantine()
+        before = datetime(2026, 12, 9, 23, 55, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 10, tzinfo=timezone.utc)
+        with mock.patch.object(prelease.subprocess, "run", return_value=done(out=main_data)):
+            eligible = prelease.quarantine_checks(self.tmp, "main", 900, now=before)
+            self.assertEqual(eligible["errors"], {})
+            self.assertEqual(eligible["planned_finish_utc"], "2026-12-10T00:10:00+00:00")
+            [warning] = eligible["warnings"]
+            self.assertEqual(warning["sources"], ["candidate", "main"])
+            self.assertEqual(warning["expires_utc"], "2026-12-10T00:00:00+00:00")
+            expired = prelease.quarantine_checks(self.tmp, "main", 900, now=after)
+            self.assertEqual(set(expired["errors"]), {"candidate", "main"})
+            self.assertEqual(expired["warnings"], [])
+            self.quarantine("2026-12-16")
+            repair = prelease.quarantine_checks(self.tmp, "main", 900, now=after)
+            self.assertEqual(set(repair["errors"]), {"main"})
+
+    def test_warning_targets_stream_and_routes_prose_to_assistant(self):
+        import gate_prelease as prelease
+
+        row = {"id": "daemon::tests/test_fixture.py::test_case", "expires_utc": "2026-12-10T00:00:00+00:00", "sources": ["main"]}
+        warnings = [dict(row, owner=owner) for owner in ("fixture:v2-owner", "front desk")]
+        response = done(out=json.dumps({"type": "tell.ok", "delivery_status": "delivered", "tell_id": "fixture"}))
+        with mock.patch.dict(os.environ, {"PENTACLE_ASSISTANT_PRIMARY_NAME": "fixture-assistant"}), \
+                mock.patch.object(prelease.subprocess, "run", return_value=response) as tell:
+            deliveries = prelease.notify_owners(warnings)
+        self.assertEqual([entry["recipient"] for entry in deliveries], ["fixture:v2-owner", "fixture-assistant"])
+        self.assertEqual([entry["status"] for entry in deliveries], ["delivered", "delivered"])
+        self.assertIn("front desk", tell.call_args.args[0][-1])
+
+    def test_merge_admission_books_without_runner_preflight_and_keeps_receipts(self):
+        import gate_prelease as prelease
+
+        sys.path.insert(0, str(HERE.parent / "services/chat-stream-v2/tools"))
+        import gate_base
+
+        self.quarantine("2999-01-01")
+        checkout = self.tmp / "source"
+        checkout.mkdir()
+        shutil.move(self.tmp / "scripts", checkout / "scripts")
+        evidence = self.tmp / "ev"
+        sha = "a" * 40
+        tool = {"path": sys.executable, "realpath": sys.executable, "version": "3.13.15", "sha256": "fixture"}
+
+        def ssh_check(_python, _service_dir, _env, log_dir):
+            log = log_dir / "ssh-path.log"
+            log.write_text("82\n")
+            return {"check": "ssh-path", "passed": True, "log": str(log), "bytes": 82}
+
+        argv = ["queue", "--profile", "pentacle", "--target", "v2-merge-capacity", "--checkout", str(checkout),
+                "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(evidence),
+                "--spec", "fixture", "--expect-seconds", "90"]
+        with mock.patch.multiple(ge, REPO_ROOT=checkout, source_identity=lambda *_: {"sha": sha, "dirty": False},
+                                 resolve_toolchain=lambda *a: ({"python": tool}, []), pick_locale=lambda *a: ("C", None),
+                                 prepared_key=lambda *a: "fixture", ensure_python_env=lambda *a: (self.tmp / "venv", {}, []),
+                                 check_dependencies=lambda *a: [], check_scratch=lambda *a: []), \
+                mock.patch.object(gate_base, "fetch_pin", return_value={"target_tip": sha}), \
+                mock.patch.multiple(prelease, check_ssh_path=ssh_check, check_selectors=lambda *a: [],
+                                    quarantine_checks=lambda *a: {"errors": {}, "warnings": []}), \
+                mock.patch.object(ge, "run_preflight_script", return_value=[]) as runner_preflight, \
+                mock.patch.object(ge.os, "chdir"), mock.patch.object(ge.os, "execvp") as book:
+            self.assertEqual(ge.main(argv), 0)
+        book.assert_called_once()
+        runner_preflight.assert_not_called()
+        [terminal] = (evidence / "attempts").glob("*/*terminal.json")
+        refs = json.loads(terminal.read_text())["evidence"]
+        self.assertEqual({Path(ref["path"]).name for ref in refs}, {"ssh-path.log", "base-pin.json"})
+
+    def test_queued_child_rechecks_source_and_date_before_preflight(self):
+        self.quarantine("2000-01-01")
+        sha = "a" * 40
+        checkout = self.tmp / "source"
+        checkout.mkdir()
+        shutil.move(self.tmp / "scripts", checkout / "scripts")
+        workspace = self.tmp / "ws"
+        home, _, _ = ge.scratch_paths(workspace, self.tmp / "t", "f" * 32)
+        argv = ["run", "--profile", "pentacle", "--target", "v2-unit", "--checkout", str(checkout),
+                "--workspace", str(workspace),
+                "--evidence-dir", str(self.tmp / "ev"), "--queued-commit", sha,
+                "--queued-home-bytes", str(len(os.fsencode(home)))]
+        for found, reason in (("b" * 40, "prelease_source"), (sha, "quarantine_invalid")):
+            with self.subTest(reason=reason), mock.patch.object(ge, "REPO_ROOT", checkout), \
+                    mock.patch.object(ge, "source_identity", return_value={"sha": found, "dirty": False}), \
+                    mock.patch.object(ge, "resolve_toolchain") as toolchain:
+                self.assertEqual(ge.main(argv), 3)
+                toolchain.assert_not_called()
+        failures = [json.loads(p.read_text())["first_failure"]["code"] for p in
+                    (self.tmp / "ev" / "attempts").glob("*/0002-terminal.json")]
+        self.assertCountEqual(failures, ["prelease_source", "quarantine_invalid"])
 
 
 if __name__ == "__main__":

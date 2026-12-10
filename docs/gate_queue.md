@@ -1,22 +1,36 @@
 # Shared gate runner queue
 
 A verified seat on the daemon host can queue a full gate through the daemon's
-loopback WebSocket. Start the launcher as the `agent-orch` command; the daemon
-refuses `python -m agent_orch`. Start it from the candidate checkout with the same
-shell, environment and evidence arguments the gate normally uses. For a daemon
-merge gate or a unit gate with `--changed-tests`, create a fresh pin outside the
-checkout before you submit the request.
+loopback WebSocket. For Pentacle daemon unit or merge gates and CLI pytest gates,
+start from the clean candidate checkout with `gate_env.py queue`. Keep the
+workspace and evidence outside the checkout.
 
 ```sh
-python3 services/chat-stream-v2/tools/gate_base.py "$BASE_PIN" &&
-agent-orch gate run --spec "$SPEC_ID" --commit "$COMMIT_SHA" \
-  --expect-seconds 900 -- python3 services/chat-stream-v2/tools/run_gate.py merge \
-  --base-pin "$BASE_PIN"
+python3 scripts/gate_env.py queue --profile pentacle --target v2-merge \
+  --workspace "$WORKSPACE" --evidence-dir "$EVIDENCE" \
+  --spec "$SPEC_ID" --series "$SERIES" --purpose acceptance --expect-seconds 900
 ```
 
-Pass the same `--base-pin "$BASE_PIN"` when using `scripts/gate_env.py run` to
-launch the gate. Keep the checkout on the pinned commit while it waits. The pin
-records the fetched `HJK6/pentacle` main tip and its merge base with the candidate.
+Use `--target v2-unit` for daemon unit or `--target cli-pytest --select tests`
+for a full CLI gate. The launcher checks the generated SSH control path in
+filesystem bytes, the dispatch inventory, the feature rules and synthetic
+fixture pins, and the quarantine list before asking for a lease. If the control
+path exceeds the socket limit, choose a shorter workspace. First use can
+prepare the Python environment before the timed checks. The admission receipt
+and focused logs are in the evidence directory.
+
+The launcher warns on valid quarantine rows expiring within 24 hours, including
+those expiring before admission time plus `--expect-seconds`. It checks both the
+candidate and the authoritative main tip in the pin. It sends a warning to a
+named stream owner or to the front desk for a prose owner label, and records the
+delivery outcome. Another launch in the warning interval can repeat the notice.
+An invalid or expired candidate row refuses admission. Main's expiry remains
+visible while a repaired candidate can proceed. The wrapper checks the current
+UTC date again before booking and after the wait. Keep the checkout on the
+pinned commit while it waits. At execution the wrapper verifies the same clean HEAD.
+
+Before admission, the launcher fetches `HJK6/pentacle` main once and writes its
+tip and merge base with the candidate to a pin in the evidence directory.
 At runner entry the gate verifies both locally, even if canonical main advanced
 while the request waited. Coverage, the daemon contract and changed-test
 selection use that merge base. The gate receipt stores the pin under `base_pin`.
@@ -24,11 +38,18 @@ An absent or mismatched queued pin fails as `gate_base_mismatch`. The refusal
 includes the provenance fields, using null for any target or base that could
 not be resolved. Outside the queue, a base-dependent gate always fetches and
 verifies main, even when given a pin file. Base checks require a full Git
-history. A failed fetch or unresolved base in standalone execution fails as
-`gate_base_unavailable`. If preparation fails before booking, the pin output
-records that failure and the available provenance.
+history. A failed fetch or unresolved base fails as `gate_base_unavailable`.
+The wrapper's admission receipt includes the available provenance.
 
-The command starts with `PENTACLE_GATE_WINDOW` set to the lease's hold ID.
+For generic commands, call `agent-orch gate run --spec ... --commit ...
+--expect-seconds ... -- COMMAND`. Direct use skips the Pentacle prelease checks.
+The daemon recognizes the `agent-orch` executable and refuses `python -m agent_orch`.
+For a direct daemon merge or changed-test gate under a queue lease, create
+the pin with `python3 services/chat-stream-v2/tools/gate_base.py "$BASE_PIN"`
+before booking and pass `--base-pin "$BASE_PIN"` to the queued runner. If the pin
+command fails, its output file records the available provenance.
+
+The queued command starts with `PENTACLE_GATE_WINDOW` set to the lease's hold ID.
 `run_gate.py` records that ID in its evidence. The `gate_env.py` wrapper carries
 the lease ID into the daemon gate's isolated environment.
 
@@ -61,6 +82,7 @@ unconfirmed, the launcher warns and keeps the completed command’s exit code.
 | Launcher exit | Meaning |
 | --- | --- |
 | 2 | CLI usage error |
+| 3 | Pentacle wrapper setup or prelease refusal |
 | 69 | Booking refused, queue unsupported or store retries exhausted before the command started |
 | 70 | Stopping the command was denied: its exit was not confirmed within the grace, or the rest of its process group still refused after it exited; the command may still run |
 | 124 | Command reached the runtime bound |

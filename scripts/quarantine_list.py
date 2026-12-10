@@ -13,13 +13,15 @@ class ExpiredQuarantine(ValueError):
         super().__init__("expired quarantine: " + ", ".join(expired))
 
 
-def load_quarantine(root):
-    return validate_quarantine(json.loads((Path(root) / QUARANTINE_PATH).read_text()))
+def load_quarantine(root, *, today=None):
+    return validate_quarantine(json.loads((Path(root) / QUARANTINE_PATH).read_text()), today=today)
 
 
-def validate_quarantine(data):
+def validate_quarantine(data, *, today=None):
     if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 2 or not isinstance(data.get('nonblocking_tests'), list):
         raise ValueError('invalid quarantine list')
+    if today is None:
+        today = datetime.now(timezone.utc).date()
     seen = set()
     expired = []
     for row in data['nonblocking_tests']:
@@ -43,7 +45,7 @@ def validate_quarantine(data):
                 raise ValueError()
         except ValueError as exc:
             raise ValueError(f'invalid expiry for {identity}: {row["expires"]}') from exc
-        if expiry <= datetime.now(timezone.utc).date():
+        if expiry <= today:
             expired.append(f'{identity} ({expiry})')
         seen.add(identity)
     if expired:
