@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import closing
 import importlib.util
 import json
 from pathlib import Path
@@ -88,7 +89,7 @@ def load_installer(controller):
 
 class Runtime:
     def account_snapshot(self, policy, database, *, scope=None):
-        with sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
             ledger = AccountStore(conn, policy, initialize=False)

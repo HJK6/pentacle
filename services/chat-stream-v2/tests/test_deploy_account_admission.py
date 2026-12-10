@@ -1,7 +1,13 @@
 """Deploy admission uses durable recovery meaning, not historical row states."""
+from contextlib import closing
 import json
+import os
+from pathlib import Path
+import plistlib
 import sqlite3
+import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +22,7 @@ from provider_cli_pin import digest
 from provider_cli_maintenance import PREFIX, scope
 from store import SPAWN_ADMISSION_HOLD_DDL
 from test_account_rotation import binding
+from test_plain_release import preimage_rig, rig  # noqa: F401
 
 
 @pytest.fixture
@@ -125,3 +132,59 @@ def test_snapshot_only_accepts_an_owned_rollback_hold_outside_scope(history, pha
             runtime.account_snapshot(ledger.policy, database, scope=scope)
     else:
         assert runtime.account_snapshot(ledger.policy, database, scope=scope)["pin"] == release_pair()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS lsof readback")
+def test_helper_releases_its_ledger_handle_before_stopped_clone(rig, history, tmp_path, monkeypatch):
+    from deploy import helper_release as helper
+
+    _, ledger, _, _, _ = history
+    env, rt, fixture, shas, _, calls = preimage_rig(rig, tmp_path)
+    plist = plistlib.loads(Path(calls["bootstrap"][2]).read_bytes())
+    database = Path(plist["ProgramArguments"][-1])
+    database.parent.mkdir()
+    with closing(sqlite3.connect(database)) as target:
+        ledger.conn.backup(target)
+    env["FIXTURE_HELPER_PARENT"] = str(os.getpid())
+    for name in ("HOME", "PATH"):
+        monkeypatch.setenv(name, env[name])
+    for name, value in env.items():
+        if name.startswith(("FIXTURE_", "PENTACLE_RELEASE_")):
+            monkeypatch.setenv(name, value)
+
+    policy = tmp_path / "fixture-policy.json"
+    policy.write_text(json.dumps({"enabled": True, "managed_hosts": ["host-a"], "executors": {
+        "host-a": {"script": str(rt / helper.cr.HELPER), "python": sys.executable},
+    }}))
+    machines = tmp_path / "fixture-machines.json"
+    machines.write_text(json.dumps({"machines": [{"name": "host-a"}]}))
+    installer = helper.cr.load_installer(helper.SERVICE.parents[1])
+    monkeypatch.setattr(helper, "environment", lambda label: (policy, machines, database))
+    monkeypatch.setattr(helper, "run", lambda *args: SimpleNamespace(stdout=shas["target"]))
+    monkeypatch.setattr(helper.cr, "code_identity_at", lambda *args: "a" * 64)
+    monkeypatch.setattr(helper.cr, "load_installer", lambda *args: installer)
+    monkeypatch.setattr(installer, "_archive", lambda *args, **kwargs: {"archive_sha256": "b" * 64})
+    monkeypatch.setattr(installer, "_remote", lambda *args, **kwargs: "")
+    monkeypatch.setattr(installer, "stage_helper_source", lambda *args: str(tmp_path / "fixture-stage"))
+    monkeypatch.setattr(Runtime, "_helper_proof", lambda *args: {
+        "closure": {"identity": "a" * 64, "python": sys.executable}, "artifacts": [],
+    })
+
+    # Retain a reference so CPython refcounting cannot conceal a missing close.
+    connections = []
+
+    def connect(*args, **kwargs):
+        connection = sqlite3.connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(helper.cr, "sqlite3", SimpleNamespace(connect=connect, Row=sqlite3.Row))
+    args = SimpleNamespace(work=tmp_path / "helper-work", target=shas["target"], label="demo.daemon",
+                           runtime=rt, hosts=None, command="release", dry_run=False)
+    try:
+        assert helper.release(args) == 0
+        assert len(connections) == 1
+        assert json.loads(fixture.read_text())["helper_db_readback"] == [os.getpid(), 1, "", ""]
+    finally:
+        for connection in connections:
+            connection.close()

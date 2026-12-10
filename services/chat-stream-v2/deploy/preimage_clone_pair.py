@@ -13,9 +13,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from time import monotonic, sleep
 
 STORES = ("sessions.db", "sessions_archive.db")
 LIBC = ctypes.CDLL("libc.dylib", use_errno=True)
+WAIT_SECONDS = 30
+POLL_SECONDS = 2
 
 
 def fail(message):
@@ -32,28 +35,76 @@ def header(path):
             "journal": {(1, 1): "rollback", (2, 2): "wal"}.get((head[18], head[19]), "other")}
 
 
-def main():
-    if len(sys.argv) != 3:
-        fail("usage: preimage_clone_pair.py <dest-folder> <daemon --db path>")
-    db = Path(sys.argv[2])
-    if not db.is_absolute() or db.name != STORES[0]:
-        fail(f"--db must be an absolute path to {STORES[0]}")
-    live = db.parent.resolve()
-    dest = Path(sys.argv[1]).absolute()
-    dest = dest.parent.resolve() / dest.name
-    if dest == live or live in dest.parents:
-        fail("destination is inside the live directory")
+def store_files(live):
     sources = []
     for store in STORES:
-        if not (live / store).exists():
+        if not (live / store).is_file():
             fail(f"{store} missing")
         if (live / f"{store}-journal").exists():
             fail(f"{store}-journal present")
         sources += [live / n for n in (store, f"{store}-wal", f"{store}-shm") if (live / n).exists()]
-    proc = subprocess.run(["/usr/sbin/lsof", "-t", "--", *map(str, sources)],
-                          capture_output=True, text=True, timeout=30)
-    if not (proc.returncode == 1 and not proc.stdout.strip() and not proc.stderr.strip()):
-        fail(f"not quiescent (rc={proc.returncode}, pids={proc.stdout.split()}, err={proc.stderr.strip()[:120]!r})")
+    return sources
+
+
+def inspect_holders(sources, timeout):
+    # macOS lsof can return 1 with matches when another input file has no holder.
+    proc = subprocess.run(["/usr/sbin/lsof", "-Fpc", "--", *map(str, sources)],
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode not in (0, 1) or proc.stderr.strip():
+        fail(f"unable to check stopped stores (lsof exit {proc.returncode})")
+    if proc.returncode == 1 and not proc.stdout.strip():
+        return {}
+    holders = {}
+    pid = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("p") and line[1:].isascii() and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("c") and pid is not None and line[1:]:
+            holders[pid] = line[1:]
+            pid = None
+        elif not line.startswith("f"):
+            fail("invalid lsof holder readback")
+    if not holders or pid is not None:
+        fail("incomplete lsof holder readback")
+    return holders
+
+
+def wait_for_stores(live):
+    deadline = monotonic() + WAIT_SECONDS
+    holders = {}
+    while (remaining := deadline - monotonic()) > 0:
+        try:
+            holders = inspect_holders(store_files(live), remaining)
+            if not holders and (remaining := deadline - monotonic()) > 0:
+                # Inspect again at the clone boundary, including newly created sidecars.
+                sources = store_files(live)
+                holders = inspect_holders(sources, remaining)
+                if not holders:
+                    return sources
+        except subprocess.TimeoutExpired:
+            break
+        sleep(min(POLL_SECONDS, max(0, deadline - monotonic())))
+    if holders:
+        names = ", ".join(f"{pid} ({name!r})" for pid, name in sorted(holders.items()))
+        fail(f"stores still held after {WAIT_SECONDS}s: {names}")
+    fail(f"could not prove stopped stores quiescent within {WAIT_SECONDS}s")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 2:
+        fail("usage: preimage_clone_pair.py <dest-folder> <daemon --db path>")
+    dest, db = map(Path, argv)
+    if not db.is_absolute() or db.name != STORES[0]:
+        fail(f"--db must be an absolute path to {STORES[0]}")
+    live = db.parent.resolve()
+    dest = dest.absolute()
+    dest = dest.parent.resolve() / dest.name
+    if dest == live or live in dest.parents:
+        fail("destination is inside the live directory")
+    if dest.exists() or dest.is_symlink():
+        fail("destination already exists")
+    sources = wait_for_stores(live)
     dest.mkdir(parents=True, exist_ok=False)
     try:
         clone(live, dest, sources)
@@ -80,4 +131,5 @@ def clone(live, dest, sources):
     print(text)
 
 
-main()
+if __name__ == "__main__":
+    main()
