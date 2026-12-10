@@ -41,7 +41,9 @@ const IDENTIFIERS = ['createComposerViewer', 'createForgeViewer', 'createForeclo
   'dashboard:business-stats', 'dashboard:pentacle-mobile-testing-stats', 'dashboard:set-batch-gate',
   'dashboard:0dte-stats', 'dashboard:0dte-list-traders', 'ui-review:list-artifacts', 'getBusinessPipelineStats',
   'getPentacleMobileTestingStats', 'setBatchGate', 'get0dteStats', 'list0dteTraders', 'listUiReviewArtifacts',
-  'getPipelineStats', 'TriforceDashboards', 'PublicDashboardLibrary', 'pi-control'];
+  'getPipelineStats', 'TriforceDashboards', 'PublicDashboardLibrary',
+  // Retired classic board ids.
+  '0dte', 'zdte', 'foreclosure', 'pentacle-mobile-testing', 'pi-control', 'scraper-bot', 'ui-review'];
 // This guard, and the access tests that prove the former routes are refused.
 const NAMES_REMOVED = new Set(['test/next_dashboard_packaging.test.js', 'test/private_dashboard_modules.test.js',
   'test/e2e/lib/next_dashboards_design_only_scenario.cjs']);
@@ -60,10 +62,14 @@ test('no personal dashboard file is in public source', () => {
 
 const escape = word => word.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const pattern = new RegExp(IDENTIFIERS.map(word => `(?<![\\w-])${escape(word)}(?![\\w-])`).join('|'));
-const findIdentifier = text => pattern.exec(text);
+// Generic text that shares a word with a retired id: the public scraper-bot
+// project, the cosmic visual baseline directory and a sample spawn brief.
+const GENERIC_MENTIONS = ['[scraper-bot](https://github.com/HJK6/scraper-bot-public)', '.ui-review/',
+  'flaky FL foreclosure scraper'];
+const findIdentifier = text => pattern.exec(GENERIC_MENTIONS.reduce((rest, mention) => rest.split(mention).join(''), text));
 
-// Retired classic board ids that no generic code uses ("business", "specs", "demo",
-// "notifications" and "chat-stream" are ordinary words here).
+// The unambiguous retired classic board ids ("business", "specs", "demo",
+// "notifications" and "chat-stream" are ordinary words in generic code).
 const CLASSIC_IDS = ['0dte', 'zdte', 'foreclosure', 'pentacle-mobile-testing', 'pi-control', 'scraper-bot', 'ui-review'];
 
 test('the identifier guard catches every retired classic board id', () => {

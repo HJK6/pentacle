@@ -19,6 +19,7 @@ const METHOD = /^[A-Z]+$/;
 const DEFAULT_METHODS = ['GET', 'HEAD'];
 const IDLE_MS = 30_000;
 const CACHE_POLICY = 'private, no-store';
+const PINNED = Symbol('pentacle.privateApiCachePinned');
 // Encoded dot, slash, backslash or NUL at any encoding depth (`%2e`, `%252e`, …).
 const ENCODED_TRAVERSAL = /%(?:25)*(?:2e|2f|5c|00)/i;
 
@@ -77,13 +78,14 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
     res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', ...headers }).end(text);
   };
 
-  // A module cannot loosen the cache policy: every header path keeps
-  // `cache-control: private, no-store`.
+  // A module cannot loosen the cache policy. Every response, implicit headers
+  // included, passes through writeHead, so the policy is applied there after any
+  // setHeader, removeHeader or header argument the module used.
   function pinCachePolicy(res) {
+    if (res[PINNED]) return;
+    res[PINNED] = true;
     const isCache = name => String(name).toLowerCase() === 'cache-control';
-    const setHeader = res.setHeader;
-    res.setHeader = function (name, value) { return setHeader.call(this, name, isCache(name) ? CACHE_POLICY : value); };
-    const writeHead = res.writeHead;
+    const { setHeader, writeHead } = res;
     res.writeHead = function (status, ...rest) {
       const at = rest.findIndex(item => item && typeof item === 'object');
       if (at >= 0) {
@@ -92,24 +94,26 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
           ? headers.reduce((out, value, index) => (index % 2 || isCache(value) ? out : out.concat([value, headers[index + 1]])), [])
           : Object.fromEntries(Object.entries(headers).filter(([name]) => !isCache(name)));
       }
+      if (!this.headersSent) setHeader.call(this, 'cache-control', CACHE_POLICY);
       return writeHead.call(this, status, ...rest);
     };
-    res.setHeader('cache-control', CACHE_POLICY);
   }
 
-  // Bounds a module's response: destroyed after `idleMs` with no bytes
-  // written. Headers and empty chunks do not count as progress.
-  function watchIdle(res) {
+  // Bounds a module's response: destroyed after `idleMs` with no body bytes
+  // written. Headers, empty chunks and writes to a bodyless response (HEAD,
+  // 204, 304), which Node discards, do not count as progress.
+  function watchIdle(req, res) {
     let timer = null;
     const arm = () => {
       clearTimeout(timer);
       timer = setTimeout(() => res.destroy(), idleMs);
       timer.unref?.();
     };
+    const bodyless = () => req.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;
     const bytes = chunk => chunk != null && typeof chunk !== 'function' && (typeof chunk === 'string' ? chunk.length : chunk.byteLength) > 0;
     for (const name of ['write', 'end']) {
       const original = res[name];
-      if (typeof original === 'function') res[name] = function (chunk, ...args) { if (bytes(chunk)) arm(); return original.call(this, chunk, ...args); };
+      if (typeof original === 'function') res[name] = function (chunk, ...args) { if (bytes(chunk) && !bodyless()) arm(); return original.call(this, chunk, ...args); };
     }
     const stop = () => clearTimeout(timer);
     res.on?.('finish', stop);
@@ -129,7 +133,7 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
     if (!module.methods.has(req.method)) return reply(res, 405, 'method not allowed', { allow: [...module.methods].join(', ') });
     if (req.method !== 'GET' && req.method !== 'HEAD' && !originAllowed(req)) return reply(res, 403, 'origin_refused');
     if (!module.handle) return reply(res, 503, 'unavailable');
-    const settle = watchIdle(res);
+    const settle = watchIdle(req, res);
     try {
       await module.handle(req, res, subpath);
     } catch (error) {
@@ -141,7 +145,8 @@ function createPrivateModules({ entries = [], enabled = false, isOperator, origi
     }
   }
 
-  return { matches: rawPath => rawPath.startsWith(ROUTE_PREFIX), handle };
+  // `pin` applies the namespace cache policy before the identity gate answers.
+  return { matches: rawPath => rawPath.startsWith(ROUTE_PREFIX), pin: pinCachePolicy, handle };
 }
 
 module.exports = { createPrivateModules, ROUTE_PREFIX };

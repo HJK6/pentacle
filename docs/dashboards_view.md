@@ -64,12 +64,13 @@ logged. The list never reaches `/api/config` or the page config.
 - A viewer that is not the verified operator gets 403. A method outside
   `methods` gets 405. Any method other than GET or HEAD also needs the proxy's
   Origin, the same check as the `/cc` upgrade; otherwise 403.
-- Every response carries `cache-control: private, no-store`; a module cannot
-  replace it. A module that fails
+- Every response under `/dashboards/private-api/`, including the identity
+  gate's 401, carries `cache-control: private, no-store`. The host applies it
+  when headers are written, so a module cannot replace or remove it. A module that fails
   to load answers 503 for its id only and the host still starts. A throw or
   rejection answers 503 before headers and otherwise destroys the response. A
-  response with no bytes written for 30 seconds is destroyed; headers and empty
-  writes are not progress.
+  response with no body bytes written for 30 seconds is destroyed. Headers, empty
+  writes and writes to a bodyless response (HEAD, 204, 304) are not progress.
 
 Requests without a verified identity get 401 at the identity gate, before any
 dashboard route. On an identity host, `/dashboards/private/<v>/` files also

@@ -542,6 +542,8 @@ async function main(argv = process.argv.slice(2)) {
     // Keep a malformed Design path from normalizing into another route. Also
     // reserve normalized aliases so they cannot reach the static file lookup.
     const rawPath = req.url.split(/[?#]/, 1)[0].replace(/^https?:\/\/[^/\\]*/i, '');
+    // The private-api namespace keeps its cache policy on every answer, denials included.
+    if (privateModules.matches(rawPath)) privateModules.pin(res);
     if (!auth && !loopbackRequestAllowed(req)) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('origin_refused');
       return;

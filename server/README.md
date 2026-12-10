@@ -475,9 +475,11 @@ verification.
 
 ### Operator binding and private dashboards
 
-Private catalog dashboards and their server modules need `--auth tailscale`
+Private server modules (`/dashboards/private-api/`) need `--auth tailscale`
 with exactly one parsed `--allow-login` entry and a matching, case-sensitive
-`--operator-login <login>`. Repeating the same allow-list entry is still two
+`--operator-login <login>`. On such an identity host the private catalog files
+(`/dashboards/private/`) also answer only the operator; token and loopback hosts
+are single-user and serve those files to their one authenticated user. Repeating the same allow-list entry is still two
 entries. These values stay server-side. The proxy must overwrite supplied
 identity and forwarded headers and exclusively control access to the loopback
 identity listener. Neither a token cookie nor anonymous loopback reaches a

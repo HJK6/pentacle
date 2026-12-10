@@ -13,8 +13,9 @@ Design and later dashboards use the layout module's `dash` card. The dashboard s
 The workspace addresses are `/next/design`, `/next/design/<project>/<design>` and `/next/design/<project>/<design>/<screen>`. The app's Design-only page uses the same forms under `/next/embed/design`. This page requires the web host's Tailscale identity mode, uses cosmic and phone controls at every width, and loads the catalog and media from that host. Both entries use the shared viewer and replace the current address as the reader navigates. The shared path builder comes from `HJK6/pentacle-chat-core` release `b486edfbcb7c03a8e847dd5097d9a5e7100af69b`. Prepared screens keep their opaque frame sandbox.
 
 The **Dashboards** menu lists Design, followed by this host's visible catalog
-hosted-view and web-adapter entries in catalog order; with no catalog it lists
-Design alone. The active choice is marked and selecting it closes the
+hosted-view entries and the web-adapter entries that need only the asset
+actions, in catalog order; with no catalog it lists Design alone. A board that
+needs other host actions stays on `/legacy/`. The active choice is marked and selecting it closes the
 dashboard. Catalog entries open in the same dash card as Design. See
 [Packaging and access](dashboards_view.md#packaging-and-access).
 
