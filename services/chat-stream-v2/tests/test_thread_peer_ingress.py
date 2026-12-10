@@ -380,10 +380,17 @@ def test_proved_tell_to_bound_lead_is_filed(tmp_path):
 
         await filing.tick()
         entries = (await ledger.request("timeline", {"lane": LANE, "kind": "tell"}, OPERATOR))["entries"]
-        assert [entry["subject_id"] for entry in entries] == ["tell:lead-blocker"]
-        [entry] = entries
-        assert entry["detail"] == "blocker"
-        assert entry["pointer"]["placement"]["lane"] == LANE
+        by_id = {entry["subject_id"]: entry for entry in entries}
+        assert set(by_id) == {"tell:unbound-target", "tell:lead-blocker"}
+        assert all(entry["detail"] == "blocker" for entry in entries)
+        proved, unbound = by_id["tell:lead-blocker"]["pointer"], by_id["tell:unbound-target"]["pointer"]
+        assert proved["placement"]["lane"] == proved["recipient_lane_id"] == LANE
+        assert unbound["placement"]["lane"] == LANE
+        assert "recipient_lane_id" not in unbound and "admission_id" not in unbound
+        from thread_delivery_shadow import _peer_address
+
+        assert await h.store.read_feature(lambda conn: _peer_address(
+            conn, ("tell", SEAT_B, "tell:unbound-target"), unbound)) == (SEAT_B, h.gen[SEAT_B])
 
     _run(tmp_path, body, front_desk=True)
 

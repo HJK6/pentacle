@@ -339,7 +339,21 @@ def _delivery_audit_lines(coverage):
         return f"{value}/{total} ({value / total:.1%})" if total else "0/0"
 
     lines = ["delivery coverage" + (f" since {coverage['since']}" if coverage.get("since") else "")]
-    named_gaps = Counter({"operator_tell_source_out_of_scope": 0, "untyped_service_tell_source_out_of_scope": 0})
+    named_gaps = Counter({"operator_tell_source_out_of_scope": 0, "untyped_service_tell_source_out_of_scope": 0,
+                          peer.SELF_TELL_SOURCE_GAP: 0})
+    if direct := coverage.get("direct_peer_receipts"):
+        lines.append(f"  direct peer receipts examined {direct['examined']}, confirmed {direct['confirmed']}, "
+                     f"both filed {direct['both_filed']}, missing {direct['missing']}, "
+                     f"anchored {direct['anchored']}, receipt only {direct['receipt_only']}")
+        for field in ("reasons", "excluded"):
+            lines.extend(f"    direct receipt {field} {reason} {count}"
+                         for reason, count in sorted(direct[field].items()))
+    if replay := coverage.get("direct_tell_backfill"):
+        counts = replay.get("counts", {})
+        lines.append(f"  direct tell backfill through row {replay['position']}/{replay['ceiling']}, "
+                     f"filed {counts.get('filed', 0)}, pending {counts.get('pending', 0)}")
+        lines.extend(f"  archived direct tell backfill {kind} {count}"
+                     for kind, count in sorted(replay.get("archive_counts", {}).items()))
     for group in coverage["groups"]:
         total = group["total"]
         sender = group.get("sender_kind")
