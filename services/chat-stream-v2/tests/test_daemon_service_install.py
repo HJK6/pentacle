@@ -1,6 +1,7 @@
 """Login-service units for the daemon: one rendered command, no accidental activation."""
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -339,16 +340,28 @@ def _free_port() -> int:
 
 @pytest.mark.parametrize("unit_format", ["launchd", "systemd"])
 def test_installed_unit_command_starts_the_daemon_and_the_documented_health_check_passes(
-    tmp_path: Path, home: Path, isolated_tmux_env, monkeypatch, capsys, unit_format,
+    tmp_path: Path, isolated_tmux_env, monkeypatch, capsys, unit_format,
 ) -> None:
     """Install (without enabling), then run exactly what the installed unit would
     run: its command with its environment."""
     monkeypatch.setattr(installer, "_systemd", lambda: unit_format == "systemd")
+    for attempt in range(1, 4):
+        attempt_dir = tmp_path / f"attempt-{attempt}"
+        home = attempt_dir / "home"
+        home.mkdir(parents=True)
+        if _installed_unit_responds(attempt_dir, home, isolated_tmux_env, capsys, unit_format):
+            return
+    startup = (attempt_dir / "daemon.log").read_text()
+    pytest.fail(f"Three isolated daemon starts hit a loopback port collision:\n{startup[-2000:]}")
+
+
+def _installed_unit_responds(attempt_dir, home, isolated_tmux_env, capsys, unit_format) -> bool:
+    """Return false when the selected loopback port is occupied at daemon startup."""
     port = _free_port()
     runner = _Runner()
     assert installer.main([
         "--release-checkout", str(REPO), "--python", sys.executable, "--tmux-bin", isolated_tmux_env,
-        "--state-dir", str(tmp_path / "state"), "--spawn-cwd", str(home),
+        "--state-dir", str(attempt_dir / "state"), "--spawn-cwd", str(home),
         "--port", str(port), "--local-host", "testhost",
     ], home=home, runner=runner) == 0
     (installed,) = json.loads(capsys.readouterr().out)["written"]
@@ -362,7 +375,7 @@ def test_installed_unit_command_starts_the_daemon_and_the_documented_health_chec
     # Only what the unit provides, plus the login session's HOME (an empty one here).
     env = {**environment, "HOME": str(home), "PYTHONUNBUFFERED": "1"}
 
-    log = tmp_path / "daemon.log"
+    log = attempt_dir / "daemon.log"
     health_env = {
         **env, "AGENT_ORCH_WS_URL": f"ws://127.0.0.1:{port}", "AGENT_ORCH_HOST_ID": "testhost",
         "PYTHONPATH": os.pathsep.join([str(REPO / "services/agent-orch"), str(REPO / "services")]),
@@ -377,7 +390,12 @@ def test_installed_unit_command_starts_the_daemon_and_the_documented_health_chec
         deadline = time.monotonic() + 30.0
         while boot_line not in log.read_text() and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.1)
-        assert boot_line in log.read_text(), log.read_text()[-2000:]
+        startup = log.read_text()
+        bind_error = (f"[Errno {errno.EADDRINUSE}] error while attempting to bind"
+                      f" on address ('127.0.0.1', {port})")
+        if boot_line not in startup and proc.poll() is not None and bind_error in startup:
+            return False
+        assert boot_line in startup, startup[-2000:]
 
         # The documented health check; the daemon answers once startup finishes.
         while True:
@@ -393,6 +411,7 @@ def test_installed_unit_command_starts_the_daemon_and_the_documented_health_chec
     finally:
         terminate_process_group(proc)
     assert proc.poll() is not None
+    return True
 
 
 def test_helper_fresh_render_refuses_disabled_accounts(params, home, monkeypatch, capsys):
