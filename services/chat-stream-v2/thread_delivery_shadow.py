@@ -14,6 +14,7 @@ import thread_brief
 import thread_delivery_events as actual
 import thread_delivery_resolver as resolver
 import thread_peer_ingress as peer
+import thread_request as requests
 import thread_source_events as sources
 import thread_subscription as subscriptions
 import thread_tags as tags
@@ -287,7 +288,14 @@ def _observe(conn, row, rules, composite, desk):
     subject = tuple(row[key] for key in ("subject_kind", "subject_stream", "subject_id"))
     pointer = sources.object_json(row["pointer_json"])
     event = resolver.Event(subject, row["entry_kind"], row["detail"], _placement(conn, row, subject, pointer),
-                           row["author"], row["entry_position"])
+                           row["author"], row["entry_position"], recipient_lane_id=pointer.get("recipient_lane_id"))
+    if event.kind == "request" and (stored := requests.stored_decisions(conn, subject)) is not None:
+        # The request path already decided by the resolver; record that decision, not a later one.
+        decisions = [{"role": item["role"], "recipient": item["recipient"], "timing": item["timing"],
+                      "rule": item["rule"], "default": item["default"], "delivery_id": item["delivery_id"],
+                      "path": "outbox"} for item in stored["deliveries"] if item["delivery_id"]]
+        return {"decisions": decisions, "reason": stored["reason"], "kind": event.kind,
+                "detail": event.detail, "lookup": {}}
     witness = _source_witness(conn, event, pointer, desk)
     event = replace(event, position=witness.position, address_rule=witness.address_rule, address=witness.address)
     owner, led = resolver.lane_owner(conn, event.place.get("lane"), desk)

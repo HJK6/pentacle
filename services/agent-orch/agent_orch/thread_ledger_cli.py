@@ -3,9 +3,10 @@
 VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
+    "request", "rows.list", "rows.set", "rows.remove",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "since",
-          "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes")
+          "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words", "blocked")
 
 
 def register(subparsers, handler):
@@ -64,3 +65,22 @@ def register(subparsers, handler):
         command.add_argument("--kind", choices=("spec_completion", "lane_update", "tell", "failure"))
         command.add_argument("--detail", help="Select an exact entry detail")
         command.add_argument("--timing", required=name == "set", choices=("immediate", "next_wake"))
+
+    rows = actions.add_parser("rows", help="Manage a lane owner's request rows").add_subparsers(required=True)
+    for name, help_text in (("list", "List a lane's rows and the defaults they override"),
+                            ("set", "Set a request row's timing for a lane"),
+                            ("remove", "Remove a lane's request row so the default applies again")):
+        command = verb(rows, name, help_text, f"rows.{name}")
+        command.add_argument("--lane", required=True, help="The exact work lane")
+        if name != "list":
+            command.add_argument("--kind", required=True, choices=("request",))
+            command.add_argument("--detail", required=True, choices=("none", "blocked"))
+        if name == "set":
+            command.add_argument("--timing", required=True, choices=("immediate", "record_only", "dropped"))
+
+    request = verb(subparsers, "request", "File a need or a block with no recipient; the daemon routes it")
+    request.add_argument("words", help="What you need, in plain words")
+    request.add_argument("--blocked", action="store_true", default=None, help="You cannot continue without it")
+    place = request.add_mutually_exclusive_group()
+    place.add_argument("--lane", help="File it in this lane instead of your own place")
+    place.add_argument("--goal", help="File it in this goal instead of your own place")

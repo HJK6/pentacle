@@ -16,6 +16,9 @@ OUTBOX = "v2_outbound_notices"
 TELLS = "v2_tell_deliveries"
 SUBJECT = "delivery"
 OUTBOX_CURSOR = "delivery_outbox"
+OUTBOX_ROLLOUT_AT = datetime(2026, 12, 9, 18, 36, 1, tzinfo=timezone.utc)
+OUTBOX_ROLLOUT_STATE = "delivery_outbox_rollout"
+ORDINARY_RECEIPT_ROLLOUT_STATE = "delivery_ordinary_receipt_rollout"
 OUTBOX_WAIT = "delivery_outbox_pending"
 TELL_CURSOR = "delivery_tells"
 TELL_WAIT = "delivery_tells_pending"
@@ -27,6 +30,28 @@ PAGE = 200
 def initialize(conn):
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_thread_record_only_send
         ON session_event_tail(event_id) WHERE identity GLOB 'assistant-ingress:send:*'""")
+    started_at = tags.timestamp()
+    conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at)
+        VALUES (?,?)""", (ORDINARY_RECEIPT_ROLLOUT_STATE, started_at))
+    initialized = conn.execute("""INSERT OR IGNORE INTO v2_thread_filing_state(source,happened_at)
+        VALUES (?,?)""", (OUTBOX_ROLLOUT_STATE, started_at)).rowcount
+    if initialized:
+        cursor = _state(conn, OUTBOX_CURSOR)
+        position = outbox_rollout_position(conn, cursor["position"] if cursor else 0)
+        _put_state(conn, OUTBOX_CURSOR, "", position=position)
+
+
+def outbox_rollout_position(conn, position):
+    """Skip retained history before the first Slice 1 outbox admission."""
+    # SQLite rounds fractional seconds. Use its filter as a superset and
+    # compare the retained timestamp exactly before selecting the first row.
+    rows = conn.execute(f"""SELECT rowid,created_at FROM {OUTBOX}
+        WHERE julianday(created_at)>=julianday(?) ORDER BY rowid""", (tags.timestamp(OUTBOX_ROLLOUT_AT),))
+    for row in rows:
+        if _outbox_rollout_eligible(row):
+            return max(position, row["rowid"] - 1)
+    (tail,) = conn.execute(f"SELECT COALESCE(MAX(rowid),0) FROM {OUTBOX}").fetchone()
+    return max(position, tail)
 
 
 def _object(value):
@@ -689,6 +714,10 @@ def _settled_notice(conn, row):
     return bool(row["terminal_at"])
 
 
+def _outbox_rollout_eligible(row):
+    return (created := _when(row["created_at"])) is not None and created >= OUTBOX_ROLLOUT_AT
+
+
 def _changed(conn, decision):
     if decision is None:
         return False
@@ -724,7 +753,8 @@ class DeliveryFiling:
                 return bool(tells or notices or events or any(
                     not _tell_pending(row) for row in waiting_tells
                 ) or any(
-                    _settled_notice(conn, row) or _changed(conn, notice_decision(conn, row, start, joins))
+                    not _outbox_rollout_eligible(row) or _settled_notice(conn, row)
+                    or _changed(conn, notice_decision(conn, row, start, joins))
                     for row in waiting_notices
                 )), after
 
@@ -736,11 +766,13 @@ class DeliveryFiling:
                 elif "waiting_id" in row.keys():
                     _forget_wait(conn, TELL_WAIT, row["waiting_id"])
             for row in (*notices, *waiting_notices):
-                if decision := notice_decision(conn, row, start, joins):
-                    _write_decision(conn, decision)
-                if not _settled_notice(conn, row):
-                    _put_state(conn, OUTBOX_WAIT, row["notice_id"])
-                elif "waiting_id" in row.keys():
+                if _outbox_rollout_eligible(row):
+                    if decision := notice_decision(conn, row, start, joins):
+                        _write_decision(conn, decision)
+                    if not _settled_notice(conn, row):
+                        _put_state(conn, OUTBOX_WAIT, row["notice_id"])
+                        continue
+                if "waiting_id" in row.keys():
                     _forget_wait(conn, OUTBOX_WAIT, row["waiting_id"])
             for row in events:
                 if decision := _record_only_send(conn, row, start):
@@ -821,6 +853,8 @@ def _notice_receipt_matches(notice, fact):
     meta = _object(notice["metadata"])
     if meta.get("terminal_transport_code") == "tell_id_conflict":
         return False
+    if notice_id := fact.get("outbound_notice_id"):
+        return notice_id == notice["notice_id"]
     if fact.get("subscription_notice_id") == notice["notice_id"]:
         return True
     origin = _object(fact.get("front_desk_delivery"))
@@ -842,8 +876,30 @@ def _has_held_alias(conn, notice_id):
         LIMIT 1""", (notice_id, notice_id)).fetchone() is not None
 
 
+def _unmatched_receipt_path(row, fact, notice, fenced_fixed_at, ordinary_fixed_at):
+    if row is None or fact.get("outbound_notice_id"):
+        return "unattributed"
+    created = _when(row["created_at"])
+    if created is None or created < OUTBOX_ROLLOUT_AT:
+        return "unattributed"
+    if fact.get("notification_answer_generation"):
+        if fenced_fixed_at is not None and created < fenced_fixed_at:
+            return "pre_fix_unstamped"
+    elif (fact.get("outbound_notice") is True and notice is not None
+          and fact.get("tell_id") == notice["tell_id"]
+          and ordinary_fixed_at is not None and created < ordinary_fixed_at):
+        # The older receipt marks queue transport without proving which
+        # notice owned it. Count the gap without crediting the wrapper.
+        return "pre_fix_ordinary_unstamped"
+    return "unattributed"
+
+
 def _seen_deliveries(conn, start, joins):
     stamp = tags.timestamp(start)
+    rollout = _state(conn, OUTBOX_ROLLOUT_STATE)
+    fenced_fixed_at = _when(rollout["happened_at"]) if rollout else None
+    ordinary_rollout = _state(conn, ORDINARY_RECEIPT_ROLLOUT_STATE)
+    ordinary_fixed_at = _when(ordinary_rollout["happened_at"]) if ordinary_rollout else None
     witnessed_notices = set()
     for row in _retained_tells(conn, start):
         fact, reply = _tell_payload(row)
@@ -868,7 +924,7 @@ def _seen_deliveries(conn, start, joins):
             decision = tell_decision(conn, row, start, joins, notice_key_checked=True)
             path = "tell"
         else:
-            decision, path = None, "unattributed"
+            decision, path = None, _unmatched_receipt_path(row, fact, owner, fenced_fixed_at, ordinary_fixed_at)
             notice_kind = owner["kind"] if owner is not None else None
             if owner is not None and owner["delivered_at"]:
                 # An overlapping settled wrapper cannot prove a second paste.
@@ -932,7 +988,8 @@ def _seen_deliveries(conn, start, joins):
             fact, _ = _tell_payload(receipt) if receipt else ({}, {})
             matched = receipt is not None and _notice_receipt_matches(row, fact)
             if unit == "physical" and not matched:
-                path, decision = "unattributed", None
+                path = _unmatched_receipt_path(receipt, fact, row, fenced_fixed_at, ordinary_fixed_at)
+                decision = None
             sender_kind = fact.get("sender_kind") if matched else None
             service = fact.get("sender_service_id") if matched else None
             yield cohort, path, unit, target, decision, sender_kind, service, matched, row["kind"]
@@ -989,10 +1046,13 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
     started = _state(conn, "started")
     start = _when(since) if since is not None else _when(started["happened_at"]) if started else None
     if start is None:
-        return {"groups": [], "native_gaps": {}, "decision_outcomes": {}, "unattributed_by_notice_kind": {}}
+        return {"groups": [], "native_gaps": {}, "decision_outcomes": {}, "unattributed_by_notice_kind": {},
+                "pre_fix_unstamped_by_notice_kind": {}, "pre_fix_ordinary_unstamped_by_notice_kind": {}}
     joins = SourceJoins(outbound_subjects, inline_subject)
     groups = {}
     unattributed = Counter()
+    pre_fix_unstamped = Counter()
+    pre_fix_ordinary_unstamped = Counter()
     for cohort, path, unit, target, decision, sender, service, tell_receipt, notice_kind in _seen_deliveries(
         conn, start, joins
     ):
@@ -1010,7 +1070,13 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
         if decision is None:
             if path == "unattributed":
                 unattributed[notice_kind or "unknown"] += 1
+            elif path == "pre_fix_unstamped":
+                pre_fix_unstamped[notice_kind or "unknown"] += 1
+            elif path == "pre_fix_ordinary_unstamped":
+                pre_fix_ordinary_unstamped[notice_kind or "unknown"] += 1
             reason = {"legacy_suppression": "legacy_suppression_evidence_unavailable",
+                      "pre_fix_unstamped": "queue_receipt_stamp_missing_before_fix",
+                      "pre_fix_ordinary_unstamped": "ordinary_queue_receipt_stamp_missing_before_fix",
                       "unattributed": "receipt_ownership_unattributed"}.get(path, "delivery_identity_unavailable")
             group["reasons"][reason] += 1
             group["outcomes"]["unverified"] += 1
@@ -1065,4 +1131,6 @@ def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_
         decision_outcomes[pointer.get("disposition", row["detail"])][pointer.get("outcome", "unknown")] += 1
     return {"since": tags.timestamp(start), "groups": list(groups.values()),
             "native_gaps": _native_gaps(conn, start), "decision_outcomes": dict(decision_outcomes),
-            "unattributed_by_notice_kind": dict(unattributed)}
+            "unattributed_by_notice_kind": dict(unattributed),
+            "pre_fix_unstamped_by_notice_kind": dict(pre_fix_unstamped),
+            "pre_fix_ordinary_unstamped_by_notice_kind": dict(pre_fix_ordinary_unstamped)}

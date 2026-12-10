@@ -69,10 +69,28 @@ def _cohorts(conn):
     return classify
 
 
+def _held_inline_source(row, member, delivery, reply):
+    """Resolve a typed source from the receipt that admitted this held member."""
+    fact = object_json(delivery.get("front_desk_delivery"))
+    origin = object_json(delivery.get("notice_source"))
+    generation = object_json(member["metadata"]).get("root_generation")
+    tell_id = row["tell_id"]
+    if (not isinstance(generation, str) or not generation or fact.get("generation") != generation
+            or fact.get("recipient") != member["recipient_stream_id"]
+            or delivery.get("to_stream_id") != member["recipient_stream_id"]
+            or fact.get("id") != member["notice_id"] or fact.get("timing") != "next_wake"
+            or fact.get("event_id") != tell_id or delivery.get("tell_id") != tell_id
+            or reply.get("tell_id") != tell_id or reply.get("action_committed") is not True
+            or delivery.get("delivery_status") != "persisted" or reply.get("delivery_status") != "persisted"):
+        return None
+    entry = inline_entry(row)
+    return entry if entry is not None and origin.get("detail") == entry.detail else None
+
+
 def _retained_holds(conn, start, members):
     """Use the admission fact and its original receipt, independent of the later paste."""
     witnesses = defaultdict(set)
-    if start is None or not members:
+    if not members:
         return witnesses
     earliest = min(tags.instant(row["created_at"]) for row in members.values()).replace(microsecond=0)
 
@@ -81,19 +99,24 @@ def _retained_holds(conn, start, members):
             return
         member = members[hold]
         if message.entry.author == member["source_stream_id"]:
-            witnesses[hold].add(message.entry.subject)
+            witnesses[hold].add((message.entry.subject, "front_desk_held", "peer"))
 
     tells = conn.execute(f"""SELECT rowid AS filing_rowid,* FROM {TELL_TABLE} WHERE created_at>=?
         AND json_valid(reply) AND json_extract(reply,'$.delivery.front_desk_hold_id') IS NOT NULL""",
-        (max(tags.instant(start.time), earliest).timestamp(),))
+        (earliest.timestamp(),))
     for row in tells:
         payload = object_json(row["reply"])
         delivery, reply = object_json(payload.get("delivery")), object_json(payload.get("reply"))
         hold = delivery.get("front_desk_hold_id")
         if isinstance(hold, str) and hold in members and reply.get("front_desk_hold_id") == hold:
-            message, _ = peer.tell_status(row, start)
-            record(hold, message)
+            if entry := _held_inline_source(row, members[hold], delivery, reply):
+                witnesses[hold].add((entry.subject, entry.detail, None))
+            elif start is not None:
+                message, _ = peer.tell_status(row, start)
+                record(hold, message)
 
+    if start is None:
+        return witnesses
     try:
         sends = tags.history_query(conn, f"""SELECT rowid AS filing_rowid,* FROM {tags.RECEIPT_TABLE}
             WHERE rowid>? AND created_at>=? AND state='accepted' AND delivery='persisted'
@@ -175,8 +198,9 @@ def _source_notices(conn, since, measure, cohort, start):
         sender_kind = None
         if path == "front_desk_held" and not subjects:
             possible = holds.get(identity, ())
-            subjects = tuple(possible) if len(possible) == 1 else ()
-            sender_kind = "peer" if subjects else None
+            if len(possible) == 1:
+                (subject, path, sender_kind), = possible
+                subjects = (subject,)
             gap = "held_source_unattributed"
             logical_id = object_json(row["metadata"]).get("logical_delivery_id")
             if isinstance(logical_id, str) and logical_id and not subjects:

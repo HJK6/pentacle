@@ -433,7 +433,7 @@ def finalize_prepared(conn, original, result):
     reply = result.get("reply") or {}
     anchors = ("tell_id", "to_stream_id", "text", "request_payload_hash", "proof_generation",
                "proof_session_created_at", "proof_watermark", "proof_watermark_state", "proof_watermark_reason",
-               "sender_verified", "sender_kind", "sender_generation", "front_desk_attachment")
+               "sender_verified", "sender_kind", "sender_generation", "front_desk_attachment", "outbound_notice_id")
     if (original.get("payload_digest") != result.get("payload_digest")
             or old.get("delivery_status") != "proof_unavailable" or old.get("submission_attempts") != 0
             or old.get("notification_answer_generation")

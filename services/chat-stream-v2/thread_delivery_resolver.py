@@ -1,11 +1,12 @@
-"""Subscription policy for filed events. The shadow observer is its only caller."""
+"""Subscription policy for filed events, used by the shadow observer and request delivery."""
 
 from dataclasses import dataclass
 
 from account_notices import PRIMARY_KINDS
 from assistant_lane_rulings import _ACTION_KINDS
 from store_lifecycle_authority import front_desk_principal, front_desk_spec
-from store_work_lanes import _session_conn, work_lane_lead_qualifies
+from store_work_lanes import _session_conn, qualified_lead_lane_conn, work_lane_lead_qualifies
+from thread_placement import ASSIGNMENT
 from thread_source_events import AUTHORITY_RESTORE_NOTICES, RULING_PREFIXES
 
 TIMING_ORDER = {"immediate": 0, "next_wake": 1, "record_only": 2, "dropped": 3}
@@ -41,6 +42,9 @@ def defaults():
     yield "lane_owner", "notice", "work_item_tracking", "immediate"
     yield "parent", "report", "done", "immediate"
     yield "parent", "failure", "report", "immediate"
+    yield "lane_owner", "request", "none", "immediate"
+    yield "lane_owner", "request", "blocked", "immediate"
+    yield "desk", "request", "blocked", "immediate"
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,7 @@ class Event:
     position: int
     address_rule: str | None = None
     address: tuple | None = None
+    recipient_lane_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +89,11 @@ def lane_owner(conn, lane_id, desk):
     return desk, False
 
 
+def led_lane(conn, stream, generation):
+    """Return the open lane this exact seat generation leads (lane_owner's lead predicate, open lanes only)."""
+    return qualified_lead_lane_conn(conn, stream, generation) if stream and generation else None
+
+
 def _matches(event, row, led):
     selector = row["selector"]
     if row["kind"] != event.kind or row["detail"] not in (None, event.detail):
@@ -103,16 +113,29 @@ def _precedence(row):
 
 
 def resolve(event, rows, *, desk, owner, led, parent):
+    selected = []
     if event.address_rule and event.address:
-        return (Delivery("direct", event.address, "immediate", event.address_rule),)
+        direct = Delivery("direct", event.address, "immediate", event.address_rule)
+        # A filed blocker to its own lane lead can also admit a managed desk copy.
+        if ((event.address_rule, event.kind, event.detail) != ("addressed_tell", "tell", "blocker")
+                or event.place.get("basis") != ASSIGNMENT
+                or event.recipient_lane_id != event.place.get("lane")
+                or not led or event.address != owner):
+            return (direct,)
+        selected.append(direct)
+        rows = (row for row in rows if row["role"] == "desk" and not row["is_default"]
+                and row["selector"] in {"lane", "all_led_lanes"})
     if event.subject[0] == "delivery" or event.kind == "delivery":
         return ()
 
     bindings = {"desk": desk, "lane_owner": owner, "parent": parent}
-    applicable = (row for row in rows if _matches(event, row, led)
-                  and (event.subject[0] != "report" or row["role"] == "parent"))
-    selected = []
-    roles, seats = set(), set()
+    applicable = [row for row in rows if _matches(event, row, led)
+                  and (event.subject[0] != "report" or row["role"] == "parent")]
+    # A matching user-set row replaces its subscriber's defaults for this event.
+    chosen = {row["role"] for row in applicable if not row["is_default"]}
+    applicable = [row for row in applicable if not (row["is_default"] and row["role"] in chosen)]
+    roles = set()
+    seats = {item.seat[0] for item in selected}
     for row in sorted(applicable, key=_precedence):
         role = row["role"]
         target = bindings[role]
