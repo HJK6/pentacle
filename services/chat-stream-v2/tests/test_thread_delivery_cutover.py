@@ -977,13 +977,38 @@ def test_desk_inline_producer_uses_its_exact_timing_row(tmp_path, monkeypatch, n
     _run(tmp_path, journey, front_desk=True, digest=True)
 
 
-@pytest.mark.parametrize("edited", ["gate_queue", "screen_monitor", "wmi_daily_brief"])
+def test_switched_restart_notice_wakes_the_desk_like_its_blocker_header(tmp_path, monkeypatch):
+    """Journey: the daemon restart notice reaches the bound desk with subscriber timing on."""
+    import restart_notice
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+
+    async def journey(h):
+        ledger, filing = await setup_filing(h)
+        await ledger.request("setting.set", {"name": SUBSCRIBER_TIMING, "value": "on"}, OPERATOR)
+        h.composite.front_desk_digest.thread_ledger = ledger
+        receipt = await h.comms.tell({
+            "to_stream_id": SEAT_A, "tell_id": "restart-notice:fixture:47239:boot",
+            "from_stream_id": restart_notice.FROM_STREAM_ID,
+            "text": restart_notice.HEADER_PREFIX + "daemon_restart — fixture",
+        })
+        assert receipt.get("front_desk_disposition") != "hold"
+        assert not await h.holds() and h.inputs_at(SEAT_A) == 1
+        await filing.tick()
+        audit = await ledger.request("audit", {}, OPERATOR)
+        timing = audit["delivery_cutover"]["inline_timing"]
+        assert (timing["admitted"], timing["agree"], timing["different"]) == (1, 1, 0)
+
+    _run(tmp_path, journey, front_desk=True, digest=True)
+
+
+@pytest.mark.parametrize("edited", ["daemon_restart", "gate_queue", "screen_monitor", "wmi_daily_brief"])
 def test_setting_seed_updates_only_the_old_exact_desk_defaults(tmp_path, edited):
     import thread_subscription as subscriptions
 
     async def journey(h):
         ledger, _ = await setup_filing(h)
-        old = {"gate_queue", "screen_monitor", "wmi_daily_brief"}
+        old = {"daemon_restart", "gate_queue", "screen_monitor", "wmi_daily_brief"}
         ids = {detail: subscriptions._row_id("desk", "any", "", "notice", detail, True) for detail in old}
 
         def seed_legacy(conn):
@@ -1003,6 +1028,30 @@ def test_setting_seed_updates_only_the_old_exact_desk_defaults(tmp_path, edited)
         assert {detail: current[detail] for detail in ids} == {
             detail: "record_only" if detail == edited else "immediate" for detail in ids
         }
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+def test_restart_default_upgrade_leaves_the_desk_restart_row_alone(tmp_path):
+    import thread_subscription as subscriptions
+
+    async def journey(h):
+        ledger, _ = await setup_filing(h)
+        default = subscriptions._row_id("desk", "any", "", "notice", "daemon_restart", True)
+        desk = subscriptions._row_id("desk", "all_led_lanes", "", "notice", "daemon_restart")
+
+        def seed_legacy(conn):
+            with conn:
+                conn.execute(f"UPDATE {subscriptions.TABLE} SET timing='next_wake' WHERE id=?", (default,))
+                subscriptions._save_desk_row(conn, {"lane": None, "kind": "notice", "detail": "daemon_restart",
+                                                    "timing": "next_wake", "after_position": 0}, "desk", "fixture")
+
+        await h.store.submit(seed_legacy)
+        await ledger.initialize()
+        rows = await h.store.read_feature(lambda conn: {row["id"]: dict(row) for row in conn.execute(
+            f"SELECT * FROM {subscriptions.TABLE} WHERE id IN (?,?)", (default, desk))})
+        assert rows[default]["timing"] == "immediate"
+        assert (rows[desk]["timing"], rows[desk]["set_by"], rows[desk]["set_at"]) == ("next_wake", "desk", "fixture")
 
     _run(tmp_path, journey, front_desk=True)
 
