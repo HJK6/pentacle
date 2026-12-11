@@ -979,6 +979,19 @@ class Ledger:
     async def _announce_child_report_ready(
         self, row: dict[str, Any], *, inserted: bool = False,
     ) -> dict[str, Any] | None:
+        receipt = await self._announce_ready_notice(row, inserted=inserted)
+        if receipt is not None:
+            # A switched report carries the exact durable queue admission beside
+            # its receipt, so a late native proof is not reported as a loss.
+            from thread_delivery_cutover import report_admission
+
+            if admission := await self.store.read_feature(lambda conn: report_admission(conn, row)):
+                receipt["admission"] = admission
+        return receipt
+
+    async def _announce_ready_notice(
+        self, row: dict[str, Any], *, inserted: bool = False,
+    ) -> dict[str, Any] | None:
         """Path 1 is the top-level WS frame (v1 `:19252`); path 2 is the pane
         tell routed down handoff lineage (v1 `:19139`). Both are addressed to
         the reporting stream's PARENT, so a report from a parentless stream

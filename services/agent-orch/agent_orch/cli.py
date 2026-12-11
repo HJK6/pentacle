@@ -4599,6 +4599,26 @@ def _notice_delivery_is_authoritative(
     return status == COMMITTED_PENDING_PROOF and notice_delivery.get("do_not_resubmit") is True
 
 
+def _report_admission_is_exact(
+    notice_delivery: dict[str, object],
+    *,
+    report_id: str,
+    to_stream_id: str,
+) -> bool:
+    """The daemon's typed queue admission for this report's own ready notice."""
+    admission = notice_delivery.get("admission")
+    tell_id = notice_delivery.get("tell_id")
+    return (
+        isinstance(admission, dict)
+        and admission.get("state") == "admitted"
+        and admission.get("report_id") == report_id
+        and admission.get("recipient_stream_id") == to_stream_id
+        and isinstance(tell_id, str)
+        and bool(tell_id)
+        and admission.get("notice_id") == tell_id
+    )
+
+
 def _finish_durable_report_recovery(
     config,
     *,
@@ -5195,20 +5215,33 @@ def report(args: argparse.Namespace) -> int:
             or (notice_delivery or {}).get("to_stream_id")
             or ""
         )
+        # The requested close is always evaluated; an unsatisfied notice decides
+        # the exit only after any close outcome.
+        notice_exit = 0
         if args.status in {"done", "error", "aborted"} and notice_target and not (
             notice_delivery is not None
             and _notice_delivery_is_authoritative(
                 notice_delivery, to_stream_id=notice_target,
             )
         ):
-            print(
-                "agent-orch report: parent notice not delivered: "
-                f"{(notice_delivery or {}).get('error_code') or (notice_delivery or {}).get('delivery_status') or 'missing_notice_delivery'} "
-                f"to {notice_target} "
-                f"correlation {(notice_delivery or {}).get('tell_id') or 'unknown'}; report remains durable",
-                file=sys.stderr,
-            )
-            return 7
+            if notice_delivery is not None and _report_admission_is_exact(
+                notice_delivery, report_id=report_id, to_stream_id=notice_target,
+            ):
+                print(
+                    "agent-orch report: report durable and admitted; parent notice pending native proof: "
+                    f"{notice_delivery.get('delivery_status') or 'unknown'} to {notice_target} "
+                    f"correlation {notice_delivery.get('tell_id')}; do not resubmit",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "agent-orch report: parent notice not delivered: "
+                    f"{(notice_delivery or {}).get('error_code') or (notice_delivery or {}).get('delivery_status') or 'missing_notice_delivery'} "
+                    f"to {notice_target} "
+                    f"correlation {(notice_delivery or {}).get('tell_id') or 'unknown'}; report remains durable",
+                    file=sys.stderr,
+                )
+                notice_exit = 7
         if getattr(args, "terminate", False):
             if response.get("durability_ack") is not True:
                 print(
@@ -5226,7 +5259,7 @@ def report(args: argparse.Namespace) -> int:
                 # caller (leader / operator) knows to take over the close.
                 return 6
             if response.get("closed") is True:
-                return 0
+                return notice_exit
             if response.get("closed") is False:
                 print(
                     f"agent-orch report: terminate close failed: {response.get('close_error') or response.get('close_reason') or 'close_failed'}",
@@ -5253,14 +5286,14 @@ def report(args: argparse.Namespace) -> int:
                 return 5
             if _close_intent_saved(close_response):
                 print(_CLOSE_SAVED_NOTICE, file=sys.stderr)
-                return 0
+                return notice_exit
             if close_response.get("type") != "close.ok":
                 print(
                     f"agent-orch report: terminate close failed: {close_response.get('error') or close_response.get('error_code') or close_response.get('type')}",
                     file=sys.stderr,
                 )
                 return 5
-        return 0
+        return notice_exit
     error_code = str(response.get("error_code") or "report_error")
     print(f"agent-orch report: report rejected: {error_code}", file=sys.stderr)
     if response.get("hint"):

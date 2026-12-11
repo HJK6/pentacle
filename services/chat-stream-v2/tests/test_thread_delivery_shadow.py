@@ -10,7 +10,9 @@ import pytest
 
 from outbound_notices import OutboundNoticeQueue
 from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run
+from test_operator_wait_blocked_idle import tracking_clock  # noqa: F401 - fixture
 from test_thread_brief import OPERATOR
+from test_work_item_tracking import isolated_config  # noqa: F401 - fixture
 from test_thread_peer_ingress import setup_filing
 from thread_delivery_events import SourceJoins
 from thread_filing import ThreadLedgerFiling
@@ -656,5 +658,85 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
         assert (comparison["agree"], comparison["actual_only"], comparison["shadow_only"]) == (
             1, 0, int(detail == "lane_blocked"),
         )
+
+    _run(tmp_path, journey, front_desk=True)
+
+
+@pytest.mark.asyncio
+async def test_active_tracking_observation_keeps_reason_and_audits(tmp_path, monkeypatch, tracking_clock):
+    from test_operator_wait_blocked_idle import seed_blocked
+    from test_work_item_reminder_routing import record_recipient_input, sweep
+    from test_work_item_tracking import instance
+    from test_work_lane_alert_sink import adopt
+    from thread_delivery_shadow import TABLE, DeliveryShadow
+    from thread_filing import ThreadLedgerFiling
+    from thread_ledger import ThreadLedger
+
+    async with instance(tmp_path) as harness:
+        await adopt(harness, kind="stale")
+        ledger = ThreadLedger(harness.store, harness.composite, shadow=DeliveryShadow())
+        await ledger.initialize()
+        for switch in ("thread.filing.enabled", "thread.delivery.subscriptions.enabled"):
+            await ledger.request("setting.set", {"name": switch, "value": "on"}, OPERATOR)
+        record_recipient_input(harness, monkeypatch)
+        await seed_blocked(harness, tracking_clock[0])
+        await sweep(harness, tracking_clock)
+        await ThreadLedgerFiling(ledger).tick()
+        await ledger.shadow.start(ledger)
+        await ledger.shadow.tick(ledger)
+
+        def active(conn):
+            return [json.loads(row[0]) for row in conn.execute(f"SELECT observation FROM {TABLE}")
+                    if json.loads(row[0]).get("mode") == "active"]
+
+        observations = await harness.store.read_feature(active)
+        assert observations
+        assert all("reason" in item and item["reason"] is None for item in observations)
+        audit = await ledger.request("audit", {}, OPERATOR)
+        assert audit["delivery_shadow"]["available"]
+
+
+def test_audit_counts_a_missing_reason_once_beside_null_and_real_reasons(tmp_path):
+    import hashlib
+
+    import thread_shadow_audit
+    import thread_tags as tags
+    from thread_delivery_shadow import TABLE
+
+    async def journey(h):
+        _, filing = await setup_filing(h)
+        await filing.ledger.shadow.task
+        missing, null, real, different = (("notice", "", name) for name in ("missing", "null", "real", "different"))
+        stored = {}
+
+        def seed(conn):
+            with conn:
+                stamp = timestamp()
+                for subject, recipient in ((missing, SEAT_A), (null, SEAT_A), (real, SEAT_A), (different, SEAT_B)):
+                    tags.ensure_entry(conn, tags.Entry(subject, "notice", stamp, "daemon", "", {}, "fleet_snapshot"))
+                    observation = {"kind": "notice", "detail": "fleet_snapshot", "lookup": {}, "mode": "active",
+                                   "decisions": [{"path": "outbox", "delivery_id": subject[2], "timing": "immediate",
+                                                  "recipient": [recipient, h.gen[recipient]], "rule": "test",
+                                                  "default": False}]}
+                    if subject is not missing and subject is not different:
+                        observation["reason"] = None if subject is null else "work_item_unavailable"
+                    stored[subject] = json.dumps(observation)
+                    conn.execute(f"INSERT INTO {TABLE} VALUES (?,?,?,?,?,?)", (*subject, stamp, stamp, stored[subject]))
+                    pointer = {"sources": [list(subject)], "recipient_stream_id": SEAT_A,
+                               "recipient_generation": h.gen[SEAT_A], "path": "outbox", "disposition": "immediate"}
+                    tags.ensure_entry(conn, tags.Entry(("delivery", "", subject[2]), "delivery", stamp, "daemon", "",
+                                                       pointer))
+        await h.store.submit(seed)
+        result = await h.store.read_feature(thread_shadow_audit.audit)
+        outbox = result["paths"]["outbox"]
+        assert (outbox["agree"], outbox["recipient"]) == (3, 1)
+        assert result["reasons"] == {"work_item_unavailable": 1}
+        compatibility = result["compatibility"]["missing_reason"]
+        assert compatibility["count"] == 2
+        assert {tuple(item["source"]): item["fingerprint"] for item in compatibility["examples"]} == {
+            subject: hashlib.sha256(stored[subject].encode()).hexdigest() for subject in (missing, different)
+        }
+        assert any("missing reason 2" in line for line in thread_shadow_audit.lines(result))
+        assert await h.store.read_feature(thread_shadow_audit.audit) == result
 
     _run(tmp_path, journey, front_desk=True)

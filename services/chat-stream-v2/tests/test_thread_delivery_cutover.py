@@ -145,6 +145,100 @@ def test_terminal_report_uses_parent_row_carrier(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
+@pytest.mark.parametrize("switched", [False, True])
+def test_report_with_late_parent_proof_succeeds_on_exact_admission(tmp_path, monkeypatch, switched):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    from agent_orch import cli
+    from agent_orch.config import Config
+    import thread_tags as tags
+    from ledger import child_report_ready_tell_id
+
+    async def journey(h):
+        await setup_filing(h)
+        h.server.ledger = Ledger(h.store, sessions=h.sessions, comms=h.comms)
+        h.comms.ingest = SimpleNamespace(hint=lambda *_: False, generation_of=lambda row: row["session_generation"])
+        monkeypatch.setattr(h.comms, "_ingest_reads", lambda target: target in {SEAT_A, SEAT_B})
+        inputs, withheld, receipts = [], [], []
+        loop = asyncio.get_running_loop()
+
+        async def paste(name, text, *, on_enter=None):
+            # The parent is busy: the input leaves the composer but its USER
+            # event lands only after the report command has returned.
+            inputs.append(name)
+            if on_enter:
+                on_enter(time.monotonic())
+            withheld.append(text)
+
+        async def report_once(config, request, *, timeout):
+            call = h.server._on_report({**request, "_auth_context": h.peer()})
+            receipts.append(await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call, loop)))
+            return receipts[-1]
+
+        monkeypatch.setattr(h.tmux, "paste", paste)
+        monkeypatch.setattr(cli, "load_config", lambda: Config("ws://fixture", "fixture", "localhost", tmp_path))
+        monkeypatch.setattr(cli, "env_stream_id", lambda: SENDER)
+        monkeypatch.setattr(cli, "report_once", report_once)
+        host, name = h.sessions.split(SENDER)
+        await h.store.update_session(host, name, parent_stream_id=SEAT_B)
+        await h.sessions.refresh()
+        if switched:
+            await _baseline_switch(h, PARENT_REPORT)
+        identity = "late-proof-report"
+        payload = json.dumps({"summary": "A terminal report to a busy parent", "findings": [],
+                              "no_findings": True, "next_action": "Read the report"})
+        args = cli.build_parser().parse_args([
+            "report", "--from-stream-id", SENDER, "--report-id", identity,
+            "--msg-id", "0", "--status", "done", "--result", payload,
+        ])
+        code = await asyncio.to_thread(cli.report, args)
+        receipt = receipts[-1]["notice_delivery"]
+        assert receipts[-1]["durability_ack"]
+        assert receipt["delivery_status"] != "delivered"
+        if not switched:
+            # The legacy carrier has no row admission and keeps its existing exit.
+            assert "admission" not in receipt
+            return
+        assert code == 0
+        notice = child_report_ready_tell_id(identity)
+        assert receipt["admission"] == {
+            "state": "admitted", "report_id": identity, "notice_id": receipt["admission"]["notice_id"],
+            "recipient_stream_id": SEAT_B, "recipient_generation": h.gen[SEAT_B],
+            "source": ["report", SENDER, identity],
+        }
+        assert receipt["admission"]["notice_id"] == receipt["tell_id"]
+        # The same report ID replays the durable admission without a second input.
+        assert await asyncio.to_thread(cli.report, args) == 0
+        assert receipts[-1]["notice_delivery"]["admission"] == receipt["admission"]
+        assert len(inputs) == 1
+        carriers = await _carriers(h, ("report", SENDER, identity))
+        assert [(kind, seat) for kind, seat, _ in carriers] == [("thread_delivery", SEAT_B)]
+
+        async def mutate(sql, *values):
+            def write(conn):
+                with conn:
+                    conn.execute(sql, (*values, receipt["tell_id"]))
+            await h.store.submit(write)
+
+        # A row admitted for another generation, or one that can no longer be
+        # delivered, earns no acknowledgment and keeps the existing exit.
+        await mutate("UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.root_generation',?) "
+                     "WHERE notice_id=?", "other-generation")
+        assert await asyncio.to_thread(cli.report, args) == 7
+        assert "admission" not in receipts[-1]["notice_delivery"]
+        await mutate("UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.root_generation',?) "
+                     "WHERE notice_id=?", h.gen[SEAT_B])
+        await mutate("UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='stale_report_generation' "
+                     "WHERE notice_id=?", "2026-12-11T00:00:00Z")
+        assert await asyncio.to_thread(cli.report, args) == 7
+        assert "admission" not in receipts[-1]["notice_delivery"]
+        assert len(inputs) == 1
+
+    _run(tmp_path, journey, front_desk=True)
+
+
 def test_report_without_parent_binding_keeps_client_ready_event(tmp_path):
     from ledger import child_report_ready_tell_id
     from thread_delivery_cutover import audit
