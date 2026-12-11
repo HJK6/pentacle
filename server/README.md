@@ -458,9 +458,30 @@ activation remains an owner-authorized transaction.
 
 ### Web activation sequencing
 
-The product owner retains artifact/config/plist preimages, PID/listener/served-build
-checks and the exact rollback transaction. The old standalone activation helper
-is retired; activation needs an owner-reviewed plan for the current artifact.
+The release owner stages and rehearses the immutable app, captures the artifact,
+config and plist preimages, and uses an authorized window. Run the checked-in
+macOS web activation step from the accepted checkout.
+
+```sh
+python3 scripts/activate_web.py --label "$WEB_LABEL" --plist "$WEB_PLIST" \
+  --preimage "$WEB_PLIST_PREIMAGE" --app "$STAGED_WEB_APP"
+```
+
+The helper validates the rewritten LaunchAgent arguments with the candidate's
+server parser. Before each bootout it reads the registered job's PID and start
+time. It waits up to 30 seconds for the label to disappear and that process to
+exit, then bootstraps the staged plist.
+
+A timeout leaves the preimage on disk and reports the identity captured for that
+bootout, the last observed state, and the installed and staged arguments with
+private operands redacted. Give that output to the release owner for manual
+recovery. Every new invocation requires a registered job whose live identity
+can be verified. If a failed candidate bootstrap leaves such a job, the helper
+can make one fenced attempt to restore the preimage.
+
+The owner verifies the listener, PID, served build and real web journey. If
+those checks fail, use the same command with `--restore` in place of
+`--app "$STAGED_WEB_APP"`, then verify the restored listener and build.
 
 Daemon summary inventories contain active sessions and omit persistence lifecycle fields. The host's `ChatStreamClient.snapshot()` materializes `status: 'open'` only when the wire row has no status property; explicit values, including `null` or `closed`, remain intact. Strict consumers such as microphone wake delivery can use that known active membership without treating bootstrap `state` as lifecycle or changing the daemon wire contract.
 # Design library
