@@ -505,7 +505,6 @@ def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path,
     import thread_delivery_shadow as observer
     from test_assistant_composite_addressing import SEAT_B
     from test_thread_peer_ingress import _bind_lane_lead
-    from thread_subscription import NOTICE_KIND
 
     setting = {"name": "thread.delivery.shadow.enabled"}
     calls = []
@@ -537,7 +536,7 @@ def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path,
                 source = conn.execute("""SELECT 1 FROM v2_thread_entries
                     WHERE subject_kind=? AND subject_stream=? AND subject_id=?""", subject).fetchone()
                 notices = conn.execute("""SELECT metadata FROM v2_outbound_notices
-                    WHERE kind=? AND recipient_stream_id=?""", (NOTICE_KIND, SEAT_A)).fetchall()
+                    WHERE kind='thread_delivery' AND recipient_stream_id=?""", (SEAT_A,)).fetchall()
                 shadow = conn.execute(f"SELECT 1 FROM {observer.TABLE} WHERE subject_id=?", (subject[2],)).fetchone()
                 copies = sum(tuple(json.loads(row[0]).get("thread_subject", ())) == subject for row in notices)
                 return source is not None, copies, shadow is not None
@@ -560,9 +559,8 @@ def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path,
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize(("kind", "detail", "timing", "switched"), [
-    pytest.param(kind, detail, timing, switched,
-                 id=f"{kind}-{detail}-{timing}" + ("-switched" if switched else ""))
+@pytest.mark.parametrize(("kind", "detail", "timing"), [
+    pytest.param(kind, detail, timing, id=f"{kind}-{detail}-{timing}")
     for kind, detail, timing in (
         ("tell", "blocker", "immediate"),
         ("lane_update", "lane_blocked", "immediate"),
@@ -571,9 +569,8 @@ def test_live_shadow_switch_leaves_filing_and_desk_subscription_active(tmp_path,
         ("lane_update", "major_decision", "next_wake"),
         ("spec_completion", None, "next_wake"),
     )
-    for switched in (False, True)
 ])
-def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, detail, timing, switched):
+def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, detail, timing):
     from test_assistant_composite_addressing import SEAT_B
     from test_thread_brief import LANE
     from test_thread_filing import insert_lane_event
@@ -586,9 +583,6 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
 
     async def journey(h):
         ledger, _ = await setup_filing(h)
-        if switched:
-            await ledger.request("setting.set", {"name": "thread.delivery.subscriptions.enabled", "value": "on"},
-                                 OPERATOR)
         filing = ThreadLedgerFiling(ledger, delivery_sources=SourceJoins(outbound_subjects, inline_subject))
         await _bind_lane_lead(h, SEAT_B)
         row = await ledger.request("subscription.set", {
@@ -626,8 +620,7 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
         await ledger.shadow.task
 
         def readback(conn):
-            expected_kind = ("front_desk_held" if timing == "next_wake"
-                             else "thread_delivery" if switched else "spec_completion_subscription")
+            expected_kind = "front_desk_held" if timing == "next_wake" else "thread_delivery"
             notice, = conn.execute("""SELECT * FROM v2_outbound_notices
                 WHERE recipient_stream_id=? AND kind=?""", (SEAT_A, expected_kind)).fetchall()
             assert outbound_subjects(conn, notice) == (subject,)
@@ -652,8 +645,8 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
             expected.append(("lane_owner", [SEAT_B, h.gen[SEAT_B]], "immediate", delivery_id(subject, "lane_owner")))
         assert [(d["role"], d["recipient"], d["timing"], d["delivery_id"]) for d in decisions] == expected
         audit = await ledger.request("audit", {}, OPERATOR)
-        if switched:
-            assert audit["delivery_cutover"]["subscription"]["agree"] == 1
+        subscription = audit["delivery_cutover"]["subscription"]
+        assert (subscription["retired"], subscription["agree"], subscription["different"]) == (1, 0, 0)
         comparison = audit["delivery_shadow"]["paths"][path]
         assert (comparison["agree"], comparison["actual_only"], comparison["shadow_only"]) == (
             1, 0, int(detail == "lane_blocked"),

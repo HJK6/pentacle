@@ -7,7 +7,9 @@ SELECT 'alert' AS metric, NULL AS spec_id,
        json_extract(n.metadata, '$.delivery_type') AS delivery_type,
        count(DISTINCT n.notice_id) AS total
 FROM v2_outbound_notices AS n, json_each(n.metadata, '$.tracking_causes') AS c
-WHERE n.kind = 'work_item_tracking' AND n.delivered_at IS NOT NULL
+WHERE (n.kind = 'work_item_tracking'
+       OR (n.kind = 'thread_delivery' AND json_extract(n.metadata, '$.tracking_resolved') = 1))
+  AND n.delivered_at IS NOT NULL
 GROUP BY 3,4,5,6,7,8
 UNION ALL
 SELECT 'seat_only', json_extract(r.usage_snapshot, '$.attribution.spec_id'),

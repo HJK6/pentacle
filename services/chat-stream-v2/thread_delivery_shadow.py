@@ -8,7 +8,6 @@ import logging
 from ledger import child_report_ready_tell_id
 from notify import ANSWER_TELL_ID_PREFIX
 from store_host_transfer import successor
-from store_work_index import effective_membership_ids_conn
 from store_work_lanes import _session_conn, qualified_lead_lane_conn, work_lane_lead_qualifies
 import thread_brief
 import thread_delivery_events as actual
@@ -18,9 +17,9 @@ import thread_request as requests
 import thread_source_events as sources
 import thread_subscription as subscriptions
 import thread_tags as tags
-import work_item_tracking as tracking
 
 TABLE = "v2_thread_delivery_shadow"
+RETIRED = "retired"
 STARTED = "delivery_shadow_started"
 PAGE_SIZE = 100
 log = logging.getLogger(__name__)
@@ -240,53 +239,38 @@ def _subscription_id(event, pointer):
     return subscriptions._delivery_id(identity, json.dumps([kind, stream]))
 
 
+def _retired_sites(event):
+    """The old subscription and item-reminder selectors are retired; never compare against them."""
+    sites = ["subscription"]
+    if event.detail in {"work_item_tracking", "work_item_tracking_desk"}:
+        sites.extend(("tracking_reconcile", "tracking_claim"))
+    return {site: {"reason": RETIRED} for site in sites}
+
+
 def _legacy_lookups(conn, event, composite, owner, desk):
-    lane_id, spec = event.place.get("lane"), event.place.get("work_item")
+    lane_id = event.place.get("lane")
     lane = conn.execute("SELECT * FROM v2_assistant_composite_lanes WHERE lane_id=?", (lane_id,)).fetchone() if lane_id else None
-    tracking_notice = event.detail in {"work_item_tracking", "work_item_tracking_desk"}
     if lane is None:
-        sites = ["lane_store", "thread_brief", "subscription"]
-        if tracking_notice:
-            sites.extend(("tracking_reconcile", "tracking_claim"))
+        sites = ["lane_store", "thread_brief"]
         if event.address_rule == "addressed_tell":
             sites.append("tell_proof")
-        return {site: {"reason": "lane_unavailable" if lane_id else "unplaced"} for site in sites}
+        return {site: {"reason": "lane_unavailable" if lane_id else "unplaced"} for site in sites} | _retired_sites(event)
     lane = dict(lane)
     bound = _binding(lane["bound_stream_id"], lane["bound_generation"])
     seat = _session_conn(conn, bound[0]) if bound else None
     qualified = bound if work_lane_lead_qualifies(lane, seat) else None
-    old_subscription = subscriptions._lane(conn, composite, lane_id)
-    eligible_copy = bool(old_subscription and qualified and qualified != desk)
     comparison = {
         "lane_store": qualified,
         "thread_brief": bound if thread_brief._legacy_lead(conn, lane) else None,
-        "subscription": qualified if eligible_copy else None,
     }
     if event.address_rule == "addressed_tell" and event.address:
         old_lane = qualified_lead_lane_conn(conn, *event.address) if event.address != desk else None
         comparison["tell_proof"] = event.address if old_lane or event.address == desk else None
-    if spec and tracking_notice:
-        snapshot = effective_membership_ids_conn(conn)
-        eligible = [dict(item) for item in conn.execute("""SELECT
-            lane_id,work_state,parked_at,bound_stream_id,bound_generation
-            FROM v2_assistant_composite_lanes""")
-            if spec in snapshot["membership"].get(item["lane_id"], ()) and tracking._open_lane(dict(item))]
-        reconcile = None
-        if len(eligible) == 1:
-            slot = eligible[0]
-            lead = slot["bound_stream_id"]
-            slot["_qualifies"] = bool(lead and work_lane_lead_qualifies(slot, _session_conn(conn, lead)))
-            reconcile = tracking._lane_recipient(slot)
-        comparison["tracking_reconcile"] = reconcile or desk
-        comparison["tracking_claim"] = tracking.item_lead_conn(conn, spec, snapshot) or desk
     result = {site: {"existing": answer, "resolver": owner, "different": answer != owner}
               for site, answer in comparison.items()}
-    if tracking_notice and not spec:
-        result.update(tracking_reconcile={"reason": "work_item_unavailable"},
-                      tracking_claim={"reason": "work_item_unavailable"})
     if event.address_rule == "addressed_tell" and not event.address:
         result["tell_proof"] = {"reason": "address_unproved"}
-    return result
+    return result | _retired_sites(event)
 
 
 def _observe(conn, row, rules, composite, desk):
@@ -366,9 +350,6 @@ class DeliveryShadow:
     def __init__(self):
         self.task = None
         self.available = False
-
-    def seed_defaults(self, conn):
-        subscriptions.add_defaults(conn, resolver.defaults(), upgrade_desk_immediate=resolver.UPGRADED_DESK_IMMEDIATE)
 
     async def start(self, ledger):
         def initialize(conn):

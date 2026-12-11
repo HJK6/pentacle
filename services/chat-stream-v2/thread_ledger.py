@@ -21,6 +21,7 @@ from _shared.specs_service import _resolve_specs_memory_root
 import thread_delivery_events as delivery
 import thread_peer_ingress as peer
 import thread_request
+import thread_delivery_resolver as resolver
 import thread_subscription
 import thread_source_events as source_events
 import thread_source_audit
@@ -517,8 +518,9 @@ class ThreadLedger:
                 tags.initialize(conn)
                 thread_subscription.initialize(conn)
                 thread_request.initialize(conn)
-                if self.shadow is not None:
-                    self.shadow.seed_defaults(conn)
+                # Item reminders resolve from these rows whether or not the shadow runs.
+                thread_subscription.add_defaults(conn, resolver.defaults(),
+                                                 upgrade_desk_immediate=resolver.UPGRADED_DESK_IMMEDIATE)
                 delivery.initialize(conn)
                 initialize_notice_cursor(conn)
                 if tags.setting(conn, tags.FILING) == "on":
@@ -673,8 +675,9 @@ class ThreadLedger:
                 lines.extend(_delivery_audit_lines(coverage))
                 lines.extend(thread_request.audit_lines(result["request_coverage"]))
                 for surface, comparison in result["delivery_cutover"].items():
+                    retired = f", {comparison['retired']} retired" if comparison["retired"] else ""
                     lines.append(f"resolver active {surface}: {comparison['admitted']} admissions, "
-                                 f"{comparison['agree']} agree, {comparison['different']} differ")
+                                 f"{comparison['agree']} agree, {comparison['different']} differ{retired}")
                 for timing in result["delivery_wake_paths"]:
                     subscriber = timing["lane"] or timing["role"]
                     lines.append(f"next wake {subscriber} {timing['path']}: "
@@ -696,6 +699,9 @@ class ThreadLedger:
                 value = tags.setting(conn, name)
                 result.update(name=name, value=value)
                 lines = [f"{name} {value}"]
+                if name in tags.RETIRED:
+                    result["retired"] = True
+                    lines = [f"{name} {value} (retired)"]
             return result | {"text": "\n".join([heading, *lines])}
 
         if action in WRITES:

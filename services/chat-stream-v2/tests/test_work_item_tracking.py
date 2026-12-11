@@ -67,12 +67,14 @@ def observed(spec, status="in_progress"):
 
 
 async def notices(s):
+    # Item reminders are resolved row deliveries; any work_item_tracking row (goal or legacy) still counts.
     return await s.store.submit(lambda c: [dict(r) | {"meta":json.loads(r["metadata"])} for r in c.execute(
-        "SELECT * FROM v2_outbound_notices WHERE kind='work_item_tracking' ORDER BY rowid")])
+        """SELECT * FROM v2_outbound_notices WHERE kind='work_item_tracking' OR (kind='thread_delivery'
+           AND json_extract(metadata,'$.tracking_resolved')=1) ORDER BY rowid""")])
 
 
 async def dispatch(s):
-    return await s.queue.drain_once(kinds=["work_item_tracking"], force=True)
+    return await s.queue.drain_once(kinds=["work_item_tracking", "thread_delivery"], force=True)
 
 
 async def activate(s, monkeypatch, basis):

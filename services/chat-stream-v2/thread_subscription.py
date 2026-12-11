@@ -7,7 +7,6 @@ from front_desk_digest import HELD_KIND
 from outbound_notices import ensure_notice_marker
 from store_lifecycle_authority import front_desk_principal, front_desk_spec
 from store_routing import _insert_outbound_notice_conn
-from store_work_lanes import _session_conn, work_lane_lead_qualifies
 import thread_tags as tags
 
 LEGACY_KEY = "thread.subscription.spec_completion"
@@ -333,38 +332,6 @@ def request(conn, composite, action, args, *, actor="operator"):
             result = {"removed": removed, "text": "Subscription removed." if removed else "No matching subscription row."}
 
     return result
-
-
-def legacy_decision(conn, composite, entry, selected, *, lane_id, position):
-    if not selected or lane_id is None or entry.kind not in DETAILS:
-        return
-    details = DETAILS[entry.kind]
-    if details is not None and entry.detail not in details:
-        return
-    timings = {row["timing"] for row in selected
-               if row["timing"] in TIMINGS and row["lane"] in (None, lane_id) and row["kind"] == entry.kind
-               and row["detail"] in (None, entry.detail) and position > row["after_position"]}
-    if not timings:
-        return
-    recipient = _desk_recipient(conn, composite)
-    lane = _lane(conn, composite, lane_id)
-    if recipient is None or lane is None:
-        return
-    target, generation = recipient
-    lead = lane["bound_stream_id"]
-    if not lead or lead == target or not work_lane_lead_qualifies(lane, _session_conn(conn, lead)):
-        return
-    timing = "immediate" if "immediate" in timings else "next_wake"
-    if not _timing_available(composite.front_desk_digest, timing):
-        return
-
-    return recipient, timing
-
-
-def admit(conn, composite, entry, selected, *, lane_id, position, event_id=None):
-    decision = legacy_decision(conn, composite, entry, selected, lane_id=lane_id, position=position)
-    if decision is not None:
-        queue_copy(conn, entry, *decision, lane_id=lane_id, position=position, event_id=event_id)
 
 
 def queue_copy(conn, entry, recipient, timing, *, lane_id, position, event_id, resolved=False):

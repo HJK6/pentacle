@@ -8,6 +8,10 @@ import thread_subscription as subscriptions
 import thread_tags as tags
 
 
+# The old selector for this admission is retired; it is never computed or credited.
+RETIRED = "retired"
+
+
 def enabled(conn, switch):
     return tags.setting(conn, tags.FILING) == "on" and tags.setting(conn, switch) == "on"
 
@@ -37,14 +41,12 @@ def record(conn, surface, subject, decision, legacy, **facts):
 
 
 def subscription(conn, composite, entry, rows, *, lane_id, position, event_id=None):
-    if entry.kind not in subscriptions.DETAILS or (entry.kind == "tell" and entry.detail != "blocker"):
-        return
-    if not enabled(conn, tags.SUBSCRIPTION_DELIVERY):
-        subscriptions.admit(conn, composite, entry, rows, lane_id=lane_id, position=position, event_id=event_id)
+    # Only the managed kinds and details are subscribable, as the retired selector enforced.
+    details = subscriptions.DETAILS.get(entry.kind, ())
+    if entry.kind not in subscriptions.DETAILS or (details is not None and entry.detail not in details):
         return
     if recorded(conn, "subscription", entry.subject) is not None:
         return
-    old = subscriptions.legacy_decision(conn, composite, entry, rows, lane_id=lane_id, position=position)
     desk = resolver.desk_binding(conn, composite)
     owner, led = resolver.lane_owner(conn, lane_id, desk)
     place = entry.pointer.get("placement") or {"lane": lane_id}
@@ -58,7 +60,7 @@ def subscription(conn, composite, entry, rows, *, lane_id, position, event_id=No
         event = replace(event, address_rule=witness.address_rule, address=witness.address,
                         recipient_lane_id=entry.pointer.get("recipient_lane_id"))
         if not event.address or event.detail != "blocker":
-            record(conn, "subscription", entry.subject, None, old, reason="blocker_unproved")
+            record(conn, "subscription", entry.subject, None, None, reason="blocker_unproved", comparison=RETIRED)
             return
 
     # The managed desk copies apply only to a source on a led lane.
@@ -66,10 +68,15 @@ def subscription(conn, composite, entry, rows, *, lane_id, position, event_id=No
     decision = next((item for item in resolver.resolve(
         event, applicable, desk=desk, owner=owner, led=led, parent=None,
     ) if item.role == "desk"), None)
+    if decision is not None and not subscriptions._timing_available(composite.front_desk_digest, decision.timing):
+        # A next-wake copy needs the held digest; without it there is no managed copy, as before.
+        record(conn, "subscription", entry.subject, None, None, reason="timing_unavailable", comparison=RETIRED)
+        return
     kind, stream, identifier = entry.subject
     key = subscriptions._delivery_id(event_id) if event_id else subscriptions._delivery_id(
         identifier, json.dumps([kind, stream]))
-    record(conn, "subscription", entry.subject, decision, old, delivery_id=key if decision else None)
+    record(conn, "subscription", entry.subject, decision, None, delivery_id=key if decision else None,
+           comparison=RETIRED)
     if decision is not None:
         subscriptions.queue_copy(conn, entry, decision.seat, decision.timing, lane_id=lane_id,
                                   position=position, event_id=event_id, resolved=True)
@@ -297,12 +304,15 @@ def audit(conn, since=None):
     for key, stream, identifier, raw in rows:
         _, surface, kind = key.split(":", 2)
         group = groups.setdefault(surface, {
-            "admitted": 0, "agree": 0, "different": 0, "approved_additions": 0, "examples": [],
+            "admitted": 0, "agree": 0, "different": 0, "approved_additions": 0, "retired": 0, "examples": [],
             "abstentions": [], "by_kind": {},
         })
         group["admitted"] += 1
         group["by_kind"][kind] = group["by_kind"].get(kind, 0) + 1
         data = json.loads(raw)
+        if data.get("comparison") == RETIRED:
+            group["retired"] += 1
+            continue
         chosen = data["decision"]
         choice = [chosen["seat"], chosen["timing"]] if chosen else None
         if choice == data["legacy"]:

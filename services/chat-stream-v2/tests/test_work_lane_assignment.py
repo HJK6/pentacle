@@ -819,7 +819,8 @@ async def test_handoff_preserves_only_explicitly_continued_item_grants(env, expl
         async def unattended(seconds):
             await env.store.reconcile_work_lane_episodes(None, now_iso=(stamp + timedelta(seconds=seconds)).isoformat())
             return await env.store.submit(lambda conn: [tuple(row) for row in conn.execute(
-                "SELECT recipient_stream_id FROM v2_outbound_notices WHERE kind='work_item_tracking' "
+                "SELECT recipient_stream_id FROM v2_outbound_notices WHERE (kind='work_item_tracking' OR "
+                "(kind='thread_delivery' AND json_extract(metadata,'$.tracking_resolved')=1)) "
                 "AND json_extract(metadata,'$.spec_id')=? AND EXISTS (SELECT 1 "
                 "FROM json_each(metadata,'$.tracking_causes') WHERE json_extract(value,'$.condition')='unattended')", (second,))])
 

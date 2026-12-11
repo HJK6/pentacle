@@ -119,7 +119,7 @@ def test_direct_tell_backfill_replays_only_bounded_keys_without_subscription(tmp
     from test_thread_brief import OPERATOR
     from thread_delivery_events import DIRECT_TELL_BACKFILL, OUTBOX_ROLLOUT_AT, TELL_CURSOR
     from thread_peer_ingress import TELL_CURSOR as PEER_TELL_CURSOR
-    import thread_subscription
+    import thread_delivery_cutover
 
     async def journey(h):
         ledger, filing = await setup_filing(h)
@@ -142,7 +142,7 @@ def test_direct_tell_backfill_replays_only_bounded_keys_without_subscription(tmp
         def unexpected_admission(*args, **kwargs):
             pytest.fail("an unattested direct recipient entered subscription admission")
 
-        monkeypatch.setattr(thread_subscription, "admit", unexpected_admission)
+        monkeypatch.setattr(thread_delivery_cutover, "subscription", unexpected_admission)
         await filing.tick()
         await filing.tick()
         result = await ledger.request("timeline", {"stream": SEAT_B}, OPERATOR)
