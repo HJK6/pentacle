@@ -86,4 +86,6 @@ def test_claude_trust_dialog_uses_existing_readiness_failure_without_input(
     monkeypatch.setattr(spawnctl_mod, "BOOT_READY_HARD_DEADLINE_S", 0.01)
     outcome, tmux = asyncio.run(run())
     assert outcome.ready is False
+    assert outcome.reason == "claude_folder_trust_required"
+    assert outcome.polls == 1
     assert tmux.keys == []

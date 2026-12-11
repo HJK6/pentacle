@@ -16,6 +16,7 @@ from boot_ready import (  # noqa: E402
     claude_prompt_ready,
     claude_prompt_in_active_draft,
     claude_prompt_submitted,
+    claude_tui_readiness,
     codex_prompt_in_active_draft,
     codex_prompt_submitted,
     submission_proven_after,
@@ -66,6 +67,21 @@ def test_managed_claude_manual_mode_is_ready_with_an_empty_composer() -> None:
 def test_managed_claude_trust_dialog_is_not_ready() -> None:
     pane = "Claude Code\nQuick safety check: Is this a project you trust?\n❯ No, exit"
     assert claude_prompt_ready(pane) is False
+
+
+def test_claude_historical_trust_dialog_leaves_current_composer_ready() -> None:
+    pane = (
+        "Quick safety check: Is this a project you trust?\n"
+        "❯ 1. Yes, I trust this folder\n  2. No, exit\n\n"
+        + CLAUDE_MANAGED_BOOT
+    )
+    assert claude_tui_readiness(pane) == "ready"
+    assert claude_prompt_ready(pane) is True
+
+
+def test_claude_login_screen_is_not_a_folder_trust_prompt() -> None:
+    pane = "Quick safety check\n❯ 1. Yes, I trust this folder\nSign in to continue\n"
+    assert claude_tui_readiness(pane) == "not_ready"
 
 
 # -- codex ---------------------------------------------------------------------

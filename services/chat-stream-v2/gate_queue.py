@@ -999,8 +999,8 @@ class GateQueue:
                     results = reply["results"]
                     states = set(results.values())
                     remaining = reply.get("remaining") or []
-                    state = ("identity_mismatch" if "identity_mismatch" in states
-                             else "pending" if remaining
+                    state = ("pending" if remaining
+                             else "identity_mismatch" if "identity_mismatch" in states
                              else "done" if "killed" in states or reply.get("lock") == "removed" else "not_running")
                     outcome = {"state": state, "results": results, "lock": reply.get("lock")}
                     if remaining:
