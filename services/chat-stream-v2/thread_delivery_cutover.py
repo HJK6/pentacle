@@ -126,6 +126,29 @@ def report_for_announcement(conn, row):
     return recorded(conn, "parent", ("report", row["from_stream_id"], row["report_id"]))
 
 
+def report_admission(conn, row):
+    """Typed acknowledgment that the selected parent's ready notice is durably queued.
+
+    Only the exact saved decision, its own live outbox row, recipient, generation
+    and source earn it. It claims queue custody, never native delivery."""
+    subject = ("report", row["from_stream_id"], row["report_id"])
+    saved = report_for_announcement(conn, row)
+    if not saved or not saved["decision"] or not saved.get("delivery_id"):
+        return None
+    stream, generation = saved["decision"]["seat"]
+    notice = conn.execute("""SELECT * FROM v2_outbound_notices WHERE notice_id=?
+        AND (delivered_at IS NOT NULL OR terminal_at IS NULL)""", (saved["delivery_id"],)).fetchone()
+    if (notice is None or stream != notice["recipient_stream_id"] or stream != row.get("to_stream_id")
+            or json.loads(notice["metadata"] or "{}").get("root_generation") != generation):
+        return None
+    from thread_source_events import outbound_subjects
+
+    if outbound_subjects(conn, notice) != (subject,):
+        return None
+    return {"state": "admitted", "report_id": row["report_id"], "notice_id": notice["notice_id"],
+            "recipient_stream_id": stream, "recipient_generation": generation, "source": list(subject)}
+
+
 def lead_timing(conn, timing, digest):
     """Existing held work keeps its reservation. Only new decisions can fall back."""
     if timing != "next_wake":

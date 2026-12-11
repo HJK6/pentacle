@@ -1668,3 +1668,96 @@ def test_inline_advisor_rule_rejects_client_stamp():
         cli._report_payload_from_args(_args(
             status="progress", msg_id=0, result=json.dumps({"extras": {"advisor_rule": rule}})))
     assert rejected.value.code == "advisor_rule_invalid"
+
+
+def _admitted_notice(report_id="report-1", parent="hostb:leader", **overrides):
+    notice = "child-report-ready-v2-" + report_id
+    admission = {
+        "state": "admitted", "report_id": report_id, "notice_id": notice,
+        "recipient_stream_id": parent, "recipient_generation": "gen-parent",
+        "source": ["report", "hostb:codex-x", report_id],
+    }
+    admission.update(overrides)
+    return {
+        "delivery_status": "proof_unavailable", "do_not_resubmit": True, "action_committed": False,
+        "tell_id": notice, "ledger_row_id": 9, "to_stream_id": parent, "admission": admission,
+    }
+
+
+def _report_with(monkeypatch, tmp_path, notice, **reply):
+    async def fake_report_once(config, request, timeout):
+        return {"type": "report.ok", "report_id": request["report_id"], "ledger_row_id": 5,
+                "durability_ack": True, "to_stream_id": "hostb:leader", "notice_delivery": notice, **reply}
+
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hostb", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hostb:codex-x")
+    monkeypatch.setattr(cli, "report_once", fake_report_once)
+    monkeypatch.setattr(cli, "fetch_snapshot", lambda *_args, **_kwargs: {"sessions": [{
+        "stream_id": "hostb:codex-x", "self_close_on_completion": True,
+        "online": True, "parent_stream_id": "hostb:leader",
+    }]})
+
+
+def test_report_admitted_parent_notice_pending_proof_exits_zero_with_warning(monkeypatch, capsys, tmp_path):
+    _report_with(monkeypatch, tmp_path, _admitted_notice())
+    assert cli.report(_args()) == 0
+    err = capsys.readouterr().err
+    assert "admitted" in err and "proof_unavailable" in err and "child-report-ready-v2-report-1" in err
+    assert "do not resubmit" in err.lower()
+
+
+@pytest.mark.parametrize("override", [
+    {"state": "pending"},
+    {"report_id": "report-other"},
+    {"recipient_stream_id": "hostb:wrong-parent"},
+    {"notice_id": "child-report-ready-v2-other"},
+])
+def test_report_misaddressed_or_partial_admission_keeps_exit_seven(monkeypatch, capsys, tmp_path, override):
+    _report_with(monkeypatch, tmp_path, _admitted_notice(**override))
+    assert cli.report(_args()) == 7
+    assert "parent notice not delivered" in capsys.readouterr().err
+
+
+def test_report_without_admission_keeps_exit_seven(monkeypatch, capsys, tmp_path):
+    notice = _admitted_notice()
+    notice.pop("admission")
+    _report_with(monkeypatch, tmp_path, notice)
+    assert cli.report(_args()) == 7
+
+
+def test_report_terminate_evaluates_close_after_admitted_notice(monkeypatch, capsys, tmp_path):
+    _report_with(monkeypatch, tmp_path, _admitted_notice(), closed=True)
+    assert cli.report(_args(msg_id=None, terminate=True)) == 0
+
+
+def test_report_terminate_close_failure_is_not_masked_by_missing_notice(monkeypatch, capsys, tmp_path):
+    notice = _admitted_notice()
+    notice.pop("admission")
+    _report_with(monkeypatch, tmp_path, notice, closed=False, close_error="close_ladder_failed")
+    assert cli.report(_args(msg_id=None, terminate=True)) == 5
+    err = capsys.readouterr().err
+    assert "parent notice not delivered" in err and "terminate close failed: close_ladder_failed" in err
+
+
+def test_report_terminate_closed_with_unsatisfied_notice_exits_seven(monkeypatch, capsys, tmp_path):
+    notice = _admitted_notice()
+    notice.pop("admission")
+    _report_with(monkeypatch, tmp_path, notice, closed=True)
+    assert cli.report(_args(msg_id=None, terminate=True)) == 7
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_report_saved_close_intent_keeps_the_notice_exit(monkeypatch, capsys, tmp_path, admitted):
+    notice = _admitted_notice()
+    if not admitted:
+        notice.pop("admission")
+    _report_with(monkeypatch, tmp_path, notice)
+    closes = []
+
+    async def fake_close_once(config, stream_id, **kwargs):
+        closes.append(stream_id)
+        return {"type": "close.deferred", "intent_saved": True}
+
+    monkeypatch.setattr(cli, "close_once", fake_close_once)
+    assert cli.report(_args(msg_id=None, terminate=True)) == (0 if admitted else 7)
+    assert closes == ["hostb:codex-x"]
