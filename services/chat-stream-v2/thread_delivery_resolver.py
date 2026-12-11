@@ -10,7 +10,7 @@ from thread_placement import ASSIGNMENT
 from thread_source_events import AUTHORITY_RESTORE_NOTICES, RULING_PREFIXES
 
 TIMING_ORDER = {"immediate": 0, "next_wake": 1, "record_only": 2, "dropped": 3}
-UPGRADED_DESK_IMMEDIATE = {"gate_queue", "screen_monitor", "wmi_daily_brief"}
+UPGRADED_DESK_IMMEDIATE = {"daemon_restart", "gate_queue", "screen_monitor", "wmi_daily_brief"}
 # The ruling projection below only specializes typed result carriers. Those
 # bypass desk digest admission unless the actual result is a clean spawn.
 IMMEDIATE_NOTICES = PRIMARY_KINDS | set(RULING_PREFIXES.values()) | AUTHORITY_RESTORE_NOTICES | UPGRADED_DESK_IMMEDIATE | {
