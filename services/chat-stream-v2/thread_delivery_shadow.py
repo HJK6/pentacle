@@ -303,7 +303,7 @@ def _observe(conn, row, rules, composite, desk):
                       "rule": selected["rule"], "default": selected["is_default"],
                       "delivery_id": subject[2], "path": "outbox"}
             return {"decisions": [result], "legacy": saved["legacy"], "kind": event.kind,
-                    "detail": event.detail, "lookup": {}, "mode": "active"}
+                    "detail": event.detail, "lookup": {}, "mode": "active", "reason": None}
     if event.kind == "request" and (stored := requests.stored_decisions(conn, subject)) is not None:
         # The request path already decided by the resolver; record that decision, not a later one.
         decisions = [{"role": item["role"], "recipient": item["recipient"], "timing": item["timing"],

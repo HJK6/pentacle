@@ -1,6 +1,7 @@
 """Compare shadow and actual delivery records by their exact source and logical ID."""
 
 from collections import Counter, defaultdict
+from hashlib import sha256
 
 import thread_delivery_events as delivery
 import thread_delivery_shadow as shadow
@@ -38,7 +39,7 @@ def audit(conn, since=None):
     activation = shadow._activation(conn)
     result = {"available": True, "activation": activation, "paths": {}, "lookups": {}, "default_rows": {},
               "coverage": {"filed": 0, "recorded": 0, "missing": 0, "empty": 0, "by_recipient": []},
-              "reasons": {}, "disagreements": []}
+              "reasons": {}, "disagreements": [], "compatibility": {"missing_reason": _missing({})}}
     if activation is None:
         return result
     opening = shadow.activation_second(activation)
@@ -54,6 +55,7 @@ def audit(conn, since=None):
     defaults = {row["id"]: dict(subscriptions._default_result(row), count=0)
                 for row in subscriptions.rows(conn, defaults=True)}
     reasons = Counter()
+    missing_reason = {}
     disagreements = {}
     coverage_by_recipient = defaultdict(dict)
 
@@ -85,7 +87,10 @@ def audit(conn, since=None):
         source = _subject(item)
         observation = sources.object_json(item["observation"])
         records[source] = observation
-        if reason := observation["reason"]:
+        if "reason" not in observation:
+            # Older active tracking rows omit the field; count each source once, never as a reason.
+            missing_reason[source] = sha256(item["observation"].encode()).hexdigest()
+        elif reason := observation["reason"]:
             reasons[reason] += 1
         if not observation["decisions"]:
             result["coverage"]["empty"] += 1
@@ -149,8 +154,15 @@ def audit(conn, since=None):
         coverage["by_recipient"].append({"stream": stream, "generation": generation, "cohort": cohort,
                                           "sources": len(checked), "recorded": sum(checked.values())})
     result.update(paths=dict(paths), lookups=dict(lookups), default_rows=defaults,
-                  reasons=dict(reasons), disagreements=list(disagreements.values()))
+                  reasons=dict(reasons), disagreements=list(disagreements.values()),
+                  compatibility={"missing_reason": _missing(missing_reason)})
     return result
+
+
+def _missing(fingerprints):
+    return {"count": len(fingerprints), "examples": [
+        {"source": list(source), "fingerprint": fingerprint}
+        for source, fingerprint in sorted(fingerprints.items())[:EXAMPLES]]}
 
 
 def lines(result):
@@ -166,6 +178,8 @@ def lines(result):
                     f"{recipient['recorded']} of {recipient['sources']} linked sources recorded")
     for reason, count in sorted(result["reasons"].items()):
         text.append(f"  {reason.replace('_', ' ')} {count}")
+    if missing := result["compatibility"]["missing_reason"]["count"]:
+        text.append(f"  missing reason {missing} (older observations, not a disagreement)")
     for path, row in sorted(result["paths"].items()):
         counts = ", ".join(f"{category.replace('_', ' ')} {row[category]}" for category in CATEGORIES)
         text.append(f"  {path}: {row['compared']} exact joins, {counts}")
