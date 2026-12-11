@@ -185,12 +185,12 @@ def test_completion_subscription_admits_one_match_and_preserves_default_inputs(
                 assert delivery_rows == []
 
             def notices(conn):
-                return list(conn.execute("SELECT notice_id, kind, json_extract(metadata,'$.lane_event_id') "
-                    "FROM v2_outbound_notices WHERE kind IN (?, 'front_desk_held')", (NOTICE_KIND,)))
+                return list(conn.execute("SELECT notice_id, kind, json_extract(metadata,'$.thread_subject[2]') "
+                    "FROM v2_outbound_notices WHERE kind IN ('thread_delivery', 'front_desk_held')"))
 
             original = [tuple(row) for row in await store.submit(notices)]
             assert original == ([(admitted["notice_id"],
-                "front_desk_held" if expected == "next_wake" else NOTICE_KIND, event_id)] if expected else [])
+                "front_desk_held" if expected == "next_wake" else "thread_delivery", event_id)] if expected else [])
 
             def replay_lane_events(conn):
                 with conn:

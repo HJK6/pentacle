@@ -54,11 +54,11 @@ def test_managed_blocker_copy_has_a_row_carrier(tmp_path):
             await filing.tick()
             return await _carriers(h, ("tell", SEAT_B, "tell:" + identity))
 
-        legacy = await blocker("legacy-blocker")
-        assert [(kind, seat) for kind, seat, _ in legacy] == [("spec_completion_subscription", SEAT_A)]
-        await _baseline_switch(h, SUBSCRIPTIONS)
-        current = await blocker("switched-blocker")
+        # The legacy selector is retired: every managed copy is the resolver's row carrier.
+        first = await blocker("first-blocker")
+        current = await blocker("second-blocker")
         assert h.inputs_at(SEAT_B) == 2
+        assert [(kind, seat) for kind, seat, _ in first] == [("thread_delivery", SEAT_A)]
         assert [(kind, seat) for kind, seat, _ in current] == [("thread_delivery", SEAT_A)]
 
     _run(tmp_path, journey, front_desk=True)

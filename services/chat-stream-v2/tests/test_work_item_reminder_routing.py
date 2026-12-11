@@ -83,6 +83,15 @@ async def test_fourth_repeat_copies_desk_once_with_lead_name(tmp_path, monkeypat
         assert "repeat 4, first sent " in inputs[-1][1]
         await sweep(s, tracking_clock)
         assert await dispatch(s) == 0
+        # The stock counts tool counts every delivered reminder once, the :desk escalation as its own notice.
+        from pathlib import Path
+
+        query = (Path(__file__).resolve().parents[1] / "tools/work_tracking_counts.sql").read_text()
+        counted = await s.store.submit(lambda conn: sum(row[-1] for row in conn.execute(query) if row[0] == "alert"))
+        rows = await notices(s)
+        desk_copies = [row for row in rows if row["notice_id"].endswith(":desk")]
+        assert len(desk_copies) == 1 and desk_copies[0]["delivered_at"]
+        assert counted == len(rows) == 6
 
 
 @pytest.mark.asyncio

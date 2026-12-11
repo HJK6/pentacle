@@ -450,7 +450,7 @@ def test_blocker_row_delivers_an_original_input_once(tmp_path, monkeypatch):
         await communicate(SEAT_A, "desk-owned", "BLOCKER Already delivered to the desk")
         await queue.drain_once()
         [notice] = await h.store.submit(lambda conn: conn.execute(
-            "SELECT notice_id, tell_id, delivered_at FROM v2_outbound_notices WHERE kind=?", (NOTICE_KIND,),
+            "SELECT notice_id, tell_id, delivered_at FROM v2_outbound_notices WHERE kind='thread_delivery'",
         ).fetchall())
         delivery = await h.store.get_tell_delivery(notice["tell_id"])
         assert notice["delivered_at"] is not None and delivery["delivery"]["proof_event_id"]
@@ -510,9 +510,17 @@ def test_subscription_rows_use_filing_cutoffs_and_publication_details(tmp_path):
         await filing.tick()
 
         async def notice_events():
-            return await h.store.submit(lambda conn: {row[0] for row in conn.execute(
-                "SELECT json_extract(metadata,'$.lane_event_id') FROM v2_outbound_notices WHERE kind=?", (NOTICE_KIND,),
-            )})
+            from thread_subscription import _delivery_id
+
+            # Each admitted lane event keeps its deterministic member ID on the row carrier.
+            def read(conn):
+                events = [row[0] for row in conn.execute(
+                    "SELECT subject_id FROM v2_thread_filing_state WHERE source=? AND subject_stream=''", (NOTICE_KIND,))]
+                return {event for event in events if conn.execute(
+                    "SELECT 1 FROM v2_outbound_notices WHERE notice_id=? AND kind='thread_delivery'",
+                    (_delivery_id(event),)).fetchone()}
+
+            return await h.store.submit(read)
         assert await notice_events() == set(admitted)
 
         assert (await ledger.request("subscription.remove", selector, OPERATOR))["removed"]

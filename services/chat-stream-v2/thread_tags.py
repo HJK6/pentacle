@@ -30,9 +30,12 @@ HEARTBEAT_MODE = "heartbeat.mode"
 HEARTBEAT_IDLE = "heartbeat.idle_minutes"
 DEFAULTS = {
     REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
-    SUBSCRIPTION_DELIVERY: "off", PARENT_REPORT_DELIVERY: "off", SUBSCRIBER_TIMING: "off",
+    SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "off", SUBSCRIBER_TIMING: "off",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
 }
+# Managed desk copies and item reminders always use the rows. The key stays readable;
+# a stored off is not in effect and cannot be set again.
+RETIRED = frozenset({SUBSCRIPTION_DELIVERY})
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
@@ -171,6 +174,8 @@ def setting_value(name, value):
 def setting(conn, name):
     if not isinstance(name, str) or name not in DEFAULTS:
         raise ValueError("thread_setting_invalid")
+    if name in RETIRED:
+        return DEFAULTS[name]
     row = conn.execute("SELECT v FROM kv WHERE k=?", (name,)).fetchone()
     if row:
         try:
@@ -182,6 +187,8 @@ def setting(conn, name):
 
 def set_setting(conn, name, value):
     value = setting_value(name, value)
+    if name in RETIRED and value != DEFAULTS[name]:
+        raise ValueError("thread_setting_retired")
     conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                  (name, value))
     if name == FILING and value == "on":

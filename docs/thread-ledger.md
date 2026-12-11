@@ -359,12 +359,16 @@ its backlink to the primary reminder.
 
 ## Resolver cutover
 
-Three independent settings default to `off`:
+Managed desk copies and item reminders always use the rows. An addressed
+blocker still reaches its named seat. Its separately subscribed desk copy
+requires proved lane and recipient evidence. Next-wake desk members retain
+their original delivery IDs. Item reminders resolve from the default rows
+even with filing off; with filing off the only thread write is the saved
+admission. The former `thread.delivery.subscriptions.enabled` key is
+retired: it reads back `on (retired)` and setting it to `off` is refused.
 
-- `thread.delivery.subscriptions.enabled` uses the managed desk rows and
-  tracking defaults. An addressed blocker still reaches its named seat.
-  Its separately subscribed desk copy requires proved lane and recipient
-  evidence. Next-wake desk members retain their original delivery IDs.
+Two independent settings default to `off`:
+
 - `thread.delivery.parent_report.enabled` uses the parent role for the
   existing synchronous child-ready notice. A placed failure also reaches
   the lane owner immediately, with one copy when the two seats coincide.
