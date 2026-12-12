@@ -412,16 +412,25 @@ class TranscribeRouteTest(unittest.TestCase):
 
     def test_dropped_segments_are_logged_once_without_transcript_text(self):
         self.scripted(self.truncated_take(), [self.seg(0.0, 20.0, 'x', 0.87, 0)])
-        with mock.patch.object(mic_server, 'log') as log:
+        with mock.patch.object(mic_server, 'log') as log, \
+                mock.patch.object(mic_server, 'audio_duration_s', return_value=34.4):
             status, _ = self.post_audio('/transcribe?prompt_profile=fleet')
         self.assertEqual(status, 200)
         self.assertEqual(log.call_count, 1)
         line = log.call_args.args[0]
         self.assertIn('dropped 3 segment(s)', line)
-        self.assertIn('20.0s', line)
+        self.assertIn('20.0s of 34.4s audio', line)
         self.assertIn('0.87', line)
         for word in ('One', 'four', 'seven', 'nine', 'eleven'):
             self.assertNotIn(word, line)
+
+    def test_logged_dropped_seconds_never_exceed_the_audio(self):
+        self.scripted([self.seg(0.0, 30.0, 'phantom words', 0.8, 0)],
+                      [self.seg(0.0, 30.0, 'x', 0.8, 0)])
+        with mock.patch.object(mic_server, 'log') as log:
+            status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual((status, body['text']), (200, ''))
+        self.assertIn('1.5s of 1.5s audio', log.call_args.args[0])
 
     def test_nothing_dropped_logs_nothing(self):
         self.scripted(self.truncated_take(), [self.seg(0.0, 20.0, 'x', 0.1, 0)])

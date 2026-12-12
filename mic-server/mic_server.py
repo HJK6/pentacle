@@ -1301,8 +1301,11 @@ class MicHandler(BaseHTTPRequestHandler):
                 return
 
             if decision.dropped:
-                dropped_s = sum(float(getattr(s, "end", 0.0)) - float(getattr(s, "start", 0.0))
-                                for s in decision.dropped)
+                # A phantom segment can claim the whole 30 s window; clamp to the audio.
+                dropped_s = sum(
+                    max(0.0, min(float(getattr(s, "end", 0.0)), duration_s)
+                        - float(getattr(s, "start", 0.0)))
+                    for s in decision.dropped)
                 score = ("not taken" if not decision.rescored else
                          "unavailable" if decision.score is None else f"{decision.score:.2f}")
                 log(f"transcribe: dropped {len(decision.dropped)} segment(s), {dropped_s:.1f}s "
