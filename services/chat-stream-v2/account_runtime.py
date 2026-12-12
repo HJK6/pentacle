@@ -379,6 +379,10 @@ class AccountRuntime:
                 row=await self.store.fetch_session(*self.sessions.split(source))
                 return bool(row and row.get("session_generation")==auth.get("session_generation")
                     and (row.get("account_binding") or {}).get("alias")==alias)
+        elif actor==__import__("provider_cli_upgrade").SERVICE_ACTOR:
+            # Only the open operation's sealed canary, for its own cell's account.
+            import provider_cli_upgrade
+            return await self.store.submit(lambda c:provider_cli_upgrade.sealed_choice(c,message,alias))
         elif actor=="daemon:host-transfer":
             from store_host_transfer import load
             target=f"{message.get('host')}:{message.get('session_name')}"
@@ -594,13 +598,17 @@ class AccountRuntime:
                 from account_store import transaction
                 with transaction(a.conn):
                     current=check(a,binding)
-                    hold=a.conn.execute("SELECT held_until FROM v2_spawn_admission_hold WHERE host=?",(binding.host,)).fetchone()
-                    if hold and hold[0]>self.clock():
+                    from store import hold_applies
+                    hold=a.conn.execute("SELECT held_until,provider FROM v2_spawn_admission_hold WHERE host=?",(binding.host,)).fetchone()
+                    if hold and hold[0]>self.clock() and hold_applies(hold,binding.provider):
                         import qualification_admission
-                        if (qualification_admission.active_cell(a.conn, message or {}, self.clock(),
-                                    claimed=True, binding=binding.public()) is None
-                                or message["host"] != binding.host
-                                or row["stream_id"] != f"{binding.host}:{message['session_name']}"):
+                        import provider_cli_upgrade
+                        same_seat=(message.get("host")==binding.host
+                                   and row["stream_id"]==f"{binding.host}:{message.get('session_name')}")
+                        canary=provider_cli_upgrade.canary_admits(a.conn,message,self.clock(),host=binding.host,
+                            session_name=message.get("session_name"),binding=binding.public())
+                        if not same_seat or (canary is None and qualification_admission.active_cell(
+                                a.conn, message or {}, self.clock(), claimed=True, binding=binding.public()) is None):
                             raise AccountError("provider_cli_pin_unavailable",reason="admission_hold")
                     consumer_current(a,binding.host,getattr(self.sessions,"local_host",None),self.clock())
                     if current!=pin: raise AccountError("provider_cli_pin_mismatch",reason="pin_changed_during_verification")

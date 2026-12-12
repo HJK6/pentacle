@@ -1,0 +1,136 @@
+"""A provider-scoped admission hold refuses only that provider at every admission site."""
+import asyncio
+import json
+
+import pytest
+
+from provider_accounts import AccountError
+from store import _admission_held, hold_view
+from .test_connection_logging import daemon  # noqa: F401 - fixture
+from .test_fleet_account_controls import HOST, PROVIDERS, account_daemon, operator, spawn_request
+
+OTHER = {"codex": "claude", "claude": "codex"}
+
+
+def scoped_hold(conn, provider, *, until=4102444800.0, reason="provider upgrade"):
+    conn.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at,provider) VALUES (?,?,?,?,?)",
+                 (HOST, until, reason, 1.0, provider))
+    conn.commit()
+
+
+async def write(store, fn):
+    return await store.submit(fn)
+
+
+@pytest.mark.parametrize("scope", PROVIDERS)
+@pytest.mark.parametrize("keyed", [False, True], ids=["reserve", "atomic-claim"])
+def test_scoped_hold_refuses_only_its_provider_at_spawn_admission(daemon, tmp_path, scope, keyed):  # noqa: F811
+    async def run():
+        async with account_daemon(daemon, tmp_path) as (runtime, native), operator(daemon) as socket:
+            await write(daemon.store, lambda c: scoped_hold(c, scope))
+            for provider in PROVIDERS:
+                request = spawn_request(provider, alias="primary")
+                if keyed:
+                    request["idempotency_key"] = f"scope-{provider}-{'k' * 20}"
+                reply = await socket.rpc(request)
+                if provider == scope:
+                    assert reply.get("error_code") == "spawn_frozen", reply
+                else:
+                    assert reply["type"] == "spawn.ok", reply
+            status = await daemon.spawnctl.spawn_status({"target": "absent", "host": HOST}, HOST)
+            assert status["hold"]["provider"] == scope
+    asyncio.run(run())
+
+
+def test_unscoped_and_deploy_freeze_over_scoped_hold_refuse_both(daemon, tmp_path):  # noqa: F811
+    async def run():
+        async with account_daemon(daemon, tmp_path) as (runtime, native), operator(daemon) as socket:
+            await write(daemon.store, lambda c: scoped_hold(c, "codex"))
+            # A deploy/operator freeze over an upgrade hold becomes host-wide.
+            await daemon.store.set_spawn_admission_hold(HOST, held_until=runtime.clock() + 600, reason="deploy")
+            held = await daemon.store.get_spawn_admission_hold(HOST)
+            assert "provider" not in held
+            for provider in PROVIDERS:
+                reply = await socket.rpc(spawn_request(provider, alias="primary"))
+                assert reply.get("error_code") == "spawn_frozen", reply
+            assert native.created == 0
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scope", PROVIDERS)
+def test_admit_launch_refuses_only_the_scoped_provider(daemon, tmp_path, scope):  # noqa: F811
+    async def run():
+        async with account_daemon(daemon, tmp_path) as (runtime, native):
+            await write(daemon.store, lambda c: scoped_hold(c, scope))
+            for provider in PROVIDERS:
+                account = await runtime.run(lambda a, p=provider: a.select(host=HOST, provider=p, alias="primary"))
+                row = {"provider": provider, "session_generation": "g-" + provider, "account_binding": account.public(),
+                       "host": HOST, "stream_id": f"{HOST}:admit-{provider}"}
+                message = {"host": HOST, "session_name": "admit-" + provider}
+                if provider == scope:
+                    with pytest.raises(AccountError, match="provider_cli_pin_unavailable"):
+                        await runtime.admit_launch(row, message=message)
+                else:
+                    await runtime.admit_launch(row, message=message)
+    asyncio.run(run())
+
+
+def test_store_admission_check_scope_semantics():
+    import sqlite3
+    from store import SPAWN_ADMISSION_HOLD_DDL
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(SPAWN_ADMISSION_HOLD_DDL)
+    scoped_hold(conn, "codex")
+    assert _admission_held(conn, HOST, 2.0, "codex")
+    assert not _admission_held(conn, HOST, 2.0, "claude")
+    assert _admission_held(conn, HOST, 2.0, None)  # an unresolved provider counts as a match
+    assert _admission_held(conn, HOST, 2.0)
+    conn.execute("UPDATE v2_spawn_admission_hold SET provider=NULL")
+    assert _admission_held(conn, HOST, 2.0, "claude") and _admission_held(conn, HOST, 2.0, "codex")
+    assert "provider" not in hold_view(conn.execute("SELECT * FROM v2_spawn_admission_hold").fetchone())
+
+
+def seal_canary(conn, provider, request, *, generation="canary-gen", account="primary"):
+    from provider_cli_upgrade import KEY
+    held = hold_view(conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?", (HOST,)).fetchone())
+    value = {"operation_id": "op-1", "provider": provider, "state": "rolling",
+             "canary": {"host": HOST, "session_name": request["session_name"], "request": request,
+                        "hold": held, "account": account, "generation": generation}}
+    conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (KEY + provider, json.dumps(value)))
+    conn.commit()
+
+
+@pytest.mark.parametrize("case", ["sealed", "unmarked", "altered", "foreign-hold", "closed-operation"])
+def test_sealed_canary_is_the_only_request_admitted_under_its_own_hold(daemon, tmp_path, case):  # noqa: F811
+    async def run():
+        async with account_daemon(daemon, tmp_path) as (runtime, native):
+            await write(daemon.store, lambda c: scoped_hold(c, "codex"))
+            request = {**spawn_request("codex", alias="primary"), "session_name": "upgrade-canary",
+                       "idempotency_key": "c" * 32, "visibility": "hidden", "objective": "Provider CLI upgrade canary"}
+            request.pop("type")
+            account = await runtime.run(lambda a: a.select(host=HOST, provider="codex", alias="primary"))
+            from provider_cli_upgrade import canary_auth, wire_fields
+            await write(daemon.store, lambda c: seal_canary(c, "codex", wire_fields(request), generation=account.generation))
+            message = {**request, "_provider_cli_upgrade_canary": "op-1", "_auth_context": canary_auth()}
+            if case == "unmarked":
+                message.pop("_provider_cli_upgrade_canary")
+            elif case == "altered":
+                message["objective"] = "Something else"
+            elif case == "foreign-hold":
+                await daemon.store.set_spawn_admission_hold(HOST, held_until=runtime.clock() + 600, reason="deploy")
+            elif case == "closed-operation":
+                await write(daemon.store, lambda c: (c.execute(
+                    "UPDATE kv SET v=json_set(v,'$.state','rolled_back') WHERE k='provider_cli.upgrade:codex'"), c.commit()))
+            if case == "sealed":
+                reply = await daemon.spawnctl.spawn(message, HOST)
+                assert reply["type"] == "spawn.ok", reply
+            else:
+                from sessions import VerbError
+                with pytest.raises((VerbError, AccountError)) as exc:
+                    await daemon.spawnctl.spawn(message, HOST)
+                # Refused at the carried-choice check or at the hold, never admitted.
+                assert str(getattr(exc.value, "code", exc.value)) in {
+                    "spawn_frozen", "account_control_unauthorized", "provider_cli_pin_unavailable"}, exc.value
+            assert native.created == (1 if case == "sealed" else 0)
+    asyncio.run(run())
