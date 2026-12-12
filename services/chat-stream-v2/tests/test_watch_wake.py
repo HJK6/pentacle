@@ -200,7 +200,7 @@ def test_terminal_notice_survives_child_recovery(tmp_path, terminal_status, opt_
                                      "reason": "recovery regression"})
             notice = await store.submit(lambda c: dict(c.execute(
                 "SELECT * FROM v2_outbound_notices").fetchone()))
-            assert notice["kind"] == ("reconciler" if terminal_status == "death" else "report")
+            assert notice["kind"] == ("reconciler" if terminal_status == "death" else "thread_delivery")
             assert not notice["delivered_at"] and not notice["terminal_at"]
             sessions.tmux = SimpleNamespace(session_state=lambda name: "alive",
                                             pane_identity=lambda name: {"pane_pid": "999"})

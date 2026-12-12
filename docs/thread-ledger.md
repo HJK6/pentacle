@@ -364,14 +364,17 @@ blocker still reaches its named seat. Its separately subscribed desk copy
 requires proved lane and recipient evidence. Next-wake desk members retain
 their original delivery IDs. Item reminders resolve from the default rows
 even with filing off; with filing off the only thread write is the saved
-admission. The former `thread.delivery.subscriptions.enabled` key is
-retired: it reads back `on (retired)` and setting it to `off` is refused.
+admission. A terminal report's synchronous child-ready notice always uses
+the parent role, at the parent's current generation, whatever filing is
+set to. A placed failure also reaches the lane owner immediately, with one
+copy when the two seats coincide. A replay re-finds the report's own
+notice and never queues a new one. The former
+`thread.delivery.subscriptions.enabled` and
+`thread.delivery.parent_report.enabled` keys are retired: each reads back
+`on (retired)` and setting it to `off` is refused.
 
-Two independent settings default to `off`:
+One independent setting defaults to `off`:
 
-- `thread.delivery.parent_report.enabled` uses the parent role for the
-  existing synchronous child-ready notice. A placed failure also reaches
-  the lane owner immediately, with one copy when the two seats coincide.
 - `thread.delivery.subscriber_timing.enabled` lets an authorized subscriber
   choose timing from rows. A typed notice retains a proved named recipient.
   A notice addressed to the desk takes its timing from the matching desk
@@ -393,10 +396,13 @@ occurrences. The lane owner's structured blocker and failure rows keep
 their immediate floor.
 
 The audit's `delivery_cutover` section compares each active admission
-against its retained legacy decision. A batch carrier proves transport
-for its exact members and does not count as a second member decision.
-Switch-off returns new admissions to the old path. Before reinstalling an
-older binary, turn all switches off and settle the candidate's queued work.
+against its retained legacy decision; an admission whose old path is
+retired counts as `retired`. A batch carrier proves transport for its
+exact members and does not count as a second member decision. Switching
+`subscriber_timing` off returns its new admissions to the old path. The
+retired keys cannot be turned off; a rollback relies on their stored
+`on`. Before reinstalling an older binary, turn `subscriber_timing` off
+and settle the candidate's queued work.
 
 ## Requests
 

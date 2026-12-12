@@ -65,6 +65,7 @@ def test_managed_blocker_copy_has_a_row_carrier(tmp_path):
 
 
 def test_terminal_report_uses_parent_row_carrier(tmp_path, monkeypatch):
+    """Journey: a terminal report reaches its parent by the row carrier, and after a handoff the successor."""
     import asyncio
     import time
     from types import SimpleNamespace
@@ -127,9 +128,6 @@ def test_terminal_report_uses_parent_row_carrier(tmp_path, monkeypatch):
             await filing.tick()
             return await _carriers(h, ("report", SENDER, identity))
 
-        legacy = await terminal("legacy-report")
-        assert [(kind, seat) for kind, seat, _ in legacy] == [("report", SEAT_B)]
-        await _baseline_switch(h, PARENT_REPORT)
         current = await terminal("switched-report")
         assert [(kind, seat) for kind, seat, _ in current] == [("thread_delivery", SEAT_B)]
         assert await terminal("switched-report") == current
@@ -140,13 +138,13 @@ def test_terminal_report_uses_parent_row_carrier(tmp_path, monkeypatch):
         assert [(kind, seat, metadata["root_generation"]) for kind, seat, metadata in successor] == [
             ("thread_delivery", SEAT_A, h.gen[SEAT_A]),
         ]
-        assert inputs == [SEAT_B, SEAT_B, SEAT_A]
+        assert inputs == [SEAT_B, SEAT_A]
 
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("switched", [False, True])
-def test_report_with_late_parent_proof_succeeds_on_exact_admission(tmp_path, monkeypatch, switched):
+def test_report_with_late_parent_proof_succeeds_on_exact_admission(tmp_path, monkeypatch):
+    """Journey: a report to a busy parent exits 0 on its exact admission and never claims an inexact one."""
     import asyncio
     import time
     from types import SimpleNamespace
@@ -184,8 +182,6 @@ def test_report_with_late_parent_proof_succeeds_on_exact_admission(tmp_path, mon
         host, name = h.sessions.split(SENDER)
         await h.store.update_session(host, name, parent_stream_id=SEAT_B)
         await h.sessions.refresh()
-        if switched:
-            await _baseline_switch(h, PARENT_REPORT)
         identity = "late-proof-report"
         payload = json.dumps({"summary": "A terminal report to a busy parent", "findings": [],
                               "no_findings": True, "next_action": "Read the report"})
@@ -197,10 +193,6 @@ def test_report_with_late_parent_proof_succeeds_on_exact_admission(tmp_path, mon
         receipt = receipts[-1]["notice_delivery"]
         assert receipts[-1]["durability_ack"]
         assert receipt["delivery_status"] != "delivered"
-        if not switched:
-            # The legacy carrier has no row admission and keeps its existing exit.
-            assert "admission" not in receipt
-            return
         assert code == 0
         notice = child_report_ready_tell_id(identity)
         assert receipt["admission"] == {
@@ -240,8 +232,9 @@ def test_report_with_late_parent_proof_succeeds_on_exact_admission(tmp_path, mon
 
 
 def test_report_without_parent_binding_keeps_client_ready_event(tmp_path):
+    """Journey: a report whose parent has no binding keeps the client frame, a failure receipt and its admission."""
     from ledger import child_report_ready_tell_id
-    from thread_delivery_cutover import audit
+    from thread_delivery_cutover import audit, recorded
 
     async def journey(h):
         await setup_filing(h)
@@ -263,34 +256,27 @@ def test_report_without_parent_binding_keeps_client_ready_event(tmp_path):
                 "findings": [], "no_findings": True, "next_action": "Read the result", "_auth_context": h.peer(),
             })
 
-        await terminal("legacy-parent-unavailable")
-        assert [frame["report_id"] for frame in frames] == ["legacy-parent-unavailable"]
-        await _baseline_switch(h, PARENT_REPORT)
         identity = "resolved-parent-unavailable"
         result = await terminal(identity)
         assert result["durability_ack"]
         assert result["notice_delivery"]["error_code"] == "report_parent_binding_unavailable"
         await terminal(identity)
-        assert [(frame["report_id"], frame["parent_stream_id"]) for frame in frames] == [
-            ("legacy-parent-unavailable", parent), (identity, parent),
-        ]
+        assert [(frame["report_id"], frame["parent_stream_id"]) for frame in frames] == [(identity, parent)]
         comparison = (await h.store.read_feature(audit))["parent"]
-        assert comparison["different"] == 1
-        assert comparison["examples"][0]["legacy"] == [[parent, None], "immediate"]
-        assert comparison["examples"][0]["reason"] == "report_parent_binding_unavailable"
+        assert (comparison["admitted"], comparison["retired"], comparison["different"]) == (1, 1, 0)
+        saved = await h.store.read_feature(lambda conn: recorded(conn, "parent", ("report", SENDER, identity)))
+        assert (saved["decision"], saved["legacy"], saved["reason"]) == (None, None, "report_parent_binding_unavailable")
         assert await h.store.get_tell_delivery(child_report_ready_tell_id(identity)) is None
 
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize("switched", [False, True])
-def test_unattempted_desk_report_claim_keeps_retained_alias_parity(tmp_path, switched):
+def test_unattempted_desk_report_claim_keeps_retained_alias_parity(tmp_path):
+    """Journey: an unattempted parent notice queued before a desk move is claimed by the retained alias."""
     from ledger import child_report_ready_tell_id
 
     async def journey(h):
         await setup_filing(h)
-        if switched:
-            await _baseline_switch(h, PARENT_REPORT)
         h.server.ledger = Ledger(h.store, sessions=h.sessions)
         host, name = h.sessions.split(SENDER)
         await h.store.update_session(host, name, parent_stream_id=SEAT_A)
@@ -309,8 +295,7 @@ def test_unattempted_desk_report_claim_keeps_retained_alias_parity(tmp_path, swi
         notice = await h.store.claim_outbound_notice(notice_id, owner="fixture", lease_s=30, force=True)
         assert notice["tell_id"] == notice_id
         assert notice["recipient_stream_id"] == SEAT_B
-        if switched:
-            assert json.loads(notice["metadata"])["root_generation"] == h.gen[SEAT_B]
+        assert json.loads(notice["metadata"])["root_generation"] == h.gen[SEAT_B]
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -1004,6 +989,7 @@ def test_switched_restart_notice_wakes_the_desk_like_its_blocker_header(tmp_path
 
 @pytest.mark.parametrize("edited", ["daemon_restart", "gate_queue", "screen_monitor", "wmi_daily_brief"])
 def test_setting_seed_updates_only_the_old_exact_desk_defaults(tmp_path, edited):
+    """Journey: the boot upgrade moves only the seeded next-wake defaults, including daemon_restart, and keeps an edited one."""
     import thread_subscription as subscriptions
 
     async def journey(h):
@@ -1033,6 +1019,7 @@ def test_setting_seed_updates_only_the_old_exact_desk_defaults(tmp_path, edited)
 
 
 def test_restart_default_upgrade_leaves_the_desk_restart_row_alone(tmp_path):
+    """Journey: the boot upgrade makes the seeded daemon_restart default immediate and leaves the desk's own row alone."""
     import thread_subscription as subscriptions
 
     async def journey(h):

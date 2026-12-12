@@ -361,26 +361,11 @@ def resolved_notice(row, metadata):
             and isinstance(metadata.get("spec_id"), str))
 
 
-def _table(conn, name):
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
-
-
-def _default_rows(conn):
-    import thread_subscription as subscriptions
-
-    if _table(conn, subscriptions.TABLE):
-        return subscriptions.rows(conn, defaults=True)
-    # A store without an initialized thread ledger has no rows; use the rows its seed writes.
-    return [{"id": subscriptions._row_id(role, "any", "", kind, detail, True), "role": role, "selector": "any",
-             "selector_value": "", "kind": kind, "detail": detail, "timing": timing, "after_position": 0,
-             "is_default": 1} for role, kind, detail, timing in resolver.defaults()]
-
-
 def _record_admission(conn, subject, decision):
-    from thread_delivery_cutover import RETIRED, record
+    from thread_delivery_cutover import RETIRED, has_table, record
 
     # Absent ledger tables skip only the saved admission; any write error still rolls the pass back.
-    if _table(conn, "v2_thread_filing_state"):
+    if has_table(conn, "v2_thread_filing_state"):
         record(conn, "tracking", subject, decision, None, comparison=RETIRED)
 
 
@@ -388,7 +373,9 @@ def _tracking_decision(conn, notice_id, spec, lane, desk, owner, led, *, escalat
     detail = "work_item_tracking_desk" if escalation else KIND
     event = resolver.Event(("notice", "", notice_id), "notice", detail,
                            {"lane": lane, "work_item": spec}, "daemon", 0)
-    return next(iter(resolver.resolve(event, _default_rows(conn),
+    from thread_delivery_cutover import default_rows
+
+    return next(iter(resolver.resolve(event, default_rows(conn),
                                       desk=desk, owner=owner, led=led, parent=None)), None)
 
 

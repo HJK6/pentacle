@@ -78,18 +78,32 @@ def test_blocker_copy_uses_the_row_without_the_retired_switch(tmp_path, monkeypa
 
 
 def test_retired_switch_refuses_off_and_reads_back_effective_on(tmp_path):
-    """Journey: a store that already holds off upgrades to the resolver and reads back retired."""
+    """Journey: a store that already holds off upgrades to the resolver, reads back retired and still copies a blocker."""
     async def journey(h):
         def stored_off(conn):
             with conn:
                 conn.execute("INSERT INTO kv(k,v) VALUES (?, 'off')", (SUBSCRIPTIONS,))
 
         await h.store.submit(stored_off)
-        ledger, _ = await setup_filing(h)
+        ledger, filing = await setup_filing(h)
         readback = await ledger.request("setting.get", {"name": SUBSCRIPTIONS}, OPERATOR)
         assert (readback["value"], readback.get("retired")) == ("on", True)
         with pytest.raises(ValueError, match="thread_setting_retired"):
             await ledger.request("setting.set", {"name": SUBSCRIPTIONS, "value": "off"}, OPERATOR)
+
+        # The stored off is not in effect: the next blocker still gets its row-decided desk copy.
+        await _bind_lane_lead(h, SEAT_B)
+        await ledger.request("subscription.set", {
+            "all_led_lanes": True, "kind": "tell", "detail": "blocker", "timing": "immediate",
+        }, OPERATOR)
+        receipt = await h.tell(to_stream_id=SEAT_B, tell_id="stored-off-blocker", text="BLOCKER Fixture")
+        assert receipt["submission_confirmed"]
+        await filing.tick()
+        subject = ("tell", SEAT_B, "tell:stored-off-blocker")
+        carriers = await h.store.read_feature(lambda conn: [
+            (row["kind"], row["recipient_stream_id"]) for row in conn.execute("SELECT * FROM v2_outbound_notices")
+            if subject in outbound_subjects(conn, row)])
+        assert carriers == [("thread_delivery", SEAT_A)]
 
     _run(tmp_path, journey, front_desk=True)
 
@@ -142,10 +156,18 @@ async def test_failed_admission_write_keeps_the_reminder_for_the_next_pass(tmp_p
 
         monkeypatch.setattr(thread_delivery_cutover, "record", record)
         await seed_blocked(harness, tracking_clock[0])
+
+        def sequences(conn):
+            return {row[0]: row[1] for row in conn.execute("SELECT spec_id,sequence FROM v2_item_tracking")}
+
+        before = await harness.store.read_feature(sequences)
         with pytest.raises(RuntimeError, match="fixture admission write failed"):
             await sweep(harness, tracking_clock)
         assert await _reminders(harness.store) == []
+        # The failed pass rolled back: no reminder sequence advanced.
+        assert await harness.store.read_feature(sequences) == before
         await sweep(harness, tracking_clock)
+        assert await harness.store.read_feature(sequences) != before
         reminder, = await _reminders(harness.store)
         assert reminder["kind"] == "thread_delivery" and failures == ["tracking"]
         assert await _admission(harness.store, "tracking", ("notice", "", reminder["notice_id"]))

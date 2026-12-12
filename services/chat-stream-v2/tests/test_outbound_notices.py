@@ -728,15 +728,12 @@ def test_report_parent_notice_is_enqueue_before_delivery_and_deduped() -> None:
             comms = _RecordingComms()
             queue = OutboundNoticeQueue(store, comms, config=_config())
             ledger = Ledger(store, sessions=sessions, comms=comms, outbound=queue)
-            row = {
-                "report_id": "report-42",
-                "ledger_row_id": 42,
-                "from_stream_id": "hosta:child",
-                "to_stream_id": "hosta:parent",
-                "msg_id": 7,
-                "status": "done",
-                "summary": "finished",
-            }
+            # The accepted-report hook queues the notice; announcing re-finds it and delivers once.
+            row = await store.put_report({
+                "report_id": "report-42", "from_stream_id": "hosta:child", "to_stream_id": "hosta:parent",
+                "msg_id": 7, "status": "done", "summary": "finished", "findings": [], "no_findings": True,
+                "next_action": "none", "ingested_at": "2026-10-22T20:00:00Z",
+            }, routing_snapshot=await ledger._report_routing_snapshot("hosta:child"))
             first = await ledger._announce_child_report_ready(row)
             notice_id = child_report_ready_tell_id("report-42")
             assert await _stored_notice(store, notice_id) is not None

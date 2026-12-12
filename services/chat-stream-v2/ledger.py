@@ -46,12 +46,11 @@ from store import (
     normalize_spec_ids,
 )
 from outbound_notices import (
-    NOTICE_KIND_REPORT,
     NOTICE_KIND_STATUS_CARD,
     NOTICE_KIND_STATUS_CARD_COMBINED,
     OutboundNoticeQueue,
 )
-from message_envelopes import build_message_envelope, build_notice_body
+from message_envelopes import build_notice_body
 from submission_events import EventWatermark
 from tmux_transport import sanitize_injectable
 
@@ -981,11 +980,16 @@ class Ledger:
     ) -> dict[str, Any] | None:
         receipt = await self._announce_ready_notice(row, inserted=inserted)
         if receipt is not None:
-            # A switched report carries the exact durable queue admission beside
-            # its receipt, so a late native proof is not reported as a loss.
+            # A report carries the exact durable queue admission beside its
+            # receipt, so a late native proof is not reported as a loss.
             from thread_delivery_cutover import report_admission
 
-            if admission := await self.store.read_feature(lambda conn: report_admission(conn, row)):
+            try:
+                admission = await self.store.read_feature(lambda conn: report_admission(conn, row))
+            except Exception:  # noqa: BLE001 - the report is durable; an unread admission is only absent
+                log.exception("report admission read failed report_id=%s", row.get("report_id"))
+                admission = None
+            if admission:
                 receipt["admission"] = admission
         return receipt
 
@@ -1033,49 +1037,38 @@ class Ledger:
                 return legacy_receipt
 
         notice_id = child_report_ready_tell_id(row["report_id"])
-        validation = row.get("qa_attestation_validation")
-        envelope_body = build_message_envelope(
-            "child_report_ready",
-            notice_id=notice_id,
-            report_id=row["report_id"],
-            ledger_row_id=row["ledger_row_id"],
-            child_stream_id=row["from_stream_id"],
-            msg_id=row["msg_id"],
-            status=row["status"],
-            summary=row.get("summary"),
-            qa_attestation_state=validation.get("state") if isinstance(validation, dict) else None,
-            qa_attestation_reasons=validation.get("reasons") if isinstance(validation, dict) else None,
-            effective_model=row.get("effective_model"),
-            effective_effort=row.get("effective_effort"),
-        )
-        # watch_fact routes the fallback through coalesce_notice_conn, where
-        # cache-only context is built on the insertion connection. Existing
-        # report-id notices retain their first durable body and dedupe identity.
+        # The accepted-report hook queued the only pane notice. A report admitted
+        # before retirement, or on a store without ledger tables, keeps the notice
+        # its own ingest queued under the same identity; nothing new is queued here.
         from thread_delivery_cutover import report_for_announcement
 
-        admitted = await self.store.read_feature(lambda conn: report_for_announcement(conn, row))
+        try:
+            admitted = await self.store.read_feature(lambda conn: report_for_announcement(conn, row))
+        except Exception:  # noqa: BLE001 - the report is durable; the queued notice is re-found below
+            log.exception("report admission lookup failed report_id=%s", row.get("report_id"))
+            admitted = None
+        notice_row, unqueued = None, None
         if admitted is not None:
             notice_row = {"notice_id": admitted["delivery_id"], "created": inserted}
         else:
-            notice_row = await self.outbound.enqueue(
-                kind=NOTICE_KIND_REPORT,
-                dedupe_key=f"report:{row['report_id']}",
-                recipient_stream_id=parent,
-                tell_id=notice_id,
-                body=envelope_body,
-                watch_fact=row,
-                source_stream_id=str(row.get("from_stream_id") or ""),
-                metadata={
-                    "report_id": row.get("report_id"),
-                    "ledger_row_id": row.get("ledger_row_id"),
-                    "msg_id": row.get("msg_id"),
-                },
-            )
-        if self._broadcast is not None and (notice_row.get("created") is True or row.get("_watch_notice_created") is True):
+            try:
+                existing = await self.store.read_feature(lambda conn: conn.execute(
+                    "SELECT notice_id FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone())
+            except Exception:  # noqa: BLE001 - the report is durable; announcement is best-effort
+                log.exception("report notice lookup failed report_id=%s", row.get("report_id"))
+                existing, unqueued = None, "report_announcement_unreadable"
+            if existing is not None:
+                notice_row = {"notice_id": existing[0], "created": inserted}
+            else:
+                unqueued = unqueued or "report_notice_not_queued"
+        created = notice_row["created"] if notice_row is not None else inserted
+        if self._broadcast is not None and (created is True or row.get("_watch_notice_created") is True):
             for field in ("effective_model", "effective_effort"):
                 if row.get(field) is not None:
                     frame[field] = row[field]
             await self._broadcast(frame)
+        if unqueued is not None:
+            return _notice_delivery_failure(to_stream_id=parent, tell_id=notice_id, error_code=unqueued)
         if admitted is not None and admitted["decision"] is None:
             return _notice_delivery_failure(
                 to_stream_id=parent, tell_id=notice_id, error_code="report_parent_binding_unavailable")

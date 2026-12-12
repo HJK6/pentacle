@@ -50,12 +50,11 @@ class _ReceiptQueue:
         self.comms = object()
         self.calls: list[dict] = []
 
-    async def enqueue(self, **fields: object) -> dict:
-        self.calls.append(dict(fields))
-        return {"created": len(self.calls) == 1, "notice_id": fields["tell_id"]}
-
-    async def deliver_now(self, _notice_id: str, **_kwargs: object) -> bool:
-        call = self.calls[-1]
+    async def deliver_now(self, notice_id: str, **_kwargs: object) -> bool:
+        # The accepted-report hook queued the notice; deliver the stored row.
+        call = await self.store.submit(lambda conn: dict(conn.execute(
+            "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone()))
+        self.calls.append(call)
         if self.status == "missing":
             return False
         await self.store.put_tell_delivery(
@@ -328,7 +327,8 @@ async def _report_kind_notices(store: Store) -> list[dict]:
             dict(row)
             for row in conn.execute(
                 "SELECT notice_id, dedupe_key, recipient_stream_id, source_stream_id "
-                "FROM v2_outbound_notices WHERE kind='report' "
+                "FROM v2_outbound_notices WHERE kind='report' OR (kind='thread_delivery' "
+                "AND json_extract(metadata,'$.thread_subject[0]')='report') "
                 "ORDER BY created_at, notice_id"
             ).fetchall()
         ]
