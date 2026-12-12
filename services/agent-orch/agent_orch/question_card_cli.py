@@ -11,7 +11,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import re
 import subprocess
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +18,7 @@ from typing import Any, Callable
 import _shared
 from _shared.question_card import (
     CardFormatError,
+    DESIGN_ID,
     KINDS,
     SCREENS_MAX,
     validate_question_card,
@@ -30,7 +30,6 @@ CARD_FILE_MAX_BYTES = 256 * 1024
 IMAGE_MAX_BYTES = 25 * 1024 * 1024
 FLAG_KEYS = ("kind", "subkind", "recommended", "deadline")
 DESIGN_FLAGS = ("design_project", "design_board", "design_label", "design_view")
-_DESIGN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 _PLACEHOLDER = {"sha": "0" * 64, "mime": "image/png", "bytes": 1}
 _MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"))
 # Library refusals worth showing as they are; anything else is a local problem.
@@ -69,7 +68,8 @@ def add_arguments(parser) -> None:
 
 
 def wants_card(args) -> bool:
-    return bool(getattr(args, "card_file", None) or any(getattr(args, key, None) for key in FLAG_KEYS + DESIGN_FLAGS))
+    return bool(getattr(args, "card_file", None)
+                or any(getattr(args, key, None) is not None for key in FLAG_KEYS + DESIGN_FLAGS))
 
 
 def _error(message: str) -> PromptValidationError:
@@ -154,7 +154,7 @@ def resolve_review(args, upload: Upload) -> dict[str, Any]:
     if missing:
         raise _error(f"--kind review needs {', '.join(missing)}")
     for value in (project, board, *views):
-        if not _DESIGN_ID_RE.fullmatch(value):
+        if not DESIGN_ID.fullmatch(value):
             raise _error(f"invalid Design project, board or screen ID: {value!r}")
     if len(set(views)) != len(views):
         raise _error("--design-view names a screen twice")
@@ -201,7 +201,7 @@ def build_card(args, options: list[PromptOption], *, response_mode: str,
         card[key] = value
     if "kind" not in card:
         raise _error("a card needs a kind: give --kind or put kind in --card-file")
-    design_flags = [key for key in DESIGN_FLAGS if getattr(args, key, None)]
+    design_flags = [key for key in DESIGN_FLAGS if getattr(args, key, None) is not None]
     if design_flags and card["kind"] != "review":
         raise _error("--design-project, --design-board, --design-label and --design-view are for --kind review")
     card.setdefault("v", 1)
@@ -216,8 +216,12 @@ def build_card(args, options: list[PromptOption], *, response_mode: str,
         if "path" in holder:
             holder.pop("path")
             holder["blob"] = dict(_PLACEHOLDER)
-    if "design" not in draft and not design_flags:
-        _check(draft, response_mode, draft_options)
+    if design_flags and "design" not in draft:
+        # Stands in for the board's screens, so the rest of the card is checked before any upload.
+        draft["design"] = {"project_id": args.design_project or "p", "design_id": args.design_board or "b",
+                           "revision_id": "0" * 64, "label": args.design_label or "revision 1",
+                           "screens": [{"view_id": "v", "title": "v", "blob": dict(_PLACEHOLDER), "w": 1, "h": 1}]}
+    _check(draft, response_mode, draft_options)
     uploaded: dict[Path, dict[str, Any]] = {}
     for holder in pending:
         path = Path(holder["path"]).expanduser() if isinstance(holder["path"], str) else None

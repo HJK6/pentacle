@@ -75,8 +75,8 @@ def _ask(case: dict, qid: str, *, typed: bool = True, producer: str = LEAD, gene
 
 def _notify(tmp_path, *, blobs=None, **kw) -> Notify:
     sessions = _FakeSessions({LEAD: {"visibility": "visible", "status": "open", "session_generation": "g1"}})
-    present = (lambda sha: asyncio.sleep(0, result=True)) if blobs is None else blobs
-    return Notify(str(tmp_path / "notifications.db"), sessions=sessions, blob_present=present, **kw)
+    check = (lambda blob: asyncio.sleep(0, result=None)) if blobs is None else blobs
+    return Notify(str(tmp_path / "notifications.db"), sessions=sessions, blob_check=check, **kw)
 
 
 def _validate(notify, case):
@@ -213,9 +213,9 @@ async def test_a_card_naming_a_missing_blob_is_refused(tmp_path):
     case = _seeded(_cases()["routine"])
     seen = []
 
-    async def present(sha):
-        seen.append(sha)
-        return False
+    async def present(blob):
+        seen.append(blob["sha"])
+        return "missing"
 
     notify = _notify(tmp_path, blobs=present)
     await notify.start()
@@ -236,9 +236,9 @@ async def test_a_review_card_names_every_screen_blob_once_each(tmp_path):
         screen["blob"]["sha"] = f"{index:064x}"
     asked = []
 
-    async def present(sha):
-        asked.append(sha)
-        return True
+    async def present(blob):
+        asked.append(blob["sha"])
+        return None
 
     notify = _notify(tmp_path, blobs=present)
     await notify.start()
@@ -545,9 +545,12 @@ def test_question_blobs_are_readable_by_the_operator_and_not_by_an_unrelated_sco
             server.operator_credential_registry = registry
             uploaded = await upload(blobs, PNG, rid="card-blob", purpose="generic", filename=None)
             sha = uploaded["blob_sha"]
-            assert await blobs.has_blob(sha) is True
-            assert await blobs.has_blob("c" * 64) is False
-            assert await blobs.has_blob("not-a-sha") is False
+            claim = {"sha": sha, "mime": "image/png", "bytes": len(PNG)}
+            assert await blobs.check_blob(claim) is None
+            assert await blobs.check_blob({**claim, "bytes": len(PNG) + 1}) == "mismatch"
+            assert await blobs.check_blob({**claim, "mime": "image/jpeg"}) == "mismatch"
+            assert await blobs.check_blob({**claim, "sha": "c" * 64}) == "missing"
+            assert await blobs.check_blob({**claim, "sha": "not-a-sha"}) == "missing"
             credential, _ = registry.issue("pentacle-mobile", label="phone")
             phone = Peer()
             server._connection_trust[phone] = operator_auth.ConnectionTrust(
@@ -570,3 +573,87 @@ async def test_two_simultaneous_identical_snoozes_tell_the_asking_seat_once(tmp_
         replies = await asyncio.gather(*(notify.prompt(_snooze("q-double-snooze", FUTURE)) for _ in range(2)))
         assert [r["type"] for r in replies] == ["prompt.snooze.ok"] * 2
         assert len(await _snoozed_notices(env)) == 1
+
+
+# -- review repairs: blob claims, stale snooze notices, stored cards, design lookup -------
+
+@pytest.mark.asyncio
+async def test_a_card_whose_blob_claim_differs_from_the_stored_blob_is_refused(tmp_path):
+    async def wrong(blob):
+        return "mismatch"
+
+    notify = _notify(tmp_path, blobs=wrong)
+    await notify.start()
+    try:
+        reply = await notify.prompt(_ask(_seeded(_cases()["routine"]), "q-claim"))
+        assert reply["error_code"] == "prompt_invalid" and reply["rule"] == "card_blob_mismatch"
+        assert await notify._db.call("get_agent_question", "q-claim") is None
+    finally:
+        await notify.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_snooze_notice_is_not_delivered_once_the_question_has_moved_on(tmp_path):
+    case = _seeded(_cases()["spend"])
+    async with fixture(tmp_path, host="fixture") as env:
+        notify, queue, comms, provider = env[:4]
+        await _asked(env, case, "q-stale", typed=True)
+        await notify.prompt(_snooze("q-stale", FUTURE))
+        await notify.prompt(_snooze("q-stale", LATER))  # the first notice is now out of date
+        notices = await _snoozed_notices(env)
+        assert len(notices) == 1 and f"until={LATER}" in notices[0]
+        await notify.prompt(_snooze("q-stale", FUTURE))
+        await notify.prompt(_snooze("q-stale", None))  # cleared before delivery
+        assert len(await _snoozed_notices(env)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_snooze_notice_is_queued_even_when_the_broadcast_fails(tmp_path):
+    case = _seeded(_cases()["spend"])
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _asked(env, case, "q-fanout", typed=True)
+        notify._broadcast_notification_by_id = AsyncMock(side_effect=RuntimeError("fan-out down"))
+        with pytest.raises(RuntimeError):
+            await notify.prompt(_snooze("q-fanout", FUTURE))
+        assert len(await _snoozed_notices(env)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stored_card_that_breaks_the_contract_is_not_served(tmp_path, monkeypatch):
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path / "library"))
+    notify = _notify(tmp_path)
+    await notify.start()
+    try:
+        await notify.prompt(_ask(_seeded(_cases()["spend"]), "q-legacy"))
+        question = await notify._db.call("get_agent_question", "q-legacy")
+        assert "card" in Notify._question_client_payload(question)
+        question["envelope"]["card"]["kind"] = "bogus"  # as a card kept unread would be
+        assert "card" not in Notify._question_client_payload(question)
+        question["envelope"]["card"] = {"kind": "review", "design": {"project_id": "../x"}}
+        assert "card" not in Notify._question_client_payload(question)
+    finally:
+        await notify.stop()
+
+
+@pytest.mark.parametrize("project", ["../outside", "a/../../b", "..", "", "A", "x" * 81, 7, None])
+def test_the_design_pointer_is_never_read_outside_the_library_root(tmp_path, monkeypatch, project):
+    from notify import _design_revision_current
+
+    root = tmp_path / "library"
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "current.json").write_text(json.dumps(
+        {"schema": "design-current.v1", "project_id": "../outside", "revision_id": "a" * 64}))
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(root))
+    assert _design_revision_current({"project_id": project, "revision_id": "a" * 64}) is None
+
+
+def test_an_oversized_design_pointer_is_not_read(tmp_path, monkeypatch):
+    from notify import _design_revision_current
+
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path))
+    folder = tmp_path / "projects" / "big"
+    folder.mkdir(parents=True)
+    (folder / "current.json").write_text(json.dumps(
+        {"schema": "design-current.v1", "project_id": "big", "revision_id": "a" * 64, "pad": "x" * 10000}))
+    assert _design_revision_current({"project_id": "big", "revision_id": "a" * 64}) is None

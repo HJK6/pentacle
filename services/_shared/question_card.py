@@ -38,7 +38,7 @@ OPTION_BASE_KEYS = ("label", "value", "description")
 OPTION_EXTRA_KEYS = ("group", "chip", "entry", "image")
 MIMES = ("image/png", "image/jpeg")
 
-_DESIGN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+DESIGN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -126,7 +126,7 @@ def _blob(value: Any, field: str) -> dict:
 
 
 def _design_id(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not _DESIGN_ID_RE.fullmatch(value):
+    if not isinstance(value, str) or not DESIGN_ID.fullmatch(value):
         _fail(field, "design_id", "must be a Design id: lowercase letters, digits and dashes")
     return value
 

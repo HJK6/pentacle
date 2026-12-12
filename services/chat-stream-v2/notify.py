@@ -50,7 +50,7 @@ SERVICES_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
-from _shared.question_card import CardFormatError, collect_blobs, option_extras, validate_question_card
+from _shared.question_card import CardFormatError, DESIGN_ID, collect_blobs, option_extras, validate_question_card
 from _shared.notifications_store import (
     InvalidNotification,
     NotificationNotFound,
@@ -59,6 +59,7 @@ from _shared.notifications_store import (
     NotificationStore,
     NotificationStoreError,
     NotificationTerminalState,
+    QUESTION_STATE_OPEN,
     TERMINAL_STATES,
 )
 from v2_runtime import env_number
@@ -320,20 +321,41 @@ async def offline_close_notification(notify: Any, store: Any, deferred: dict[str
         log.exception("offline close notification failed stream=%s", sid)
 
 
+_POINTER_MAX_BYTES = 4096
+
+
 def _design_revision_current(design: dict) -> bool | None:
     """True when the Design library's selected revision for the project is `revision_id`,
     False when another is selected, None when the library cannot be read. The root is
     resolved as `scripts/design-library.cjs` does."""
     root = os.environ.get("PENTACLE_DESIGN_LIBRARY_ROOT") or str(
         Path.home() / "agent-workspace" / "design-library")
+    project = design.get("project_id")
+    # The id rule keeps a stored card from steering the read outside the library root.
+    if not isinstance(project, str) or not DESIGN_ID.fullmatch(project):
+        return None
     try:
-        pointer = json.loads((Path(root) / "projects" / design["project_id"] / "current.json").read_text())
+        with open(Path(root) / "projects" / project / "current.json", "rb") as fh:
+            raw = fh.read(_POINTER_MAX_BYTES + 1)
+        if len(raw) > _POINTER_MAX_BYTES:
+            return None
+        pointer = json.loads(raw)
         if (pointer.get("schema") != "design-current.v1" or pointer.get("project_id") != design["project_id"]
                 or not isinstance(pointer.get("revision_id"), str)):
             return None
         return pointer["revision_id"] == design["revision_id"]
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None
+
+
+def _servable_card(card: dict, envelope: dict) -> bool:
+    """A card stored before the contract was checked (the key was once kept unread) is not served."""
+    try:
+        validate_question_card(card, response_mode=envelope.get("response_mode"),
+                               options=envelope.get("options") or [])
+    except CardFormatError:
+        return False
+    return True
 
 
 class Notify:
@@ -354,11 +376,11 @@ class Notify:
         lane_rulings: Any = None,
         assistant_stream_id: str = "",
         alerts: Any = None,
-        blob_present: Callable[[str], Awaitable[bool]] | None = None,
+        blob_check: Callable[[dict], Awaitable[str | None]] | None = None,
     ) -> None:
         self._db = _StoreThread(db_path)
         #: Whether a blob is in the blob store; a typed card may name only blobs that are.
-        self._blob_present = blob_present
+        self._blob_check = blob_check
         self._goal_question_input = asyncio.Lock()
         self.alerts = alerts
         self._comms = comms
@@ -538,7 +560,7 @@ class Notify:
         }
         if envelope.get("allow_custom") is True:
             payload["allow_custom"] = True
-        if isinstance(envelope.get("card"), dict):
+        if isinstance(envelope.get("card"), dict) and _servable_card(envelope["card"], envelope):
             payload["card"] = copy.deepcopy(envelope["card"])
             design = payload["card"].get("design")
             if isinstance(design, dict):
@@ -1049,13 +1071,19 @@ class Notify:
     async def _require_card_blobs(self, envelope: dict) -> None:
         """A typed card names only pictures that are already in the blob store."""
         card = envelope.get("card")
-        if card is None or self._blob_present is None:
+        if card is None or self._blob_check is None:
             return
-        for sha in dict.fromkeys(blob["sha"] for blob in collect_blobs(card, envelope["options"])):
-            if not await self._blob_present(sha):
+        claims = {(b["sha"], b["mime"], b["bytes"]): b for b in collect_blobs(card, envelope["options"])}
+        for blob in claims.values():
+            problem = await self._blob_check(blob)
+            if problem == "missing":
                 raise QuestionFormatError(
                     field="card", rule="card_blob_missing",
-                    message=f"names a blob that is not in the blob store ({sha[:12]}); upload it first")
+                    message=f"names a blob that is not in the blob store ({blob['sha'][:12]}); upload it first")
+            if problem:
+                raise QuestionFormatError(
+                    field="card", rule="card_blob_mismatch",
+                    message=f"gives a size or picture type that differs from the stored blob ({blob['sha'][:12]})")
 
     async def _prompt_publish(self, frozen: dict, request_id: str, *, spec_omitted: bool = False) -> dict:
         envelope, actions = frozen["envelope"], frozen["actions"]
@@ -1447,11 +1475,12 @@ class Notify:
             return self._prompt_error(request_id, "prompt_invalid", question_id=qid,
                                       message="until must be a future UTC timestamp or null")
         question, changed, previous = await self._db.call("snooze_agent_question", qid, until)
-        if changed:
-            await self._broadcast_notification_by_id(question["notification_id"])
         # Only a new future time tells the asker: a retry with the same time and a clear do not.
+        # Queued before the broadcast so a failed fan-out cannot lose the notice.
         if until is not None and question.get("snoozed_until") != previous:
             await self._queue_snooze_notice(question, _actor_provenance(msg)["by"])
+        if changed:
+            await self._broadcast_notification_by_id(question["notification_id"])
         return {"type": "prompt.snooze.ok", "request_id": request_id, "ok": True, "question": question}
 
     async def _queue_snooze_notice(self, question: dict, by: str) -> None:
@@ -1479,6 +1508,11 @@ class Notify:
                 or current.get("session_generation") != metadata["producer_session_generation"]):
             return NoticeDecision.terminal(
                 "question_producer_gone", "the asking generation is gone; nothing to tell")
+        question = await self._db.call("get_agent_question_for_notification", metadata["notification_id"])
+        if (not isinstance(question, dict) or question.get("state") != QUESTION_STATE_OPEN
+                or question.get("snoozed_until") != metadata["until"]):
+            return NoticeDecision.terminal(
+                "question_changed", "the question was answered, cleared or snoozed again; nothing to tell")
         return None
 
     async def open_goal_questions(self) -> frozenset[str]:

@@ -40,10 +40,10 @@ Kind rules: `input` uses `free_text` and no options; every other kind uses `sing
 | `steps` | `items`: 1–5 of 80 |
 | `list` | `style` `check` or `bullet`, `label` 40, `items`: 1–5 of 80 |
 | `link` | `label` 40, `url` starting `https://`, 500 |
-| `image` | `blob`, `alt` 80, optional `title` 40, optional `lines`: up to 3 of 40 |
+| `image` | `blob`, `alt` 80, optional `title` 40, optional `lines`: 1–3 of 40 |
 | `preview` | `title` 60, `body` 160, optional `meta` 24, optional `label` 40 |
 
-A `blob` is `{sha, mime, bytes}`: 64 lowercase hex, `image/png` or `image/jpeg`, a positive integer size. The daemon refuses a card naming a blob that is not in the blob store. A client that may see an open question reads its blobs with `fetch_blob`; an unrelated scoped credential cannot.
+A `blob` is `{sha, mime, bytes}`: 64 lowercase hex, `image/png` or `image/jpeg`, a positive integer size. The daemon refuses a card naming a blob that is not in the blob store (`card_blob_missing`) or whose `bytes` or `mime` differ from the stored blob (`card_blob_mismatch`). A client that may see an open question reads its blobs with `fetch_blob`; an unrelated scoped credential cannot.
 
 ## Option keys
 
@@ -59,11 +59,11 @@ With a `card`, an option key outside these is refused. Without one, extra option
 
 `input`: `{type, units?, placeholder?}`; `type` is `number`, `text` or `code`; `units` (1–3 of 6 characters) only with `number`; `placeholder` 40.
 
-`design` (review): `{project_id, design_id, revision_id, label, screens}`. Ids follow the Design id rule `^[a-z0-9][a-z0-9-]{0,79}$`; `revision_id` is 64 hex; `label` 24 (for example `revision 3`); `screens` is 1–12 of `{view_id, title 60, blob, w, h}`, all from the one revision named. An ask that includes `design.current` is refused. On every delivery the daemon adds `card.design.current`: `true` when the Design library's selected revision for `project_id` on the daemon host equals `revision_id`, `false` when it differs, `null` when the library cannot be read (root: `PENTACLE_DESIGN_LIBRARY_ROOT`, else `~/agent-workspace/design-library`, file `projects/<project_id>/current.json`). It is computed when the question is serialised and never stored; it is the only key a client receives that the ask did not carry.
+`design` (review): `{project_id, design_id, revision_id, label, screens}`. Ids follow the Design id rule `^[a-z0-9][a-z0-9-]{0,79}$`; `revision_id` is 64 hex; `label` 24 (for example `revision 3`); `screens` is 1–12 of `{view_id, title 60, blob, w, h}`, all from the one revision named. An ask that includes `design.current` is refused. On every delivery the daemon adds `card.design.current`: `true` when the Design library's selected revision for `project_id` on the daemon host equals `revision_id`, `false` when it differs, `null` when the library cannot be read (root: `PENTACLE_DESIGN_LIBRARY_ROOT`, else `~/agent-workspace/design-library`, file `projects/<project_id>/current.json`). A `project_id` outside the Design id rule gives `null` without any read. It is computed when the question is serialised and never stored; it is the only key a client receives that the ask did not carry.
 
 ## Refusals
 
-A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_` or `design_`; a missing blob is `card_blob_missing`. This validates the new field only: a question without `card` is accepted exactly as before, and a `card` key, which used to be kept without being read, is now checked.
+A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_` or `design_`; a missing blob is `card_blob_missing`. This validates the new field only: a question without `card` is accepted exactly as before, and a `card` key, which used to be kept without being read, is now checked. A card already stored that does not pass is not served; clients get the question without `card`.
 
 ## Answers do not change
 
@@ -87,7 +87,7 @@ until=<UTC time>
 by=<operator | agent_relay:<front-desk seat>>
 ```
 
-A retry with the same time and a clear (`until: null`) queue nothing.
+A retry with the same time and a clear (`until: null`) queue nothing. A notice is dropped, undelivered, if by delivery time the question is answered, cleared or snoozed to another time.
 
 ## Asking with the command
 

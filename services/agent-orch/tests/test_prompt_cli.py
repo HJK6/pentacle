@@ -1208,3 +1208,22 @@ def test_a_review_needs_its_design_flags_and_a_readable_library(monkeypatch, cap
     message = _out(capsys)["message"]
     assert "Design library" in message or "verified" in message
     assert daemon.asked == []
+
+
+def test_a_review_with_an_invalid_card_is_refused_before_the_library_is_read(monkeypatch, capsys, tmp_path):
+    daemon = _Daemon(monkeypatch)
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path / "empty"))
+    assert _review(daemon, "--deadline", "x" * 61) == 2
+    message = _out(capsys)["message"]
+    assert "deadline" in message and "Design library" not in message
+    assert _review(daemon, "--recommended", "approve") == 2  # a review has no recommended answer
+    assert "recommended" in _out(capsys)["message"]
+    assert daemon.asked == []
+
+
+def test_an_empty_flag_is_refused_rather_than_ignored(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    assert daemon.run("--option", "A=a", "--option", "B=b", "--kind", "approval", "--deadline", "") == 2
+    assert "deadline" in _out(capsys)["message"]
+    assert daemon.run("--option", "A=a", "--design-project", "") == 2
+    assert daemon.asked == []
