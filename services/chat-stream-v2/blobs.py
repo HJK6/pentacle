@@ -553,6 +553,16 @@ class BlobStore:
             return {"type": "fetch_blob.error", "request_id": rid, "error_code": "blob_unknown"}
         return self._stream_fetch(rid, sha, path, size)
 
+    async def has_blob(self, sha: str) -> bool:
+        """Whether a completed blob is there for `fetch_blob`, by the same checks."""
+        await self._await_ready()
+        normalized = str(sha or "").lower()
+        if not _SHA_RE.fullmatch(normalized):
+            return False
+        if await self._run(self._size_if_present, self._path_for(normalized)) is None:
+            return False
+        return self.attachment_store is None or await self.attachment_store.attachment_blob_ready(normalized)
+
     async def read_prompt(self, sha: str) -> str:
         """Dereference a completed prompt upload for the spawn path.
 

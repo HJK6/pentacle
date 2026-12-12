@@ -33,6 +33,7 @@ NOTICE_KIND_REPORT = "report"
 NOTICE_KIND_RECONCILER = "reconciler"
 NOTICE_KIND_SPAWN_FAILURE = "spawn_failure"
 NOTICE_KIND_NOTIFICATION_ANSWER = "notification_answer"
+NOTICE_KIND_NOTIFICATION_SNOOZED = "notification_snoozed"
 NOTICE_KIND_STATUS_CARD = "status_card"
 NOTICE_KIND_STATUS_CARD_COMBINED = "status_card_combined"
 NOTICE_KIND_TREE_IDLE = "tree_idle"
@@ -476,7 +477,7 @@ class OutboundNoticeQueue:
                     message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "owed_due":
                 message["_notification_answer_generation"] = metadata["generation"]
-            if kind == NOTICE_KIND_NOTIFICATION_ANSWER:
+            if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
                 message["_notification_answer_generation"] = metadata["producer_session_generation"]
             if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
                         NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT}:
