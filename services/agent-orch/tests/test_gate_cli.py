@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 import websockets
 
-from agent_orch import cli
+from agent_orch import cli, gate_cli
 from agent_orch.gate_cli import CANCELLED, REFUSED, TIMED_OUT
 
 
@@ -78,11 +78,101 @@ class ScriptedDaemon:
         self.requests.append(request)
         action = request["type"].removeprefix(PREFIX)
         count = sum(frame["type"] == request["type"] for frame in self.requests)
-        result = {"ask": lambda _: self.ask, "poll": self.poll, "release": self.release}[action](count)
+        handler = {"ask": self.ask, "poll": self.poll, "release": self.release}[action]
+        result = handler(count) if callable(handler) else handler
         if result is not None:
             suffix = ".error" if "error_code" in result else ".ok"
             await ws.send(json.dumps({"type": request["type"] + suffix,
                                       "request_id": request["request_id"], **result}))
+
+
+BUSY = {"error_code": "gate_store_busy", "retryable": True, "action_committed": False}
+
+
+def test_busy_retries_each_phase_without_rebooking_or_losing_exit_code(tmp_path):
+    def poll(count):
+        if count == 4:
+            return {"state": "waiting"}
+        if count >= 8:
+            return {"state": "granted", "hold_id": "hold-fixture"}
+        return BUSY
+
+    daemon = ScriptedDaemon(poll=poll, release=lambda count: BUSY if count == 1 else {"released": True})
+    booking = daemon.ask
+    daemon.ask = lambda count: BUSY if count == 1 else booking
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, sys.executable, "-c", "raise SystemExit(14)"))
+    assert code == 14, stderr
+    actions = [frame["type"].removeprefix(PREFIX) for frame in daemon.requests]
+    assert actions[:2] == ["ask", "ask"] and actions[-2:] == ["release", "release"]
+    assert len(actions) >= 12 and set(actions[2:-2]) == {"poll"}
+    assert all(frame["id"] == "gate-fixture" for frame in daemon.requests[2:])
+    assert [frame["exit_code"] for frame in daemon.requests[-2:]] == [14, 14]
+
+
+@pytest.mark.parametrize("stage", ["ask", "poll", "lease"])
+def test_persistent_busy_is_bounded_and_releases_only_a_running_child(tmp_path, stage):
+    def poll(count):
+        if stage == "lease" and count == 1:
+            return {"state": "granted", "hold_id": "hold-fixture"}
+        return BUSY
+
+    daemon = ScriptedDaemon(ask=BUSY if stage == "ask" else None, poll=poll)
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, sys.executable, "-c", "import signal; signal.pause()"))
+    assert code == REFUSED and b"gate_store_busy" in stderr and stage.encode() in stderr
+    actions = [frame["type"].removeprefix(PREFIX) for frame in daemon.requests]
+    if stage == "lease":
+        assert actions == ["ask"] + ["poll"] * 5 + ["release"]
+        assert daemon.requests[-1]["exit_code"] == REFUSED
+    elif stage == "poll":
+        assert actions == ["ask"] + ["poll"] * 4
+    else:
+        assert actions == ["ask"] * 4
+
+
+@pytest.mark.parametrize("error", [
+    {"error_code": "internal_error", "error": "feature read passed its 5.0 s deadline"},
+    {"error_code": "gate_request_unauthorized"},
+    {"error_code": "gate_host_unsupported"},
+    {"error_code": "gate_store_busy"},
+    {**BUSY, "action_committed": True},
+    {**BUSY, "retryable": False},
+])
+def test_unconfirmed_or_permanent_errors_are_not_retried(tmp_path, error):
+    daemon = ScriptedDaemon(poll=lambda _: error)
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, "/usr/bin/true"))
+    assert code == REFUSED and error["error_code"].encode() in stderr
+    assert len(daemon.requests) == 2
+
+
+@pytest.mark.parametrize("response", [None, {**BUSY, "action_committed": True}])
+def test_ambiguous_booking_is_never_replayed(tmp_path, response):
+    daemon = ScriptedDaemon(ask=lambda _: response)
+    code, _, _ = asyncio.run(launch(tmp_path, daemon, "/usr/bin/true"))
+    assert code == REFUSED
+    assert [frame["type"] for frame in daemon.requests] == [PREFIX + "ask"]
+
+
+def test_interrupt_during_busy_backoff_prevents_another_booking(monkeypatch):
+    interrupted = asyncio.Event()
+    calls = []
+
+    async def ask():
+        calls.append("ask")
+        return BUSY
+
+    async def interrupt(event, seconds):
+        assert seconds == 2
+        event.set()
+
+    monkeypatch.setattr(gate_cli, "_pause", interrupt)
+    assert asyncio.run(gate_cli._retry_busy("ask", ask, interrupted, 20)) == (CANCELLED, None)
+    assert calls == ["ask"]
+
+
+def test_release_deadline_warns_without_replacing_child_result(monkeypatch, capsys):
+    monkeypatch.setattr(gate_cli, "RELEASE_SECONDS", 0)
+    assert asyncio.run(gate_cli._release(None, {}, 17, 20)) is None
+    assert "release unconfirmed" in capsys.readouterr().err
 
 
 def test_waits_across_transport_loss_and_retries_release_without_seat_token(tmp_path):
@@ -134,6 +224,8 @@ pathlib.Path(sys.argv[3]).touch()
 """
 
     def poll(count):
+        if reason == "cancel" and count == 2:
+            return BUSY
         if reason == "cancel" and count > 1 and ready.exists():
             return {"state": "cancelled"}
         return {"state": "granted", "hold_id": "hold-fixture"}
@@ -188,7 +280,6 @@ def test_local_run_sends_no_run_host_and_no_host_env(tmp_path):
      {"daily": "15:00-16:00", "reason": "r", "host": "peerbox"}),
 ])
 def test_control_host_and_id_fields(monkeypatch, argv, fields):
-    from agent_orch import gate_cli
     sent = []
 
     async def capture(config, payload, timeout):
