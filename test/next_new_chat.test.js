@@ -585,15 +585,23 @@ test('store list frames drive a queued form to ready without a new daemon client
   view.destroy();
 });
 
-test('New Chat labels ineligible accounts and sends a deliberate pick through ordinary spawn', async () => {
+test('New Chat shows restricted accounts by name, preselects a restricted default and names it on spawn', async () => {
   const catalog = structuredClone(formOptions().catalog);
-  const account = (alias, code) => ({
-    host: 'host-a', provider: 'claude', alias, active: true, enabled: true, health: 'healthy',
-    pool_ineligible: code,
+  const account = (host, alias, code) => ({
+    host, provider: 'claude', alias, active: true, enabled: true, health: 'healthy',
+    ...(code ? { pool_ineligible: code } : {}),
   });
   catalog.account_status = {
-    accounts: [account('restricted', 'account_pool_blocked'), account('limited', 'account_pool_cap_reached')],
-    defaults: [{ host: 'host-a', provider: 'claude', alias: 'restricted' }],
+    accounts: [
+      account('host-a', 'restricted', 'account_pool_blocked'),
+      account('host-a', 'limited', 'account_pool_cap_reached'),
+      account('host-b', 'limited', 'account_pool_meter_unavailable'),
+      account('host-b', 'remote'),
+    ],
+    defaults: [
+      { host: 'host-a', provider: 'claude', alias: 'restricted' },
+      { host: 'host-b', provider: 'claude', alias: 'remote' },
+    ],
   };
   const requests = [];
   const form = createNewChatForm(formOptions({
@@ -603,15 +611,29 @@ test('New Chat labels ineligible accounts and sends a deliberate pick through or
   assert.equal(form.select('provider', 'claude'), true);
   assert.equal(form.select('model', 'claude-default'), true);
   assert.deepEqual(form.getChoices().accounts, [
-    { id: 'restricted', label: 'restricted (Restricted)' },
-    { id: 'limited', label: 'limited (Usage limit reached)' },
+    { id: 'restricted', label: 'restricted' },
+    { id: 'limited', label: 'limited' },
   ]);
-  assert.equal(form.getState().account, null);
-  assert.equal(form.getState().canStart, false);
-  await form.start();
-  assert.equal(requests.length, 0);
-  form.select('account', 'restricted');
+  assert.equal(form.getState().account, 'restricted');
+  assert.equal(form.getState().canStart, true);
   await form.start();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].account, 'restricted');
+});
+
+test('New Chat keeps a deliberate restricted pick across a machine change', () => {
+  const catalog = structuredClone(formOptions().catalog);
+  const account = (host, alias, code) => ({
+    host, provider: 'claude', alias, active: true, enabled: true, health: 'healthy',
+    ...(code ? { pool_ineligible: code } : {}),
+  });
+  catalog.account_status = {
+    accounts: [account('host-a', 'ours'), account('host-a', 'limited', 'account_pool_cap_reached'),
+      account('host-b', 'limited', 'account_pool_meter_unavailable'), account('host-b', 'remote')],
+    defaults: [{ host: 'host-a', provider: 'claude', alias: 'ours' }, { host: 'host-b', provider: 'claude', alias: 'remote' }],
+  };
+  const form = createNewChatForm(formOptions({ catalog }));
+  chooseClaude(form, { account: 'limited' });
+  assert.equal(form.select('machine', 'host-b'), true);
+  assert.equal(form.getState().account, 'limited');
 });

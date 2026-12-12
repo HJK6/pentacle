@@ -20,11 +20,13 @@ to the authenticated front-desk binding and its existing successor authority.
 Authenticated operators can also read the inventory used by the pickers. Inventory
 authorization failures remain visible instead of presenting an empty account list.
 
-Pool controls are the authority for restrictions and percentage limits. Both
-New Chat pickers label accounts with a restricted, at-limit or unavailable
-usage reading. Selecting one explicitly uses the ordinary spawn request.
-The daemon decides whether that launch is allowed using the resolved binding
-and authenticated caller. A saved default can require a manual account choice.
+Pool controls are the authority for restrictions and percentage limits, which
+apply to agents and orchestration. Both web New Chat pickers show each account
+by name alone and preselect the host's saved default whether or not its pool
+is restricted. A spawn on a restricted account, including that default, names
+the account on the ordinary spawn request, and the daemon admits a directly
+authenticated operator who names it. The command line still shows the pool
+state.
 
 ```sh
 agent-orch account status --host host-a --provider codex
