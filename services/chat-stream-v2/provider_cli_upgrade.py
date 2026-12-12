@@ -246,7 +246,7 @@ class Effects:
             binding = await self.runtime.run(lambda a: a._available(a._cell(host, provider, alias)))
             launchers = await self.executor.launcher_descriptors(host, provider)
             value = await self.executor.execute(binding, "launcher-status", "upgrade-unmanaged:" + binding.key,
-                                                reconcile={"managed_launchers": launchers})
+                                                reconcile={"managed_launchers": launchers, "name_unmanaged": True})
             return [r for r in value.get("unmanaged", []) if isinstance(r, dict)]
         except Exception:  # noqa: BLE001 - diagnostic only
             return []

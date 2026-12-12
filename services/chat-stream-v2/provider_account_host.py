@@ -389,9 +389,11 @@ class NativeHost:
             cell = self._cell(provider, alias)
             active = self.registry.active(provider, alias, self.config["host"])
             if action=="launcher-status":
-                from provider_cli_occupancy import status as launcher_status
+                from provider_cli_occupancy import named,status as launcher_status
                 if active is None:raise AccountError("account_login_generation_unknown")
-                return launcher_status(self,active,(reconcile or {}).get("managed_launchers",[]),pin=pin)
+                value=launcher_status(self,active,(reconcile or {}).get("managed_launchers",[]),pin=pin)
+                # Only an upgrade diagnostic asks for executed paths of unmanaged processes.
+                return named(value) if (reconcile or {}).get("name_unmanaged") is True else value
             if action in {"enroll","adopt","repin","repin-reconcile"}:
                 authorize(self,action,{"provider":provider,"alias":alias,
                     "expected_generation":expected_generation,"generation":generation},operation_id,clearance)
