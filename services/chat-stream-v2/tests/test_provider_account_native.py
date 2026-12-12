@@ -428,6 +428,35 @@ def test_codex_delayed_conflicting_or_malformed_status_refuses(tmp_path, native_
             'notify_at': notify_at, 'delayed': [{'authMode': 'chatgpt', 'planType': 'pro'}, status]}))
 
 
+# Codex 0.177 adds a non-identity `reason` beside the two identity fields.
+@pytest.mark.parametrize('notify_at', [None, 'quota', 'second_read'])
+@pytest.mark.parametrize('reason', ['workspaceRoutingReady', 'unknown', None])
+def test_codex_status_reason_is_not_an_identity_change(tmp_path, native_rpc, notify_at, reason):
+    status = {'authMode': 'chatgpt', 'planType': 'pro', 'reason': reason}
+    row = codex_observation(binding(tmp_path), rpc_factory=native_rpc({
+        'startup': [status, {'authMode': 'chatgpt', 'planType': 'pro'}], 'notify_at': notify_at,
+        'delayed': [status]}), now=lambda: 1000, expected_email='person@example.test')
+    assert row['provider_id'] == row['pool_id'] == 'identity-a'
+    assert row['windows']['codex:300']['pct'] == 15
+    assert row['email_verified'] is True
+
+
+@pytest.mark.parametrize('notify_at', [None, 'quota', 'second_read'])
+@pytest.mark.parametrize('status', [
+    {'authMode': 'chatgpt', 'planType': 'team', 'reason': 'workspaceRoutingReady'},
+    {'authMode': 'apiKey', 'planType': 'pro', 'reason': 'workspaceRoutingReady'},
+    {'authMode': 'chatgpt', 'planType': None, 'reason': 'workspaceRoutingReady'},
+    {'authMode': 'chatgpt', 'reason': 'workspaceRoutingReady'},
+    {'authMode': 'chatgpt', 'planType': 'pro', 'reason': 'workspaceRoutingReady', 'accountId': 'foreign'},
+    {'authMode': 'chatgpt', 'planType': 'pro', 'reason': {'accountId': 'foreign'}},
+    {'authMode': 'chatgpt', 'planType': 'pro', 'reason': 1},
+])
+def test_codex_status_reason_does_not_excuse_identity_change(tmp_path, native_rpc, notify_at, status):
+    scenario = {'startup': [status]} if notify_at is None else {'notify_at': notify_at, 'delayed': [status]}
+    with pytest.raises(AccountError, match='provider_identity_changed'):
+        codex_observation(binding(tmp_path), rpc_factory=native_rpc(scenario))
+
+
 @pytest.mark.parametrize('plan', ['unknown', 'free', 'self_serve_business_usage_based', 'enterprise_cbp_usage_based'])
 def test_codex_matching_status_does_not_verify_non_subscription_plan(tmp_path, native_rpc, plan):
     with pytest.raises(AccountError, match='subscription_identity_unverified'):

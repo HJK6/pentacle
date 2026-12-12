@@ -126,6 +126,9 @@ class CodexRPC:
                     # Announcements may arrive before or after the first read.
                     # Only that authoritative read establishes the status;
                     # announcements never establish the quota identity.
+                    # Codex 0.177 adds a non-identity `reason`; any other extra key refuses.
+                    if isinstance(status, dict) and isinstance(status.get("reason"), (str, type(None))):
+                        status = {key: item for key, item in status.items() if key != "reason"}
                     if ((self.account_status is None and method != "account/read")
                             or not isinstance(status, dict) or set(status) != {"authMode", "planType"}
                             or status["authMode"] != "chatgpt"

@@ -486,7 +486,9 @@ Freshness gates only explicitly capped pools, using the existing account-policy
 
 Codex may emit an `account/updated` status before or after its first
 `account/read` reply. Only an exact `authMode`/`planType` status for ChatGPT is
-accepted, and its plan must match the first authoritative account reply.
+accepted, and its plan must match the first authoritative account reply. The
+one tolerated extra key is the non-identity `reason` (a string or null) that
+Codex 0.177 adds; it is ignored and the two identity fields are still compared.
 Announcements never verify identity. Identity-bearing, malformed or conflicting
 notifications refuse the observation with `provider_identity_changed`. The
 account reads before and after quota collection must agree, and the quota
