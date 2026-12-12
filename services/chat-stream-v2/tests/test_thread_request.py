@@ -176,13 +176,14 @@ def test_lead_edits_only_its_own_lane_rows_above_the_floor(tmp_path):
         assert changed["row"]["timing"] == "record_only" and changed["row"]["set_by"] == SEAT_B
 
         result = await ledger.request("request", {"words": "Quiet need", "request_id": "quiet-1"}, h.peer())
-        assert await _notices(h) == []
+        quiet, = await _notices(h)
+        assert quiet["metadata"]["delivery_disposition"] == "record_only"
+        assert (await h.store.outbound_notice_for_dedupe(quiet["notice_id"]))["terminal_reason"] == "resolved_without_input"
         assert [(item["role"], item["timing"]) for item in result["deliveries"]] == [("lane_owner", "record_only")]
 
         for args, code in (
                 ({"lane": LANE, "kind": "request", "detail": "blocked", "timing": "record_only"}, "thread_rows_floor"),
-                ({"lane": LANE, "kind": "request", "detail": "none", "timing": "next_wake"},
-                 "thread_rows_timing_unavailable"),
+                ({"lane": LANE, "kind": "request", "detail": "blocked", "timing": "next_wake"}, "thread_rows_floor"),
                 ({"lane": OTHER_LANE, "kind": "request", "detail": "none", "timing": "dropped"},
                  "thread_ledger_unauthorized")):
             with pytest.raises(ValueError) as refused:
@@ -198,7 +199,7 @@ def test_lead_edits_only_its_own_lane_rows_above_the_floor(tmp_path):
         removed = await ledger.request("rows.remove", {"lane": LANE, "kind": "request", "detail": "none"}, lead)
         assert removed["removed"]
         await ledger.request("request", {"words": "Loud need", "request_id": "loud-1"}, h.peer())
-        assert [row["recipient_stream_id"] for row in await _notices(h)] == [SEAT_B]
+        assert [row["recipient_stream_id"] for row in await _notices(h)] == [SEAT_B, SEAT_B]
         desk = await ledger.request("subscription.list", {}, OPERATOR)
         assert all(row["role"] == "desk" for row in desk["rows"])
 
@@ -293,8 +294,7 @@ def test_rows_follow_the_lead_that_set_them(tmp_path):
         assert "overrides default request:none immediate" in listed["text"]
         for args, code in (
                 ({"lane": LANE, "kind": "tell", "detail": "gate", "timing": "dropped"}, "thread_rows_kind_unavailable"),
-                ({"lane": LANE, "kind": "request", "detail": "none", "timing": "next_wake"},
-                 "thread_rows_timing_unavailable")):
+                ({"lane": LANE, "kind": "request", "detail": "none", "timing": "later"}, "thread_rows_invalid")):
             with pytest.raises(ValueError) as refused:
                 await ledger.request("rows.set", args, lead)
             assert str(refused.value).startswith(code)

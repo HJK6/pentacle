@@ -527,8 +527,7 @@ class ThreadLedger:
                     tags.ensure_filing_started(conn)
                 suffix = tags.TAG_ARGUMENT if tags.setting(conn, tags.REQUIRED) == "on" else ""
             self.store.no_reply_final_suffix = suffix
-            self.subscriber_timing = (tags.setting(conn, tags.FILING) == "on"
-                                      and tags.setting(conn, tags.SUBSCRIBER_TIMING) == "on")
+            self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
         try:
             await self.write(initialize_tables)
             if self.shadow is not None:
@@ -711,9 +710,8 @@ class ThreadLedger:
                     result = operation(conn)
                 if action == "setting.set" and result["name"] == tags.REQUIRED:
                     self.store.no_reply_final_suffix = tags.TAG_ARGUMENT if result["value"] == "on" else ""
-                if action == "setting.set" and result["name"] in {tags.FILING, tags.SUBSCRIBER_TIMING}:
-                    self.subscriber_timing = (tags.setting(conn, tags.FILING) == "on"
-                                              and tags.setting(conn, tags.SUBSCRIBER_TIMING) == "on")
+                if action == "setting.set" and result["name"] == tags.FILING:
+                    self.subscriber_timing = tags.setting(conn, tags.FILING) == "on"
                 return result
             try:
                 return await self.write(mutate)

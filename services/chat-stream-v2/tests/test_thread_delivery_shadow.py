@@ -649,7 +649,7 @@ def test_stored_desk_row_matches_filed_delivery(tmp_path, monkeypatch, kind, det
         assert (subscription["retired"], subscription["agree"], subscription["different"]) == (1, 0, 0)
         comparison = audit["delivery_shadow"]["paths"][path]
         assert (comparison["agree"], comparison["actual_only"], comparison["shadow_only"]) == (
-            1, 0, int(detail == "lane_blocked"),
+            1 + int(detail == "lane_blocked"), 0, 0,
         )
 
     _run(tmp_path, journey, front_desk=True)

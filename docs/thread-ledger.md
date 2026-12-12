@@ -368,17 +368,15 @@ admission. A terminal report's synchronous child-ready notice always uses
 the parent role, at the parent's current generation, whatever filing is
 set to. A placed failure also reaches the lane owner immediately, with one
 copy when the two seats coincide. A replay re-finds the report's own
-notice and never queues a new one. The former
-`thread.delivery.subscriptions.enabled` and
-`thread.delivery.parent_report.enabled` keys are retired: each reads back
-`on (retired)` and setting it to `off` is refused.
+notice and never queues a new one.
 
-One independent setting defaults to `off`:
-
-- `thread.delivery.subscriber_timing.enabled` lets an authorized subscriber
-  choose timing from rows. A typed notice retains a proved named recipient.
-  A notice addressed to the desk takes its timing from the matching desk
-  row. Direct peer tells preserve their existing desk admission.
+Subscribers choose timing from rows whenever filing is on. A typed notice
+retains a proved named recipient. A notice addressed to the desk takes its
+timing from the matching desk row. Direct peer tells preserve their existing
+desk admission. The former `thread.delivery.subscriptions.enabled`,
+`thread.delivery.parent_report.enabled` and
+`thread.delivery.subscriber_timing.enabled` keys are retired: each reads
+back `on (retired)` and setting it to `off` is refused.
 
 For the desk or a lane owner, a next-wake member rides an admitted
 non-digest input to the idle current generation. A working seat’s batch
@@ -397,12 +395,10 @@ their immediate floor.
 
 The audit's `delivery_cutover` section compares each active admission
 against its retained legacy decision; an admission whose old path is
-retired counts as `retired`. A batch carrier proves transport for its
-exact members and does not count as a second member decision. Switching
-`subscriber_timing` off returns its new admissions to the old path. The
-retired keys cannot be turned off; a rollback relies on their stored
-`on`. Before reinstalling an older binary, turn `subscriber_timing` off
-and settle the candidate's queued work.
+retired counts as `retired`. Desk and inline timing admissions keep their
+retained legacy decision and are compared. A batch carrier proves transport
+for its exact members and does not count as a second member decision. The
+retired keys cannot be turned off; a rollback relies on their stored `on`.
 
 ## Requests
 
@@ -457,10 +453,9 @@ agent-orch thread-ledger rows remove --lane <id> --kind request --detail none
 
 The bound lead may manage its own lane's rows, and the desk and the
 operator may manage any lane's. A row has kind `request`, an exact detail
-and a timing of `immediate`, `record_only` or `dropped`. With subscriber
-timing active, `next_wake` is also available. The lane owner's
-`request:blocked` must stay `immediate`, and default rows cannot be
-removed.
+and a timing of `immediate`, `next_wake`, `record_only` or `dropped`. The
+lane owner's `request:blocked` must stay `immediate`, and default rows
+cannot be removed.
 
 For one event and one subscriber, a matching user-set row replaces that
 subscriber's default rows, and the fastest matching user-set row wins.

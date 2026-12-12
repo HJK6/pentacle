@@ -212,9 +212,9 @@ def _get_decision(conn, identity):
     return {"decision": decision, "event_id": identity}
 
 
-def _validate_filters(lane, all_led, kind, detail, timing, *, typed_timing=False):
-    details = DETAILS | {"notice": None} if typed_timing else DETAILS
-    timings = TIMINGS | {"record_only", "dropped"} if typed_timing else TIMINGS
+def _validate_filters(lane, all_led, kind, detail, timing):
+    details = DETAILS | {"notice": None}
+    timings = TIMINGS | {"record_only", "dropped"}
     if (type(all_led) is not bool or (all_led and lane is not None)
             or (lane is not None and (not isinstance(lane, str) or not tags.LANE_ID.fullmatch(lane)))
             or (kind is not None and (not isinstance(kind, str) or kind not in details))
@@ -266,10 +266,7 @@ def request(conn, composite, action, args, *, actor="operator"):
     saved = rows(conn)
     lane, kind, detail, timing = (args.get(key) for key in ("lane", "kind", "detail", "timing"))
     all_led = args.get("all_led_lanes", False)
-    from thread_delivery_cutover import enabled
-
-    typed_timing = enabled(conn, tags.SUBSCRIBER_TIMING)
-    _validate_filters(lane, all_led, kind, detail, timing, typed_timing=typed_timing or action != "subscription.set")
+    _validate_filters(lane, all_led, kind, detail, timing)
 
     if action == "subscription.list":
         recipient = _desk_recipient(conn, composite)

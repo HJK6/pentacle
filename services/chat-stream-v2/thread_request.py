@@ -156,15 +156,14 @@ def file(conn, composite, args, *, role, actor, generation):
     rules = active_rows(conn, subscriptions.rows(conn, all_roles=True) + subscriptions.rows(conn, defaults=True), owner)
     event = resolver.Event(filed.subject, "request", filed.detail,
                            {key: placement.get(key) for key in ("lane", "goal", "work_item")}, actor, position)
-    from thread_delivery_cutover import enabled, lead_timing
+    from thread_delivery_cutover import lead_timing
 
-    timing_on = enabled(conn, tags.SUBSCRIBER_TIMING)
     deliveries = []
     for decision in resolver.resolve(event, rules, desk=desk, owner=owner, led=led, parent=None):
         if decision.seat[0] == actor:
             continue
         timing, fallback = lead_timing(conn, decision.timing, composite.front_desk_digest)
-        notice = delivery_id(filed.subject, decision.role) if timing == "immediate" or timing_on else None
+        notice = delivery_id(filed.subject, decision.role)
         outcome = {"role": decision.role, "recipient": list(decision.seat), "timing": timing,
                    "rule": decision.rule, "default": decision.is_default, "delivery_id": notice}
         if fallback:
@@ -231,12 +230,7 @@ def rows(conn, composite, action, args, *, role, actor, generation):
         raise ValueError("thread_rows_invalid")
     floor = (kind, detail) in {FLOOR, ("failure", "report"), ("lane_update", "lane_blocked")}
     if action == "rows.set":
-        from thread_delivery_cutover import enabled
-
-        next_wake = timing == "next_wake" and enabled(conn, tags.SUBSCRIBER_TIMING)
-        if timing == "next_wake" and not next_wake:
-            raise ValueError("thread_rows_timing_unavailable: next wake for lane owners is not available yet")
-        if timing not in ROW_TIMINGS and not next_wake:
+        if timing not in ROW_TIMINGS and timing != "next_wake":
             raise ValueError("thread_rows_invalid")
         if floor and timing != "immediate":
             raise ValueError("thread_rows_floor: blocked requests always reach the lane owner immediately")

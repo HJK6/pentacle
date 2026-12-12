@@ -324,9 +324,7 @@ def test_lane_owner_can_move_next_request_to_next_wake(tmp_path, monkeypatch):
     _run(tmp_path, journey, front_desk=True)
 
 
-@pytest.mark.parametrize(("mode", "reason"), [
-    ("on", "subscriber_timing_off"), ("off", "digest_off"), ("observe", "digest_observe"),
-])
+@pytest.mark.parametrize(("mode", "reason"), [("off", "digest_off"), ("observe", "digest_observe")])
 def test_unavailable_lane_wake_records_immediate_fallback(tmp_path, monkeypatch, mode, reason):
     monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", mode)
 
@@ -339,8 +337,6 @@ def test_unavailable_lane_wake_records_immediate_fallback(tmp_path, monkeypatch,
         await ledger.request("rows.set", {
             "lane": LANE, "kind": "request", "detail": "none", "timing": "next_wake",
         }, lead)
-        if reason == "subscriber_timing_off":
-            await ledger.request("setting.set", {"name": SUBSCRIBER_TIMING, "value": "off"}, OPERATOR)
         response = await ledger.request("request", {"words": "Fallback request", "request_id": reason}, h.peer())
         decision, = response["deliveries"]
         assert decision["recipient"] == [SEAT_B, h.gen[SEAT_B]]
@@ -590,9 +586,12 @@ def test_desk_can_record_typed_notice_then_restore_its_default(tmp_path, monkeyp
     _run(tmp_path, journey, front_desk=True, digest=True)
 
 
-@pytest.mark.parametrize("switched", [False, True], ids=["legacy", "switched"])
+@pytest.mark.parametrize("stored", ["off", "on"], ids=["stored-off", "switched"])
 @pytest.mark.parametrize("producer", ["gate_queue", "guidelines"])
-def test_desk_timing_commits_before_native_input(tmp_path, monkeypatch, switched, producer):
+def test_desk_timing_commits_before_native_input(tmp_path, monkeypatch, stored, producer):
+    """Journey: a desk notice or inline tell takes its timing from the rows, committed before native input.
+
+    A stored off from before the traffic is not in effect: the rows still decide."""
     from assistant_guidelines import AssistantGuidelines, DELIVERY_TOKEN
     from capacity_retry import CapacityRetry
     from front_desk_digest import WAKE_TOKEN
@@ -620,8 +619,15 @@ def test_desk_timing_commits_before_native_input(tmp_path, monkeypatch, switched
             }, identity="desk-timing-fixture-input", limit=500)
 
         monkeypatch.setattr(h.tmux, "paste", native_input)
-        if switched:
+
+        if stored == "on":
             await ledger.request("setting.set", {"name": SUBSCRIBER_TIMING, "value": "on"}, OPERATOR)
+        else:
+            def store_off(conn):
+                with conn:
+                    conn.execute("INSERT INTO kv(k,v) VALUES (?,'off') ON CONFLICT(k) DO UPDATE SET v='off'",
+                                 (SUBSCRIBER_TIMING,))
+            await h.store.submit(store_off)
 
         watermark = await h.comms.submission_proof.watermark(SEAT_A)
         if producer == "gate_queue":
@@ -657,12 +663,10 @@ def test_desk_timing_commits_before_native_input(tmp_path, monkeypatch, switched
                                 "WHERE source LIKE 'delivery_cutover:%timing:notice'").fetchall()
 
         rows = await h.store.read_feature(timing_rows)
-        if switched:
-            choice, = [json.loads(row["reply_state"]) for row in rows]
-            assert choice["decision"]["timing"] == "immediate"
-            assert [choice["decision"]["seat"], "immediate"] == choice["legacy"]
-        else:
-            assert not rows
+        choice, = [json.loads(row["reply_state"]) for row in rows]
+        assert choice["decision"]["timing"] == "immediate"
+        assert [choice["decision"]["seat"], "immediate"] == choice["legacy"]
+        assert "comparison" not in choice
 
     _run(tmp_path, journey, front_desk=True, digest=True)
 
