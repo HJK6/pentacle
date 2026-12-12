@@ -79,11 +79,8 @@ def _legacy_lead(conn, lane):
 
 
 def _lead(conn, lane):
-    from thread_delivery_cutover import enabled
     from thread_delivery_resolver import lane_owner
 
-    if not enabled(conn, tags.SUBSCRIBER_TIMING):
-        return _legacy_lead(conn, lane)
     binding, _ = lane_owner(conn, lane.get("lane_id") if lane else None, None)
     return binding[0] if binding else None
 
