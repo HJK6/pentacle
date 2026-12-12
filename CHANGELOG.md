@@ -14,6 +14,7 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 ## 2026-12-12
 
 - Keep queued gates running through brief store read timeouts. If retries run out, `agent-orch gate run` reports which step failed.
+- Let an agent send a card kind and structured details with a question (`agent-orch prompt ask --kind`, `--card-file`, `--kind review`), delivered to clients with every answer path unchanged, and tell the asking seat when a question is snoozed to a new time. See [typed question cards](docs/typed_question_cards.md).
 - Enable bare management, idea and issue tags for assistant publications and direct-chat corrections. Flag a missing place with a one-line reason and find it in the [thread ledger audit](docs/thread-ledger.md).
 
 ## 2026-12-05 (3)

@@ -1123,8 +1123,10 @@ _HELPER = _Path(__file__).parent / "fixtures" / "make_design_library.cjs"
 
 def _library(tmp_path, label="v1", screens=3, prototypes=0):
     node = _shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed")
+    if node is None or not (_HELPER.parents[4] / "node_modules" / "esbuild").is_dir():
+        # The library fixtures bundle with esbuild; the Python gate profile does not install node_modules.
+        # The same tests run in a checkout where `npm ci` has run, and lib/design_library is also covered by npm-test.
+        pytest.skip("node or node_modules/esbuild is not available")
     done = _subprocess.run(
         [node, str(_HELPER), str(tmp_path / "library"), str(tmp_path / "scratch"), label, str(screens), str(prototypes)],
         capture_output=True, text=True, timeout=120)
