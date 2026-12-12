@@ -898,3 +898,27 @@ def test_catalog_does_not_mix_test_profile_revisions(reload_config,monkeypatch):
     next_result=catalog()
     assert next_result['profiles']['test_prompt']['codex']==('test-next','low')
     assert 'test-next' in next_result['models']['codex']
+
+
+def test_astra63_is_added_without_moving_the_astra_alias():
+    entry = spawn_profiles.models()["codex"]["gpt-6.3-astra"]
+    assert entry == {"aliases": ("gpt-6.3-astra", "astra-6.3"), "efforts": ("low", "medium", "high", "xhigh", "max")}
+    for alias in ("gpt-6.3-astra", "astra-6.3"):
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            resolved = resolve_spawn(provider="codex", model=alias, effort=effort)
+            assert (resolved["model"], resolved["effort"]) == ("gpt-6.3-astra", effort)
+            revalidated = validate_v2(
+                provider="codex", spawn_profile="agent_orch", schema="SpawnRequestV2",
+                model="gpt-6.3-astra", effort=effort, catalog_version="spawn-catalog-v2",
+                resolution_source="explicit_override",
+            )
+            assert (revalidated["model"], revalidated["effort"]) == ("gpt-6.3-astra", effort)
+    # the bare alias, defaults and sibling entries stay put until the operator approves a move
+    for alias in ("astra", "astra-6.2", "gpt-6.2-astra"):
+        assert resolve_spawn(provider="codex", model=alias)["model"] == "gpt-6.2-astra"
+    assert resolve_spawn(provider="codex", model="sol")["model"] == "gpt-6.2-sol"
+    assert resolve_spawn(provider="codex", model="terra")["model"] == "gpt-6.1-terra"
+    assert resolve_spawn(provider="codex", model="luna")["model"] == "gpt-6-luna"
+    assert resolve_spawn(provider="codex", spawn_profile="agent_orch")["model"] == "gpt-6-luna"
+    assert "gpt-6.3-astra" in catalog()["models"]["codex"]
+    assert "gpt-6.3-astra" in catalog()["available_models"]["codex"]

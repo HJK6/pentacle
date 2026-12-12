@@ -191,7 +191,7 @@ the active policy read-back; handoff policy is colocated in that file but enforc
 handoff guard.
 
 The Codex fresh-chat default is `gpt-6-luna` at `max` effort.
-`sol` and `astra` select `gpt-6.2-sol` and `gpt-6.2-astra`. Luna remains the
+`sol` and `astra` select `gpt-6.2-sol` and `gpt-6.2-astra`; `gpt-6.3-astra` (alias `astra-6.3`) is cataloged alongside it and `astra` does not move to it until promoted. Luna remains the
 low-tier/test model; Terra remains `gpt-6.1-terra` until a successor is available.
 A model entry with `"spawnable": false` remains a known session identity but is
 absent from both catalog model lists and rejected for fresh CLI, daemon and
