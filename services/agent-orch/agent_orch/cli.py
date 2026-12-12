@@ -17,6 +17,10 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+SERVICES_ROOT = Path(__file__).resolve().parents[2]
+if str(SERVICES_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVICES_ROOT))
+
 from .send_boundary import ServiceCredentialUnavailable, SeatCredentialUnavailable, resolve_outbound_identity, seat_credential_source_present, defer_stream_token
 from .config import load_config
 from . import screen_cli, external_work_cli, prompt_protocol, question_card_cli, triage, work_lane_cli, work_project_cli
@@ -87,9 +91,6 @@ from .wsclient import (
     upload_prompt_blob_once,
 )
 
-SERVICES_ROOT = Path(__file__).resolve().parents[2]
-if str(SERVICES_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVICES_ROOT))
 import _shared
 from _shared.report_payload_v1 import EXAMPLE_SUMMARY, SchemaError, validate as validate_report_payload
 from _shared.asset_schema import (
