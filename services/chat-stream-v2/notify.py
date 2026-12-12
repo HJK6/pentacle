@@ -1446,12 +1446,11 @@ class Notify:
         if "until" not in msg or (until is not None and not isinstance(until, str)):
             return self._prompt_error(request_id, "prompt_invalid", question_id=qid,
                                       message="until must be a future UTC timestamp or null")
-        before = await self._db.call("get_agent_question", qid)
-        question, changed = await self._db.call("snooze_agent_question", qid, until)
+        question, changed, previous = await self._db.call("snooze_agent_question", qid, until)
         if changed:
             await self._broadcast_notification_by_id(question["notification_id"])
         # Only a new future time tells the asker: a retry with the same time and a clear do not.
-        if until is not None and question.get("snoozed_until") != (before or {}).get("snoozed_until"):
+        if until is not None and question.get("snoozed_until") != previous:
             await self._queue_snooze_notice(question, _actor_provenance(msg)["by"])
         return {"type": "prompt.snooze.ok", "request_id": request_id, "ok": True, "question": question}
 

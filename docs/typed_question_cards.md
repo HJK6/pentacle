@@ -63,7 +63,7 @@ With a `card`, an option key outside these is refused. Without one, extra option
 
 ## Refusals
 
-A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_` or `design_`; a missing blob is `card_blob_missing`. This validates the new field only: nothing accepted before is refused.
+A violation is refused at ask time with the existing `QuestionFormatError` shape (`field`, `rule`, `message`, `limit`, `actual`); the command applies the same checks first and prints them. Rules begin `card_`, `option_` or `design_`; a missing blob is `card_blob_missing`. This validates the new field only: a question without `card` is accepted exactly as before, and a `card` key, which used to be kept without being read, is now checked.
 
 ## Answers do not change
 

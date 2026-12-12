@@ -559,3 +559,14 @@ def test_question_blobs_are_readable_by_the_operator_and_not_by_an_unrelated_sco
             own, _ = scoped_peer(server, registry, ASSISTANT)
             assert (await fetch(server, own, sha))[0]["error_code"] == "blob_forbidden"
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_two_simultaneous_identical_snoozes_tell_the_asking_seat_once(tmp_path):
+    case = _seeded(_cases()["spend"])
+    async with fixture(tmp_path, host="fixture") as env:
+        notify = env[0]
+        await _asked(env, case, "q-double-snooze", typed=True)
+        replies = await asyncio.gather(*(notify.prompt(_snooze("q-double-snooze", FUTURE)) for _ in range(2)))
+        assert [r["type"] for r in replies] == ["prompt.snooze.ok"] * 2
+        assert len(await _snoozed_notices(env)) == 1

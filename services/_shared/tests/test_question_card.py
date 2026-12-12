@@ -284,3 +284,11 @@ def test_action_code_may_omit_input():
     case = _card("action-code")
     del case["card"]["input"]
     assert _check(case) == case["card"]
+
+
+def test_recommended_may_be_any_option_value_however_long():
+    case = _card("decision")
+    long_value = "x" * 150
+    case["options"][0]["value"] = long_value
+    case["card"]["recommended"] = long_value
+    assert _check(case) == case["card"]

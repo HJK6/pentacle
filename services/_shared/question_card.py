@@ -335,7 +335,6 @@ def _check_kind_rules(card: dict, response_mode: str, options: list) -> None:
             _fail("card.recommended", "card_recommended", f"is not allowed on this card ({kind})")
         if response_mode != "single_choice":
             _fail("card.recommended", "card_recommended", "is only for a single_choice question")
-        _text(card["recommended"], "card.recommended", 120)
         if card["recommended"] not in values:
             _fail("card.recommended", "card_recommended", "must be the value of one of the options")
     if "input" in card:
