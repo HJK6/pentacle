@@ -1,0 +1,243 @@
+"""`agent-orch prompt ask` card flags: build the `card` object, upload its pictures and
+resolve a review card's screens from the Design library.
+
+The card contract and its checks live in `_shared.question_card`; this module only
+gathers a card from flags and a file, turns picture paths into uploaded blobs, and
+reads a board from the Design library on this host.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+import _shared
+from _shared.question_card import (
+    CardFormatError,
+    KINDS,
+    SCREENS_MAX,
+    validate_question_card,
+)
+
+from .prompt_protocol import PromptOption, PromptValidationError
+
+CARD_FILE_MAX_BYTES = 256 * 1024
+IMAGE_MAX_BYTES = 25 * 1024 * 1024
+FLAG_KEYS = ("kind", "subkind", "recommended", "deadline")
+DESIGN_FLAGS = ("design_project", "design_board", "design_label", "design_view")
+_DESIGN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
+_PLACEHOLDER = {"sha": "0" * 64, "mime": "image/png", "bytes": 1}
+_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"))
+# Library refusals worth showing as they are; anything else is a local problem.
+_LIBRARY_REASONS = {
+    "No verified current revision for this Design project on this host",
+    "Design board was not found", "Design board has no screen",
+    "Design screen was not found on this board", "Design screen has no recorded PNG",
+    "Recorded PNG exceeds the attachment limit",
+}
+
+Upload = Callable[[bytes], str]
+
+
+def add_arguments(parser) -> None:
+    parser.add_argument(
+        "--kind", choices=KINDS,
+        help="Card kind: approval, decision, action, input, check or review. A card changes how a "
+             "question is drawn, not whether it may be asked. --body must still say the whole ask "
+             "in plain words: voice and clients without cards show only the body.")
+    parser.add_argument("--subkind", help="approval: spend, send, limit, permission or routine; action: code.")
+    parser.add_argument("--recommended", metavar="VALUE",
+                        help="Option value to mark and preselect (single_choice only).")
+    parser.add_argument("--deadline", help="One line, up to 60 characters, shown on the card.")
+    parser.add_argument(
+        "--card-file", metavar="PATH",
+        help="JSON card object (blocks, input, ...). An image block or option image may give "
+             '"path" instead of "blob"; the PNG or JPEG is uploaded and the blob written. '
+             "Combine with the flags above; a key given both ways is an error.")
+    parser.add_argument("--design-project", help="With --kind review: the Design library project.")
+    parser.add_argument("--design-board", help="With --kind review: the board to review.")
+    parser.add_argument("--design-label", help="With --kind review: revision label, e.g. 'revision 3' (up to 24).")
+    parser.add_argument(
+        "--design-view", action="append", dest="design_view", metavar="VIEW",
+        help="With --kind review: a screen to show (repeat, in order). Without it, every screen on "
+             "the board that is not a prototype, up to 12.")
+
+
+def wants_card(args) -> bool:
+    return bool(getattr(args, "card_file", None) or any(getattr(args, key, None) for key in FLAG_KEYS + DESIGN_FLAGS))
+
+
+def _error(message: str) -> PromptValidationError:
+    return PromptValidationError(message)
+
+
+def _read_card_file(path: str) -> dict[str, Any]:
+    try:
+        raw = Path(path).expanduser().read_bytes()
+    except OSError as exc:
+        raise _error(f"--card-file: cannot read {path}: {exc.strerror or exc}") from exc
+    if len(raw) > CARD_FILE_MAX_BYTES:
+        raise _error(f"--card-file: too large (limit={CARD_FILE_MAX_BYTES}, actual={len(raw)})")
+    try:
+        card = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _error(f"--card-file: not valid JSON: {exc}") from exc
+    if not isinstance(card, dict):
+        raise _error("--card-file: must hold one JSON object")
+    return card
+
+
+def _picture_holders(card: dict, options: list[PromptOption]) -> list[dict]:
+    """Every dict that may carry a picture by `path`: image blocks and option images."""
+    holders = [block for block in (card.get("blocks") or []) if isinstance(block, dict) and block.get("type") == "image"]
+    holders += [option.extras["image"] for option in options
+                if option.extras and isinstance(option.extras.get("image"), dict)]
+    return holders
+
+
+def _png_or_jpeg(data: bytes, label: str) -> str:
+    for signature, mime in _MAGIC:
+        if data.startswith(signature):
+            return mime
+    raise _error(f"{label}: unsupported image type (only PNG and JPEG are accepted)")
+
+
+def _read_picture(path: Path, label: str) -> bytes:
+    from .file_delivery import bounded_read
+
+    try:
+        data = bounded_read(path, IMAGE_MAX_BYTES)
+    except FileNotFoundError as exc:
+        raise _error(f"{label}: file not found: {path}") from exc
+    except (OSError, ValueError, Exception) as exc:  # noqa: BLE001 - AttachmentError and friends
+        raise _error(f"{label}: cannot read {path}: {exc}") from exc
+    if not data:
+        raise _error(f"{label}: file is empty: {path}")
+    return data
+
+
+def _blob_for(data: bytes, upload: Upload, label: str, expected_sha: str | None = None) -> dict[str, Any]:
+    mime = _png_or_jpeg(data, label)
+    sha = upload(data)
+    if expected_sha is not None and sha != expected_sha:
+        raise _error(f"{label}: the uploaded blob did not match the recorded picture")
+    return {"sha": sha, "mime": mime, "bytes": len(data)}
+
+
+def _library_run(*argv: str) -> dict[str, Any]:
+    # The release .pth points _shared at app/services, as in a source checkout.
+    script = Path(_shared.__file__).resolve().parents[2] / "scripts/design-library.cjs"
+    try:
+        result = subprocess.run(["node", str(script), *argv], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise _error("Cannot read the Design library on this host") from exc
+    if result.returncode:
+        reason = result.stderr.strip()
+        raise _error(reason if reason in _LIBRARY_REASONS else "Cannot read the Design library on this host")
+    try:
+        return json.loads(result.stdout)
+    except ValueError as exc:
+        raise _error("Cannot read the Design library on this host") from exc
+
+
+def resolve_review(args, upload: Upload) -> dict[str, Any]:
+    """`card.design` for a board: every screen from one read of the verified current revision."""
+    project, board, label = args.design_project, args.design_board, args.design_label
+    views = list(getattr(args, "design_view", None) or [])
+    missing = [flag for flag, value in (("--design-project", project), ("--design-board", board),
+                                         ("--design-label", label)) if not value]
+    if missing:
+        raise _error(f"--kind review needs {', '.join(missing)}")
+    for value in (project, board, *views):
+        if not _DESIGN_ID_RE.fullmatch(value):
+            raise _error(f"invalid Design project, board or screen ID: {value!r}")
+    if len(set(views)) != len(views):
+        raise _error("--design-view names a screen twice")
+    if len(views) > SCREENS_MAX:
+        raise _error(f"a review shows up to {SCREENS_MAX} screens; --design-view names {len(views)}")
+    flags = ["--project", project, "--design", board] + (["--views", ",".join(views)] if views else [])
+    first = _library_run("board-screens", *flags)
+    if not views and first["total"] > SCREENS_MAX:
+        raise _error(
+            f"board {board} has {first['total']} screens and a review shows up to {SCREENS_MAX}; "
+            "name the ones to show with --design-view")
+    screens = []
+    for screen in first["screens"]:
+        where = f"screen {screen['view_id']}"
+        data = _read_picture(Path(screen["path"]), where)
+        if _png_or_jpeg(data, where) != "image/png":
+            raise _error(f"{where}: recorded picture is not a PNG")
+        if hashlib.sha256(data).hexdigest() != screen["sha256"]:
+            raise _error(f"{where}: recorded PNG failed verification")
+        screens.append({"view_id": screen["view_id"], "title": screen["title"],
+                        "blob": _blob_for(data, upload, where, screen["sha256"]),
+                        "w": screen["w"], "h": screen["h"]})
+    again = _library_run("board-screens", *flags)
+    if (again["revision_id"] != first["revision_id"]
+            or [s["sha256"] for s in again["screens"]] != [s["sha256"] for s in first["screens"]]):
+        raise _error("the selected Design revision changed while its screens were being read; "
+                     "nothing was asked. Run the command again")
+    return {"project_id": project, "design_id": board, "revision_id": first["revision_id"],
+            "label": label, "screens": screens}
+
+
+def build_card(args, options: list[PromptOption], *, response_mode: str,
+               upload: Upload) -> tuple[dict | None, list[PromptOption]]:
+    """The card for this ask (or None) and the options with their pictures uploaded."""
+    if not wants_card(args):
+        return None, options
+    card = _read_card_file(args.card_file) if getattr(args, "card_file", None) else {}
+    for key in FLAG_KEYS:
+        value = getattr(args, key, None)
+        if value is None:
+            continue
+        if key in card:
+            raise _error(f"{key} is given both by --{key} and in --card-file")
+        card[key] = value
+    if "kind" not in card:
+        raise _error("a card needs a kind: give --kind or put kind in --card-file")
+    design_flags = [key for key in DESIGN_FLAGS if getattr(args, key, None)]
+    if design_flags and card["kind"] != "review":
+        raise _error("--design-project, --design-board, --design-label and --design-view are for --kind review")
+    card.setdefault("v", 1)
+    holders = _picture_holders(card, options)
+    pending = [h for h in holders if "path" in h]
+    for holder in pending:
+        if "blob" in holder:
+            raise _error("a picture gives path or blob, not both")
+    # Check the card as written first, so a violation is reported before any upload.
+    draft, draft_options = copy.deepcopy(card), copy.deepcopy(options)
+    for holder in _picture_holders(draft, draft_options):
+        if "path" in holder:
+            holder.pop("path")
+            holder["blob"] = dict(_PLACEHOLDER)
+    if "design" not in draft and not design_flags:
+        _check(draft, response_mode, draft_options)
+    uploaded: dict[Path, dict[str, Any]] = {}
+    for holder in pending:
+        path = Path(holder["path"]).expanduser() if isinstance(holder["path"], str) else None
+        if path is None:
+            raise _error("a picture path must be a string")
+        if path not in uploaded:
+            uploaded[path] = _blob_for(_read_picture(path, str(path)), upload, str(path))
+        holder.pop("path")
+        holder["blob"] = dict(uploaded[path])
+    if design_flags:
+        if "design" in card:
+            raise _error("design is given both by the --design-* flags and in --card-file")
+        card["design"] = resolve_review(args, upload)
+    _check(card, response_mode, [option.as_dict() for option in options])
+    return card, options
+
+
+def _check(card: dict, response_mode: str, options: list) -> None:
+    flat = [option.as_dict() if isinstance(option, PromptOption) else option for option in options]
+    try:
+        validate_question_card(card, response_mode=response_mode, options=flat)
+    except CardFormatError as exc:
+        raise _error(str(exc)) from exc

@@ -8,6 +8,8 @@ import shlex
 import uuid
 from typing import Any, Iterable
 
+from _shared.question_card import CardFormatError, OPTION_EXTRA_KEYS, validate_question_card
+
 
 SCHEMA_VERSION = 1
 INLINE_MARKER = "AGENT_QUESTION_V1"
@@ -80,11 +82,17 @@ class PromptOption:
     label: str
     value: str
     description: str | None = None
+    #: The card-only keys (`group`/`chip`, `entry`, `image`); sent only with a `card`.
+    extras: dict[str, Any] | None = None
+    #: Keys the option JSON carried that no option defines; today they are ignored, with a card they are refused.
+    unknown_keys: tuple[str, ...] = ()
 
-    def as_dict(self) -> dict[str, str]:
-        payload = {"label": self.label, "value": self.value}
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"label": self.label, "value": self.value}
         if self.description is not None:
             payload["description"] = self.description
+        if self.extras:
+            payload.update(self.extras)
         return payload
 
 
@@ -136,7 +144,10 @@ def parse_option_json(raw: str) -> PromptOption:
         description = raw_description.strip() or None
     else:
         raise PromptValidationError("option JSON description must be a string")
-    return PromptOption(label=label, value=value, description=description)
+    extras = {key: decoded[key] for key in OPTION_EXTRA_KEYS if key in decoded}
+    unknown = tuple(sorted(set(decoded) - {"label", "value", "description", *OPTION_EXTRA_KEYS}))
+    return PromptOption(label=label, value=value, description=description, extras=extras or None,
+                        unknown_keys=unknown)
 
 
 def normalize_options(
@@ -208,6 +219,7 @@ def build_envelope(
     dedup_key: str | None = None,
     ttl_seconds: int | None = None,
     allow_custom: bool = False,
+    card: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
     clean_title = str(title or "").strip()
@@ -225,6 +237,19 @@ def build_envelope(
     mode = normalize_response_mode(response_mode)
     normalized_question_id = normalize_question_id(question_id)
     options = normalize_options(raw_options, response_mode=mode)
+    if card is None and any(option.extras for option in options):
+        raise PromptValidationError(
+            "option keys group, chip, entry and image belong to a card: give --kind or --card-file")
+    if card is not None:
+        for index, option in enumerate(options):
+            if option.unknown_keys:
+                raise PromptValidationError(
+                    f"options[{index}].{option.unknown_keys[0]}: is not an option key this contract defines "
+                    "(rule=option_unknown_key)")
+        try:
+            validate_question_card(card, response_mode=mode, options=[option.as_dict() for option in options])
+        except CardFormatError as exc:
+            raise PromptValidationError(str(exc)) from exc
     if ttl_seconds is not None and ttl_seconds <= 0:
         raise PromptValidationError("ttl_seconds must be positive")
     ts = now or utc_now()
@@ -254,6 +279,8 @@ def build_envelope(
         # Canonical on every question: free text is always admissible.
         "allow_custom": True,
     }
+    if card is not None:
+        envelope["card"] = card
     return envelope
 
 
@@ -277,6 +304,17 @@ def notification_actions(envelope: dict[str, Any]) -> list[dict[str, Any]]:
         }
         actions.append(action)
     return actions
+
+
+def without_card(envelope: dict[str, Any]) -> dict[str, Any]:
+    """The inline fallback keeps today's fields: no card and no card-only option keys."""
+    plain = {key: value for key, value in envelope.items() if key != "card"}
+    plain["options"] = [
+        {key: value for key, value in option.items() if key in ("label", "value", "description")}
+        if isinstance(option, dict) else option
+        for option in envelope.get("options") or []
+    ]
+    return plain
 
 
 def fallback_response(envelope: dict[str, Any], *, error_code: str, message: str) -> dict[str, Any]:

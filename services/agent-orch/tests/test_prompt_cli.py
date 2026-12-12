@@ -917,3 +917,292 @@ def test_prompt_ask_pending_timeout_keeps_hold_without_fallback(monkeypatch, cap
     captured = capsys.readouterr()
     assert json.loads(captured.out)['type'] == 'prompt.ask.held'
     assert 'AGENT_QUESTION_V1' not in captured.out + captured.err
+
+
+# -- typed question cards ---------------------------------------------------------------
+
+import copy as _copy
+import hashlib as _hashlib
+import shutil as _shutil
+import subprocess as _subprocess
+from pathlib import Path as _Path
+
+_TYPED = {c["id"]: c for c in json.loads(
+    (_Path(__file__).parent / "fixtures" / "typed_cards_v1.json").read_text())["cards"]}
+_PNG = b"\x89PNG\r\n\x1a\n" + b"typed-card-picture"
+_JPEG = b"\xff\xd8\xff\xe0" + b"typed-card-photo"
+
+
+class _Daemon:
+    """Records what the command asks and uploads; answers like the daemon does."""
+
+    def __init__(self, monkeypatch):
+        self.asked, self.uploads = [], []
+        monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "hostb:codex-a")
+        monkeypatch.setattr(cli, "load_config", lambda: object())
+
+        async def _ask(_config, payload, *, timeout):
+            self.asked.append(payload)
+            return {"type": "prompt.ask.ok", "ok": True, "question": {
+                "question_id": payload["envelope"]["question_id"], "state": "open", "notification_id": "n-1"}}
+
+        async def _upload(_config, data, *, timeout=30.0, **_kw):
+            self.uploads.append(data)
+            return {"type": "upload_blob.ok", "blob_sha": _hashlib.sha256(data).hexdigest()}
+
+        monkeypatch.setattr(cli, "prompt_ask_once", _ask)
+        monkeypatch.setattr(cli, "upload_blob_once", _upload)
+
+    def run(self, *flags):
+        args = cli.build_parser().parse_args(
+            ["prompt", "ask", "--question-id", "q-typed", "--title", "Buy it?", "--body", "Buy the thing?", *flags])
+        return cli.prompt_ask(args)
+
+
+def _out(capsys):
+    return json.loads(capsys.readouterr().out)
+
+
+def test_card_flags_build_a_card_without_blocks(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    code = daemon.run("--option", "Approve=approve", "--option", "Decline=decline", "--kind", "approval",
+                      "--subkind", "spend", "--recommended", "approve", "--deadline", "Today 5 PM")
+    assert code == 0 and _out(capsys)["type"] == "prompt.ask.ok"
+    assert daemon.asked[0]["envelope"]["card"] == {
+        "v": 1, "kind": "approval", "subkind": "spend", "recommended": "approve", "deadline": "Today 5 PM"}
+
+
+def test_flags_and_card_file_combine_and_a_key_given_both_ways_is_an_error(monkeypatch, capsys, tmp_path):
+    daemon = _Daemon(monkeypatch)
+    card = tmp_path / "card.json"
+    card.write_text(json.dumps({"blocks": [{"type": "flag", "text": "Heads up"}]}))
+    assert daemon.run("--option", "Approve=approve", "--kind", "approval", "--card-file", str(card)) == 0
+    assert daemon.asked[0]["envelope"]["card"] == {
+        "v": 1, "kind": "approval", "blocks": [{"type": "flag", "text": "Heads up"}]}
+    capsys.readouterr()
+    card.write_text(json.dumps({"kind": "check", "blocks": []}))
+    assert daemon.run("--option", "Approve=approve", "--kind", "approval", "--card-file", str(card)) == 2
+    assert "both" in _out(capsys)["message"]
+    assert len(daemon.asked) == 1
+
+
+def test_a_card_needs_a_kind(monkeypatch, capsys, tmp_path):
+    daemon = _Daemon(monkeypatch)
+    assert daemon.run("--option", "A=a", "--deadline", "soon") == 2
+    assert "kind" in _out(capsys)["message"]
+    assert daemon.asked == []
+
+
+def test_a_card_violation_is_reported_before_anything_is_sent(monkeypatch, capsys, tmp_path):
+    daemon = _Daemon(monkeypatch)
+    picture = tmp_path / "plate.png"
+    picture.write_bytes(_PNG)
+    card = tmp_path / "card.json"
+    card.write_text(json.dumps({"kind": "approval", "blocks": [
+        {"type": "image", "path": str(picture), "alt": "The plate"},
+        {"type": "flag", "text": "x" * 161}]}))
+    assert daemon.run("--option", "Go=go", "--card-file", str(card)) == 2
+    message = _out(capsys)["message"]
+    assert "card.blocks[1].text" in message and "limit=160, actual=161" in message
+    assert daemon.uploads == [] and daemon.asked == []
+
+
+def test_card_file_pictures_are_uploaded_and_written_as_blobs(monkeypatch, capsys, tmp_path):
+    daemon = _Daemon(monkeypatch)
+    plate, photo = tmp_path / "plate.png", tmp_path / "choice.jpg"
+    plate.write_bytes(_PNG)
+    photo.write_bytes(_JPEG)
+    card = tmp_path / "card.json"
+    card.write_text(json.dumps({"kind": "decision", "blocks": [
+        {"type": "image", "path": str(plate), "alt": "The plate", "lines": ["47 min"]}]}))
+    option = json.dumps({"label": "Photo", "value": "photo", "image": {"path": str(photo), "alt": "A photo"}})
+    other = json.dumps({"label": "Plate", "value": "plate", "image": {"path": str(plate), "alt": "The plate again"}})
+    assert daemon.run("--option-json", option, "--option-json", other, "--card-file", str(card)) == 0
+    capsys.readouterr()
+    envelope = daemon.asked[0]["envelope"]
+    plate_blob = {"sha": _hashlib.sha256(_PNG).hexdigest(), "mime": "image/png", "bytes": len(_PNG)}
+    photo_blob = {"sha": _hashlib.sha256(_JPEG).hexdigest(), "mime": "image/jpeg", "bytes": len(_JPEG)}
+    assert envelope["card"]["blocks"][0] == {"type": "image", "blob": plate_blob, "alt": "The plate", "lines": ["47 min"]}
+    assert envelope["options"][0]["image"] == {"blob": photo_blob, "alt": "A photo"}
+    assert envelope["options"][1]["image"] == {"blob": plate_blob, "alt": "The plate again"}
+    assert sorted(daemon.uploads) == sorted([_PNG, _JPEG])  # the same picture is uploaded once
+
+
+def test_a_picture_with_both_path_and_blob_or_a_bad_file_is_refused(monkeypatch, capsys, tmp_path):
+    daemon = _Daemon(monkeypatch)
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(_PNG)
+    card = tmp_path / "card.json"
+    both = {"type": "image", "path": str(plate), "blob": {"sha": "a" * 64, "mime": "image/png", "bytes": 1}, "alt": "x"}
+    card.write_text(json.dumps({"kind": "check", "blocks": [both]}))
+    assert daemon.run("--option", "Yes=yes", "--card-file", str(card)) == 2
+    assert "path or blob" in _out(capsys)["message"]
+    text = tmp_path / "notes.txt"
+    text.write_text("not a picture")
+    card.write_text(json.dumps({"kind": "check", "blocks": [{"type": "image", "path": str(text), "alt": "x"}]}))
+    assert daemon.run("--option", "Yes=yes", "--card-file", str(card)) == 2
+    assert "PNG and JPEG" in _out(capsys)["message"]
+    card.write_text("[1, 2]")
+    assert daemon.run("--option", "Yes=yes", "--card-file", str(card)) == 2
+    assert "one JSON object" in _out(capsys)["message"]
+    assert daemon.asked == [] and daemon.uploads == []
+
+
+def test_option_json_carries_group_chip_and_entry(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    options = ["--option-json", json.dumps({"label": "Read once", "value": "once", "group": "Read", "chip": "Once"}),
+               "--option-json", json.dumps({"label": "Read always", "value": "always", "group": "Read", "chip": "Always"}),
+               "--option-json", json.dumps({"label": "Other cap", "value": "other", "description": "Give a percentage",
+                                            "entry": {"type": "number", "unit": "%", "min": 80, "max": 100,
+                                                      "step": 5, "initial": 85}})]
+    assert daemon.run(*options, "--kind", "approval", "--subkind", "limit") == 0
+    capsys.readouterr()
+    sent = daemon.asked[0]["envelope"]["options"]
+    assert (sent[0]["group"], sent[0]["chip"], sent[1]["chip"]) == ("Read", "Once", "Always")
+    assert sent[2]["entry"] == {"type": "number", "unit": "%", "min": 80, "max": 100, "step": 5, "initial": 85}
+    daemon.asked.clear()
+    # Two extras on one option are refused before anything is sent.
+    both = json.dumps({"label": "X", "value": "x", "group": "G", "chip": "c",
+                       "entry": {"type": "number", "unit": "%", "min": 0, "max": 9, "step": 1, "initial": 1}})
+    assert daemon.run("--option-json", both, "--kind", "check") == 2
+    assert "option_extra_exclusive" in _out(capsys)["message"] and daemon.asked == []
+
+
+def test_option_extras_without_a_card_are_refused_and_unknown_option_keys_with_one(monkeypatch, capsys):
+    daemon = _Daemon(monkeypatch)
+    extra = json.dumps({"label": "A", "value": "a", "group": "G", "chip": "c"})
+    assert daemon.run("--option-json", extra) == 2
+    assert "card" in _out(capsys)["message"]
+    assert daemon.run("--option-json", json.dumps({"label": "A", "value": "a", "colour": "red"}), "--kind", "check") == 2
+    assert "colour" in _out(capsys)["message"]
+    # An untyped question keeps ignoring keys it does not know, as before.
+    assert daemon.run("--option-json", json.dumps({"label": "A", "value": "a", "colour": "red"})) == 0
+    assert daemon.asked[0]["envelope"]["options"] == [{"label": "A", "value": "a"}]
+
+
+def test_the_unreachable_fallback_leaves_the_card_and_option_extras_out(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("AGENT_ORCH_STREAM_ID", "hostb:codex-a")
+    monkeypatch.setattr(cli, "load_config", lambda: object())
+
+    async def _offline(*_args, **_kw):
+        raise OSError("offline")
+
+    monkeypatch.setattr(cli, "prompt_ask_once", _offline)
+    monkeypatch.setattr(cli, "upload_blob_once", _offline)
+    plate = tmp_path / "plate.png"
+    plate.write_bytes(_PNG)
+    card = tmp_path / "card.json"
+    card.write_text(json.dumps({"kind": "check", "blocks": [{"type": "image", "path": str(plate), "alt": "x"}]}))
+    for flags in (["--kind", "check"], ["--card-file", str(card)]):
+        args = cli.build_parser().parse_args(
+            ["prompt", "ask", "--question-id", "q-off", "--title", "T", "--body", "B",
+             "--option-json", json.dumps({"label": "Yes", "value": "yes", "group": "G", "chip": "c"}),
+             "--option-json", json.dumps({"label": "No", "value": "no", "group": "G", "chip": "d"}), *flags])
+        assert cli.prompt_ask(args) == 0
+        fallback = _out(capsys)
+        assert fallback["type"] == "prompt.fallback"
+        assert "card" not in fallback["envelope"]
+        assert fallback["envelope"]["options"] == [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}]
+
+
+def test_help_names_the_new_flags_and_the_body_rule(capsys):
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["prompt", "ask", "--help"])
+    text = capsys.readouterr().out
+    for flag in ("--kind", "--subkind", "--recommended", "--deadline", "--card-file", "--design-project",
+                 "--design-board", "--design-label", "--design-view"):
+        assert flag in text
+    assert "body" in text and "group+chip" in text
+
+
+# -- review cards: the Design library on this host ---------------------------------------
+
+_HELPER = _Path(__file__).parent / "fixtures" / "make_design_library.cjs"
+
+
+def _library(tmp_path, label="v1", screens=3, prototypes=0):
+    node = _shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    done = _subprocess.run(
+        [node, str(_HELPER), str(tmp_path / "library"), str(tmp_path / "scratch"), label, str(screens), str(prototypes)],
+        capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def _review(daemon, *extra):
+    return daemon.run("--option", "Approve=approve", "--kind", "review", "--design-project", "example",
+                      "--design-board", "orders", "--design-label", "revision 1", *extra)
+
+
+def test_a_review_card_is_filled_from_the_library_in_board_order(monkeypatch, capsys, tmp_path):
+    first = _library(tmp_path, "v1", screens=3, prototypes=1)
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path / "library"))
+    daemon = _Daemon(monkeypatch)
+    assert _review(daemon) == 0
+    capsys.readouterr()
+    design = daemon.asked[0]["envelope"]["card"]["design"]
+    blob = {"sha": first["png_sha256"], "mime": "image/png"}
+    assert design["revision_id"] == first["revision_id"]
+    assert (design["project_id"], design["design_id"], design["label"]) == ("example", "orders", "revision 1")
+    assert [s["view_id"] for s in design["screens"]] == ["screen-02", "screen-03"]  # the prototype is left out
+    assert all(s["blob"]["sha"] == blob["sha"] and s["blob"]["mime"] == blob["mime"] for s in design["screens"])
+    assert [(s["w"], s["h"]) for s in design["screens"]] == [(800, 600), (800, 600)]
+    assert len(daemon.uploads) == 2
+    # Named views are shown as named, in the order given, prototype included.
+    daemon.asked.clear()
+    assert _review(daemon, "--design-view", "screen-03", "--design-view", "screen-01") == 0
+    capsys.readouterr()
+    assert [s["view_id"] for s in daemon.asked[0]["envelope"]["card"]["design"]["screens"]] == ["screen-03", "screen-01"]
+
+
+def test_a_board_with_more_than_twelve_screens_needs_named_views(monkeypatch, capsys, tmp_path):
+    _library(tmp_path, "v1", screens=13)
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path / "library"))
+    daemon = _Daemon(monkeypatch)
+    assert _review(daemon) == 2
+    message = _out(capsys)["message"]
+    assert "13 screens" in message and "--design-view" in message
+    assert daemon.asked == [] and daemon.uploads == []
+    names = [f"screen-{n:02d}" for n in range(13, 1, -1)]  # twelve, in a different order
+    flags = [item for name in names for item in ("--design-view", name)]
+    assert _review(daemon, *flags) == 0
+    capsys.readouterr()
+    assert [s["view_id"] for s in daemon.asked[0]["envelope"]["card"]["design"]["screens"]] == names
+    daemon.asked.clear()
+    assert _review(daemon, *flags, "--design-view", "screen-01") == 2  # a thirteenth is refused
+    assert "12" in _out(capsys)["message"] and daemon.asked == []
+
+
+def test_a_revision_that_changes_mid_resolution_asks_nothing(monkeypatch, capsys, tmp_path):
+    _library(tmp_path, "v1", screens=3)
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path / "library"))
+    daemon = _Daemon(monkeypatch)
+    real_upload = cli.upload_blob_once
+    published = []
+
+    async def _upload_then_publish(config, data, **kw):
+        if not published:
+            published.append(_library(tmp_path, "v2", screens=3))  # a newer revision is selected meanwhile
+        return await real_upload(config, data, **kw)
+
+    monkeypatch.setattr(cli, "upload_blob_once", _upload_then_publish)
+    assert _review(daemon) == 2
+    assert "changed" in _out(capsys)["message"]
+    assert daemon.asked == []
+
+
+def test_a_review_needs_its_design_flags_and_a_readable_library(monkeypatch, capsys, tmp_path):
+    daemon = _Daemon(monkeypatch)
+    assert daemon.run("--option", "Approve=approve", "--kind", "review", "--design-project", "example") == 2
+    message = _out(capsys)["message"]
+    assert "--design-board" in message and "--design-label" in message
+    assert daemon.run("--option", "A=a", "--kind", "check", "--design-board", "orders") == 2
+    assert "review" in _out(capsys)["message"]
+    monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(tmp_path / "empty"))
+    assert _review(daemon) == 2
+    message = _out(capsys)["message"]
+    assert "Design library" in message or "verified" in message
+    assert daemon.asked == []
