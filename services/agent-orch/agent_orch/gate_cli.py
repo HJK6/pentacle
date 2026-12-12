@@ -29,6 +29,7 @@ TIMED_OUT = 124
 CANCELLED = 125
 PREFIX = "coordination.queue."
 RPC_SECONDS = 10
+BUSY_RETRIES = 3
 RELEASE_SECONDS = 120
 CHECKS = ("runner_process", "quiet_window", "host_load")
 
@@ -142,9 +143,26 @@ async def _pause(interrupted, seconds):
         await asyncio.wait_for(interrupted.wait(), timeout=seconds)
 
 
+async def _retry_busy(phase, send, interrupted, interval):
+    # A lost booking reply is ambiguous. Only replay an explicit pre-commit refusal.
+    for attempt in range(BUSY_RETRIES + 1):
+        if attempt:
+            await _pause(interrupted, min(interval, 2))
+        if interrupted.is_set():
+            return CANCELLED, None
+        reply = await send()
+        if not (reply and reply.get("error_code") == "gate_store_busy"
+                and reply.get("retryable") is True and reply.get("action_committed") is False):
+            return 0, reply
+    print(f"agent-orch gate: {phase}: gate_store_busy after {BUSY_RETRIES} retries", file=sys.stderr)
+    return REFUSED, None
+
+
 async def _await_grant(config, claim, interrupted, interval):
     while not interrupted.is_set():
-        reply = await _follow(config, "poll", claim)
+        code, reply = await _retry_busy("poll", lambda: _follow(config, "poll", claim), interrupted, interval)
+        if code:
+            return code, None
         if reply:
             if error := _error(reply):
                 print(f"agent-orch gate: {error}", file=sys.stderr)
@@ -158,14 +176,16 @@ async def _await_grant(config, claim, interrupted, interval):
     return CANCELLED, None
 
 
-async def _watch_lease(config, claim, interval):
+async def _watch_lease(config, claim, interrupted, interval):
     while True:
         await asyncio.sleep(interval)
-        reply = await _follow(config, "poll", claim)
+        code, reply = await _retry_busy("lease", lambda: _follow(config, "poll", claim), interrupted, interval)
+        if code:
+            return code
         if reply and reply.get("state") == "cancelled":
-            return
+            return CANCELLED
         if reply and _error(reply) in {"gate_request_unauthorized", "gate_host_unsupported"}:
-            return
+            return CANCELLED
         # An older daemon during rollback cannot revoke a command already
         # running. Its local timeout and process group still apply.
 
@@ -205,15 +225,15 @@ async def _run_child(config, claim, hold_id, command, bound, interrupted, interv
         return 127 if isinstance(exc, FileNotFoundError) else 126
     child = asyncio.create_task(process.wait())
     stop = asyncio.create_task(interrupted.wait())
-    monitor = asyncio.create_task(_watch_lease(config, claim, interval))
+    monitor = asyncio.create_task(_watch_lease(config, claim, interrupted, interval))
     try:
         done, _ = await asyncio.wait((child, stop, monitor), timeout=bound, return_when=asyncio.FIRST_COMPLETED)
         if child in done:
             code = child.result()
             return code if code >= 0 else 128 - code
-        if monitor in done:
-            monitor.result()
         await _stop_group(process, grace)
+        if monitor in done:
+            return monitor.result()
         return CANCELLED if done else TIMED_OUT
     finally:
         for task in (stop, monitor):
@@ -231,6 +251,7 @@ async def _release(config, claim, code, interval):
         if reply and (reply.get("released") or _error(reply) == "unsupported_in_v2"):
             return
         await asyncio.sleep(min(interval, max(0, deadline - time.monotonic())))
+    print(f"agent-orch gate: release unconfirmed after {RELEASE_SECONDS} seconds", file=sys.stderr)
 
 
 async def _launch(config, actor, args, command, interval, grace):
@@ -249,7 +270,9 @@ async def _launch(config, actor, args, command, interval, grace):
             for key in ("host", "profile"):
                 if getattr(args, key, None):
                     fields["run_host" if key == "host" else key] = getattr(args, key)
-            reply = await _ask(config, actor, fields)
+            code, reply = await _retry_busy("ask", lambda: _ask(config, actor, fields), interrupted, interval)
+            if code:
+                return code
         except (OSError, TimeoutError, subprocess.SubprocessError, WebSocketException,
                 SeatCredentialUnavailable, PermissionError) as exc:
             print(f"agent-orch gate: booking failed ({type(exc).__name__})", file=sys.stderr)

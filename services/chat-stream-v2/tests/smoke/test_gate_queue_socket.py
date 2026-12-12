@@ -166,6 +166,33 @@ class SocketHarness:
         assert launcher.returncode == expected, stderr.decode()
 
 
+def test_feature_read_timeout_recovers_on_same_request(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from store import FeatureReadTimeout
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    async def run():
+        async with SocketHarness(tmp_path) as h:
+            # Only the queue's routing read stalls. Other server reads stay live.
+            store = Mock(wraps=h.store)
+
+            async def stall_once(*args, **kwargs):
+                store.read_feature = h.store.read_feature
+                raise FeatureReadTimeout("read deadline")
+
+            store.read_feature = stall_once
+            monkeypatch.setattr(h.server.gate_queue, "store", store)
+            launcher = await h.launch("contention", duration="wait", code=17)
+            hold = await h.wait_for_start("contention", launcher)
+            assert store.read_feature == h.store.read_feature
+            h.finish("contention")
+            await h.exit(launcher, 17)
+            row, = await h.rows()
+            assert row["hold_id"] == hold and row["exit_code"] == 17
+    asyncio.run(run())
+
+
 def test_two_launchers_one_hold_each_and_token_retirement(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
 
