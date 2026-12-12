@@ -339,8 +339,14 @@ def status(host, binding, launchers, *, mutation_state=True,pin=None):
             pending.append(operation)
     return {"outcome":"ok","host":host.config["host"],"provider":binding.provider,
         "manifest_digest":digest(launchers),"managed":managed,"missing":missing,
-        "unmanaged":[{"pid":pid} for pid in sorted(native-claimed)],"pending_mutations":sorted(pending),
+        "unmanaged":[{"pid":pid,"path":_unmanaged_path(pid)} for pid in sorted(native-claimed)],"pending_mutations":sorted(pending),
         "code_identity":code_identity(),"pin_digest":pin_digest}
+
+
+def _unmanaged_path(pid):
+    """The executed path names a refused process; None when it has already exited."""
+    try:return _native_executable(pid)
+    except AccountError:return None
 
 
 def assert_drained(host, binding, launchers):
