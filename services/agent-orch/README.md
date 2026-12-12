@@ -191,7 +191,7 @@ the active policy read-back; handoff policy is colocated in that file but enforc
 handoff guard.
 
 The Codex fresh-chat default is `gpt-6-luna` at `max` effort.
-`sol` and `astra` select `gpt-6.2-sol` and `gpt-6.2-astra`; `gpt-6.3-astra` (alias `astra-6.3`) is cataloged alongside it and `astra` does not move to it until promoted. Luna remains the
+`sol` and `astra` select `gpt-6.2-sol` and `gpt-6.3-astra`; `gpt-6.2-astra` stays spawnable by its full id or `astra-6.2`. Luna remains the
 low-tier/test model; Terra remains `gpt-6.1-terra` until a successor is available.
 A model entry with `"spawnable": false` remains a known session identity but is
 absent from both catalog model lists and rejected for fresh CLI, daemon and
@@ -631,7 +631,7 @@ Use explicit `--visibility default` for a conversation the operator requested, i
 From the authenticated front desk, run this once per requested chat. Substitute the requested account and model, and choose a key specific to the operator request and chat position.
 
 ```sh
-agent-orch spawn --provider codex --account example --model gpt-6.2-astra --effort high --visibility default --objective 'Stand by for operator input' --idempotency-key request-example-chat-1
+agent-orch spawn --provider codex --account example --model gpt-6.3-astra --effort high --visibility default --objective 'Stand by for operator input' --idempotency-key request-example-chat-1
 ```
 
 Let the CLI infer the current front desk as parent. The objective labels the chat in the roster. Omit initial prompts, prompt files, roles, specs and lanes so the operator supplies the first message. A role can supply its own initial prompt through a baseline.
