@@ -296,6 +296,19 @@
           "xhigh",
           "max"
         ]
+      },
+      "gpt-6.3-astra": {
+        "aliases": [
+          "gpt-6.3-astra",
+          "astra-6.3"
+        ],
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
       }
     },
     "gemini": {
