@@ -21,6 +21,7 @@ import subprocess
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
+from types import SimpleNamespace
 
 # Add mic-server to path
 sys.path.insert(0, os.path.dirname(__file__))
@@ -68,6 +69,42 @@ def segment_has_speech(segment):
     # Keep its established 0.6 no-speech cutoff without that text-confidence
     # override. Older adapters without acoustic metadata retain their behavior.
     return float(getattr(segment, "no_speech_prob", 0.0)) <= 0.6
+
+
+# With conditioning off, the fleet prompt reaches only the first 30 s decode
+# window (seek 0) and can inflate that window's no_speech_prob over real
+# speech. A first-window segment flagged under the prompt is judged by the
+# same window's prompt-free score instead; its prompted text is kept.
+FIRST_WINDOW_CLIP = "0,30"
+
+
+def first_window_no_speech(model, audio_path):
+    """Prompt-free no_speech_prob of the first window; None if the model cannot clip."""
+    try:
+        segments, _ = model.transcribe(
+            audio_path, beam_size=1, language="en", vad_filter=False,
+            clip_timestamps=FIRST_WINDOW_CLIP,
+        )
+        for segment in segments:
+            if getattr(segment, "seek", None) == 0:
+                return float(getattr(segment, "no_speech_prob", 0.0))
+    except (TypeError, ValueError):
+        return None
+    # The model skipped the first window as silence: no speech.
+    return 1.0
+
+
+def speech_segments(segments, prompt, rescore):
+    """Keep segments with speech; `rescore()` is called at most once, on demand."""
+    decision = SimpleNamespace(kept=[], dropped=[], rescored=False, score=None)
+    for segment in segments:
+        keep = segment_has_speech(segment)
+        if not keep and prompt and getattr(segment, "seek", None) == 0:
+            if not decision.rescored:
+                decision.rescored, decision.score = True, rescore()
+            keep = decision.score is not None and decision.score <= 0.6
+        (decision.kept if keep else decision.dropped).append(segment)
+    return decision
 
 
 PORT = 7780
@@ -1251,16 +1288,28 @@ class MicHandler(BaseHTTPRequestHandler):
                     )
                 else:
                     segments, info = (), None
+                decision = speech_segments(
+                    segments, prompt, lambda: first_window_no_speech(model, tmp_path))
                 seg_list = [
                     {"start": float(getattr(s, "start", 0.0)),
                      "end": float(getattr(s, "end", 0.0)),
                      "text": str(getattr(s, "text", ""))}
-                    for s in segments if segment_has_speech(s)
+                    for s in decision.kept
                 ]
             except Exception as exc:  # noqa: BLE001 - undecodable audio is a 400
                 self._json({"error": f"could not decode audio: {exc}"}, 400)
                 return
 
+            if decision.dropped:
+                # A phantom segment can claim the whole 30 s window; clamp to the audio.
+                dropped_s = sum(
+                    max(0.0, min(float(getattr(s, "end", 0.0)), duration_s)
+                        - float(getattr(s, "start", 0.0)))
+                    for s in decision.dropped)
+                score = ("not taken" if not decision.rescored else
+                         "unavailable" if decision.score is None else f"{decision.score:.2f}")
+                log(f"transcribe: dropped {len(decision.dropped)} segment(s), {dropped_s:.1f}s "
+                    f"of {duration_s:.1f}s audio; prompt-free first-window score {score}")
             raw_text = "".join(seg["text"] for seg in seg_list).strip()
             text = fleet_vocabulary.apply_corrections(raw_text, corrections)
             self._json({

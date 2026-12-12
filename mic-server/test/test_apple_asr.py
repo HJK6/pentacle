@@ -31,6 +31,14 @@ def test_apple_backend_warms_once_and_keeps_hints_explicit(monkeypatch):
     assert all(call[1]['path_or_hf_repo'] == 'mlx-community/whisper-large-v3-mlx' for call in calls)
     with pytest.raises(ValueError, match='beam_size=1'):
         model.transcribe('upload.wav', beam_size=5)
+    assert 'clip_timestamps' not in calls[-1][1]
+    model.transcribe('upload.wav', beam_size=1, language='en', vad_filter=False,
+        clip_timestamps='0,30')
+    assert calls[-1][1]['clip_timestamps'] == '0,30'
+    assert 'initial_prompt' not in calls[-1][1]
+    for clip in ('0,60', '30,60', '0'):
+        with pytest.raises(ValueError, match='first window'):
+            model.transcribe('upload.wav', clip_timestamps=clip)
 
 
 def test_listener_selects_one_apple_model_handle(monkeypatch):
