@@ -631,7 +631,7 @@ Use explicit `--visibility default` for a conversation the operator requested, i
 From the authenticated front desk, run this once per requested chat. Substitute the requested account and model, and choose a key specific to the operator request and chat position.
 
 ```sh
-agent-orch spawn --provider codex --account example --model gpt-6.2-astra --effort high --visibility default --objective 'Stand by for operator input' --idempotency-key request-example-chat-1
+agent-orch spawn --provider codex --account example --model gpt-6.3-astra --effort high --visibility default --objective 'Stand by for operator input' --idempotency-key request-example-chat-1
 ```
 
 Let the CLI infer the current front desk as parent. The objective labels the chat in the roster. Omit initial prompts, prompt files, roles, specs and lanes so the operator supplies the first message. A role can supply its own initial prompt through a baseline.
