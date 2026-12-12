@@ -179,8 +179,8 @@ def _block(block: Any, field: str, *, text_only: bool = False) -> None:
         _object(block, field, required=("type", "label", "url"))
         _text(block["label"], f"{field}.label", 40)
         url = _text(block["url"], f"{field}.url", URL_MAX)
-        if not url.startswith("https://") or len(url) == len("https://"):
-            _fail(f"{field}.url", "card_url", "must start with https://")
+        if not url.startswith("https://") or len(url) == len("https://") or re.search(r"\s", url):
+            _fail(f"{field}.url", "card_url", "must start with https:// and hold no whitespace")
     elif kind == "image":
         _object(block, field, required=("type", "blob", "alt"), optional=("title", "lines"))
         _blob(block["blob"], f"{field}.blob")
@@ -227,10 +227,14 @@ def _design(value: Any) -> None:
     if not isinstance(value["revision_id"], str) or not _HEX64_RE.fullmatch(value["revision_id"]):
         _fail(f"{field}.revision_id", "design_id", "must be 64 lowercase hex characters")
     _text(value["label"], f"{field}.label", DESIGN_LABEL_MAX)
+    seen: set[str] = set()
     for i, screen in enumerate(_list(value["screens"], f"{field}.screens", 1, SCREENS_MAX)):
         at = f"{field}.screens[{i}]"
         _object(screen, at, required=("view_id", "title", "blob", "w", "h"))
         _design_id(screen["view_id"], f"{at}.view_id")
+        if screen["view_id"] in seen:
+            _fail(f"{at}.view_id", "design_screen_duplicate", "names a screen already listed")
+        seen.add(screen["view_id"])
         _text(screen["title"], f"{at}.title", SCREEN_TITLE_MAX)
         _blob(screen["blob"], f"{at}.blob")
         for dimension in ("w", "h"):

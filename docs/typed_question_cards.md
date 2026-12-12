@@ -39,7 +39,7 @@ Kind rules: `input` uses `free_text` and no options; every other kind uses `sing
 | `meter` | `value`, `cap`, optional `proposed`: numbers 0–100; `caption` 80 |
 | `steps` | `items`: 1–5 of 80 |
 | `list` | `style` `check` or `bullet`, `label` 40, `items`: 1–5 of 80 |
-| `link` | `label` 40, `url` starting `https://`, 500 |
+| `link` | `label` 40, `url` starting `https://` with no whitespace, 500 |
 | `image` | `blob`, `alt` 80, optional `title` 40, optional `lines`: 1–3 of 40 |
 | `preview` | `title` 60, `body` 160, optional `meta` 24, optional `label` 40 |
 
@@ -59,7 +59,7 @@ With a `card`, an option key outside these is refused. Without one, extra option
 
 `input`: `{type, units?, placeholder?}`; `type` is `number`, `text` or `code`; `units` (1–3 of 6 characters) only with `number`; `placeholder` 40.
 
-`design` (review): `{project_id, design_id, revision_id, label, screens}`. Ids follow the Design id rule `^[a-z0-9][a-z0-9-]{0,79}$`; `revision_id` is 64 hex; `label` 24 (for example `revision 3`); `screens` is 1–12 of `{view_id, title 60, blob, w, h}`, all from the one revision named. An ask that includes `design.current` is refused. On every delivery the daemon adds `card.design.current`: `true` when the Design library's selected revision for `project_id` on the daemon host equals `revision_id`, `false` when it differs, `null` when the library cannot be read (root: `PENTACLE_DESIGN_LIBRARY_ROOT`, else `~/agent-workspace/design-library`, file `projects/<project_id>/current.json`). A `project_id` outside the Design id rule gives `null` without any read. It is computed when the question is serialised and never stored; it is the only key a client receives that the ask did not carry.
+`design` (review): `{project_id, design_id, revision_id, label, screens}`. Ids follow the Design id rule `^[a-z0-9][a-z0-9-]{0,79}$`; `revision_id` is 64 hex; `label` 24 (for example `revision 3`); `screens` is 1–12 of `{view_id, title 60, blob, w, h}`, all from the one revision named, each `view_id` once. An ask that includes `design.current` is refused. On every delivery the daemon adds `card.design.current`: `true` when the Design library's selected revision for `project_id` on the daemon host equals `revision_id`, `false` when it differs, `null` when the library cannot be read (root: `PENTACLE_DESIGN_LIBRARY_ROOT`, else `~/agent-workspace/design-library`, file `projects/<project_id>/current.json`). A `project_id` outside the Design id rule gives `null` without any read. It is computed when the question is serialised and never stored; it is the only key a client receives that the ask did not carry.
 
 ## Refusals
 

@@ -71,6 +71,11 @@ def _mut(name, change):
     return build
 
 
+def _repeat_first_view(case):
+    screens = case[C]["design"]["screens"]
+    screens[1]["view_id"] = screens[0]["view_id"]
+
+
 def _set(path_keys, value):
     def change(case):
         target = case
@@ -157,6 +162,8 @@ REFUSALS = {
     "list label missing": (_mut("routine", _del([C, "blocks", 1, "label"])), "card_missing_key"),
     "list six items": (_mut("routine", _set([C, "blocks", 1, "items"], ["x"] * 6)), "card_list_count"),
     "link not https": (_mut("send", _set([C, "blocks", 1, "url"], "http://example.com/a")), "card_url"),
+    "link with a space": (_mut("send", _set([C, "blocks", 1, "url"], "https://example.com/a b")), "card_url"),
+    "link with a tab": (_mut("send", _set([C, "blocks", 1, "url"], "https://example.com/a\tb")), "card_url"),
     "link javascript": (_mut("send", _set([C, "blocks", 1, "url"], "javascript:alert(1)")), "card_url"),
     "link too long": (_mut("send", _set([C, "blocks", 1, "url"], "https://e.com/" + "x" * 500)), "card_text_cap"),
     "link label too long": (_mut("send", _set([C, "blocks", 1, "label"], "x" * 41)), "card_text_cap"),
@@ -250,6 +257,7 @@ REFUSALS = {
     "screen height fractional": (_mut("review", _set([C, "design", "screens", 0, "h"], 900.5)), "design_screen_size"),
     "screen width boolean": (_mut("review", _set([C, "design", "screens", 0, "w"], True)), "design_screen_size"),
     "screen title too long": (_mut("review", _set([C, "design", "screens", 0, "title"], "x" * 61)), "card_text_cap"),
+    "screen duplicate view id": (_mut("review", _repeat_first_view), "design_screen_duplicate"),
     "screen bad view id": (_mut("review", _set([C, "design", "screens", 0, "view_id"], "Home Page")), "design_id"),
     "screen bad blob": (_mut("review", _set([C, "design", "screens", 0, "blob", "sha"], "z" * 64)), "card_blob"),
 }
