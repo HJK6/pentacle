@@ -38,6 +38,8 @@ class AccountError(ValueError):
         # Upgrade host refusals name a verifier, a service or busy processes by pid and executed path.
         if type(context.get("verifier")) is str: self.context["verifier"]=context["verifier"]
         if type(context.get("service")) is str: self.context["service"]=context["service"]
+        if isinstance(context.get("unexpected_keys"),list):
+            self.context["unexpected_keys"]=sorted(str(k)[:64] for k in context["unexpected_keys"])[:16]
         if isinstance(context.get("processes"),list):
             self.context["processes"]=[{"pid":int(p["pid"]),"path":str(p["path"])} for p in context["processes"]
                                        if isinstance(p,dict) and type(p.get("pid")) is int][:32]

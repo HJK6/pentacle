@@ -1,0 +1,585 @@
+"""One fleet CLI upgrade operation, driven against an in-memory fleet of host effects."""
+import asyncio
+from dataclasses import replace
+import json
+
+import pytest
+
+from provider_accounts import AccountError
+from provider_cli_fixtures import release_pair
+from provider_cli_upgrade import Step, Upgrades, effective, record
+from test_account_rotation import NOW, binding
+from test_account_runtime import AUTH, setup
+
+HOSTS = ("host-a", "host-b")
+OPERATOR = {"operator_authenticated": True}
+NEW = {"codex": "0.161.0", "claude": "2.1.400"}
+
+
+def artifacts(provider, version, *, salt=""):
+    return {p: {"provenance": f"https://releases.example.test/{provider}/{version}",
+                "native_sha256": (provider[0] + version.replace(".", "") + salt + "c" * 64)[:64].replace(".", "c"),
+                "resource_sha256": "d" * 64} for p in ("darwin-arm64", "linux-x64")}
+
+
+def hexed(value):
+    return "".join(c if c in "0123456789abcdef" else "e" for c in value)
+
+
+class Fleet:
+    """Host config, services, seats and repins as the operation observes them."""
+
+    def __init__(self, runtime, clock):
+        self.runtime, self.clock = runtime, clock
+        self.config = {}
+        self.services_up = {h: True for h in HOSTS}
+        self.service_log = []
+        self.seat_map = {}
+        self.inflight = {}
+        self.online = {h: True for h in HOSTS}
+        self.stage_salt = {}
+        self.fail = {}
+        self.calls = []
+        self.notices = []
+        self.canaries = []
+        self.hook = None
+
+    def hosts(self):
+        return dict(self.online)
+
+    def platform(self, host):
+        return "darwin-arm64"
+
+    async def step(self, name, **detail):
+        self.calls.append((name, detail))
+        if self.hook is not None:
+            await self.hook(name, detail)
+        failure = self.fail.get(name)
+        if callable(failure):
+            failure = failure(detail)
+        if failure:
+            raise Step(failure)
+
+    async def stage(self, host, provider, version, platform, op):
+        await self.step("stage", host=host, platform=platform)
+        value = {p: {k: hexed(v) if k != "provenance" else v for k, v in a.items()}
+                 for p, a in artifacts(provider, version, salt=self.stage_salt.get(host, "")).items()}
+        return {"outcome": "ok", "provider": provider, "version": version, "platform": platform,
+                "artifact": value[platform], "executable": f"/releases/{provider}/{version}/{platform}/{provider}",
+                "resource_root": f"/releases/{provider}/{version}/{platform}"}
+
+    async def select(self, host, provider, alias, op, release=None, restore=False):
+        await self.step("restore" if restore else "select", host=host, account=alias)
+        key = (host, provider, alias)
+        if restore:
+            self.config.pop(key, None)
+        else:
+            self.config[key] = release
+        return {"outcome": "ok"}
+
+    async def services(self, host, provider, op, *, stop):
+        await self.step("services-stop" if stop else "services-start", host=host)
+        self.services_up[host] = not stop
+        self.service_log.append(("stop" if stop else "start", host))
+        return {"outcome": "ok"}
+
+    async def repin(self, message, authority):
+        await authority({})
+        await self.step("repin", host=message["host"], account=message["account"], generation=message["new_generation"])
+        from account_repin import target_pin
+        pin = await self.runtime.run(lambda a: target_pin(a, message))
+        entry = pin["providers"][message["provider"]]
+        old = await self.runtime.run(lambda a: a._available(a._cell(message["host"], message["provider"], message["account"])))
+        if old.generation == message["new_generation"]:
+            return {"outcome": "repinned", "binding": old.public()}
+        selected = self.config.get((message["host"], message["provider"], message["account"]))
+        native = selected["artifact"]["native_sha256"] if selected else release_pair()["providers"][message["provider"]]["artifacts"]["darwin-arm64"]["native_sha256"]
+        if native != entry["artifacts"]["darwin-arm64"]["native_sha256"]:
+            raise AccountError("provider_cli_pin_mismatch")
+        new = replace(old, generation=message["new_generation"], home=old.home.rsplit("/", 1)[0] + "/" + message["new_generation"],
+                      version=entry["version"] if message["provider"] == "codex" else entry["version"] + " (Claude Code)",
+                      executable_sha256=native)
+        await self.runtime.run(lambda a: a.register(new))
+        return {"outcome": "repinned", "binding": new.public()}
+
+    async def seats(self, host, provider, alias):
+        return list(self.seat_map.get((host, provider, alias), []))
+
+    async def in_flight(self, host, provider):
+        return self.inflight.get((host, provider), 0)
+
+    async def unmanaged(self, host, provider, alias):
+        return [{"pid": 4242, "path": "/opt/unknown/codex"}]
+
+    async def canary(self, value, request):
+        await self.step("canary", host=request["host"], account=request["account"])
+        from provider_cli_pin import check
+        from provider_cli_upgrade import canary_admits, wire_fields
+        sealed = {k: v for k, v in request.items() if k != "_marker"}
+        message = {**sealed, "_provider_cli_upgrade_canary": value["operation_id"]}
+        admitted = await self.runtime.run(lambda a: canary_admits(a.conn, message, self.clock(), host=request["host"],
+                                                                  session_name=request["session_name"]))
+        assert admitted is not None and wire_fields(message) == value["canary"]["request"]
+        bound = await self.runtime.run(lambda a: a._available(a._cell(request["host"], request["provider"], request["account"])))
+        pin = await self.runtime.run(lambda a: check(a, bound))
+        self.canaries.append((request["host"], request["account"], bound.generation))
+        return {"binding": bound.public(), "admission": {"artifact": {"artifact": pin["providers"][bound.provider]["artifacts"]["darwin-arm64"]}}}
+
+    async def notify(self, stream, text):
+        self.notices.append((stream, text))
+
+
+class Clock:
+    def __init__(self):
+        self.now = NOW
+
+    def __call__(self):
+        return self.now
+
+    async def sleep(self, seconds):
+        self.now += seconds
+        await asyncio.sleep(0)
+
+
+async def fleet(providers=("codex",), *, accounts=("primary", "spare")):
+    store, runtime = await setup()
+    clock = Clock()
+    runtime.clock = clock
+    for host in HOSTS:
+        for provider in providers:
+            for alias in accounts:
+                account = replace(binding(alias, host, provider), home=f"/private-fixture/{host}/{provider}/{alias}/login-one")
+                if await runtime.run(lambda a, k=account.key: a.bound(k)) is None:
+                    await runtime.run(lambda a, b=account: a.register(b))
+            await runtime.run(lambda a, h=host, p=provider: a.set_default(host=h, provider=p, alias="primary"))
+    def current(a):
+        a.conn.execute("INSERT OR REPLACE INTO kv VALUES ('event_push.target_sha','sha')")
+        a.conn.execute("INSERT OR REPLACE INTO kv VALUES ('event_push.runtime.host-b',?)",
+                       (json.dumps({"sha": "sha", "admitted": True, "incarnation": "i", "pid": 1, "observed_at_epoch": NOW}),))
+        a.conn.commit()
+    await runtime.run(current)
+    effects = Fleet(runtime, clock)
+    upgrades = Upgrades(runtime, effects, sleep=clock.sleep, clock=clock)
+    runtime._upgrades = upgrades
+    return store, runtime, upgrades, effects
+
+
+async def settle(upgrades, provider="codex"):
+    task = upgrades.tasks.get(provider)
+    if task is not None:
+        await asyncio.wait_for(task, timeout=30)
+    return await upgrades.load(provider)
+
+
+async def pin(runtime):
+    from provider_cli_pin import current
+    return await runtime.run(current)
+
+
+async def holds(store):
+    return await store.submit(lambda c: c.execute("SELECT count(*) FROM v2_spawn_admission_hold").fetchone()[0])
+
+
+async def generations(runtime, provider="codex"):
+    return {(b.host, b.alias): b for b in await runtime.run(lambda a: [a._available(a._cell(h, provider, al))
+            for h in HOSTS for al in ("primary", "spare")])}
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_happy_path_promotes_once_with_every_cell_on_the_candidate(provider):
+    async def run():
+        store, runtime, upgrades, effects = await fleet((provider,))
+        try:
+            before = await pin(runtime)
+            started = await upgrades.start({"provider": provider, "version": NEW[provider]}, AUTH)
+            value = await settle(upgrades, provider)
+            assert value["state"] == "done", value.get("park_reason")
+            after = await pin(runtime)
+            assert after["revision"] == before["revision"] + 1
+            assert after["providers"][provider]["version"] == NEW[provider]
+            other = "claude" if provider == "codex" else "codex"
+            assert after["providers"][other] == before["providers"][other]
+            from provider_cli_pin import check
+            for bound in (await generations(runtime, provider)).values():
+                assert (await runtime.run(lambda a, b=bound: check(a, b)))["revision"] == after["revision"]
+            assert await holds(store) == 0 and all(effects.services_up.values())
+            assert len(effects.canaries) == 4
+            # The canary cell is a non-default account, rolled alone first.
+            assert value["order"][0].endswith(":spare")
+            assert started["operation_id"].startswith(f"pcu-{provider}-")
+            receipt = await runtime.run(lambda a: a.conn.execute("SELECT state FROM v2_account_recovery WHERE binding_key=?",
+                                                                 ("provider-cli-upgrade:" + value["operation_id"],)).fetchone())
+            assert receipt[0] == "done"
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_open_seat_without_allow_waiting_changes_nothing_and_names_the_seats():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.seat_map[("host-b", "codex", "primary")] = ["host-b:worker"]
+            result = await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            assert result["state"] == "drain_required" and result["seats"] == {"host-b:primary": ["host-b:worker"]}
+            assert await upgrades.load("codex") is None and effects.calls == []
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_hash_disagreement_between_hosts_ends_before_any_hold_config_or_pin_change():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.stage_salt["host-b"] = "1"
+            before = await pin(runtime)
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "failed_before_mutation" and value["reason"] == "release_hash_disagreement"
+            assert await holds(store) == 0 and not effects.config and await pin(runtime) == before
+            assert not any(name in {"select", "repin", "services-stop"} for name, _ in effects.calls)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failing", [1, 2], ids=["first-cell", "second-cell"])
+def test_canary_failure_reverts_every_rolled_cell_and_keeps_the_pin(failing):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            count = [0]
+            def canary(detail):
+                count[0] += 1
+                return "upgrade_canary_failed" if count[0] == failing else None
+            effects.fail["canary"] = canary
+            before = await pin(runtime)
+            original = await generations(runtime)
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "rolled_back"
+            assert await pin(runtime) == before and await holds(store) == 0
+            assert all(effects.services_up.values()) and not effects.config  # host config preimages restored
+            from provider_cli_pin import check
+            for key, bound in (await generations(runtime)).items():
+                assert (await runtime.run(lambda a, b=bound: check(a, b)))["revision"] == before["revision"]
+                if bound.generation != original[key].generation:
+                    assert bound.version == original[key].version  # rolled back under a fresh generation
+            assert effects.notices and "rolled_back" in effects.notices[-1][1]
+            # The same command again succeeds with freshly generated ids.
+            effects.fail.clear()
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            again = await settle(upgrades)
+            assert again["state"] == "done" and again["operation_id"] != value["operation_id"]
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cause", ["upgrade_host_held", "account_repin_home_busy", "upgrade_launch_in_flight"])
+def test_retry_outcomes_retry_then_park_with_the_candidate_accepted(cause):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            if cause == "upgrade_host_held":
+                await store.set_spawn_admission_hold("host-a", held_until=NOW + 100000, reason="deploy")
+            elif cause == "upgrade_launch_in_flight":
+                effects.inflight[("host-a", "codex")] = 1
+            else:
+                effects.fail["repin"] = lambda d: "account_repin_home_busy" if d["host"] == "host-a" else None
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "parked" and value["park_reason"] == cause
+            if cause == "account_repin_home_busy":
+                assert value["park_detail"]["unmanaged"] == [{"pid": 4242, "path": "/opt/unknown/codex"}]
+            assert value["candidate"] is not None and value["candidate_kept"]
+            assert await holds(store) == (1 if cause == "upgrade_host_held" else 0)
+            assert all(effects.services_up.values())
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_a_seat_appearing_between_the_empty_check_and_the_hold_retries_and_then_waits():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            calls = [0]
+            async def hook(name, detail):
+                if name == "stage":
+                    return
+            original = upgrades.take_hold
+            async def take_hold(value, host):
+                row = await original(value, host)
+                calls[0] += 1
+                if calls[0] == 1:
+                    effects.seat_map[(host, "codex", value["cells"][value["order"][0]]["account"])] = ["late:seat"]
+                return row
+            upgrades.take_hold = take_hold
+            await upgrades.start({"provider": "codex", "version": NEW["codex"], "allow_waiting": True}, AUTH)
+            for _ in range(200):
+                await asyncio.sleep(0)
+                value = await upgrades.load("codex")
+                if value["cells"][value["order"][0]]["state"] == "waiting_for_drain" if value.get("order") else False:
+                    break
+            effects.seat_map.clear()
+            value = await settle(upgrades)
+            assert value["state"] == "done"
+            assert await holds(store) == 0
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cause", ["maintenance_service_busy", "account_repin_lineage_invalid"])
+def test_park_then_resume_cancel_or_abandon(cause):
+    async def run():
+        for exit_ in ("resume", "cancel", "abandon"):
+            store, runtime, upgrades, effects = await fleet()
+            try:
+                hits = [0]
+                def failing(detail):
+                    hits[0] += 1
+                    return cause if hits[0] == 2 else None
+                effects.fail["services-stop" if cause == "maintenance_service_busy" else "repin"] = failing
+                before = await pin(runtime)
+                await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+                value = await settle(upgrades)
+                assert value["state"] == "parked" and value["park_reason"] == cause and value["next_action"]
+                assert await holds(store) == 0 and all(effects.services_up.values())
+                # The candidate stays accepted for the cell already rolled.
+                rolled = [k for k, c in value["cells"].items() if c["state"] == "rolled"]
+                assert rolled
+                from provider_cli_pin import check
+                host, alias = rolled[0].split(":")
+                bound = (await generations(runtime))[(host, alias)]
+                assert (await runtime.run(lambda a: check(a, bound)))["revision"] == before["revision"] + 1
+                effects.fail.clear()
+                if exit_ == "resume":
+                    await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+                    assert (await settle(upgrades))["state"] == "done"
+                elif exit_ == "cancel":
+                    await upgrades.cancel("codex", AUTH)
+                    final = await settle(upgrades)
+                    assert final["state"] == "rolled_back" and await pin(runtime) == before
+                else:
+                    with pytest.raises(AccountError, match="provider_upgrade_ack_required"):
+                        await upgrades.abandon("codex", " ", AUTH)
+                    final = await upgrades.abandon("codex", "operator accepted the split", AUTH)
+                    assert final["state"] == "abandoned" and final["left_off_active_pin"] == rolled
+                    assert await pin(runtime) == before and await holds(store) == 0
+            finally:
+                store.stop()
+    asyncio.run(run())
+
+
+def test_allow_waiting_rolls_other_cells_and_the_waiting_cell_once_its_home_empties():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.seat_map[("host-a", "codex", "primary")] = ["host-a:busy"]
+            await upgrades.start({"provider": "codex", "version": NEW["codex"], "allow_waiting": True}, AUTH)
+            for _ in range(500):
+                await asyncio.sleep(0)
+                value = await upgrades.load("codex")
+                if (sum(1 for c in value["cells"].values() if c["state"] == "rolled") == 3
+                        and value["cells"]["host-a:primary"]["state"] == "waiting_for_drain"):
+                    break
+            value = await upgrades.load("codex")
+            assert value["cells"]["host-a:primary"]["state"] == "waiting_for_drain"
+            assert value["cells"]["host-a:primary"]["seats"] == ["host-a:busy"]
+            effects.seat_map.clear()
+            assert (await settle(upgrades))["state"] == "done"
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_manual_pin_set_during_an_open_operation_parks_it_and_the_active_pin_governs():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            async def hook(name, detail):
+                if name == "canary" and len(effects.canaries) == 1:
+                    manual = dict(release_pair(), revision=2)
+                    manual["providers"]["codex"]["version"] = "0.162.0"
+                    await runtime.operation({"action": "pin-set", "pin": manual, "expected_revision": 1,
+                                             "operation_id": "manual", "reason": "fixture", "_auth_context": AUTH})
+            effects.hook = hook
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "parked" and value["park_reason"] == "provider_entry_changed"
+            assert value["candidate_kept"] is False
+            assert await runtime.run(lambda a: effective(a.conn, "codex", __import__("provider_cli_pin").current(a))) is None
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_codex_and_claude_operations_run_together_and_promote_independently():
+    async def run():
+        store, runtime, upgrades, effects = await fleet(("codex", "claude"))
+        try:
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            await upgrades.start({"provider": "claude", "version": NEW["claude"]}, AUTH)
+            codex = await settle(upgrades, "codex")
+            claude = await settle(upgrades, "claude")
+            assert codex["state"] == "done" and claude["state"] == "done", (codex.get("park_reason"), claude.get("park_reason"))
+            final = await pin(runtime)
+            assert final["revision"] == 3
+            assert final["providers"]["codex"]["version"] == NEW["codex"]
+            assert final["providers"]["claude"]["version"] == NEW["claude"]
+            assert await holds(store) == 0
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_offline_cell_is_skipped_and_a_later_run_catches_it_up():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.online["host-b"] = False
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "done"
+            assert {k: c["reason"] for k, c in value["cells"].items() if c["state"] == "skipped"} == \
+                {"host-b:primary": "offline", "host-b:spare": "offline"}
+            effects.online["host-b"] = True
+            caught = await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            assert caught["mode"]["catch_up"] is True
+            final = await settle(upgrades)
+            assert final["state"] == "done" and final.get("pin_revision") is None
+            assert {k for k, c in final["cells"].items() if c["state"] == "rolled"} == {"host-b:primary", "host-b:spare"}
+            from provider_cli_pin import check
+            for bound in (await generations(runtime)).values():
+                assert (await runtime.run(lambda a, b=bound: check(a, b)))["providers"]["codex"]["version"] == NEW["codex"]
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+STEPS = ("services-stop", "select", "repin", "canary")
+
+
+class Crash(BaseException):
+    """The daemon process dies: no further effect, cleanup or record write happens."""
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_daemon_restart_during_a_cell_roll_continues_with_services_up_and_no_hold(step):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            async def noop(*args, **kwargs):
+                return await upgrades.load("codex")
+            async def hook(name, detail):
+                if effects.crashed:
+                    raise Crash()
+                if name == step and not effects.fired:
+                    effects.fired = effects.crashed = True
+                    for method in ("drop_hold", "write", "set_cell", "start_services", "revert"):
+                        setattr(upgrades, method, noop)
+                    raise Crash()
+            effects.crashed = effects.fired = False
+            effects.hook = hook
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            with pytest.raises(Crash):
+                await asyncio.wait_for(upgrades.tasks["codex"], timeout=30)
+            effects.crashed = False
+            effects.hook = None
+            restarted = Upgrades(runtime, effects, sleep=upgrades.sleep, clock=upgrades.clock)
+            await restarted.resume()
+            value = await settle(restarted)
+            assert value["state"] == "done", (value.get("park_reason"), value.get("park_detail"))
+            assert await holds(store) == 0 and all(effects.services_up.values())
+            assert sorted(effects.config) == sorted((h, "codex", a) for h in HOSTS for a in ("primary", "spare"))
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_rehearsal_stops_after_one_cell_survives_restart_and_cancel_reverses_it():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            before = await pin(runtime)
+            await upgrades.start({"provider": "codex", "version": NEW["codex"], "canary_only": True}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "rolling" and value["rehearsal_complete"] and value["next_action"] == "provider cancel"
+            assert [c["state"] for c in value["cells"].values()].count("rolled") == 1
+            with pytest.raises(AccountError, match="provider_upgrade_open"):
+                await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            restarted = Upgrades(runtime, upgrades.effects, sleep=upgrades.sleep, clock=upgrades.clock)
+            await restarted.resume()
+            again = await settle(restarted)
+            assert [c["state"] for c in again["cells"].values()].count("rolled") == 1
+            await restarted.cancel("codex", AUTH)
+            final = await settle(restarted)
+            assert final["state"] == "rolled_back" and await pin(runtime) == before and await holds(store) == 0
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("auth,allowed", [
+    (AUTH, True), (OPERATOR, True), (dict(AUTH, stream_id="host-a:worker"), False), ({}, False)])
+def test_authority_front_desk_or_operator_only(auth, allowed):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            if allowed:
+                value = await upgrades.start({"provider": "codex", "version": NEW["codex"]}, auth)
+                # The operation finishes after its caller's seat has gone.
+                await store.submit(lambda c: (c.execute("UPDATE sessions SET status='closed' WHERE session_name='front-desk'"), c.commit()))
+                done = await settle(upgrades)
+                assert done["state"] == "done" and done["commissioner"]["operator"] is (auth is OPERATOR)
+            else:
+                with pytest.raises(AccountError, match="account_control_unauthorized"):
+                    await upgrades.start({"provider": "codex", "version": NEW["codex"]}, auth)
+                assert await upgrades.load("codex") is None
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_second_operation_for_the_same_provider_is_refused():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.seat_map[("host-a", "codex", "primary")] = ["host-a:busy"]
+            await upgrades.start({"provider": "codex", "version": NEW["codex"], "allow_waiting": True}, AUTH)
+            with pytest.raises(AccountError, match="provider_upgrade_open"):
+                await upgrades.start({"provider": "codex", "version": "0.170.0"}, AUTH)
+            await upgrades.stop(grace=0)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_blocked_pool_refuses_at_preflight_without_override_or_mutation():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            def blocked(a, b, message, override):
+                raise AccountError("account_pool_blocked", pool_id=b.pool_id)
+            runtime._pool_decision = blocked
+            with pytest.raises(AccountError, match="account_pool_blocked"):
+                await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            assert await upgrades.load("codex") is None and effects.calls == []
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_record_is_readable_and_corruption_never_admits():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            await runtime.run(lambda a: (a.conn.execute("INSERT INTO kv VALUES ('provider_cli.upgrade:codex','{')"), a.conn.commit()))
+            with pytest.raises(AccountError, match="provider_cli_upgrade_corrupt"):
+                await runtime.run(lambda a: record(a.conn, "codex"))
+        finally:
+            store.stop()
+    asyncio.run(run())

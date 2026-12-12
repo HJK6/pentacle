@@ -130,3 +130,940 @@ def candidate_pin(conn, binding, active):
 def save(conn, value):
     from _shared.provider_cli_release import canonical
     conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (KEY + value["provider"], canonical(value)))
+
+
+# --- The operation ----------------------------------------------------------
+
+import asyncio  # noqa: E402
+import logging  # noqa: E402
+import re  # noqa: E402
+import secrets  # noqa: E402
+import time  # noqa: E402
+
+log = logging.getLogger("chat_streamd_v2.provider_cli_upgrade")
+HOLD_TTL = 900
+INFLIGHT_WAIT = 60
+RETRY_EVERY = 30
+RETRY_WINDOW = 600
+CANARY_TIMEOUT = 180
+START_ATTEMPTS = 3
+ASSISTANT_KINDS = frozenset({"ASSIST", "ASSIST_TEXT"})
+OPEN_CELL = frozenset({"pending", "waiting_for_drain", "rolling"})
+RETRY = frozenset({"spawn_frozen", "account_upgrade_hold_required", "account_repin_state_changed", "provider_cli_pin_stale",
+                   "provider_timeout", "account_repin_home_busy", "upgrade_hold_lost", "upgrade_launch_in_flight",
+                   "upgrade_host_held", "upgrade_home_busy", "account_host_unreachable", "upgrade_canary_hold_lost"})
+HARD = frozenset({"provider_identity_changed", "account_repin_identity_invalid", "provider_cli_pin_mismatch",
+                  "account_repin_execution_failed", "account_repin_observation_invalid", "account_repin_receipt_invalid",
+                  "upgrade_canary_failed", "upgrade_canary_timeout", "release_tree_changed", "release_version_mismatch"})
+
+
+def _now():
+    return time.time()
+
+
+def classify(code):
+    return "retry" if code in RETRY else "hard" if code in HARD else "park"
+
+
+from provider_accounts import AccountError  # noqa: E402
+
+
+class Step(AccountError):
+    """A classified cell outcome; `code` is a typed refusal name."""
+
+    def __init__(self, code, **detail):
+        super().__init__(code, **detail)
+        self.code, self.detail = code, detail
+
+
+def _code(exc):
+    return exc.code if isinstance(exc, Step) else str(exc) or type(exc).__name__
+
+
+class Effects:
+    """Daemon and host effects. Tests replace this with an in-memory fleet."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+
+    @property
+    def executor(self):
+        if self.runtime.executor is None:
+            raise Step("provider_cli_verification_unavailable")
+        return self.runtime.executor
+
+    def hosts(self):
+        local = getattr(self.runtime.sessions, "local_host", None)
+        hosts = getattr(self.executor, "hosts", None)
+        return {host: host == local or bool(hosts and hosts.is_online(host))
+                for host in sorted(self.runtime.policy.get("executors", {}))}
+
+    def platform(self, host):
+        return self.runtime.policy.get("executors", {}).get(host, {}).get("platform")
+
+    async def stage(self, host, provider, version, platform, op):
+        return await self.executor.release(host, provider, "release-stage", op, version=version, platform=platform)
+
+    async def select(self, host, provider, alias, op, release=None, restore=False):
+        return await self.executor.release(host, provider, "release-select", op, alias=alias, release=release,
+                                           restore=restore)
+
+    async def services(self, host, provider, op, *, stop):
+        if stop:
+            launchers = await self.executor.launcher_descriptors(host, provider)
+            return await self.executor.release(host, provider, "services-stop", op,
+                                               reconcile={"managed_launchers": launchers})
+        return await self.executor.release(host, provider, "services-start", op)
+
+    async def repin(self, message, authority):
+        from account_repin_state import repin
+        return await repin(self.executor, message, message.get("_auth_context") or {}, authority=authority)
+
+    async def seats(self, host, provider, alias):
+        rows = await self.runtime.store.list_sessions()
+        return sorted(r["stream_id"] for r in rows if r.get("status") == "open"
+                      and (r.get("account_binding") or {}).get("host") == host
+                      and (r.get("account_binding") or {}).get("provider") == provider
+                      and (r.get("account_binding") or {}).get("alias") == alias)
+
+    async def in_flight(self, host, provider):
+        count = 0
+        for row in await self.runtime.store.reservations():
+            if row.get("host") != host:
+                continue
+            try:
+                payload = row.get("payload") or {}
+                payload = json.loads(payload) if isinstance(payload, str) else payload
+                seen = payload.get("provider") or (payload.get("open_fields") or {}).get("provider")
+            except (TypeError, ValueError, AttributeError):
+                seen = None
+            if not seen or seen == provider:  # an unreadable provider counts as matching
+                count += 1
+        return count
+
+    async def unmanaged(self, host, provider, alias):
+        try:
+            binding = await self.runtime.run(lambda a: a._available(a._cell(host, provider, alias)))
+            launchers = await self.executor.launcher_descriptors(host, provider)
+            value = await self.executor.execute(binding, "launcher-status", "upgrade-unmanaged:" + binding.key,
+                                                reconcile={"managed_launchers": launchers})
+            return [r for r in value.get("unmanaged", []) if isinstance(r, dict)]
+        except Exception:  # noqa: BLE001 - diagnostic only
+            return []
+
+    async def canary(self, record, request):
+        host, name = request["host"], request["session_name"]
+        marker = request["_marker"]
+        message = {k: v for k, v in request.items() if k != "_marker"}
+        message.update({"type": "spawn", CANARY_MARKER: record["operation_id"], "_auth_context": canary_auth()})
+        reply = await self.runtime.spawnctl.spawn(message, host)
+        stream = reply["stream_id"]
+        try:
+            deadline = time.monotonic() + CANARY_TIMEOUT
+            while time.monotonic() < deadline:
+                events = await self.runtime.store.fetch_session_event_tail(stream, limit=200)
+                if any(e.get("kind") in ASSISTANT_KINDS and marker in str(e.get("text") or "") for e in events):
+                    break
+                await asyncio.sleep(2)
+            else:
+                raise Step("upgrade_canary_timeout")
+            row = await self.runtime.store.fetch_session(host, name)
+            admitted = await self.runtime.run(lambda a: a.conn.execute(
+                "SELECT v FROM kv WHERE k=?", ("provider_cli.admission:" + stream + ":" + str(row.get("session_generation")),)
+            ).fetchone())
+            return {"stream_id": stream, "binding": row.get("account_binding"),
+                    "admission": json.loads(admitted[0]) if admitted else None}
+        finally:
+            await self.runtime.sessions.close(host, name, "provider upgrade canary", close_kind="session_close")
+
+    async def notify(self, stream_id, text):
+        log.info("subsystem=provider_cli_upgrade action=notice stream=%s text=%s", stream_id, text)
+        tell = getattr(self.runtime, "upgrade_notice", None)
+        if tell is not None and stream_id:
+            await tell(stream_id, text)
+
+
+class Upgrades:
+    """One driver task per open operation, restarted from its record at daemon start."""
+
+    def __init__(self, runtime, effects=None, *, sleep=asyncio.sleep, clock=_now):
+        self.runtime = runtime
+        self.effects = effects or Effects(runtime)
+        self.sleep, self.clock = sleep, clock
+        self.tasks = {}
+        self.stopping = False
+        self.locks = {p: asyncio.Lock() for p in PROVIDERS}
+
+    # -- records ------------------------------------------------------------
+
+    async def load(self, provider):
+        return await self.runtime.run(lambda a: record(a.conn, provider))
+
+    async def write(self, value, event=None):
+        from account_store import transaction
+        value = {**value, "updated_at": self.clock()}
+        if event:
+            history = list(value.get("history") or [])[-49:]
+            history.append({"at": self.clock(), **event})
+            value["history"] = history
+
+        def commit(a):
+            with transaction(a.conn):
+                save(a.conn, value)
+                if value["state"] in TERMINAL:
+                    from provider_cli_pin import canonical as dump
+                    a.conn.execute("INSERT OR REPLACE INTO v2_account_recovery VALUES (?,?,?)",
+                                   (RECEIPT + value["operation_id"], "done", dump(value)))
+        await self.runtime.run(commit, settle_on_cancel=True)
+        if event:
+            log.info("subsystem=provider_cli_upgrade operation=%s provider=%s state=%s event=%s",
+                     value["operation_id"], value["provider"], value["state"], json.dumps(event, sort_keys=True))
+        return value
+
+    async def transition(self, value, state, **changes):
+        value = await self.write({**value, **changes, "state": state}, {"state": state,
+                                 **{k: v for k, v in changes.items() if k in {"park_reason", "next_action", "reason"}}})
+        if state in TERMINAL or state == "parked" or changes.get("notify"):
+            commissioner = (value.get("commissioner") or {}).get("stream_id")
+            text = f"provider upgrade {value['provider']} {value['version']}: {state}"
+            if value.get("next_action"):
+                text += f"; next: {value['next_action']}"
+            await self.effects.notify(commissioner, text)
+        return value
+
+    # -- authority ------------------------------------------------------------
+
+    async def authorize(self, auth):
+        from provider_cli_pin import privileged
+        if privileged(auth):
+            return {"operator": True, "stream_id": auth.get("stream_id"), "session_generation": None}
+        row = await self.runtime._front_desk(auth)
+        return {"operator": False, "stream_id": row["stream_id"], "session_generation": row.get("session_generation")}
+
+    def repin_authority(self, provider, operation_id):
+        async def authority(_auth):
+            value = await self.load(provider)
+            if not is_open(value) or value.get("operation_id") != operation_id:
+                raise Step("account_control_unauthorized")
+        return authority
+
+    # -- cells ----------------------------------------------------------------
+
+    async def cells(self, provider):
+        """Every registered cell of a provider with its eligibility."""
+        readback = await self.runtime.run(lambda a: a.readback(now=self.runtime.clock()))
+        from account_repin_state import causes
+        online = self.effects.hosts()
+        result = {}
+        for row in readback["accounts"]:
+            if row["provider"] != provider or not row.get("active"):
+                continue
+            reason = None
+            if not row.get("enabled"):
+                reason = "disabled"
+            elif not self.runtime.manages(row["host"], provider):
+                reason = "account_policy_off"
+            elif not online.get(row["host"]):
+                reason = "offline"
+            elif row.get("health") != "healthy":
+                reason = "unhealthy"
+            else:
+                cell = {"host": row["host"], "provider": provider, "account": row["alias"]}
+                if await self.runtime.run(lambda a, c=cell: bool(causes(a, c))):
+                    reason = "unresolved_repin"
+                else:
+                    try:
+                        from provider_cli_pin import consumer_current
+                        await self.runtime.run(lambda a, h=row["host"]: consumer_current(
+                            a, h, getattr(self.runtime.sessions, "local_host", None), self.runtime.clock()))
+                    except Exception:  # noqa: BLE001
+                        reason = "satellite_not_current"
+            result[cell_key(row["host"], row["alias"])] = {
+                "host": row["host"], "account": row["alias"], "generation": row["generation"],
+                "version": row.get("version"), "executable_sha256": row.get("executable_sha256"),
+                "state": "skipped" if reason else "pending", **({"reason": reason} if reason else {})}
+        return result
+
+    async def order(self, provider, cells):
+        """No open seat first, then the non-default account, then host and account."""
+        defaults = await self.runtime.run(lambda a: {r["host"]: r["alias"] for r in a.conn.execute(
+            "SELECT host,alias FROM v2_account_defaults WHERE provider=?", (provider,))})
+        keyed = []
+        for key, cell in cells.items():
+            if cell["state"] == "skipped":
+                continue
+            seats = await self.effects.seats(cell["host"], provider, cell["account"])
+            keyed.append(((bool(seats), defaults.get(cell["host"]) == cell["account"], cell["host"], cell["account"]), key))
+        return [key for _, key in sorted(keyed)]
+
+    # -- public actions --------------------------------------------------------
+
+    async def start(self, message, auth):
+        provider, version = message.get("provider"), message.get("version")
+        from _shared.provider_cli_release import SEMVER
+        if provider not in PROVIDERS or not isinstance(version, str) or not SEMVER.fullmatch(version):
+            raise Step("provider_upgrade_request_invalid")
+        commissioner = await self.authorize(auth)
+        async with self.locks[provider]:
+            existing = await self.load(provider)
+            if is_open(existing):
+                mode = {k: bool(message.get(k)) for k in ("canary_only",)}
+                if existing["version"] != version or (mode["canary_only"] and not existing["mode"]["canary_only"]) \
+                        or (existing["mode"]["canary_only"] and not mode["canary_only"]):
+                    raise Step("provider_upgrade_open", operation_id=existing["operation_id"])
+                if existing["state"] == "parked":
+                    # Resume from the recorded state with the same command.
+                    resumed = existing.get("parked_from") or "rolling"
+                    existing = await self.transition(existing, resumed, park_reason=None, next_action=None)
+                self.launch(provider)
+                return existing
+            from provider_cli_pin import current
+            active = await self.runtime.run(current)
+            catch_up = active["providers"][provider]["version"] == version
+            cells = await self.cells(provider)
+            if catch_up:
+                # Catch-up rolls only eligible cells that are off the active entry.
+                cells = {k: c for k, c in cells.items()
+                         if c["state"] == "skipped" or not on_entry(provider, c, active["providers"][provider])}
+            busy = {k: await self.effects.seats(c["host"], provider, c["account"])
+                    for k, c in cells.items() if c["state"] == "pending"}
+            busy = {k: v for k, v in busy.items() if v}
+            if busy and not message.get("allow_waiting"):
+                return {"state": "drain_required", "provider": provider, "version": version,
+                        "seats": busy, "next_action": "drain these seats or rerun with --allow-waiting"}
+            await self.preflight_pools(provider, cells)
+            if catch_up:
+                if not any(c["state"] == "pending" for c in cells.values()):
+                    return {"state": "done", "provider": provider, "version": version, "catch_up": True,
+                            "cells": cells, "next_action": None}
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.clock()))
+            value = {"operation_id": f"pcu-{provider}-{version.replace('.', '')}-{stamp}-{secrets.token_hex(3)}",
+                     "provider": provider, "version": version, "state": "staging", "created_at": self.clock(),
+                     "mode": {"allow_waiting": bool(message.get("allow_waiting")),
+                              "canary_only": bool(message.get("canary_only")),
+                              "canary_model": message.get("canary_model"), "catch_up": catch_up},
+                     "commissioner": commissioner, "base": active["providers"][provider],
+                     "candidate": None, "cells": cells, "order": [], "holds": {}, "staging": {}}
+            value = await self.write(value, {"state": "staging", "commissioner": commissioner.get("stream_id")})
+            self.launch(provider)
+            return value
+
+    async def preflight_pools(self, provider, cells):
+        """The canary needs ordinary admission, pool controls included; no override is granted."""
+        for key, cell in cells.items():
+            if cell["state"] != "pending":
+                continue
+            try:
+                binding = await self.runtime.run(lambda a, c=cell: a._available(a._cell(c["host"], provider, c["account"])))
+                decision = await self.runtime.run(lambda a, b=binding: self.runtime._pool_decision(a, b, {}, None))
+            except AccountError as exc:
+                raise Step(str(exc), host=cell["host"], account=cell["account"],
+                           **{k: v for k, v in exc.context.items() if k == "pool_id"}) from None
+            eligibility = decision[0] if isinstance(decision, tuple) else decision
+            if isinstance(eligibility, dict) and eligibility.get("eligible") is False:
+                raise Step(eligibility.get("code") or "account_pool_blocked", host=cell["host"], account=cell["account"],
+                           pool_id=eligibility.get("pool_id"))
+
+    async def cancel(self, provider, auth):
+        if provider not in PROVIDERS:
+            raise Step("provider_upgrade_request_invalid")
+        await self.authorize(auth)
+        async with self.locks[provider]:
+            value = await self.load(provider)
+            if not is_open(value):
+                raise Step("provider_upgrade_not_open")
+            if value["state"] in {"rolling_back"}:
+                return value
+            value = await self.transition(value, "rolling_back", reason="cancel", cancel_requested=True)
+            self.launch(provider)
+            return value
+
+    async def abandon(self, provider, ack, auth):
+        if provider not in PROVIDERS:
+            raise Step("provider_upgrade_request_invalid")
+        await self.authorize(auth)
+        if not isinstance(ack, str) or not ack.strip():
+            raise Step("provider_upgrade_ack_required")
+        async with self.locks[provider]:
+            value = await self.load(provider)
+            if not is_open(value):
+                raise Step("provider_upgrade_not_open")
+            if value["state"] != "parked":
+                raise Step("provider_upgrade_not_parked", state=value["state"])
+            off = [k for k, c in value["cells"].items() if c.get("candidate_generations") and c["state"] == "rolled"]
+            return await self.transition(value, "abandoned", reason=ack.strip()[:200], left_off_active_pin=off,
+                                         next_action="run provider upgrade with the active version to catch up" if off else None)
+
+    async def status(self):
+        result = []
+        for provider in PROVIDERS:
+            value = await self.load(provider)
+            if value is not None:
+                result.append(public(value))
+        return result
+
+    # -- the driver ------------------------------------------------------------
+
+    def launch(self, provider):
+        task = self.tasks.get(provider)
+        if self.stopping or (task is not None and not task.done()):
+            return
+        self.tasks[provider] = asyncio.create_task(self.drive(provider))
+
+    async def resume(self):
+        for provider in PROVIDERS:
+            value = await self.load(provider)
+            if is_open(value) and value["state"] != "parked":
+                self.launch(provider)
+
+    async def stop(self, grace=30):
+        """No new cell roll starts; a roll in progress gets a bounded finish, then restart recovery owns it."""
+        self.stopping = True
+        tasks = [t for t in self.tasks.values() if not t.done()]
+        if tasks:
+            _, unfinished = await asyncio.wait(tasks, timeout=grace)
+            for task in unfinished:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def drive(self, provider):
+        try:
+            while not self.stopping:
+                value = await self.load(provider)
+                if not is_open(value) or value["state"] == "parked":
+                    return
+                if value["state"] == "staging":
+                    await self.staging(value)
+                elif value["state"] == "rolling":
+                    if not await self.rolling(value):
+                        return
+                elif value["state"] == "rolling_back":
+                    if not await self.rolling_back(value):
+                        return
+                elif value["state"] == "promoting":
+                    await self.promote(value)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - an operation never dies silently
+            log.exception("subsystem=provider_cli_upgrade action=driver_failed provider=%s", provider)
+            value = await self.load(provider)
+            if is_open(value):
+                await self.park(value, _code(exc))
+
+    async def park(self, value, reason, *, next_action=None, **detail):
+        keep = reason != "provider_entry_changed"
+        return await self.transition(value, "parked", park_reason=reason, parked_from=value["state"],
+            park_detail=detail, candidate_kept=keep,
+            next_action=next_action or ("provider cancel to roll the cells to the new active entry"
+                                        if reason == "provider_entry_changed" else
+                                        "fix the named cause, then rerun provider upgrade, or provider cancel, or provider abandon"))
+
+    async def entry_unchanged(self, value):
+        from provider_cli_pin import current
+        active = await self.runtime.run(current)
+        return active["providers"][value["provider"]] == value["base"] or value["mode"].get("catch_up")
+
+    async def staging(self, value):
+        from provider_cli_pin import current
+        active = await self.runtime.run(current)
+        platforms = sorted(active["providers"][value["provider"]]["artifacts"])
+        online = [h for h, up in self.effects.hosts().items() if up]
+        receipts = dict(value.get("staging") or {})
+        try:
+            for host in online:
+                for platform in platforms:
+                    if receipts.get(host, {}).get(platform):
+                        continue
+                    receipt = await self.effects.stage(host, value["provider"], value["version"], platform,
+                                                       value["operation_id"] + "-stage")
+                    receipts.setdefault(host, {})[platform] = receipt
+                    value = await self.write({**value, "staging": receipts})
+        except Exception as exc:  # noqa: BLE001
+            await self.transition(value, "failed_before_mutation", reason=_code(exc),
+                                  next_action="fix the staging cause and rerun the same command")
+            return
+        candidate = {}
+        for platform in platforms:
+            artifacts = {canonical_artifact(receipts[h][platform]["artifact"]) for h in online}
+            if len(artifacts) != 1:
+                await self.transition(value, "failed_before_mutation", reason="release_hash_disagreement",
+                                      platform=platform, next_action="hosts staged different packages; investigate")
+                return
+            candidate[platform] = json.loads(artifacts.pop())
+        entry = {"version": value["version"], "artifacts": candidate}
+        if value["mode"].get("catch_up"):
+            if entry != active["providers"][value["provider"]]:
+                await self.transition(value, "failed_before_mutation", reason="release_hash_disagreement",
+                                      next_action="the staged package differs from the active pin")
+                return
+        await self.transition(value, "rolling", candidate=None if value["mode"].get("catch_up") else entry,
+                              target_entry=entry, order=await self.order(value["provider"], value["cells"]))
+
+    async def rolling(self, value):
+        if not await self.entry_unchanged(value):
+            await self.park(value, "provider_entry_changed")
+            return False
+        if value["mode"].get("canary_only") and value.get("rehearsal_complete"):
+            return False  # A rehearsal stops after its first cell; cancel reverses it.
+        pending = [k for k in value["order"] if value["cells"][k]["state"] in {"pending", "waiting_for_drain", "rolling"}]
+        if not pending:
+            if value["mode"].get("catch_up"):
+                await self.transition(value, "done", next_action=None)
+            else:
+                await self.transition(value, "promoting")
+            return True
+        progressed = False
+        for key in pending:
+            value = await self.load(value["provider"])
+            if value["state"] != "rolling":
+                return True
+            cell = value["cells"][key]
+            seats = await self.effects.seats(cell["host"], value["provider"], cell["account"])
+            if seats and cell["state"] != "rolling":
+                value = await self.set_cell(value, key, state="waiting_for_drain", seats=seats)
+                continue
+            outcome = await self.roll(value, key)
+            progressed = True
+            value = await self.load(value["provider"])
+            if outcome == "rolled" and value["mode"].get("canary_only"):
+                await self.write({**value, "rehearsal_complete": True, "next_action": "provider cancel"},
+                                 {"rehearsal_complete": key})
+                return False
+            if value["state"] != "rolling":
+                return True
+        if not progressed:
+            await self.sleep(RETRY_EVERY)
+        return True
+
+    async def set_cell(self, value, key, **changes):
+        cells = dict(value["cells"])
+        cells[key] = {**cells[key], **changes}
+        return await self.write({**value, "cells": cells}, {"cell": key, **{k: v for k, v in changes.items()
+                                                             if k in {"state", "reason", "seats"}}})
+
+    async def recover(self, value, key):
+        """A roll interrupted by a restart: settle the repin, put the cell back, restore services, drop the hold."""
+        cell = value["cells"][key]
+        host = cell["host"]
+        intent = cell.get("repin_intent")
+        if intent:
+            try:
+                await self.effects.repin({**intent, "_auth_context": {}},
+                                         self.repin_authority(value["provider"], value["operation_id"]))
+            except Exception:  # noqa: BLE001 - the revert below reads the committed binding
+                pass
+            value = await self.set_cell(await self.load(value["provider"]), key, repin_intent=None)
+        if cell.get("intent") == "services_down" or cell.get("intent") == "selected":
+            await self.start_services(value, host)
+        await self.drop_hold(await self.load(value["provider"]), host)
+        value = await self.load(value["provider"])
+        binding = await self.runtime.run(lambda a: a._available(a._cell(host, value["provider"], cell["account"])))
+        if cell.get("intent") == "selected" or binding.generation in (cell.get("candidate_generations") or []):
+            await self.take_hold(value, host)
+            try:
+                await self.revert(await self.load(value["provider"]), key, selected=True)
+            finally:
+                await self.drop_hold(await self.load(value["provider"]), host)
+        value = await self.load(value["provider"])
+        await self.set_cell(value, key, state="pending", intent=None)
+
+    async def roll(self, value, key):
+        """Roll one cell with retries; returns the cell's final state."""
+        started = self.clock()
+        timeouts = 0
+        if value["cells"][key]["state"] == "rolling":
+            await self.recover(value, key)
+        while True:
+            value = await self.load(value["provider"])
+            try:
+                await self.roll_once(value, key)
+                return "rolled"
+            except Step as exc:
+                value = await self.load(value["provider"])
+                kind = classify(exc.code)
+                if exc.code == "provider_timeout":
+                    timeouts += 1
+                    kind = "retry" if timeouts <= 1 else "park"
+                await self.set_cell(value, key, last_outcome={"code": exc.code, **exc.detail})
+                value = await self.load(value["provider"])
+                if not await self.entry_unchanged(value):
+                    # A manual pin-set governs at once; the operation parks instead of classifying the cell.
+                    await self.park(value, "provider_entry_changed", cell=key)
+                    return "parked"
+                if kind == "hard":
+                    await self.transition(value, "rolling_back", reason=exc.code, failed_cell=key)
+                    return "reverted"
+                if kind == "park":
+                    await self.park(value, exc.code, cell=key, **exc.detail)
+                    return "parked"
+                if exc.detail.get("other_operation"):
+                    started = self.clock()  # another provider's operation is waited on without limit
+                elif self.clock() - started >= RETRY_WINDOW:
+                    seats = await self.effects.seats(value["cells"][key]["host"], value["provider"],
+                                                     value["cells"][key]["account"])
+                    if seats:
+                        await self.set_cell(value, key, state="waiting_for_drain", seats=seats)
+                        return "waiting_for_drain"
+                    detail = dict(exc.detail)
+                    if exc.code == "account_repin_home_busy":
+                        cell = value["cells"][key]
+                        detail["unmanaged"] = await self.effects.unmanaged(cell["host"], value["provider"], cell["account"])
+                    await self.park(value, exc.code, cell=key, **detail)
+                    return "parked"
+                await self.sleep(RETRY_EVERY)
+
+    async def take_hold(self, value, host):
+        """Insert this operation's own scoped hold only when the host has none."""
+        from account_store import transaction
+        from store import hold_view
+        now = self.clock()
+        reason = "provider upgrade " + value["operation_id"]
+        own = (value.get("holds") or {}).get(host)
+
+        def insert(a):
+            with transaction(a.conn):
+                held = hold_view(a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?", (host,)).fetchone())
+                if held is not None and float(held["held_until"]) > now and held != own:
+                    return None, held
+                if held is not None:
+                    a.conn.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,))
+                a.conn.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at,provider) VALUES (?,?,?,?,?)",
+                               (host, now + HOLD_TTL, reason, now, value["provider"]))
+                return hold_view(a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?", (host,)).fetchone()), None
+        row, other = await self.runtime.run(insert, settle_on_cancel=True)
+        if row is None:
+            owner = other.get("reason") or ""
+            peer = next((p for p in PROVIDERS if p != value["provider"]), None)
+            peer_op = await self.load(peer)
+            waits = bool(is_open(peer_op) and owner == "provider upgrade " + peer_op["operation_id"])
+            raise Step("upgrade_host_held", **({"other_operation": True} if waits else {}))
+        holds = {**value.get("holds", {}), host: row}
+        await self.write({**value, "holds": holds}, {"hold": host})
+        return row
+
+    async def hold_is(self, host, row):
+        from store import hold_view
+        current = await self.runtime.run(lambda a: hold_view(a.conn.execute(
+            "SELECT * FROM v2_spawn_admission_hold WHERE host=?", (host,)).fetchone()))
+        return current == row and float(row["held_until"]) > self.clock()
+
+    async def drop_hold(self, value, host):
+        """Compare-delete only the exact row this operation wrote."""
+        from account_store import transaction
+        from store import hold_view
+        row = (value.get("holds") or {}).get(host)
+        if row is None:
+            return
+
+        def delete(a):
+            with transaction(a.conn):
+                current = hold_view(a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?", (host,)).fetchone())
+                if current == row:
+                    a.conn.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,))
+        await self.runtime.run(delete, settle_on_cancel=True)
+        value = await self.load(value["provider"])
+        holds = dict(value.get("holds") or {})
+        holds.pop(host, None)
+        await self.write({**value, "holds": holds}, {"hold_released": host})
+
+    async def generation(self, value, cell):
+        digits = value["version"].replace(".", "")
+        date = time.strftime("%Y%m%d", time.gmtime(self.clock()))
+        for attempt in range(1, 1000):
+            candidate = f"{value['provider']}-{digits}-{date}-{cell['host']}-{cell['account']}-{attempt}"[:80]
+            key = ":".join((cell["host"], value["provider"], cell["account"], candidate))
+            used = await self.runtime.run(lambda a, k=key: a.bound(k) is not None)
+            recorded = any(candidate in (c.get("used_generations") or []) for c in value["cells"].values())
+            if not used and not recorded and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", candidate):
+                return candidate
+        raise Step("account_generation_exists")
+
+    async def drained_launches(self, host, provider):
+        deadline = self.clock() + INFLIGHT_WAIT
+        while await self.effects.in_flight(host, provider):
+            if self.clock() >= deadline:
+                raise Step("upgrade_launch_in_flight")
+            await self.sleep(1)
+
+    async def repin_to(self, value, key, pin, reason):
+        """An ordinary repin of one cell to `pin`, under the operation's hold."""
+        from provider_cli_pin import digest
+        cell = value["cells"][key]
+        binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
+        generation = await self.generation(value, cell)
+        used = list(cell.get("used_generations") or []) + [generation]
+        intent = {"host": cell["host"], "provider": value["provider"], "account": cell["account"],
+                  "login_generation": binding.generation, "new_generation": generation,
+                  "operation_id": value["operation_id"] + "-" + generation, "expected_pin_revision": pin["revision"],
+                  "expected_pin_digest": digest(pin), "reason": reason}
+        candidate = list(cell.get("candidate_generations") or [])
+        if pin["providers"][value["provider"]] == value.get("candidate"):
+            # Recorded before dispatch: a generation id is unused until this repin commits.
+            candidate.append(generation)
+        value = await self.set_cell(value, key, used_generations=used, candidate_generations=candidate,
+                                    repin_intent=intent)
+        try:
+            result = await self.effects.repin({**intent, "_auth_context": {}},
+                                              self.repin_authority(value["provider"], value["operation_id"]))
+        except AccountError as exc:
+            raise Step(str(exc), **receipt_detail(await self.runtime.run(lambda a: a.conn.execute(
+                "SELECT data FROM v2_account_recovery WHERE binding_key=?",
+                ("repin:" + ":".join(intent[k] for k in ("host", "provider", "account", "operation_id")),)).fetchone()))) from None
+        value = await self.load(value["provider"])
+        await self.set_cell(value, key, repin_intent=None, generation=(result.get("binding") or {}).get("generation", generation))
+        return result
+
+    async def roll_once(self, value, key):
+        provider, cell = value["provider"], value["cells"][key]
+        host = cell["host"]
+        if await self.effects.seats(host, provider, cell["account"]):
+            raise Step("upgrade_home_busy")
+        hold = await self.take_hold(value, host)
+        value = await self.set_cell(await self.load(provider), key, state="rolling")
+        stopped = selected = False
+        failure = None
+        try:
+            # A seat that appeared between the empty check and the hold makes this a retry.
+            if await self.effects.seats(host, provider, cell["account"]):
+                raise Step("upgrade_home_busy")
+            await self.drained_launches(host, provider)
+            value = await self.set_cell(await self.load(provider), key, intent="services_down")
+            stopped = True
+            await self.effects.services(host, provider, value["operation_id"] + "-" + host, stop=True)
+            release = self.release_for(value, host)
+            value = await self.set_cell(await self.load(provider), key, intent="selected")
+            selected = True
+            await self.effects.select(host, provider, cell["account"], self.select_id(value, key), release=release)
+            if not await self.hold_is(host, hold):
+                raise Step("upgrade_hold_lost")
+            pin = await self.target_pin(value)
+            await self.repin_to(value, key, pin, "provider upgrade " + value["operation_id"])
+            if not await self.hold_is(host, hold):
+                raise Step("upgrade_hold_lost")
+            await self.run_canary(await self.load(provider), key, hold)
+            value = await self.set_cell(await self.load(provider), key, state="rolled", intent=None, seats=[])
+        except Step as exc:
+            failure = exc
+            if exc.code.startswith("upgrade_canary") or classify(exc.code) == "hard":
+                # Reread the hold: a canary failing after its hold was replaced is a retry.
+                if exc.code.startswith("upgrade_canary") and not await self.hold_is(host, hold):
+                    failure = Step("upgrade_canary_hold_lost")
+            await self.revert(await self.load(provider), key, selected=selected)
+        except Exception as exc:  # noqa: BLE001
+            failure = Step(str(exc) or type(exc).__name__)
+            await self.revert(await self.load(provider), key, selected=selected)
+        finally:
+            value = await self.load(provider)
+            if stopped:
+                await self.start_services(value, host)
+            await self.drop_hold(await self.load(provider), host)
+        if failure is not None:
+            raise failure
+
+    def select_id(self, value, key):
+        return value["operation_id"] + "-select-" + key.replace(":", "-") + "-" + str(
+            len(value["cells"][key].get("used_generations") or []))
+
+    def release_for(self, value, host):
+        platform = self.effects.platform(host) or next(iter(value["staging"].get(host, {})), None)
+        receipt = (value.get("staging") or {}).get(host, {}).get(platform)
+        if receipt is None:
+            raise Step("release_not_staged", host=host)
+        return {k: receipt[k] for k in ("provider", "version", "platform", "executable", "resource_root", "artifact")}
+
+    async def target_pin(self, value):
+        from provider_cli_pin import current
+        active = await self.runtime.run(current)
+        if value["mode"].get("catch_up"):
+            return active
+        pin = await self.runtime.run(lambda a: effective(a.conn, value["provider"], active))
+        if pin is None:
+            raise Step("provider_entry_changed")
+        return pin
+
+    async def start_services(self, value, host):
+        for attempt in range(START_ATTEMPTS):
+            try:
+                await self.effects.services(host, value["provider"], value["operation_id"] + "-" + host, stop=False)
+                return
+            except Exception:  # noqa: BLE001
+                await self.sleep(5)
+        raise Step("maintenance_service_start_failed", host=host)
+
+    async def revert(self, value, key, *, selected):
+        """Put one cell back under the same hold: host config, then the active pin if the repin committed."""
+        from provider_cli_pin import current
+        cell = value["cells"][key]
+        try:
+            if selected:
+                await self.effects.select(cell["host"], value["provider"], cell["account"], self.select_id(value, key),
+                                          restore=True)
+            binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
+            if binding.generation in (cell.get("candidate_generations") or []):
+                active = await self.runtime.run(current)
+                await self.repin_to(value, key, active, "provider upgrade revert " + value["operation_id"])
+            value = await self.load(value["provider"])
+            generations = [g for g in value["cells"][key].get("candidate_generations") or [] if g != binding.generation]
+            await self.set_cell(value, key, state="reverted" if value["state"] != "rolling" else "pending",
+                                candidate_generations=generations, intent=None)
+        except Exception as exc:  # noqa: BLE001
+            raise Step("upgrade_revert_failed", cell=key, cause=_code(exc)) from None
+
+    async def run_canary(self, value, key, hold):
+        cell = value["cells"][key]
+        from _shared.spawn_profiles import resolve_test_profile, test_prompt_tuple
+        model, effort = test_prompt_tuple(value["provider"], resolve_test_profile())
+        model = value["mode"].get("canary_model") or model
+        binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
+        token = secrets.token_hex(8)
+        marker = "PENTACLE_UPGRADE_CANARY_" + token
+        name = ("upgrade-canary-" + value["provider"] + "-" + token)[:60]
+        request = {"objective": "Provider CLI upgrade canary", "host": cell["host"], "session_name": name,
+                   "provider": value["provider"], "visibility": "hidden", "schema": "SpawnRequestV2",
+                   "spawn_profile": "desktop_manual", "model": model, "effort": effort,
+                   "resolution_source": "explicit_override", "idempotency_key": token * 2,
+                   "account": cell["account"], "initial_prompt": f"Reply exactly {marker} and do nothing else."}
+        canary = {"host": cell["host"], "session_name": name, "request": request, "hold": hold,
+                  "account": cell["account"], "generation": binding.generation, "cell": key}
+        value = await self.write({**value, "canary": canary}, {"canary": key})
+        try:
+            result = await self.effects.canary(value, {**request, "_marker": marker})
+        except Step:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise Step("upgrade_canary_failed", cause=_code(exc)) from None
+        finally:
+            value = await self.load(value["provider"])
+            await self.write({**value, "canary": None})
+        admission = result.get("admission") or {}
+        bound = result.get("binding") or {}
+        candidate = (await self.target_pin(value))["providers"][value["provider"]]["artifacts"]
+        if (bound.get("generation") != binding.generation
+                or (admission.get("artifact") or {}).get("artifact") not in candidate.values()):
+            raise Step("upgrade_canary_failed", reason="admission_not_candidate")
+        if await self.effects.seats(cell["host"], value["provider"], cell["account"]):
+            raise Step("upgrade_canary_failed", reason="home_not_empty")
+
+    async def rolling_back(self, value):
+        from provider_cli_pin import current
+        if value.get("park_reason") == "provider_entry_changed" or not await self.entry_unchanged(value):
+            # The operation's cells follow the new active entry instead.
+            active = await self.runtime.run(current)
+            target = active
+        else:
+            target = None
+        rolled = [k for k in reversed(value["order"]) if value["cells"][k]["state"] in {"rolled", "rolling"}
+                  or value["cells"][k].get("candidate_generations")]
+        waiting = False
+        for key in rolled:
+            value = await self.load(value["provider"])
+            cell = value["cells"][key]
+            seats = await self.effects.seats(cell["host"], value["provider"], cell["account"])
+            if seats:
+                await self.set_cell(value, key, seats=seats, rollback_waiting=True)
+                waiting = True
+                continue
+            try:
+                await self.unroll(value, key, target)
+            except Step as exc:
+                if classify(exc.code) == "retry":
+                    waiting = True
+                    continue
+                await self.park(await self.load(value["provider"]), exc.code, cell=key)
+                return False
+        if waiting:
+            await self.sleep(RETRY_EVERY)
+            return True
+        value = await self.load(value["provider"])
+        cells = {k: ({**c, "state": "rolled_back"} if k in rolled else c) for k, c in value["cells"].items()}
+        await self.transition({**value, "cells": cells}, "rolled_back", candidate=None,
+                              next_action="rerun the same command to try again")
+        return False
+
+    async def unroll(self, value, key, target):
+        from provider_cli_pin import current
+        cell = value["cells"][key]
+        host = cell["host"]
+        hold = await self.take_hold(value, host)
+        stopped = False
+        try:
+            await self.drained_launches(host, value["provider"])
+            stopped = True
+            await self.effects.services(host, value["provider"], value["operation_id"] + "-" + host, stop=True)
+            await self.effects.select(host, value["provider"], cell["account"], self.select_id(value, key), restore=True)
+            if not await self.hold_is(host, hold):
+                raise Step("upgrade_hold_lost")
+            pin = target or await self.runtime.run(current)
+            await self.repin_to(await self.load(value["provider"]), key, pin, "provider upgrade rollback " + value["operation_id"])
+            value = await self.load(value["provider"])
+            await self.set_cell(value, key, state="rolled_back", candidate_generations=[], seats=[], rollback_waiting=False)
+        finally:
+            if stopped:
+                await self.start_services(await self.load(value["provider"]), host)
+            await self.drop_hold(await self.load(value["provider"]), host)
+
+    async def promote(self, value):
+        from provider_cli_initial import set_pair
+        from provider_cli_pin import current, history
+        if any(c["state"] == "rolling" for c in value["cells"].values()):
+            await self.park(value, "upgrade_cell_unresolved")
+            return
+        operation_id = value["operation_id"] + "-promote"
+        prior = await self.runtime.run(lambda a: history(a).get(operation_id))
+        if prior is None:
+            active = await self.runtime.run(current)
+            pin = await self.runtime.run(lambda a: effective(a.conn, value["provider"], active))
+            if pin is None:
+                await self.park(value, "provider_entry_changed")
+                return
+            message = {"pin": pin, "expected_revision": active["revision"], "operation_id": operation_id,
+                       "reason": "provider upgrade " + value["operation_id"]}
+            try:
+                prior = await set_pair(self.runtime, message, recovery_principal=False)
+            except Exception:  # noqa: BLE001 - a lost reply is read back from the receipt
+                prior = await self.runtime.run(lambda a: history(a).get(operation_id))
+                if prior is None:
+                    raise
+        await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
+
+
+def receipt_detail(row):
+    """The failed repin's host outcome and any unexpected identity key names."""
+    try:
+        receipt = json.loads(row[0]).get("host_receipt") or {}
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    detail = {}
+    if isinstance(receipt.get("outcome"), str):
+        detail["host_outcome"] = receipt["outcome"]
+    keys = receipt.get("unexpected_keys")
+    if isinstance(keys, list) and all(isinstance(k, str) for k in keys):
+        detail["unexpected_keys"] = sorted(keys)[:16]
+    return detail
+
+
+def on_entry(provider, cell, entry):
+    from _shared.provider_cli_release import version as normalize
+    try:
+        observed = normalize(provider, cell.get("version"))
+    except ValueError:
+        return False
+    return observed == entry["version"] and any(
+        a["native_sha256"] == cell.get("executable_sha256") for a in entry["artifacts"].values())
+
+
+def canonical_artifact(artifact):
+    from _shared.provider_cli_release import canonical as dump
+    return dump({k: artifact[k] for k in ("provenance", "native_sha256", "resource_sha256")})
+
+
+def public(value):
+    """The status view: states, seats, the last host outcome per cell and one next action."""
+    keep = ("operation_id", "provider", "version", "state", "mode", "commissioner", "candidate", "base",
+            "park_reason", "park_detail", "next_action", "reason", "pin_revision", "rehearsal_complete",
+            "left_off_active_pin", "created_at", "updated_at", "failed_cell")
+    cells = {k: {f: c.get(f) for f in ("host", "account", "state", "reason", "seats", "generation",
+                                         "candidate_generations", "last_outcome") if c.get(f) not in (None, [])}
+             for k, c in (value.get("cells") or {}).items()}
+    return {**{k: value.get(k) for k in keep if value.get(k) is not None}, "cells": cells,
+            "holds": sorted((value.get("holds") or {}))}

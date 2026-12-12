@@ -224,7 +224,8 @@ class NativeHost:
             self.registry.repin(active,target)
             result={**state,"state":"done","outcome":"ok","binding":target.public()}
         except AccountError as exc:
-            result={**identity,"state":"done","outcome":str(exc)}
+            result={**identity,"state":"done","outcome":str(exc),
+                    **({"unexpected_keys":exc.context["unexpected_keys"]} if exc.context.get("unexpected_keys") else {})}
         result["finished_at_ns"]=__import__("time").time_ns()
         self._save_operation(operation_id,result)
         return result
