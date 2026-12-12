@@ -583,3 +583,138 @@ def test_record_is_readable_and_corruption_never_admits():
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def test_a_hold_cleared_from_outside_mid_roll_is_lost_then_retried():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            cleared = []
+            async def hook(name, detail):
+                if name == "select" and not cleared:
+                    cleared.append(detail["host"])
+                    def clear(c, host=detail["host"]):
+                        c.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,))
+                        c.commit()
+                    await store.submit(clear)
+            effects.hook = hook
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "done"
+            assert any(name == "restore" for name, _ in effects.calls)
+            assert [c["last_outcome"]["code"] for c in value["cells"].values() if c.get("last_outcome")] == ["upgrade_hold_lost"]
+            assert await holds(store) == 0 and all(effects.services_up.values())
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_cancel_waits_for_a_seat_on_a_rolled_cell_then_finishes():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            before = await pin(runtime)
+            await upgrades.start({"provider": "codex", "version": NEW["codex"], "canary_only": True}, AUTH)
+            value = await settle(upgrades)
+            rolled = next(k for k, c in value["cells"].items() if c["state"] == "rolled")
+            host, alias = rolled.split(":")
+            effects.seat_map[(host, "codex", alias)] = [host + ":busy"]
+            await upgrades.cancel("codex", AUTH)
+            for _ in range(200):
+                await asyncio.sleep(0)
+                value = await upgrades.load("codex")
+                if value["cells"][rolled].get("rollback_waiting"):
+                    break
+            assert value["state"] == "rolling_back" and value["cells"][rolled]["seats"] == [host + ":busy"]
+            assert await pin(runtime) == before
+            effects.seat_map.clear()
+            final = await settle(upgrades)
+            assert final["state"] == "rolled_back" and await holds(store) == 0
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_a_lost_promotion_reply_is_read_back_from_its_receipt(monkeypatch):
+    async def run():
+        import provider_cli_initial
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            original = provider_cli_initial.set_pair
+            async def lost(runtime_, message, **kwargs):
+                await original(runtime_, message, **kwargs)
+                raise ConnectionResetError("reply lost")
+            monkeypatch.setattr(provider_cli_initial, "set_pair", lost)
+            before = await pin(runtime)
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "done" and value["pin_revision"] == before["revision"] + 1
+            assert (await pin(runtime))["revision"] == before["revision"] + 1
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_a_partial_services_stop_still_restarts_services_and_releases_the_hold():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            async def hook(name, detail):
+                if name == "services-stop":
+                    effects.services_up[detail["host"]] = False  # some services went down before the refusal
+            effects.hook = hook
+            effects.fail["services-stop"] = lambda d: "maintenance_service_busy"
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "parked" and value["park_reason"] == "maintenance_service_busy"
+            assert all(effects.services_up.values()) and await holds(store) == 0
+            assert any(name == "services-start" for name, _ in effects.calls)
+            assert not any(name == "select" for name, _ in effects.calls)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_in_flight_counts_this_provider_and_unreadable_reservations_only():
+    from provider_cli_upgrade import Effects
+    class Store:
+        async def reservations(self):
+            return [{"host": "host-a", "payload": json.dumps({"provider": "claude"})},
+                    {"host": "host-a", "payload": {"open_fields": {"provider": "codex"}}},
+                    {"host": "host-a", "payload": "{not json"},
+                    {"host": "host-b", "payload": {"provider": "codex"}}]
+    class Runtime:
+        store = Store()
+    effects = Effects(Runtime())
+    assert asyncio.run(effects.in_flight("host-a", "codex")) == 2
+    assert asyncio.run(effects.in_flight("host-a", "claude")) == 2
+    assert asyncio.run(effects.in_flight("host-c", "codex")) == 0
+
+
+def test_pin_status_names_candidate_cells_and_a_stale_client_after_abandon():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.fail["services-stop"] = lambda d: "maintenance_service_busy" if len(effects.canaries) == 1 else None
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "parked"
+            rolled = {k for k, c in value["cells"].items() if c["state"] == "rolled"}
+            status = await runtime.pin_status()
+            reasons = {c["host"] + ":" + c["account"]: c["reason"] for c in status["cells"]}
+            assert {k for k, r in reasons.items() if r == "upgrade_candidate"} == rolled
+            assert [o["operation_id"] for o in status["upgrade_operations"]] == [value["operation_id"]]
+            assert status["fleet_complete"] is False
+            await upgrades.abandon("codex", "fixture", AUTH)
+            status = await runtime.pin_status()
+            assert status["upgrade_operations"] == []
+            reasons = {c["host"] + ":" + c["account"]: c["reason"] for c in status["cells"]}
+            assert {k for k, r in reasons.items() if r == "pin_mismatch"} == rolled
+            from provider_cli_pin import check
+            host, alias = next(iter(rolled)).split(":")
+            bound = (await generations(runtime))[(host, alias)]
+            with pytest.raises(AccountError, match="provider_cli_pin_mismatch"):
+                await runtime.run(lambda a: check(a, bound))
+        finally:
+            store.stop()
+    asyncio.run(run())

@@ -1197,8 +1197,22 @@ class AccountRuntime:
             cell_key=tuple(candidate[k] for k in ("host","provider","alias"))
             if cell_key not in population or candidate.get("active"):
                 population[cell_key]=candidate
+        def candidate(a,row):
+            if not pin or not row.get("active"): return None
+            from provider_cli_upgrade import candidate_pin
+            try: return candidate_pin(a.conn,a.bound(self.key(row)),pin)
+            except AccountError: return None
+        def operations(a):
+            from provider_cli_upgrade import PROVIDERS,record,is_open,public
+            out=[]
+            for provider in PROVIDERS:
+                try: value=record(a.conn,provider)
+                except AccountError: out.append({"provider":provider,"state":"corrupt"}); continue
+                if is_open(value): out.append(public(value))
+            return out
         for row in population.values():
-            expected=pin["providers"][row["provider"]] if pin else None
+            effective=await self.run(lambda a,row=row:candidate(a,row))
+            expected=(effective or pin)["providers"][row["provider"]] if pin else None
             try: observed=version(row["provider"],row.get("version"))
             except (ValueError,KeyError): observed=row.get("version")
             online=(row["host"]==getattr(self.sessions,"local_host",None) or bool(hosts and hosts.is_online(row["host"])))
@@ -1224,6 +1238,7 @@ class AccountRuntime:
                     "satellite_not_current" if not source_current else
                     row["health"] if row["health"]!="healthy" else "pre_enforcement" if result["mode"]=="pre_enforcement" else
                     "pin_absent_or_corrupt" if not pin else
+                    "upgrade_candidate" if matches and effective else
                     "ready" if matches and proof_current else "artifact_verification_pending" if matches else "pin_mismatch")
             old_seats=[]
             for seat in seats:
@@ -1254,7 +1269,9 @@ class AccountRuntime:
                 "verified_at":verified.get("verified_at"),"proof_current":proof_current,
                 "pending_operations":[p["arguments"]["operation_id"] for p in pending if all(
                     p["arguments"].get(k)==row.get(rk) for k,rk in (("host","host"),("provider","provider"),("account","alias")))]})
-        return {**result,"cells":cells,"fleet_complete":bool(cells) and all(c["state"]=="ready" and not c["pending_operations"] for c in cells)}
+        upgrades=await self.run(operations)
+        return {**result,"cells":cells,"upgrade_operations":upgrades,
+                "fleet_complete":bool(cells) and not upgrades and all(c["state"]=="ready" and not c["pending_operations"] for c in cells)}
 
     async def tick(self):
         # Collection never selects, re-logins or migrates an agent.
