@@ -566,7 +566,10 @@ class BlobStore:
         if size is None or not (self.attachment_store is None
                                 or await self.attachment_store.attachment_blob_ready(normalized)):
             return "missing"
-        head = await self._run(self._read_slice, path, 0, 8)
+        try:
+            head = await self._run(self._read_slice, path, 0, 8)
+        except OSError:  # removed between the size check and the read
+            return "missing"
         mime = "image/png" if head.startswith(b"\x89PNG\r\n\x1a\n") else (
             "image/jpeg" if head.startswith(b"\xff\xd8\xff") else None)
         return None if size == blob.get("bytes") and mime == blob.get("mime") else "mismatch"

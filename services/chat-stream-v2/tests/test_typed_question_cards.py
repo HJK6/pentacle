@@ -636,14 +636,16 @@ async def test_a_stored_card_that_breaks_the_contract_is_not_served(tmp_path, mo
         await notify.stop()
 
 
-@pytest.mark.parametrize("project", ["../outside", "a/../../b", "..", "", "A", "x" * 81, 7, None])
+@pytest.mark.parametrize("project", ["../../outside", "a/../../../outside", "..", "", "A", "x" * 81, 7, None])
 def test_the_design_pointer_is_never_read_outside_the_library_root(tmp_path, monkeypatch, project):
     from notify import _design_revision_current
 
     root = tmp_path / "library"
+    (root / "projects").mkdir(parents=True)
     (tmp_path / "outside").mkdir()
+    # Reachable by the path join, and a pointer that would answer True if it were read.
     (tmp_path / "outside" / "current.json").write_text(json.dumps(
-        {"schema": "design-current.v1", "project_id": "../outside", "revision_id": "a" * 64}))
+        {"schema": "design-current.v1", "project_id": project, "revision_id": "a" * 64}))
     monkeypatch.setenv("PENTACLE_DESIGN_LIBRARY_ROOT", str(root))
     assert _design_revision_current({"project_id": project, "revision_id": "a" * 64}) is None
 
@@ -657,3 +659,27 @@ def test_an_oversized_design_pointer_is_not_read(tmp_path, monkeypatch):
     (folder / "current.json").write_text(json.dumps(
         {"schema": "design-current.v1", "project_id": "big", "revision_id": "a" * 64, "pad": "x" * 10000}))
     assert _design_revision_current({"project_id": "big", "revision_id": "a" * 64}) is None
+
+
+@pytest.mark.asyncio
+async def test_every_claim_on_one_blob_is_checked(tmp_path):
+    case = _seeded(_cases()["review"])
+    screens = case["card"]["design"]["screens"]
+    sha = screens[0]["blob"]["sha"]
+    for screen in screens:
+        screen["blob"]["sha"] = sha
+    screens[1]["blob"]["bytes"] = screens[0]["blob"]["bytes"] + 1  # same picture, a second and wrong claim
+    seen = []
+
+    async def only_the_first_claim_is_right(blob):
+        seen.append(blob["bytes"])
+        return None if blob["bytes"] == screens[0]["blob"]["bytes"] else "mismatch"
+
+    notify = _notify(tmp_path, blobs=only_the_first_claim_is_right)
+    await notify.start()
+    try:
+        reply = await notify.prompt(_ask(case, "q-two-claims"))
+        assert reply["error_code"] == "prompt_invalid" and reply["rule"] == "card_blob_mismatch"
+        assert len(set(seen)) == 2
+    finally:
+        await notify.stop()
