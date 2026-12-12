@@ -419,7 +419,7 @@
    "id": "action-code",
    "source": "q-57a3d1b3",
    "design_view": "qtypes-action-code",
-   "title": "Claude sign-in code (Amaterasu)",
+   "title": "Claude sign-in code (second host)",
    "body": "Open the Claude sign-in page and sign in. If the page shows a code, paste it here. If it shows none, say so.",
    "response_mode": "single_choice",
    "options": [

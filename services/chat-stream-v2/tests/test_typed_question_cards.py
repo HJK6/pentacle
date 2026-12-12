@@ -23,7 +23,7 @@ from test_question_contract_d3 import _FakeSessions, _actions
 
 FIXTURE = Path(__file__).parent / "fixtures" / "typed_cards_v1.json"
 OPERATOR = {"operator_authenticated": True}
-LEAD = "hosta:v2-lead"
+LEAD = "fixture:v2-lead"
 BLOB_SHA = "b" * 64
 EXTRAS = ("group", "chip", "entry", "image")
 
@@ -327,8 +327,8 @@ def _field(lines: list[str], key: str):
 
 async def _asked(env, case, qid, *, typed):
     notify, queue, comms, provider, sessions, store = env
-    row = await store.fetch_session("hosta", "v2-test")
-    request = _ask(case, qid, typed=typed, producer="hosta:v2-test", generation=row["session_generation"])
+    row = await store.fetch_session("fixture", "v2-test")
+    request = _ask(case, qid, typed=typed, producer="fixture:v2-test", generation=row["session_generation"])
     reply = await notify.prompt(request)
     assert reply["type"] == "prompt.ask.ok", reply
     return reply["question"]["notification_id"]
@@ -363,7 +363,7 @@ NATURAL = {  # the answer an operator naturally gives each card
 @pytest.mark.parametrize("name", list(NATURAL))
 async def test_a_typed_card_answers_to_the_same_lines_as_an_untyped_one(tmp_path, name, path):
     case = _seeded(_cases()[name])
-    async with fixture(tmp_path) as env:
+    async with fixture(tmp_path, host="fixture") as env:
         notify = env[0]
         lines = {}
         for typed in (True, False):
@@ -396,7 +396,7 @@ async def test_a_typed_card_answers_to_the_same_lines_as_an_untyped_one(tmp_path
 ])
 async def test_value_note_and_entry_reach_the_asking_agent_exactly_as_sent(tmp_path, name, answer, key):
     case = _seeded(_cases()[name])
-    async with fixture(tmp_path) as env:
+    async with fixture(tmp_path, host="fixture") as env:
         notify = env[0]
         qid = f"q-exact-{name}-{abs(hash(json.dumps(answer, sort_keys=True))) % 10000}"
         nid = await _asked(env, case, qid, typed=True)
@@ -420,7 +420,7 @@ async def test_value_note_and_entry_reach_the_asking_agent_exactly_as_sent(tmp_p
 @pytest.mark.asyncio
 async def test_a_free_text_answer_with_a_note_decodes_on_the_text_json_path(tmp_path):
     case = _seeded(_cases()["input"])
-    async with fixture(tmp_path) as env:
+    async with fixture(tmp_path, host="fixture") as env:
         notify = env[0]
         nid = await _asked(env, case, "q-text-json", typed=True)
         text = "8 mm\nmeasured with calipers"
@@ -434,7 +434,7 @@ async def test_a_free_text_answer_with_a_note_decodes_on_the_text_json_path(tmp_
 @pytest.mark.asyncio
 async def test_a_choice_answer_with_a_note_decodes_on_the_custom_text_json_path(tmp_path):
     case = _seeded(_cases()["limit"])
-    async with fixture(tmp_path) as env:
+    async with fixture(tmp_path, host="fixture") as env:
         notify = env[0]
         nid = await _asked(env, case, "q-custom-json", typed=True)
         text = "85%\nuntil Wednesday"
@@ -466,7 +466,7 @@ async def _snoozed_notices(env):
 @pytest.mark.asyncio
 async def test_a_first_snooze_and_a_reschedule_each_tell_the_asking_seat_once(tmp_path):
     case = _seeded(_cases()["spend"])
-    async with fixture(tmp_path) as env:
+    async with fixture(tmp_path, host="fixture") as env:
         notify = env[0]
         nid = await _asked(env, case, "q-snooze", typed=True)
         assert (await notify.prompt(_snooze("q-snooze", FUTURE)))["type"] == "prompt.snooze.ok"
@@ -490,12 +490,12 @@ async def test_a_first_snooze_and_a_reschedule_each_tell_the_asking_seat_once(tm
 @pytest.mark.asyncio
 async def test_a_snooze_by_the_front_desk_names_that_seat(tmp_path):
     case = _seeded(_cases()["spend"])
-    async with fixture(tmp_path) as env:
+    async with fixture(tmp_path, host="fixture") as env:
         notify = env[0]
         nid = await _asked(env, case, "q-fd-snooze", typed=True)
-        desk = "hosta:v2-desk"
-        await env[4].open("hosta", "v2-desk", provider="codex", visibility="hidden")
-        generation = (await env[5].fetch_session("hosta", "v2-desk"))["session_generation"]
+        desk = "fixture:v2-desk"
+        await env[4].open("fixture", "v2-desk", provider="codex", visibility="hidden")
+        generation = (await env[5].fetch_session("fixture", "v2-desk"))["session_generation"]
 
         async def binding():
             return {"stream_id": desk, "generation": generation}

@@ -20,7 +20,7 @@ const SHA = 'b'.repeat(64);
 function frame(card) {
   const seeded = JSON.parse(JSON.stringify(card).replaceAll('0'.repeat(64), SHA));
   const question = {
-    question_id: `q-${seeded.id}`, producer_stream_id: 'hosta:v2-lead', response_mode: seeded.response_mode,
+    question_id: `q-${seeded.id}`, producer_stream_id: 'fixture:v2-lead', response_mode: seeded.response_mode,
     options: seeded.options, state: 'open', answer: null, snoozed_until: null, allow_custom: true, card: seeded.card,
   };
   if (question.card.design) question.card.design.current = true;
