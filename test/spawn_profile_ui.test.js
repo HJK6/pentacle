@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
-const { accountPoolLabel } = require('../renderer/spawn_catalog_loader');
 
 const app = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
@@ -67,7 +66,7 @@ function renderProfileForTest(selection, models, emissions, catalogOverride = nu
     'catalogTuple', 'catalogProviders', 'providerLabelForHero', 'saveSpawnPreference',
     'selectionForProvider', 'renderNewSessionModal',
     'newSessionSelection', 'newSessionCatalog', 'newSessionError', 'newSessionLocation',
-    'submissions', 'accountLabels', 'accountPoolLabel',
+    'submissions', 'accountLabels',
     `const CONFIG = { chatStream: { accountLabels } };
      let newSessionSubmitting = false; let newSessionSubmitToken = 0;
      const state = { slots: [null] };
@@ -108,7 +107,6 @@ function renderProfileForTest(selection, models, emissions, catalogOverride = nu
     'fixture-host',
     submissions,
     accountLabels,
-    accountPoolLabel,
   );
   const container = dom.window.document.getElementById('profile');
   controller.render(container);
@@ -193,7 +191,7 @@ function labelledAccountCatalog(defaultAlias = 'primary', provider = 'codex') {
         cell('foreign', { host: 'other-host' }), cell('other-provider', { provider: provider === 'codex' ? 'claude' : 'codex' })] } };
 }
 
-test('legacy Chat labels ineligible accounts and sends a deliberate default choice over ordinary spawn', async () => {
+test('legacy Chat shows restricted accounts by name and names an untouched restricted default on spawn', async () => {
   const catalog = labelledAccountCatalog('primary', 'claude');
   const primary = catalog.account_status.accounts.find(account => account.alias === 'primary');
   const spare = catalog.account_status.accounts.find(account => account.alias === 'spare');
@@ -205,16 +203,40 @@ test('legacy Chat labels ineligible accounts and sends a deliberate default choi
     catalog.models.claude, [], catalog, [], submissions);
   const select = ui.container.querySelector('#spawn-account');
   assert.deepEqual([...select.options].map(option => [option.value, option.textContent]),
-    [['', 'Choose an account'], ['primary', 'primary (Restricted)'], ['spare', 'spare (Usage reading unavailable)']]);
-  assert.equal(select.value, '');
+    [['primary', 'primary'], ['spare', 'spare']]);
+  assert.equal(select.value, 'primary');
   await ui.submit();
-  assert.deepEqual(submissions, []);
-  select.value = 'primary';
-  select.dispatchEvent(new ui.dom.window.Event('change'));
-  await ui.submit();
+  assert.equal(submissions.length, 1);
   assert.equal(submissions[0].account, 'primary');
   const form = new JSDOM(ui.terminalOptions());
-  assert.deepEqual([...form.window.document.querySelectorAll('option')].map(option => option.value), ['', 'primary', 'spare']);
+  assert.deepEqual([...form.window.document.querySelectorAll('option')].map(option => option.value), ['primary', 'spare']);
+});
+
+test('legacy Chat names a restricted default reached by a provider change', async () => {
+  const codex = labelledAccountCatalog('primary', 'codex');
+  const claude = labelledAccountCatalog('spare', 'claude');
+  const catalog = {
+    profiles: { desktop_manual: { ...codex.profiles.desktop_manual, ...claude.profiles.desktop_manual } },
+    models: { ...codex.models, ...claude.models },
+    account_status: {
+      defaults: [...codex.account_status.defaults, ...claude.account_status.defaults],
+      accounts: [...codex.account_status.accounts, ...claude.account_status.accounts],
+    },
+  };
+  catalog.account_status.accounts.find(row => row.provider === 'claude' && row.alias === 'spare')
+    .pool_ineligible = 'account_pool_blocked';
+  const submissions = [];
+  const ui = renderProfileForTest({ provider: 'codex', model: 'gpt-6.1-sol', effort: 'high' },
+    catalog.models.codex, [], catalog, [], submissions);
+  const provider = ui.container.querySelector('#spawn-provider');
+  provider.value = 'claude';
+  provider.dispatchEvent(new ui.dom.window.Event('change'));
+  assert.equal(ui.selection().provider, 'claude');
+  assert.equal(ui.selection().account, undefined);
+  await ui.submit();
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].provider, 'claude');
+  assert.equal(submissions[0].account, 'spare');
 });
 
 for (const provider of ['codex', 'claude']) {

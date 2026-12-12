@@ -25,7 +25,7 @@ const { resolveAssistantDirectTarget } = require('./assistant_direct_entry');
 const { createClosedChatSlots } = require('./closed_chat_slots');
 const { applyVersionedConnectionState } = require('./chat_stream_connection_state');
 const { resolveMicUrl } = require('../main/mic-url');
-const { accountPoolLabel, createSpawnCatalogLoader } = require('./spawn_catalog_loader');
+const { createSpawnCatalogLoader } = require('./spawn_catalog_loader');
 const householdSelectors = require('./household/selectors');
 const { householdStore } = require('./household/store');
 householdStore.configure({
@@ -7096,17 +7096,16 @@ function spawnAccountControl(provider, host, selected, id = 'spawn-account') {
   const active = (status?.accounts || []).filter(row => row.host === host && row.provider === provider && row.active);
   const aliases = active.filter(row => row.enabled && row.health === 'healthy');
   const defaultAlias = (status?.defaults || []).find(row => row.host === host && row.provider === provider)?.alias;
-  const restrictedDefault = active.find(row => row.alias === defaultAlias)?.pool_ineligible;
-  const needsChoice = restrictedDefault || (!defaultAlias && aliases.some(row => row.pool_ineligible));
-  const value = selected ?? (restrictedDefault ? '' : defaultAlias ?? '');
+  const needsChoice = active.find(row => row.alias === defaultAlias)?.pool_ineligible
+    && !aliases.some(row => row.alias === defaultAlias);
+  const value = selected ?? (needsChoice ? '' : defaultAlias ?? '');
   const labels = typeof CONFIG === 'undefined' ? {} : (CONFIG.chatStream?.accountLabels?.[provider] || {});
   return `<div class="spawn-profile-row"><label for="${esc(id)}">Account</label><select id="${esc(id)}" class="spawn-profile-control" aria-label="Account" data-account-selection="${esc(value)}"${aliases.length ? '' : ' disabled'}>
     ${needsChoice ? '<option value="" disabled>Choose an account</option>' : ''}
     ${aliases.map(row => {
       const name = typeof labels[row.alias] === 'string' && labels[row.alias].trim()
         ? labels[row.alias].trim().split('@')[0] : row.alias;
-      const label = row.pool_ineligible ? `${name} (${accountPoolLabel(row.pool_ineligible)})` : name;
-      return `<option value="${esc(row.alias)}"${row.alias === value ? ' selected' : ''}>${esc(label)}</option>`;
+      return `<option value="${esc(row.alias)}"${row.alias === value ? ' selected' : ''}>${esc(name)}</option>`;
     }).join('')}</select></div>`;
 }
 
@@ -7220,9 +7219,12 @@ function spawnAccountChoice(provider, host, account) {
   const status = newSessionCatalog?.account_status;
   const defaultAlias = status?.defaults?.find(row => row.host === host && row.provider === provider)?.alias;
   const alias = account ?? defaultAlias;
-  const ineligible = status?.accounts?.find(row => row.active && row.host === host
-    && row.provider === provider && row.alias === alias)?.pool_ineligible;
-  return { defaultAlias, ineligible, needsSelection: !!ineligible && !account };
+  const match = status?.accounts?.find(row => row.active && row.host === host
+    && row.provider === provider && row.alias === alias);
+  const ineligible = match?.pool_ineligible;
+  // A restricted default is offered and sent like any pick; only one the form cannot offer needs a choice.
+  const offered = match?.enabled && match.health === 'healthy';
+  return { defaultAlias, alias, ineligible, needsSelection: !!ineligible && !account && !offered };
 }
 
 // On the disconnect→connect edge the WS rejected every in-flight command
@@ -7315,12 +7317,12 @@ async function newSession(options = {}, locationOverride = null) {
     : (newSessionSelection || selectionForProvider(input.provider || spawnPreferences().defaultProvider || 'codex'));
   const selection = selected && { ...selected, ...(input.account !== undefined ? { account: input.account } : {}) };
   if (!selection) return null;
-  const { defaultAlias, ineligible, needsSelection } = spawnAccountChoice(selection.provider, location, selection.account);
+  const { defaultAlias, alias, ineligible, needsSelection } = spawnAccountChoice(selection.provider, location, selection.account);
   if (needsSelection) {
     updateNewSessionStatus('Choose an available account.', true);
     return null;
   }
-  const account = selection.account === defaultAlias && !ineligible ? undefined : selection.account;
+  const account = alias === defaultAlias && !ineligible ? undefined : alias;
   const profileDefault = newSessionCatalog.profiles?.desktop_manual?.[selection.provider] || [];
   const myToken = ++newSessionSubmitToken;
   newSessionSubmitting = true;

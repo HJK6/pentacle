@@ -697,6 +697,44 @@ async function newChatParity(ctx) {
   }
 }
 module.exports.newChatParity=isolated(newChatParity);
+async function restrictedDefaultAccount(ctx) {
+  const {session,report}=ctx;
+  const catalog={catalog_version:'restricted-fixture',profiles:{desktop_manual:{codex:['allowed-codex','low']}},
+    models:{codex:{'allowed-codex':{efforts:['low','medium']}}},available_models:{codex:{'allowed-codex':{efforts:['low','medium']}}},
+    account_status:{accounts:['fixture-default','fixture-spare'].map((alias,i)=>({host:'local',provider:'codex',alias,active:true,enabled:true,health:'healthy',pool_ineligible:i?'account_pool_cap_reached':'account_pool_blocked'})),
+      defaults:[{host:'local',provider:'codex',alias:'fixture-default'}]}};
+  const install=`window.__restrictedSpawns=[];window.cc.chatSpawnCatalog=async()=>({ok:true,catalog:${JSON.stringify(catalog)}});window.cc.chatSpawnV2=async request=>{window.__restrictedSpawns.push(request);return {ok:false,error:'fixture refusal'}};true`;
+  const expected=[['fixture-default','fixture-default'],['fixture-spare','fixture-spare']];
+  await session.send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+  await session.send('Page.navigate',{url:ctx.url});
+  await session.waitFor("!!window.cc && !!document.querySelector('#btn-new')",{timeoutMs:ctx.timeoutMs});
+  await session.eval("new Promise(resolve=>setTimeout(resolve,500))");
+  await session.eval(install);
+  await session.click('#btn-new');
+  await session.click('#new-session-location [data-loc=local]');
+  await session.waitFor("!!document.querySelector('#spawn-account option')",{timeoutMs:ctx.timeoutMs});
+  const older=await session.eval("({options:[...document.querySelectorAll('#spawn-account option')].map(x=>[x.value,x.textContent.trim()]),value:document.querySelector('#spawn-account').value,disabled:document.getElementById('new-session-spawn').disabled})");
+  report.ok('web.html shows a restricted default by name, preselected, with Spawn enabled',JSON.stringify(older.options)===JSON.stringify(expected)&&older.value==='fixture-default'&&!older.disabled,older);
+  await session.click('#new-session-spawn');
+  await session.waitFor("window.__restrictedSpawns.length===1",{timeoutMs:ctx.timeoutMs});
+  const olderRequest=await session.eval("window.__restrictedSpawns[0]");
+  report.ok('web.html names the untouched restricted default on the spawn request',olderRequest.account==='fixture-default',olderRequest);
+  await session.screenshot(path.join(report.dir,'current-restricted-default-account.png'));
+  await visit(ctx,1440); await session.eval(install);
+  await session.click('.chats-button'); await session.click('[aria-label="New chat"]');
+  await session.waitFor("!!document.querySelector('[data-set=provider]')",{timeoutMs:ctx.timeoutMs});
+  await session.click('[data-testid="set-provider-codex"]');
+  await session.click('[data-testid="set-model-allowed-codex"]');
+  await session.waitFor("!!document.querySelector('[data-set=account]')",{timeoutMs:ctx.timeoutMs});
+  const next=await session.eval("({options:[...document.querySelectorAll('[data-set=account]')].map(x=>[x.dataset.val,x.textContent.trim()]),selected:document.querySelector('[data-set=account][aria-checked=true]')?.dataset.val,disabled:document.querySelector('[data-testid=start-chat]').disabled})");
+  report.ok('/next/ shows a restricted default by name, preselected, with Start enabled',JSON.stringify(next.options)===JSON.stringify(expected)&&next.selected==='fixture-default'&&!next.disabled,next);
+  await session.click('[data-testid="start-chat"]');
+  await session.waitFor("window.__restrictedSpawns.length===1",{timeoutMs:ctx.timeoutMs});
+  const nextRequest=await session.eval("window.__restrictedSpawns[0]");
+  report.ok('/next/ names the restricted default on the spawn request',nextRequest.account==='fixture-default',nextRequest);
+  await session.screenshot(path.join(report.dir,'next-restricted-default-account.png'));
+}
+module.exports.restrictedDefaultAccount=isolated(restrictedDefaultAccount);
 
 const fluidA = 'local:web-gate-1';
 const fluidB = 'local:web-gate-survivor';

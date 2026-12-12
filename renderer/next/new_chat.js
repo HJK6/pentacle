@@ -1,6 +1,5 @@
 'use strict';
 
-const { accountPoolLabel } = require('../spawn_catalog_loader');
 
 const ACCOUNT_PROVIDERS = new Set(['claude', 'codex']);
 const SPAWN_PROFILE = 'desktop_manual';
@@ -149,9 +148,7 @@ function createNewChatForm(options = {}) {
       const alias = String(account.alias || '');
       const name = accountDisplayName(account, accountLabels, provider);
       if (!alias || !name) return [];
-      return [account.pool_ineligible
-        ? { id: alias, label: `${name} (${accountPoolLabel(account.pool_ineligible)})` }
-        : { id: alias, label: name }];
+      return [{ id: alias, label: name }];
     });
   }
 
@@ -171,7 +168,7 @@ function createNewChatForm(options = {}) {
 
   function defaultAccountAlias(provider = state.provider, machineId = state.machine) {
     const alias = savedDefaultAlias(provider, machineId);
-    return alias && !poolIneligible(alias, provider, machineId) && accountsFor(provider, machineId).some(account => account.id === alias)
+    return alias && accountsFor(provider, machineId).some(account => account.id === alias)
       ? String(alias) : null;
   }
 
@@ -267,7 +264,6 @@ function createNewChatForm(options = {}) {
       state.machine = selected;
       const nextAccounts = accountsFor(state.provider, selected);
       state.account = previousAccount && previousAccount !== previousDefault
-        && !poolIneligible(previousAccount, state.provider, selected)
         && nextAccounts.some(account => account.id === previousAccount)
         ? previousAccount
         : defaultAccountAlias(state.provider, selected);
