@@ -117,7 +117,7 @@ def test_astra_is_cataloged_with_effort_ladder_and_policy_defaults() -> None:
 
 def test_astra_alias_resolves_to_canonical_model() -> None:
     request = resolve_spawn(provider="codex", model="astra", effort="high")
-    assert request["model"] == "gpt-6.2-astra"
+    assert request["model"] == "gpt-6.3-astra"
     assert request["effort"] == "high"
 
 
@@ -760,10 +760,13 @@ def reload_config(monkeypatch, tmp_path):
     spawn_profiles.load_spawn_config.cache_clear()
 
 
-def test_sol_and_astra_aliases_point_at_6_2():
-    for name in ('sol', 'astra'):
-        for alias in (name, name+'-6.2', 'gpt-6.2-'+name):
-            assert resolve_spawn(provider='codex', model=alias)['model'] == 'gpt-6.2-'+name
+def test_sol_alias_points_at_6_2_and_astra_at_6_3():
+    for alias in ('sol', 'sol-6.2', 'gpt-6.2-sol'):
+        assert resolve_spawn(provider='codex', model=alias)['model'] == 'gpt-6.2-sol'
+    for alias in ('astra', 'astra-6.3', 'gpt-6.3-astra'):
+        assert resolve_spawn(provider='codex', model=alias)['model'] == 'gpt-6.3-astra'
+    for alias in ('astra-6.2', 'gpt-6.2-astra'):
+        assert resolve_spawn(provider='codex', model=alias)['model'] == 'gpt-6.2-astra'
     for alias, canonical in (('gpt-6.1-sol','gpt-6.1-sol'),('sol-6.1','gpt-6.1-sol'),('gpt-6-astra','gpt-6-astra'),('astra-6','gpt-6-astra')):
         assert resolve_spawn(provider='codex',model=alias)['model'] == canonical
     assert catalog()['models']['claude'] == spawn_profiles.models()['claude']
@@ -900,10 +903,10 @@ def test_catalog_does_not_mix_test_profile_revisions(reload_config,monkeypatch):
     assert 'test-next' in next_result['models']['codex']
 
 
-def test_astra63_is_added_without_moving_the_astra_alias():
+def test_astra_alias_moves_to_6_3_and_6_2_stays_known():
     entry = spawn_profiles.models()["codex"]["gpt-6.3-astra"]
-    assert entry == {"aliases": ("gpt-6.3-astra", "astra-6.3"), "efforts": ("low", "medium", "high", "xhigh", "max")}
-    for alias in ("gpt-6.3-astra", "astra-6.3"):
+    assert entry == {"aliases": ("gpt-6.3-astra", "astra-6.3", "astra"), "efforts": ("low", "medium", "high", "xhigh", "max")}
+    for alias in ("gpt-6.3-astra", "astra-6.3", "astra"):
         for effort in ("low", "medium", "high", "xhigh", "max"):
             resolved = resolve_spawn(provider="codex", model=alias, effort=effort)
             assert (resolved["model"], resolved["effort"]) == ("gpt-6.3-astra", effort)
@@ -913,9 +916,10 @@ def test_astra63_is_added_without_moving_the_astra_alias():
                 resolution_source="explicit_override",
             )
             assert (revalidated["model"], revalidated["effort"]) == ("gpt-6.3-astra", effort)
-    # the bare alias, defaults and sibling entries stay put until the operator approves a move
-    for alias in ("astra", "astra-6.2", "gpt-6.2-astra"):
+    # 6.2 stays a known, spawnable identity for running seats and handoffs; defaults and siblings stay put
+    for alias in ("astra-6.2", "gpt-6.2-astra"):
         assert resolve_spawn(provider="codex", model=alias)["model"] == "gpt-6.2-astra"
+    assert spawn_profiles.models()["codex"]["gpt-6.2-astra"]["aliases"] == ("gpt-6.2-astra", "astra-6.2")
     assert resolve_spawn(provider="codex", model="sol")["model"] == "gpt-6.2-sol"
     assert resolve_spawn(provider="codex", model="terra")["model"] == "gpt-6.1-terra"
     assert resolve_spawn(provider="codex", model="luna")["model"] == "gpt-6-luna"
