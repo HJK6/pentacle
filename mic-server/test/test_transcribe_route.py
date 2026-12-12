@@ -57,6 +57,46 @@ class FakeWhisperModel:
         return iter([FakeSegment(0.0, 1.5, self.text)]), info
 
 
+class ScriptedWhisperModel(FakeWhisperModel):
+    """Returns `prompted` for the prompted call and `rescore` for the clipped one."""
+
+    def __init__(self, refuse_clip=False):
+        super().__init__()
+        self.prompted, self.rescore, self.refuse_clip = [], [], refuse_clip
+
+    def transcribe(self, audio, *, beam_size=1, language="en", vad_filter=False,
+                   condition_on_previous_text=False, hotwords=None, initial_prompt=None,
+                   clip_timestamps=None):
+        if clip_timestamps is not None and self.refuse_clip:
+            raise ValueError("clip_timestamps unsupported")
+        self.calls.append({
+            "audio": audio, "beam_size": beam_size, "language": language,
+            "vad_filter": vad_filter, "initial_prompt": initial_prompt,
+            "clip_timestamps": clip_timestamps,
+        })
+        segments = self.rescore if clip_timestamps is not None else self.prompted
+        return iter(segments), SimpleNamespace(language="en")
+
+
+class SpeechSegmentDecisionTest(unittest.TestCase):
+    def test_without_prompt_the_cutoff_applies_and_no_rescore_is_requested(self):
+        rescore = mock.Mock(return_value=0.1)
+        segments = [SimpleNamespace(text='a', no_speech_prob=0.78, seek=0),
+                    SimpleNamespace(text='b', no_speech_prob=0.03, seek=0)]
+        for prompt in (None, ''):
+            with self.subTest(prompt=prompt):
+                decision = mic_server.speech_segments(segments, prompt, rescore)
+                self.assertEqual([s.text for s in decision.kept], ['b'])
+        rescore.assert_not_called()
+
+    def test_segments_without_seek_keep_the_cutoff(self):
+        rescore = mock.Mock(return_value=0.1)
+        decision = mic_server.speech_segments(
+            [SimpleNamespace(text='a', no_speech_prob=0.78)], 'prompt', rescore)
+        self.assertEqual(decision.kept, [])
+        rescore.assert_not_called()
+
+
 class TranscribeRouteTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -270,6 +310,124 @@ class TranscribeRouteTest(unittest.TestCase):
         (a0, a1), (b0, b1) = sorted(self.model.hold_intervals)
         # Disjoint: the earlier interval ends before the later one begins.
         self.assertLessEqual(a1, b0 + 1e-6, "route and live-path inference overlapped")
+
+    # First-window rescore (voice_send_drops_start). With conditioning off the
+    # fleet prompt reaches only the first 30 s window and can inflate that
+    # window's no_speech_prob; a flagged first window is judged prompt-free.
+
+    def seg(self, start, end, text, nsp, seek, alp=-0.2):
+        return SimpleNamespace(start=start, end=end, text=text, no_speech_prob=nsp,
+                               avg_logprob=alp, seek=seek)
+
+    def scripted(self, prompted, rescore, model=None):
+        """Route model answering the prompted call and the prompt-free rescore."""
+        model = model or ScriptedWhisperModel()
+        model.prompted, model.rescore = prompted, rescore
+        mic_server.always_on_listener = SimpleNamespace(whisper_model=model, running=True)
+        return model
+
+    def truncated_take(self, first_nsp=0.78):
+        return [self.seg(0.0, 6.0, 'One two three', first_nsp, 0),
+                self.seg(6.0, 13.0, ' four five six', first_nsp, 0),
+                self.seg(13.0, 20.0, ' seven eight', first_nsp, 0),
+                self.seg(20.0, 27.0, ' nine ten', 0.03, 2000),
+                self.seg(27.0, 34.0, ' eleven', 0.03, 2000)]
+
+    def test_flagged_first_window_is_rescued_by_prompt_free_score(self):
+        model = self.scripted(self.truncated_take(), [self.seg(0.0, 20.0, 'x', 0.1, 0)])
+        status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['text'], 'One two three four five six seven eight nine ten eleven')
+        self.assertEqual(body['segments'][0]['start'], 0.0)
+        self.assertEqual(len(model.calls), 2)
+        rescore = model.calls[1]
+        self.assertIsNone(rescore['initial_prompt'])
+        self.assertEqual(rescore['clip_timestamps'], mic_server.FIRST_WINDOW_CLIP)
+        self.assertEqual((rescore['beam_size'], rescore['language'], rescore['vad_filter']),
+                         (1, 'en', False))
+        self.assertEqual(rescore['audio'], model.calls[0]['audio'])
+
+    def test_flagged_first_window_still_dropped_when_prompt_free_score_is_high(self):
+        model = self.scripted(self.truncated_take(), [self.seg(0.0, 20.0, 'x', 0.87, 0)])
+        status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['text'], 'nine ten eleven')
+        self.assertEqual(len(model.calls), 2)
+
+    def test_rescore_without_first_window_segment_counts_as_no_speech(self):
+        for rescore in ([], [self.seg(30.0, 31.0, 'x', 0.0, 3000)]):
+            with self.subTest(rescore=len(rescore)):
+                self.scripted(self.truncated_take(), rescore)
+                status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+                self.assertEqual(status, 200)
+                self.assertEqual(body['text'], 'nine ten eleven')
+
+    def test_unflagged_first_window_makes_exactly_one_transcription(self):
+        take = self.truncated_take(first_nsp=0.2)
+        model = self.scripted(take, [])
+        status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual(status, 200)
+        self.assertEqual(body['text'], 'One two three four five six seven eight nine ten eleven')
+        self.assertEqual(len(model.calls), 1)
+
+    def test_later_window_above_cutoff_is_dropped_without_rescore(self):
+        take = self.truncated_take(first_nsp=0.2) + [self.seg(81.0, 111.0, ' phantom', 0.87, 8100)]
+        model = self.scripted(take, [])
+        status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual(status, 200)
+        self.assertNotIn('phantom', body['text'])
+        self.assertEqual(len(model.calls), 1)
+
+    def test_rescore_runs_at_most_once_per_request(self):
+        take = self.truncated_take() + [self.seg(81.0, 111.0, ' phantom', 0.87, 8100)]
+        model = self.scripted(take, [self.seg(0.0, 20.0, 'x', 0.1, 0)])
+        status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual(status, 200)
+        self.assertEqual(len(model.calls), 2)
+        self.assertNotIn('phantom', body['text'])
+
+    def test_model_without_lock_attribute_still_rescores(self):
+        model = ScriptedWhisperModel()
+        del model.lock
+        self.scripted(self.truncated_take(), [self.seg(0.0, 20.0, 'x', 0.1, 0)], model)
+        status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual(status, 200)
+        self.assertTrue(body['text'].startswith('One two three'))
+
+    def test_model_refusing_the_clip_option_keeps_the_old_rule(self):
+        take = self.truncated_take()
+        legacy = mock.Mock(spec=['transcribe'])
+        legacy.transcribe.side_effect = lambda audio, *, beam_size=1, language='en', \
+            vad_filter=False, initial_prompt=None: (iter(take), SimpleNamespace(language='en'))
+        refusing = ScriptedWhisperModel(refuse_clip=True)
+        for model in (legacy, refusing):
+            with self.subTest(model=type(model).__name__):
+                if model is refusing:
+                    self.scripted(take, [], model)
+                else:
+                    mic_server.always_on_listener = SimpleNamespace(whisper_model=model, running=True)
+                status, body = self.post_audio('/transcribe?prompt_profile=fleet')
+                self.assertEqual(status, 200)
+                self.assertEqual(body['text'], 'nine ten eleven')
+
+    def test_dropped_segments_are_logged_once_without_transcript_text(self):
+        self.scripted(self.truncated_take(), [self.seg(0.0, 20.0, 'x', 0.87, 0)])
+        with mock.patch.object(mic_server, 'log') as log:
+            status, _ = self.post_audio('/transcribe?prompt_profile=fleet')
+        self.assertEqual(status, 200)
+        self.assertEqual(log.call_count, 1)
+        line = log.call_args.args[0]
+        self.assertIn('dropped 3 segment(s)', line)
+        self.assertIn('20.0s', line)
+        self.assertIn('0.87', line)
+        for word in ('One', 'four', 'seven', 'nine', 'eleven'):
+            self.assertNotIn(word, line)
+
+    def test_nothing_dropped_logs_nothing(self):
+        self.scripted(self.truncated_take(), [self.seg(0.0, 20.0, 'x', 0.1, 0)])
+        with mock.patch.object(mic_server, 'log') as log:
+            self.post_audio('/transcribe?prompt_profile=fleet')
+        log.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -22,11 +22,17 @@ class AppleWhisperModel:
                 condition_on_previous_text=False, verbose=None)
 
     def transcribe(self, audio, *, beam_size=1, language='en', vad_filter=False,
-                   condition_on_previous_text=False, hotwords=None, initial_prompt=None):
+                   condition_on_previous_text=False, hotwords=None, initial_prompt=None,
+                   clip_timestamps=None):
         if beam_size != 1 or vad_filter:
             raise ValueError('Apple live ASR supports beam_size=1 and external VAD only')
+        # Only the upload route's first-window rescore clips, to the first window.
+        if clip_timestamps not in (None, '0,30'):
+            raise ValueError('Apple live ASR clips only to the first window ("0,30")')
         options = dict(path_or_hf_repo=self.repository, language=language,
                        condition_on_previous_text=condition_on_previous_text, verbose=None)
+        if clip_timestamps is not None:
+            options['clip_timestamps'] = clip_timestamps
         # MLX greedy decoding is the established beam_size=1 path. MLX has no
         # beam-search implementation; refuse other beam counts explicitly.
         if initial_prompt is not None or hotwords:

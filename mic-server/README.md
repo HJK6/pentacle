@@ -16,6 +16,17 @@ words or imposing a minimum utterance duration. The daemon's existing empty-text
 handling prevents an outgoing message. Quiet speech uses the same acoustic
 probability rule as normal speech. Live microphone capture is unchanged.
 
+The fleet vocabulary prompt reaches only the first 30-second decode window
+(conditioning on previous text is off) and can push that window's
+`no_speech_prob` above 0.6 over real speech. A first-window segment (`seek` 0)
+flagged under the prompt is therefore judged by the same window's prompt-free
+score: the route transcribes the first 30 seconds once more without the prompt
+(`clip_timestamps="0,30"`) and keeps the prompted text when that score is at most
+0.6. The rescore runs at most once per request and only for a flagged first
+window; later windows, segments without `seek` and adapters that cannot clip keep
+the plain 0.6 rule. When segments are dropped the server logs one line with the
+audio duration, dropped count and seconds, and the prompt-free score; never text.
+
 Focused regression coverage: `PYTHONPATH=mic-server python -m pytest
 mic-server/test/test_transcribe_route.py`. Fixtures exercise encoded silence,
 a very quiet signal, short utterances, the acoustic threshold and mixed segments.
