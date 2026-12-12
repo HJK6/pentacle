@@ -1,4 +1,4 @@
-"""The first durable accepted-report notice and fallback carry optional cached context."""
+"""The first durable accepted-report notice carries optional cached context."""
 import asyncio
 
 from ledger import Ledger
@@ -25,8 +25,10 @@ def payload(identity="context-first", status="done", **extra):
 
 
 async def report_notices(store):
+    # The parent ready notice is the resolved row carrier; any legacy report-kind row still counts.
     return await store.submit(lambda conn: [dict(r) for r in conn.execute(
-        "SELECT * FROM v2_outbound_notices WHERE kind='report'")])
+        """SELECT * FROM v2_outbound_notices WHERE kind='report' OR (kind='thread_delivery'
+           AND json_extract(metadata,'$.thread_subject[0]')='report')""")])
 
 
 def test_first_durable_notice_has_context_before_ledger_fallback():
@@ -45,28 +47,6 @@ def test_first_durable_notice_has_context_before_ledger_fallback():
             context = parsed["disposition_context"]
             assert context["report_id"] == saved["report_id"]
             assert context["items"][0]["status"] == "in_progress"
-        finally:
-            store.stop()
-    asyncio.run(run())
-
-
-def test_ledger_fallback_context_and_report_dedupe():
-    async def run():
-        store = Store(); store.start()
-        try:
-            sessions = await setup(store)
-            snapshot = await Ledger(store, sessions=sessions)._report_routing_snapshot("host-a:reporter")
-            saved = await store.put_report(payload("context-fallback"), routing_snapshot=snapshot, announce=False)
-            assert await report_notices(store) == []
-            ledger = Ledger(store, sessions=sessions)
-            await ledger._announce_child_report_ready(saved)
-            rows = await report_notices(store)
-            assert len(rows) == 1
-            parsed = match_message_envelope(rows[0]["body"])
-            assert parsed and parsed["report_id"] == saved["report_id"]
-            assert "disposition_context" in parsed, "fallback must include context in its insertion transaction"
-            await ledger._announce_child_report_ready(saved)
-            assert len(await report_notices(store)) == 1
         finally:
             store.stop()
     asyncio.run(run())
@@ -129,8 +109,7 @@ def test_terminal_roles_multispec_and_other_current_owners(status, role, verdict
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_optional_enrichment_failure_preserves_report_notice_ingest_and_replay(monkeypatch, fallback):
+def test_optional_enrichment_failure_preserves_report_notice_ingest_and_replay(monkeypatch):
     import work_unattended
     import threading
     event_thread = threading.get_ident()
@@ -147,10 +126,8 @@ def test_optional_enrichment_failure_preserves_report_notice_ingest_and_replay(m
             sessions = await setup(store)
             ledger = Ledger(store, sessions=sessions)
             snapshot = await ledger._report_routing_snapshot("host-a:reporter")
-            saved = await store.put_report(payload(), routing_snapshot=snapshot, announce=not fallback)
+            saved = await store.put_report(payload(), routing_snapshot=snapshot)
             assert (await store.get_report(saved["report_id"]))["status"] == "done"
-            if fallback:
-                await ledger._announce_child_report_ready(saved)
             rows = await report_notices(store)
             assert len(rows) == 1 and match_message_envelope(rows[0]["body"])["report_id"] == saved["report_id"]
             assert "disposition_context=" not in rows[0]["body"]
@@ -250,8 +227,7 @@ def test_report_binding_union_missing_ids_and_stale_generation():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_optional_serialization_failure_preserves_ordinary_notice(monkeypatch, fallback):
+def test_optional_serialization_failure_preserves_ordinary_notice(monkeypatch):
     import work_unattended
     def malformed(conn, report):
         return {"report_id": report["report_id"], "review": "Review current item.",
@@ -263,9 +239,7 @@ def test_optional_serialization_failure_preserves_ordinary_notice(monkeypatch, f
             sessions = await setup(store)
             ledger = Ledger(store, sessions=sessions)
             snapshot = await ledger._report_routing_snapshot("host-a:reporter")
-            saved = await store.put_report(payload(), routing_snapshot=snapshot, announce=not fallback)
-            if fallback:
-                await ledger._announce_child_report_ready(saved)
+            saved = await store.put_report(payload(), routing_snapshot=snapshot)
             row = (await report_notices(store))[0]
             assert match_message_envelope(row["body"])["report_id"] == saved["report_id"]
             assert "disposition_context=" not in row["body"]
@@ -275,8 +249,7 @@ def test_optional_serialization_failure_preserves_ordinary_notice(monkeypatch, f
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_context_uses_only_cache_and_never_nested_submit(monkeypatch, fallback):
+def test_context_uses_only_cache_and_never_nested_submit(monkeypatch):
     import threading
     from _shared.specs_service import SpecsSubsystem
     def forbidden(*args, **kwargs):
@@ -295,9 +268,7 @@ def test_context_uses_only_cache_and_never_nested_submit(monkeypatch, fallback):
                 assert threading.get_ident() == event_thread, "nested Store submission from writer"
                 return submit(callback)
             monkeypatch.setattr(store, "submit", checked)
-            saved = await store.put_report(payload(), routing_snapshot=snapshot, announce=not fallback)
-            if fallback:
-                await ledger._announce_child_report_ready(saved)
+            saved = await store.put_report(payload(), routing_snapshot=snapshot)
             context = match_message_envelope((await report_notices(store))[0]["body"])["disposition_context"]
             assert context["items"][0]["status"] == "in_progress"
         finally:

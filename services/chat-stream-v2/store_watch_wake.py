@@ -267,19 +267,14 @@ def report_watch_conn(conn, report):
 
     nid = child_report_ready_tell_id(report["report_id"])
     chosen = route_report(conn, report, nid)
-    kind = "report"
-    metadata = {"report_id": report["report_id"], "ledger_row_id": report["ledger_row_id"],
-                "msg_id": report["msg_id"]}
-    if chosen is not None:
-        if chosen["decision"] is None:
-            return False
-        owner, generation = chosen["decision"]["seat"]
-        kind = "thread_delivery"
-        metadata.update(root_generation=generation, thread_subject=["report", child, report["report_id"]])
-    if not owner:
+    if chosen["decision"] is None:
         return False
+    owner, generation = chosen["decision"]["seat"]
+    metadata = {"report_id": report["report_id"], "ledger_row_id": report["ledger_row_id"],
+                "msg_id": report["msg_id"], "root_generation": generation,
+                "thread_subject": ["report", child, report["report_id"]]}
     body = report_notice_body_conn(conn, report)
-    result = coalesce_notice_conn(conn, dict(notice_id=nid, tell_id=nid, kind=kind,
+    result = coalesce_notice_conn(conn, dict(notice_id=nid, tell_id=nid, kind="thread_delivery",
         dedupe_key=f"report:{report['report_id']}", recipient_stream_id=owner, source_stream_id=child,
         body=body, metadata=metadata), report, enrich_report=False)
     return result.get("created", False)

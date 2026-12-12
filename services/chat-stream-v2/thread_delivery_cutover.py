@@ -16,6 +16,27 @@ def enabled(conn, switch):
     return tags.setting(conn, tags.FILING) == "on" and tags.setting(conn, switch) == "on"
 
 
+def has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def default_rows(conn):
+    if has_table(conn, subscriptions.TABLE):
+        return subscriptions.rows(conn, defaults=True)
+    # A store without an initialized thread ledger has no rows; use the rows its seed writes.
+    return [{"id": subscriptions._row_id(role, "any", "", kind, detail, True), "role": role, "selector": "any",
+             "selector_value": "", "kind": kind, "detail": detail, "timing": timing, "after_position": 0,
+             "is_default": 1} for role, kind, detail, timing in resolver.defaults()]
+
+
+def _admit(conn, surface, subject, decision, **facts):
+    """Save a retired-comparator admission; absent ledger tables skip only the saved row."""
+    data = {"decision": asdict(decision) if decision else None, "legacy": None, "comparison": RETIRED, **facts}
+    if has_table(conn, "v2_thread_filing_state"):
+        record(conn, surface, subject, decision, None, comparison=RETIRED, **facts)
+    return data
+
+
 def _key(surface, subject):
     kind, stream, identifier = subject
     return f"delivery_cutover:{surface}:{kind}", stream, identifier
@@ -84,9 +105,6 @@ def subscription(conn, composite, entry, rows, *, lane_id, position, event_id=No
 
 def report(conn, row, notice_id):
     """Decide a newly accepted terminal report before the watch carrier is queued."""
-    if not enabled(conn, tags.PARENT_REPORT_DELIVERY):
-        return None
-
     from store_work_index import effective_membership_ids_conn
     from store_work_lanes import _session_conn
     from thread_source_events import _report_placement, report_entry
@@ -97,13 +115,12 @@ def report(conn, row, notice_id):
     parent = (parent_stream, session["session_generation"]) if session and session["session_generation"] else None
     place = _report_placement(conn, row, effective_membership_ids_conn(conn))
     event = resolver.Event(entry.subject, entry.kind, entry.detail, place, entry.author, 0)
-    rules = subscriptions.rows(conn, defaults=True)
+    rules = default_rows(conn)
     decisions = resolver.resolve(event, (rule for rule in rules if rule["role"] == "parent"),
                                  desk=None, owner=None, led=False, parent=parent)
     parent_decision = next(iter(decisions), None)
-    legacy = ((parent_stream, parent[1] if parent else None), "immediate") if parent_stream else None
     reason = {"reason": "report_parent_binding_unavailable"} if parent_stream and not parent else {}
-    result = record(conn, "parent", entry.subject, parent_decision, legacy, delivery_id=notice_id, **reason)
+    result = _admit(conn, "parent", entry.subject, parent_decision, delivery_id=notice_id, **reason)
 
     if entry.kind == "failure" and (lane := place.get("lane")):
         from store_lifecycle_authority import configured, front_desk_principal
@@ -119,7 +136,7 @@ def report(conn, row, notice_id):
         extra = next(iter(resolver.resolve(event, floor, desk=desk, owner=owner, led=led, parent=None)), None)
         if extra and extra.seat != parent:
             identity = delivery_id(entry.subject, extra.role)
-            record(conn, "report_floor", entry.subject, extra, None, delivery_id=identity)
+            _admit(conn, "report_floor", entry.subject, extra, delivery_id=identity)
             subscriptions.notify(conn, identity, entry.subject, extra.seat,
                                  f"Failure report from {entry.author}\nReport {row['report_id']}\n{entry.text}",
                                  kind="thread_delivery", event=(entry.kind, entry.detail))
@@ -127,8 +144,8 @@ def report(conn, row, notice_id):
 
 
 def report_for_announcement(conn, row):
-    # Nothing was admitted on an old release or before the first switch-on.
-    if not conn.execute("SELECT 1 FROM kv WHERE k=?", (tags.PARENT_REPORT_DELIVERY,)).fetchone():
+    # A store without the ledger tables saves no admission.
+    if not has_table(conn, "v2_thread_filing_state"):
         return None
     return recorded(conn, "parent", ("report", row["from_stream_id"], row["report_id"]))
 

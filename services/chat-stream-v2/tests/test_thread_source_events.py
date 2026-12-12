@@ -258,7 +258,10 @@ def test_outbox_wrappers_reuse_their_canonical_sources(tmp_path):
             rows = conn.execute("SELECT * FROM v2_outbound_notices").fetchall()
             return {row["kind"]: outbound_subjects(conn, row) for row in rows}
 
-        assert await h.store.submit(subjects) == {kind: expected for kind, (_, expected) in cases.items()}
+        # The filed report's own parent notice is the resolved row carrier beside the wrappers.
+        expected = {kind: expected for kind, (_, expected) in cases.items()}
+        expected["thread_delivery"] = (("report", SENDER, "wrapped"),)
+        assert await h.store.submit(subjects) == expected
         entries = (await ledger.request("timeline", {"lane": LANE}, OPERATOR))["entries"]
         assert {(entry["entry_kind"], entry["detail"]) for entry in entries if entry["entry_kind"] != "delivery"} == {
             ("failure", "report"), ("ruling", "spawn:approve"),

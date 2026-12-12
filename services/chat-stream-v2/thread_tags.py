@@ -30,12 +30,12 @@ HEARTBEAT_MODE = "heartbeat.mode"
 HEARTBEAT_IDLE = "heartbeat.idle_minutes"
 DEFAULTS = {
     REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
-    SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "off", SUBSCRIBER_TIMING: "off",
+    SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "off",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
 }
-# Managed desk copies and item reminders always use the rows. The key stays readable;
-# a stored off is not in effect and cannot be set again.
-RETIRED = frozenset({SUBSCRIPTION_DELIVERY})
+# Managed desk copies, item reminders and parent reports always use the rows. The keys stay
+# readable; a stored off is not in effect and cannot be set again.
+RETIRED = frozenset({SUBSCRIPTION_DELIVERY, PARENT_REPORT_DELIVERY})
 TAG_ARGUMENT = " --tag <goal:id, lane:id or none>"
 TAG_REQUIRED_CODE = "assistant_publish_tags_required"
 TAG_REQUIRED_ERROR = f"{TAG_REQUIRED_CODE}: use --tag goal:<id>, --tag lane:<id> or --tag none"
