@@ -323,10 +323,14 @@ async def _unfreeze_locked(runtime,message,host):
             "reason":held["reason"] if held and held!=value["hold"] else None}
 
 
-async def legacy(runtime,host,*,clear=False,reason="",ttl=900):
+async def legacy(runtime,host,*,clear=False,reason="",ttl=900,expected_hold_digest=None):
     def commit(a):
         with transaction(a.conn):
             current=slot(a,host)
+            if expected_hold_digest is not None:
+                if not clear or current:raise AccountError("provider_cli_maintenance_compare_required")
+                if not isinstance(expected_hold_digest,str) or hold_digest(hold(a,host))!=expected_hold_digest:
+                    raise AccountError("provider_cli_maintenance_hold_stale")
             if current:
                 if clear or current["hold"]["held_until"]>runtime.clock():
                     raise AccountError("provider_cli_maintenance_compare_required")
