@@ -135,6 +135,12 @@ _PRODUCER = ("producer_stream_id", "producer_session_generation")
 HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder"})
 # Delivery forwards these fences only when present (legacy rows lack them).
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
+# Fences only the kind's registered guard checks; delivery forwards no wire field for them.
+GUARD_FENCES = {NOTICE_KIND_TREE_IDLE: "root_generation", NOTICE_KIND_LANE_DIGEST: "root_generation",
+                "account_pool_cap_warning": "recipient_generation",
+                "account_pool_meter_problem": "recipient_generation",
+                "account_pool_meter_recovered": "recipient_generation",
+                NOTICE_KIND_EXTERNAL_WORK_DUE: "recipient_generation"}
 
 
 class NoticeIdentity(NamedTuple):
@@ -142,7 +148,7 @@ class NoticeIdentity(NamedTuple):
 
     follow: tuple[tuple[str, str], ...]  # pairs that follow the recipient
     fixed: tuple[tuple[str, str], ...]  # pairs naming another subject
-    fence: str | None  # the generation delivery checks against the recipient
+    fence: str | None  # the generation delivery or its guard checks against the recipient
     required: bool  # whether a row without the fence can still be delivered
 
 
@@ -153,7 +159,8 @@ def notice_identity(kind: str) -> NoticeIdentity:
         # stream/generation name the capped seat; only the blocker's recipient follows.
         return NoticeIdentity((_PRODUCER,), (("stream", "generation"),),
                               "recipient_generation" if kind == "account_cap_blocker" else None, True)
-    return NoticeIdentity((_PRODUCER,), (), recipient_generation_key(kind), kind not in _OPTIONAL_FENCES)
+    return NoticeIdentity((_PRODUCER,), (), recipient_generation_key(kind) or GUARD_FENCES.get(kind),
+                          kind not in _OPTIONAL_FENCES)
 
 
 @dataclass(frozen=True)

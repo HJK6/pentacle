@@ -353,38 +353,6 @@ def test_snooze_for_untransferred_question_stays():
     asyncio.run(run())
 
 
-def test_notice_identity_matches_the_drain_fence():
-    """Each kind's fence key is the generation the drain hands to the delivery fence."""
-    from outbound_notices import notice_identity
-
-    class Capture:
-        def __init__(self):
-            self.message = None
-
-        async def deliver_outbound_notice(self, msg, *, check_existing=False):
-            self.message = msg
-            return {'delivery_status': 'delivered'}
-
-    kinds = ['owed_due', 'heartbeat_silence', 'spawn_delivery_failed', 'thread_delivery',
-             'notification_answer', 'notification_snoozed', 'gate_queue', 'screen_lease_contended']
-    keys = ('generation', 'recipient_generation', 'parent_generation', 'root_generation',
-            'producer_session_generation', 'authority_generation')
-
-    async def run():
-        async with environment() as (store, sessions, ctl, server, tmux, opened):
-            for kind in kinds:
-                capture = Capture()
-                queue = OutboundNoticeQueue(store, capture, config=OutboundNoticeConfig(), owner='pin')
-                metadata = {key: 'g-' + key for key in keys}
-                await store.enqueue_outbound_notice(notice_id='pin-' + kind, kind=kind, dedupe_key='pin-' + kind,
-                                                    recipient_stream_id=SOURCE, tell_id='pin-' + kind,
-                                                    body='pin', metadata=metadata)
-                await queue.deliver_now('pin-' + kind)
-                fenced = (capture.message or {}).get('_notification_answer_generation')
-                assert fenced == 'g-' + notice_identity(kind)[2], kind
-    asyncio.run(run())
-
-
 # -- guard-only fences and fired watch notices (Astra be9a1272, repair plan steps 2-4) ---------
 
 def test_guard_fenced_tree_idle_and_lane_digest_stay_when_stale():
@@ -411,6 +379,9 @@ def test_notice_identity_covers_guard_only_fences():
     from outbound_notices import notice_identity
     for kind in ('tree_idle', 'lane_digest'):
         assert notice_identity(kind)[2] == 'root_generation', kind
+    for kind in ('account_pool_cap_warning', 'account_pool_meter_problem', 'account_pool_meter_recovered',
+                 'external_work_due'):
+        assert notice_identity(kind)[2] == 'recipient_generation', kind
 
 
 def test_claimed_fired_watch_notice_stays_through_full_handoff():
@@ -845,7 +816,7 @@ def test_ordinary_ruling_result_and_composite_request_keep_scalar_rule():
     asyncio.run(run())
 
 
-def test_every_drain_fence_has_its_identity_key():
+def test_notice_identity_matches_the_drain_fence():
     """Distinct sentinels per key and both transport fields: the drain and notice_identity agree."""
     from account_notices import NOTICE_KINDS
     from outbound_notices import notice_identity
@@ -869,7 +840,9 @@ def test_every_drain_fence_has_its_identity_key():
                 'thread_delivery']),
               ('recipient_generation', '_notification_answer_generation', [*sorted(NOTICE_KINDS), 'heartbeat_silence']),
               ('parent_generation', '_notification_answer_generation', ['spawn_delivery_failed']),
-              ('generation', '_notification_answer_generation', ['owed_due'])]
+              ('generation', '_notification_answer_generation', ['owed_due']),
+              ('producer_session_generation', '_notification_answer_generation',
+               ['notification_answer', 'notification_snoozed'])]
 
     async def run():
         async with environment() as (store, sessions, ctl, server, tmux, opened):
