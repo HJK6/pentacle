@@ -133,7 +133,7 @@ class Harness:
     async def call(self, action, args=None, auth=OP):
         return await self.queue.request(
             action, args or {}, auth, identity=self.holds._identity,
-            front_desk=lambda conn: "fixture:desk", outbound=self.outbound,
+            front_desk=lambda conn: {"stream_id": "fixture:desk", "generation": "desk-generation"}, outbound=self.outbound,
         )
 
     async def ask(self, pid, **fields):

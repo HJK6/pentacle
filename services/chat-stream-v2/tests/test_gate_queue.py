@@ -12,6 +12,7 @@ import pytest
 from coordination_holds import Holds
 from gate_queue import GateQueue, Process
 from outbound_notices import OutboundNoticeQueue
+from sessions import VerbError
 from store import Store
 
 
@@ -80,7 +81,7 @@ class Harness:
     async def call(self, action, args=None, auth=OP):
         return await self.queue.request(
             action, args or {}, auth, identity=self.holds._identity,
-            front_desk=lambda conn: self.bound, outbound=self.outbound,
+            front_desk=lambda conn: {"stream_id": self.bound, "generation": "desk-generation"}, outbound=self.outbound,
         )
 
     async def ask(self, pid, *, auth=None, **fields):
@@ -530,4 +531,61 @@ def test_silence_after_restart_and_stall(tmp_path, descendant):
             assert verdict["reason"] == "runner_busy"
             assert (await h.call("status"))["lease"]["silent"]
         assert await h.notices() == []
+    run(tmp_path, scenario)
+
+
+async def desk_rebind(store, notice, *, old="fixture:old-desk", new="fixture:new-desk"):
+    """Enqueue `notice` to the bound desk `old`, rebind the desk to `new`, then claim it."""
+    seats = {}
+    for stream in (old, new):
+        host, name = stream.split(":", 1)
+        seats[stream] = (await store.open_session(host, name, provider="claude", pane_status="pane_alive"))["session_generation"]
+    store.lifecycle_front_desk = {"name": "assistant", "env_binding": {"stream_id": old, "generation": seats[old]}}
+    await store.enqueue_outbound_notice(recipient_stream_id=old, tell_id=notice["notice_id"],
+                                        metadata={"authority_generation": seats[old]}, **notice)
+    await store.recover_assistant_binding(name="assistant", target_stream_id=new, target_generation=seats[new])
+    claimed = await store.claim_outbound_notice(notice["notice_id"], owner="drain", lease_s=60, force=True)
+    return claimed, seats
+
+
+def test_gate_notice_retargets_on_desk_rebind_and_fences_stale_generation(tmp_path):
+    async def scenario(h):
+        a = await h.ask(101)
+        h.process(106, RESERVED[0][0])
+        h.sample(20)
+        await h.poll(a)
+        h.advance(300, sample=False)
+        h.sample(20)
+        await h.poll(a)
+        produced = (await h.notices())[0]
+        assert produced["kind"] == "gate_queue"
+        assert json.loads(produced["metadata"])["authority_generation"] == "desk-generation"
+
+        notice = {"notice_id": "gate:rebind", "kind": "gate_queue", "dedupe_key": "gate:rebind", "body": "Gate rebind"}
+        claimed, seats = await desk_rebind(h.store, notice)
+        meta = json.loads(claimed["metadata"])
+        assert claimed["recipient_stream_id"] == "fixture:new-desk"
+        assert meta["authority_generation"] == seats["fixture:new-desk"]
+        assert meta["front_desk_retargeted_from"] == ["fixture:old-desk"]
+
+        # Without a desk to retarget to, a stale desk generation is fenced, never pasted.
+        h.store.lifecycle_front_desk = None
+        pasted = []
+
+        class Fence:
+            async def deliver_outbound_notice(self, msg, *, check_existing=False):
+                generation = msg.get("_notification_answer_generation")
+                host, name = msg["stream_id"].split(":", 1)
+                current = await h.store.fetch_session(host, name)
+                if generation and current.get("session_generation") != generation:
+                    raise VerbError("unknown_session", "asking generation is gone")
+                pasted.append(msg["tell_id"])
+                return {"delivery_status": "delivered"}
+
+        await h.store.enqueue_outbound_notice(notice_id="gate:stale", kind="gate_queue", dedupe_key="gate:stale",
+                                              recipient_stream_id="fixture:new-desk", tell_id="gate:stale",
+                                              body="Gate stale", metadata={"authority_generation": "retired-generation"})
+        await OutboundNoticeQueue(h.store, Fence()).deliver_now("gate:stale")
+        stale = (await h.sql("SELECT * FROM v2_outbound_notices WHERE notice_id='gate:stale'"))[0]
+        assert pasted == [] and stale["terminal_at"] and stale["delivered_at"] is None
     run(tmp_path, scenario)

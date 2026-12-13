@@ -1,6 +1,13 @@
 """Advisory coordination holds. Expiration is evaluated on reads, not swept."""
 from datetime import datetime, timezone
+import logging
 import uuid
+
+log = logging.getLogger(__name__)
+
+# Gate leases share the table but are process-bound: never follow a seat.
+ADVISORY_SQL = ("resource NOT LIKE 'gate-runner:%' AND id NOT IN "
+                "(SELECT hold_id FROM gate_requests WHERE hold_id IS NOT NULL)")
 
 
 def initialize(conn):
@@ -10,8 +17,59 @@ def initialize(conn):
         released_at TEXT, release_cause TEXT)""")
     conn.execute('CREATE INDEX IF NOT EXISTS holds_resource_live ON holds(resource, released_at, expires_at)')
     conn.execute('CREATE INDEX IF NOT EXISTS holds_owner_live ON holds(owner_stream, released_at, expires_at)')
+    if 'owner_generation' not in {r[1] for r in conn.execute('PRAGMA table_info(holds)')}:
+        conn.execute('ALTER TABLE holds ADD COLUMN owner_generation TEXT')
     from gate_queue import initialize as initialize_gate_queue
     initialize_gate_queue(conn)
+
+
+def _owner_generation(conn, owner):
+    """The named owner's open-session generation; operator principals have none."""
+    if owner.startswith('operator:'):
+        return None
+    host, _, name = owner.partition(':')
+    row = conn.execute(
+        "SELECT g.generation FROM sessions s JOIN v2_session_generations g "
+        "ON g.host=s.host AND g.session_name=s.session_name "
+        "WHERE s.host=? AND s.session_name=? AND s.status='open'", (host, name)).fetchone()
+    if row is None or not row[0]:
+        raise ValueError(f'hold_owner_closed: {owner}')
+    return str(row[0])
+
+
+def _owned_advisory(conn, owner, generation, now):
+    sql = f'SELECT * FROM holds WHERE owner_stream=? AND released_at IS NULL AND {ADVISORY_SQL}'
+    params = [owner]
+    if generation is not None:
+        sql += ' AND (owner_generation IS NULL OR owner_generation=?)'
+        params.append(str(generation))
+    rows = conn.execute(sql + ' ORDER BY acquired_at,id', params).fetchall()
+    return [r for r in rows if not r['expires_at'] or instant(r['expires_at']) > now]
+
+
+def release_owner_holds_conn(conn, owner, generation=None):
+    """Release a closing seat's live advisory holds as `holder_closed`."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='holds'").fetchone() is None:
+        return []
+    now = datetime.now(timezone.utc)
+    ids = [r['id'] for r in _owned_advisory(conn, owner, generation, now)]
+    for ident in ids:
+        conn.execute("UPDATE holds SET released_at=?,release_cause='holder_closed' WHERE id=?", (stamp(now), ident))
+        log.info('hold released holder_closed id=%s owner=%s', ident, owner)
+    return ids
+
+
+def reassign_owner_holds_conn(conn, source, source_generation, target, target_generation):
+    """Move a retiring seat's live advisory holds to its successor."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='holds'").fetchone() is None:
+        return []
+    now = datetime.now(timezone.utc)
+    ids = [r['id'] for r in _owned_advisory(conn, source, source_generation, now)]
+    for ident in ids:
+        conn.execute('UPDATE holds SET owner_stream=?,owner_generation=? WHERE id=?',
+                     (target, str(target_generation) if target_generation else None, ident))
+        log.info('hold reassigned id=%s from=%s to=%s', ident, source, target)
+    return ids
 
 
 def instant(value):
@@ -91,9 +149,11 @@ class Holds:
                     for row in rows:
                         if live(row):
                             raise ValueError(f"hold_taken: {row['id']} owned by {row['owner_stream']}")
+                    owner_generation = _owner_generation(conn, owner)
                     ident = 'hold-' + uuid.uuid4().hex
-                    conn.execute('INSERT INTO holds VALUES (?,?,?,?,?,?,NULL,NULL)',
-                                 (ident, resource, owner, reason, stamp(now), stamp(end)))
+                    conn.execute('INSERT INTO holds (id,resource,owner_stream,reason,acquired_at,expires_at,'
+                                 'owner_generation) VALUES (?,?,?,?,?,?,?)',
+                                 (ident, resource, owner, reason, stamp(now), stamp(end), owner_generation))
                     result = {'hold': dict(conn.execute('SELECT * FROM holds WHERE id=?', (ident,)).fetchone())}
                 elif action == 'release':
                     if bool(args.get('hold_id')) == bool(args.get('resource')):

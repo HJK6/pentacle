@@ -150,3 +150,36 @@ def test_reply_settings_always_carry_a_supported_mode_and_integer_threshold(tmp_
         reply = await feature.ping(sample(feature.clock()), [], None)
         assert reply["mode"] == "on" and type(reply["idle_minutes"]) is int and reply["idle_minutes"] == 1440
     run(tmp_path, body)
+
+
+@pytest.mark.asyncio
+async def test_wait_ready_value_error_does_not_end_loop(monkeypatch):
+    import desk_heartbeat
+
+    calls = []
+
+    class Ledger:
+        async def wait_ready(self):
+            calls.append("wait")
+            if len(calls) == 1:
+                raise ValueError("thread_ledger_unavailable")
+            return True
+
+    heartbeat = desk_heartbeat.DeskHeartbeat(SimpleNamespace(store=None, thread_ledger=Ledger()))
+    ticked = asyncio.Event()
+
+    async def tick():
+        ticked.set()
+
+    async def no_wait(idle_s):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(heartbeat, "tick", tick)
+    monkeypatch.setattr(heartbeat.wake, "wait", no_wait)
+    loop = asyncio.create_task(heartbeat.run_forever())
+    try:
+        await asyncio.wait_for(ticked.wait(), 2)
+        assert calls == ["wait", "wait"] and not loop.done()
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)

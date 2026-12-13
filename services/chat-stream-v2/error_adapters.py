@@ -31,6 +31,7 @@ FAMILY_CODES: dict[str, frozenset[str]] = {
         "report_gap", "no_speech", "too_long", "unsupported", "permission_declined",
     }),
     "operator_notification.v1": frozenset({"warning", "critical"}),
+    "daemon_feature": frozenset({"thread_ledger_initialize_failed", "feature_task_died"}),
 }
 CONDITIONS = frozenset({"active", "recovered", "cancelled", "unknown"})
 _EPISODE = re.compile(r"[A-Za-z0-9._:-]{1,128}")

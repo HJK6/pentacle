@@ -61,9 +61,32 @@ agent-orch thread-ledger timeline --goal <epic-id>
 agent-orch thread-ledger timeline --goal <epic-id> --kind spec_change
 agent-orch thread-ledger timeline --lane <lane-id> --kind lane_update --limit 20
 agent-orch thread-ledger timeline --stream <stream-id> --before <timestamp>
+agent-orch thread-ledger timeline --lane <lane-id> --limit 20 --json
+agent-orch thread-ledger timeline --lane <lane-id> --limit 20 --after-key '<next_key>'
 agent-orch thread-ledger brief --lane <lane-id>
 agent-orch thread-ledger audit --since <timestamp>
 ```
+
+Entries come newest first, ordered by time and then by subject ID, kind and
+stream. Each timeline response carries `next_key`, the last entry's four
+ordering values, or null for an empty page; the text output ends with the
+matching `next: --after-key '<next_key>'` line. Pass it back unchanged as
+`--after-key` to read the next page with no gap or
+repeat, even when several entries share one timestamp and after a `rebuild`.
+`--before` stays strictly earlier by timestamp alone, so it skips entries tied
+with the last one seen.
+
+A request entry's pointer carries the request's delivery decisions as soon as
+the request is filed; it does not wait for `rebuild`.
+
+### Availability
+
+If the ledger fails to start, the daemon keeps serving chat without it: filing,
+the desk heartbeat and publish tagging stand down and ledger verbs answer
+`thread_ledger_unavailable`. Once error alerts are configured on that boot, the
+desk gets one `daemon_feature` alert with code
+`thread_ledger_initialize_failed`. The next boot whose ledger starts closes the
+same alert episode as recovered. A clean boot sends nothing.
 
 A lane timeline includes entries with a live lane tag and those with live
 goal tags for that lane. The brief shows member counts, open owed items,

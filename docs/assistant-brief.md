@@ -56,7 +56,17 @@ the front desk/operator needs `--force` for another owner's hold. Release accept
 a hold ID or resource. `agent-orch hold list [--resource RESOURCE]` is readable
 by authenticated callers and filters expired/released rows. Holds on
 `gate-runner:<host>` stop [gate grants](gate_queue.md). Expiry is evaluated on
-reads. Fresh stores create the existing holds table shape and its two indexes.
+reads. Fresh stores create the holds table with its two indexes; stores add the
+nullable `owner_generation` column on start.
+
+A seat-owned hold records the named owner's open-session generation, never the
+caller's; acquiring for a seat with no open session refuses `hold_owner_closed`.
+Operator-owned holds carry no generation. An advisory hold follows its seat:
+closing the seat releases its live advisory holds with `release_cause`
+`holder_closed`, and a handoff or host transfer reassigns them to the successor,
+which releases them without `--force`. Gate leases stay process-bound: a hold on
+`gate-runner:<host>` or one named by a gate request's `hold_id` is never
+released or moved with a seat.
 
 The bound front desk's context advisory says to finish the current step and run
 `agent-orch compact`; a fresh brief follows. Other seats retain their checkpoint

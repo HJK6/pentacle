@@ -176,9 +176,11 @@ async def _seed(store, tmp_path, *, notify=None):
         conn.execute("INSERT INTO v2_spawn_admission_hold(host, held_until, reason, set_at) VALUES(?,?,?,?)",
                      ("old", NOW - 600, "expired", NOW - 900))
         conn.execute(HOLDS_DDL)
-        conn.execute("INSERT INTO holds VALUES('h1','hostx:gate','hostx:v2-alive','merge gate',?,?,NULL,NULL)",
+        conn.execute("INSERT INTO holds (id, resource, owner_stream, reason, acquired_at, expires_at, released_at, "
+                     "release_cause) VALUES('h1','hostx:gate','hostx:v2-alive','merge gate',?,?,NULL,NULL)",
                      ("2026-11-03T00:00:00Z", "2099-01-01T00:00:00Z"))
-        conn.execute("INSERT INTO holds VALUES('h2','hostx:old','hostx:v2-alive','old',?,?,NULL,NULL)",
+        conn.execute("INSERT INTO holds (id, resource, owner_stream, reason, acquired_at, expires_at, released_at, "
+                     "release_cause) VALUES('h2','hostx:old','hostx:v2-alive','old',?,?,NULL,NULL)",
                      ("2026-11-01T00:00:00Z", "2026-11-01T01:00:00Z"))
         conn.execute("INSERT INTO v2_screen_leases(lease_id, host, holder_stream_id, holder_label, reason, "
                      "acquired_at, expires_at) VALUES('l1','hostx','hostx:v2-alive','lead','ui walk',?,?)",

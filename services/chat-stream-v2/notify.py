@@ -2167,6 +2167,14 @@ class Notify:
             await self._broadcast_notification_by_id(nid)
         return len(nids)
 
+    async def questions_owned_by(self, stream_id: str, generation: str) -> frozenset[str]:
+        """Notification ids of open questions whose asking pair is now exactly (stream_id, generation)."""
+        await self._await_ready()
+        questions = await self._db.call("list_agent_questions", producer_stream_id=stream_id, open_only=True)
+        return frozenset(str(q["notification_id"]) for q in questions
+                         if q.get("producer_stream_id") == stream_id
+                         and q.get("producer_session_generation") == generation)
+
     async def _expire_if_stale(self, question: dict | None) -> dict | None:
         """If an open question's asker is gone/replaced, expire the pair and
         return the refreshed terminal row; otherwise return it unchanged. Used on

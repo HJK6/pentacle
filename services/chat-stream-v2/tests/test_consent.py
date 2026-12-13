@@ -503,6 +503,8 @@ def test_real_handoff_finish_emits_informational_continuity_card(tmp_path, monke
         class Notify:
             async def transfer_questions_for_handoff(self, source, successor):
                 return 0
+            async def questions_owned_by(self, stream_id, generation):
+                return frozenset()
             async def notification(self, msg):
                 records.append(msg)
         ctl.consent_notify = Notify()

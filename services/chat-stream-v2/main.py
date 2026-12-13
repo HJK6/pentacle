@@ -46,6 +46,7 @@ from assets import DEFAULT_ASSETS_DB, DEFAULT_DASHBOARD_CATALOG_SPEC_ID, Assets
 from blobs import DEFAULT_BLOB_ROOT, BlobStore
 from comms import Comms
 from daemon_lifecycle import DaemonLifecycle
+from feature_task_watch import FeatureTaskWatch
 from hosts import Hosts, HostsConfig
 from machines import load_machines
 from ledger import (
@@ -1477,6 +1478,11 @@ async def run(args: argparse.Namespace) -> int:
         await server.lane_rulings.start()
     await lifted  # both are fast; ensure done before the background tasks below
     await server.configure_error_alerts(outbound, alerts)
+    # The ledger's start ran before the sink existed; announce its outcome now.
+    try:
+        await server.thread_ledger.announce_initialize(alerts, boot_id=lifecycle.instance_id)
+    except Exception:
+        log.exception("subsystem=thread_ledger action=init_announce_failed")
     # One restart notice per process: capture the open-seat snapshot now, then
     # probe/compose/deliver in a daemon-owned task so no startup worker waits.
     restart_task = None
@@ -1620,7 +1626,10 @@ async def run(args: argparse.Namespace) -> int:
     if not args.disable_usage_state_publisher:
         tasks.append(asyncio.create_task(limits_publisher.run_forever(), name="usage-state-publisher"))
 
+    task_watch = FeatureTaskWatch(alerts, boot_id=lifecycle.instance_id, ledger=server.thread_ledger)
+    task_watch.watch(tasks)
     await stop
+    task_watch.stop()
     log.info("shutdown requested")
     await shutdown(
         ShutdownBudget(configured_budget_s()),
