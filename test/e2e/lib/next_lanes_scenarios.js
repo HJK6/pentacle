@@ -576,6 +576,7 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
     && !orphanBeforeReads.link && !orphanBeforeReads.retry, orphanBeforeReads);
   const releasedGoals = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:1})`);
   check(ctx, 'the capped preview goals read is explicitly released', releasedGoals === true, { releasedGoals });
+  await H.openQuestion(ctx, previewQ.question_id);
   await wait(ctx, `!!document.querySelector('.questions-face .nq-page[data-question-id="${previewQ.question_id}"] .next-question-heading-link .next-question-goal-title')`, 'preview question placement');
 
   await wait(ctx, `window.__nextLanes.pending.some(item=>item.laneId===${sel(F.L11_ID)} && Number(item.options.membersLimit)===32)`, 'off-preview L11 member read held');
@@ -615,6 +616,7 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
 
   const releasedMembers = await ctx.session.eval(`window.__nextLanesReleaseMatching({laneId:${sel(F.L11_ID)},membersLimit:32})`);
   check(ctx, 'the held L11 member page is explicitly released', releasedMembers === true, { releasedMembers });
+  await H.openQuestion(ctx, offQ.question_id);
   await wait(ctx, `!!document.querySelector('.questions-face .nq-page[data-question-id="${offQ.question_id}"] .next-question-heading-link .next-question-goal-title')`, 'off-preview question placement held');
   await wait(ctx, `window.__nextLanes.calls.filter(call=>call.laneId===${sel(F.L11_ID)} && Number(call.options.membersLimit)===32).every(call=>call.status==='resolved')`, 'all L11 membership pages accepted');
   const placedOff = await listItem(ctx, offQ.question_id);
