@@ -1,6 +1,5 @@
 """The desk verbs for guidance batches and retro proposals, under the assistant.owed authorization."""
 import asyncio
-import inspect
 import subprocess
 from dataclasses import replace
 from types import SimpleNamespace
