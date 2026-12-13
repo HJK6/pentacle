@@ -4464,17 +4464,17 @@ class Server:
         return await self.spawnctl.spawn(msg, self.local_host)
 
     async def _authorize_spawn_parent(self, msg: dict[str, Any]) -> None:
-        """Ordinary child creation acts on the parent seat. `top_level`,
-        `handoff`, resume and in-process service launches (the scheduler)
-        keep their own lineage rules; the rest default a missing parent to the
-        verified caller and must be entitled to act for a supplied one."""
+        """A supplied parent, in any launch mode, must be one the caller may act
+        for. Only ordinary child creation defaults a missing parent to the
+        verified caller; `top_level`, `handoff`, resume and in-process service
+        launches (the scheduler) keep their own lineage rules."""
         auth = msg.get("_auth_context")
-        if (not isinstance(auth, dict) or msg.get("top_level") is True or msg.get("handoff")
-                or msg.get("resume_session_id") is not None or auth.get("service_authenticated")):
+        if not isinstance(auth, dict) or auth.get("service_authenticated"):
             return
         parent = str(msg.get("parent_stream_id") or "").strip()
         if not parent:
-            if auth.get("token_verified") and auth.get("stream_id"):
+            if (auth.get("token_verified") and auth.get("stream_id") and msg.get("top_level") is not True
+                    and not msg.get("handoff") and msg.get("resume_session_id") is None):
                 msg["parent_stream_id"] = str(auth["stream_id"])
             return
         host, name = self.sessions.split(parent)

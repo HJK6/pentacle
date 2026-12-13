@@ -646,7 +646,9 @@ class Ledger:
         or daemon service principal may file for a named seat; any other wire
         frame (a tokenless loopback claim included) is refused. In-process calls
         carry no context and are held only to their own caller claim."""
+        # The derived reporter (`from_stream_id`, else the `stream_id` alias) is a claim too.
         claims = {str(msg.get(k) or "").strip() for k in ("caller_stream_id", "from_stream_id")} - {""}
+        claims.add(from_stream_id)
         auth = msg.get("_auth_context")
         if not isinstance(auth, dict):
             claim = str(msg.get("caller_stream_id") or "").strip()

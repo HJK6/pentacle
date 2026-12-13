@@ -312,3 +312,37 @@ def test_scheduled_spawn_lineage_unchanged(tmp_path, monkeypatch):
             assert reply["type"] == "spawn.ok", reply
             assert captured[-1]["parent_stream_id"] == seats["child"][0]
     asyncio.run(run())
+
+
+# -- QA round 1 regressions --------------------------------------------------------
+
+def test_token_report_via_stream_id_alias_for_other_seat_refused(tmp_path, monkeypatch):
+    """`stream_id` is an alias for the reporting seat; it is held to the same rule."""
+    async def run():
+        async with scratch_daemon(tmp_path, monkeypatch) as (daemon, store, _, _):
+            seats = await _fleet(daemon, store)
+            frame = _report_frame(seats["child"][0], "forged-alias")
+            frame.pop("from_stream_id")
+            frame.update(stream_id=seats["child"][0], stream_token=seats["stranger"][1])
+            reply = await rpc(daemon, "report", **frame)
+            assert reply["type"] == "report.error"
+            assert reply["error_code"] == "report_unauthorized"
+            assert await store.get_report("forged-alias") is None
+            assert (await store.fetch_session(HOST, "child"))["status"] == "open"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["top_level", "handoff"])
+def test_foreign_parent_refused_whatever_the_launch_mode(tmp_path, monkeypatch, mode):
+    async def run():
+        async with scratch_daemon(tmp_path, monkeypatch) as (daemon, store, _, _):
+            seats = await _fleet(daemon, store)
+            captured = _capture_spawns(daemon)
+            extra = {"top_level": True} if mode == "top_level" else {
+                "handoff": True, "handoff_from_stream_id": seats["stranger"][0]}
+            reply = await rpc(daemon, "spawn", as_seat=seats["stranger"],
+                              **_spawn_frame(parent_stream_id=seats["parent"][0], **extra))
+            assert reply["type"] == "spawn.error"
+            assert reply["error_code"] == "seat_mutation_unauthorized"
+            assert captured == []
+    asyncio.run(run())
