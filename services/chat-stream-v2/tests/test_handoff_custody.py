@@ -707,6 +707,23 @@ def test_subscriber_digest_guard_follows_moved_root_and_defers_stale_twin():
     asyncio.run(run())
 
 
+def test_root_digest_guard_accepts_moved_root_and_ends_stale_twin():
+    async def run():
+        async with environment() as (store, sessions, ctl, server, tmux, opened):
+            gen, sgen = await seats(store, opened)
+            for ident, root in (('idle-current', gen), ('idle-stale', 'older-generation')):
+                await enqueue(store, ident, None, kind='tree_idle', root_generation=root)
+            result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
+            assert result['notices_moved'] == 1
+            from watch_wake import WatchWake
+            guard = WatchWake(store, sessions, root_binding=lambda: (SUCCESSOR, sgen)).delivery_guard
+            # The moved row passes the root fence; only live-pane observation remains.
+            moved = await guard(await notice(store, 'idle-current'))
+            assert moved is None or moved.reason == 'fleet_root_unverified'
+            assert (await guard(await notice(store, 'idle-stale'))).reason == 'fleet_root_rebound_or_disabled'
+    asyncio.run(run())
+
+
 def test_incomplete_snooze_producer_pair_stays():
     async def run():
         async with environment() as (store, sessions, ctl, server, tmux, opened):
