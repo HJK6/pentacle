@@ -37,6 +37,8 @@ COMMITTED_PENDING_PROOF = "committed_pending_proof"
 COMMITTED_PENDING_PROOF_STATUSES = frozenset(
     {COMMITTED_PENDING_PROOF, "proof_pending", "proof_unavailable"}
 )
+# A lane ruling request answered before delivery: a supersession, not a failure.
+RULING_NOT_PENDING = "ruling request no longer pending"
 
 _ANSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 

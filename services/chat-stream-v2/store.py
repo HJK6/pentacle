@@ -1010,6 +1010,11 @@ def _send_receipt_row(
         result["reason"] = str(row["reason"])
     if row["attempts"] is not None:
         result["attempts"] = int(row["attempts"])
+    if result["delivery"] == SEND_UNPROVED_DELIVERY:
+        result.update(confirmation_status=SEND_UNPROVED_DELIVERY, confirmation_pending=False,
+                      do_not_resubmit=True)
+        if _send_late_proof(row):
+            result["late_proof"] = True
     if include_attachments:
         result["attachments"] = [dict(item) for item in attachments if isinstance(item, dict)]
     # Only the existing USER event projection needs the already-safe display
@@ -1018,6 +1023,163 @@ def _send_receipt_row(
     if include_display_text:
         result["display_text"] = str(row["display_text"] or "")
     return result
+
+
+def _pending_tell_payload(payload):
+    """The tell envelope still awaits proof: committed (status ``pending``) or
+    prepared before its paste (``confirmation_pending`` with no status yet)."""
+    reply, delivery = payload.get("reply"), payload.get("delivery")
+    return (isinstance(reply, dict) and isinstance(delivery, dict)
+            and (reply.get("confirmation_status") == "pending"
+                 or ("confirmation_status" not in reply and reply.get("confirmation_pending") is True))
+            and reply.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
+            and delivery.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES)
+
+
+def _mark_tell_unproved(payload):
+    for part in (payload["reply"], payload["delivery"]):
+        part.update(confirmation_status="unproved_after_deadline", confirmation_pending=False)
+    payload["reply"]["settled_unproved_at"] = iso_now()
+
+
+def _tell_settlement(payload):
+    """The deadline settlement a stored tell envelope carries, or None."""
+    reply = payload.get("reply") if isinstance(payload, dict) else None
+    if not isinstance(reply, dict) or reply.get("confirmation_status") not in (
+            "unproved_after_deadline", "late_proof"):
+        return None
+    return {"settled_unproved_at": reply.get("settled_unproved_at"),
+            "late_proof": reply.get("confirmation_status") == "late_proof"}
+
+
+def _write_tell_envelope(conn, tell_id, payload, settled, *, verified=False):
+    """The one write of an existing tell row's envelope.
+
+    ``settled`` is the stored row's settlement, read before this write built
+    ``payload``. A settled row stays settled: its time, ``do_not_resubmit`` and
+    ``confirmation_pending=false`` are kept; ``verified`` proof is recorded as
+    ``late_proof`` (also on an outbox notice settled unproved); any other
+    write keeps ``unproved_after_deadline``. Nothing is resent."""
+    if settled is not None:
+        late = settled["late_proof"] or verified
+        for part in (payload.get("reply"), payload.get("delivery")):
+            if isinstance(part, dict):
+                part.update(confirmation_status="late_proof" if late else "unproved_after_deadline",
+                            confirmation_pending=False, do_not_resubmit=True)
+                if late:
+                    part["late_proof"] = True
+        if settled["settled_unproved_at"] and isinstance(payload.get("reply"), dict):
+            payload["reply"]["settled_unproved_at"] = settled["settled_unproved_at"]
+    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                 (json.dumps(payload, separators=(",", ":")), tell_id))
+    if verified:
+        # A notice already settled unproved keeps its terminal state; the late
+        # proof is recorded on it.
+        delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else {}
+        conn.execute(
+            "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.late_proof',json(?)) "
+            "WHERE tell_id=? AND terminal_reason LIKE 'unproved_after_deadline%' AND delivered_at IS NULL",
+            (json.dumps({"at": delivery.get("delivery_ack_at") or iso_now(),
+                         "proof_event_id": delivery.get("proof_event_id")}), tell_id),
+        )
+
+
+def _expired_standalone_tell(conn, tell_id, created_at, payload, cutoff):
+    """A committed tell still pending proof, created before ``cutoff``, that no
+    outbox notice owns (those settle with their notice)."""
+    return (float(created_at) < float(cutoff) and _pending_tell_payload(payload)
+            and conn.execute("SELECT 1 FROM v2_outbound_notices WHERE tell_id=?", (tell_id,)).fetchone() is None)
+
+
+def settle_linked_tell_conn(conn, tell_id):
+    """Settle the pending tell row an outbox notice owns, in the notice's
+    unproved terminal transaction; any other state is left alone."""
+    row = conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,)).fetchone()
+    try:
+        payload = json.loads(row["reply"]) if row is not None else None
+    except (TypeError, ValueError):
+        return
+    if isinstance(payload, dict) and _pending_tell_payload(payload):
+        _mark_tell_unproved(payload)
+        _write_tell_envelope(conn, tell_id, payload, None)
+
+
+def expired_tell_candidates(conn, cutoff, limit, after_rowid=0):
+    """Read-only: (rowid, tell_id, digest) of standalone pending tells past
+    ``cutoff`` after ``after_rowid``, oldest first. Mirrors the writer's
+    predicate; the caller's cursor keeps a refused row from starving later ones."""
+    marks = ",".join("?" for _ in COMMITTED_PENDING_PROOF_STATUSES)
+    statuses = sorted(COMMITTED_PENDING_PROOF_STATUSES)
+    return [(int(row[0]), str(row[1]), str(row[2])) for row in conn.execute(
+        "SELECT rowid, tell_id, json_extract(reply,'$.payload_digest') FROM v2_tell_deliveries "
+        "WHERE rowid>? AND created_at<? AND json_valid(reply) "
+        "AND json_type(reply,'$.payload_digest')='text' "
+        "AND (json_extract(reply,'$.reply.confirmation_status')='pending' "
+        "OR (json_type(reply,'$.reply.confirmation_status') IS NULL "
+        "AND json_type(reply,'$.reply.confirmation_pending')='true')) "
+        f"AND json_extract(reply,'$.reply.delivery_status') IN ({marks}) "
+        f"AND json_extract(reply,'$.delivery.delivery_status') IN ({marks}) "
+        "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id) "
+        "ORDER BY rowid LIMIT ?",
+        (int(after_rowid), float(cutoff), *statuses, *statuses, max(1, int(limit))))]
+
+
+SEND_UNPROVED_DELIVERY = "unproved_after_deadline"
+
+
+def _send_late_proof(row):
+    return row["delivery"] == SEND_UNPROVED_DELIVERY and (row["reason"] or "").startswith("late_proof:")
+
+
+def expired_send_candidates(conn, cutoff, limit, after_rowid=0):
+    """Read-only: (rowid, target, request) whose newest hot row is a pending
+    send older than ``cutoff`` (ISO), after ``after_rowid``. The writer
+    rechecks the effective attempt; the caller's cursor moves past refusals."""
+    from receipt_proof import PENDING_DELIVERIES
+    marks = ",".join("?" for _ in PENDING_DELIVERIES)
+    return [(int(row[0]), str(row[1]), str(row[2])) for row in conn.execute(
+        "SELECT r.rowid, r.to_stream_id, r.request_id FROM v2_send_receipts r "
+        f"WHERE r.rowid>? AND r.state='accepted' AND r.delivery IN ({marks}) AND r.delivery!='accepted' AND r.created_at<? "
+        "AND COALESCE(r.reason,'') NOT LIKE 'coalesced_replay:%' AND COALESCE(r.reason,'')!='front_desk_held' "
+        "AND r.rowid=(SELECT MAX(x.rowid) FROM v2_send_receipts x "
+        "WHERE x.to_stream_id=r.to_stream_id AND x.request_id=r.request_id) "
+        "ORDER BY r.rowid LIMIT ?",
+        (int(after_rowid), *sorted(PENDING_DELIVERIES), str(cutoff), max(1, int(limit))))]
+
+
+def _settle_unproved_send_conn(conn, target, request, cutoff):
+    """Append one unproved_after_deadline row for the effective pending attempt.
+
+    Archive-aware: the effective row and its claim come from paired history.
+    Aliases, held rows and proved or superseded attempts are left alone.
+    """
+    import receipt_proof as proof
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
+        # Any committed-pending attempt settles, text or not; proof.pending()
+        # stays the narrower text-proof predicate.
+        if (current is None or _send_is_alias(current) or current["state"] != "accepted"
+                or current["delivery"] not in proof.PENDING_DELIVERIES or current["reason"] == "front_desk_held"
+                # An admission alone (no committed attempt yet) is not a delivery to settle.
+                or current["delivery"] == "accepted"):
+            return None
+        claim = _send_receipt_history(conn, target, request, receipt_id=current["receipt_id"],
+                                      receipt_stream=target)[0]
+        claimed_at = proof.epoch(claim["created_at"])
+        if claimed_at is None or claimed_at >= float(cutoff):
+            return None
+        return _insert_send_receipt_row(
+            conn, to_stream_id=target, request_id=request, receipt_id=current["receipt_id"],
+            state="accepted", optimistic_id=current["optimistic_id"], wire_digest=current["wire_digest"],
+            display_text=current["display_text"], content_kind=current["content_kind"],
+            attachments_json=current["attachments_json"], delivery=SEND_UNPROVED_DELIVERY,
+            submission_confirmed=False, reason=current["reason"], attempts=current["attempts"],
+            created_at=iso_now(), from_stream_id=current["from_stream_id"],
+            actor_stream_id=current["actor_stream_id"], actor_trusted=bool(current["actor_trusted"]),
+            meta_json=current["meta_json"], commit=False,
+        )
 
 
 def _unconfirmed_send_projection(result):
@@ -6454,8 +6616,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 envelope["advisor_rule_intent"] = intent
                 for part in (envelope["reply"], delivery):
                     part["ledger_row_id"] = prior["ledger_row_id"]
-                conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                             (json.dumps(envelope, separators=(",", ":")), tell_id))
+                _write_tell_envelope(conn, tell_id, envelope, _tell_settlement(prior))
 
         await self.submit(prepare)
 
@@ -6667,13 +6828,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 delivery["ledger_row_id"] = row_id
                 changed = True
             if changed:
-                conn.execute(
-                    "UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                    (json.dumps(payload, separators=(",", ":")), tell_id),
-                )
+                _write_tell_envelope(conn, tell_id, payload, _tell_settlement(payload))
             if isinstance(delivery, dict):
                 store_exchange.append(conn, delivery.get("exchange"))
-                conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?", (json.dumps(payload, separators=(",", ":")), tell_id))
+                _write_tell_envelope(conn, tell_id, payload, _tell_settlement(payload))
             # Unresolved ordinary tells keep their no-second-paste custody.
             # Notice-owned rows retain their existing settlement/retention rules.
             conn.execute(
@@ -6718,8 +6876,13 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         reconcile: bool = False,
         prepared_result: dict[str, Any] | None = None,
         transport_not_started: bool = False,
+        settle_unproved_before: float | None = None,
     ) -> dict[str, Any] | None:
         """Atomically promote one matching proof-pending tell.
+
+        With ``settle_unproved_before`` it instead settles a standalone tell
+        still pending from before that time as ``unproved_after_deadline``,
+        so settlement and promotion share one writer and the first to commit wins.
 
         This is the only later state transition for a tell row.  It is
         deliberately same-ID and same-digest constrained so an evidence-only
@@ -6752,6 +6915,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if not isinstance(reply, dict) or not isinstance(delivery, dict):
                     conn.rollback()
                     return None
+                settled = _tell_settlement(payload)
+                if settle_unproved_before is not None:
+                    if not _expired_standalone_tell(conn, tell_id, row["created_at"], payload,
+                                                    settle_unproved_before):
+                        conn.rollback()
+                        return None
+                    _mark_tell_unproved(payload)
+                    _write_tell_envelope(conn, tell_id, payload, None)
+                    conn.commit()
+                    return payload
                 if transport_not_started:
                     if (not delivery.get("front_desk_attachment")
                             or delivery.get("delivery_status") != "proof_unavailable"
@@ -6759,8 +6932,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         conn.rollback()
                         return None
                     delivery["front_desk_no_input"] = True
-                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    _write_tell_envelope(conn, tell_id, payload, settled)
                     conn.commit()
                     return payload
                 if delivery.get("front_desk_no_input"):
@@ -6800,8 +6972,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     completed["reply"]["ledger_row_id"] = int(row["ledger_row_id"])
                     completed["delivery"]["ledger_row_id"] = int(row["ledger_row_id"])
                     store_exchange.append(conn, completed["delivery"].get("exchange"))
-                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                                 (json.dumps(completed, separators=(",", ":")), tell_id))
+                    final = completed["delivery"]
+                    _write_tell_envelope(conn, tell_id, completed, settled, verified=(
+                        final.get("delivery_status") == "delivered" and final.get("submission_confirmed") is True))
                     conn.commit()
                     return _decode_tell_envelope(conn.execute(
                         "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
@@ -6830,8 +7003,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return None
                     reply.update(exact)
                     delivery.update(exact)
-                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    _write_tell_envelope(conn, tell_id, payload, settled, verified=True)
                     conn.commit()
                     return _decode_tell_envelope(conn.execute(
                         "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
@@ -6880,10 +7052,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if isinstance(resolved_proof, dict):
                     reply.update(resolved_proof)
                     delivery.update(resolved_proof)
-                conn.execute(
-                    "UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                    (json.dumps(payload, separators=(",", ":")), tell_id),
-                )
+                # Proof after deadline settlement is recorded as late_proof; nothing is resent.
+                _write_tell_envelope(conn, tell_id, payload, settled, verified=True)
                 conn.commit()
                 updated = conn.execute(
                     "SELECT rowid AS ledger_row_id, reply, created_at "
@@ -8706,15 +8876,24 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return await self.submit(_op)
 
     async def reconcile_send_receipt(
-        self, to_stream_id: str, request_id: str, *, original_generation: str, allow_bound_tell: bool = False,
+        self, to_stream_id: str, request_id: str, *, original_generation: str | None = None,
+        allow_bound_tell: bool = False, settle_unproved_before: float | None = None,
     ) -> dict[str, Any] | None:
-        """Append evidence-only landed proof; never perform another delivery."""
+        """Append evidence-only landed proof; never perform another delivery.
+
+        With ``settle_unproved_before`` it instead appends one
+        ``unproved_after_deadline`` row for a pending attempt claimed before
+        that time, in one writer transaction with the same effective-row check.
+        """
         import asyncio
         import receipt_proof as proof
         from pathlib import Path
         from retention import default_archive_path
 
         target, request = str(to_stream_id or "").strip(), str(request_id or "").strip()
+        if settle_unproved_before is not None:
+            return await self.submit(
+                lambda conn: _settle_unproved_send_conn(conn, target, request, settle_unproved_before))
         if not target or not request or self.path == ":memory:":
             return await self.get_send_receipt(target, request)
 
@@ -8723,7 +8902,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             rows = list(_eligible_send_receipt_rows(conn, history))
             if not rows or _send_is_alias(rows[-1]):
                 return []
-            return [row for row in rows if not _send_is_alias(row)]
+            rows = [row for row in rows if not _send_is_alias(row)]
+            # A deadline-settled attempt is proved against its original rows;
+            # its late proof is recorded once and the readback stays settled.
+            if any(_send_late_proof(row) for row in rows):
+                return []
+            return [row for row in rows if row["delivery"] != SEND_UNPROVED_DELIVERY]
+
+        def head(conn, latest):
+            effective = _effective_send_receipt_row(conn, target, request)
+            if effective is not None and effective["delivery"] == SEND_UNPROVED_DELIVERY:
+                return _project_send_receipt_row(conn, effective)
+            return _project_send_receipt_row(conn, latest)
 
         def lifecycle(conn):
             if ":" not in target:
@@ -8744,7 +8934,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if not rows:
                 return {"ready": False, "result": _read_send_receipt(conn, target, request)[1]}
             latest, current = rows[-1], lifecycle(conn)
-            result = _project_send_receipt_row(conn, latest)
+            result = head(conn, latest)
             if (current is None or current["generation"] != original_generation or
                     not proof.pending(latest) or len({r["receipt_id"] for r in rows}) != 1):
                 return {"ready": False, "result": result}
@@ -8809,7 +8999,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if not rows:
                 return _read_send_receipt(conn, target, request)[1]
             latest, current = rows[-1], lifecycle(conn)
-            result = _project_send_receipt_row(conn, latest)
+            result = head(conn, latest)
             if latest["state"] == "landed":
                 return result
             if (current is None or current["generation"] != original_generation or
@@ -8847,12 +9037,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 )
             if not valid:
                 return result
+            settled = result["delivery"] == SEND_UNPROVED_DELIVERY
             inserted = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
-                state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
+                state="accepted" if settled else "landed", optimistic_id=latest["optimistic_id"],
+                wire_digest=latest["wire_digest"],
                 display_text=latest["display_text"], content_kind=latest["content_kind"],
-                attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
-                reason="late_user_proof", attempts=latest["attempts"], created_at=iso_now(),
+                attachments_json=latest["attachments_json"],
+                delivery=SEND_UNPROVED_DELIVERY if settled else "landed", submission_confirmed=not settled,
+                reason="late_proof:late_user_proof" if settled else "late_user_proof",
+                attempts=latest["attempts"], created_at=iso_now(),
                 from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
                 actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
             row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
@@ -9499,7 +9693,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     continue
                 pending = (latest["state"] == "accepted" and latest["delivery"] in PENDING_DELIVERIES
                            and latest["reason"] != "front_desk_held")
-                if already_bound and not pending:
+                # A deadline-settled attempt takes native proof once, as late_proof.
+                late = latest["delivery"] == SEND_UNPROVED_DELIVERY
+                if late and _send_late_proof(latest):
+                    continue
+                if already_bound and not (pending or late):
                     continue
                 key = (target, row["request_id"], row["receipt_id"])
                 physical = _physical_send_rows(conn, target, (row["request_id"], row["receipt_id"]))
@@ -9529,10 +9727,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             continue
                 else:
                     continue
-                if proof is None:
+                if proof is None or (late and occurrence is None):
                     continue
                 settled = pending and occurrence is not None
-                if already_bound and not settled:
+                if already_bound and not (settled or late):
                     continue
                 attempts = latest["attempts"]
                 if already_bound and latest["delivery"] == "accepted":
@@ -9558,7 +9756,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],
                     attachments_json=row["attachments_json"], delivery="landed" if settled else row["delivery"],
                     submission_confirmed=settled or bool(row["submission_confirmed"]),
-                    reason="late_user_proof" if settled else row["reason"],
+                    reason=("late_proof:native_user_proof" if late else
+                            "late_user_proof" if settled else row["reason"]),
                     attempts=attempts, created_at=iso_now(), from_stream_id=row["from_stream_id"],
                     actor_stream_id=row["actor_stream_id"], actor_trusted=bool(row["actor_trusted"]),
                     meta_json=json.dumps(meta, separators=(",", ":")))
