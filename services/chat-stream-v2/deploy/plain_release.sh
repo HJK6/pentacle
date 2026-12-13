@@ -103,7 +103,7 @@ check_windows() {
        say "WARNING: restart windows unsupported: the serving daemon predates restart.windows; proceeding";;
     75) WINDOWS_OUTCOME=busy; say "WARNING: restart windows store busy after 3 retries; proceeding";;
     69) WINDOWS_OUTCOME=unreachable; say "WARNING: restart windows unreachable; proceeding";;
-    *) refuse "restart windows unreadable (rc=$rc); pass --override-windows REASON to proceed";;
+    *) refuse "restart windows unreadable (rc=$rc); nothing changed. Fix the read: --override-windows covers only live windows";;
   esac
 }
 # Preimage and no-pid put-back: check out the prior (or $1) and start it, whether or not the job is still loaded.

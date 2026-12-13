@@ -199,6 +199,9 @@ def _signal_group(pgid, signum):
         os.killpg(pgid, signum)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # macOS: a group whose leader is already a zombie answers EPERM; it has exited.
+        return False
     return True
 
 

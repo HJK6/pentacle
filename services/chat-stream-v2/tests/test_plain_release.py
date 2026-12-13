@@ -1128,6 +1128,7 @@ def test_preflight_unreadable_reply_refuses(rig):
     change(state, windows="auth")
     result = invoke(env, shas["target"])
     assert result.returncode == 2 and "restart windows unreadable (rc=66)" in result.stdout, result
+    assert "--override-windows covers only live windows" in result.stdout
     clean_prior(rt, state, shas["prior"])
 
 
@@ -1263,3 +1264,38 @@ def test_preflight_sets_no_spawn_freeze(rig, tmp_path):
         assert "spawn-freeze" not in text and "spawn_freeze" not in text and "v2_spawn_admission_hold" not in text
     comment = (DEPLOY.parent / "store.py").read_text()
     assert "Only `agent-orch spawn-freeze`" in comment and "the deployer clears it" not in comment
+
+
+OLD_CLI = """
+import argparse
+parser = argparse.ArgumentParser(prog="agent-orch")
+sub = parser.add_subparsers(dest="command", required=True)
+for name in ("tell", "report", "notify", "spawn-freeze"):
+    sub.add_parser(name)
+parser.parse_args()
+"""
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_old_cli_without_restart_windows_is_unsupported_not_unreadable(rig, tmp_path, override):
+    env, rt, state, shas = rig
+    old = tmp_path / "old-agent-orch"
+    executable(old, OLD_CLI)
+    env[PREFIX + "AGENT_ORCH"] = str(old)
+    records = tmp_path / "records"
+    records.mkdir()
+    env[PREFIX + "RECORD_DIR"] = str(records)
+    result = invoke(env, shas["target"], *(["--override-windows", "urgent fix"] if override else []))
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    assert "restart windows unsupported" in result.stdout and "predates restart-windows" in result.stderr
+    assert only_record(records)["restart_windows"]["outcome"] == "unsupported"
+
+
+def test_default_cli_is_the_tooling_checkouts_own(monkeypatch):
+    from deploy import restart_windows
+    monkeypatch.delenv(PREFIX + "AGENT_ORCH", raising=False)
+    command, env = restart_windows.agent_orch()
+    assert command[1:] == ["-m", "agent_orch.cli"]
+    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(DEPLOY.parents[1] / "agent-orch")
+    shown = subprocess.run([*command, "restart-windows", "--help"], env=env, capture_output=True, text=True, timeout=30)
+    assert shown.returncode == 0 and "--record-override" in shown.stdout, shown

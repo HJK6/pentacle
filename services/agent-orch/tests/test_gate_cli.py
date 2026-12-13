@@ -410,3 +410,11 @@ def test_control_host_and_id_fields(monkeypatch, argv, fields):
     asyncio.run(gate_cli._control(object(), args))
     payload = {k: v for k, v in sent[0].items() if k not in {"type", "request_id"}}
     assert payload == fields
+
+
+def test_signal_group_treats_eperm_from_a_zombie_leader_as_gone(monkeypatch):
+    def killpg(pgid, signum):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(gate_cli.os, "killpg", killpg)
+    assert gate_cli._signal_group(12345, 0) is False

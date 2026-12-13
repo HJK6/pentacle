@@ -31,8 +31,10 @@ services/chat-stream-v2/deploy/plain_release.sh "$TARGET" --override-windows "<r
 Before any checkout, start or stop, both release paths read the live claims
 with `agent-orch restart-windows --json` (the daemon's `restart.windows` read):
 live spawn freezes, holds (gate leases included) and unexpired screen leases.
-Set `PENTACLE_RELEASE_AGENT_ORCH` to pick the `agent-orch` executable; `PATH`
-is used otherwise.
+The check runs the tooling checkout's own CLI (`python -m agent_orch.cli` from
+`services/agent-orch`), so an installed `agent-orch` that predates
+`restart-windows` does not matter; an `agent-orch` that rejects the subcommand
+counts as `unsupported`. Set `PENTACLE_RELEASE_AGENT_ORCH` to use another executable.
 
 - A live window refuses the release, dry-run included, and lists each window.
 - `unsupported`: the serving daemon predates the verb. The release warns and

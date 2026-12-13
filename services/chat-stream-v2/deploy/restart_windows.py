@@ -7,16 +7,33 @@ stderr, prints the reply on stdout and exits with the CLI's code (0 none, 3 live
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 
 READ_SECONDS = 15
+SERVICES = Path(__file__).resolve().parents[2]
+UNSUPPORTED = 4
 
 
 def agent_orch():
-    return os.environ.get("PENTACLE_RELEASE_AGENT_ORCH") or shutil.which("agent-orch") or "agent-orch"
+    """The tooling checkout's own CLI, which knows restart-windows even when the
+    installed `agent-orch` predates it; PENTACLE_RELEASE_AGENT_ORCH overrides."""
+    chosen = os.environ.get("PENTACLE_RELEASE_AGENT_ORCH")
+    if chosen:
+        return [chosen], None
+    path = os.pathsep.join(str(p) for p in (SERVICES / "agent-orch", SERVICES))
+    return [sys.executable, "-m", "agent_orch.cli"], {**os.environ, "PYTHONPATH": path}
+
+
+def run_cli(args, timeout):
+    command, env = agent_orch()
+    done = subprocess.run([*command, *args], capture_output=True, text=True, timeout=timeout, env=env)
+    if done.returncode == 2 and "invalid choice: 'restart-windows'" in done.stderr:
+        # An agent-orch older than this verb: the same outcome as an older daemon.
+        print("restart windows: this agent-orch predates restart-windows", file=sys.stderr)
+        return subprocess.CompletedProcess(done.args, UNSUPPORTED, json.dumps({"error_code": "unsupported_in_v2"}), "")
+    return done
 
 
 def listing(reply):
@@ -34,8 +51,7 @@ def listing(reply):
 
 def read():
     try:
-        done = subprocess.run([agent_orch(), "restart-windows", "--json", "--timeout", "10"],
-                              capture_output=True, text=True, timeout=READ_SECONDS)
+        done = run_cli(["restart-windows", "--json", "--timeout", "10"], READ_SECONDS)
     except FileNotFoundError:
         print("restart windows: agent-orch not found", file=sys.stderr)
         return 1
@@ -49,7 +65,7 @@ def read():
     if done.returncode == 3:
         for line in listing(reply):
             print("  live " + line, file=sys.stderr)
-    elif done.returncode not in (0, 4, 69, 75):
+    elif done.returncode not in (0, UNSUPPORTED, 69, 75):
         print(f"restart windows: agent-orch exit {done.returncode}: {done.stderr.strip()[-300:]}", file=sys.stderr)
     print(json.dumps(reply, separators=(",", ":")))
     return done.returncode
@@ -74,9 +90,8 @@ def record(outcome, reply, reason, deployer):
 def fact(target, preflight, reason):
     """Ask the serving daemon to raise restart_overrode_windows under its own principal."""
     try:
-        done = subprocess.run([agent_orch(), "restart-windows", "--record-override", "--target", target,
-                               "--preflight", preflight, "--reason", reason, "--timeout", "30"],
-                              capture_output=True, text=True, timeout=60)
+        done = run_cli(["restart-windows", "--record-override", "--target", target,
+                        "--preflight", preflight, "--reason", reason, "--timeout", "30"], 60)
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"restart windows: override fact not sent: {type(exc).__name__}", file=sys.stderr)
         return 1
