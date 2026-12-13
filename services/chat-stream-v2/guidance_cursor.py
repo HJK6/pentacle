@@ -31,7 +31,7 @@ DDL = (
  state TEXT NOT NULL DEFAULT 'open', source_batch TEXT, carried_by TEXT, from_sha TEXT, to_sha TEXT,
  rev_ids TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, closed_at TEXT)''',
 )
-KINDS = ('missing_range', 'deferred', 'unpublished')
+KINDS = ('missing_range', 'deferred', 'unpublished', 'truncated', 'carry_incomplete')
 
 
 def initialize(conn):
@@ -95,14 +95,25 @@ def plan(conn, cfg, now, name=NAME):
     to, truncated = sel.bound_head(cfg, base, head)
     fresh, stats = sel.select(cfg, base, to)
     carried = many(conn, "SELECT * FROM v2_guidance_gap WHERE name=? AND kind='deferred' AND state='open' ORDER BY created_at, gap_id", (name,))
-    groups = [sel.select(cfg, g['from_sha'], g['to_sha'], carry=set(json.loads(g['rev_ids'])))[0] for g in carried]
+    groups, whole, broken = [], [], []
+    for g in carried:
+        want = set(json.loads(g['rev_ids']))
+        found = sel.select(cfg, g['from_sha'], g['to_sha'], carry=want)[0]
+        if {r['rev_id'] for c in found for r in c['revisions']} == want:
+            groups.append(found)
+            whole.append(g)
+        else:
+            # Never carry or close a remainder that cannot be found again in full: flag it and keep it open.
+            broken.append(g['gap_id'])
+            gaps.append({'kind': 'carry_incomplete', 'ref': g['gap_id'], 'reason': 'deferred revisions not all found in their recorded span'})
+    carried = whole
     cases = merge([*groups, fresh])
     ranges = [{'from': g['from_sha'], 'to': g['to_sha']} for g in carried] + [{'from': base, 'to': to}]
     dirty = sel.unpublished(cfg)
     if truncated:
-        gaps.append({'kind': 'deferred', 'ref': to, 'reason': f'range truncated at {cfg.max_commits} commits; remainder read next check'})
+        gaps.append({'kind': 'truncated', 'ref': to, 'reason': f'range truncated at {cfg.max_commits} commits; remainder read next check'})
     out = {'status': 'ok', 'read_was': cur['read_sha'], 'head': head, 'from': base, 'to': to, 'stats': stats, 'cases': len(cases),
-           'unpublished': dirty, 'gaps': gaps, 'carried': [g['gap_id'] for g in carried]}
+           'unpublished': dirty, 'gaps': gaps, 'carried': [g['gap_id'] for g in carried], 'truncated': truncated}
     if not cases:
         return dict(out, batch=None)
     rev_ids = sorted(r['rev_id'] for c in cases for r in c['revisions'])
@@ -206,8 +217,12 @@ def run_check(conn, now, mode, *, cfg, desk=None, packet_dir=None, name=NAME):
                      'ON CONFLICT(name) DO UPDATE SET read_sha=excluded.read_sha,updated_at=excluded.updated_at',
                      (name, p['to'], p['from'], stamped))
         for gap in p['gaps']:
+            if gap['kind'] == 'missing_range' and not p['batch']:
+                continue  # nothing was shown to a reviewer, so there is nothing to close later
             conn.execute('INSERT OR IGNORE INTO v2_guidance_gap(gap_id,name,kind,ref,reason,from_sha,to_sha,created_at) VALUES(?,?,?,?,?,?,?,?)',
                          (gid(name, gap['kind'], gap['ref']), name, gap['kind'], gap['ref'], gap['reason'], p['from'], p['to'], stamped))
+        if not p['truncated']:
+            conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE name=? AND kind='truncated' AND state='open'", (stamped, name))
         reconcile_unpublished(conn, name, p['unpublished'], now)
         notices = []
         batch = p['batch']
@@ -267,11 +282,14 @@ def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, f
                 rng = packet['ranges']
                 conn.execute('INSERT OR IGNORE INTO v2_guidance_gap(gap_id,name,kind,ref,reason,source_batch,from_sha,to_sha,rev_ids,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                              (gid(name, 'deferred', batch_id, i), name, 'deferred', f'{batch_id}:{i}', 'part not covered by the reviewer',
-                              batch_id, rng[-1]['from'], rng[-1]['to'], json.dumps(revs), stamped))
+                              batch_id, rng[0]['from'], rng[-1]['to'], json.dumps(revs), stamped))
             conn.execute("UPDATE v2_guidance_batch SET state='reviewed',covered_parts=?,review=?,reviewed_at=? WHERE batch_id=?",
                          (json.dumps(covered), json.dumps(review), stamped, batch_id))
             conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE carried_by=? AND state='carried'", (stamped, batch_id))
-            conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE kind='missing_range' AND state='open' AND name=?", (stamped, name))
+            for gap in packet.get('gaps', []):
+                if gap['kind'] == 'missing_range':
+                    conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE gap_id=? AND state='open'",
+                                 (stamped, gid(name, 'missing_range', gap['ref'])))
         recompute_reviewed(conn, name, now)
         conn.commit()
     except BaseException:

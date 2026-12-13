@@ -1,5 +1,6 @@
 """Retro proposals through the private Bart conversation (plan section E)."""
 import asyncio
+import itertools
 import json
 import sqlite3
 from dataclasses import replace
@@ -7,6 +8,7 @@ from dataclasses import replace
 import pytest
 
 import retro_proposals as rp
+from store_routing import ASSISTANT_COMPOSITE_ROUTES_DDL as ROUTES_DDL
 from assistant_composite import AssistantComposite
 from store import Store
 from test_assistant_dispatch_turn_final import Harness
@@ -37,6 +39,7 @@ def connect(path):
 @pytest.fixture
 def db(tmp_path):
     c = connect(tmp_path / 'retro.db')
+    c.execute(ROUTES_DDL)
     rp.initialize(c)
     return c
 
@@ -49,8 +52,21 @@ def four(db):
     return rp.open_report(db, conversation_id=CONV, report_message_id=REPORT, proposals=[item(i) for i in range(1, 5)], now=NOW)
 
 
-def decide(db, decisions, source='reply-1', reply_to=REPORT, conv=CONV):
-    return rp.decide(db, conversation_id=conv, reply_to_message_id=reply_to, source_message_id=source, decisions=decisions, now=NOW + 1)
+INPUTS = itertools.count(1)
+
+
+def route(db, input_id, reply_to, conv=CONV, actor='operator:fixture', desk=False):
+    """A composite input row as admission records it."""
+    db.execute('INSERT OR IGNORE INTO v2_assistant_composite_routes(route_id,stream_id,input_identity,payload_digest,input_request_id,body,'
+               'reply_to_message_id,actor_stream_id,routing_state,route_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+               ('route-' + input_id, conv, input_id, 'd', 'r-' + input_id, 'approve 1', reply_to, actor, 'resolved',
+                json.dumps({'desk_dispatch': True} if desk else {}), 'now', 'now'))
+
+
+def decide(db, decisions, source=None, reply_to=REPORT, conv=CONV, **kw):
+    source = source or f'in-{next(INPUTS)}'
+    route(db, source, reply_to, conv, **kw)
+    return rp.decide(db, stream=conv, input_identity=source, decisions=decisions, now=NOW + 1)
 
 
 def v(ordinal, verb, version=1):
@@ -154,6 +170,7 @@ def test_an_unrelated_reply_mutates_nothing(db):
     before = [tuple(r) for r in db.execute('SELECT * FROM v2_retro_proposal')]
     assert decide(db, [v(1, 'approve')], reply_to='publication:publish:other')['status'] == 'unrelated'
     assert decide(db, [v(1, 'approve')], reply_to=None)['status'] == 'unrelated'
+    assert rp.decide(db, stream=CONV, input_identity='never-admitted', decisions=[v(1, 'approve')], now=NOW)['status'] == 'unrelated'
     assert decide(db, [v(1, 'approve')], conv='another:conversation')['status'] == 'unrelated'
     assert before == [tuple(r) for r in db.execute('SELECT * FROM v2_retro_proposal')]
     assert db.execute('SELECT count(*) FROM v2_retro_decision').fetchone()[0] == 0
@@ -294,8 +311,7 @@ def test_a_reply_that_targets_the_report_publication_binds_and_resumes_after_a_d
         assert first['reply_to_message_id'] == report_message
         bound = await store.submit(lambda c: rp.route_reply(c, ASSISTANT, 'reply-first'))
         assert bound['status'] == 'bound' and bound['report_id'] == report_id and bound['ordinal'] is None
-        out = await store.submit(lambda c: rp.decide(c, conversation_id=ASSISTANT, reply_to_message_id=first['reply_to_message_id'],
-                                                     source_message_id=bound['source_message_id'],
+        out = await store.submit(lambda c: rp.decide(c, stream=ASSISTANT, input_identity='reply-first',
                                                      decisions=[v(1, 'approve'), v(4, 'discuss')], now=NOW + 1))
         assert [r_['result'] for r_ in out['results']] == ['approved', 'discussing']
 
@@ -307,8 +323,7 @@ def test_a_reply_that_targets_the_report_publication_binds_and_resumes_after_a_d
         assert resumed['status'] == 'bound' and resumed['report_id'] == report_id
         snap = await store.submit(lambda c: rp.snapshot(c, report_id))
         assert [p['ordinal'] for p in snap['approved']] == [1] and [p['ordinal'] for p in snap['discussing']] == [4]
-        out = await store.submit(lambda c: rp.decide(c, conversation_id=ASSISTANT, reply_to_message_id=again['reply_to_message_id'],
-                                                     source_message_id=resumed['source_message_id'],
+        out = await store.submit(lambda c: rp.decide(c, stream=ASSISTANT, input_identity='reply-second',
                                                      decisions=[v(4, 'approve')], now=NOW + 2))
         assert out['results'][0]['result'] == 'approved'
 
@@ -318,3 +333,47 @@ def test_a_reply_that_targets_the_report_publication_binds_and_resumes_after_a_d
         assert (await store.submit(lambda c: rp.route_reply(c, ASSISTANT, 'never-admitted')))['status'] == 'unrelated'
         assert other
     run_composite(tmp_path, body)
+
+
+@pytest.mark.parametrize('kind', ['desk_dispatch', 'non_operator', 'other_conversation', 'unknown_input', 'reply_to_nothing'])
+def test_a_decision_binds_only_to_a_real_operator_input_replying_to_this_report(db, kind):
+    report_id = four(db)['report_id']
+    before = rp.snapshot(db, report_id)
+    if kind == 'desk_dispatch':
+        out = decide(db, [v(1, 'approve')], desk=True)
+    elif kind == 'non_operator':
+        out = decide(db, [v(1, 'approve')], actor='fixture-root:visible')
+    elif kind == 'other_conversation':
+        out = decide(db, [v(1, 'approve')], conv='another:conversation')
+    elif kind == 'unknown_input':
+        out = rp.decide(db, stream=CONV, input_identity='forged-source', decisions=[v(1, 'approve')], now=NOW)
+    else:
+        out = decide(db, [v(1, 'approve')], reply_to='publication:publish:other-message')
+    assert out['status'] == 'unrelated' and out['results'] == []
+    assert rp.snapshot(db, report_id) == before and db.execute('SELECT count(*) FROM v2_retro_decision').fetchone()[0] == 0
+
+
+def test_helpers_join_a_callers_open_transaction_and_never_commit_it(db):
+    report_id = four(db)['report_id']
+    db.execute('BEGIN')
+    rp.note_message(db, report_id, 'publication:publish:discuss-x', 4, NOW)
+    rp.record_feedback(db, report_id, 2, 'useless', 'n', 'in-x', NOW)
+    assert db.in_transaction
+    db.execute('ROLLBACK')
+    assert db.execute('SELECT count(*) FROM v2_retro_message').fetchone()[0] == 0
+    assert db.execute('SELECT count(*) FROM v2_retro_feedback').fetchone()[0] == 0
+    decide(db, [v(1, 'approve')])
+    db.execute('BEGIN')
+    rp.settle(db, f'{report_id}.1', 1, 'not_sent', None, NOW)  # no claim row yet: updates nothing, commits nothing
+    assert db.in_transaction
+    db.execute('ROLLBACK')
+
+
+def test_dispatch_refuses_a_callers_open_transaction_because_its_claim_must_commit_first(db):
+    report_id = four(db)['report_id']
+    decide(db, [v(1, 'approve')])
+    db.execute('BEGIN')
+    db.execute('INSERT INTO v2_retro_message(message_id,report_id,ordinal,created_at) VALUES(?,?,?,?)', ('m', report_id, 1, 'now'))
+    with pytest.raises(ValueError, match='retro_dispatch_in_transaction'):
+        rp.dispatch_approved(db, report_id, Owner(), NOW)
+    db.execute('ROLLBACK')

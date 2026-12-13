@@ -41,7 +41,9 @@ Durable state, all additive (`CREATE ... IF NOT EXISTS`, created by
 - `v2_guidance_batch` holds the packet, `packet_sha`, state and attempt. The id
   is a hash of the ranges and revisions, so a rerun after a crash recreates the
   same batch.
-- `v2_guidance_gap` tracks `missing_range`, `deferred` and `unpublished` work.
+- `v2_guidance_gap` tracks `missing_range`, `deferred`, `unpublished`, `truncated` and
+  `carry_incomplete` work. A deferred gap records the full span of the packet it came from, so a case
+  deferred more than once is still found.
 
 Rules the tests pin:
 
@@ -56,7 +58,10 @@ Rules the tests pin:
 - Working-tree changes to guidance paths are `unpublished` gaps. They never
   enter a batch until the publisher commits them, then they are selected once.
 - A cursor sha missing from history records a `missing_range` gap and reads a
-  bounded fallback window.
+  bounded fallback window. The gap closes only when a batch whose packet showed it is reviewed.
+- A carried gap whose re-selection returns fewer revisions than it recorded is never carried or
+  closed: it stays open and a `carry_incomplete` gap flags it. A `truncated` note (a read cut at
+  `max_commits`) is informational, is never carried, and clears when a check reads to the head.
 - No desk binding holds the whole check (`held_no_desk`) without moving a cursor.
 
 `max_commits` bounds one read (oldest first, contiguous). The 47/65/13 baseline
@@ -75,9 +80,11 @@ each with the observed problem, the exact change, benefit, downside and test.
   input to a report through its `reply_to_message_id`. A reply to a recorded
   discussion message (`note_message`) returns to that proposal. Anything else is
   `unrelated` and changes nothing.
-- `decide` applies structured `{ordinal, version, verb}` items where verb is
-  `approve`, `reject` or `discuss`. The desk supplies them from the operator's
-  words; the daemon never infers assent. A missing ordinal, version or verb is
+- `decide(conn, stream=, input_identity=, decisions=, now=)` applies structured
+  `{ordinal, version, verb}` items where verb is `approve`, `reject` or `discuss`. The desk supplies
+  them from the operator's words; the daemon never infers assent. It binds through `route_reply`
+  itself, so a desk dispatch, a non-operator or unknown input, another conversation, or a reply to
+  something else records nothing. A missing ordinal, version or verb is
   `clarify`; a version other than the current one is `stale_version`.
 - `revise` creates version N+1 and returns the proposal to `pending`, voiding
   any earlier approval. `withdraw` stops undispatched work for a proposal or
@@ -94,6 +101,10 @@ each with the observed problem, the exact change, benefit, downside and test.
 - `record_feedback` stores "this was useless" against a version. It changes no
   state and appears in later `context_packet` and `selection_feedback` output.
   Changing the selection prompt remains an approved, separate step.
+
+Every writer runs in `txn()`: it owns a transaction when the connection has none, or joins the
+caller's as a savepoint and leaves the commit to the caller. `dispatch_approved` commits its claim
+before the callback, so it refuses to run inside a caller's transaction.
 
 ## Delivery
 

@@ -427,3 +427,65 @@ def test_the_delivery_guard_refuses_a_notice_once_its_batch_is_reviewed_or_super
     assert asyncio.run(guard({'metadata': json.dumps({'batch_id': out['batch_id'], 'attempt': 2})})).reason == 'guidance_batch_stale'
     gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
     assert asyncio.run(guard(row)).reason == 'guidance_batch_stale'
+
+
+def test_a_case_deferred_twice_still_returns(repo, conn):
+    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nnew gate\n'}, 'gate')
+    repo.commit({'agents/a.md': '# A\n\n## One\n\nalpha\n'})
+    out, packet = packet_of(conn, repo, max_part_bytes=1)
+    parts = [{c['path'] for c in p} for p in packet['parts']]
+    gate = parts.index({'docs/config/critical.md'}) + 1
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[i for i in (1, 2) if i != gate], now=NOW)
+    repo.commit({'agents/b.md': '# B\n\n## Two\n\nbeta\n'})
+    nxt = check(conn, repo, max_part_bytes=1)
+    second = gc.load_packet(conn, nxt['batch_id'])
+    parts = [{c['path'] for c in p} for p in second['parts']]
+    gate = parts.index({'docs/config/critical.md'}) + 1
+    gc.record_review(conn, nxt['batch_id'], status='reviewed', covered_parts=[i for i in range(1, len(parts) + 1) if i != gate], now=NOW)
+    repo.commit({'agents/c.md': '# C\n\n## Three\n\ngamma\n'})
+    third = check(conn, repo, max_part_bytes=1)
+    got = cases(gc.load_packet(conn, third['batch_id']))
+    assert 'docs/config/critical.md' in {c['path'] for c in got}, gc.snapshot(conn)
+    [gate_case] = [c for c in got if c['path'] == 'docs/config/critical.md' and c['section'] == 'Gate']
+    assert gate_case['after'].endswith('new gate') and gate_case['revisions'][0]['subject'] == 'gate'
+
+
+def test_a_carry_that_cannot_find_its_revisions_stays_open_and_is_flagged_never_closed(repo, conn):
+    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nnew gate\n'})
+    repo.commit({'agents/a.md': '# A\n\n## One\n\nalpha\n'})
+    out, packet = packet_of(conn, repo, max_part_bytes=1)
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    conn.execute("UPDATE v2_guidance_gap SET rev_ids=json_insert(rev_ids,'$[#]','not-a-real-revision') WHERE kind='deferred'")
+    repo.commit({'agents/b.md': '# B\n\n## Two\n\nbeta\n'})
+    nxt = check(conn, repo, max_part_bytes=1)
+    assert nxt['status'] == 'prepared'
+    snap = gc.snapshot(conn)
+    assert {(g['kind'], g['state']) for g in snap['gaps']} == {('deferred', 'open'), ('carry_incomplete', 'open')}
+    assert 'critical.md' not in json.dumps(gc.load_packet(conn, nxt['batch_id']))
+    gc.record_review(conn, nxt['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    assert ('deferred', 'open') in {(g['kind'], g['state']) for g in gc.snapshot(conn)['gaps']}
+    assert gc.snapshot(conn)['cursor']['reviewed_sha'] == repo.base
+
+
+def test_a_truncated_read_leaves_a_note_that_is_never_carried_and_clears_when_caught_up(repo, conn):
+    for i in range(3):
+        repo.commit({'agents/a.md': f'# A\n\n## One\n\nv{i}\n'})
+    first = check(conn, repo, max_commits=2)
+    assert [g['kind'] for g in gc.snapshot(conn)['gaps']] == ['truncated']
+    assert gc.load_packet(conn, first['batch_id'])['stats']['scope_commits'] == 2
+    second = check(conn, repo, max_commits=2)
+    assert second['batch_id'] and gc.snapshot(conn)['gaps'] == []
+    assert [len(p) for p in gc.load_packet(conn, second['batch_id'])['parts']] == [1]
+
+
+def test_a_missing_range_closes_only_when_a_batch_that_showed_it_is_reviewed(repo, conn):
+    repo.commit({'AGENTS.md': doc(('Rule A', 'one'), ('Rule B', 'keep b'))})
+    first = check(conn, repo)
+    conn.execute("UPDATE v2_guidance_cursor SET read_sha=?", ('f' * 40,))
+    repo.commit({'AGENTS.md': doc(('Rule A', 'two'), ('Rule B', 'keep b'))})
+    second = check(conn, repo)
+    assert [g['kind'] for g in gc.snapshot(conn)['gaps']] == ['missing_range']
+    gc.record_review(conn, first['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    assert [g['kind'] for g in gc.snapshot(conn)['gaps']] == ['missing_range']
+    gc.record_review(conn, second['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    assert gc.snapshot(conn)['gaps'] == []
