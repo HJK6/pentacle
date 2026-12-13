@@ -1,6 +1,6 @@
 """Desk-side verbs for guidance batches and retro proposals.
 
-assistant.guidance.<read|review> and assistant.retro.<open|show|decide|revise|withdraw|dispatch|settle>
+assistant.guidance.<read|review> and assistant.retro.<open|show|decide|revise|withdraw|dispatch|settle|note|feedback|context>
 run the same operations the modules expose, under the authorization assistant.owed uses: the current
 desk binding, or an authenticated operator. Reads also admit the ready advisor binding. The daemon
 never schedules or registers anything here; the desk calls these.
@@ -14,9 +14,9 @@ import guidance_selector
 import retro_proposals
 
 GUIDANCE = ('read', 'review')
-RETRO = ('open', 'show', 'decide', 'revise', 'withdraw', 'dispatch', 'settle')
+RETRO = ('open', 'show', 'decide', 'revise', 'withdraw', 'dispatch', 'settle', 'note', 'feedback', 'context')
 VERBS = tuple(f'assistant.guidance.{a}' for a in GUIDANCE) + tuple(f'assistant.retro.{a}' for a in RETRO)
-WRITES = frozenset({'review', 'open', 'decide', 'revise', 'withdraw', 'dispatch', 'settle'})
+WRITES = frozenset({'review', 'open', 'decide', 'revise', 'withdraw', 'dispatch', 'settle', 'note', 'feedback'})
 ALLOWED = {
     'guidance.read': {'batch_id', 'part', 'packet'},
     'guidance.review': {'batch_id', 'status', 'covered_parts', 'cost', 'findings', 'context_gaps'},
@@ -27,6 +27,9 @@ ALLOWED = {
     'retro.withdraw': {'report_id', 'ordinal'},
     'retro.dispatch': {'report_id'},
     'retro.settle': {'proposal_id', 'version', 'outcome', 'ref'},
+    'retro.note': {'report_id', 'message_id', 'ordinal'},
+    'retro.feedback': {'report_id', 'ordinal', 'kind', 'note', 'input_identity'},
+    'retro.context': {'report_id', 'input_identity', 'feedback', 'ordinals'},
 }
 COMMON = {'type', 'request_id', 'composite_stream_id', '_auth_context', 'stream_token', 'from_stream_id'}
 
@@ -35,6 +38,13 @@ def need(args, *names):
     for name in names:
         if args.get(name) in (None, ''):
             raise ValueError(f'assistant_retro_argument_missing:{name}')
+
+
+def bound_to(conn, stream, args):
+    """The operator input must be a real reply to this report; the desk cannot invent it."""
+    bound = retro_proposals.route_reply(conn, stream, args['input_identity'])
+    if bound['status'] != 'bound' or bound['report_id'] != args['report_id']:
+        raise ValueError('assistant_retro_feedback_unbound')
 
 
 def run(conn, stream, family, action, args, now):
@@ -80,6 +90,29 @@ def run(conn, stream, family, action, args, now):
         need(args, 'proposal_id', 'version', 'outcome')
         retro_proposals.settle(conn, args['proposal_id'], args['version'], args['outcome'], args.get('ref'), now)
         return {'settled': {'proposal_id': args['proposal_id'], 'version': args['version'], 'outcome': args['outcome']}}
+    if key == 'retro.note':
+        need(args, 'report_id', 'message_id')
+        retro_proposals.snapshot(conn, args['report_id'])
+        ordinal = args.get('ordinal')
+        if ordinal is not None and (not isinstance(ordinal, int) or retro_proposals.proposal(conn, args['report_id'], ordinal) is None):
+            raise ValueError('retro_proposal_unavailable')
+        retro_proposals.note_message(conn, args['report_id'], args['message_id'], ordinal, now)
+        return {'noted': {'report_id': args['report_id'], 'message_id': retro_proposals.message_key(args['message_id']), 'ordinal': ordinal}}
+    if key == 'retro.feedback':
+        need(args, 'report_id', 'ordinal', 'kind', 'note', 'input_identity')
+        if args['kind'] not in retro_proposals.FEEDBACK_KINDS:
+            raise ValueError('assistant_retro_feedback_kind_invalid')
+        bound_to(conn, stream, args)
+        retro_proposals.record_feedback(conn, args['report_id'], args['ordinal'], args['kind'], args['note'], args['input_identity'], now)
+        return {'recorded': {'report_id': args['report_id'], 'ordinal': args['ordinal'], 'kind': args['kind']}}
+    if key == 'retro.context':
+        need(args, 'report_id', 'input_identity', 'feedback')
+        bound_to(conn, stream, args)
+        ordinals = args.get('ordinals')
+        if ordinals is not None and (not isinstance(ordinals, list) or any(not isinstance(o, int) for o in ordinals)):
+            raise ValueError('assistant_retro_argument_invalid:ordinals')
+        return {'packet': retro_proposals.context_packet(conn, args['report_id'], source_message_id=args['input_identity'],
+                                                          feedback=args['feedback'], ordinals=ordinals)}
     raise ValueError('assistant_retro_verb_invalid')
 
 

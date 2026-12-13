@@ -1774,7 +1774,8 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
     if not ledger_or_heartbeat and verb not in {"work.resolve_owed",
                     "assistant.priorities.list", "assistant.priorities.add", "assistant.priorities.move", "assistant.priorities.remove", "assistant.priorities.owner", "assistant.brief", "assistant.owed.open", "assistant.owed.close", "assistant.owed.list", "assistant.owed.show",
                     "assistant.guidance.read", "assistant.guidance.review", "assistant.retro.open", "assistant.retro.show", "assistant.retro.decide",
-                    "assistant.retro.revise", "assistant.retro.withdraw", "assistant.retro.dispatch", "assistant.retro.settle", "assistant.publish", "assistant.operation", "assistant.binding", "assistant.rebind",
+                    "assistant.retro.revise", "assistant.retro.withdraw", "assistant.retro.dispatch", "assistant.retro.settle",
+                    "assistant.retro.note", "assistant.retro.feedback", "assistant.retro.context", "assistant.publish", "assistant.operation", "assistant.binding", "assistant.rebind",
                     "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",
                     # Work-lanes v1 read verbs (`agent-orch work-lane list|show|adopt --preview`);
                     # the mutators stay `assistant.operation` with `operation: work_lane.*`.

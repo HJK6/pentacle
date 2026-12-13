@@ -23,6 +23,12 @@ CASES = [
     (['retro', 'withdraw', 'retro-0123456789ab', '--ordinal', '3'], 'assistant.retro.withdraw', {'report_id': 'retro-0123456789ab', 'ordinal': 3}),
     (['retro', 'withdraw', 'retro-0123456789ab'], 'assistant.retro.withdraw', {'report_id': 'retro-0123456789ab'}),
     (['retro', 'dispatch', 'retro-0123456789ab'], 'assistant.retro.dispatch', {'report_id': 'retro-0123456789ab'}),
+    (['retro', 'note', 'retro-0123456789ab', '--message-id', 'publication:discuss-4', '--ordinal', '4'],
+     'assistant.retro.note', {'report_id': 'retro-0123456789ab', 'message_id': 'publication:discuss-4', 'ordinal': 4}),
+    (['retro', 'feedback', 'retro-0123456789ab', '2', '--kind', 'useless', '--note', 'repeats a rule', '--input-identity', 'input-b'],
+     'assistant.retro.feedback', {'report_id': 'retro-0123456789ab', 'ordinal': 2, 'kind': 'useless', 'note': 'repeats a rule', 'input_identity': 'input-b'}),
+    (['retro', 'context', 'retro-0123456789ab', '--input-identity', 'input-c', '--feedback', 'narrower?', '--ordinals', '4,2'],
+     'assistant.retro.context', {'report_id': 'retro-0123456789ab', 'input_identity': 'input-c', 'feedback': 'narrower?', 'ordinals': [4, 2]}),
     (['retro', 'settle', 'retro-0123456789ab.1', '1', '--outcome', 'done', '--ref', 'spec-a'],
      'assistant.retro.settle', {'proposal_id': 'retro-0123456789ab.1', 'version': 1, 'outcome': 'done', 'ref': 'spec-a'}),
 ]
@@ -58,8 +64,15 @@ def test_malformed_json_is_refused_before_any_call(monkeypatch, capsys, argv):
     assert args.func(args) == 2 and seen == [] and 'must be' in capsys.readouterr().err
 
 
+def test_non_integer_ordinals_are_refused_before_any_call(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(cli, '_assistant_call', lambda a, p: seen.append(p) or 0)
+    args = cli.build_parser().parse_args(['assistant', 'retro', 'context', 'r', '--input-identity', 'i', '--feedback', 'f', '--ordinals', '1,x'])
+    assert args.func(args) == 2 and seen == [] and 'comma-separated integers' in capsys.readouterr().err
+
+
 def test_bad_enums_are_refused_by_the_parser():
-    for argv in (['guidance', 'review', BATCH, '--status', 'maybe'], ['retro', 'settle', 'p', '1', '--outcome', 'sent']):
+    for argv in (['retro', 'feedback', 'r', '1', '--kind', 'meh', '--note', 'n', '--input-identity', 'i'], ['guidance', 'review', BATCH, '--status', 'maybe'], ['retro', 'settle', 'p', '1', '--outcome', 'sent']):
         with pytest.raises(SystemExit):
             cli.build_parser().parse_args(['assistant', *argv])
 

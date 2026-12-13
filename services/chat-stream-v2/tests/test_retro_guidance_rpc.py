@@ -80,12 +80,68 @@ def test_the_retro_journey_runs_through_the_desk_verbs(tmp_path):
     run(tmp_path, body)
 
 
+def test_the_desk_records_a_discussion_message_and_an_operator_reply_to_it_resumes_that_proposal(tmp_path):
+    from test_retro_proposals import v
+    async def body(store, h):
+        await h.route('request-a')
+        await h.composite.publish(note(h, 'retro-report-1', ref='message:request-a'), actor_stream_id=ROOT)
+        await h.composite.publish(note(h, 'retro-discuss-4', ref='message:request-a'), actor_stream_id=ROOT)
+        opened = await call(h, 'assistant.retro.open', {'report_message_id': 'publication:retro-report-1', 'proposals': [item(i) for i in range(1, 5)]})
+        report_id = opened['report']['report_id']
+
+        async def reply(identity, reply_to):
+            return await h.composite.accept_input({'message': 'what about 4?', 'msg_id': identity, 'request_id': identity,
+                                                   'reply_to_message_id': reply_to}, operator_principal='operator:fixture')
+        with pytest.raises(ValueError, match='assistant_explicit_reply_unresolved'):
+            await reply('reply-before', 'publication:retro-discuss-4')
+        noted = await call(h, 'assistant.retro.note', {'report_id': report_id, 'message_id': 'publication:retro-discuss-4', 'ordinal': 4})
+        assert noted['noted']['ordinal'] == 4
+        await reply('reply-after', 'publication:retro-discuss-4')
+        out = await call(h, 'assistant.retro.decide', {'input_identity': 'reply-after', 'decisions': [{'version': 1, 'verb': 'discuss'}]})
+        assert out['results'] == [{'ordinal': 4, 'result': 'discussing', 'version': 1}]
+        for bad in ({'report_id': 'retro-none', 'message_id': 'publication:m'}, {'report_id': report_id, 'message_id': 'publication:m', 'ordinal': 9},
+                    {'report_id': report_id, 'message_id': ''}):
+            with pytest.raises(ValueError, match='retro_report_not_found|retro_proposal_unavailable|assistant_retro_argument_missing'):
+                await call(h, 'assistant.retro.note', bad)
+    run(tmp_path, body)
+
+
+def test_feedback_binds_to_a_real_operator_input_and_the_context_packet_carries_it(tmp_path):
+    async def body(store, h):
+        await h.route('request-a')
+        await h.composite.publish(note(h, 'retro-report-1', ref='message:request-a'), actor_stream_id=ROOT)
+        report_message = 'publication:retro-report-1'
+        report_id = (await call(h, 'assistant.retro.open', {'report_message_id': report_message, 'proposals': [item(i) for i in range(1, 4)]}))['report']['report_id']
+        await h.composite.accept_input({'message': 'number 2 was useless', 'msg_id': 'reply-fb', 'request_id': 'reply-fb',
+                                        'reply_to_message_id': report_message}, operator_principal='operator:fixture')
+        base = {'report_id': report_id, 'ordinal': 2, 'kind': 'useless', 'note': 'repeats an existing rule'}
+        for bad in ({'input_identity': 'never-admitted'}, {'input_identity': 'reply-fb', 'kind': 'meh'}):
+            with pytest.raises(ValueError, match='assistant_retro_feedback_unbound|assistant_retro_feedback_kind_invalid'):
+                await call(h, 'assistant.retro.feedback', dict(base, **bad))
+        assert await store.submit(lambda c: c.execute('SELECT count(*) FROM v2_retro_feedback').fetchone()[0]) == 0
+        before = await call(h, 'assistant.retro.show', {'report_id': report_id})
+        await call(h, 'assistant.retro.feedback', dict(base, input_identity='reply-fb'))
+        assert await call(h, 'assistant.retro.show', {'report_id': report_id}) == before
+        packet = (await call(h, 'assistant.retro.context', {'report_id': report_id, 'input_identity': 'reply-fb',
+                                                            'feedback': 'what would help instead?', 'ordinals': [2]}))['packet']
+        assert [p['ordinal'] for p in packet['proposals']] == [2] and packet['feedback'] == 'what would help instead?'
+        assert [f['note'] for f in packet['selection_feedback']] == ['repeats an existing rule']
+        assert 'exact change 1' not in str(packet) and 'exact change 3' not in str(packet)
+        with pytest.raises(ValueError, match='assistant_owed_unauthorized'):
+            await call(h, 'assistant.retro.context', {'report_id': report_id, 'input_identity': 'reply-fb', 'feedback': 'f'},
+                       who=dict(auth(h), scoped_principal='scoped'))
+    run(tmp_path, body)
+
+
 def test_only_the_desk_binding_or_an_operator_may_use_the_verbs_and_unknown_fields_are_refused(tmp_path):
     async def body(store, h):
         other = (await store.fetch_session(*OTHER.split(':', 1)))['session_generation']
         for verb, args in (('assistant.retro.open', {'report_message_id': 'publication:x', 'proposals': [item(1)]}),
                            ('assistant.retro.show', {'report_id': 'retro-none'}),
-                           ('assistant.guidance.read', {'batch_id': 'none'})):
+                           ('assistant.guidance.read', {'batch_id': 'none'}),
+                           ('assistant.retro.note', {'report_id': 'r', 'message_id': 'publication:m'}),
+                           ('assistant.retro.feedback', {'report_id': 'r', 'ordinal': 1, 'kind': 'useless', 'note': 'n', 'input_identity': 'i'}),
+                           ('assistant.retro.context', {'report_id': 'r', 'input_identity': 'i', 'feedback': 'f'})):
             with pytest.raises(ValueError, match='assistant_owed_unauthorized'):
                 await call(h, verb, args, who=auth(h, stream=OTHER, generation=other))
             with pytest.raises(ValueError, match='assistant_owed_unauthorized'):
@@ -139,4 +195,5 @@ def test_the_daemon_registers_exactly_the_desk_verbs():
     assert 'retro_guidance_rpc.VERBS' in source and '_on_assistant_retro_guidance' in source
     assert sorted(rpc.VERBS) == sorted([
         'assistant.guidance.read', 'assistant.guidance.review', 'assistant.retro.open', 'assistant.retro.show', 'assistant.retro.decide',
-        'assistant.retro.revise', 'assistant.retro.withdraw', 'assistant.retro.dispatch', 'assistant.retro.settle'])
+        'assistant.retro.revise', 'assistant.retro.withdraw', 'assistant.retro.dispatch', 'assistant.retro.settle',
+        'assistant.retro.note', 'assistant.retro.feedback', 'assistant.retro.context'])

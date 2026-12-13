@@ -120,7 +120,7 @@ before the callback, so it refuses to run inside a caller's transaction.
 
 ## Desk verbs
 
-`retro_guidance_rpc.py` serves nine daemon verbs with matching `agent-orch assistant` commands, under
+`retro_guidance_rpc.py` serves twelve daemon verbs with matching `agent-orch assistant` commands, under
 the authorization `assistant.owed` uses (the current desk binding or an authenticated operator;
 reads also admit the ready advisor binding):
 
@@ -135,6 +135,9 @@ reads also admit the ready advisor binding):
 | `assistant.retro.withdraw` | `retro withdraw REPORT [--ordinal N]` | `withdraw` |
 | `assistant.retro.dispatch` | `retro dispatch REPORT` | `claim_approved` |
 | `assistant.retro.settle` | `retro settle PROPOSAL VERSION --outcome done\|not_sent` | `settle` |
+| `assistant.retro.note` | `retro note REPORT --message-id ID [--ordinal N]` | `note_message`: records a discussion message so a later reply to it returns to that proposal |
+| `assistant.retro.feedback` | `retro feedback REPORT ORDINAL --kind useless\|duplicate\|wrong\|other --note TEXT --input-identity ID` | `record_feedback`; the input must be a real operator reply to this report; changes no proposal state |
+| `assistant.retro.context` | `retro context REPORT --input-identity ID --feedback TEXT [--ordinals 1,2]` | Read-only `context_packet` for the retro advisor |
 
 A real operator reply to a proactive retro report is admitted by
 `AssistantComposite._explicit_reply_target` only when its `reply_to_message_id` is a recorded retro

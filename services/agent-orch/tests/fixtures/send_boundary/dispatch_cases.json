@@ -1023,6 +1023,55 @@
     "not_applicable": null
   },
   {
+    "command": "assistant retro note",
+    "argv": [
+      "assistant",
+      "retro",
+      "note",
+      "fixture",
+      "--message-id",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro feedback",
+    "argv": [
+      "assistant",
+      "retro",
+      "feedback",
+      "fixture",
+      "1",
+      "--kind",
+      "useless",
+      "--note",
+      "fixture",
+      "--input-identity",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro context",
+    "argv": [
+      "assistant",
+      "retro",
+      "context",
+      "fixture",
+      "--input-identity",
+      "fixture",
+      "--feedback",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "account",
     "argv": [
       "account",

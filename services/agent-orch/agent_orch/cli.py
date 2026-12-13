@@ -2082,7 +2082,20 @@ def assistant_retro(args):
     except ValueError as exc:
         print(f"agent-orch assistant retro {action}: {exc}", file=sys.stderr)
         return 2
-    if action in {"show", "withdraw", "dispatch"}: payload["report_id"] = args.report_id
+    if action in {"show", "withdraw", "dispatch", "note", "feedback", "context"}: payload["report_id"] = args.report_id
+    if action == "note":
+        payload["message_id"] = args.message_id
+        if args.ordinal is not None: payload["ordinal"] = args.ordinal
+    if action == "feedback":
+        payload.update(ordinal=args.ordinal, kind=args.kind, note=args.note, input_identity=args.input_identity)
+    if action == "context":
+        payload.update(input_identity=args.input_identity, feedback=args.feedback)
+        if args.ordinals is not None:
+            try:
+                payload["ordinals"] = [int(x) for x in args.ordinals.split(",") if x.strip()]
+            except ValueError:
+                print("agent-orch assistant retro context: --ordinals must be comma-separated integers", file=sys.stderr)
+                return 2
     if action == "withdraw" and args.ordinal is not None: payload["ordinal"] = args.ordinal
     if action == "settle":
         payload.update(proposal_id=args.proposal_id, version=args.version, outcome=args.outcome)
@@ -6568,14 +6581,21 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--cost", type=int); p.add_argument("--findings", type=int); p.add_argument("--context-gaps", type=int)
     retro_parser = assistant_sub.add_parser("retro", help="record and decide retro proposals")
     retro_sub = retro_parser.add_subparsers(dest="retro_action", required=True)
-    for action in ("open", "show", "decide", "revise", "withdraw", "dispatch", "settle"):
+    for action in ("open", "show", "decide", "revise", "withdraw", "dispatch", "settle", "note", "feedback", "context"):
         p = retro_sub.add_parser(action)
         p.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
         p.add_argument("--timeout", type=float, default=30)
         p.set_defaults(func=assistant_retro)
-        if action in {"show", "revise", "withdraw", "dispatch"}: p.add_argument("report_id")
-        if action == "revise": p.add_argument("ordinal", type=int)
-        if action == "withdraw": p.add_argument("--ordinal", type=int)
+        if action in {"show", "revise", "withdraw", "dispatch", "note", "feedback", "context"}: p.add_argument("report_id")
+        if action in {"revise", "feedback"}: p.add_argument("ordinal", type=int)
+        if action in {"withdraw", "note"}: p.add_argument("--ordinal", type=int)
+        if action == "note": p.add_argument("--message-id", required=True)
+        if action == "feedback":
+            p.add_argument("--kind", choices=("useless", "duplicate", "wrong", "other"), required=True)
+            p.add_argument("--note", required=True); p.add_argument("--input-identity", required=True)
+        if action == "context":
+            p.add_argument("--input-identity", required=True); p.add_argument("--feedback", required=True)
+            p.add_argument("--ordinals", help="Comma-separated proposal numbers under discussion")
         if action == "settle":
             p.add_argument("proposal_id"); p.add_argument("version", type=int)
             p.add_argument("--outcome", choices=("done", "not_sent"), required=True); p.add_argument("--ref")

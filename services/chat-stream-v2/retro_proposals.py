@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 
 FIELDS = ('problem', 'change', 'benefit', 'downside', 'test')
 VERBS = ('approve', 'reject', 'discuss')
+FEEDBACK_KINDS = ('useless', 'duplicate', 'wrong', 'other')
 STATE_OF = {'approve': 'approved', 'reject': 'rejected', 'discuss': 'discussing'}
 PREFIX = 'publication:'
 DDL = (
