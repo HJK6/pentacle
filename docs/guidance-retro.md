@@ -1,13 +1,16 @@
 # Guidance review batches and retro proposals
 
-Two mechanisms, both deterministic and both inert until a scheduler or the desk
-calls them. Neither calls a model, writes to the memory repository, or changes
+Two mechanisms, both deterministic. Guidance batches run only from the heartbeat's
+`guidance` check, which ships `off`; retro proposals run only when the desk calls them. Neither calls a model, writes to the memory repository, or changes
 an instruction.
 
 ## Guidance batches (`guidance_selector.py`, `guidance_cursor.py`)
 
 `guidance_cursor.run_check(conn, now, mode, cfg=..., desk=..., packet_dir=...)`
-is the single entry point a due-check calls. It is shipped unregistered.
+is the pass the heartbeat's `guidance` check runs: its collect step reads on the
+feature reader and its write runs inside the heartbeat writer's transaction. The
+check ships `off`. Its settings, the private scope config and activation are in
+[the fleet checks deployment guide](../services/chat-stream-v2/deploy/fleet-checks.md#the-guidance-check).
 
 | Mode | Effect |
 | --- | --- |
@@ -38,7 +41,8 @@ repository nor the notice text. The notice carries the batch id, part count and
 an optional packet file path (`packet_dir`), never the packet text.
 
 Durable state, all additive (`CREATE ... IF NOT EXISTS`, created by
-`store.py` init):
+`RetroGuidance.initialize` through the feature's writer at boot, before the verbs and
+the notice guard are served):
 
 - `v2_guidance_cursor` holds separate `read_sha` and `reviewed_sha`.
 - `v2_guidance_batch` holds the packet, `packet_sha`, state and attempt. The id
@@ -163,11 +167,16 @@ reads also admit the ready advisor binding):
 
 A real operator reply to a proactive retro report is admitted by
 `AssistantComposite._explicit_reply_target` only when its `reply_to_message_id` is a recorded retro
-report (or discussion message) of that composite stream; any other reply to a publication with no
-source route still raises `assistant_explicit_reply_unresolved`.
+report (or discussion message) of that composite stream. A reply to a reminder nudge is admitted
+through its owed receipt row ([assistant owed items](assistant-owed-items.md)). Any other reply to a
+publication with no source route still raises `assistant_explicit_reply_unresolved`.
 
 ## Delivery
 
 `guidance_batch` is an outbound notice kind fenced on `recipient_generation`.
-`guidance_cursor.attach(outbound)` registers a guard that refuses a queued
-notice whose batch was reviewed or superseded; the wiring calls it.
+`guidance_cursor.attach(outbound, feature, fleet)`, called once from
+`main.assemble_server` with the `RetroGuidance` feature, registers the guard. It
+refuses a queued notice whose batch was reviewed or superseded or whose check is
+off, and retires unsent a notice whose desk pair (stream and session generation)
+is no longer current; that batch is queued once for the desk then bound, with its
+id, packet and evidence intact. An unbound desk holds the batch without loss.
