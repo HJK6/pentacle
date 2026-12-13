@@ -21,7 +21,7 @@ FAMILY_CODES: dict[str, frozenset[str]] = {
     "work_lane.v1": frozenset({"lane_stale", "lane_completed", "lane_estimate_missing", "lane_lead_lost", "lane_status_behind"}),
     "session_lifecycle": frozenset({"session_dead", "close_failed", "close_carcass", "reap_exhausted", "reap_fenced"}),
     "integrity": frozenset({"pin_drift", "close_claim_mismatch", "ingest_identity_blocked"}),
-    "system_deploy": frozenset({"deploy_failed"}),
+    "system_deploy": frozenset({"deploy_failed", "restart_overrode_windows"}),
     "system_backup": frozenset({"backup_failed"}),
     "bot_messaging": frozenset({"registration_failed", "delivery_failed"}),
     "voice_operation.v1": frozenset({
@@ -31,6 +31,7 @@ FAMILY_CODES: dict[str, frozenset[str]] = {
         "report_gap", "no_speech", "too_long", "unsupported", "permission_declined",
     }),
     "operator_notification.v1": frozenset({"warning", "critical"}),
+    "daemon_feature": frozenset({"thread_ledger_initialize_failed", "feature_task_died"}),
 }
 CONDITIONS = frozenset({"active", "recovered", "cancelled", "unknown"})
 _EPISODE = re.compile(r"[A-Za-z0-9._:-]{1,128}")

@@ -384,6 +384,18 @@ def _notice_valid_conn(conn, fact):
     return child["status"] == "open" and child["parent_stream_id"] == fact["owner"]
 
 
+# Fired kinds no desk retargets. Their fact authorizes only the custody it names:
+# a handoff can move the subscription and leave an attempted notice on the source.
+_FACT_ADDRESSED = frozenset({"watch", "wake", "wake_urgent", "wake_missed", "reconciler"})
+
+
+def _fact_names_recipient(notice, fact):
+    if notice is None or notice["kind"] not in _FACT_ADDRESSED:
+        return True
+    generation = json.loads(notice["metadata"] or "{}").get("owner_generation")
+    return fact["owner"] == notice["recipient_stream_id"] and generation in (None, fact["owner_generation"])
+
+
 def prepare_inherited_watch_requests(conn, source, generation, target, target_generation, child):
     """Keep the desk's replay keys and stable watch IDs when two owners used the same request ID."""
     occupied = """SELECT request_id FROM v2_watch_wake WHERE owner=? AND owner_generation=?
@@ -405,8 +417,12 @@ def prepare_inherited_watch_requests(conn, source, generation, target, target_ge
                  (source, generation) + source_keys + target_keys)
 
 
-def move_watch_custody_conn(conn, source, generation, target, target_generation, *, child=None):
-    """Move an open owner's exact-generation custody in one transaction."""
+def move_watch_custody_conn(conn, source, generation, target, target_generation, *, child=None,
+                            defer_notices=False):
+    """Move an open owner's exact-generation custody in one transaction.
+
+    `defer_notices` (explicit handoff) moves only the subscription records; the
+    handoff custody writer alone decides whether each fired notice follows."""
     prior = _session(conn, source)
     if not prior or prior["status"] != "open" or prior["session_generation"] != generation:
         return 0  # Closed-owner recovery retains its manual restore path.
@@ -435,6 +451,8 @@ def move_watch_custody_conn(conn, source, generation, target, target_generation,
     else:
         conn.execute("UPDATE v2_watch_cancellations SET owner=?,owner_generation=? WHERE " + where,
                      (target, target_generation) + args)
+    if defer_notices:
+        return len(watches)
     # Fired facts also carry undelivered notices. Keep their immutable ids/body,
     # and project only recipient custody and its generation-bound digest.
     from store_routing import _outbound_notice_digest
@@ -463,10 +481,11 @@ def move_watch_custody_conn(conn, source, generation, target, target_generation,
 
 
 class _WatchWakeStoreMixin:
-    async def transfer_watch_custody(self, source, generation, target, target_generation):
+    async def transfer_watch_custody(self, source, generation, target, target_generation, *, defer_notices=False):
         def op(conn):
             with conn:
-                return move_watch_custody_conn(conn, source, generation, target, target_generation)
+                return move_watch_custody_conn(conn, source, generation, target, target_generation,
+                                               defer_notices=defer_notices)
         return await self.submit(op)
 
     async def register_watch_wake(self, kind, owner, generation, payload, *, now=None):
@@ -508,8 +527,10 @@ class _WatchWakeStoreMixin:
 
     async def watch_notice_valid(self, notice_id):
         def op(conn):
+            notice = conn.execute("SELECT kind, recipient_stream_id, metadata FROM v2_outbound_notices "
+                                  "WHERE notice_id=?", (notice_id,)).fetchone()
             facts = conn.execute("SELECT * FROM v2_watch_facts WHERE notice_id=?", (notice_id,)).fetchall()
-            return all(_notice_valid_conn(conn, f) for f in facts)
+            return all(_notice_valid_conn(conn, f) and _fact_names_recipient(notice, f) for f in facts)
         return await self.submit(op)
 
     async def evaluate_watch_wake(self, observations, *, now=None, root_binding=None):

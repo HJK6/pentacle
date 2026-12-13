@@ -5412,7 +5412,7 @@ class Server:
             result = await self.gate_queue.request(
                 msg["type"].rsplit(".", 1)[1], msg, msg.get("_auth_context") or {},
                 identity=Holds(self.store, composite)._identity,
-                front_desk=(lambda conn: owed.binding(conn).get("stream_id")) if owed else None,
+                front_desk=owed.binding if owed else None,
                 outbound=owed.outbound if owed else None,
             )
         except FeatureReadTimeout as exc:

@@ -510,13 +510,126 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
             if metadata.get(key)==gen: metadata[key]=tgen
         if (metadata.get('producer_stream_id'),metadata.get('producer_session_generation')) == (sid,gen):
             metadata.update(producer_stream_id=target,producer_session_generation=tgen)
-        from store_routing import _outbound_notice_digest
-        metadata_json=json.dumps(metadata,sort_keys=True,separators=(',',':'))
-        projected_digest=_outbound_notice_digest(notice['kind'],notice['dedupe_key'],target,
-            notice['tell_id'],notice['body'],metadata_json,notice['source_stream_id'] or '',notice['episode_id'] or '')
-        conn.execute('UPDATE v2_outbound_notices SET recipient_stream_id=?,metadata=?,payload_digest=? WHERE notice_id=?',
-                     (target,metadata_json,projected_digest,notice['notice_id']))
+        _readdress(conn,notice,target,metadata)
+    from coordination_holds import reassign_owner_holds_conn
+    reassign_owner_holds_conn(conn,sid,gen,target,tgen)
     _carry_routes(conn,cid,sid,gen,target,tgen)
+
+
+def _readdress(conn,notice,target,metadata):
+    from store_routing import _outbound_notice_digest
+    metadata_json=json.dumps(metadata,sort_keys=True,separators=(',',':'))
+    projected_digest=_outbound_notice_digest(notice['kind'],notice['dedupe_key'],target,
+        notice['tell_id'],notice['body'],metadata_json,notice['source_stream_id'] or '',notice['episode_id'] or '')
+    conn.execute('UPDATE v2_outbound_notices SET recipient_stream_id=?,metadata=?,payload_digest=? WHERE notice_id=?',
+                 (target,metadata_json,projected_digest,notice['notice_id']))
+
+
+# Unclaimed and without attempt evidence: no claim, attempt, tell row (including a
+# pre-input receipt), pending managed proof or proof binding, even after a reset.
+_HANDOFF_CANDIDATES = """SELECT * FROM v2_outbound_notices n WHERE recipient_stream_id=?
+    AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0 AND lease_owner IS NULL
+    AND COALESCE(last_error,'')!='submission_proof_pending' AND proof_binding IS NULL
+    AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)
+    ORDER BY created_at,notice_id"""
+# Reserved digests an attachment carried: their receipt lives outside the row's tell.
+_ATTACHMENT_EVIDENCE = """SELECT a.value FROM v2_tell_deliveries t, json_each(CASE WHEN json_valid(t.reply)
+        THEN t.reply ELSE '{}' END,'$.delivery.front_desk_attachment.batch_ids') a
+    UNION SELECT a.value FROM v2_send_receipts r, json_each(CASE WHEN json_valid(r.meta_json)
+        THEN r.meta_json ELSE '{}' END,'$._input_proof.front_desk_attachment.batch_ids') a"""
+_RECIPIENT_SCALARS = ('owner_generation','authority_generation','root_generation')
+
+
+def _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_questions,attached):
+    """Decide from the original row whether `sid`@`gen` can hand this notice to `target`@`tgen`."""
+    from outbound_notices import (HANDOFF_STAYS, NOTICE_KIND_ASSISTANT_LANE_RULING,
+        NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT, NOTICE_KIND_NOTIFICATION_SNOOZED, lane_ruling_overdue_role,
+        notice_identity)
+    kind=notice['kind']
+    if kind in HANDOFF_STAYS: return False
+    if notice['notice_id'] in attached or metadata.get('reserved_into_notice_id') in attached: return False
+    # A linked subscription must already be exactly the successor's; zero facts are legal.
+    if any((f[0],f[1])!=(target,tgen) for f in conn.execute(
+            'SELECT owner,owner_generation FROM v2_watch_facts WHERE notice_id=?',(notice['notice_id'],))):
+        return False
+    if kind==NOTICE_KIND_NOTIFICATION_SNOOZED and metadata.get('notification_id') not in transferred_questions:
+        return False
+    # A lane ruling envelope never grants its role: T/H must already hold it in this snapshot.
+    rid=metadata.get('ruling_request_id')
+    if kind==NOTICE_KIND_ASSISTANT_LANE_RULING and not ruling_authority_pending_conn(conn,rid,target,tgen):
+        return False
+    if (kind==NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT and rid
+            and (role:=lane_ruling_overdue_role(notice['notice_id'],rid))):
+        from assistant_lane_rulings import overdue_recipient_is_current_conn
+        if not overdue_recipient_is_current_conn(conn,rid,role,target,tgen): return False
+    identity=notice_identity(kind)
+    fence_pair=next((pair for pair in identity.follow if pair[1]==identity.fence),None)
+    if fence_pair:
+        if (metadata.get(fence_pair[0]),metadata.get(fence_pair[1]))!=(sid,gen): return False
+    elif identity.fence and metadata.get(identity.fence)!=gen:
+        if identity.required or metadata.get(identity.fence) is not None: return False
+    # Any other source-named pair or recipient generation must be current (absent legacy fields stay).
+    if any(metadata.get(g) not in (None,gen) for s,g in identity.follow if metadata.get(s)==sid): return False
+    paired={key for pair in identity.follow+identity.fixed for key in pair}
+    return all(metadata.get(key) in (None,gen) for key in _RECIPIENT_SCALARS if key not in paired)
+
+
+def _follow_producer(conn,notice,metadata,source,target):
+    """Whether the notice may follow; matching pending producer state moves with it.
+
+    False when the producer still names this same notice for another recipient.
+    owed_due's notice is its own reference."""
+    from account_cap_monitor import POOL_NOTICES
+    from outbound_notices import NOTICE_KIND_EXTERNAL_WORK_DUE
+    if notice['kind'] in POOL_NOTICES:
+        from account_cap_monitor import follow_pending_notice_conn
+    elif notice['kind']==NOTICE_KIND_EXTERNAL_WORK_DUE:
+        from store_external_work import follow_pending_notice_conn
+    else:
+        return True
+    return follow_pending_notice_conn(conn,notice,metadata,source,target)
+
+
+def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
+    """Readdress never-attempted notices of `sid`@`gen` that can belong to `target`@`tgen`.
+
+    Per kind (outbound_notices.notice_identity): every check reads the original
+    metadata, seat pairs naming the source move as units, then scalar recipient
+    generations. Returns the moved notice ids.
+    """
+    from outbound_notices import notice_identity
+    candidates=conn.execute(_HANDOFF_CANDIDATES,(sid,)).fetchall()
+    attached={row[0] for row in conn.execute(_ATTACHMENT_EVIDENCE)} if candidates else set()
+    moved=[]
+    for notice in candidates:
+        metadata=json.loads(notice['metadata'] or '{}')
+        if not _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_questions,attached):
+            continue
+        if not _follow_producer(conn,notice,dict(metadata),(sid,gen),(target,tgen)):
+            continue
+        identity=notice_identity(notice['kind'])
+        for skey,gkey in identity.follow:
+            if (metadata.get(skey),metadata.get(gkey))==(sid,gen): metadata[skey],metadata[gkey]=target,tgen
+        paired={key for pair in identity.follow+identity.fixed for key in pair}
+        for key in ((identity.fence,) if identity.fence else ())+_RECIPIENT_SCALARS:
+            if key not in paired and metadata.get(key)==gen: metadata[key]=tgen
+        _readdress(conn,notice,target,metadata)
+        moved.append(notice['notice_id'])
+    return moved
+
+
+def handoff_custody_move_conn(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
+    """One writer transaction, taken before selection: unclaimed notices and live advisory holds follow a handoff."""
+    from coordination_holds import reassign_owner_holds_conn
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        notices=handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions)
+        holds=reassign_owner_holds_conn(conn,sid,gen,target,tgen)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return {'notices_moved':len(notices),'holds_moved':len(holds),'notice_ids':notices,'hold_ids':holds}
 
 
 # Unanswered direct operator routes whose CURRENT custody is a seat: resolved,
@@ -587,6 +700,14 @@ def effective_ruling(conn,row):
             row['_original_custody'][key]={'stream_id':row[sidkey],'generation':row[genkey]}
             row[sidkey],row[genkey]=successor(conn,row[sidkey],row[genkey])
     return row
+
+
+def ruling_authority_pending_conn(conn,rid,stream_id,generation):
+    """Whether the lane ruling is pending with (stream_id, generation) as its effective authority."""
+    row=effective_ruling(conn,conn.execute('SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?',
+                                          (rid,)).fetchone())
+    return bool(row and row['state']=='pending'
+                and (row['authority_stream_id'],row['authority_generation'])==(stream_id,generation))
 
 
 def transaction(conn,fn,registry=None):

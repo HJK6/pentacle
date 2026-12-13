@@ -18,7 +18,7 @@ import logging
 import os
 import sqlite3
 import time
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, NamedTuple
 import uuid
 
 from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
@@ -104,6 +104,74 @@ def notice_needle(tell_id: str) -> str:
 def ensure_notice_marker(tell_id: str, body: str) -> str:
     """Make the tell id observable in the recipient capture exactly once."""
     return build_notice_body(tell_id, body)
+
+
+def recipient_generation_key(kind: str) -> str | None:
+    """The metadata key whose generation delivery fences against the recipient's open session.
+
+    Mirrors the `_notification_answer_generation` and authority-generation
+    mapping in `OutboundNoticeQueue._deliver_claimed`; None when unfenced.
+    """
+    if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE:
+        return "recipient_generation"
+    if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
+                "thread_delivery", "error_alert"}:
+        return "root_generation"
+    if kind == "spawn_delivery_failed":
+        return "parent_generation"
+    if kind == "owed_due":
+        return "generation"
+    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
+        return "producer_session_generation"
+    if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
+                NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT, "gate_queue", "screen_lease_contended"}:
+        return "authority_generation"
+    return None
+
+
+def lane_ruling_overdue_role(notice_id: str, rid: str) -> str | None:
+    """Overdue rows share the result kind with terminal ruling notices; the id names the role."""
+    requester_notice = f"assistant-lane-ruling-overdue:{rid}"
+    if notice_id == requester_notice or notice_id.startswith(requester_notice + ":"):
+        return "requester"
+    if notice_id.startswith(f"assistant-lane-ruling:{rid}:overdue:"):
+        return "authority"
+    return None
+
+
+_PRODUCER = ("producer_stream_id", "producer_session_generation")
+# Kinds a handoff never readdresses: an answer belongs to its asking generation
+# (notifications store owner of record); a cap reminder and a revoked screen
+# lease are about that seat itself.
+HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked"})
+# Delivery forwards these fences only when present (legacy rows lack them).
+_OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
+# Fences only the kind's registered guard checks; delivery forwards no wire field for them.
+GUARD_FENCES = {NOTICE_KIND_TREE_IDLE: "root_generation", NOTICE_KIND_LANE_DIGEST: "root_generation",
+                "account_pool_cap_warning": "recipient_generation",
+                "account_pool_meter_problem": "recipient_generation",
+                "account_pool_meter_recovered": "recipient_generation",
+                NOTICE_KIND_EXTERNAL_WORK_DUE: "recipient_generation"}
+
+
+class NoticeIdentity(NamedTuple):
+    """How a kind names seats. A pair is (stream key, generation key), rewritten only as a unit."""
+
+    follow: tuple[tuple[str, str], ...]  # pairs that follow the recipient
+    fixed: tuple[tuple[str, str], ...]  # pairs naming another subject
+    fence: str | None  # the generation delivery or its guard checks against the recipient
+    required: bool  # whether a row without the fence can still be delivered
+
+
+def notice_identity(kind: str) -> NoticeIdentity:
+    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
+        return NoticeIdentity((_PRODUCER,), (), _PRODUCER[1], True)
+    if kind in {"account_cap_reminder", "account_cap_blocker"}:
+        # stream/generation name the capped seat; only the blocker's recipient follows.
+        return NoticeIdentity((_PRODUCER,), (("stream", "generation"),),
+                              "recipient_generation" if kind == "account_cap_blocker" else None, True)
+    return NoticeIdentity((_PRODUCER,), (), recipient_generation_key(kind) or GUARD_FENCES.get(kind),
+                          kind not in _OPTIONAL_FENCES)
 
 
 @dataclass(frozen=True)
@@ -477,6 +545,9 @@ class OutboundNoticeQueue:
                     message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "owed_due":
                 message["_notification_answer_generation"] = metadata["generation"]
+            if kind in {"gate_queue", "screen_lease_contended"} and metadata.get("authority_generation"):
+                # Desk-addressed: the claim retargets to the current desk first.
+                message["_notification_answer_generation"] = metadata["authority_generation"]
             if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
                 message["_notification_answer_generation"] = metadata["producer_session_generation"]
             if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
@@ -493,15 +564,7 @@ class OutboundNoticeQueue:
                 if kind == NOTICE_KIND_ASSISTANT_LANE_RULING:
                     message["_assistant_lane_ruling_request_id"] = metadata["ruling_request_id"]
                 elif kind == NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT and (rid := metadata.get("ruling_request_id")):
-                    # Existing overdue rows share the result kind with terminal ruling notices.
-                    requester_notice = f"assistant-lane-ruling-overdue:{rid}"
-                    notice_id = str(row["notice_id"])
-                    role = None
-                    if notice_id == requester_notice or notice_id.startswith(requester_notice + ":"):
-                        role = "requester"
-                    elif notice_id.startswith(f"assistant-lane-ruling:{rid}:overdue:"):
-                        role = "authority"
-                    if role:
+                    if role := lane_ruling_overdue_role(str(row["notice_id"]), rid):
                         from assistant_lane_rulings import overdue_recipient_is_current_conn
 
                         message["_assistant_lane_ruling_overdue_check"] = partial(

@@ -153,6 +153,7 @@ class ScreenLeaseStoreMixin:
                         }
                         if not binding["stream_id"]:
                             raise ValueError("screen_front_desk_unavailable")
+                        data["authority_generation"] = binding.get("generation")
                         _notice(
                             conn,
                             "screen_lease_contended",

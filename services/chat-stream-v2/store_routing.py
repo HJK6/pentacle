@@ -401,7 +401,8 @@ def _retarget_front_desk_notice_conn(
             principal = {"stream_id": recipient[0], "session_generation": recipient[1]}
     elif not front_desk:
         return None
-    if not (tracking or completion or report or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children"}
+    if not (tracking or completion or report or row["kind"] in {"assistant_lane_ruling_result", "operator_close_children",
+                                                                 "gate_queue", "screen_lease_contended"}
             or (row["kind"] == "lane_digest" and metadata.get("front_desk_digest"))):
         return None
     if not tracking and ((not completion and row["recipient_stream_id"] not in front_desk_aliases_conn(conn, front_desk))
