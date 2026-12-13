@@ -183,8 +183,10 @@ def test_counts_and_rows_come_from_one_snapshot(tmp_path):
 
             def insert(conn):
                 now = time.time()
-                conn.execute("INSERT INTO holds VALUES(?,?,'hostx:v2-a','race',?,?,NULL,NULL)",
-                             (f"race-{self.calls}", f"hostx:race-{self.calls}", _stamp(now), _stamp(now + 600)))
+                for part in "ab":
+                    conn.execute("INSERT INTO holds VALUES(?,?,'hostx:v2-a','race',?,?,NULL,NULL)",
+                                 (f"race-{self.calls}{part}", f"hostx:race-{self.calls}{part}",
+                                  _stamp(now), _stamp(now + 600)))
                 conn.commit()
             await self.store.submit(insert)
             return result
@@ -205,7 +207,7 @@ def test_counts_and_rows_come_from_one_snapshot(tmp_path):
         assert reply["counts"][name] == len(reply[name])
     assert reply["live"] == sum(reply["counts"].values()) == sum(len(reply[k]) for k in ("admission", "holds", "screen"))
     # The cap never changes the count, which still matches one snapshot.
-    assert len(capped["holds"]) == 1 and capped["counts"]["holds"] > reply["counts"]["holds"] >= 1
+    assert len(capped["holds"]) == 1 and capped["counts"]["holds"] == reply["counts"]["holds"] + 2
 
 
 @pytest.mark.parametrize("dedup", [

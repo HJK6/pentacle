@@ -521,18 +521,15 @@ class RestartNotice:
         """Shared read-only window inventory, with counts independent of row caps.
 
         One statement reads every kind, so rows and counts come from one
-        snapshot; counts are taken from the uncapped rows before the cap."""
-        present = {row["name"] for row in await self._rows(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN (" +
-            ",".join("?" * len(WINDOW_KINDS)) + ")", tuple(kind[1] for kind in WINDOW_KINDS))}
+        snapshot; counts are taken from the uncapped rows before the cap. Every
+        table is required: a missing one raises, so no live window reads as none."""
         parts, args = [], []
         for rank, (_name, table, columns, where, order) in enumerate(WINDOW_KINDS):
-            if table in present:
-                padded = [*columns, *["NULL"] * (4 - len(columns))]
-                parts.append(f"SELECT {rank} AS k, " + ", ".join(f"{c} AS c{i}" for i, c in enumerate(padded)) +
-                             f", {order} AS o FROM {table} WHERE {where}")
-                args.append(now)
-        rows = await self._rows(" UNION ALL ".join(parts) + " ORDER BY k, o", tuple(args)) if parts else []
+            padded = [*columns, *["NULL"] * (4 - len(columns))]
+            parts.append(f"SELECT {rank} AS k, " + ", ".join(f"{c} AS c{i}" for i, c in enumerate(padded)) +
+                         f", {order} AS o FROM {table} WHERE {where}")
+            args.append(now)
+        rows = await self._rows(" UNION ALL ".join(parts) + " ORDER BY k, o", tuple(args))
         result: dict[str, Any] = {"counts": {}}
         for rank, (name, _table, columns, _where, _order) in enumerate(WINDOW_KINDS):
             found = [{c: row[f"c{i}"] for i, c in enumerate(columns)} for row in rows if row["k"] == rank]
