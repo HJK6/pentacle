@@ -477,6 +477,9 @@ class OutboundNoticeQueue:
                     message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "owed_due":
                 message["_notification_answer_generation"] = metadata["generation"]
+            if kind in {"gate_queue", "screen_lease_contended"} and metadata.get("authority_generation"):
+                # Desk-addressed: the claim retargets to the current desk first.
+                message["_notification_answer_generation"] = metadata["authority_generation"]
             if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
                 message["_notification_answer_generation"] = metadata["producer_session_generation"]
             if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
