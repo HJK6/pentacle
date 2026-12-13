@@ -3129,6 +3129,20 @@ class _RoutingStoreMixin:
 
         return await self.submit(_op)
 
+    async def renew_outbound_notice_lease(self, notice_id: str, *, owner: str, lease_s: float) -> bool:
+        lease_until = time.time() + max(0.1, float(lease_s))
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                """UPDATE v2_outbound_notices SET lease_until=?
+                   WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL""",
+                (lease_until, notice_id, owner),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+
+        return await self.submit(_op)
+
     async def fail_outbound_notice(
         self,
         notice_id: str,

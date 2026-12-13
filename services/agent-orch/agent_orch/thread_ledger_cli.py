@@ -5,7 +5,7 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
 ))
-FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "since",
+FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "since", "outbox",
           "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words", "blocked")
 
 
@@ -39,7 +39,10 @@ def register(subparsers, handler):
     timeline.add_argument("--kind")
     timeline.add_argument("--limit", type=int)
     timeline.add_argument("--before")
-    verb(actions, "audit", "Count gaps and list open tagged instructions").add_argument("--since")
+    audit = verb(actions, "audit", "Count gaps and list open tagged instructions")
+    audit.add_argument("--since")
+    audit.add_argument("--outbox", action="store_true", default=None,
+                       help="List terminal outbox rows since --since and pending rows past their deadline")
     verb(actions, "rebuild", "Reconstruct the timeline from its source records")
     brief = verb(actions, "brief", "Read a goal or lane briefing").add_mutually_exclusive_group(required=True)
     brief.add_argument("--goal")

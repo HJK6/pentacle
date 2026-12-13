@@ -27,6 +27,8 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"name": "thread.filing.enabled", "value": "on"}),
     (["brief", "--lane", "wl-example"], "brief", {"lane": "wl-example"}),
     (["audit"], "audit", {}),
+    (["audit", "--outbox", "--since", "2026-12-13T00:00:00Z"], "audit",
+     {"outbox": True, "since": "2026-12-13T00:00:00Z"}),
     (["rebuild"], "rebuild", {}),
     (["tag", "add", "--subject", "direct_message:input", "--tag", "none", "--none-reason", "No intake lane"],
      "tag.add", {"subject": "direct_message:input", "tag": "none", "none_reason": "No intake lane"}),

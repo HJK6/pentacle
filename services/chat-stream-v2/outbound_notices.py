@@ -10,6 +10,7 @@ notices enter here so a restart cannot lose a report or reconciler tell.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -528,16 +529,17 @@ class OutboundNoticeQueue:
                 if result:
                     message["_thread_desk_timing"] = ResolvedTiming(*result)
             deliver_notice = getattr(self.comms, "deliver_outbound_notice", None)
-            if callable(deliver_notice):
-                reply = await deliver_notice(
-                    message,
-                    check_existing=int(row.get("attempts") or 0) > 1,
-                )
-            else:
-                # Small in-process test transports and older adapters expose
-                # only the established tell seam. Production Comms always has
-                # deliver_outbound_notice, which is where marker scans live.
-                reply = await self.comms.tell(message)
+            async with self._lease_renewed(row):
+                if callable(deliver_notice):
+                    reply = await deliver_notice(
+                        message,
+                        check_existing=int(row.get("attempts") or 0) > 1,
+                    )
+                else:
+                    # Small in-process test transports and older adapters expose
+                    # only the established tell seam. Production Comms always has
+                    # deliver_outbound_notice, which is where marker scans live.
+                    reply = await self.comms.tell(message)
         except Exception as exc:  # noqa: BLE001 - durable failure state below
             if desk_copy:
                 outcome = await self._attempted_desk_copy(row)
@@ -630,6 +632,26 @@ class OutboundNoticeQueue:
         if callback is not None:
             await callback(row)
         return "delivered"
+
+    @asynccontextmanager
+    async def _lease_renewed(self, row: dict[str, Any]):
+        """Keep this owner's claim while a pane step outlives the lease."""
+        lease_s = max(0.1, float(self.config.lease_s))
+        renew_lease = getattr(self.store, "renew_outbound_notice_lease", None)
+
+        async def renew() -> None:
+            while callable(renew_lease):
+                await asyncio.sleep(lease_s / 3)
+                if not await renew_lease(str(row["notice_id"]), owner=self.owner, lease_s=lease_s):
+                    return
+
+        task = asyncio.create_task(renew())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def _attempted_desk_copy(self, row, *, proof_pending=False):
         """Once attempted, enter only original-generation evidence reconciliation."""

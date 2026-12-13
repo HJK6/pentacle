@@ -358,3 +358,59 @@ def test_managed_attempt_bound_terminal_enqueues_one_outcome(tmp_path):
     saved, outcomes = _managed(tmp_path, notice_age=40, attempt_age=39, claims=9)
     assert saved["terminal_reason"] == "submission_proof_unavailable"
     assert [o["dedupe_key"] for o in outcomes] == [f"outcome:{saved['notice_id']}"]
+
+
+def test_lease_renewed_during_pane_step():
+    async def body(store):
+        rival = OutboundNoticeQueue(store, _PendingComms(), config=_config(), owner="rival")
+        stolen = []
+
+        class _SlowPane:
+            calls = 0
+
+            async def deliver_outbound_notice(self, message, *, check_existing=False):
+                self.calls += 1
+                for _ in range(6):
+                    await asyncio.sleep(0.06)
+                    stolen.append(await store.claim_outbound_notice(
+                        message["tell_id"], owner=rival.owner, lease_s=0.1, force=True))
+                return {"type": "tell.ok", "delivery_status": "delivered", "submission_confirmed": True}
+
+        pane = _SlowPane()
+        queue = OutboundNoticeQueue(store, pane, config=_config())
+        await _enqueue(queue, "n-slow", age_s=1.0)
+        assert await queue.deliver_now("n-slow") is True
+        assert stolen == [None] * 6 and pane.calls == 1
+        assert (await _row(store, "n-slow"))["delivered_at"]
+    _run(body)
+
+
+# C6 ---------------------------------------------------------------------
+
+def test_audit_outbox_lists_terminal_and_overdue_rows(tmp_path):
+    import time
+    from test_assistant_composite_addressing import SEAT_A, _run as _harness_run
+    from test_thread_brief import OPERATOR
+    from test_thread_peer_ingress import setup_filing
+
+    async def journey(h):
+        ledger, _ = await setup_filing(h)
+        since = notices_module._iso_from_epoch(time.time() - 5)
+        queue = OutboundNoticeQueue(h.store, _RaisingComms("unknown_session"), config=_config())
+        for notice_id, age in (("n-audit-term", 1.0), ("n-audit-old", PAST), ("n-audit-fresh", 1.0)):
+            await queue.enqueue(kind="test", dedupe_key=f"test:{notice_id}", recipient_stream_id=SEAT_A,
+                                tell_id=notice_id, body="audit body", source_stream_id=None,
+                                created_at=notices_module._iso_from_epoch(time.time() - age))
+        await queue.deliver_now("n-audit-term")
+        result = await ledger.request("audit", {"outbox": True, "since": since}, OPERATOR)
+        terminal = {r["notice_id"]: r for r in result["outbox"]["terminal"]}
+        overdue = {r["notice_id"]: r for r in result["outbox"]["overdue"]}
+        assert set(terminal) == {"n-audit-term"}
+        assert set(overdue) == {"n-audit-old"}
+        row = terminal["n-audit-term"]
+        assert (row["kind"], row["recipient"], row["attempts"]) == ("test", SEAT_A, 1)
+        assert "unknown_session" in row["reason"]
+        assert "terminal n-audit-term test to" in result["text"]
+        assert "overdue n-audit-old test to" in result["text"]
+
+    _harness_run(tmp_path, journey)
