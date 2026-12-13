@@ -412,9 +412,58 @@ def test_control_host_and_id_fields(monkeypatch, argv, fields):
     assert payload == fields
 
 
-def test_signal_group_treats_eperm_from_a_zombie_leader_as_gone(monkeypatch):
+class _MockChild:
+    """A child process that never signals for real; `exit_after` seconds, or never."""
+
+    def __init__(self, exit_after=None):
+        self.pid, self.returncode, self._done = 424242, None, asyncio.Event()
+        if exit_after is not None:
+            asyncio.get_running_loop().call_later(exit_after, self.exit)
+
+    def exit(self):
+        self.returncode = -15
+        self._done.set()
+
+    async def wait(self):
+        await self._done.wait()
+        return self.returncode
+
+
+def _deny_killpg(monkeypatch, sent):
     def killpg(pgid, signum):
-        raise PermissionError(1, "Operation not permitted")
+        sent.append(signum)
+        if signum != 0:
+            raise PermissionError(1, "Operation not permitted")
 
     monkeypatch.setattr(gate_cli.os, "killpg", killpg)
-    assert gate_cli._signal_group(12345, 0) is False
+
+
+STOP_FAILED = getattr(gate_cli, "STOP_FAILED", 70)
+
+
+@pytest.mark.parametrize("exit_after,expected", [(None, STOP_FAILED), (0.05, TIMED_OUT)],
+                         ids=["live_child_denied", "zombie_leader_exited"])
+def test_denied_stop_is_bounded_and_only_an_established_exit_counts(monkeypatch, capsys, exit_after, expected):
+    # No real signal is sent: killpg is mocked and denies SIGTERM and SIGKILL.
+    sent = []
+    _deny_killpg(monkeypatch, sent)
+
+    async def run():
+        child = _MockChild(exit_after)
+
+        async def spawn(*args, **kwargs):
+            return child
+
+        async def watch(*args):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(gate_cli.asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(gate_cli, "_watch_lease", watch)
+        # The bound elapses at once, so the run must stop the (mock) group.
+        return await asyncio.wait_for(
+            gate_cli._run_child(None, {}, "hold", ["cmd"], 0.01, asyncio.Event(), 1, 0.2), 3)
+
+    assert asyncio.run(run()) == expected
+    assert gate_cli.signal.SIGTERM in sent
+    if expected == STOP_FAILED:
+        assert "could not stop" in capsys.readouterr().err

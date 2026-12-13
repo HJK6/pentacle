@@ -27,6 +27,7 @@ from .wsclient import _one_shot_rpc, _operator_envelope_rpc, coordination_once
 REFUSED = 69
 TIMED_OUT = 124
 CANCELLED = 125
+STOP_FAILED = 70
 PREFIX = "coordination.queue."
 RPC_SECONDS = 10
 BUSY_RETRIES = 3
@@ -194,27 +195,41 @@ async def _watch_lease(config, claim, interrupted, interval):
         # running. Its local timeout and process group still apply.
 
 
+class StopFailed(Exception):
+    """The command's process group refused SIGTERM and SIGKILL and did not exit."""
+
+
 def _signal_group(pgid, signum):
     try:
         os.killpg(pgid, signum)
     except ProcessLookupError:
         return False
-    except PermissionError:
-        # macOS: a group whose leader is already a zombie answers EPERM; it has exited.
-        return False
     return True
 
 
+async def _exited_within(process, seconds):
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(process.wait()), timeout=seconds)
+    return process.returncode is not None
+
+
 async def _stop_group(process, grace):
-    if not _signal_group(process.pid, signal.SIGTERM):
+    try:
+        if not _signal_group(process.pid, signal.SIGTERM):
+            return
+        deadline = time.monotonic() + grace
+        while _signal_group(process.pid, 0):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                _signal_group(process.pid, signal.SIGKILL)
+                break
+            await asyncio.sleep(min(0.1, left))
+    except PermissionError:
+        # macOS answers EPERM for a group whose leader is already a zombie.
+        # Only an exit the child reports within the grace counts as stopped.
+        if not await _exited_within(process, grace):
+            raise StopFailed(process.pid) from None
         return
-    deadline = time.monotonic() + grace
-    while _signal_group(process.pid, 0):
-        left = deadline - time.monotonic()
-        if left <= 0:
-            _signal_group(process.pid, signal.SIGKILL)
-            break
-        await asyncio.sleep(min(0.1, left))
     await process.wait()
 
 
@@ -233,12 +248,17 @@ async def _run_child(config, claim, hold_id, command, bound, interrupted, interv
     child = asyncio.create_task(process.wait())
     stop = asyncio.create_task(interrupted.wait())
     monitor = asyncio.create_task(_watch_lease(config, claim, interrupted, interval))
+    stuck = False
     try:
         done, _ = await asyncio.wait((child, stop, monitor), timeout=bound, return_when=asyncio.FIRST_COMPLETED)
         if child in done:
             code = child.result()
             return code if code >= 0 else 128 - code
-        await _stop_group(process, grace)
+        try:
+            await _stop_group(process, grace)
+        except StopFailed:
+            stuck = True
+            return STOP_FAILED
         if monitor in done:
             return monitor.result()
         return CANCELLED if done else TIMED_OUT
@@ -246,9 +266,19 @@ async def _run_child(config, claim, hold_id, command, bound, interrupted, interv
         for task in (stop, monitor):
             task.cancel()
         await asyncio.gather(stop, monitor, return_exceptions=True)
-        if not child.done():
-            await _stop_group(process, grace)
-        await child
+        if not child.done() and not stuck:
+            try:
+                await _stop_group(process, grace)
+            except StopFailed:
+                stuck = True
+        if stuck and not child.done():
+            # Never wait without bound on a child that refused to stop.
+            print(f"agent-orch gate: could not stop process group {process.pid}: permission denied",
+                  file=sys.stderr)
+            child.cancel()
+            await asyncio.gather(child, return_exceptions=True)
+        else:
+            await child
 
 
 async def _release(config, claim, code, interval):

@@ -62,6 +62,7 @@ unconfirmed, the launcher warns and keeps the completed command’s exit code.
 | --- | --- |
 | 2 | CLI usage error |
 | 69 | Booking refused, queue unsupported or store retries exhausted before the command started |
+| 70 | The command's process group refused SIGTERM and SIGKILL and had not exited within the grace; it may still run |
 | 124 | Command reached the runtime bound |
 | 125 | Request was cancelled or the launcher was interrupted |
 | 126 or 127 | Command could not be started or was missing, respectively |
