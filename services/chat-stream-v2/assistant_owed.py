@@ -134,8 +134,8 @@ def close_item(conn,stream,oid,kind,ref,reason,now):
     if item['state']!='open':raise ValueError('assistant_owed_not_open')
     import owed_followup
     task=owed_followup.kind_of(conn,oid)=='task'
-    # A task reminder closes only on the user's word; delivering or reading a nudge never completes it.
-    if task!=(kind in {'done','cancelled'}) and kind!='void':raise ValueError('assistant_owed_task_close_invalid')
+    # A task reminder closes only on the user's own done or cancel; delivery, a desk void or reading a nudge never completes it.
+    if task!=(kind in {'done','cancelled'}):raise ValueError('assistant_owed_task_close_invalid')
     if kind=='void':reason=text(reason,20,300);ref=''
     elif kind=='delivered':
         evidence=publication(conn,stream,ref)
@@ -281,8 +281,8 @@ class OwedItems:
         if conn.execute('SELECT 1 FROM v2_assistant_owed_receipt WHERE notice_key=?',(key,)).fetchone():return
         f=fup.row(conn,oid);item=conn.execute("SELECT state FROM v2_assistant_owed WHERE owed_id=?",(oid,)).fetchone()
         current=bool(f and item and item['state']=='open' and f['revision']==rev and f['state']=='active' and f['sent']+1==int(occ))
-        conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,state,delivered_at) VALUES(?,?,?,?,?,?,?,?)',
-            (key,oid,rev,occ,notice['recipient_stream_id'],'promise','delivered' if current else 'stale',delivered_at))
+        conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,state,due_at,delivered_at) VALUES(?,?,?,?,?,?,?,?,?)',
+            (key,oid,rev,occ,notice['recipient_stream_id'],'promise','delivered' if current else 'stale',f['next_at'] if f else None,delivered_at))
         if current:
             after=dict(f,sent=f['sent']+1)
             nxt=fup.iso(instant(delivered_at)+timedelta(seconds=f['interval_s'])) if fup.remaining(after) else None
@@ -332,10 +332,11 @@ class OwedItems:
         nxt,nocc=fup.reschedule(after,nowdt,min_date=fup.date.fromisoformat(last) if last else None,base=None if snoozed else f['next_at'])
         event={'stream_id':stream,'provider':'composite','kind':'ASSIST_TEXT','text':f['body'],'message_id':'publication:'+pub,
             'reply_to_message_id':None,'reply_to_question_id':None,'publish_kind':'prose','attachments':[],'timestamp':stamped,
-            'note_type':'reminder','ref':'owed:'+oid,
+            'note_type':'reminder','ref':'owed:'+oid,'origin':'daemon_reminder',
             'raw':{'assistant_composite':True,'publish_kind':'prose','dispatch_id':'','reply_to_message_id':None,'reply_to_question_id':None,
-                'actor_stream_id':target,'attachment_ids':[],'evidence_refs':[],'response_state':'final','actor_generation':generation,
-                'published_by':{'stream_id':target,'generation':generation},'note_type':'reminder','ref':'owed:'+oid}}
+                'actor_stream_id':target,'attachment_ids':[],'evidence_refs':[],'response_state':'final',
+                # Authorized by the bound desk but never the desk's own turn: no actor_generation, so the turn mirror cannot claim it.
+                'origin':'daemon_reminder','published_by':{'stream_id':target,'generation':generation},'note_type':'reminder','ref':'owed:'+oid}}
         payload={'composite_stream_id':stream,'dispatch_id':'','reply_to_message_id':None,'reply_to_question_id':None,'publish_kind':'prose',
             'message':f['body'],'attachment_ids':[],'evidence_refs':[],'response_state':'final','note_type':'reminder','ref':'owed:'+oid}
         conn.execute('SAVEPOINT nudge')
@@ -350,8 +351,8 @@ class OwedItems:
                     if str(exc).split(':',1)[0] not in DESK_UNAVAILABLE:raise
                     # The bound desk cannot publish now; keep the reminder due and retry on a later pass.
                     conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');return []
-                conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,publication_key,collapsed,delivered_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                    (key,oid,rev,occ,target,'task',pub,skipped,stamped))
+                conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,publication_key,collapsed,due_at,delivered_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                    (key,oid,rev,occ,target,'task',pub,skipped,f['next_at'],stamped))
             conn.execute('UPDATE v2_assistant_owed_followup SET sent=sent+?,last_sent_at=?,next_at=?,next_occ=?,last_occ=?,snooze_until=NULL,updated_at=? WHERE owed_id=? AND revision=?',
                 (1 if stored else 0,stamped if stored else f['last_sent_at'],nxt,nocc,last,stamped,oid,rev))
             conn.execute('RELEASE nudge')
@@ -438,4 +439,5 @@ class OwedItems:
         import owed_followup as fup
         return await self.store.submit(lambda conn:fup.reply_reminder(conn,self.composite.config.stream_id,input_identity))
     async def nudge_receipt(self,publication_key):
-        return bool(await self.store.submit(lambda conn:conn.execute('SELECT 1 FROM v2_assistant_owed_receipt WHERE publication_key=? LIMIT 1',(publication_key,)).fetchone()))
+        import owed_followup as fup
+        return bool(await self.store.submit(lambda conn:fup.nudge_owner(conn,self.composite.config.stream_id,'publication:'+publication_key)))

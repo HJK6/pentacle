@@ -5,6 +5,7 @@ optional local time and timezone, extra notices 0, N or unlimited) and lives in 
 tables so v2_assistant_owed keeps its shape. Delivery stays in assistant_owed.OwedItems.
 """
 from __future__ import annotations
+import hashlib
 import re
 import os
 from datetime import date, datetime, time as clock_time, timedelta, timezone
@@ -24,7 +25,7 @@ ACTIONS = ('remind', 'edit', 'done', 'cancel', 'snooze', 'pause', 'resume')
 
 DDL = ('''CREATE TABLE IF NOT EXISTS v2_assistant_owed_followup (
  owed_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('promise','task')),
- body TEXT NOT NULL DEFAULT '', interval_s INTEGER, local_time TEXT, tz TEXT, anchor TEXT,
+ body TEXT NOT NULL DEFAULT '', request_key TEXT NOT NULL DEFAULT '', interval_s INTEGER, local_time TEXT, tz TEXT, anchor TEXT,
  max_extra INTEGER, revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'active',
  next_at TEXT, next_occ TEXT, last_occ TEXT, snooze_until TEXT, sent INTEGER NOT NULL DEFAULT 0,
  last_sent_at TEXT, last_ref TEXT, last_evidence_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)''',
@@ -32,7 +33,7 @@ DDL = ('''CREATE TABLE IF NOT EXISTS v2_assistant_owed_followup (
        '''CREATE TABLE IF NOT EXISTS v2_assistant_owed_receipt (
  notice_key TEXT PRIMARY KEY, owed_id TEXT NOT NULL, revision INTEGER NOT NULL, occurrence TEXT NOT NULL,
  recipient TEXT NOT NULL, kind TEXT NOT NULL, publication_key TEXT, state TEXT NOT NULL DEFAULT 'delivered',
- collapsed INTEGER NOT NULL DEFAULT 0, delivered_at TEXT NOT NULL)''',
+ collapsed INTEGER NOT NULL DEFAULT 0, due_at TEXT, delivered_at TEXT NOT NULL)''',
        'CREATE INDEX IF NOT EXISTS idx_assistant_owed_receipt_publication ON v2_assistant_owed_receipt(publication_key)',
        'CREATE INDEX IF NOT EXISTS idx_assistant_owed_receipt_owed ON v2_assistant_owed_receipt(owed_id)')
 
@@ -137,11 +138,19 @@ def kind_of(conn, oid):
 
 
 def attach(conn, item):
-    """Add the follow-up setting to an item only when it has one."""
+    """Add the follow-up setting and recent receipts (with how late each was) to an item only when it has one."""
     fu = row(conn, item['owed_id'])
-    if fu: item = dict(item, followup={k: fu[k] for k in ('kind', 'interval_s', 'local_time', 'tz', 'max_extra', 'revision',
-        'state', 'next_at', 'snooze_until', 'sent', 'last_sent_at') if k in fu}, **({'text': fu['body']} if fu['kind'] == 'task' else {}))
-    return item
+    if not fu: return item
+    shown = {k: fu[k] for k in ('kind', 'interval_s', 'local_time', 'tz', 'max_extra', 'revision', 'state', 'next_at', 'snooze_until',
+                                'sent', 'last_sent_at')}
+    receipts = []
+    for r in conn.execute('SELECT occurrence,revision,state,collapsed,due_at,delivered_at FROM v2_assistant_owed_receipt WHERE owed_id=? '
+                          'ORDER BY delivered_at DESC LIMIT 5', (item['owed_id'],)):
+        r = dict(r)
+        r['late_s'] = max(0, round((owed_items.instant(r['delivered_at']) - owed_items.instant(r['due_at'])).total_seconds())) if r['due_at'] else None
+        receipts.append(r)
+    if receipts: shown['receipts'] = receipts
+    return dict(item, followup=shown, **({'text': fu['body']} if fu['kind'] == 'task' else {}))
 
 
 def remaining(fu):
@@ -150,11 +159,11 @@ def remaining(fu):
     return limit is None or fu['sent'] < limit
 
 
-def insert(conn, stream, oid, kind, now, fields, *, body='', next_at=None, next_occ=None, anchor=None):
+def insert(conn, stream, oid, kind, now, fields, *, body='', next_at=None, next_occ=None, anchor=None, request_key=''):
     stamp = iso(now)
-    conn.execute('INSERT INTO v2_assistant_owed_followup(owed_id,stream_id,kind,body,interval_s,local_time,tz,anchor,max_extra,'
-        'next_at,next_occ,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        (oid, stream, kind, body, fields['interval_s'], fields['local_time'], fields['tz'], anchor, fields['max_extra'],
+    conn.execute('INSERT INTO v2_assistant_owed_followup(owed_id,stream_id,kind,body,request_key,interval_s,local_time,tz,anchor,max_extra,'
+        'next_at,next_occ,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (oid, stream, kind, body, request_key, fields['interval_s'], fields['local_time'], fields['tz'], anchor, fields['max_extra'],
          next_at and iso(next_at), next_occ, stamp, stamp))
 
 
@@ -179,8 +188,10 @@ def remind(conn, stream, args, actor, generation, now, nowdt):
     """Open one private task reminder from an operator message (idempotent per message and text)."""
     body = owed_items.text(args.get('text'), 1, 500); mid = args.get('message_id')
     if args.get('spec_id') is not None or args.get('lane_id') is not None or not mid: raise ValueError('assistant_owed_target_invalid')
+    # The request identity is the user's message and the text first asked for; later edits to the text never change it.
+    request_key = hashlib.sha256(body.encode()).hexdigest()
     prior = conn.execute("SELECT o.owed_id FROM v2_assistant_owed o JOIN v2_assistant_owed_followup f ON f.owed_id=o.owed_id "
-        "WHERE o.stream_id=? AND o.source_id=? AND f.kind='task' AND f.body=? ORDER BY o.created_at LIMIT 1", (stream, mid, body)).fetchone()
+        "WHERE o.stream_id=? AND o.source_id=? AND f.kind='task' AND f.request_key=? ORDER BY o.created_at LIMIT 1", (stream, mid, request_key)).fetchone()
     if prior: return owed_items.get(conn, stream, prior[0])
     fields = schedule(args); first = occ = anchor = None
     if args.get('at') is not None: first = owed_items.instant(owed_items.due(args['at'], now))
@@ -192,7 +203,7 @@ def remind(conn, stream, args, actor, generation, now, nowdt):
     elif not first: raise invalid()
     item = owed_items.open_item(conn, stream, {'label': TASK_LABEL, 'message_id': mid, 'due': iso(first)}, actor, generation, now,
                                 opened_by='task:' + mid, source_ids=[mid], followup=False)
-    insert(conn, stream, item['owed_id'], 'task', nowdt, fields, body=body, next_at=first, next_occ=occ, anchor=anchor)
+    insert(conn, stream, item['owed_id'], 'task', nowdt, fields, body=body, next_at=first, next_occ=occ, anchor=anchor, request_key=request_key)
     return owed_items.get(conn, stream, item['owed_id'])
 
 
@@ -201,15 +212,26 @@ def candidates(conn, stream):
         "ON o.owed_id=f.owed_id WHERE f.stream_id=? AND f.kind='task' AND o.state='open' AND f.sent>=1 ORDER BY f.last_sent_at,f.owed_id", (stream,))]
 
 
-def resolve_message(conn, stream, evidence):
-    """The reminder one operator reply targets: its reply_to nudge, else the only nudged open task, else refuse."""
+def nudge_owner(conn, stream, reply):
+    """The one reminder of this conversation whose nudge `reply` (a publication reference) names, else None."""
+    if not reply.startswith('publication:'): return None
+    ids = {r[0] for r in conn.execute('SELECT r.owed_id FROM v2_assistant_owed_receipt r JOIN v2_assistant_owed_followup f ON f.owed_id=r.owed_id '
+                                      'WHERE r.publication_key=? AND f.stream_id=?', (reply[len('publication:'):], stream))}
+    return ids.pop() if len(ids) == 1 else None
+
+
+def resolve_message(conn, stream, evidence, named=None):
+    """The reminder one operator reply targets.
+
+    A reply target must name a nudge of this conversation; the single nudged open task is a fallback only when the
+    message has no reply target at all. An unrelated reply target is refused, never guessed around."""
     reply = evidence.get('reply_to_message_id') or ''
-    found = None
-    if reply.startswith('publication:'):
-        ids = {r[0] for r in conn.execute('SELECT owed_id FROM v2_assistant_owed_receipt WHERE publication_key=?', (reply[len('publication:'):],))}
-        if len(ids) == 1: found = ids.pop()
+    found = nudge_owner(conn, stream, reply)
     if found: return found
     pool = candidates(conn, stream)
+    if reply: raise ValueError('assistant_owed_reminder_ambiguous: the reply target is not a reminder nudge; name one of '
+                               + (', '.join(c['owed_id'] for c in pool) or 'none open'))
+    if named: return named
     if len(pool) == 1: return pool[0]['owed_id']
     raise ValueError('assistant_owed_reminder_ambiguous: name one of ' + (', '.join(c['owed_id'] for c in pool) or 'none open'))
 
@@ -217,10 +239,7 @@ def resolve_message(conn, stream, evidence):
 def reply_reminder(conn, stream, message_id):
     """The reminder a nudge reply belongs to, by reply target alone (for the dispatch and the reply gate)."""
     r = owed_items.route(conn, stream, message_id)
-    reply = (r['reply_to_message_id'] if r else '') or ''
-    if not reply.startswith('publication:'): return None
-    ids = {x[0] for x in conn.execute('SELECT owed_id FROM v2_assistant_owed_receipt WHERE publication_key=?', (reply[len('publication:'):],))}
-    return ids.pop() if len(ids) == 1 else None
+    return nudge_owner(conn, stream, (r['reply_to_message_id'] if r else '') or '')
 
 
 def reschedule(fu, now, *, min_date=None, base=None):
@@ -240,9 +259,8 @@ def act(conn, stream, action, args, now, nowdt):
     mid = args.get('by_message')
     if not mid: raise ValueError('assistant_owed_evidence_invalid')
     evidence = owed_items.source(conn, stream, 'message', mid)
-    oid = resolve_message(conn, stream, evidence) if not args.get('owed_id') else args['owed_id']
-    named = reply_reminder(conn, stream, mid)
-    if named and named != oid: raise ValueError('assistant_owed_reminder_mismatch')
+    oid = resolve_message(conn, stream, evidence, args.get('owed_id'))
+    if args.get('owed_id') and args['owed_id'] != oid: raise ValueError('assistant_owed_reminder_mismatch')
     item = owed_items.get(conn, stream, oid); fu = row(conn, oid)
     if not fu or (fu['kind'] != 'task' and action != 'edit'): raise ValueError('assistant_owed_not_found')
     if item['state'] != 'open':
@@ -267,8 +285,11 @@ def act(conn, stream, action, args, now, nowdt):
         fields.update(state='paused')
     elif action == 'resume':
         if fu['state'] != 'paused': raise ValueError('assistant_owed_followup_state')
-        nxt, occ = reschedule(fu, nowdt, min_date=date.fromisoformat(fu['last_occ']) if fu['last_occ'] else None)
-        fields.update(state='active', snooze_until=None, next_at=nxt, next_occ=occ)
+        # A first notice never sent, or a future time (a snooze included), is the reminder's own deadline and survives a pause.
+        if fu['next_at'] and (not fu['sent'] or owed_items.instant(fu['next_at']) > nowdt): fields.update(state='active')
+        else:
+            nxt, occ = reschedule(fu, nowdt, min_date=date.fromisoformat(fu['last_occ']) if fu['last_occ'] else None)
+            fields.update(state='active', snooze_until=None, next_at=nxt, next_occ=occ)
     elif action == 'edit':
         def pick(key, current): return args[key] if args.get(key) is not None else current
         merged = dict(fu)

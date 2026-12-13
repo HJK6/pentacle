@@ -41,7 +41,7 @@ Each outbox pass queues an overdue open item for the currently bound desk. The d
 
 ## Per-reminder follow-up
 
-Two outcomes stay separate. A **desk promise** closes on delivery evidence or a valid operator change, as above. A **private task reminder** stays open until the user marks it done or cancels it; sending or reading a nudge never completes it, and `--closes`, `--delivered-by`, `--withdrawn-by` and `--superseded-by` refuse a task (`assistant_owed_task_close_invalid`). A record with no follow-up row is the legacy one-shot and behaves exactly as before.
+Two outcomes stay separate. A **desk promise** closes on delivery evidence or a valid operator change, as above. A **private task reminder** stays open until the user marks it done or cancels it; sending or reading a nudge never completes it, and `--closes`, `--delivered-by`, `--withdrawn-by`, `--superseded-by` and a desk `--void` all refuse a task (`assistant_owed_task_close_invalid`); only the user's `done` or `cancel` closes one. A record with no follow-up row is the legacy one-shot and behaves exactly as before.
 
 ### Setting
 
@@ -49,8 +49,8 @@ One setting per reminder: an interval, an optional daily local time with an IANA
 
 Additive side tables hold it; `v2_assistant_owed` keeps its shape:
 
-- `v2_assistant_owed_followup`: kind (`promise` or `task`), the task text, the setting, schedule `revision`, state (`active` or `paused`), `next_at`, `sent`, and the last accepted operator message.
-- `v2_assistant_owed_receipt`: one row per delivered notice, keyed `<owed-id>:<revision>:<occurrence>`, with the publication key of a task nudge, a `stale` state for a late callback after an edit, and the count of collapsed slots.
+- `v2_assistant_owed_followup`: kind (`promise` or `task`), the task text, the immutable request key (a hash of the text first asked for), the setting, schedule `revision`, state (`active` or `paused`), `next_at`, `sent`, and the last accepted operator message.
+- `v2_assistant_owed_receipt`: one row per delivered notice, keyed `<owed-id>:<revision>:<occurrence>`, with the publication key of a task nudge, the slot's original `due_at` next to `delivered_at`, a `stale` state for a late callback after an edit, and the count of collapsed slots. `show` returns the latest receipts with `late_s`, so lateness is observable.
 
 ### Task reminders
 
@@ -60,9 +60,11 @@ agent-orch assistant owed remind --message-id <operator-message> --text "<approv
 agent-orch assistant owed remind --message-id <id> --text "..." --at +2h --every 1d --extra 2
 ```
 
-`--message-id` is the user's message that asked for it; the same message and text return the original reminder. A task takes no spec or lane. Its text lives only in the follow-up table: the owed `label` is the generic `private task reminder`, so briefs, lane summaries and outbox notices never carry it. `show` and `list` return it to the operator and current desk only.
+`--message-id` is the user's message that asked for it. The request identity is that message plus the text first asked for; a retry after the text was edited returns the original reminder, while a different text from the same message is a second reminder. A task takes no spec or lane. Its text lives only in the follow-up table: the owed `label` is the generic `private task reminder`, so briefs, lane summaries and outbox notices never carry it. `show` and `list` return it to the operator and current desk only.
 
-A nudge is one proactive prose publication in the private Bart chat (note type `reminder`, ref `owed:<id>`, key `reminder:<id>:r<revision>:o<occurrence>`), written by the daemon as the bound desk. No model runs and nothing goes to a lane or the outbox. The guard, receipt, publication and next time commit in one `BEGIN IMMEDIATE`, so an edit, pause, snooze or completion either lands first and voids the send, or lands after it; there is no uncertain attempt to retry. Live fan-out and push run after the commit and are best-effort; the durable event is the delivery. With no valid binding the reminder stays due and sends on a later pass.
+A nudge is one proactive prose publication in the private Bart chat (note type `reminder`, ref `owed:<id>`, key `reminder:<id>:r<revision>:o<occurrence>`), written by the daemon as the bound desk. No model runs and nothing goes to a lane or the outbox. The guard, receipt, publication and next time commit in one `BEGIN IMMEDIATE`, so an edit, pause, snooze or completion either lands first and voids the send, or lands after it; there is no uncertain attempt to retry. Live fan-out runs after the commit and is best-effort with no duplicate on retry; the durable event is the delivery. This change adds no mobile push for the Bart composite; a push hook is used only where the composite has one. The event carries `origin: daemon_reminder` and no `actor_generation`, so the desk's turn mirror and any desk-activity reader can tell it from a model turn, and it never changes desk activity. The current bound desk is only the authorized publisher.
+
+Only a refusal that means the desk cannot publish now (provenance or projection unavailable) holds a reminder silently; it stays due, never goes to a lane, and once the desk is back the next pass sends one nudge that keeps the original due time. Any other error rolls back that reminder alone, is logged once per schedule revision and listed in `OwedItems.faults`, and the other reminders in the pass carry on.
 
 ### Desk promises
 
@@ -81,9 +83,9 @@ The existing five-second outbox pass runs the due check from `next_at` with a re
 
 ### Changes and replies
 
-`done`, `cancel`, `snooze --until`, `pause`, `resume` and `edit` each require `--by-message <the user's message>`, which must be a later operator-written message and is never reused for a different change (an exact replay is a no-op). Every change bumps the schedule revision, which retires any queued notice for the old one. A snooze moves the next occurrence only, with no repeats before it expires, then the normal slots resume; pause, resume, edit and cancel affect that reminder alone.
+`done`, `cancel`, `snooze --until`, `pause`, `resume` and `edit` each require `--by-message <the user's message>`, which must be a later operator-written message and is never reused for a different change (an exact replay is a no-op). Every change bumps the schedule revision, which retires any queued notice for the old one. A snooze moves the next occurrence only, with no repeats before it expires, then the normal slots resume; pause, resume, edit and cancel affect that reminder alone. Resume keeps a first notice that was never sent and any future time (a snooze included); it only skips a repeat that came due while paused.
 
-The reminder is resolved from the message's reply target: a reply to a nudge maps through the receipt table to exactly one reminder. Without a reply target, the only open task that has been nudged is used; otherwise the verb refuses with `assistant_owed_reminder_ambiguous` and the candidate ids, and nothing changes. An explicit id that disagrees with the reply target is refused. A reply to a nudge is admitted even though a nudge is a proactive note (other proactive notes still refuse with `assistant_explicit_reply_unresolved`), and its dispatch carries `reminder_ref: <owed-id>` so the desk runs the verb without guessing. A reply to an ended reminder is admitted; the verb reports it is already closed and nothing re-arms. The desk handles the reply; the daemon does not parse a bare "done".
+The reminder is resolved from the message's reply target: a reply to a nudge maps through the receipt table, scoped to this conversation, to exactly one reminder. Only a message with no reply target at all may fall back to the one open task that has been nudged, or to an id the desk names. A reply target that is not a nudge of this conversation is refused with `assistant_owed_reminder_ambiguous` and the candidate ids, and nothing changes. An explicit id that disagrees with the reply target is refused. A reply to a nudge is admitted even though a nudge is a proactive note (other proactive notes still refuse with `assistant_explicit_reply_unresolved`), and its dispatch carries `reminder_ref: <owed-id>` so the desk runs the verb without guessing. A reply to an ended reminder is admitted; the verb reports it is already closed and nothing re-arms. The desk handles the reply; the daemon does not parse a bare "done".
 
 ## Validation and release boundary
 

@@ -604,3 +604,149 @@ def test_unbound_desk_is_the_only_silent_hold(tmp_path, monkeypatch, caplog):
             await tick(h); await tick(h)
         assert await nudges(h) == [] and not caplog.records and h.composite.owed.faults == {}
     run(tmp_path, body)
+
+
+# ---- advisor blockers and rulings A-F ----
+
+async def chat_reply(h, input_id, reply_to, text='done'):
+    """The real private reply path: composite accept_input on a reply, then the dispatch envelope the desk receives."""
+    route = await operator_reply(h, input_id, reply_to, text)
+    wire = json.loads(route['route_json'])['direct_envelope']['wire_body']
+    ref = [line.split(' ')[1] for line in wire.splitlines() if line.startswith('reminder_ref: ')]
+    return route, (ref[0] if ref else None)
+
+
+def test_pause_then_resume_keeps_a_once_reminders_deadline(tmp_path):
+    async def body(h):
+        clock = setup(h); item = await remind(h, at='+2h'); oid = item['owed_id']; due = (await fu(h, oid))['next_at']
+        for action in ('pause', 'resume'):
+            await h.route(action); await owed(h, action, owed_id=oid, by_message=action)
+        assert (await fu(h, oid))['next_at'] == due
+        clock.advance(7200); await tick(h)
+        assert len(await nudges(h)) == 1
+    run(tmp_path, body)
+
+
+def test_resume_keeps_a_future_snooze(tmp_path):
+    async def body(h):
+        clock = Clock(); clock.at('2027-01-04T12:00:00Z'); setup(h, clock)
+        item = await remind(h, local_time='09:00', tz=CHI, extra='unlimited'); oid = item['owed_id']
+        for action in ('snooze', 'pause', 'resume'):
+            await h.route(action); await owed(h, action, owed_id=oid, by_message=action, **({'until': '+3d'} if action == 'snooze' else {}))
+        state = await fu(h, oid); assert state['snooze_until'] is not None and state['state'] == 'active'
+        clock.advance(4 * 3600); await tick(h)
+        assert await nudges(h) == []
+        clock.advance(3 * 86400); await tick(h)
+        assert len(await nudges(h)) == 1  # the snooze itself still fires when it expires
+    run(tmp_path, body)
+
+
+def test_retry_of_remind_after_a_text_edit_is_the_same_reminder(tmp_path):
+    async def body(h):
+        setup(h); item = await remind(h, at='+2h'); oid = item['owed_id']
+        await h.route('edit'); await owed(h, 'edit', by_message='edit', owed_id=oid, text='Edited text')
+        again = (await owed(h, 'remind', message_id='req-a', at='+2h', text=TEXT))['item']
+        assert again['owed_id'] == oid and again['text'] == 'Edited text'
+        assert len((await owed(h, 'list'))['items']) == 1
+        other = (await owed(h, 'remind', message_id='req-a', at='+2h', text='A different request'))['item']
+        assert other['owed_id'] != oid  # the same message may ask for a second, different reminder
+    run(tmp_path, body)
+
+
+def test_desk_cannot_void_a_private_task(tmp_path):
+    async def body(h):
+        setup(h); item = await remind(h, at='+2h'); oid = item['owed_id']
+        with pytest.raises(ValueError, match='assistant_owed_task_close_invalid'):
+            await owed(h, 'close', owed_id=oid, void=True, reason='Example cancellation unrelated to a user message')
+        assert (await owed(h, 'show', owed_id=oid))['item']['state'] == 'open'
+        await h.route('stop'); assert (await owed(h, 'cancel', owed_id=oid, by_message='stop'))['item']['closed_kind'] == 'cancelled'
+    run(tmp_path, body)
+
+
+def test_nudge_is_marked_daemon_origin_and_leaves_desk_activity_unchanged(tmp_path):
+    async def body(h):
+        clock = setup(h); item = await remind(h, at='+1h')
+        def snapshot(c):
+            host, name = ROOT.split(':', 1)
+            return (c.execute('SELECT COUNT(*) FROM session_event_tail WHERE stream_id=?', (ROOT,)).fetchone()[0],
+                    dict(c.execute('SELECT * FROM sessions WHERE host=? AND session_name=?', (host, name)).fetchone()))
+        before, activity = await h.store.submit(snapshot), h.composite.activity_snapshot()
+        clock.advance(4000); await tick(h)
+        assert len(await nudges(h)) == 1
+        assert await h.store.submit(snapshot) == before and h.composite.activity_snapshot() == activity
+        event = await h.store.submit(lambda c: json.loads(c.execute("SELECT event_json FROM session_event_tail WHERE identity LIKE 'assistant-publish:reminder:%'").fetchone()[0]))
+        assert event['origin'] == 'daemon_reminder' and event['raw']['origin'] == 'daemon_reminder'
+        assert event['note_type'] == 'reminder' and 'actor_generation' not in event['raw']  # never mistaken for the desk's own turn
+    run(tmp_path, body)
+
+
+def test_outage_catches_up_once_with_the_original_due_time_visible(tmp_path, monkeypatch):
+    async def body(h):
+        clock = setup(h); item = await remind(h, at='+1h', interval='1d', extra='unlimited'); oid = item['owed_id']
+        due = (await fu(h, oid))['next_at']
+        original = h.composite._env_binding
+        monkeypatch.setattr(h.composite, '_env_binding', lambda: {})
+        clock.advance(3 * 3600)
+        for _ in range(3): await tick(h)
+        assert await nudges(h) == [] and await notices(h) == []  # never a lane or any fallback while unbound
+        monkeypatch.setattr(h.composite, '_env_binding', original)
+        await tick(h); await tick(h)
+        assert len(await nudges(h)) == 1
+        receipt = (await owed(h, 'show', owed_id=oid))['item']['followup']['receipts'][0]
+        assert receipt['due_at'] == due and receipt['late_s'] == 2 * 3600 and receipt['collapsed'] == 0
+    run(tmp_path, body)
+
+
+def test_unrelated_reply_target_is_refused_not_guessed(tmp_path):
+    async def body(h):
+        clock = setup(h); item = await remind(h, at='+1h', interval='1d', extra='unlimited')
+        clock.advance(4000); await tick(h)
+        earlier = await h.route('earlier')
+        route, ref = await chat_reply(h, 'op-u', 'earlier')  # admitted as an ordinary reply, but not to the nudge
+        assert ref is None
+        with pytest.raises(ValueError, match='assistant_owed_reminder_ambiguous'):
+            await owed(h, 'done', by_message='op-u')
+        with pytest.raises(ValueError, match='assistant_owed_reminder_ambiguous'):
+            await owed(h, 'done', by_message='op-u', owed_id=item['owed_id'])
+        assert (await owed(h, 'show', owed_id=item['owed_id']))['item']['state'] == 'open'
+        # The same word with no reply target at all still resolves to the only nudged reminder.
+        await h.route('op-plain'); assert (await owed(h, 'snooze', by_message='op-plain', until='+2d'))['item']['owed_id'] == item['owed_id']
+    run(tmp_path, body)
+
+
+def test_reminder_lookups_are_scoped_to_the_conversation(tmp_path):
+    async def body(h):
+        clock = setup(h); item = await remind(h, at='+1h', interval='1d', extra='unlimited')
+        clock.advance(4000); await tick(h)
+        key = 'reminder:owed-foreign:r1:o1'
+        def foreign(c):
+            c.execute("INSERT INTO v2_assistant_owed_followup(owed_id,stream_id,kind,created_at,updated_at) VALUES('owed-foreign','other:assistant','task','x','x')")
+            c.execute("INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,publication_key,delivered_at) "
+                      "VALUES('owed-foreign:1:1','owed-foreign',1,'1','r','task',?,'2027-01-01T00:00:00Z')", (key,)); c.commit()
+        await h.store.submit(foreign)
+        await h.route('op-f', reply_to='publication:' + key)
+        assert await h.composite.owed.reminder_for('op-f') is None and not await h.composite.owed.nudge_receipt(key)
+        with pytest.raises(ValueError, match='assistant_owed_reminder_ambiguous'):
+            await owed(h, 'done', by_message='op-f')
+        with pytest.raises(ValueError, match='assistant_owed_reminder_ambiguous'):
+            await owed(h, 'done', by_message='op-f', owed_id='owed-foreign')
+        with pytest.raises(ValueError, match='assistant_explicit_reply_unresolved'):
+            await h.composite.accept_input({'message': 'done', 'msg_id': 'op-g', 'request_id': 'op-g', 'reply_to_message_id': 'publication:' + key},
+                                           operator_principal='operator:fixture')
+        assert (await owed(h, 'show', owed_id=item['owed_id']))['item']['state'] == 'open'
+    run(tmp_path, body)
+
+
+def test_snooze_through_the_real_reply_path(tmp_path):
+    async def body(h):
+        clock = Clock(); clock.at('2027-01-04T12:00:00Z'); setup(h, clock)
+        item = await remind(h, local_time='09:00', tz=CHI, extra='unlimited'); oid = item['owed_id']
+        await run_days(h, clock, 1)
+        key = 'publication:' + (await nudges(h))[0]['publication_key']
+        route, ref = await chat_reply(h, 'op-snooze', key, 'snooze until Friday')
+        assert ref == oid and route['route_target'] == ROOT
+        done = (await owed(h, 'snooze', by_message='op-snooze', until='+3d'))['item']
+        assert done['owed_id'] == oid and done['followup']['snooze_until']
+        await run_days(h, clock, 2)
+        assert len(await nudges(h)) == 1
+    run(tmp_path, body)
