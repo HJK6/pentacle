@@ -100,7 +100,27 @@ class Fleet:
         return {"outcome": "ok"}
 
     async def repin(self, message, authority):
+        # Like the real repin, every dispatched attempt leaves its own durable record: done on success,
+        # open after an uncertain transport failure; a refusal before dispatch leaves none.
         await authority({})
+        try:
+            result = await self._repin(message)
+        except AccountError as exc:
+            from provider_cli_upgrade import UNCERTAIN_REPIN
+            if str(exc) in UNCERTAIN_REPIN:
+                await self._record(message, "parked", park_reason=str(exc))
+            raise
+        await self._record(message, "done", result=result)
+        return result
+
+    async def _record(self, message, status, **extra):
+        from account_repin import _key, _payload
+        value = _payload(message)
+        data = json.dumps({"arguments": value, "status": status, **extra})
+        await self.runtime.run(lambda a: (a.conn.execute("INSERT OR REPLACE INTO v2_account_recovery VALUES (?,?,?)",
+                                                         (_key(value), status, data)), a.conn.commit()))
+
+    async def _repin(self, message):
         await self.step("repin", host=message["host"], account=message["account"], generation=message["new_generation"])
         from account_repin import target_pin
         pin = await self.runtime.run(lambda a: target_pin(a, message))
