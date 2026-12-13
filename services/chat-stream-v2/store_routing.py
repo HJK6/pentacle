@@ -13,10 +13,15 @@ from _shared.advisor_rule import OPERATOR_ORIGIN
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import sqlite3
 import time
 from typing import Any, Callable
+
+from message_envelopes import build_notice_body
+
+log = logging.getLogger(__name__)
 
 from store_specs import _row, _session_row
 from send_metadata import normalize_send_meta
@@ -314,6 +319,58 @@ def _insert_outbound_notice_conn(
     out["created"] = True
     return out
 
+
+
+DELIVERY_OUTCOME_KIND = "delivery_outcome"
+# Terminal reasons that leave a needed delivery unmade. Pool refusals,
+# suppression, hold/drop dispositions and feature supersessions are excluded.
+ADVERSE_TERMINAL_REASONS = (
+    "unproved_after_deadline", "submission_proof_unavailable", "retry_budget_exhausted",
+    "tell_row_missing", "unconfirmed_after_bound",
+)
+# outbound_notices._TERMINAL_CODES minus account_pool_control.POOL_ERRORS (pinned by test).
+ADVERSE_TRANSPORT_CODES = frozenset({
+    "assistant_ruling_overdue_stale", "pool_notice_stale", "bad_request", "from_stream_id_forbidden",
+    "seat_closed_by_account_control", "tell_id_conflict", "unsupported_host", "unknown_session",
+})
+
+
+def adverse_terminal(kind: str, reason: str, transport_code: str | None) -> bool:
+    if kind == DELIVERY_OUTCOME_KIND:
+        return False
+    return reason.startswith(ADVERSE_TERMINAL_REASONS) or transport_code in ADVERSE_TRANSPORT_CODES
+
+
+def enqueue_delivery_outcome_conn(
+    conn: sqlite3.Connection, row: dict[str, Any], reason: str,
+) -> dict[str, Any] | None:
+    """Insert the one outcome notice for an adverse terminal; caller owns the
+    transaction. The dedupe key makes a replay return the existing row."""
+    if row["kind"] == DELIVERY_OUTCOME_KIND:
+        return None
+    metadata = row.get("metadata") or "{}"
+    metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
+    report = row["kind"] == "report" or bool(metadata.get("report_id"))
+    # Sender for carriers and tells; the parent for report notices; the
+    # recipient itself (a front desk) when no sender is recorded.
+    target = row["recipient_stream_id"] if report or not row.get("source_stream_id") else row["source_stream_id"]
+    next_action = row.get("next_action") or "inspect the original notice; never resend automatically"
+    body = (
+        f"[delivery outcome] notice {row['notice_id']} ({row['kind']}) to {row['recipient_stream_id']} "
+        f"ended undelivered: {reason}. next_action: {next_action}"
+    )
+    key = f"outcome:{row['notice_id']}"
+    log.warning(
+        "outbound notice adverse terminal notice=%s kind=%s recipient=%s reason=%s outcome_to=%s",
+        row["notice_id"], row["kind"], row["recipient_stream_id"], reason[:200], target,
+    )
+    return _insert_outbound_notice_conn(
+        conn, notice_id=key, kind=DELIVERY_OUTCOME_KIND, dedupe_key=key, recipient_stream_id=target,
+        tell_id=key, body=build_notice_body(key, body),
+        metadata={"original_notice_id": row["notice_id"], "original_kind": row["kind"],
+                  "original_recipient": row["recipient_stream_id"], "reason": reason[:400],
+                  "next_action": next_action[:400]},
+    )
 
 
 # Retry interval for a logical FD notice while no front desk is eligible.
@@ -3157,7 +3214,8 @@ class _RoutingStoreMixin:
         }
 
         def _op(conn: sqlite3.Connection) -> bool:
-            cur = conn.execute(
+            with conn:
+                cur = conn.execute(
                 """UPDATE v2_outbound_notices
                    SET terminal_at=?, terminal_reason=?, last_error=?, next_action=?,
                        metadata=CASE WHEN ? THEN json_patch(
@@ -3169,9 +3227,14 @@ class _RoutingStoreMixin:
                      AND delivered_at IS NULL AND terminal_at IS NULL""",
                 (stamp, reason[:400], reason[:400], next_action[:400], bool(evidence), undeliverable,
                  json.dumps(evidence), notice_id, owner),
-            )
-            conn.commit()
-            return cur.rowcount == 1
+                )
+                if cur.rowcount != 1:
+                    return False
+                row = dict(conn.execute(
+                    "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone())
+                if adverse_terminal(row["kind"], reason, terminal_transport_code):
+                    enqueue_delivery_outcome_conn(conn, row, reason[:400])
+                return True
 
         return await self.submit(_op)
 

@@ -77,6 +77,9 @@ NOTICE_BACKOFF_BASE_S = 2.0
 NOTICE_BACKOFF_MAX_S = 60.0
 NOTICE_MAX_ATTEMPTS = 10
 NOTICE_FIRST_DELAY_S = 0.0
+# A proof-pending delivery settles as unproved once this long has passed since
+# the row was created; the input is never resent.
+PROOF_SETTLE_S = 1800.0
 # Each reconcile pass reads every error row, so it runs on a slower cadence
 # than notice delivery. Error alerts and their recovered/cancelled suppression
 # can lag by about 30-35 s (one interval plus up to one drain period); a
@@ -591,6 +594,7 @@ class OutboundNoticeQueue:
                     row,
                     "tell_row_missing: no delivery proof row (never persisted or pruned)",
                     "inspect the recipient transcript for the notice marker; resend deliberately only if absent",
+                    undeliverable=True,
                 )
                 return "terminal"
             authoritative_negative = proof_pending and reply.get("proof_state") == "pending"
@@ -617,7 +621,10 @@ class OutboundNoticeQueue:
             row = completed
         else:
             committed = await self.store.complete_outbound_notice(str(row["notice_id"]), owner=self.owner)
-            if committed and kind == NOTICE_KIND_LANE_DIGEST and self.front_desk_digest is not None:
+            if not committed:
+                # A reclaim found the row already completed; its callbacks ran then.
+                return "delivered"
+            if kind == NOTICE_KIND_LANE_DIGEST and self.front_desk_digest is not None:
                 self.front_desk_digest.record_notice(row, "delivered", proof_event_id=reply.get("proof_event_id"))
         callback = self._delivered_callbacks.get(kind)
         if callback is not None:
@@ -683,6 +690,15 @@ class OutboundNoticeQueue:
         authoritative_negative: bool = False, digest_readback: bool = True,
     ) -> str:
         attempts = max(1, int(row.get("attempts") or 1))
+        if (proof_pending and self._past_settle_deadline(row)
+                and row.get("kind") not in {NOTICE_KIND_LANE_DIGEST, NOTICE_KIND_NOTIFICATION_ANSWER}):
+            # Lane digests and answers keep their own proof-bound terminals.
+            await self._terminal(
+                row, f"unproved_after_deadline: no submission proof within {int(PROOF_SETTLE_S)}s",
+                "inspect the recipient transcript for the notice marker; never resend automatically",
+                undeliverable=True,
+            )
+            return "terminal"
         from work_item_tracking import resolved_notice
 
         metadata = row.get("metadata") or {}
@@ -751,6 +767,11 @@ class OutboundNoticeQueue:
     def _past_proof_floor(row: dict[str, Any]) -> bool:
         created = _epoch_from_iso(row.get("created_at"))
         return created is not None and time.time() - created >= PROOF_TERMINAL_BOUND_S
+
+    @staticmethod
+    def _past_settle_deadline(row: dict[str, Any]) -> bool:
+        created = _epoch_from_iso(row.get("created_at"))
+        return created is not None and time.time() - created >= PROOF_SETTLE_S
 
     async def _terminal_proof_negative(self, row: dict[str, Any]) -> bool:
         """A missing event is terminal only after time and lifecycle evidence."""

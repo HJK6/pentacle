@@ -588,7 +588,8 @@ def _notice_outcome(row, meta):
     if (meta.get("delivery_undeliverable") is True
             or meta.get("terminal_transport_code") in {"unknown_session", "unsupported_host", "seat_closed_by_account_control"}
             or (meta.get("event_kind"), meta.get("event_detail")) == ("failure", "delivery")
-            or reason.startswith("retry_budget_exhausted:") or reason == "delivery_absent_after_bound"):
+            or reason.startswith(("retry_budget_exhausted:", "tell_row_missing", "unproved_after_deadline"))
+            or reason == "delivery_absent_after_bound"):
         return "undeliverable"
     if meta.get("delivery_disposition") == "dropped":
         return "discarded"
