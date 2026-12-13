@@ -371,3 +371,39 @@ def test_lease_notices_bypass_configured_desk_digest_but_wire_markers_do_not(kin
         assert len(await composite.front_desk_digest._rows(DESK)) == 2
 
     exercise(check)
+
+
+def test_contended_notice_retargets_on_desk_rebind():
+    import json
+    from test_gate_queue import desk_rebind
+
+    async def check(r, lease, call):
+        await call("acquire", host="test", reason="holder")
+        await call("acquire", actor=OTHER, host="test", reason="requester")
+        produced = (await r.rows("v2_outbound_notices"))[0]
+        assert produced["kind"] == "screen_lease_contended"
+        assert json.loads(produced["metadata"])["authority_generation"] == r.binding["generation"]
+        notice = {"notice_id": "screen:rebind", "kind": "screen_lease_contended",
+                  "dedupe_key": "screen:rebind", "body": "[screen_lease_contended] {}"}
+        claimed, seats = await desk_rebind(r.store, notice)
+        assert claimed["recipient_stream_id"] == "fixture:new-desk"
+        assert json.loads(claimed["metadata"])["authority_generation"] == seats["fixture:new-desk"]
+
+    exercise(check)
+
+
+def test_revoked_notice_stays_with_holder():
+    async def check(r, lease, call):
+        generation = r.h.sessions.get(DESK)["session_generation"]
+        r.store.lifecycle_front_desk = {"name": "assistant", "env_binding": {"stream_id": DESK, "generation": generation}}
+        held = await call("acquire", actor=OTHER, host="test", reason="holder")
+        assert (await call("release", lease_id=held["lease_id"], force=True))["release_reason"] == "forced"
+        revoked = [row for row in await r.rows("v2_outbound_notices") if row["kind"] == "screen_lease_revoked"]
+        assert [row["recipient_stream_id"] for row in revoked] == [OTHER]
+        await r.seat("successor")
+        await r.store.recover_assistant_binding(name="assistant", target_stream_id=f"{HOST}:successor",
+                                                target_generation=r.binding["generation"])
+        claimed = await r.store.claim_outbound_notice(revoked[0]["notice_id"], owner="drain", lease_s=60, force=True)
+        assert claimed["recipient_stream_id"] == OTHER
+
+    exercise(check)

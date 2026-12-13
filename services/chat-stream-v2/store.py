@@ -67,6 +67,7 @@ import store_qa
 import spawn_creation
 import store_lifecycle_authority as lifecycle_authority
 import store_host_transfer as host_transfer
+import coordination_holds
 from store_assistant_binding import (
     ASSISTANT_BINDING_DDL, ASSISTANT_REBIND_AUDIT_DDL,
     ASSISTANT_REBIND_AUDIT_INDEX_DDL, ASSISTANT_HANDOFF_PROOF_DDL,
@@ -4905,6 +4906,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         attendance_available: bool = True,
         attendance_admission: tuple[str, str] | None = None,
         transfer_child_watch_custody: bool = False,
+        defer_child_watch_notices: bool = False,
         role_provenance: tuple[str, str | None, str | None] | None = None,
         authority_holder: tuple[str, str | None] | None = None,
         **fields: Any,
@@ -4999,7 +5001,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     if source and target and source["status"] == "open":
                         move_watch_custody_conn(conn, custody_child["parent_stream_id"], source["session_generation"],
                             cols["parent_stream_id"], target["session_generation"],
-                            child=(f"{host}:{session_name}", custody_child["session_generation"]))
+                            child=(f"{host}:{session_name}", custody_child["session_generation"]),
+                            defer_notices=defer_child_watch_notices)
                 lifecycle_watch_conn(conn, time.time())
                 install_default_conn(conn, f"{host}:{session_name}", time.time())
             except BaseException:
@@ -5308,6 +5311,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_close_conn(conn, host, session_name)
             stream_id = f"{host}:{session_name}"
             release_holder_conn(conn, stream_id, time.time())
+            coordination_holds.release_owner_holds_conn(conn, stream_id, expected_generation)
             store_capacity_retry.cancel(conn, stream_id, reason="close")
             if close_kind == "operator_offline_close":
                 generation_row = conn.execute(
@@ -5450,6 +5454,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             store_usage.history_close_conn(conn, host, session_name)
             stream_id = f"{host}:{session_name}"
             release_holder_conn(conn, stream_id, time.time())
+            coordination_holds.release_owner_holds_conn(conn, stream_id, expected_generation)
             stamp = _routing_iso_now()
             conn.execute(
                 """UPDATE v2_outbound_notices
@@ -7572,6 +7577,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             return rows
 
         return await self.submit(_op)
+
+    async def handoff_custody_move(
+        self, source: str, source_generation: str, target: str, target_generation: str,
+        transferred_questions: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        """Unclaimed notices and live advisory holds follow a handoff in one transaction."""
+        return await self.submit(lambda conn: host_transfer.handoff_custody_move_conn(
+            conn, source, source_generation, target, target_generation, transferred_questions))
 
     async def lifecycle_authority_carry_on_handoff(
         self, source: str, source_generation: str, successor: str,

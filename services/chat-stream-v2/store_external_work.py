@@ -123,6 +123,28 @@ def _save_conn(conn, watch_id, version, state):
                  (version, canonical(state), watch_id))
 
 
+def follow_pending_notice_conn(conn, notice, metadata, source, target):
+    """Handoff custody: whether the reminder may follow, moving the episode's active recipient with it.
+
+    Caller's transaction; version, interval and sequence stay. A missing state or
+    a different active reminder is left alone (the guard ends the reminder); the
+    same active id naming any recipient other than S/G or T/H keeps it where it is."""
+    try:
+        loaded = _load_conn(conn, metadata.get("watch_id"))
+    except ValueError:
+        return True
+    if loaded is None or loaded[1]["active_notice_id"] != notice["notice_id"]:
+        return True
+    version, state = loaded
+    pairs = [{"stream_id": seat, "generation": generation} for seat, generation in (source, target)]
+    if state["episode"] != metadata.get("episode") or state["active_recipient"] not in pairs:
+        return False
+    if state["active_recipient"] == pairs[0]:
+        state["active_recipient"] = pairs[1]
+        _save_conn(conn, metadata["watch_id"], version, state)
+    return True
+
+
 def _recipient_conn(conn, config, env_binding):
     try:
         binding = _binding_conn(conn, env_binding or {}, name=config.assistant_name, include_target=False)

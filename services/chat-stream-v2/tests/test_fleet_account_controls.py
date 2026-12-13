@@ -637,8 +637,13 @@ def test_bound_seat_handoff_keeps_account_and_alerts(daemon, tmp_path, provider,
             assert native.created == 1
             successor = await daemon.store.fetch_session(*reply["stream_id"].split(":", 1))
             assert successor["account_binding"]["alias"] == "restricted"
-            assert [row["recipient_stream_id"] for row in (await notices(daemon))[before:]] == (
-                [] if at_ceiling else [primary["stream_id"]]
+            # An unclaimed exempt alert for a handed-off primary follows it to the successor generation.
+            expected = successor if source_role == "primary" else primary
+            alerts = await daemon.store.submit(lambda conn: [tuple(row) for row in conn.execute(
+                "SELECT kind, recipient_stream_id, json_extract(metadata,'$.recipient_generation') "
+                "FROM v2_outbound_notices ORDER BY rowid")])
+            assert alerts[before:] == (
+                [] if at_ceiling else [(EXEMPT, expected["stream_id"], expected["session_generation"])]
             )
 
     asyncio.run(run())

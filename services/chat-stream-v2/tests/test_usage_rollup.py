@@ -89,7 +89,8 @@ class Fx:
 
     def hold(self, owner: str, start: str, end: str) -> None:
         self.n += 1
-        self.conn.execute('INSERT INTO holds VALUES (?,?,?,?,?,?,?,?)',
+        self.conn.execute('INSERT INTO holds (id, resource, owner_stream, reason, acquired_at, expires_at, '
+                          'released_at, release_cause) VALUES (?,?,?,?,?,?,?,?)',
                           (f'h{self.n}', 'gate:x', owner, 'test', start, None, end, 'released'))
 
     def card(self, producer: str, start: str, end: str | None, *, state: str = 'answered') -> None:
