@@ -542,7 +542,9 @@ _RECIPIENT_SCALARS = ('owner_generation','authority_generation','root_generation
 
 def _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_questions,attached):
     """Decide from the original row whether `sid`@`gen` can hand this notice to `target`@`tgen`."""
-    from outbound_notices import HANDOFF_STAYS, NOTICE_KIND_NOTIFICATION_SNOOZED, notice_identity
+    from outbound_notices import (HANDOFF_STAYS, NOTICE_KIND_ASSISTANT_LANE_RULING,
+        NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT, NOTICE_KIND_NOTIFICATION_SNOOZED, lane_ruling_overdue_role,
+        notice_identity)
     kind=notice['kind']
     if kind in HANDOFF_STAYS: return False
     if notice['notice_id'] in attached or metadata.get('reserved_into_notice_id') in attached: return False
@@ -552,6 +554,14 @@ def _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_q
         return False
     if kind==NOTICE_KIND_NOTIFICATION_SNOOZED and metadata.get('notification_id') not in transferred_questions:
         return False
+    # A lane ruling envelope never grants its role: T/H must already hold it in this snapshot.
+    rid=metadata.get('ruling_request_id')
+    if kind==NOTICE_KIND_ASSISTANT_LANE_RULING and not ruling_authority_pending_conn(conn,rid,target,tgen):
+        return False
+    if (kind==NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT and rid
+            and (role:=lane_ruling_overdue_role(notice['notice_id'],rid))):
+        from assistant_lane_rulings import overdue_recipient_is_current_conn
+        if not overdue_recipient_is_current_conn(conn,rid,role,target,tgen): return False
     identity=notice_identity(kind)
     fence_pair=next((pair for pair in identity.follow if pair[1]==identity.fence),None)
     if fence_pair:
@@ -686,6 +696,14 @@ def effective_ruling(conn,row):
             row['_original_custody'][key]={'stream_id':row[sidkey],'generation':row[genkey]}
             row[sidkey],row[genkey]=successor(conn,row[sidkey],row[genkey])
     return row
+
+
+def ruling_authority_pending_conn(conn,rid,stream_id,generation):
+    """Whether the lane ruling is pending with (stream_id, generation) as its effective authority."""
+    row=effective_ruling(conn,conn.execute('SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?',
+                                          (rid,)).fetchone())
+    return bool(row and row['state']=='pending'
+                and (row['authority_stream_id'],row['authority_generation'])==(stream_id,generation))
 
 
 def transaction(conn,fn,registry=None):

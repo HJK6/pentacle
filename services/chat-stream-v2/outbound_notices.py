@@ -129,6 +129,16 @@ def recipient_generation_key(kind: str) -> str | None:
     return None
 
 
+def lane_ruling_overdue_role(notice_id: str, rid: str) -> str | None:
+    """Overdue rows share the result kind with terminal ruling notices; the id names the role."""
+    requester_notice = f"assistant-lane-ruling-overdue:{rid}"
+    if notice_id == requester_notice or notice_id.startswith(requester_notice + ":"):
+        return "requester"
+    if notice_id.startswith(f"assistant-lane-ruling:{rid}:overdue:"):
+        return "authority"
+    return None
+
+
 _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # Kinds a handoff never readdresses: an answer belongs to its asking generation
 # (notifications store owner of record) and a cap reminder is about that seat.
@@ -553,15 +563,7 @@ class OutboundNoticeQueue:
                 if kind == NOTICE_KIND_ASSISTANT_LANE_RULING:
                     message["_assistant_lane_ruling_request_id"] = metadata["ruling_request_id"]
                 elif kind == NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT and (rid := metadata.get("ruling_request_id")):
-                    # Existing overdue rows share the result kind with terminal ruling notices.
-                    requester_notice = f"assistant-lane-ruling-overdue:{rid}"
-                    notice_id = str(row["notice_id"])
-                    role = None
-                    if notice_id == requester_notice or notice_id.startswith(requester_notice + ":"):
-                        role = "requester"
-                    elif notice_id.startswith(f"assistant-lane-ruling:{rid}:overdue:"):
-                        role = "authority"
-                    if role:
+                    if role := lane_ruling_overdue_role(str(row["notice_id"]), rid):
                         from assistant_lane_rulings import overdue_recipient_is_current_conn
 
                         message["_assistant_lane_ruling_overdue_check"] = partial(
