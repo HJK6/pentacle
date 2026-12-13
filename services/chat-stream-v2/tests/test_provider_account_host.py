@@ -290,6 +290,38 @@ def test_release_stage_installs_read_only_and_repeats_the_same_receipt(tmp_path,
 
 
 @pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("orphan", ["intact", "tampered"])
+def test_release_stage_recovers_a_tree_published_without_its_receipt(tmp_path, publisher, provider, orphan):
+    """A stage interrupted after the tree rename but before the receipt write is retried safely."""
+    platform = platform_key()
+    version = "0.180.0" if provider == "codex" else "2.1.400"
+    if provider == "codex":
+        publisher.codex(version, platform)
+    else:
+        publisher.claude(version, [platform])
+    config = release_config(tmp_path)
+    team = release_host.TEAM_IDS[provider]
+    receipt = release_host.stage(config, provider, version, platform, run=recording_run([], team))
+    target = Path(config["release_root"]) / provider / version / platform
+    (target.parent / (platform + ".receipt.json")).unlink()  # the helper died before the receipt
+    if orphan == "tampered":
+        executable = Path(receipt["executable"])
+        executable.parent.chmod(0o755)
+        executable.chmod(0o755)
+        executable.write_bytes(executable.read_bytes() + b"tampered")
+        executable.chmod(0o555)
+    if orphan == "intact":
+        again = release_host.stage(config, provider, version, platform, run=recording_run([], team))
+        assert again == receipt  # the published tree matched a fresh verified stage and keeps its receipt
+        assert not list(target.parent.glob(".stage-*"))
+    else:
+        with pytest.raises(AccountError, match="release_tree_changed"):
+            release_host.stage(config, provider, version, platform, run=recording_run([], team))
+        assert not (target.parent / (platform + ".receipt.json")).exists()
+        assert not list(target.parent.glob(".stage-*"))
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
 @pytest.mark.parametrize("case", ["bad-signature", "wrong-checksum", "unsafe-member", "wrong-version-output",
                                   "invalid-version", "missing-verifier", "unknown-key", "wrong-signer"])
 def test_release_stage_refusals_install_nothing_and_never_run_version_early(tmp_path, publisher, monkeypatch, provider, case):

@@ -262,6 +262,16 @@ def _receipt(provider, version, platform, provenance, resources, executable):
             "executable": str(executable), "resource_root": str(resources)}
 
 
+def _remove_work(work):
+    """Remove an unpublished work tree, read-only or not."""
+    if not work.exists():
+        return
+    for path in (work, *work.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            path.chmod(0o700)
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def stage(config, provider, version, platform, *, run=subprocess.run):
     _arguments(provider, version, platform)
     root = release_root(config)
@@ -286,12 +296,24 @@ def stage(config, provider, version, platform, *, run=subprocess.run):
         if native:
             # Only after every publisher check, with a scrubbed environment.
             _version_output(provider, version, executable, run)
-        _read_only(work)
-        os.replace(work, target)
+        moved = lambda p: target / Path(p).relative_to(work)  # noqa: E731
+        if target.exists():
+            # An earlier stage published this tree and died before its receipt: keep it only when
+            # it matches the tree just fetched and verified, byte for byte.
+            fresh = _receipt(provider, version, platform, provenance, resources, executable)["artifact"]
+            try:
+                orphan = _receipt(provider, version, platform, provenance, moved(resources), moved(executable))["artifact"]
+            except OSError:
+                orphan = None
+            if orphan != fresh:
+                raise AccountError("release_tree_changed")
+            shutil.rmtree(work)
+        else:
+            _read_only(work)
+            os.replace(work, target)
     except BaseException:
-        shutil.rmtree(work, ignore_errors=True)
+        _remove_work(work)
         raise
-    moved = lambda p: target / Path(p).relative_to(work)  # noqa: E731
     receipt = _receipt(provider, version, platform, provenance, moved(resources), moved(executable))
     write_private_json(saved, receipt)
     return dict(receipt, outcome="ok")
