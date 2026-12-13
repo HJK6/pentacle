@@ -135,6 +135,7 @@ def save(conn, value):
 # --- The operation ----------------------------------------------------------
 
 import asyncio  # noqa: E402
+import hashlib  # noqa: E402
 import logging  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
@@ -276,11 +277,20 @@ class Effects:
         finally:
             await self.runtime.sessions.close(host, name, "provider upgrade canary", close_kind="session_close")
 
-    async def notify(self, stream_id, text):
+    async def notify(self, stream_id, text, *, key):
+        """One durable outbound notice per transition `key` to the commissioning seat. The queue owns
+        delivery and retries; a failure to enqueue is logged and never reaches the operation record."""
         log.info("subsystem=provider_cli_upgrade action=notice stream=%s text=%s", stream_id, text)
-        tell = getattr(self.runtime, "upgrade_notice", None)
-        if tell is not None and stream_id:
-            await tell(stream_id, text)
+        if not stream_id:
+            return
+        from outbound_notices import ensure_notice_marker
+        notice_id = "provider-upgrade:" + hashlib.sha256(key.encode()).hexdigest()[:32]
+        try:
+            await self.runtime.store.enqueue_outbound_notice(
+                notice_id=notice_id, tell_id=notice_id, kind="provider_upgrade", dedupe_key=notice_id,
+                recipient_stream_id=stream_id, body=ensure_notice_marker(notice_id, text))
+        except Exception:  # noqa: BLE001 - a lost notice never changes upgrade state
+            log.exception("subsystem=provider_cli_upgrade action=notice_failed stream=%s", stream_id)
 
 
 class Upgrades:
@@ -328,7 +338,11 @@ class Upgrades:
             text = f"provider upgrade {value['provider']} {value['version']}: {state}"
             if value.get("next_action"):
                 text += f"; next: {value['next_action']}"
-            await self.effects.notify(commissioner, text)
+            key = f"{value['operation_id']}:{state}:{value['updated_at']}"
+            try:
+                await self.effects.notify(commissioner, text, key=key)
+            except Exception:  # noqa: BLE001 - the transition is already durable
+                log.exception("subsystem=provider_cli_upgrade action=notice_failed operation=%s", value["operation_id"])
         return value
 
     # -- authority ------------------------------------------------------------

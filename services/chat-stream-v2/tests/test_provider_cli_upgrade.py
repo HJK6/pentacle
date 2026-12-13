@@ -139,7 +139,7 @@ class Fleet:
         self.canaries.append((request["host"], request["account"], bound.generation))
         return {"binding": bound.public(), "admission": {"artifact": {"artifact": pin["providers"][bound.provider]["artifacts"]["darwin-arm64"]}}}
 
-    async def notify(self, stream, text):
+    async def notify(self, stream, text, *, key):
         self.notices.append((stream, text))
 
 
@@ -401,6 +401,47 @@ def test_a_seat_appearing_between_the_empty_check_and_the_hold_retries_and_then_
             value = await settle(upgrades)
             assert value["state"] == "done"
             assert await holds(store) == 0
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("queue", ["works", "fails"])
+def test_parked_and_terminal_states_durably_notify_the_commissioner_once(queue):
+    """The real Effects.notify persists one outbound notice per transition; a queue failure never touches state."""
+    async def run():
+        from provider_cli_upgrade import Effects
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            real = Effects(runtime)
+            sent = []
+            async def notify(stream, text, *, key):
+                sent.append(key)
+                await real.notify(stream, text, key=key)
+                await real.notify(stream, text, key=key)  # a repeated delivery attempt for the same transition
+            effects.notify = notify
+            if queue == "fails":
+                async def broken(**_):
+                    raise RuntimeError("outbound queue unavailable")
+                store.enqueue_outbound_notice = broken
+            hits = [0]
+            def failing(detail):
+                hits[0] += 1
+                return "maintenance_service_busy" if hits[0] == 2 else None
+            effects.fail["services-stop"] = failing
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "parked" and value["park_reason"] == "maintenance_service_busy"
+            await upgrades.cancel("codex", AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "rolled_back"
+            rows = await store.submit(lambda c: [dict(r) for r in c.execute(
+                "SELECT recipient_stream_id, kind, body FROM v2_outbound_notices WHERE kind='provider_upgrade'")])
+            if queue == "fails":
+                assert rows == [] and len(sent) == 2
+            else:
+                assert [r["recipient_stream_id"] for r in rows] == [AUTH["stream_id"]] * 2
+                assert "parked" in rows[0]["body"] and "rolled_back" in rows[1]["body"]
         finally:
             store.stop()
     asyncio.run(run())
