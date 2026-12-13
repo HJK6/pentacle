@@ -429,9 +429,11 @@ class _MockChild:
         return self.returncode
 
 
-def _deny_killpg(monkeypatch, sent):
+def _deny_killpg(monkeypatch, sent, reaped=lambda: False):
     def killpg(pgid, signum):
         sent.append(signum)
+        if reaped():
+            raise ProcessLookupError(3, "No such process")
         if signum != 0:
             raise PermissionError(1, "Operation not permitted")
 
@@ -441,15 +443,19 @@ def _deny_killpg(monkeypatch, sent):
 STOP_FAILED = getattr(gate_cli, "STOP_FAILED", 70)
 
 
-@pytest.mark.parametrize("exit_after,expected", [(None, STOP_FAILED), (0.05, TIMED_OUT)],
-                         ids=["live_child_denied", "zombie_leader_exited"])
-def test_denied_stop_is_bounded_and_only_an_established_exit_counts(monkeypatch, capsys, exit_after, expected):
+@pytest.mark.parametrize("exit_after,group_gone,expected", [
+    (None, False, STOP_FAILED), (0.05, True, TIMED_OUT), (0.05, False, STOP_FAILED),
+], ids=["live_child_denied", "zombie_leader_exited", "leader_exited_group_still_denied"])
+def test_denied_stop_is_bounded_and_only_an_established_exit_counts(
+        monkeypatch, capsys, exit_after, group_gone, expected):
     # No real signal is sent: killpg is mocked and denies SIGTERM and SIGKILL.
-    sent = []
-    _deny_killpg(monkeypatch, sent)
+    sent, children = [], []
+    # A reaped zombie leader leaves no group behind.
+    _deny_killpg(monkeypatch, sent, lambda: group_gone and children[0].returncode is not None)
 
     async def run():
         child = _MockChild(exit_after)
+        children.append(child)
 
         async def spawn(*args, **kwargs):
             return child
@@ -467,3 +473,36 @@ def test_denied_stop_is_bounded_and_only_an_established_exit_counts(monkeypatch,
     assert gate_cli.signal.SIGTERM in sent
     if expected == STOP_FAILED:
         assert "could not stop" in capsys.readouterr().err
+
+
+def test_denied_stop_of_zombie_leader_still_kills_surviving_group_members(monkeypatch):
+    # No real signal is sent. The group answers EPERM until its leader is
+    # reaped (macOS zombie leader); a grandchild then ignores SIGTERM.
+    sent, members = [], {"grandchild"}
+
+    async def run():
+        child = _MockChild(0.05)
+
+        def killpg(pgid, signum):
+            sent.append(signum)
+            if child.returncode is None:
+                raise PermissionError(1, "Operation not permitted")
+            if signum == signal.SIGKILL:
+                members.clear()
+            if not members:
+                raise ProcessLookupError(3, "No such process")
+
+        async def spawn(*args, **kwargs):
+            return child
+
+        async def watch(*args):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(gate_cli.os, "killpg", killpg)
+        monkeypatch.setattr(gate_cli.asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(gate_cli, "_watch_lease", watch)
+        return await asyncio.wait_for(
+            gate_cli._run_child(None, {}, "hold", ["cmd"], 0.01, asyncio.Event(), 1, 0.3), 3)
+
+    assert asyncio.run(run()) == TIMED_OUT
+    assert signal.SIGKILL in sent and not members

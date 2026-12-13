@@ -214,22 +214,27 @@ async def _exited_within(process, seconds):
 
 
 async def _stop_group(process, grace):
-    try:
-        if not _signal_group(process.pid, signal.SIGTERM):
-            return
-        deadline = time.monotonic() + grace
-        while _signal_group(process.pid, 0):
-            left = deadline - time.monotonic()
-            if left <= 0:
-                _signal_group(process.pid, signal.SIGKILL)
+    deadline = time.monotonic() + grace
+    signum = signal.SIGTERM
+    while True:
+        try:
+            if not _signal_group(process.pid, signum):
                 break
-            await asyncio.sleep(min(0.1, left))
-    except PermissionError:
-        # macOS answers EPERM for a group whose leader is already a zombie.
-        # Only an exit the child reports within the grace counts as stopped.
-        if not await _exited_within(process, grace):
-            raise StopFailed(process.pid) from None
-        return
+        except PermissionError:
+            # macOS answers EPERM for a group whose leader is already a zombie.
+            # Reap the leader within the grace, then keep stopping the rest of
+            # the group; a group that still refuses after that is stuck.
+            if process.returncode is not None or not await _exited_within(process, grace):
+                raise StopFailed(process.pid) from None
+            continue
+        if signum == signal.SIGKILL:
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            signum = signal.SIGKILL
+            continue
+        signum = 0
+        await asyncio.sleep(min(0.1, left))
     await process.wait()
 
 
@@ -271,10 +276,11 @@ async def _run_child(config, claim, hold_id, command, bound, interrupted, interv
                 await _stop_group(process, grace)
             except StopFailed:
                 stuck = True
-        if stuck and not child.done():
-            # Never wait without bound on a child that refused to stop.
+        if stuck:
             print(f"agent-orch gate: could not stop process group {process.pid}: permission denied",
                   file=sys.stderr)
+        if stuck and not child.done():
+            # Never wait without bound on a child that refused to stop.
             child.cancel()
             await asyncio.gather(child, return_exceptions=True)
         else:

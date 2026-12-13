@@ -41,6 +41,14 @@ if '--record-override' in sys.argv:
     data['record_before_fact'] = bool(records) and any(pathlib.Path(records).glob('*.json'))
     state.write_text(json.dumps(data))
     fact = data.get('fact', 'ok')
+    if fact == 'interrupt':
+        # Ctrl-C reaches the release script (restart_windows.py's parent) mid-fact.
+        import signal
+        script = int(subprocess.check_output(['/bin/ps', '-o', 'ppid=', '-p', str(os.getppid())]).strip())
+        data['interrupted'] = subprocess.check_output(['/bin/ps', '-o', 'command=', '-p', str(script)], text=True)
+        state.write_text(json.dumps(data))
+        os.kill(script, signal.SIGINT)
+        fact = 'ok'
     if fact == 'ok':
         print(json.dumps({'type': 'restart.override_fact.ok', 'notification_id': 'nid-1'}))
         sys.exit(0)
@@ -1170,6 +1178,39 @@ def test_override_logs_exactly_one_record_and_fact(rig, tmp_path):
                                   "--preflight", record["preflight"], "--reason", "urgent fix", "--timeout", "30"]]
     observed = json.loads(state.read_text())
     assert observed["record_before_fact"] is True and observed["restarts"] == [shas["target"]]
+
+
+def test_override_reason_over_the_daemon_limit_refuses_before_any_change(rig, tmp_path):
+    # The daemon refuses a fact reason over 2000 characters; a release must not
+    # restart first and only then fail its override evidence with 7.
+    env, rt, state, shas, records = override_rig(rig, tmp_path)
+    result = invoke(env, shas["target"], "--override-windows", "x" * 2001)
+    assert result.returncode == 2 and "2000 characters" in result.stdout, result
+    clean_prior(rt, state, shas["prior"])
+    assert orch_calls(state) == [] and not list(records.iterdir())
+    assert invoke(env, shas["target"], "--override-windows", "é" * 2000).returncode == 0
+
+
+def test_override_without_a_restart_records_no_pending_fact(rig, tmp_path):
+    # A refusal after the windows check but before the restart owes no fact.
+    env, rt, state, shas, records = override_rig(rig, tmp_path)
+    (rt / ".git" / "index.lock").write_text("")
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode != 0 and "RELEASED" not in result.stdout, result
+    assert "restarts" not in json.loads(state.read_text()) or not json.loads(state.read_text())["restarts"]
+    assert fact_calls(state) == []
+    windows = only_record(records)["restart_windows"]
+    assert windows["outcome"] == "overridden" and windows["override_fact"] == "not_restarted"
+
+
+def test_interrupt_during_the_override_fact_still_finishes_the_record(rig, tmp_path):
+    env, rt, state, shas, records = override_rig(rig, tmp_path, fact="interrupt")
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    record = only_record(records)
+    assert record["exit_code"] == 0 and record["restart_windows"]["override_fact"] == "recorded"
+    assert len(fact_calls(state)) == 1
+    assert "plain_release.sh" in json.loads(state.read_text())["interrupted"]
 
 
 @pytest.mark.parametrize("case", ["missing", "unwritable"])

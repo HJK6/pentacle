@@ -17,6 +17,8 @@ while (( $# )); do
     --dry-run) DRY=--dry-run; shift;;
     --override-windows)
       (( $# >= 2 )) && [[ -n "${2//[[:space:]]/}" ]] || refuse "--override-windows needs a non-empty reason"
+      # The daemon's fact refuses longer text; refuse here, before any restart.
+      (( ${#2} <= 2000 )) || refuse "--override-windows reason is over 2000 characters"
       OVERRIDE_WINDOWS=$2; shift 2;;
     *) refuse "unknown argument: $1";;
   esac
@@ -208,7 +210,8 @@ STOP_TIME= SERVING_TIME= NEW_PID= BOOT_ID= PROBE_VERDICT=skipped PROBE_PID= PROB
 PREIMAGE_RC= PREIMAGE_OUT= PREIMAGE_RECOVERY= BOOTED_OUT=
 DEPLOYER=${AGENT_ORCH_STREAM_ID:-$(id -un)@$(hostname -s)}
 windows_record() {
-  "$PY" "$SCRIPT_DIR/restart_windows.py" record "$WINDOWS_OUTCOME" "$WINDOWS_JSON" "$OVERRIDE_WINDOWS" "$DEPLOYER"
+  "$PY" "$SCRIPT_DIR/restart_windows.py" record "$WINDOWS_OUTCOME" "$WINDOWS_JSON" "$OVERRIDE_WINDOWS" "$DEPLOYER" \
+    "${STOP_TIME:+restarted}"
 }
 finish() {
   local code=$? outcome

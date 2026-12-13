@@ -62,10 +62,15 @@ unconfirmed, the launcher warns and keeps the completed command’s exit code.
 | --- | --- |
 | 2 | CLI usage error |
 | 69 | Booking refused, queue unsupported or store retries exhausted before the command started |
-| 70 | Stopping the command was denied and its exit was not confirmed within the grace; the command may still run |
+| 70 | Stopping the command was denied: its exit was not confirmed within the grace, or the rest of its process group still refused after it exited; the command may still run |
 | 124 | Command reached the runtime bound |
 | 125 | Request was cancelled or the launcher was interrupted |
 | 126 or 127 | Command could not be started or was missing, respectively |
+
+After exit 70 the lease still ends, because the daemon ends a lease whose
+launcher has exited. `runner_process` keeps the next grant waiting while a
+surviving reserved gate command runs; any other surviving command is not
+detected.
 
 Terminating a waiting launcher abandons its request; a launcher that is merely
 suspended keeps its place and is passed over. When a running launcher

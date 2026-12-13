@@ -71,7 +71,7 @@ def read():
     return done.returncode
 
 
-def record(outcome, reply, reason, deployer):
+def record(outcome, reply, reason, deployer, restarted=""):
     try:
         data = json.loads(reply) if reply else {}
     except ValueError:
@@ -82,7 +82,8 @@ def record(outcome, reply, reason, deployer):
              "windows": listing(data) if data.get("type") == "restart.windows.ok" else [],
              "deployer": deployer}
     if outcome == "overridden":
-        entry.update(override_reason=reason, override_fact="pending")
+        # Only a release that restarted owes the daemon's fact.
+        entry.update(override_reason=reason, override_fact="pending" if restarted else "not_restarted")
     print(json.dumps(entry, separators=(",", ":")))
     return 0
 
@@ -119,13 +120,13 @@ def mark(path, fact_status, exit_code):
 def main(argv):
     if argv[:1] == ["read"] and len(argv) == 1:
         return read()
-    if argv[:1] == ["record"] and len(argv) == 5:
+    if argv[:1] == ["record"] and len(argv) in (5, 6):
         return record(*argv[1:])
     if argv[:1] == ["fact"] and len(argv) == 4:
         return fact(*argv[1:])
     if argv[:1] == ["mark"] and len(argv) == 4:
         return mark(*argv[1:])
-    print("usage: restart_windows.py read | record OUTCOME REPLY REASON DEPLOYER | fact TARGET PREFLIGHT REASON"
+    print("usage: restart_windows.py read | record OUTCOME REPLY REASON DEPLOYER [restarted] | fact TARGET PREFLIGHT REASON"
           " | mark RECORD FACT_STATUS EXIT_CODE",
           file=sys.stderr)
     return 2

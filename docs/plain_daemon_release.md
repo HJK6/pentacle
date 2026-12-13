@@ -44,7 +44,9 @@ counts as `unsupported`. Set `PENTACLE_RELEASE_AGENT_ORCH` to use another execut
 - `unreachable`: no daemon answered. The release warns and proceeds.
 - Any other reply (for example an authentication failure) refuses.
 
-`--override-windows "<reason>"` proceeds over live windows. It requires
+`--override-windows "<reason>"` proceeds over live windows. The reason must be
+at most 2000 characters, the daemon's limit for the fact; a longer one refuses
+before any change. It requires
 `PENTACLE_RELEASE_RECORD_DIR` to name an existing writable directory. After the
 restart, the real run first writes the release record, whose `restart_windows`
 entry holds the reason, the window list and the deployer (`AGENT_ORCH_STREAM_ID`,
@@ -57,8 +59,9 @@ restart is never repeated: an otherwise clean release exits 7, and any other
 outcome (refusal, rollback, failure, interrupt, probe failure) keeps its own
 code with the missing evidence reported beside it. A restored prior may lack
 the verb, so a rollback usually reports the fact as missing. A dry run with the
-override records nothing. Only live windows that were actually overridden are
-recorded.
+override records nothing. A real run that refuses or is interrupted before the
+restart owes no fact and records `override_fact` as `not_restarted`. Only live
+windows that were actually overridden are recorded.
 
 The read is a point-in-time snapshot. A claim taken after it and before the
 restart is an accepted race; every release record carries the read's `read_at`
