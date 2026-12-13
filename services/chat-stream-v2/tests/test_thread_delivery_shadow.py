@@ -671,6 +671,8 @@ async def test_active_tracking_observation_keeps_reason_and_audits(tmp_path, mon
         await ledger.initialize()
         for switch in ("thread.filing.enabled", "thread.delivery.subscriptions.enabled"):
             await ledger.request("setting.set", {"name": switch, "value": "on"}, OPERATOR)
+        # Filing admits only entries from the enable second on; the fixture clock was read before setup took time.
+        tracking_clock[0] = int(time.time())
         record_recipient_input(harness, monkeypatch)
         await seed_blocked(harness, tracking_clock[0])
         await sweep(harness, tracking_clock)
