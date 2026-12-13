@@ -469,3 +469,34 @@ def test_h_abandon_lists_an_interrupted_cell_whose_candidate_binding_committed(t
         finally:
             j.close()
     run(go())
+
+
+def test_i_a_stale_record_of_another_operation_never_replaces_a_newer_terminal_one(tmp_path, monkeypatch, request):
+    """QA4 L1 (audit more[normal-wrong-id]): an obsolete write of a finished operation is refused once a newer
+    operation owns the provider record, also after that newer operation went terminal."""
+    async def go():
+        j = await open_j(tmp_path, monkeypatch)
+        u = j.upgrades
+        d = {}
+        try:
+            await begin(j, "rehearsal")
+            await settle_driver(j, d)
+            before = await j.record()
+            assert before["rehearsal_complete"], before["state"]
+            await operator_cancel(j, d)
+            await settle_driver(j, d)
+            new = await begin(j, "normal")
+            await settle_driver(j, d)
+            done = await j.record()
+            d["new"] = (new["operation_id"], done["state"])
+            try:
+                await u.write(before)
+            except p.Step as exc:
+                d["refusal"] = exc.code
+            stored = await j.record()
+            evidence(request, {**d, "stored": (stored["operation_id"], stored["state"])})
+            assert stored["operation_id"] == new["operation_id"] and stored["state"] == done["state"], d
+            assert d.get("refusal") == "upgrade_record_changed", d
+        finally:
+            j.close()
+    run(go())

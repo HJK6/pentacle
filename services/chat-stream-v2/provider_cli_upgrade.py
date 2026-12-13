@@ -246,6 +246,11 @@ def committed_off_active(accounts, value):
     return out
 
 
+def touched(cell):
+    """A cell a roll has started on: it is mid-roll or holds durable work."""
+    return cell["state"] == "rolling" or outstanding(cell)
+
+
 def unresolved_step(found):
     key, attempt, status = found[0]
     return Step(CONFLICT if status == "conflict" else UNRESOLVED, cell=key, attempt=attempt)
@@ -457,7 +462,8 @@ class Upgrades:
                 if stored is not None and stored.get("operation_id") == value["operation_id"]:
                     if stored.get("record_revision", 0) != base:
                         raise Step("upgrade_record_changed", state=stored.get("state"))
-                elif stored is not None and is_open(stored):
+                elif stored is not None and (is_open(stored) or base):
+                    # Only a new operation's first write may replace another operation's record, and never an open one.
                     raise Step("upgrade_record_changed", state=stored.get("state"), other_operation_id=stored.get("operation_id"))
                 if value["state"] in TERMINAL:
                     unresolved = owned_open(a, value)
@@ -477,6 +483,7 @@ class Upgrades:
     async def transition(self, value, state, **changes):
         value = await self.write({**value, **changes, "state": state}, {"state": state,
                                  **{k: v for k, v in changes.items() if k in {"park_reason", "next_action", "reason"}}})
+        self.rollback_retry.pop(value["provider"], None)  # a phase change, park or terminal restarts the clock
         if state in TERMINAL or state == "parked" or changes.get("notify"):
             commissioner = (value.get("commissioner") or {}).get("stream_id")
             text = f"provider upgrade {value['provider']} {value['version']}: {state}"
@@ -853,6 +860,8 @@ class Upgrades:
                                      {"rehearsal_complete": True})
                 return False
         pending = [k for k in value["order"] if value["cells"][k]["state"] in {"pending", "waiting_for_drain", "rolling"}]
+        if value["mode"].get("canary_only"):
+            pending = [k for k in pending if touched(value["cells"][k])][:1] or pending
         if not pending:
             if value["mode"].get("canary_only"):
                 await self.transition(value, "failed_before_mutation", reason="rehearsal_no_eligible_cell",
@@ -882,6 +891,8 @@ class Upgrades:
                 await self.write({**value, "rehearsal_complete": True, "next_action": "provider cancel"},
                                  {"rehearsal_complete": key})
                 return False
+            if value["mode"].get("canary_only") and touched(value["cells"][key]):
+                break  # a rehearsal works on the one cell it touched until that cell finishes
             if value["state"] != "rolling":
                 return True
         if not progressed:
@@ -904,8 +915,10 @@ class Upgrades:
                 value = current
         raise Step("upgrade_record_changed")
 
-    async def set_cell(self, value, key, **changes):
+    async def set_cell(self, value, key, *, forward=False, **changes):
         def mutate(v):
+            if forward and v["state"] != "rolling":
+                raise Step(SUPERSEDED)  # the forward journal write is the fence: nothing goes out after a cancel
             cells = dict(v["cells"])
             cells[key] = {**cells[key], **changes}
             return {**v, "cells": cells}
@@ -1109,7 +1122,7 @@ class Upgrades:
                 raise Step("upgrade_launch_in_flight")
             await self.sleep(1)
 
-    async def repin_to(self, value, key, pin, reason):
+    async def repin_to(self, value, key, pin, reason, *, forward=False):
         """An ordinary repin of one cell to `pin`, under the operation's hold."""
         from provider_cli_pin import digest
         cell = value["cells"][key]
@@ -1125,7 +1138,7 @@ class Upgrades:
             # Recorded before dispatch: a generation id is unused until this repin commits.
             candidate.append(generation)
         value = await self.set_cell(value, key, used_generations=used, candidate_generations=candidate,
-                                    repin_intent=intent)
+                                    repin_intent=intent, forward=forward)
         failure = None
         try:
             await self.effects.repin({**intent, "_auth_context": {}},
@@ -1220,7 +1233,8 @@ class Upgrades:
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
             await self.forward_ok(provider, value["operation_id"])
-            value = await self.set_cell(await self.load(provider), key, intent="services_down", services_down=True)
+            value = await self.set_cell(await self.load(provider), key, intent="services_down", services_down=True,
+                                        forward=True)
             stopped = True
             await self.effects.services(host, provider, value["operation_id"] + "-" + host, stop=True)
             release = self.release_for(value, host)
@@ -1230,7 +1244,7 @@ class Upgrades:
             select_op = self.select_id(value, key)
             await self.forward_ok(provider, value["operation_id"])
             value = await self.set_cell(await self.load(provider), key, intent="selected",
-                                        release_select={"op": select_op, "confirmed": False})
+                                        release_select={"op": select_op, "confirmed": False}, forward=True)
             await self.effects.select(host, provider, cell["account"], select_op, release=release)
             value = await self.set_cell(await self.load(provider), key,
                                         release_select={"op": select_op, "confirmed": True})
@@ -1238,7 +1252,7 @@ class Upgrades:
                 raise Step("upgrade_hold_lost")
             pin = await self.target_pin(value)
             value = await self.forward_ok(provider, value["operation_id"])
-            await self.repin_to(value, key, pin, "provider upgrade " + value["operation_id"])
+            await self.repin_to(value, key, pin, "provider upgrade " + value["operation_id"], forward=True)
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
             await self.run_canary(await self.forward_ok(provider, value["operation_id"]), key, hold)
@@ -1386,7 +1400,11 @@ class Upgrades:
         name = request["session_name"]
         canary = {"host": cell["host"], "session_name": name, "request": request, "hold": hold,
                   "account": cell["account"], "generation": binding.generation, "cell": key}
-        value = await self.patch(value, lambda v: {**v, "canary": canary}, {"canary": key})
+        def admit(v):
+            if v["state"] != "rolling":
+                raise Step(SUPERSEDED)
+            return {**v, "canary": canary}
+        value = await self.patch(value, admit, {"canary": key})
         try:
             async def on_seat(seat):
                 current = await self.load(value["provider"])
@@ -1448,7 +1466,10 @@ class Upgrades:
                     waiting = True
                     if exc.code != "upgrade_home_busy" and not exc.detail.get("other_operation"):
                         # A persistent non-seat obstacle is bounded like a forward retry, then parks with its reason.
-                        since = self.rollback_retry.setdefault(provider, self.clock())
+                        op, since = self.rollback_retry.get(provider) or (None, None)
+                        if op != value["operation_id"]:
+                            since = self.clock()
+                            self.rollback_retry[provider] = (value["operation_id"], since)
                         if self.clock() - since >= RETRY_WINDOW:
                             self.rollback_retry.pop(provider, None)
                             await self.park(await self.load(provider), exc.code, **{**exc.detail, "cell": key})
