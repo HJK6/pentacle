@@ -2028,10 +2028,86 @@ def assistant_priorities(args):
 def assistant_owed(args):
     payload = {"type": "assistant.owed." + args.owed_action}
     if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
-    for key in ("owed_id", "label", "message_id", "publication_key", "due", "spec_id", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since"):
+    for key in ("owed_id", "label", "message_id", "publication_key", "due", "spec_id", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since",
+                "text", "at", "interval", "local_time", "tz", "extra", "by_message", "until", "followup_interval", "followup_extra"):
         value = getattr(args,key,None)
         if value is not None: payload[key] = value
     return _assistant_call(args,payload)
+
+
+def _json_flag(args, name, kind):
+    """A JSON object or list given inline or as a file; None when absent, ValueError when malformed."""
+    raw = getattr(args, name, None)
+    path = getattr(args, name + "_file", None)
+    if raw is None and path is None:
+        return None
+    try:
+        value = json.loads(raw if raw is not None else Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"--{name.replace('_', '-')} must be valid JSON ({exc})") from exc
+    if not isinstance(value, kind):
+        raise ValueError(f"--{name.replace('_', '-')} must be a JSON {'list' if kind is list else 'object'}")
+    return value
+
+
+def assistant_guidance(args):
+    payload = {"type": "assistant.guidance." + args.guidance_action}
+    if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
+    payload["batch_id"] = args.batch_id
+    if args.guidance_action == "read":
+        if args.part is not None: payload["part"] = args.part
+        if args.packet: payload["packet"] = True
+    else:
+        payload["status"] = args.status
+        if args.covered_parts is not None:
+            try:
+                payload["covered_parts"] = [int(x) for x in args.covered_parts.split(",") if x.strip()]
+            except ValueError:
+                print("agent-orch assistant guidance review: --covered-parts must be comma-separated integers", file=sys.stderr)
+                return 2
+        for key in ("cost", "findings", "context_gaps"):
+            if getattr(args, key) is not None: payload[key] = getattr(args, key)
+    return _assistant_call(args, payload)
+
+
+def assistant_retro(args):
+    action = args.retro_action
+    payload = {"type": "assistant.retro." + action}
+    if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
+    try:
+        if action == "open":
+            payload["report_message_id"] = args.report_message_id
+            payload["proposals"] = _json_flag(args, "proposals", list) or []
+        elif action == "decide":
+            payload["input_identity"] = args.input_identity
+            payload["decisions"] = _json_flag(args, "decisions", list) or []
+        elif action == "revise":
+            payload.update(report_id=args.report_id, ordinal=args.ordinal, shown_message_id=args.shown_message_id)
+            payload["proposal"] = _json_flag(args, "proposal", dict) or {}
+    except ValueError as exc:
+        print(f"agent-orch assistant retro {action}: {exc}", file=sys.stderr)
+        return 2
+    if action in {"show", "withdraw", "dispatch", "note", "feedback", "context"}: payload["report_id"] = args.report_id
+    if action == "note":
+        payload["message_id"] = args.message_id
+        if args.ordinal is not None: payload["ordinal"] = args.ordinal
+        if args.version is not None: payload["version"] = args.version
+    if action == "feedback":
+        payload.update(ordinal=args.ordinal, kind=args.kind, note=args.note, input_identity=args.input_identity)
+    if action == "context":
+        payload["input_identity"] = args.input_identity
+        if args.desk_note is not None: payload["desk_note"] = args.desk_note
+        if args.ordinals is not None:
+            try:
+                payload["ordinals"] = [int(x) for x in args.ordinals.split(",") if x.strip()]
+            except ValueError:
+                print("agent-orch assistant retro context: --ordinals must be comma-separated integers", file=sys.stderr)
+                return 2
+    if action == "withdraw" and args.ordinal is not None: payload["ordinal"] = args.ordinal
+    if action == "settle":
+        payload.update(proposal_id=args.proposal_id, version=args.version, outcome=args.outcome)
+        if args.ref is not None: payload["ref"] = args.ref
+    return _assistant_call(args, payload)
 
 
 def assistant_operation(args: argparse.Namespace) -> int:
@@ -6501,14 +6577,76 @@ def build_parser() -> argparse.ArgumentParser:
             source.add_argument("--source"); source.add_argument("--done", action="store_true")
         if action == "owner": p.add_argument("--owner", required=True)
         if action == "list": p.add_argument("--revision", type=int); p.add_argument("--json", action="store_true")
+    guidance_parser = assistant_sub.add_parser("guidance", help="read guidance review batches and record their review")
+    guidance_sub = guidance_parser.add_subparsers(dest="guidance_action", required=True)
+    for action in ("read", "review"):
+        p = guidance_sub.add_parser(action)
+        p.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+        p.add_argument("--timeout", type=float, default=30)
+        p.set_defaults(func=assistant_guidance)
+        p.add_argument("batch_id")
+        if action == "read":
+            p.add_argument("--part", type=int, help="One part of the batch; default is every part")
+            p.add_argument("--packet", action="store_true", help="Also return the stored packet")
+        else:
+            p.add_argument("--status", choices=("reviewed", "failed"), required=True)
+            p.add_argument("--covered-parts", help="Comma-separated part numbers the reviewer covered")
+            p.add_argument("--cost", type=int); p.add_argument("--findings", type=int); p.add_argument("--context-gaps", type=int)
+    retro_parser = assistant_sub.add_parser("retro", help="record and decide retro proposals")
+    retro_sub = retro_parser.add_subparsers(dest="retro_action", required=True)
+    for action in ("open", "show", "decide", "revise", "withdraw", "dispatch", "settle", "note", "feedback", "context"):
+        p = retro_sub.add_parser(action)
+        p.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+        p.add_argument("--timeout", type=float, default=30)
+        p.set_defaults(func=assistant_retro)
+        if action in {"show", "revise", "withdraw", "dispatch", "note", "feedback", "context"}: p.add_argument("report_id")
+        if action in {"revise", "feedback"}: p.add_argument("ordinal", type=int)
+        if action in {"withdraw", "note"}: p.add_argument("--ordinal", type=int)
+        if action == "note":
+            p.add_argument("--message-id", required=True)
+            p.add_argument("--version", type=int, help="Also record this message as the showing of that version of --ordinal")
+        if action == "revise": p.add_argument("--shown-message-id", required=True, help="The published message that shows the new version")
+        if action == "feedback":
+            p.add_argument("--kind", choices=("useless", "duplicate", "wrong", "other"), required=True)
+            p.add_argument("--note", required=True); p.add_argument("--input-identity", required=True)
+        if action == "context":
+            p.add_argument("--input-identity", required=True)
+            p.add_argument("--desk-note", help="The desk's own remark, carried in a separate labelled field; the operator's words come from the input")
+            p.add_argument("--ordinals", help="Comma-separated proposal numbers under discussion")
+        if action == "settle":
+            p.add_argument("proposal_id"); p.add_argument("version", type=int)
+            p.add_argument("--outcome", choices=("done", "not_sent"), required=True); p.add_argument("--ref")
+        for flag, needed, what in (("proposals", action == "open", "open"), ("decisions", action == "decide", "decide"), ("proposal", action == "revise", "revise")):
+            if action == what:
+                group = p.add_mutually_exclusive_group()
+                group.add_argument("--" + flag, help="JSON, inline")
+                group.add_argument("--" + flag + "-file", help="JSON file")
+        if action == "open": p.add_argument("--report-message-id", required=True)
+        if action == "decide": p.add_argument("--input-identity", required=True)
     owed_parser = assistant_sub.add_parser("owed", help="read and manage follow-up items")
     owed_sub = owed_parser.add_subparsers(dest="owed_action", required=True)
-    for action in ("open", "close", "list", "show"):
+    for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume"):
         owed_flags_parser = owed_sub.add_parser(action)
         owed_flags_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
         owed_flags_parser.add_argument("--timeout", type=float, default=30)
         owed_flags_parser.set_defaults(func=assistant_owed)
         if action in {"show", "close"}: owed_flags_parser.add_argument("owed_id")
+        if action in {"edit", "done", "cancel", "snooze", "pause", "resume"}:
+            # The reminder is named by the user's reply target; an id is only for naming one when no reply target exists.
+            owed_flags_parser.add_argument("owed_id", nargs="?")
+            owed_flags_parser.add_argument("--by-message", required=True, help="The user's message that asked for this change")
+        if action in {"remind", "edit"}:
+            owed_flags_parser.add_argument("--text", required=action == "remind")
+            owed_flags_parser.add_argument("--at", help="First (or next) notice time: offset-bearing ISO-8601 or +2h")
+            owed_flags_parser.add_argument("--every", dest="interval", help="Repeat interval such as 30m, 6h or 1d")
+            owed_flags_parser.add_argument("--local-time", help="Daily HH:MM in --tz")
+            owed_flags_parser.add_argument("--tz", help="IANA timezone, for example America/Chicago")
+            owed_flags_parser.add_argument("--extra", help="Extra notices after the first: 0, a count or unlimited")
+        if action == "remind": owed_flags_parser.add_argument("--message-id", required=True)
+        if action == "snooze": owed_flags_parser.add_argument("--until", required=True)
+        if action in {"open", "edit"}:
+            owed_flags_parser.add_argument("--followup-interval", help="Desk promise: interval between internal follow-ups")
+            owed_flags_parser.add_argument("--followup-extra", help="Desk promise: extra internal follow-ups, a count or unlimited")
         if action == "open":
             owed_flags_parser.add_argument("--label", required=True)
             source = owed_flags_parser.add_mutually_exclusive_group(required=True)

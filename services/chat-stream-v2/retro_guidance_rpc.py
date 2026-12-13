@@ -1,0 +1,152 @@
+"""Desk-side verbs for guidance batches and retro proposals.
+
+assistant.guidance.<read|review> and assistant.retro.<open|show|decide|revise|withdraw|dispatch|settle|note|feedback|context>
+run the same operations the modules expose, under the authorization assistant.owed uses: the current
+desk binding, or an authenticated operator. Reads also admit the ready advisor binding. The daemon
+never schedules or registers anything here; the desk calls these.
+"""
+from __future__ import annotations
+
+import time
+
+import guidance_cursor
+import guidance_selector
+import retro_proposals
+
+GUIDANCE = ('read', 'review')
+RETRO = ('open', 'show', 'decide', 'revise', 'withdraw', 'dispatch', 'settle', 'note', 'feedback', 'context')
+VERBS = tuple(f'assistant.guidance.{a}' for a in GUIDANCE) + tuple(f'assistant.retro.{a}' for a in RETRO)
+WRITES = frozenset({'review', 'open', 'decide', 'revise', 'withdraw', 'dispatch', 'settle', 'note', 'feedback'})
+ALLOWED = {
+    'guidance.read': {'batch_id', 'part', 'packet'},
+    'guidance.review': {'batch_id', 'status', 'covered_parts', 'cost', 'findings', 'context_gaps'},
+    'retro.open': {'report_message_id', 'proposals'},
+    'retro.show': {'report_id'},
+    'retro.decide': {'input_identity', 'decisions'},
+    'retro.revise': {'report_id', 'ordinal', 'proposal', 'shown_message_id'},
+    'retro.withdraw': {'report_id', 'ordinal'},
+    'retro.dispatch': {'report_id'},
+    'retro.settle': {'proposal_id', 'version', 'outcome', 'ref'},
+    'retro.note': {'report_id', 'message_id', 'ordinal', 'version'},
+    'retro.feedback': {'report_id', 'ordinal', 'kind', 'note', 'input_identity'},
+    'retro.context': {'report_id', 'input_identity', 'desk_note', 'ordinals'},
+}
+COMMON = {'type', 'request_id', 'composite_stream_id', '_auth_context', 'stream_token', 'from_stream_id'}
+
+
+def need(args, *names):
+    for name in names:
+        if args.get(name) in (None, ''):
+            raise ValueError(f'assistant_retro_argument_missing:{name}')
+
+
+def bound_to(conn, stream, args):
+    """The operator input must be a real reply to this report; the desk cannot invent it."""
+    bound = retro_proposals.route_reply(conn, stream, args['input_identity'])
+    if bound['status'] != 'bound' or bound['report_id'] != args['report_id']:
+        raise ValueError('assistant_retro_feedback_unbound')
+    return bound
+
+
+def published_at(conn, stream, message_id):
+    """When the named composite publication was made; the showing of a version is dated by it."""
+    key = retro_proposals.message_key(message_id)
+    row = conn.execute('SELECT created_at FROM v2_assistant_composite_publications WHERE stream_id=? AND publication_key=?',
+                       (stream, key[len(retro_proposals.PREFIX):])).fetchone()
+    if row is None:
+        raise ValueError('assistant_retro_shown_unpublished')
+    return row[0]
+
+
+def run(conn, stream, family, action, args, now):
+    key = f'{family}.{action}'
+    if key == 'guidance.read':
+        need(args, 'batch_id')
+        packet = guidance_cursor.load_packet(conn, args['batch_id'])
+        part = args.get('part')
+        if part is not None and (not isinstance(part, int) or not 1 <= part <= len(packet['parts'])):
+            raise ValueError('assistant_guidance_part_invalid')
+        out = {'batch_id': packet['batch_id'], 'parts': len(packet['parts']), 'commission': guidance_selector.render_commission(packet, part)}
+        if args.get('packet'):
+            out['packet'] = packet
+        return out
+    if key == 'guidance.review':
+        need(args, 'batch_id', 'status')
+        return guidance_cursor.record_review(conn, args['batch_id'], status=args['status'], covered_parts=args.get('covered_parts') or (),
+                                             cost=args.get('cost'), findings=int(args.get('findings') or 0),
+                                             context_gaps=int(args.get('context_gaps') or 0), now=now)
+    if key == 'retro.open':
+        need(args, 'report_message_id')
+        proposals = args.get('proposals') or []
+        shown_at = published_at(conn, stream, args['report_message_id']) if proposals else None
+        report = retro_proposals.open_report(conn, conversation_id=stream, report_message_id=args['report_message_id'],
+                                             proposals=proposals, now=now, shown_at=shown_at)
+        return {'report': report}
+    if key == 'retro.show':
+        need(args, 'report_id')
+        return {'report': retro_proposals.snapshot(conn, args['report_id'])}
+    if key == 'retro.decide':
+        need(args, 'input_identity')
+        return retro_proposals.decide(conn, stream=stream, input_identity=args['input_identity'],
+                                      decisions=args.get('decisions') or [], now=now)
+    if key == 'retro.revise':
+        need(args, 'report_id', 'ordinal', 'proposal', 'shown_message_id')
+        return retro_proposals.revise(conn, args['report_id'], args['ordinal'], args['proposal'], now,
+                                      shown_message_id=args['shown_message_id'],
+                                      shown_at=published_at(conn, stream, args['shown_message_id']))
+    if key == 'retro.withdraw':
+        need(args, 'report_id')
+        retro_proposals.withdraw(conn, args['report_id'], now, ordinal=args.get('ordinal'))
+        return {'report': retro_proposals.snapshot(conn, args['report_id'])}
+    if key == 'retro.dispatch':
+        need(args, 'report_id')
+        return retro_proposals.claim_approved(conn, args['report_id'], now)
+    if key == 'retro.settle':
+        need(args, 'proposal_id', 'version', 'outcome')
+        retro_proposals.settle(conn, args['proposal_id'], args['version'], args['outcome'], args.get('ref'), now)
+        return {'settled': {'proposal_id': args['proposal_id'], 'version': args['version'], 'outcome': args['outcome']}}
+    if key == 'retro.note':
+        need(args, 'report_id', 'message_id')
+        retro_proposals.snapshot(conn, args['report_id'])
+        ordinal = args.get('ordinal')
+        if ordinal is not None and (not isinstance(ordinal, int) or retro_proposals.proposal(conn, args['report_id'], ordinal) is None):
+            raise ValueError('retro_proposal_unavailable')
+        version = args.get('version')
+        if version is not None and not isinstance(version, int):
+            raise ValueError('assistant_retro_argument_invalid:version')
+        shown_at = published_at(conn, stream, args['message_id']) if version is not None else None
+        retro_proposals.note_message(conn, args['report_id'], args['message_id'], ordinal, now, version=version, shown_at=shown_at)
+        return {'noted': {'report_id': args['report_id'], 'message_id': retro_proposals.message_key(args['message_id']),
+                          'ordinal': ordinal, 'version': version}}
+    if key == 'retro.feedback':
+        need(args, 'report_id', 'ordinal', 'kind', 'note', 'input_identity')
+        if args['kind'] not in retro_proposals.FEEDBACK_KINDS:
+            raise ValueError('assistant_retro_feedback_kind_invalid')
+        bound_to(conn, stream, args)
+        retro_proposals.record_feedback(conn, args['report_id'], args['ordinal'], args['kind'], args['note'], args['input_identity'], now)
+        return {'recorded': {'report_id': args['report_id'], 'ordinal': args['ordinal'], 'kind': args['kind']}}
+    if key == 'retro.context':
+        need(args, 'report_id', 'input_identity')
+        bound = bound_to(conn, stream, args)
+        ordinals = args.get('ordinals')
+        if ordinals is not None and (not isinstance(ordinals, list) or any(not isinstance(o, int) for o in ordinals)):
+            raise ValueError('assistant_retro_argument_invalid:ordinals')
+        return {'packet': retro_proposals.context_packet(conn, args['report_id'], source_message_id=args['input_identity'],
+                                                          feedback=bound['body'], ordinals=ordinals, desk_note=args.get('desk_note'))}
+    raise ValueError('assistant_retro_verb_invalid')
+
+
+async def request(composite, family, action, args, auth):
+    """Authorize against the desk binding, then run one operation on the store's writer."""
+    key = f'{family}.{action}'
+    if key not in ALLOWED:
+        raise ValueError('assistant_retro_verb_invalid')
+    extra = set(args) - ALLOWED[key] - COMMON
+    if extra:
+        raise ValueError('assistant_retro_argument_unknown:' + ','.join(sorted(extra)))
+    stream = composite.config.stream_id
+
+    def op(conn):
+        composite.owed.authorize(conn, auth, action in WRITES)
+        return run(conn, stream, family, action, args, time.time())
+    return await composite.store.submit(op)

@@ -3475,6 +3475,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             assistant_owed.initialize(conn)
             import assistant_priorities
             assistant_priorities.initialize(conn)
+            import guidance_cursor
+            guidance_cursor.initialize(conn)
+            import retro_proposals
+            retro_proposals.initialize(conn)
             import coordination_holds
             coordination_holds.initialize(conn)
             store_qa.initialize(conn)
