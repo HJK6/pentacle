@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from datetime import datetime,timezone
 
 from account_pool_control import read,write,seat_key,pool_key,actionable_reading,canonical,USAGE_CAP_WARNING_MARGIN
 from account_store import number,transaction
@@ -245,10 +246,12 @@ class CapMonitor:
                             from account_pool_control import pool_key
                             current = read(a, pool_key(pool["provider"], pool["pool_id"]))
                             if current == control:
-                                enqueue(a.conn, LIMIT, (pool["provider"], pool["pool_id"], revision, window["reset_id"]),
+                                # The provider's resets_at jitters by under a second on every read, so key on the minute.
+                                enqueue(a.conn, LIMIT, (pool["provider"], pool["pool_id"], revision, round(window["reset_at"] / 60)),
                                         runtime._primary_pair_conn(a.conn),
                                         f"Pool {label} reached its usage limit of {control['stop_pct']} percent "
-                                        f"at {window['pct']} percent. The window resets at {window['reset_at']}.")
+                                        f"at {window['pct']} percent. The window resets at "
+                                        f"{datetime.fromtimestamp(window['reset_at'], timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}.")
                             state["warned"] = True
                             pending.pop(WARNING, None)
                         elif number(margin) and margin>=0:
