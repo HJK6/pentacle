@@ -283,3 +283,78 @@ def test_reclaim_after_lease_expiry_fires_no_second_callback(clock):
 def test_adverse_transport_codes_track_terminal_codes_minus_pool_refusals():
     from account_pool_control import POOL_ERRORS
     assert store_routing.ADVERSE_TRANSPORT_CODES == notices_module._TERMINAL_CODES - POOL_ERRORS
+
+
+# Managed desk copies -----------------------------------------------------
+
+def _managed(tmp_path, notice_age, attempt_age, claims):
+    from notification_answer_fixture import fixture
+    from store_lifecycle_authority import front_desk_spec
+    from test_front_desk_digest import HOST, _desk, _iso
+    from test_spec_completion_subscription import LANE
+    from thread_ledger import ThreadLedger
+    from thread_subscription import NOTICE_KIND, _delivery_id, queue_copy
+    from types import SimpleNamespace
+    from submission_events import EventWatermark
+    import time
+
+    async def run():
+        async with fixture(tmp_path, host=HOST) as (_, queue, comms, provider, sessions, store):
+            queue.config = OutboundNoticeConfig()
+            target = f"{HOST}:v2-test"
+            generation = sessions.get(target)["session_generation"]
+            desk = _desk(store, target, generation)
+            store.lifecycle_front_desk = front_desk_spec(desk)
+            await ThreadLedger(store, desk).initialize()
+            subject = ("tell", f"{HOST}:lead", "tell:fixture-blocker")
+            notice_id = _delivery_id(subject[2], json.dumps(list(subject[:2])))
+            entry = SimpleNamespace(subject=subject, kind="tell", detail="blocker", text="Synthetic source")
+
+            def admit(conn):
+                with conn:
+                    queue_copy(conn, entry, (target, generation), "immediate", lane_id=LANE,
+                               position=1, event_id=None, resolved=True)
+            await store.submit(admit)
+            claim = await store.claim_outbound_notice(notice_id, owner=queue.owner, lease_s=30)
+            route, body = await comms._route({"stream_id": target, "message": claim["body"]})
+            await comms._prepare_answer_input({
+                "tell_id": notice_id, "_outbound_notice_kind": NOTICE_KIND,
+                "_outbound_notice_id": notice_id, "_notification_answer_generation": generation,
+            }, route, body, EventWatermark(target, 0, "reachable"))
+
+            def age_attempt(conn):
+                now = time.time()
+                with conn:
+                    conn.execute("UPDATE v2_outbound_notices SET created_at=?,attempts=?,lease_until=0 "
+                                 "WHERE notice_id=?", (_iso(now - notice_age), claims, notice_id))
+                    conn.execute("UPDATE v2_tell_deliveries SET created_at=? WHERE tell_id=?",
+                                 (now - attempt_age, notice_id))
+            await store.submit(age_attempt)
+            restarted = OutboundNoticeQueue(store, comms, config=queue.config)
+            await restarted.drain_once(force=True)
+            saved = await store.outbound_notice_for_dedupe(notice_id)
+            await restarted.drain_once(force=True)
+            outcomes = await _outcomes(store)
+            # Only the outcome notice may be pasted; the original is never resent.
+            assert all(p.startswith("[pentacle-notice:outcome:") for p in provider.pastes)
+            return saved, outcomes
+    return asyncio.run(run())
+
+
+def test_managed_copy_settles_after_deadline(tmp_path):
+    saved, outcomes = _managed(tmp_path, notice_age=PAST, attempt_age=39, claims=1)
+    assert saved["terminal_reason"] == "unproved_after_deadline" and not saved["delivered_at"]
+    assert json.loads(saved["metadata"])["attempted_delivery_failure"]["settlement_basis"] == "settle_deadline_passed"
+    assert [o["dedupe_key"] for o in outcomes] == [f"outcome:{saved['notice_id']}"]
+
+
+def test_managed_copy_before_deadline_keeps_rearm(tmp_path):
+    saved, outcomes = _managed(tmp_path, notice_age=40, attempt_age=39, claims=1)
+    assert saved["terminal_at"] is None and saved["last_error"] == "submission_proof_pending"
+    assert outcomes == []
+
+
+def test_managed_attempt_bound_terminal_enqueues_one_outcome(tmp_path):
+    saved, outcomes = _managed(tmp_path, notice_age=40, attempt_age=39, claims=9)
+    assert saved["terminal_reason"] == "submission_proof_unavailable"
+    assert [o["dedupe_key"] for o in outcomes] == [f"outcome:{saved['notice_id']}"]

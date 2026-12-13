@@ -1023,7 +1023,8 @@ class DeliveryFiling:
                 elif "waiting_id" in row.keys():
                     _forget_wait(conn, TELL_WAIT, row["waiting_id"])
             for row in (*notices, *waiting_notices):
-                if _outbox_rollout_eligible(row):
+                # An outcome notice reports on a filed delivery; it is not filed itself.
+                if row["kind"] != "delivery_outcome" and _outbox_rollout_eligible(row):
                     if decision := notice_decision(conn, row, start, joins):
                         _write_decision(conn, decision)
                     if not _settled_notice(conn, row):
