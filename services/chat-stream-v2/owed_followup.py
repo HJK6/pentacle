@@ -27,7 +27,7 @@ DDL = ('''CREATE TABLE IF NOT EXISTS v2_assistant_owed_followup (
  owed_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('promise','task')),
  body TEXT NOT NULL DEFAULT '', request_key TEXT NOT NULL DEFAULT '', interval_s INTEGER, local_time TEXT, tz TEXT, anchor TEXT,
  max_extra INTEGER, revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'active',
- next_at TEXT, next_occ TEXT, last_occ TEXT, snooze_until TEXT, sent INTEGER NOT NULL DEFAULT 0,
+ next_at TEXT, next_occ TEXT, last_occ TEXT, cadence_at TEXT, snooze_until TEXT, sent INTEGER NOT NULL DEFAULT 0,
  last_sent_at TEXT, last_ref TEXT, last_evidence_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)''',
        'CREATE INDEX IF NOT EXISTS idx_assistant_owed_followup_due ON v2_assistant_owed_followup(stream_id,state,next_at)',
        '''CREATE TABLE IF NOT EXISTS v2_assistant_owed_receipt (
@@ -162,9 +162,9 @@ def remaining(fu):
 def insert(conn, stream, oid, kind, now, fields, *, body='', next_at=None, next_occ=None, anchor=None, request_key=''):
     stamp = iso(now)
     conn.execute('INSERT INTO v2_assistant_owed_followup(owed_id,stream_id,kind,body,request_key,interval_s,local_time,tz,anchor,max_extra,'
-        'next_at,next_occ,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'next_at,next_occ,cadence_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (oid, stream, kind, body, request_key, fields['interval_s'], fields['local_time'], fields['tz'], anchor, fields['max_extra'],
-         next_at and iso(next_at), next_occ, stamp, stamp))
+         next_at and iso(next_at), next_occ, next_at and iso(next_at), stamp, stamp))
 
 
 def promise_setting(args):
@@ -306,6 +306,7 @@ def act(conn, stream, action, args, now, nowdt):
             nxt, occ = reschedule(merged, nowdt); fields.update(next_at=nxt, next_occ=occ)
         if not fields: raise invalid()
     else: raise ValueError('assistant_owed_action_invalid')
+    if action in ('resume', 'edit') and fu['kind'] == 'task' and 'next_at' in fields: fields['cadence_at'] = fields['next_at']  # a snooze alone never moves the cadence
     sets = ','.join(k + '=?' for k in fields)
     conn.execute(f'UPDATE v2_assistant_owed_followup SET {sets},revision=revision+1,last_ref=?,last_evidence_at=?,updated_at=? WHERE owed_id=?',
                  (*fields.values(), mid, evidence['created_at'], iso(nowdt), oid))

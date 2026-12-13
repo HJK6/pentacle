@@ -68,7 +68,7 @@ Only a refusal that means the desk cannot publish now (provenance or projection 
 
 ### Desk promises
 
-A promise with a setting gets internal follow-ups to the current desk through the existing `owed_due` outbox kind (id `owed_due:<id>:r<revision>:o<n>:<desk>:<generation>`, generation-fenced, so handoff follows the current desk). The first follow-up is armed from the first delivered due notice. Its guard retires a stale revision, a closed item or a changed binding; the delivered callback, or the tick if the callback was lost, writes the receipt and arms the next one. Only a current-revision receipt advances the schedule. An ignored promise stays open and visible; only the desk judges it.
+A promise with a setting gets internal follow-ups to the current desk through the existing `owed_due` outbox kind (id `owed_due:<id>:r<revision>:o<n>:<desk>:<generation>`, generation-fenced, so handoff follows the current desk). The first follow-up is armed from the first delivered due notice. Its guard retires a stale revision, a closed item or a changed binding; the delivered callback, or the tick if the callback was lost, writes the receipt and arms the next one. Only a current-revision receipt advances the schedule. One occurrence has one live notice: a handoff carries the pending notice to the new desk under its original id and the tick reuses it, and a notice already attempted stays until the outbox reconciles it, so neither is answered with a second notice. An ignored promise stays open and visible; only the desk judges it.
 
 ```sh
 agent-orch assistant owed open --label "result" --message-id <id> --due +2h --followup-interval 30m --followup-extra 1
@@ -79,7 +79,7 @@ The reviewed default is one extra notice 30 minutes after the first delivered du
 
 ### Schedule, restart and clock
 
-The existing five-second outbox pass runs the due check from `next_at` with a read-only probe; nothing waits on the heartbeat. After every send, resume or edit, `next_at` is computed after the current time, so a long outage collapses to one nudge (the receipt records how many slots were skipped) and a restart cannot flood. Interval repeats keep their cadence from the scheduled time. A local time that does not exist on a spring-forward day fires at the next valid local minute; a repeated one fires once, on its first pass, because each daily slot is keyed by its local date.
+The existing five-second outbox pass runs the due check from `next_at` with a read-only probe; nothing waits on the heartbeat. After every send, resume or edit, `next_at` is computed after the current time, so a long outage collapses to one nudge (the receipt records how many slots were skipped) and a restart cannot flood. Interval repeats keep their cadence from the scheduled time (stored as `cadence_at`), and a snooze never moves it: after the snoozed nudge the original slots resume, across a restart too. A local time that does not exist on a spring-forward day fires at the next valid local minute; a repeated one fires once, on its first pass, because each daily slot is keyed by its local date.
 
 ### Changes and replies
 

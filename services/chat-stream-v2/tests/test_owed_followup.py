@@ -750,3 +750,75 @@ def test_snooze_through_the_real_reply_path(tmp_path):
         await run_days(h, clock, 2)
         assert len(await nudges(h)) == 1
     run(tmp_path, body)
+
+
+# ---- final QA blockers: handoff custody and snooze cadence ----
+
+async def promise_with_pending_followup(h, clock, **options):
+    await h.route('a')
+    item = (await owed(h, 'open', label='example', message_id='a', due='+1m', followup_interval='30m', followup_extra=options.get('extra', 2)))['item']
+    await mature_promise(h, item['owed_id']); await tick(h); await deliver_notices(h)
+    clock.advance(2000); await tick(h)
+    return item
+
+
+async def bind_peer(h):
+    seat = await h.store.open_session('peer', 'front-desk', provider='claude', pane_pid='4244')
+    def bind(conn):
+        with conn:
+            conn.execute('INSERT OR REPLACE INTO v2_assistant_direct_binding VALUES(?,?,?,?,?)',
+                         (h.composite.config.name, PEER, seat['session_generation'], 1, '2030-01-01T00:00:00Z'))
+    await h.store.submit(bind)
+    return seat
+
+
+async def eligible_followups(h):
+    rows = [n for n in await notices(h) if not n['delivered_at'] and not n['terminal_at']]
+    return [n for n in rows if await h.composite.owed.guard(n) is None], rows
+
+
+def test_handoff_custody_move_carries_the_pending_followup_without_a_duplicate(tmp_path):
+    async def body(h):
+        clock = setup(h); item = await promise_with_pending_followup(h, clock)
+        seat = await bind_peer(h)
+        moved = await h.store.handoff_custody_move(ROOT, h.generation, PEER, seat['session_generation'])
+        assert moved['notices_moved'] == 1
+        await tick(h); await tick(h)
+        eligible, pending = await eligible_followups(h)
+        assert len(pending) == 1 and [n['notice_id'] for n in eligible] == moved['notice_ids']  # the moved notice, under its original id
+        assert eligible[0]['recipient_stream_id'] == PEER
+        await h.composite.owed.delivered(eligible[0])
+        assert (await fu(h, item['owed_id']))['sent'] == 1
+    run(tmp_path, body)
+
+
+def test_uncertain_followup_attempt_is_not_duplicated_after_a_handoff(tmp_path):
+    async def body(h):
+        clock = setup(h); item = await promise_with_pending_followup(h, clock)
+        pending = [n for n in await notices(h) if not n['delivered_at']][0]
+        def claim(c): c.execute("UPDATE v2_outbound_notices SET attempts=1,lease_owner='worker',last_error='submission_proof_pending' WHERE notice_id=?", (pending['notice_id'],)); c.commit()
+        await h.store.submit(claim)
+        seat = await bind_peer(h)
+        moved = await h.store.handoff_custody_move(ROOT, h.generation, PEER, seat['session_generation'])
+        assert moved['notices_moved'] == 0  # an attempted notice stays where it is until the queue reconciles it
+        await tick(h); await tick(h)
+        rows = [n for n in await notices(h) if not n['delivered_at'] and not n['terminal_at']]
+        assert [n['notice_id'] for n in rows] == [pending['notice_id']]
+    run(tmp_path, body)
+
+
+def test_snooze_restores_the_interval_anchor_across_a_restart(tmp_path):
+    async def body(h):
+        clock = Clock(); clock.at('2027-01-04T12:00:00Z'); setup(h, clock)
+        item = await remind(h, at='+1h', interval='1d', extra='unlimited'); oid = item['owed_id']
+        clock.advance(3600); await tick(h)  # Monday 13:00Z
+        assert len(await nudges(h)) == 1
+        await h.route('later'); await owed(h, 'snooze', by_message='later', until='+26h')  # Tuesday 15:00Z
+        fresh = OwedItems(h.composite); fresh.clock = clock; fresh.attach(h.queue)  # a restart between the snooze and its nudge
+        clock.advance(26 * 3600); await fresh.tick()
+        assert len(await nudges(h)) == 2
+        assert (await fu(h, oid))['next_at'] == '2027-01-06T13:00:00.000000Z'  # the original 13:00Z cadence, not 15:00Z
+        clock.at('2027-01-06T12:59:00Z'); await fresh.tick(); assert len(await nudges(h)) == 2
+        clock.at('2027-01-06T13:01:00Z'); await fresh.tick(); assert len(await nudges(h)) == 3
+        assert (await fu(h, oid))['next_at'] == '2027-01-07T13:00:00.000000Z'
+    run(tmp_path, body)

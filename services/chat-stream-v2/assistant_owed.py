@@ -35,6 +35,11 @@ UNMARKED=""" (
 WHERE o.owed_id=d.episode_id AND o.stream_id=d.source_stream_id AND o.due_notice_at IS NULL"""
 # A private task reminder never goes to the desk as a due notice; its text is private.
 DUE="SELECT * FROM v2_assistant_owed WHERE stream_id=? AND state='open' AND due_at<=? AND due_notice_at IS NULL AND owed_id NOT IN (SELECT owed_id FROM v2_assistant_owed_followup WHERE kind='task') ORDER BY due_at LIMIT 100"
+PENDING_OCCURRENCE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
+ AND json_extract(metadata,'$.followup')=1 AND json_extract(metadata,'$.revision')=? AND json_extract(metadata,'$.occurrence')=?
+ AND delivered_at IS NULL AND terminal_at IS NULL
+ AND ((recipient_stream_id=? AND json_extract(metadata,'$.generation')=?)
+  OR attempts>0 OR lease_owner IS NOT NULL OR COALESCE(last_error,'')='submission_proof_pending' OR proof_binding IS NOT NULL) LIMIT 1"""
 PENDING_DUE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
  AND recipient_stream_id=? AND json_extract(metadata,'$.generation')=? AND delivered_at IS NULL AND terminal_at IS NULL LIMIT 1"""
 
@@ -268,7 +273,9 @@ class OwedItems:
         from outbound_notices import ensure_notice_marker
         stream=self.composite.config.stream_id
         nid=f"owed_due:{row['owed_id']}:r{revision}:o{occurrence}:{target}:{generation}"
-        if conn.execute('SELECT 1 FROM v2_outbound_notices WHERE notice_id=? AND delivered_at IS NULL AND terminal_at IS NULL',(nid,)).fetchone():return
+        # One occurrence has one live notice: a handoff carries the pending one under its original id, and an
+        # attempted one stays until the queue reconciles it. Neither is answered with a second notice.
+        if conn.execute(PENDING_OCCURRENCE,(stream,row['owed_id'],revision,str(occurrence),target,generation)).fetchone():return
         body=f"Owed item follow-up {occurrence}: {row['owed_id']}\n{row['label']}\nDue: {row['due_at']}\nSource: {row['source_id']}"
         _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,recipient_stream_id=target,tell_id=nid,
             body=ensure_notice_marker(nid,body),source_stream_id=stream,episode_id=row['owed_id'],
@@ -329,7 +336,7 @@ class OwedItems:
         stream=self.composite.config.stream_id
         after=dict(f,sent=f['sent']+1);stamped=stamp(now)
         last=occ if dated else f['last_occ']
-        nxt,nocc=fup.reschedule(after,nowdt,min_date=fup.date.fromisoformat(last) if last else None,base=None if snoozed else f['next_at'])
+        nxt,nocc=fup.reschedule(after,nowdt,min_date=fup.date.fromisoformat(last) if last else None,base=f['cadence_at'] or (None if snoozed else f['next_at']))
         event={'stream_id':stream,'provider':'composite','kind':'ASSIST_TEXT','text':f['body'],'message_id':'publication:'+pub,
             'reply_to_message_id':None,'reply_to_question_id':None,'publish_kind':'prose','attachments':[],'timestamp':stamped,
             'note_type':'reminder','ref':'owed:'+oid,'origin':'daemon_reminder',
@@ -353,8 +360,8 @@ class OwedItems:
                     conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');return []
                 conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,publication_key,collapsed,due_at,delivered_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                     (key,oid,rev,occ,target,'task',pub,skipped,f['next_at'],stamped))
-            conn.execute('UPDATE v2_assistant_owed_followup SET sent=sent+?,last_sent_at=?,next_at=?,next_occ=?,last_occ=?,snooze_until=NULL,updated_at=? WHERE owed_id=? AND revision=?',
-                (1 if stored else 0,stamped if stored else f['last_sent_at'],nxt,nocc,last,stamped,oid,rev))
+            conn.execute('UPDATE v2_assistant_owed_followup SET sent=sent+?,last_sent_at=?,next_at=?,next_occ=?,last_occ=?,cadence_at=?,snooze_until=NULL,updated_at=? WHERE owed_id=? AND revision=?',
+                (1 if stored else 0,stamped if stored else f['last_sent_at'],nxt,nocc,last,None if f['local_time'] else nxt,stamped,oid,rev))
             conn.execute('RELEASE nudge')
         except BaseException:
             conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');raise
