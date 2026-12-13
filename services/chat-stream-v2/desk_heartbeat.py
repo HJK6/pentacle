@@ -11,6 +11,7 @@ import sqlite3
 import time
 
 from commit_wake import CommitWake
+from fleet_checks import FleetChecks
 from outbound_notices import HEARTBEAT_SILENCE, build_notice_body
 from sessions import VerbError
 from store_assistant_binding import _seat_conn
@@ -106,6 +107,7 @@ class DeskHeartbeat:
         self.clock = clock
         self.boot_at = clock()
         self.wake = CommitWake()
+        self.fleet = FleetChecks(server, write=self.write, clock=lambda: self.clock(), desk=self.desk)
 
     async def initialize(self):
         return await self.server.thread_ledger.wait_ready()
@@ -114,7 +116,8 @@ class DeskHeartbeat:
         return await self.store.submit(fn)
 
     def wire_handlers(self):
-        return {"heartbeat.ping": self.handle, "heartbeat.status": self.handle}
+        return {"heartbeat.ping": self.handle, "heartbeat.status": self.handle,
+                "heartbeat.checks": self.handle, "heartbeat.check.remove": self.handle}
 
     async def handle(self, msg):
         auth = msg.get("_auth_context") or {}
@@ -123,6 +126,10 @@ class DeskHeartbeat:
                 raise ValueError("heartbeat_unavailable")
             if msg["type"] == "heartbeat.status":
                 result = await self.status(auth)
+            elif msg["type"] == "heartbeat.checks":
+                result = await self.fleet.read(auth)
+            elif msg["type"] == "heartbeat.check.remove":
+                result = await self.fleet.remove(auth, msg.get("key"))
             else:
                 if auth.get("peer_loopback") is not True or any(auth.get(key) for key in (
                     "scoped_principal", "dot_principal", "service_authenticated",
@@ -320,3 +327,8 @@ class DeskHeartbeat:
                 await self.tick()
             except (TimeoutError, sqlite3.Error, ValueError):
                 LOG.exception("heartbeat silence pass failed")
+            try:
+                await self.fleet.tick()
+            except Exception:
+                # A check fault never stops the ping and silence loop.
+                LOG.exception("fleet check pass failed")

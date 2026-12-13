@@ -35,6 +35,8 @@ agent-orch thread-ledger setting set heartbeat.idle_minutes 60
 agent-orch heartbeat status
 ```
 
+Configurable fleet checks that share this wake are described in [fleet-checks.md](fleet-checks.md).
+
 An off reply stops timer actions. Setting off also prevents new daemon
 silence notices. During an outage unload the LaunchAgent to stop the timer.
 

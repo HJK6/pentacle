@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import traceback
 import uuid
@@ -1018,12 +1019,32 @@ class AssistantComposite:
                 state, checked = voice_answers_v1.status("dropped", reason="validation_error"), binding
         return {"recording_id": binding["recording_id"], "echo": binding, "binding": checked, "status": state}
 
+    async def _retro_reply_recorded(self, reply_id: str) -> bool:
+        """Whether reply_id is a retro report, or a discussion message of one, recorded for this stream."""
+        import retro_proposals
+        stream = self.config.stream_id
+        def probe(conn):
+            return retro_proposals.report_for(conn, stream, reply_id) is not None
+        try:
+            return bool(await self.store.read_feature(probe))
+        except Exception:  # noqa: BLE001 - retro tables not initialised or a reader error: nothing is admitted
+            return False
+
     async def _explicit_reply_target(self, route: dict[str, Any]) -> tuple[str, str, str | None] | None:
         """Use an explicit current correlation without spending a router turn."""
         reply_id = _optional_id(route.get("reply_to_message_id"))
         question_id = _optional_id(route.get("reply_to_question_id"))
         if not reply_id and not question_id:
             return None
+        if reply_id and not question_id and await self._retro_reply_recorded(reply_id):
+            # A proactive retro report has no source route: it is admitted by its recorded identity only.
+            if not self.config.direct_primary:
+                return None
+            try:
+                generation = await self._direct_target_generation()
+            except _DirectTargetUnbound:
+                generation = None
+            return self.config.direct_primary_stream_id, generation, None
         if self.config.direct_primary:
             lane_id = None
             if question_id:
