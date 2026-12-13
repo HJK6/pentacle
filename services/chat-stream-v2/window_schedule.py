@@ -413,12 +413,28 @@ class WindowSchedule:
     def _receipt_command(surface: str, request_id: str, phase: str) -> str:
         return f"agent-orch {surface} receipt {request_id} --phase {phase}"
 
-    async def _get_receipt(self, request_id: str, phase: str) -> dict[str, Any] | None:
+    async def _get_receipt(
+        self, request_id: str, phase: str, *, front_desk: tuple[dict[str, Any], str] | None = None,
+    ) -> dict[str, Any] | None:
+        """The stored receipt; with ``front_desk=(msg, actor)`` an FD override receipt also
+        carries, privately, whether that requester is the bound primary FD in the same read."""
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            return _row(conn.execute(
-                "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase=?",
-                (request_id, phase),
-            ).fetchone())
+            if front_desk is None:
+                return _row(conn.execute(
+                    "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase=?",
+                    (request_id, phase),
+                ).fetchone())
+            conn.execute("BEGIN")
+            try:
+                stored = _row(conn.execute(
+                    "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase=?",
+                    (request_id, phase),
+                ).fetchone())
+                if stored is not None and stored.get("verb") == FD_OVERRIDE_VERB:
+                    stored["_front_desk_current"] = self._bound_primary_fd_tx(conn, *front_desk) is not None
+                return stored
+            finally:
+                conn.rollback()
         return await self.store.submit(op)
 
     async def _mutation_replay(
@@ -499,20 +515,15 @@ class WindowSchedule:
         phase = str(msg.get("phase") or "").strip()
         if not operation_id or not phase:
             raise VerbError("invalid_request", "operation_request_id and phase are required")
-        stored = await self._get_receipt(operation_id, phase)
+        stored = await self._get_receipt(operation_id, phase, front_desk=(msg, actor) if kind == "seat" else None)
         if stored is None:
             raise VerbError("not_found", "receipt not found")
+        front_desk_current = stored.pop("_front_desk_current", False)
         if stored.get("surface") != surface:
             raise VerbError("not_found", "receipt not found")
         if stored.get("verb") == FD_OVERRIDE_VERB:
             # Readable by the operator, a nexus and whoever is the bound primary FD now.
-            def current_fd(conn: sqlite3.Connection) -> bool:
-                conn.execute("BEGIN")
-                try:
-                    return self._bound_primary_fd_tx(conn, msg, actor) is not None
-                finally:
-                    conn.rollback()
-            visible = kind in {"operator", "nexus"} or (kind == "seat" and await self.store.submit(current_fd))
+            visible = kind in {"operator", "nexus"} or front_desk_current
         else:
             target_id = str(stored.get("target_id") or "")
             target = await self._schedule_target(target_id)
@@ -1157,8 +1168,13 @@ class WindowSchedule:
             if effective_owner == schedule.get('owner_stream_id'):
                 owner_generation = effective_generation
         source_id = str(schedule.get("handoff_from_stream_id") or "")
-        if schedule.get("account") is not None and not await self._account_owner_current(schedule):
-            oracle_error = "stale_owner_generation"
+        if schedule.get("account") is not None:
+            if _decode(schedule.get("account_owner_json"), {}).get("kind") == "front_desk":
+                owner_current = await self.store.submit(self._front_desk_owner_current_tx)
+            else:
+                owner_current = await self._account_owner_current(schedule)
+            if not owner_current:
+                oracle_error = "stale_owner_generation"
         policy = getattr(self.sessions, "assistant", None)
         source = (await self.store.fetch_session(*source_id.split(":", 1))
                   if policy and ":" in source_id else None)
@@ -1548,18 +1564,6 @@ class WindowSchedule:
                 raise
             return row, fd
 
-    async def _recurring_access(
-        self, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool,
-    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        def op(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any] | None]:
-            conn.execute("BEGIN")
-            try:
-                return self._recurring_access_tx(conn, msg, kind, actor, retirement=retirement)
-            finally:
-                conn.rollback()
-        async with self.store.front_desk_fence():
-            return await self.store.submit(op)
-
     def _recurring_target_tx(
         self, conn: sqlite3.Connection, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool = False,
     ) -> dict[str, Any]:
@@ -1573,11 +1577,14 @@ class WindowSchedule:
         return row
 
     async def _recurring_target(
-        self, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool = False,
-    ) -> dict[str, Any]:
-        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+        self, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool = False, override: bool = False,
+    ) -> Any:
+        """The rule under today's access; with ``override`` a ``(rule, fd)`` pair (see ``_recurring_access_tx``)."""
+        def op(conn: sqlite3.Connection) -> Any:
             conn.execute("BEGIN")
             try:
+                if override:
+                    return self._recurring_access_tx(conn, msg, kind, actor, retirement=retirement)
                 return self._recurring_target_tx(conn, msg, kind, actor, retirement=retirement)
             finally:
                 conn.rollback()
@@ -1646,8 +1653,6 @@ class WindowSchedule:
 
     async def _account_owner_current(self, schedule):
         owner = _decode(schedule.get("account_owner_json"), {})
-        if owner.get("kind") == "front_desk":
-            return await self.store.submit(self._front_desk_owner_current_tx)
         if owner.get("kind") == "seat":
             stream, generation = await self.store.transfer_successor(owner.get("stream_id"), owner.get("generation"))
             seat = await self.store.fetch_session(*stream.split(":", 1)) if ":" in str(stream) else None
@@ -1899,7 +1904,7 @@ class WindowSchedule:
 
     async def recurring_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
-        row, fd = await self._recurring_access(msg, kind, actor, retirement=True)
+        row, fd = await self._recurring_target(msg, kind, actor, retirement=True, override=True)
         # A foreign rule read by the FD omits the full prompt; the preview remains.
         return {"type": "schedule.recurring.get.ok", "recurring": _project_recurring(row, include_prompt=fd is None)}
 
@@ -1908,8 +1913,13 @@ class WindowSchedule:
         recompute: dict[str, Any] | None = None,
         recovery_proof: dict[str, Any] | None = None,
         retirement_auth: tuple[dict[str, Any], str, str] | None = None,
+        transaction: Callable[[sqlite3.Connection], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """One CAS-guarded UPDATE: bumps ``generation`` and, with ``recompute``, re-arms from now."""
+        """One CAS-guarded UPDATE: bumps ``generation`` and, with ``recompute``, re-arms from now.
+
+        A caller-built ``transaction`` (the FD override) runs instead under the same
+        fence, and its own result is returned.
+        """
         recurring_id = str(rule_row["recurring_id"])
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1953,12 +1963,14 @@ class WindowSchedule:
                 raise
 
         async with self.store.front_desk_fence():
-            await self.store.submit(op)
+            result = await self.store.submit(transaction or op)
+        if transaction is not None:
+            return result
         return await self._recurring_row(recurring_id) or {}
 
     async def recurring_update(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, seat = await self._actor(msg)
-        row, fd = await self._recurring_access(msg, kind, actor, retirement=False)
+        row, fd = await self._recurring_target(msg, kind, actor, override=True)
         if fd is not None:
             return await self._recurring_override_set(msg, actor, row, fd)
         expected = msg.get("expected_generation")
@@ -2091,17 +2103,17 @@ class WindowSchedule:
             assignments["requested_provider"] = template["requested_provider"]
         if model:
             assignments.update(requested_model=template["requested_model"], resolved_model=template["resolved_model"])
-        result = await self._recurring_override_write(
+        result = await self._recurring_write(row, {}, expected_generation=None, transaction=self._recurring_override_tx(
             msg, actor, row, fd, action="set", reason=reason, assignments=assignments,
-            result_type="schedule.recurring.update.ok")
+            result_type="schedule.recurring.update.ok"))
         await self._broadcast_recurring("recurring_updated", str(row["recurring_id"]))
         return result
 
-    async def _recurring_override_write(
+    def _recurring_override_tx(
         self, msg: dict[str, Any], actor: str, row: dict[str, Any], fd: dict[str, Any], *,
         action: str, reason: str, assignments: dict[str, Any] | None, result_type: str,
-    ) -> dict[str, Any]:
-        """One transaction: re-prove the FD, compare-and-set the generation read at lookup,
+    ) -> Callable[[sqlite3.Connection], dict[str, Any]]:
+        """Build the override transaction: re-prove the FD, compare-and-set the generation read at lookup,
         and write the change (or an audited no-op pause) with its receipt."""
         request_id = _valid_uuid(msg.get("request_id"))
         recurring_id = str(row["recurring_id"])
@@ -2182,21 +2194,20 @@ class WindowSchedule:
                 conn.rollback()
                 raise
 
-        async with self.store.front_desk_fence():
-            return await self.store.submit(op)
+        return op
 
     async def recurring_pause(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
         # Own and FD-alias rules keep today's path; any other rule is an audited FD override.
-        row, fd = await self._recurring_access(msg, kind, actor, retirement=True)
+        row, fd = await self._recurring_target(msg, kind, actor, retirement=True, override=True)
         if fd is not None:
             replay = await self._override_replay(msg, actor)
             if replay is not None:
                 return replay
             reason = self._override_reason(msg)
-            result = await self._recurring_override_write(
+            result = await self._recurring_write(row, {}, expected_generation=None, transaction=self._recurring_override_tx(
                 msg, actor, row, fd, action="pause", reason=reason, assignments=None,
-                result_type="schedule.recurring.pause.ok")
+                result_type="schedule.recurring.pause.ok"))
             await self._broadcast_recurring("recurring_paused", str(row["recurring_id"]))
             return result
         if row["state"] == "paused":
