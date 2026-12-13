@@ -53,6 +53,8 @@ TRACKING_INPUT_TOKEN = object()
 
 # Only kinds explicitly intended to interrupt an active turn belong here.
 HEARTBEAT_SILENCE = "heartbeat_silence"
+# Fleet check notices go to the current desk, fenced on its generation like the silence notice.
+FLEET_CHECK_KINDS = frozenset({"fleet_gap", "fleet_check_fault"})
 _URGENT_KINDS = frozenset({"wake_urgent", "screen_lease_revoked", HEARTBEAT_SILENCE})
 
 _TERMINAL_CODES = frozenset({
@@ -112,7 +114,7 @@ def recipient_generation_key(kind: str) -> str | None:
     Mirrors the `_notification_answer_generation` and authority-generation
     mapping in `OutboundNoticeQueue._deliver_claimed`; None when unfenced.
     """
-    if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE:
+    if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS:
         return "recipient_generation"
     if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
                 "thread_delivery", "error_alert"}:
@@ -531,8 +533,11 @@ class OutboundNoticeQueue:
             if kind == "dispatch_no_reply":
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
-            if kind == HEARTBEAT_SILENCE:
+            if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS:
                 message["_notification_answer_generation"] = metadata["recipient_generation"]
+            if kind in FLEET_CHECK_KINDS:
+                from front_desk_digest import WAKE_TOKEN
+                message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "spawn_delivery_failed" and metadata.get("parent_generation"):
                 message["_notification_answer_generation"] = metadata["parent_generation"]
             if kind == "error_alert":

@@ -32,10 +32,18 @@ HEARTBEAT_IDLE = "heartbeat.idle_minutes"
 HEARTBEAT_TIMER = "heartbeat.timer"
 TIMER_PROOF_S = 900
 PASSIVE_TIMER_VERSION = 2
+# Built-in fleet checks: a key and its default interval. A new kind needs a reviewed handler in fleet_checks.py.
+CHECK_KEYS = {"fleet": 300, "guidance": 86400}
+CHECK_MODES = ("off", "observe", "on")
+CHECK_INTERVAL_RANGE = (60, 86400)
+CHECK_NOTICE_KINDS = ("fleet_gap", "fleet_check_fault")
+CHECK_OFF_REASON = "fleet_check_off"
+CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
     REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
     HEARTBEAT_MODE: "off", HEARTBEAT_IDLE: "60",
+    **{name: "off" if field == "mode" else str(CHECK_KEYS[key]) for name, (key, field) in CHECK_SETTINGS.items()},
 }
 # Managed desk copies, item reminders, parent reports and subscriber timing always use the
 # rows. The keys stay readable; a stored off is not in effect and cannot be set again.
@@ -103,6 +111,23 @@ DDL = (
         id TEXT PRIMARY KEY, stream TEXT NOT NULL, first_at REAL NOT NULL, reason TEXT NOT NULL,
         version INTEGER NOT NULL, mail TEXT NOT NULL, written_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS v2_fleet_check_state (
+        key TEXT PRIMARY KEY, cursor TEXT, last_eval_at REAL, next_due_at REAL, outstanding_reason TEXT,
+        fail_count INTEGER NOT NULL DEFAULT 0, backoff_until REAL, last_error TEXT, fault_notice_id TEXT,
+        last_digest TEXT, last_mode TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS v2_fleet_check_evidence (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, pass_id TEXT NOT NULL, at REAL NOT NULL,
+        mode TEXT NOT NULL, payload_json TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_fleet_check_evidence ON v2_fleet_check_evidence(key,id DESC)""",
+    """CREATE TABLE IF NOT EXISTS v2_fleet_gap (
+        lane_id TEXT NOT NULL, occurrence INTEGER NOT NULL, first_seen_at REAL NOT NULL, last_seen_at REAL NOT NULL,
+        closed_at REAL, state TEXT NOT NULL, spec_seen_json TEXT NOT NULL, handled_json TEXT NOT NULL DEFAULT '{}',
+        bound_stream_id TEXT, bound_generation TEXT, reason TEXT,
+        PRIMARY KEY(lane_id,occurrence)
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_fleet_gap_open ON v2_fleet_gap(lane_id) WHERE closed_at IS NULL""",
     """CREATE TABLE IF NOT EXISTS v2_thread_filing_state (
         source TEXT NOT NULL, subject_stream TEXT NOT NULL DEFAULT '',
         subject_id TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0,
@@ -165,6 +190,13 @@ def setting_value(name, value):
         if re.fullmatch(r"[1-9][0-9]{0,3}", value) and int(value) <= 1440:
             return value
         raise ValueError("thread_setting_invalid")
+    if name in CHECK_SETTINGS:
+        if CHECK_SETTINGS[name][1] == "mode":
+            if value in CHECK_MODES:
+                return value
+        elif re.fullmatch(r"[1-9][0-9]{0,5}", value) and CHECK_INTERVAL_RANGE[0] <= int(value) <= CHECK_INTERVAL_RANGE[1]:
+            return value
+        raise ValueError("thread_setting_invalid")
     if name != KINDS:
         if value in {"on", "off"} or name == HEARTBEAT_MODE and value == "passive":
             return value
@@ -202,11 +234,37 @@ def set_setting(conn, name, value):
                  (name, value))
     if name == FILING and value == "on":
         ensure_filing_started(conn)
+    if name in CHECK_SETTINGS:
+        check_changed(conn, CHECK_SETTINGS[name][0], stop=name.endswith(".mode") and value != "on")
     if name == HEARTBEAT_MODE and value == "off":
         conn.execute("""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='heartbeat_off'
                         WHERE kind='heartbeat_silence' AND delivered_at IS NULL AND terminal_at IS NULL
                           AND (lease_until IS NULL OR lease_until <= unixepoch('now'))""", (timestamp(),))
     return value
+
+
+def check_changed(conn, key, *, stop):
+    """A changed or removed check is due again from the new setting; unsent actions stop when it no longer sends."""
+    conn.execute("UPDATE v2_fleet_check_state SET next_due_at=NULL,backoff_until=NULL WHERE key=?", (key,))
+    if stop:
+        conn.execute(f"""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?
+                         WHERE kind IN ({",".join("?" * len(CHECK_NOTICE_KINDS))}) AND json_extract(metadata,'$.check')=?
+                           AND delivered_at IS NULL AND terminal_at IS NULL
+                           AND (lease_until IS NULL OR lease_until <= unixepoch('now'))""",
+                     (timestamp(), CHECK_OFF_REASON, *CHECK_NOTICE_KINDS, key))
+
+
+def check_settings(conn, key):
+    return {"mode": setting(conn, f"check.{key}.mode"), "interval_s": int(setting(conn, f"check.{key}.interval_s"))}
+
+
+def remove_check(conn, key):
+    """Clear a check's override so it reads as the default off; its state and evidence stay."""
+    if not isinstance(key, str) or key not in CHECK_KEYS:
+        raise ValueError("heartbeat_check_unknown")
+    removed = conn.execute("DELETE FROM kv WHERE k IN (?,?)", (f"check.{key}.mode", f"check.{key}.interval_s")).rowcount
+    check_changed(conn, key, stop=True)
+    return bool(removed)
 
 
 def send_receipt_high_water(conn):

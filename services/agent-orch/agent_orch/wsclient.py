@@ -1770,7 +1770,8 @@ async def assistant_once(config: Config, payload: dict[str, Any], *, timeout: fl
     from_stream_id = _resolved_rpc_from_stream_id()
     verb = str(payload.get("type") or "")
     from .thread_ledger_cli import VERBS as THREAD_LEDGER_VERBS
-    ledger_or_heartbeat = verb in THREAD_LEDGER_VERBS or verb == "heartbeat.status"
+    ledger_or_heartbeat = verb in THREAD_LEDGER_VERBS or verb in {"heartbeat.status", "heartbeat.checks",
+                                                                  "heartbeat.check.remove"}
     if not ledger_or_heartbeat and verb not in {"work.resolve_owed",
                     "assistant.priorities.list", "assistant.priorities.add", "assistant.priorities.move", "assistant.priorities.remove", "assistant.priorities.owner", "assistant.brief", "assistant.owed.open", "assistant.owed.close", "assistant.owed.list", "assistant.owed.show", "assistant.publish", "assistant.operation", "assistant.binding", "assistant.rebind",
                     "assistant.authority", "assistant.ruling", "assistant.transfer", "assistant.advise", "assistant.answer",

@@ -96,4 +96,4 @@ extend adds one writer caller, labelled `feature_write`, through which it submit
 outside an existing writer transaction, and the same reviewed change names the caller here and
 adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.
 
-The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts and the silence notice.
+The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts, the silence notice and the fleet checks' state, evidence and notices. Fleet checks hold no writer caller of their own.

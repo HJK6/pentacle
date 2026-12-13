@@ -308,6 +308,27 @@
     "not_applicable": null
   },
   {
+    "command": "heartbeat checks",
+    "argv": [
+      "heartbeat",
+      "checks"
+    ],
+    "handler": "agent_orch.cli.heartbeat",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "heartbeat check-remove",
+    "argv": [
+      "heartbeat",
+      "check-remove",
+      "fleet"
+    ],
+    "handler": "agent_orch.cli.heartbeat",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "heartbeat ping",
     "argv": [
       "heartbeat",

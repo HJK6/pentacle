@@ -16,7 +16,7 @@ UPGRADED_DESK_IMMEDIATE = {"daemon_restart", "gate_queue", "screen_monitor", "wm
 IMMEDIATE_NOTICES = PRIMARY_KINDS | set(RULING_PREFIXES.values()) | AUTHORITY_RESTORE_NOTICES | UPGRADED_DESK_IMMEDIATE | {
     "account_cap_blocker", "account_pool_cap_warning", "account_pool_meter_problem",
     "account_pool_meter_recovered", "dispatch_no_reply", "external_work_due",
-    "fleet_snapshot", "guidelines", "operator_close_children", "owed_due", "screen_lease_contended",
+    "fleet_gap", "fleet_check_fault", "fleet_snapshot", "guidelines", "operator_close_children", "owed_due", "screen_lease_contended",
     "screen_lease_revoked", "spawn_delivery_failed", "wake", "wake_missed",
     "wake_urgent", "work_item_tracking_desk",
     "assistant_lane_ruling_overdue",

@@ -622,7 +622,7 @@ def assemble_server(**kwargs) -> Server:
     server.lock_free_reads.update(LOCK_FREE_READS)
     server.desk_heartbeat = DeskHeartbeat(server)
     server.handlers.update(server.desk_heartbeat.wire_handlers())
-    server.lock_free_reads.add("heartbeat.status")
+    server.lock_free_reads.update({"heartbeat.status", "heartbeat.checks"})
     capacity = CommissionerCapacity(server)
     server.handlers[CAPACITY_VERB] = capacity.capacity
     server.lock_free_reads.add(CAPACITY_VERB)

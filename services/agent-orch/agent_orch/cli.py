@@ -1915,6 +1915,10 @@ def thread_ledger(args):
 def heartbeat(args):
     if args.heartbeat_action == "status":
         return _assistant_call(args, {"type": "heartbeat.status"})
+    if args.heartbeat_action == "checks":
+        return _assistant_call(args, {"type": "heartbeat.checks"})
+    if args.heartbeat_action == "check-remove":
+        return _assistant_call(args, {"type": "heartbeat.check.remove", "key": args.key})
 
     try:
         result = asyncio.run(heartbeat_ping_once(args.url or load_config().ws_url,
@@ -6014,6 +6018,12 @@ def build_parser() -> argparse.ArgumentParser:
     heartbeat_parser = subparsers.add_parser("heartbeat", help="Read or record the outside timer heartbeat")
     heartbeat_actions = heartbeat_parser.add_subparsers(dest="heartbeat_action", required=True)
     heartbeat_actions.add_parser("status", help="Read heartbeat settings and receipts").set_defaults(func=heartbeat)
+    heartbeat_actions.add_parser("checks", help="Read each fleet check's mode, schedule and outstanding reason"
+                                 ).set_defaults(func=heartbeat)
+    heartbeat_remove = heartbeat_actions.add_parser(
+        "check-remove", help="Return a fleet check to its default off; its evidence and cursor stay")
+    heartbeat_remove.add_argument("key", help="The check key, such as fleet or guidance")
+    heartbeat_remove.set_defaults(func=heartbeat)
     heartbeat_ping = heartbeat_actions.add_parser("ping", help="Submit a timer run over native loopback")
     heartbeat_ping.add_argument("--current", required=True, type=Path, help="Timer run receipt as JSON")
     heartbeat_ping.add_argument("--url", help="Override the configured native loopback URL")

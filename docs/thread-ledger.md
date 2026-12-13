@@ -560,6 +560,10 @@ ping, the daemon can queue one urgent silence notice per last ping while
 mode is on or passive. The silence path queues a desk notice independently of the
 paste failure and its email.
 
+The same 30-second wake evaluates the configurable fleet checks. Their
+`check.<key>.mode` and `check.<key>.interval_s` settings use this ledger's
+setting path. See `services/chat-stream-v2/deploy/fleet-checks.md`.
+
 ## Settings and rebuild
 
 ```sh
