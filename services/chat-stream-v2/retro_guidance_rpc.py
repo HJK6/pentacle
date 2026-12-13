@@ -165,8 +165,8 @@ class RetroGuidance:
         await self.write(create)
         self.ready = True
 
-    def attach(self, outbound, enabled=None):
-        guidance_cursor.attach(outbound, self, enabled)
+    def attach(self, outbound, fleet=None):
+        guidance_cursor.attach(outbound, self, fleet)
 
     def wire_handlers(self):
         return {verb: self.handle for verb in VERBS}

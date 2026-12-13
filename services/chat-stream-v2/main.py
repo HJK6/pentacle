@@ -798,7 +798,7 @@ async def run(args: argparse.Namespace) -> int:
     account_runtime.attach(server, spawnctl, comms)
     account_runtime.cap_monitor.attach(outbound)
     if server.retro_guidance is not None:
-        server.retro_guidance.attach(outbound, enabled=server.desk_heartbeat.fleet.guidance_enabled)
+        server.retro_guidance.attach(outbound, fleet=server.desk_heartbeat.fleet)
     from account_executor import AccountExecutor
     account_runtime.executor = AccountExecutor(account_runtime, hosts)
     # Fixed two-assistant map.  The primary reads the existing unprefixed

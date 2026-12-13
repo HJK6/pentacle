@@ -472,6 +472,15 @@ class FleetChecks:
         """For the guidance notice guard: whether the guidance check still sends."""
         return tags.check_settings(conn, "guidance")["mode"] == "on"
 
+    def current_desk(self, conn):
+        """For the guidance notice guard: the desk's stream and session generation now, or None when unbound."""
+        return self.context("guard").desk_pair(conn)
+
+    def reschedule(self, conn, key):
+        """Make a check due on the next wake. The caller owns the transaction."""
+        now = self.clock()
+        conn.execute("UPDATE v2_fleet_check_state SET next_due_at=? WHERE key=? AND next_due_at>?", (now, key, now))
+
     @staticmethod
     def meta(row):
         meta = row.get("metadata") or {}
@@ -548,7 +557,7 @@ class FleetChecks:
     def recheck_soon(self, conn, key, now):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("UPDATE v2_fleet_check_state SET next_due_at=? WHERE key=? AND next_due_at>?", (now, key, now))
+            self.reschedule(conn, key)
 
     async def read(self, auth):
         now = self.clock()

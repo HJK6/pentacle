@@ -360,13 +360,16 @@ def snapshot(conn, name=NAME):
             'gaps': many(conn, "SELECT kind,ref,state,reason FROM v2_guidance_gap WHERE name=? AND state!='closed' ORDER BY created_at,kind,ref", (name,))}
 
 
-def attach(outbound, feature, enabled=None):
-    """Refuse a queued guidance notice once its batch is reviewed or superseded. Called by the wiring, not here.
+def attach(outbound, feature, fleet=None):
+    """Refuse a queued guidance notice once it is no longer true. Called by the wiring, not here.
 
     The check reads on the feature's reader. Until the feature's tables exist, and on a reader error or
-    timeout, the notice is deferred: not delivered and not decided. `enabled(conn)`, when given, says whether the
-    guidance check still sends; a notice that finds it off is refused, and its batch returns to failed through the
-    feature's writer so the next pass that does send re-queues it.
+    timeout, the notice is deferred: not delivered and not decided. A reviewed or superseded batch is retired.
+    Given the heartbeat's `fleet` (its guidance setting, current desk and scheduler), a notice that finds the check
+    off, or the desk bound elsewhere (another stream, or the same stream under a new session generation), is
+    retired unsent and its batch goes back to failed through the feature's writer: the next pass that sends
+    queues the same stored batch for the desk then bound. An unbound desk defers; a notice with a recorded
+    delivery attempt is left to the queue's own receipt recovery.
     """
     from outbound_notices import NoticeDecision
 
@@ -377,24 +380,38 @@ def attach(outbound, feature, enabled=None):
         meta = json.loads(meta) if isinstance(meta, str) else meta
 
         def check(c):
+            if fleet is not None and one(c, 'SELECT 1 AS x FROM v2_tell_deliveries WHERE tell_id=?', (row['tell_id'],)):
+                return 'attempted'
             r = one(c, 'SELECT state,attempt FROM v2_guidance_batch WHERE batch_id=?', (meta['batch_id'],))
             if not (r and r['state'] == 'prepared' and r['attempt'] == meta['attempt']):
                 return 'stale'
-            return 'off' if enabled is not None and not enabled(c) else None
+            if fleet is None:
+                return None
+            if not fleet.guidance_enabled(c):
+                return 'off'
+            desk = fleet.current_desk(c)
+            if desk is None:
+                return 'no_desk'
+            return None if desk == (row['recipient_stream_id'], meta.get('recipient_generation')) else 'moved'
 
-        def fail(c):
+        def release(c, moved):
             with c:
                 c.execute('BEGIN IMMEDIATE')
                 c.execute("UPDATE v2_guidance_batch SET state='failed' WHERE batch_id=? AND state='prepared' AND attempt=?",
                           (meta['batch_id'], meta['attempt']))
+                if moved:
+                    fleet.reschedule(c, NAME)
         try:
             found = await feature.read(check)
         except Exception:  # noqa: BLE001 - a reader error decides nothing
             return NoticeDecision.defer('guidance_unavailable', 'guidance batch could not be read')
         if found == 'stale':
             return NoticeDecision.terminal('guidance_batch_stale', 'batch reviewed or superseded')
-        if found == 'off':
-            await feature.write(fail)
-            return NoticeDecision.terminal('fleet_check_off', 'the guidance check is not on')
+        if found == 'no_desk':
+            return NoticeDecision.defer('desk_unknown', 'wait for a bound desk')
+        if found in ('off', 'moved'):
+            await feature.write(lambda c: release(c, found == 'moved'))
+            return (NoticeDecision.terminal('fleet_check_off', 'the guidance check is not on') if found == 'off' else
+                    NoticeDecision.terminal('guidance_batch_moved', 'the desk is bound elsewhere; the batch is requeued'))
         return None
     outbound.register_kind(NOTICE_KIND, guard=guard)

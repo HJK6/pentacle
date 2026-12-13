@@ -542,9 +542,9 @@ class OutboundNoticeQueue:
             if kind == "dispatch_no_reply":
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
-            if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS:
+            if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS or kind == NOTICE_KIND_GUIDANCE_BATCH:
                 message["_notification_answer_generation"] = metadata["recipient_generation"]
-            if kind in FLEET_CHECK_KINDS:
+            if kind in FLEET_CHECK_KINDS or kind == NOTICE_KIND_GUIDANCE_BATCH:
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "spawn_delivery_failed" and metadata.get("parent_generation"):

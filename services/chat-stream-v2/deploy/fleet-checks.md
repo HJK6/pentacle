@@ -137,8 +137,14 @@ changed during the read.
 
 Setting the check to `off` or `observe`, or removing it, withdraws queued, unsent `guidance_batch` notices as
 `fleet_check_off` and returns their batches to failed, so a later `on` pass re-queues them under the next
-attempt. The queue's guard refuses a notice at delivery when its batch is already reviewed or superseded, or when
-the check is no longer `on` (this covers a notice leased at the moment of the change).
+attempt. The queue's guard also refuses a notice at delivery when its batch is already reviewed or superseded,
+when the check is no longer `on` (this covers a notice leased at the moment of the change), or when the desk is
+bound elsewhere: another stream, or the same stream under a new session generation. A moved notice is retired
+unsent as `guidance_batch_moved`, its batch goes back to failed and the guidance check is made due on the next
+wake, which queues the same stored batch (same id, same packet) for the desk bound then. With no bound desk the
+notice waits and, once retired, the pass holds the batch and retries every five minutes; nothing is lost. A
+notice with a recorded delivery attempt is never retired: the queue's own receipt recovery keeps it. The notice
+goes out with the front-desk wake token and the desk's session generation, like the fleet notices.
 
 ## The writer's membership read
 
