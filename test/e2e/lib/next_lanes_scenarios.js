@@ -1118,4 +1118,5 @@ module.exports = {
   nextQuestionSkip: isolated(nextQuestionSkipRun),
   nextQuestionNote: isolated(nextQuestionNoteRun),
   nextQuestionUncertain: isolated(nextQuestionUncertainRun),
+  nextTypedQuestionsDaemon: isolated((ctx, ownedIds, hooks) => require('./next_typed_questions_scenario').typedQuestionsDaemon(ctx, ownedIds, hooks)),
 };

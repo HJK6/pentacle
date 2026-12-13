@@ -113,3 +113,45 @@ async function typedQuestions(ctx) {
 }
 
 module.exports = { typedQuestions };
+
+// The real journey on the gate's daemon: a spend card and an action card asked through the daemon's own `prompt.ask`
+// (the contract's validator and delivery), answered in the browser, and read back with `prompt.list`.
+async function typedQuestionsDaemon(ctx, ownedIds, hooks) {
+  const H = require('./next_lanes_harness');
+  const { session, report } = ctx;
+  const cards = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards.map(seeded);
+  const spend = cards.find(card => card.id === 'spend');
+  const action = cards.find(card => card.id === 'action');
+  const asked = {};
+  for (const card of [spend, action]) {
+    asked[card.id] = await H.seedQuestion(ctx, ownedIds, { key: `typed-${card.id}`, title: card.title, body: card.body, options: card.options, card: card.card });
+  }
+  report.ok('the daemon accepts and keeps both typed cards', !!asked.spend.envelope?.card && !!asked.action.envelope?.card, { kinds: [asked.spend.envelope?.card?.kind, asked.action.envelope?.card?.kind] });
+  hooks.push(await H.enterNext(ctx, 1440));
+  const wait = (expression, label) => session.waitFor(expression, { timeoutMs: ctx.timeoutMs, label });
+  const rowFor = card => `.nq-row[data-question-id="${asked[card.id].question_id}"]`;
+  await session.click('.rail-button[aria-label^="Questions"]');
+  await wait(`!!document.querySelector(${JSON.stringify(rowFor(spend))}) && !!document.querySelector(${JSON.stringify(rowFor(action))})`, 'both typed questions are listed');
+  await session.click(rowFor(spend));
+  await wait("document.querySelector('.nq-form')?.dataset.subkind === 'spend'", 'spend card drawn');
+  report.ok('the daemon-delivered spend card shows its recommended answer selected', await session.eval("document.querySelector('.next-question-option.is-selected')?.textContent.includes('RECOMMENDED')"));
+  await session.eval("window.__sawReceipt = ''; new MutationObserver(() => { const label = document.querySelector('.next-question-sent-label'); if (label) window.__sawReceipt = document.querySelector('.next-question-sent')?.textContent || 'sent'; }).observe(document.body, { subtree: true, childList: true }); true");
+  await session.eval("window.__trace = []; window.__traceTimer = setInterval(() => window.__trace.push((document.querySelector('.nq-page')?.textContent || '').slice(0, 60) + ' | ' + (document.querySelector('.next-question-pending')?.textContent || '') + ' | ' + (document.querySelector('.next-question-not-sent')?.textContent || '')), 250); true");
+  await session.click('.next-question-send');
+  await session.eval('new Promise(resolve => setTimeout(resolve, 4000))');
+  report.ok('debug trace', true, await session.eval('window.__trace'));
+  await wait("window.__sawReceipt !== ''", 'spend answer receipt');
+  report.ok('the receipt shows what was sent', await session.eval("window.__sawReceipt.includes('Approve $14.93')"), await session.eval('window.__sawReceipt'));
+  const answered = await session.eval(`window.cc.promptList({ open: false }).then(reply => reply.questions.find(question => question.question_id === ${JSON.stringify(asked.spend.question_id)}))`);
+  report.ok('prompt.list reads back the stored spend answer', answered?.state === 'answered' && JSON.stringify(answered.answer?.selections) === '["approve"]', { state: answered?.state, answer: answered?.answer });
+  await wait("document.querySelector('.nq-card-title')?.textContent === 'Questions' || !!document.querySelector('.nq-form[data-kind=\"action\"]')", 'the card moves on after the receipt');
+  if (!await session.eval("!!document.querySelector('.nq-form[data-kind=\"action\"]')")) await session.click(rowFor(action));
+  await wait("document.querySelector('.nq-form')?.dataset.kind === 'action' && !!document.querySelector('.nq-later')", 'action card with its Later row');
+  await session.eval("[...document.querySelectorAll('.nq-later .nq-chip')].find(chip => chip.textContent === 'In 1 hour').click(); true");
+  await wait(`window.cc.promptList({ open: true }).then(reply => !!reply.questions.find(question => question.question_id === ${JSON.stringify(asked.action.question_id)} && question.snoozed_until))`, 'the action question is snoozed');
+  const snoozed = await session.eval(`window.cc.promptList({ open: true }).then(reply => reply.questions.find(question => question.question_id === ${JSON.stringify(asked.action.question_id)}))`);
+  const until = Date.parse(snoozed.snoozed_until);
+  report.ok('prompt.list reads back snoozed_until for the Later chip and no answer', until > Date.now() + 50 * 60000 && until < Date.now() + 70 * 60000 && !snoozed.answer, { snoozed_until: snoozed.snoozed_until });
+}
+
+module.exports.typedQuestionsDaemon = typedQuestionsDaemon;

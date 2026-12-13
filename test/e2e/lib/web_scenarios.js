@@ -702,6 +702,7 @@ const SCENARIOS = [
   ['next-narrow-phone', require('./next_scenarios').narrowPhone],
   ['next-lanes-questions', require('./next_scenarios').lanesQuestions],
   ['next-typed-questions', require('./next_scenarios').typedQuestions],
+  ['next-typed-questions-daemon', require('./next_lanes_scenarios').nextTypedQuestionsDaemon],
   ['next-lanes-root', require('./next_lanes_scenarios').nextLanesRoot],
   ['next-lanes-drill', require('./next_lanes_scenarios').nextLanesDrill],
   ['next-lanes-stop-layout', require('./next_lanes_scenarios').nextLanesStopLayout],

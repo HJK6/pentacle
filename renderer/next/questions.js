@@ -1202,12 +1202,27 @@ function createQuestions(options = {}) {
     shut.addEventListener('click', close);
   }
 
+  // An answer on its way keeps its question on the card even when the daemon's frame has already closed it,
+  // so the receipt can show where he sent it.
+  function inFlightItem(id, snapshot) {
+    const current = stateById.get(id);
+    if (!current?.notification || !['sending', 'checking'].includes(current.phase)) return null;
+    if (snapshot.list.some(item => item.id === id)) return null;
+    const notification = current.notification;
+    return {
+      id, notification, model: durableQuestionOptionBModel(notification), card: cardModel.cardOf(notification), title: questionTitle(notification),
+      specId: questionSpecId(notification), producerId: questionProducerId(notification),
+      placement: placementFor(notification, data.inventory?.lanes || [], laneReads, sessionIndex(data.sessions)),
+    };
+  }
+
   function renderQuestionsCard(mount, snapshot) {
     const container = mount.container;
     container.classList.add('next-questions-card');
     const waiting = snapshot.list.filter(isWaiting);
     const ids = snapshot.list.map(item => item.id);
-    if (view.mode === 'one' && !ids.includes(view.id) && !snapshot.snoozed.some(item => item.id === view.id)) {
+    const inFlight = view.mode === 'one' ? inFlightItem(view.id, snapshot) : null;
+    if (view.mode === 'one' && !inFlight && !ids.includes(view.id) && !snapshot.snoozed.some(item => item.id === view.id)) {
       // Answered or closed elsewhere while showing: the next question after it in order, else the list.
       const next = nextAfter(view.id, view.order, ids);
       releaseDesign(view.id);
@@ -1230,7 +1245,7 @@ function createQuestions(options = {}) {
       }
       return;
     }
-    const item = snapshot.list.find(candidate => candidate.id === view.id) || snapshot.snoozed.find(candidate => candidate.id === view.id);
+    const item = snapshot.list.find(candidate => candidate.id === view.id) || snapshot.snoozed.find(candidate => candidate.id === view.id) || inFlight;
     const current = stateFor(item.id);
     const isLater = !snapshot.list.includes(item) && !!item.returnAt && snapshot.snoozed.some(candidate => candidate.id === item.id);
     body.dataset.questionId = item.id;
