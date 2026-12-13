@@ -5,9 +5,14 @@ const { filterSidebarSessions } = require('../sidebar_filter');
 const { QUESTION_SKIP_TEXT } = require('../../pentacle-chat-core/src/services/questionAnswerFormat.ts');
 const { futureQuestionSnooze } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
 const { createQuestionLater } = require('./question_later');
+const { createQuestionPictures } = require('./question_pictures');
+const { mountTypedForm } = require('./question_typed');
+const cardModel = require('./question_card_model');
+const { icon } = require('./question_blocks');
 
 const RECEIPT_MS = 2600;
 const ANSWERED_STATES = new Set(['answered', 'consumed']);
+const BLOCKED_PHASES = ['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'];
 const SNOOZED_PRESENTATION_KEY = 'pentacle.next.questions.observedSnoozes';
 
 function text(value) {
@@ -200,6 +205,7 @@ function buildQuestionPlacement({ inventory, notifications, sessions, laneReads 
       id: questionId(notification),
       notification,
       model: durableQuestionOptionBModel(notification),
+      card: cardModel.cardOf(notification),
       title: questionTitle(notification),
       specId: questionSpecId(notification),
       producerId: questionProducerId(notification),
@@ -323,7 +329,14 @@ function createQuestions(options = {}) {
   let data = { inventory: options.inventory || null, notifications: options.notifications || [], sessions: options.sessions || [] };
   const dataOverrides = new Set();
   let projection;
-  const later = createQuestionLater({ ...options, document: doc, cc, redraw: renderAll });
+  const later = createQuestionLater({
+    ...options, document: doc, cc, redraw: renderAll,
+    onSnoozed: (item, until) => {
+      localSnoozes.set(item.id, until);
+      releaseDesign(item.id);
+      refresh();
+    },
+  });
   const snoozedIds = new Set();
   try {
     const held = JSON.parse(options.storage?.getItem(SNOOZED_PRESENTATION_KEY) || '[]');
@@ -349,7 +362,7 @@ function createQuestions(options = {}) {
   function stateFor(id) {
     let current = stateById.get(id);
     if (!current) {
-      current = { draft: { mode: null, values: [], text: '' }, phase: 'open', receiptText: '', retryMessage: '', timer: null, notification: null };
+      current = { draft: { mode: null, values: [], text: '', ...cardModel.emptyTypedDraft() }, phase: 'open', receiptText: '', retryMessage: '', timer: null, notification: null };
       stateById.set(id, current);
     }
     return current;
@@ -367,6 +380,7 @@ function createQuestions(options = {}) {
   }
 
   function setFormState(form, item) {
+    if (form.__typed) { form.__typed.paint(); return; }
     const current = stateFor(item.id);
     const draft = current.draft;
     const selected = new Set(draft.values.map(String));
@@ -386,7 +400,7 @@ function createQuestions(options = {}) {
       own.setAttribute('aria-label', draft.values.length ? 'Add a note' : 'Your own answer');
     }
     const send = form.querySelector('.next-question-send');
-    const blocked = ['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'].includes(current.phase);
+    const blocked = BLOCKED_PHASES.includes(current.phase);
     if (send) {
       send.disabled = !hasAnswer(item.model, draft) || blocked;
     }
@@ -425,9 +439,23 @@ function createQuestions(options = {}) {
     try { Promise.resolve(method.call(laneReads, laneId)).catch(() => {}); } catch (_) { /* the read controller exposes failure state */ }
   }
 
+  // A snooze or "Bring back now" he just made shows at once; the daemon's own value replaces it when it arrives.
+  function withLocalSnoozes(notifications) {
+    if (!localSnoozes.size) return notifications;
+    const same = (a, b) => (a == null || b == null ? a == b : Date.parse(a) === Date.parse(b));
+    return notifications.map((notification) => {
+      const id = questionId(notification);
+      if (!localSnoozes.has(id)) return notification;
+      const held = localSnoozes.get(id);
+      const own = notification.question?.snoozed_until;
+      if (!isOpenDurableQuestion(notification) || same(own, held)) { localSnoozes.delete(id); return notification; }
+      return { ...notification, question: { ...notification.question, snoozed_until: held } };
+    });
+  }
+
   function computeProjection() {
     const data = currentData();
-    projection = buildQuestionPlacement({ ...data, laneReads });
+    projection = buildQuestionPlacement({ ...data, notifications: withLocalSnoozes(asArray(data.notifications)), laneReads });
     let changed = false;
     for (const item of projection.snoozed) {
       if (snoozedIds.has(item.id)) continue;
@@ -467,7 +495,7 @@ function createQuestions(options = {}) {
         if (source) byId.set(id, { ...source, state: current });
         else {
           const placement = placementFor(current.notification, data.inventory?.lanes || [], laneReads, sessionIndex(data.sessions));
-          byId.set(id, { id, notification: current.notification, model: durableQuestionOptionBModel(current.notification), title: questionTitle(current.notification), specId: questionSpecId(current.notification), producerId: questionProducerId(current.notification), placement, state: current });
+          byId.set(id, { id, notification: current.notification, model: durableQuestionOptionBModel(current.notification), card: cardModel.cardOf(current.notification), title: questionTitle(current.notification), specId: questionSpecId(current.notification), producerId: questionProducerId(current.notification), placement, state: current });
         }
       }
       const item = byId.get(id);
@@ -510,10 +538,11 @@ function createQuestions(options = {}) {
     map.set(key, list);
   }
 
-  function mountForm(parent, mount, item, isLater = false) {
+  function mountForm(parent, mount, item, isLater = false, formOptions = {}) {
     const current = stateFor(item.id);
     current.notification = item.notification;
     const model = item.model || {};
+    if (item.card && !model._unavailable) return mountTypedForm(typedApi, parent, mount, item, item.card, { isLater, ...formOptions });
     const form = doc.createElement('div');
     form.className = 'next-question-form';
     form.dataset.questionId = item.id;
@@ -661,13 +690,14 @@ function createQuestions(options = {}) {
     current.phase = 'sent';
     current.receiptText = answerText || storedAnswerText(record, item.model) || '';
     current.skipping = skipped || isStoredSkip(record);
-    if (current.skipping) current.draft = { mode: null, values: [], text: '' };
+    if (current.skipping) current.draft = { mode: null, values: [], text: '', ...cardModel.emptyTypedDraft(), seeded: true };
     const stored = recordAnswer(record);
     current.receiptHasNote = hasNote || !!(stored && (stored.selections?.length || stored.value?.answer || typeof stored.value === 'string') && (stored.custom_text || stored.text));
     current.notification = item.notification;
     current.receiptExpiresAt = Date.now() + (Number.isFinite(options.receiptMs) ? options.receiptMs : RECEIPT_MS);
     answeredIds.add(item.id);
     if (current.timer) clearTimeout(current.timer);
+    releaseDesign(item.id);
     if (item.specId) {
       if (promptConfirmed && record && hasStoredAnswer(record)) {
         const entry = { text: storedAnswerText(record, item.model), answeredAt: answerTimestamp(record), record };
@@ -735,10 +765,12 @@ function createQuestions(options = {}) {
     }
   }
 
-  async function send(item, skip = false) {
+  // `prepared` is an answer a typed card has already worked out: its resolve arguments and the words
+  // the receipt shows. Without it the draft of the plain form is the answer.
+  async function send(item, skip = false, prepared = null) {
     const current = stateFor(item.id);
-    if (['sending', 'checking', 'sent', 'answered', 'closed', 'check_failed'].includes(current.phase)) return;
-    if (!skip && !hasAnswer(item.model, current.draft)) return;
+    if (BLOCKED_PHASES.includes(current.phase)) return;
+    if (!skip && !prepared && !hasAnswer(item.model, current.draft)) return;
     const notificationId = durableQuestionNotificationId(item.notification);
     if (!notificationId || typeof cc.notificationResolve !== 'function') {
       current.phase = 'not_sent';
@@ -746,10 +778,11 @@ function createQuestions(options = {}) {
       renderAll(); emit();
       return;
     }
-    const payload = skip ? { [item.model.response_mode === 'free_text' ? 'text' : 'custom_text']: QUESTION_SKIP_TEXT, submit: true } : answerPayload(item);
+    const payload = skip ? { [item.model.response_mode === 'free_text' ? 'text' : 'custom_text']: QUESTION_SKIP_TEXT, submit: true }
+      : prepared ? prepared.payload : answerPayload(item);
     if (!payload) return;
-    const receiptText = skip ? 'Skipped' : answerLabel(item);
-    const hasNote = !skip && current.draft.values.length > 0 && !!current.draft.text.trim();
+    const receiptText = skip ? 'Skipped' : prepared ? prepared.label : answerLabel(item);
+    const hasNote = !skip && (prepared ? !!prepared.hasNote : current.draft.values.length > 0 && !!current.draft.text.trim());
     current.skipping = skip;
     current.phase = 'sending';
     current.notification = item.notification;
@@ -809,6 +842,76 @@ function createQuestions(options = {}) {
     refresh();
     return Promise.all(tasks).then(() => { refresh(); return tasks.length > 0; });
   }
+
+  // ---- what typed cards need around them: pictures, a design beside the card, dictation, Later
+  const pictures = createQuestionPictures({ cc, document: doc });
+  const localSnoozes = new Map();
+  let designOwner = null;
+  let dictation = null;
+  let dictationTried = false;
+
+  function sameBoard(shown, board) {
+    return !!shown && !!board && shown.project_id === board.project_id && shown.design_id === board.design_id;
+  }
+
+  function designOpen(item, board, viewId) {
+    if (!options.design?.open) return;
+    options.design.open({ ...board, ...(viewId ? { view_id: viewId } : {}) });
+    designOwner = { id: item.id, board };
+  }
+
+  // Stepping the screens on the card moves a Design that shows this board to the same screen.
+  function designStep(item, board, viewId, stale) {
+    if (stale || !options.design?.open) return;
+    if (sameBoard(options.design.showing?.(), board)) options.design.open({ ...board, view_id: viewId });
+  }
+
+  // Design opened for a question closes with it, unless he has moved Design to another board.
+  function releaseDesign(onlyId) {
+    if (!designOwner || (onlyId && designOwner.id !== onlyId)) return;
+    const { board } = designOwner;
+    designOwner = null;
+    if (sameBoard(options.design?.showing?.(), board)) options.design.close?.();
+  }
+
+  async function refreshDesignCurrent(item) {
+    const id = durableQuestionNotificationId(item.notification);
+    if (!id || typeof cc.notificationList !== 'function') return;
+    try {
+      const reply = await cc.notificationList({ notification_ids: [id] });
+      const record = Array.isArray(reply?.notifications) ? reply.notifications.find(candidate => durableQuestionNotificationId(candidate) === id) : null;
+      if (!record) return;
+      const value = record.question?.card?.design?.current;
+      stateFor(item.id).designCurrent = value === undefined ? null : value;
+    } catch (_) { /* the last known value stands */ }
+  }
+
+  function getDictation() {
+    if (dictationTried) return dictation;
+    dictationTried = true;
+    if (options.dictation) dictation = options.dictation;
+    else if (doc?.defaultView) {
+      const { createDictation } = require('./question_dictation');
+      dictation = createDictation({ env: doc.defaultView, cc, recorderOptions: options.recorderOptions });
+    }
+    return dictation;
+  }
+
+  const typedApi = {
+    doc,
+    pictures,
+    later,
+    stateFor,
+    syncForms,
+    send,
+    registerForm,
+    designOpen,
+    designStep,
+    refreshDesignCurrent,
+    dictation: getDictation,
+    isBlocked: item => BLOCKED_PHASES.includes(stateFor(item.id).phase),
+  };
+  const formOptions = {};
 
   function element(tag, className, parent, content) {
     const node = doc.createElement(tag);
@@ -978,6 +1081,189 @@ function createQuestions(options = {}) {
     }
   }
 
+  // ---- the Questions card: the waiting questions by title, then one at a time
+  const view = { mode: 'list', id: null, order: [] };
+
+  function ageLabel(createdAt) {
+    const at = Date.parse(createdAt || '');
+    if (!Number.isFinite(at)) return '';
+    const minutes = Math.max(0, Math.floor((Date.now() - at) / 60000));
+    if (minutes < 1) return 'now';
+    if (minutes < 60) return `${minutes}m`;
+    if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}h`;
+    return `${Math.floor(minutes / 1440)}d`;
+  }
+
+  function sourceLabel(placement) {
+    if (placement.kind === 'lane' || placement.kind === 'lane_goal') {
+      return [placement.laneTitle, placement.kind === 'lane_goal' ? placement.goalTitle : ''].filter(Boolean).join(' · ');
+    }
+    if (placement.kind === 'chat') return placement.chatTitle || '';
+    return '';
+  }
+
+  const isWaiting = item => !['sent', 'answered', 'closed'].includes(item.state.phase);
+
+  function setView(mode, id) {
+    if (view.mode === 'one' && (mode !== 'one' || view.id !== id)) releaseDesign(view.id);
+    view.mode = mode;
+    view.id = mode === 'one' ? id : null;
+    renderAll();
+    emit();
+  }
+
+  function nextAfter(id, order, ids) {
+    const from = order.indexOf(id);
+    if (from < 0) return ids[0] || null;
+    for (let step = 1; step <= order.length; step += 1) {
+      const candidate = order[(from + step) % order.length];
+      if (ids.includes(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  function turn(snapshot, by) {
+    const waiting = snapshot.list.filter(isWaiting);
+    const at = waiting.findIndex(item => item.id === view.id);
+    if (at < 0 || waiting.length < 2) return;
+    setView('one', waiting[(at + by + waiting.length) % waiting.length].id);
+  }
+
+  function renderRow(parent, item, later) {
+    const row = element('button', `nq-row${later ? ' is-later' : ''}`, parent);
+    row.type = 'button';
+    row.dataset.testid = `next-question-row-${item.id}`;
+    row.dataset.questionId = item.id;
+    const mark = element('span', 'nq-row-icon', row);
+    mark.appendChild(icon(doc, item.card?.kind || 'approval', 16));
+    const words = element('span', 'nq-row-words', row);
+    element('span', 'nq-row-kind', words, cardModel.kindLine(item.card).toUpperCase());
+    element('b', 'nq-row-title', words, item.title);
+    if (later) element('span', 'nq-row-source', words, `Back ${new Date(item.returnAt).toLocaleString()}`);
+    else if (sourceLabel(item.placement)) element('span', 'nq-row-source', words, sourceLabel(item.placement));
+    const age = ageLabel(item.notification?.created_at);
+    if (age) element('time', 'nq-row-age', row, age);
+    row.addEventListener('click', () => {
+      localSnoozes.delete(item.id);
+      setView('one', item.id);
+    });
+  }
+
+  function renderSource(parent, item) {
+    const placement = item.placement;
+    if (placement.kind === 'lane' || placement.kind === 'lane_goal' || (placement.kind === 'chat' && placement.chatId && placement.chatTitle)) {
+      const source = element('div', 'nq-source', parent);
+      renderQuestionHeading(source, item);
+      source.lastChild.appendChild(icon(doc, 'chevron', 13));
+    }
+    if (placement.kind === 'unplaced' && (placement.retryIdentity || placement.retryReads?.length)) {
+      const retry = element('button', 'next-question-retry', parent, 'Retry');
+      retry.type = 'button';
+      retry.addEventListener('click', () => { void retryForQuestion(item.id); });
+    }
+  }
+
+  function renderCardHeader(parent, mount, snapshot, waiting) {
+    const head = element('header', 'nq-card-head', parent);
+    const close = () => mount.handlers?.onClose?.();
+    if (view.mode === 'list') {
+      element('span', 'nq-card-title', head, 'Questions');
+      element('span', 'nq-count', head, `${waiting.length} waiting`);
+      element('span', 'nq-grow', head);
+    } else {
+      const back = element('button', 'nq-back', head);
+      back.type = 'button';
+      back.appendChild(icon(doc, 'left', 15, 2.2));
+      back.append('All questions');
+      back.addEventListener('click', () => setView('list'));
+      element('span', 'nq-grow', head);
+      const at = waiting.findIndex(item => item.id === view.id);
+      if (at >= 0 && waiting.length > 1) {
+        element('span', 'nq-count', head, `${at + 1} of ${waiting.length}`);
+        const previous = element('button', 'nq-head-button next-question-prev', head);
+        previous.type = 'button'; previous.setAttribute('aria-label', 'Previous question'); previous.dataset.testid = 'next-question-prev';
+        previous.appendChild(icon(doc, 'left', 15, 2.2));
+        previous.addEventListener('click', () => turn(snapshot, -1));
+        const next = element('button', 'nq-head-button next-question-next', head);
+        next.type = 'button'; next.setAttribute('aria-label', 'Next question'); next.dataset.testid = 'next-question-next';
+        next.appendChild(icon(doc, 'chevron', 15, 2.2));
+        next.addEventListener('click', () => turn(snapshot, 1));
+      }
+    }
+    const shut = element('button', 'nq-head-button nq-close', head);
+    shut.type = 'button'; shut.setAttribute('aria-label', 'Close'); shut.dataset.testid = 'next-question-close';
+    shut.appendChild(icon(doc, 'close', 16));
+    shut.addEventListener('click', close);
+  }
+
+  function renderQuestionsCard(mount, snapshot) {
+    const container = mount.container;
+    container.classList.add('next-questions-card');
+    const waiting = snapshot.list.filter(isWaiting);
+    const ids = snapshot.list.map(item => item.id);
+    if (view.mode === 'one' && !ids.includes(view.id) && !snapshot.snoozed.some(item => item.id === view.id)) {
+      // Answered or closed elsewhere while showing: the next question after it in order, else the list.
+      const next = nextAfter(view.id, view.order, ids);
+      releaseDesign(view.id);
+      if (next) view.id = next; else { view.mode = 'list'; view.id = null; }
+    }
+    view.order = ids;
+    renderCardHeader(container, mount, snapshot, waiting);
+    const body = element('div', `nq-page${view.mode === 'one' ? ' is-one' : ''}`, container);
+    if (view.mode === 'list') {
+      if (options.questionReadFailed?.()) {
+        const error = element('div', 'next-question-check-failed', body, 'Questions could not be refreshed. ');
+        const retry = element('button', 'next-question-retry', error, 'Retry');
+        retry.type = 'button';
+        retry.addEventListener('click', () => { void options.retryQuestionIdentity?.(); });
+      } else if (!waiting.length) element('div', 'next-question-empty', body, 'No questions waiting.');
+      for (const item of waiting) renderRow(body, item, false);
+      if (snapshot.snoozed.length) {
+        element('div', 'nq-fold', body, `Later · ${snapshot.snoozed.length}`);
+        for (const item of snapshot.snoozed) renderRow(body, item, true);
+      }
+      return;
+    }
+    const item = snapshot.list.find(candidate => candidate.id === view.id) || snapshot.snoozed.find(candidate => candidate.id === view.id);
+    const current = stateFor(item.id);
+    const isLater = !snapshot.list.includes(item) && !!item.returnAt && snapshot.snoozed.some(candidate => candidate.id === item.id);
+    body.dataset.questionId = item.id;
+    if (current.phase === 'sent') body.classList.add('is-done');
+    if (current.phase === 'sent' && current.receiptExpiresAt > Date.now()) {
+      element('div', 'next-question-card-label nq-done-label', body, current.skipping ? 'Skipped' : 'Answer sent');
+    }
+    const receipt = renderReceipt(body, item, true);
+    if (receipt && ['sent', 'answered', 'closed'].includes(current.phase)) {
+      element('p', 'nq-title nq-done-title', body, item.title);
+      return;
+    }
+    if (item.card) {
+      mountForm(body, mount, item, isLater, { renderSource: parent => renderSource(parent, item) });
+      return;
+    }
+    // A question without a card the web can read: today's form inside the new card.
+    element('div', 'nq-kind', body, 'QUESTION');
+    renderSource(body, item);
+    element('p', 'nq-title', body, item.title);
+    if (!receipt) mountForm(body, mount, item, isLater);
+  }
+
+  // Opening the card shows the one waiting question directly when nothing else is waiting or in Later.
+  function openCard() {
+    const snapshot = getSnapshot();
+    const waiting = snapshot.list.filter(isWaiting);
+    if (view.mode === 'list' && waiting.length === 1 && !snapshot.snoozed.length) { view.mode = 'one'; view.id = waiting[0].id; }
+    renderAll();
+  }
+
+  function leaveCard() { releaseDesign(); }
+
+  function showQuestion(id) { setView('one', id); }
+
+  function mountCard(container, handlers = {}) {
+    return registerMount(container, { kind: 'card', container, handlers, formIds: new Set(), formRefs: new Map() });
+  }
+
   function renderSaid(container, specId) {
     const entry = saidBySpec.get(specId);
     container.replaceChildren();
@@ -996,6 +1282,7 @@ function createQuestions(options = {}) {
     }
     mount.container.replaceChildren();
     const snapshot = getSnapshot();
+    if (mount.kind === 'card') { renderQuestionsCard(mount, snapshot); return; }
     if (mount.kind === 'list') {
       mount.container.classList.add('next-questions-list');
       if (options.questionReadFailed?.()) {
@@ -1106,7 +1393,7 @@ function createQuestions(options = {}) {
   }
   refresh();
 
-  return { update, getSnapshot, mountList, mountCards, mountYouSaid, retryForQuestion, subscribe, dispose };
+  return { update, getSnapshot, mountList, mountCards, mountCard, mountYouSaid, openCard, leaveCard, showQuestion, retryForQuestion, subscribe, dispose };
 }
 
 module.exports = {

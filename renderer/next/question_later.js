@@ -6,7 +6,7 @@ const {
   questionSnoozeSupported,
 } = require('../../pentacle-chat-core/src/services/questionSnooze.ts');
 
-function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage, laterMessageState, redraw }) {
+function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage, laterMessageState, redraw, onSnoozed, now = () => Date.now() }) {
   const states = new Map();
 
   function stateFor(id) {
@@ -43,6 +43,7 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
       const result = await cc.promptSnooze({ question_id: item.id, until });
       if (!result?.ok) throw new Error(result?.error || 'Could not update the return time.');
       state.mode = null;
+      onSnoozed?.(item, until);
     } catch (error) {
       state.error = error?.message || 'Could not update the return time.';
     } finally {
@@ -136,7 +137,88 @@ function createQuestionLater({ document, cc, sendLaterMessage, retryLaterMessage
     }
   }
 
-  return { mount };
+  // The designed row of an action card: it replaces the Later control and snoozes with nothing else sent.
+  function laterChoices() {
+    const at = new Date(now());
+    const choices = [{ label: 'In 1 hour', at: new Date(at.getTime() + 60 * 60 * 1000) }];
+    if (at.getHours() < 20) choices.push({ label: 'Tonight', at: new Date(at.getFullYear(), at.getMonth(), at.getDate(), 21, 0, 0, 0) });
+    const morning = new Date(at.getFullYear(), at.getMonth(), at.getDate() + 1, 8, 0, 0, 0);
+    choices.push({ label: 'Tomorrow morning', at: morning });
+    return choices;
+  }
+
+  function localInput(date) {
+    const two = value => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}T${two(date.getHours())}:${two(date.getMinutes())}`;
+  }
+
+  function mountRow(parent, item) {
+    if (!item.id || !questionSnoozeSupported(item.notification?.question) || typeof cc.promptSnooze !== 'function') return;
+    const state = stateFor(item.id);
+    const row = document.createElement('div');
+    row.className = 'nq-later';
+    row.dataset.testid = 'next-question-later-row';
+    const label = document.createElement('span');
+    label.className = 'nq-label';
+    label.textContent = 'Or do it later';
+    row.appendChild(label);
+    const chips = document.createElement('div');
+    chips.className = 'nq-chips';
+    row.appendChild(chips);
+    const chip = (text, activate) => {
+      const control = document.createElement('button');
+      control.type = 'button';
+      control.className = 'nq-chip';
+      control.textContent = text;
+      control.disabled = state.sending;
+      control.dataset.laterDisabled = String(state.sending);
+      control.addEventListener('click', activate);
+      chips.appendChild(control);
+      return control;
+    };
+    for (const choice of laterChoices()) chip(choice.label, () => { void snooze(item, choice.at.toISOString()); });
+    chip('Pick a time', () => { state.picking = !state.picking; redraw(); });
+    if (state.picking) {
+      const picker = document.createElement('div');
+      picker.className = 'nq-later-picker';
+      const input = document.createElement('input');
+      input.type = 'datetime-local';
+      input.setAttribute('aria-label', 'Return time');
+      input.min = localInput(new Date(now()));
+      input.value = state.pick || '';
+      const set = document.createElement('button');
+      set.type = 'button';
+      set.className = 'nq-chip nq-set';
+      set.textContent = 'Set';
+      const ready = () => {
+        const picked = Date.parse(input.value);
+        return Number.isFinite(picked) && picked > now();
+      };
+      set.disabled = !ready();
+      set.dataset.laterDisabled = String(!ready());
+      input.addEventListener('input', () => {
+        state.pick = input.value;
+        set.disabled = !ready();
+        set.dataset.laterDisabled = String(!ready());
+      });
+      set.addEventListener('click', () => {
+        if (!ready()) return;
+        state.picking = false;
+        void snooze(item, new Date(input.value).toISOString());
+      });
+      picker.append(input, set);
+      row.appendChild(picker);
+    }
+    if (state.error) {
+      const message = document.createElement('p');
+      message.setAttribute('role', 'alert');
+      message.textContent = state.error;
+      row.appendChild(message);
+    }
+    parent.appendChild(row);
+  }
+
+  return { mount, mountRow, snooze };
 }
 
 module.exports = { createQuestionLater };
