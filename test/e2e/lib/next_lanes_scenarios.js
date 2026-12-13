@@ -641,8 +641,8 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
 
   await H.openQuestionList(ctx);
   await ctx.session.click('.questions-face .nq-close');
-  await openList(ctx, 103);
   const cardClosedBeforeGoalNavigation = await ctx.session.eval('document.querySelector(".lanes-card")?.hidden === true');
+  await openList(ctx, 103);
   await H.openQuestion(ctx, goalQ.question_id);
   await ctx.session.click(`.next-question-heading-link[data-testid="next-question-heading-${goalQ.question_id}"]`);
   await wait(ctx, `document.querySelector('.next-lanes-scroll')?.dataset.level === 'spec' && document.querySelector('.next-lanes-spec-title')?.textContent === ${sel(goalQuestionMember.title)}`, 'goal heading opens its fixture-titled spec after lanes card was closed');
