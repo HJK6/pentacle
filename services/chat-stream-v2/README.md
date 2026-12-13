@@ -396,7 +396,9 @@ at either point returns `not_found` and writes nothing.
 - `update` on a foreign or alias rule takes only `provider`, `account`, `model`,
   `reason` (1–500 characters after scrubbing), `expected_generation` and the
   transport identity, token and request id; any other key, or a missing reason,
-  is `not_authorized`. It must change the resolved provider
+  is `not_authorized`. The check applies to the fields that reach the handler:
+  server dispatch already drops caller keys beginning with `_`, so they are
+  ignored and can never reach the row. It must change the resolved provider
   or the account (`override_no_change`). Admission re-runs on the destination
   with the stored spec ids, resolved model and effort, as a non-seat, so the FD
   need not hold those specs. A new model is accepted only when the destination
