@@ -177,14 +177,18 @@ async def _await_grant(config, claim, interrupted, interval):
 
 
 async def _watch_lease(config, claim, interrupted, interval):
+    # A busy store is the daemon's routing read timing out, and an unreachable
+    # daemon may be restarting; neither means the lease was lost. Only an
+    # explicit daemon answer ends a running command. The local timeout and
+    # interrupt in _run_child still apply.
     while True:
         await asyncio.sleep(interval)
-        code, reply = await _retry_busy("lease", lambda: _follow(config, "poll", claim), interrupted, interval)
-        if code:
-            return code
-        if reply and reply.get("state") == "cancelled":
+        reply = await _follow(config, "poll", claim)
+        if not reply:
+            continue
+        if reply.get("state") in {"cancelled", "finished"}:
             return CANCELLED
-        if reply and _error(reply) in {"gate_request_unauthorized", "gate_host_unsupported"}:
+        if _error(reply) in {"gate_request_unauthorized", "gate_host_unsupported"}:
             return CANCELLED
         # An older daemon during rollback cannot revoke a command already
         # running. Its local timeout and process group still apply.

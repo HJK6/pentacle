@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 from types import SimpleNamespace
 
@@ -36,7 +37,7 @@ def test_gate_parser_requires_expectation_and_preserves_child_flags():
     ]) == 2
 
 
-async def launch(tmp_path, handler, *command, max_seconds=7, run_args=()):
+async def launch(tmp_path, handler, *command, max_seconds=7, run_args=(), started=None):
     async with websockets.serve(handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         env = {
@@ -52,10 +53,13 @@ async def launch(tmp_path, handler, *command, max_seconds=7, run_args=()):
             "--expect-seconds", "1", "--max-seconds", str(max_seconds), *run_args, "--", *command, env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
+        helper = asyncio.create_task(started(process)) if started else None
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=12)
             return process.returncode, stdout, stderr
         finally:
+            if helper:
+                helper.cancel()
             if process.returncode is None:
                 process.kill()
                 await process.wait()
@@ -109,24 +113,137 @@ def test_busy_retries_each_phase_without_rebooking_or_losing_exit_code(tmp_path)
     assert [frame["exit_code"] for frame in daemon.requests[-2:]] == [14, 14]
 
 
-@pytest.mark.parametrize("stage", ["ask", "poll", "lease"])
-def test_persistent_busy_is_bounded_and_releases_only_a_running_child(tmp_path, stage):
+@pytest.mark.parametrize("stage", ["ask", "poll"])
+def test_admission_busy_stays_bounded(tmp_path, stage):
+    daemon = ScriptedDaemon(ask=BUSY if stage == "ask" else None, poll=lambda _: BUSY)
+    marker = tmp_path / "ran"
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, "/usr/bin/touch", str(marker)))
+    assert code == REFUSED and b"gate_store_busy" in stderr and stage.encode() in stderr
+    assert not marker.exists()
+    actions = [frame["type"].removeprefix(PREFIX) for frame in daemon.requests]
+    assert actions == (["ask"] * 4 if stage == "ask" else ["ask"] + ["poll"] * 4)
+
+
+PEER = ("--host", "peerbox", "--profile", "v2-merge-capacity")
+WAIT_FOR = 'import pathlib, sys, time\nwhile not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.02)\nraise SystemExit(13)'
+
+
+@pytest.mark.parametrize("run_args", [(), PEER], ids=["local", "peer"])
+def test_running_child_survives_persistent_busy_in_lease_watch(tmp_path, run_args):
+    # Far more consecutive busy replies than the admission bound; the child
+    # finishes on its own and keeps its exit code.
+    done = tmp_path / "done"
+
     def poll(count):
-        if stage == "lease" and count == 1:
+        if count == 1:
             return {"state": "granted", "hold_id": "hold-fixture"}
+        if count >= 3 + 4 * gate_cli.BUSY_RETRIES:
+            done.touch()
         return BUSY
 
-    daemon = ScriptedDaemon(ask=BUSY if stage == "ask" else None, poll=poll)
-    code, _, stderr = asyncio.run(launch(tmp_path, daemon, sys.executable, "-c", "import signal; signal.pause()"))
-    assert code == REFUSED and b"gate_store_busy" in stderr and stage.encode() in stderr
+    daemon = ScriptedDaemon(poll=poll)
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, sys.executable, "-c", WAIT_FOR, str(done),
+                                         run_args=run_args))
+    assert code == 13, stderr
+    assert b"gate_store_busy" not in stderr
     actions = [frame["type"].removeprefix(PREFIX) for frame in daemon.requests]
-    if stage == "lease":
-        assert actions == ["ask"] + ["poll"] * 5 + ["release"]
-        assert daemon.requests[-1]["exit_code"] == REFUSED
-    elif stage == "poll":
-        assert actions == ["ask"] + ["poll"] * 4
-    else:
-        assert actions == ["ask"] * 4
+    assert actions[-1] == "release" and daemon.requests[-1]["exit_code"] == 13
+    assert actions.count("poll") > 2 + 4 * gate_cli.BUSY_RETRIES
+
+
+@pytest.mark.parametrize("run_args", [(), PEER], ids=["local", "peer"])
+def test_busy_then_recovery_keeps_running(tmp_path, run_args):
+    done = tmp_path / "done"
+
+    def poll(count):
+        if count == 1:
+            return {"state": "granted", "hold_id": "hold-fixture"}
+        if count <= 2 + 2 * gate_cli.BUSY_RETRIES:
+            return BUSY
+        if count >= 6 + 2 * gate_cli.BUSY_RETRIES:
+            done.touch()
+        return {"state": "granted", "hold_id": "hold-fixture"}
+
+    daemon = ScriptedDaemon(poll=poll)
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, sys.executable, "-c", WAIT_FOR, str(done),
+                                         run_args=run_args))
+    assert code == 13, stderr
+    assert daemon.requests[-1]["exit_code"] == 13
+
+
+def _sleeper(tmp_path):
+    ready = tmp_path / "ready"
+    child = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(6)"
+    return ready, (sys.executable, "-c", child, str(ready))
+
+
+@pytest.mark.parametrize("run_args", [(), PEER], ids=["local", "peer"])
+@pytest.mark.parametrize("ending", [
+    {"state": "cancelled", "cause": "cancelled"},
+    {"error_code": "gate_request_unauthorized"},
+    {"error_code": "gate_host_unsupported"},
+], ids=["cancelled", "unauthorized", "host_unsupported"])
+def test_explicit_cancel_stops_child(tmp_path, run_args, ending):
+    ready, command = _sleeper(tmp_path)
+
+    def poll(count):
+        if count == 1:
+            return {"state": "granted", "hold_id": "hold-fixture"}
+        if not ready.exists() or count < 4:
+            return BUSY
+        return ending
+
+    daemon = ScriptedDaemon(poll=poll)
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, *command, run_args=run_args))
+    assert code == CANCELLED, stderr
+    assert daemon.requests[-1]["exit_code"] == CANCELLED
+
+
+@pytest.mark.parametrize("run_args", [(), PEER], ids=["local", "peer"])
+@pytest.mark.parametrize("cause,state", [("expired", "cancelled"), ("hold_missing", "cancelled"),
+                                         ("process_exit", "cancelled"), ("command_exit", "finished")])
+def test_lease_expiry_reported_by_daemon_stops_child(tmp_path, run_args, cause, state):
+    ready, command = _sleeper(tmp_path)
+
+    def poll(count):
+        if count == 1:
+            return {"state": "granted", "hold_id": "hold-fixture"}
+        if not ready.exists() or count < 4:
+            return BUSY
+        return {"id": "gate-fixture", "state": state, "cause": cause, "position": None}
+
+    daemon = ScriptedDaemon(poll=poll)
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, *command, run_args=run_args))
+    assert code == CANCELLED, stderr
+
+
+def test_interrupted_wait_during_busy(tmp_path):
+    ready, command = _sleeper(tmp_path)
+    daemon = ScriptedDaemon(poll=lambda count: {"state": "granted", "hold_id": "hold-fixture"} if count == 1 else BUSY)
+
+    async def interrupt(process):
+        while not ready.exists() or len(daemon.requests) < 6:
+            await asyncio.sleep(0.02)
+        process.send_signal(signal.SIGINT)
+
+    code, _, stderr = asyncio.run(launch(tmp_path, daemon, *command, started=interrupt))
+    assert code == CANCELLED, stderr
+    assert daemon.requests[-1]["type"] == PREFIX + "release"
+    assert daemon.requests[-1]["exit_code"] == CANCELLED
+
+
+def test_watch_lease_ignores_busy_and_unreachable_until_daemon_reports_end(monkeypatch):
+    replies = iter([BUSY] * 20 + [None] * 5 + [{"state": "granted"}, {"state": "cancelled"}])
+    seen = []
+
+    async def follow(config, action, fields, timeout=None):
+        reply = next(replies)
+        seen.append(reply)
+        return reply
+
+    monkeypatch.setattr(gate_cli, "_follow", follow)
+    code = asyncio.run(gate_cli._watch_lease(None, {}, asyncio.Event(), 0.001))
+    assert code == CANCELLED and len(seen) == 27
 
 
 @pytest.mark.parametrize("error", [
