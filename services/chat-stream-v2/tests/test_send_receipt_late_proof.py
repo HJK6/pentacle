@@ -696,3 +696,33 @@ def test_empty_identity_different_events_stay_ambiguous(difference, tmp_path):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("archive_only", [False, True])
+def test_proof_after_deadline_settlement_is_recorded_once_as_late_proof(tmp_path, archive_only):
+    async def run():
+        import time as clock
+        store, key, proof = await setup_receipt(tmp_path)
+        try:
+            settled = await store.reconcile_send_receipt(TARGET, key, settle_unproved_before=clock.time())
+            assert settled is not None and settled["delivery"] == "unproved_after_deadline"
+            await add_proof(store, key, archive_only=archive_only)
+            comms = _RecordingComms()
+            for _ in range(2):
+                row = await read_receipt(store, key, proof, comms=comms)
+                assert (row["state"], row["delivery"], row["submission_confirmed"]) == (
+                    "accepted", "unproved_after_deadline", False)
+                assert row["confirmation_status"] == "unproved_after_deadline" and row["do_not_resubmit"] is True
+                assert row["late_proof"] is True
+            assert comms.calls == []
+            history = await store.submit(lambda c: c.execute(
+                "SELECT state, delivery, reason FROM v2_send_receipts WHERE request_id=? ORDER BY rowid",
+                (key,)).fetchall())
+            assert [tuple(r) for r in history] == [
+                ("accepted", "committed_pending_proof", "submit_unconfirmed"),
+                ("accepted", "unproved_after_deadline", "submit_unconfirmed"),
+                ("accepted", "unproved_after_deadline", "late_proof:late_user_proof"),
+            ]
+        finally:
+            store.stop()
+    asyncio.run(run())

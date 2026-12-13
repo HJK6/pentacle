@@ -983,6 +983,8 @@ def _send_receipt_row(
     if result["delivery"] == SEND_UNPROVED_DELIVERY:
         result.update(confirmation_status=SEND_UNPROVED_DELIVERY, confirmation_pending=False,
                       do_not_resubmit=True)
+        if _send_late_proof(row):
+            result["late_proof"] = True
     if include_attachments:
         result["attachments"] = [dict(item) for item in attachments if isinstance(item, dict)]
     # Only the existing USER event projection needs the already-safe display
@@ -1018,6 +1020,10 @@ def expired_tell_candidates(conn, cutoff, limit):
 
 
 SEND_UNPROVED_DELIVERY = "unproved_after_deadline"
+
+
+def _send_late_proof(row):
+    return row["delivery"] == SEND_UNPROVED_DELIVERY and (row["reason"] or "").startswith("late_proof:")
 
 
 def expired_send_candidates(conn, cutoff, limit):
@@ -8783,7 +8789,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             rows = list(_eligible_send_receipt_rows(conn, history))
             if not rows or _send_is_alias(rows[-1]):
                 return []
-            return [row for row in rows if not _send_is_alias(row)]
+            rows = [row for row in rows if not _send_is_alias(row)]
+            # A deadline-settled attempt is proved against its original rows;
+            # its late proof is recorded once and the readback stays settled.
+            if any(_send_late_proof(row) for row in rows):
+                return []
+            return [row for row in rows if row["delivery"] != SEND_UNPROVED_DELIVERY]
+
+        def head(conn, latest):
+            effective = _effective_send_receipt_row(conn, target, request)
+            if effective is not None and effective["delivery"] == SEND_UNPROVED_DELIVERY:
+                return _project_send_receipt_row(conn, effective)
+            return _project_send_receipt_row(conn, latest)
 
         def lifecycle(conn):
             if ":" not in target:
@@ -8804,7 +8821,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if not rows:
                 return {"ready": False, "result": _read_send_receipt(conn, target, request)[1]}
             latest, current = rows[-1], lifecycle(conn)
-            result = _project_send_receipt_row(conn, latest)
+            result = head(conn, latest)
             if (current is None or current["generation"] != original_generation or
                     not proof.pending(latest) or len({r["receipt_id"] for r in rows}) != 1):
                 return {"ready": False, "result": result}
@@ -8869,7 +8886,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             if not rows:
                 return _read_send_receipt(conn, target, request)[1]
             latest, current = rows[-1], lifecycle(conn)
-            result = _project_send_receipt_row(conn, latest)
+            result = head(conn, latest)
             if latest["state"] == "landed":
                 return result
             if (current is None or current["generation"] != original_generation or
@@ -8907,12 +8924,16 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 )
             if not valid:
                 return result
+            settled = result["delivery"] == SEND_UNPROVED_DELIVERY
             inserted = _insert_send_receipt_row(
                 conn, to_stream_id=target, request_id=request, receipt_id=latest["receipt_id"],
-                state="landed", optimistic_id=latest["optimistic_id"], wire_digest=latest["wire_digest"],
+                state="accepted" if settled else "landed", optimistic_id=latest["optimistic_id"],
+                wire_digest=latest["wire_digest"],
                 display_text=latest["display_text"], content_kind=latest["content_kind"],
-                attachments_json=latest["attachments_json"], delivery="landed", submission_confirmed=True,
-                reason="late_user_proof", attempts=latest["attempts"], created_at=iso_now(),
+                attachments_json=latest["attachments_json"],
+                delivery=SEND_UNPROVED_DELIVERY if settled else "landed", submission_confirmed=not settled,
+                reason="late_proof:late_user_proof" if settled else "late_user_proof",
+                attempts=latest["attempts"], created_at=iso_now(),
                 from_stream_id=latest["from_stream_id"], actor_stream_id=latest["actor_stream_id"],
                 actor_trusted=bool(latest["actor_trusted"]), meta_json=latest["meta_json"])
             row = history_query(conn, "SELECT rowid AS receipt_rowid,* FROM v2_send_receipts WHERE rowid=?",
