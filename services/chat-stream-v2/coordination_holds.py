@@ -92,7 +92,8 @@ class Holds:
                         if live(row):
                             raise ValueError(f"hold_taken: {row['id']} owned by {row['owner_stream']}")
                     ident = 'hold-' + uuid.uuid4().hex
-                    conn.execute('INSERT INTO holds VALUES (?,?,?,?,?,?,NULL,NULL)',
+                    conn.execute('INSERT INTO holds (id,resource,owner_stream,reason,acquired_at,expires_at)'
+                                 ' VALUES (?,?,?,?,?,?)',
                                  (ident, resource, owner, reason, stamp(now), stamp(end)))
                     result = {'hold': dict(conn.execute('SELECT * FROM holds WHERE id=?', (ident,)).fetchone())}
                 elif action == 'release':
