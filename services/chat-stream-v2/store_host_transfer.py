@@ -503,53 +503,66 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     # Undelivered durable notices keep ids/deduplication and delivery history.
     # Generation-bearing notification metadata is handled by the question
     # resolver/projection; watch facts use the exact transferred owner above.
-    repoint_unclaimed_notices(conn,sid,gen,target,tgen)
+    for notice in conn.execute('SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=? AND delivered_at IS NULL AND terminal_at IS NULL',(sid,)).fetchall():
+        metadata=json.loads(notice['metadata'] or '{}')
+        if metadata.get('owner_generation') not in (None,gen): continue
+        for key in ('owner_generation','authority_generation','root_generation'):
+            if metadata.get(key)==gen: metadata[key]=tgen
+        if (metadata.get('producer_stream_id'),metadata.get('producer_session_generation')) == (sid,gen):
+            metadata.update(producer_stream_id=target,producer_session_generation=tgen)
+        _readdress(conn,notice,target,metadata)
     from coordination_holds import reassign_owner_holds_conn
     reassign_owner_holds_conn(conn,sid,gen,target,tgen)
     _carry_routes(conn,cid,sid,gen,target,tgen)
 
 
-def repoint_unclaimed_notices(conn,sid,gen,target,tgen,*,handoff=False):
-    """Readdress undelivered notices of `sid`@`gen` to `target`@`tgen`; returns moved ids.
+def _readdress(conn,notice,target,metadata):
+    from store_routing import _outbound_notice_digest
+    metadata_json=json.dumps(metadata,sort_keys=True,separators=(',',':'))
+    projected_digest=_outbound_notice_digest(notice['kind'],notice['dedupe_key'],target,
+        notice['tell_id'],notice['body'],metadata_json,notice['source_stream_id'] or '',notice['episode_id'] or '')
+    conn.execute('UPDATE v2_outbound_notices SET recipient_stream_id=?,metadata=?,payload_digest=? WHERE notice_id=?',
+                 (target,metadata_json,projected_digest,notice['notice_id']))
 
-    Host transfer (refusing attempted rows first) keeps its original loop. A
-    handoff moves only never-claimed rows whose delivery-fenced recipient
-    generation is unset or `gen`, and rewrites that generation to `tgen`. Other
-    kinds' keys keep their own meaning (an account-cap `generation` names the
-    capped seat) and are left alone.
+
+def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
+    """Readdress never-claimed notices of `sid`@`gen` that can belong to `target`@`tgen`.
+
+    Per kind (outbound_notices.notice_identity): every check reads the original
+    metadata, seat pairs naming the source move as units, then scalar recipient
+    generations. A snooze follows only when its question now belongs to the
+    successor. Returns the moved notice ids.
     """
-    from outbound_notices import recipient_generation_key
-    sql='SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=? AND delivered_at IS NULL AND terminal_at IS NULL'
-    if handoff:
-        sql+=' AND attempts=0 AND lease_owner IS NULL'
+    from outbound_notices import HANDOFF_STAYS, NOTICE_KIND_NOTIFICATION_SNOOZED, notice_identity
     moved=[]
-    for notice in conn.execute(sql,(sid,)).fetchall():
+    for notice in conn.execute("""SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=?
+            AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0 AND lease_owner IS NULL""",(sid,)).fetchall():
+        kind=notice['kind']
+        if kind in HANDOFF_STAYS: continue
         metadata=json.loads(notice['metadata'] or '{}')
+        if kind==NOTICE_KIND_NOTIFICATION_SNOOZED and metadata.get('notification_id') not in transferred_questions: continue
         if metadata.get('owner_generation') not in (None,gen): continue
-        rewrite=('owner_generation','authority_generation','root_generation')
-        if handoff:
-            fenced=recipient_generation_key(notice['kind'])
-            if fenced and metadata.get(fenced) not in (None,gen): continue
-            rewrite+=(fenced,) if fenced else ()
-        for key in rewrite:
-            if metadata.get(key)==gen: metadata[key]=tgen
-        if (metadata.get('producer_stream_id'),metadata.get('producer_session_generation')) == (sid,gen):
-            metadata.update(producer_stream_id=target,producer_session_generation=tgen)
-        from store_routing import _outbound_notice_digest
-        metadata_json=json.dumps(metadata,sort_keys=True,separators=(',',':'))
-        projected_digest=_outbound_notice_digest(notice['kind'],notice['dedupe_key'],target,
-            notice['tell_id'],notice['body'],metadata_json,notice['source_stream_id'] or '',notice['episode_id'] or '')
-        conn.execute('UPDATE v2_outbound_notices SET recipient_stream_id=?,metadata=?,payload_digest=? WHERE notice_id=?',
-                     (target,metadata_json,projected_digest,notice['notice_id']))
+        follow,fixed,fence=notice_identity(kind)
+        own=[pair for pair in follow if metadata.get(pair[0])==sid]
+        if any(metadata.get(g) not in (None,gen) for _,g in own): continue
+        fence_pair=next((pair for pair in follow if pair[1]==fence),None)
+        if fence_pair and metadata.get(fence_pair[0])!=sid: continue
+        if fence and not fence_pair and metadata.get(fence) not in (None,gen): continue
+        for skey,gkey in own:
+            if metadata.get(gkey)==gen: metadata[skey],metadata[gkey]=target,tgen
+        paired={key for pair in follow+fixed for key in pair}
+        for key in ((fence,) if fence and not fence_pair else ())+('owner_generation','authority_generation','root_generation'):
+            if key not in paired and metadata.get(key)==gen: metadata[key]=tgen
+        _readdress(conn,notice,target,metadata)
         moved.append(notice['notice_id'])
     return moved
 
 
-def handoff_custody_move_conn(conn,sid,gen,target,tgen):
+def handoff_custody_move_conn(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
     """One writer transaction: unclaimed notices and live advisory holds follow a handoff."""
     from coordination_holds import reassign_owner_holds_conn
     with conn:
-        notices=repoint_unclaimed_notices(conn,sid,gen,target,tgen,handoff=True)
+        notices=handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions)
         holds=reassign_owner_holds_conn(conn,sid,gen,target,tgen)
     return {'notices_moved':len(notices),'holds_moved':len(holds),'notice_ids':notices,'hold_ids':holds}
 

@@ -129,6 +129,27 @@ def recipient_generation_key(kind: str) -> str | None:
     return None
 
 
+_PRODUCER = ("producer_stream_id", "producer_session_generation")
+# Kinds a handoff never readdresses: an answer belongs to its asking generation
+# (notifications store owner of record) and a cap reminder is about that seat.
+HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder"})
+
+
+def notice_identity(kind: str) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], str | None]:
+    """How `kind` names seats: (pairs that follow the recipient, pairs naming another subject, fence key).
+
+    A pair is (stream key, generation key) and is only ever rewritten as a unit.
+    The fence key is the generation delivery checks against the recipient.
+    """
+    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
+        return (_PRODUCER,), (), _PRODUCER[1]
+    if kind in {"account_cap_reminder", "account_cap_blocker"}:
+        # stream/generation name the capped seat; only the blocker's recipient follows.
+        return (_PRODUCER,), (("stream", "generation"),), (
+            "recipient_generation" if kind == "account_cap_blocker" else None)
+    return (_PRODUCER,), (), recipient_generation_key(kind)
+
+
 @dataclass(frozen=True)
 class OutboundNoticeConfig:
     lease_s: float = NOTICE_LEASE_S

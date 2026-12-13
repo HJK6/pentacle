@@ -134,18 +134,23 @@ def test_account_cap_seat_generation_is_not_rewritten():
         async with environment() as (store, sessions, ctl, server, tmux, opened):
             gen, sgen = await seats(store, opened)
             worker = await opened('worker')
-            # Account-cap `stream`/`generation` name the capped seat, not the recipient.
-            cases = (('account_cap_reminder', 'cap-self', SOURCE, gen),
-                     ('account_cap_blocker', 'cap-worker', HOST + ':worker', worker['session_generation']))
-            for kind, ident, capped, capped_gen in cases:
-                await enqueue(store, ident, None, kind=kind, stream=capped, generation=capped_gen,
+            # Account-cap `stream`/`generation` name the capped seat, never the recipient.
+            for ident, capped, capped_gen in (('blocker-self', SOURCE, gen),
+                                              ('blocker-worker', HOST + ':worker', worker['session_generation'])):
+                await enqueue(store, ident, None, kind='account_cap_blocker', stream=capped, generation=capped_gen,
                               recipient_generation=gen)
+            # The reminder is about the retiring seat itself and stays with it.
+            await enqueue(store, 'reminder', None, kind='account_cap_reminder', stream=SOURCE, generation=gen)
             result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
             assert result['notices_moved'] == 2
-            for kind, ident, capped, capped_gen in cases:
+            for ident, capped, capped_gen in (('blocker-self', SOURCE, gen),
+                                              ('blocker-worker', HOST + ':worker', worker['session_generation'])):
                 row = await notice(store, ident)
-                assert row['recipient_stream_id'] == SUCCESSOR
+                assert row['recipient_stream_id'] == SUCCESSOR and row['metadata']['recipient_generation'] == sgen
                 assert (row['metadata']['stream'], row['metadata']['generation']) == (capped, capped_gen)
+            reminder = await notice(store, 'reminder')
+            assert reminder['recipient_stream_id'] == SOURCE
+            assert (reminder['metadata']['stream'], reminder['metadata']['generation']) == (SOURCE, gen)
     asyncio.run(run())
 
 
@@ -248,4 +253,133 @@ def test_result_reports_notices_and_holds_moved():
             result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
             assert result['state'] == 'complete'
             assert (result['notices_moved'], result['holds_moved']) == (1, 1)
+    asyncio.run(run())
+
+
+# -- questions: answers stay with the asking generation; transferred snoozes follow ----------
+
+ASKER = 'fixture:v2-test'
+
+
+async def _question_handoff(tmp_path, body):
+    from notification_answer_fixture import fixture
+    from spawnctl import SpawnCtl
+    async with fixture(tmp_path, host='fixture') as env:
+        notify, queue, comms, provider, sessions, store = env
+        # The answer fixture's pane fake only pastes; lend it the lifecycle fake's close-path verbs.
+        from test_lifecycle_authority import IdleTmux
+        panes = IdleTmux()
+        panes.live |= {'v2-test', 'successor'}
+        for verb in ('has_session', 'kill_session', 'pane_pid', 'pane_identity', 'session_state',
+                     'close_pane_identity', 'capture_checked'):
+            if not hasattr(provider, verb) and hasattr(panes, verb):
+                setattr(provider, verb, getattr(panes, verb))
+        ctl = SpawnCtl(store, sessions, tmux=provider)
+        ctl.consent_notify = notify
+        source = await store.fetch_session('fixture', 'v2-test')
+        successor = await sessions.open('fixture', 'successor', provider='codex', visibility='visible')
+        await body(env, ctl, source['session_generation'], 'fixture:successor', successor['session_generation'])
+
+
+async def _ask_open(env, qid):
+    from test_typed_question_cards import _asked, _cases, _seeded
+    return await _asked(env, _seeded(_cases()['spend']), qid, typed=True)
+
+
+async def _queued(store, kind):
+    rows = await store.submit(lambda c: [dict(r) for r in c.execute(
+        'SELECT * FROM v2_outbound_notices WHERE kind=? ORDER BY created_at', (kind,))])
+    return [{**r, 'metadata': json.loads(r['metadata'] or '{}')} for r in rows]
+
+
+def test_answer_stays_with_asking_generation_and_ends_producer_gone(tmp_path):
+    async def body(env, ctl, gen, successor, sgen):
+        notify, queue, comms, provider, sessions, store = env
+        nid = await _ask_open(env, 'q-answer')
+        reply = await notify.prompt({'type': 'prompt.answer', 'request_id': 'a', 'question_id': 'q-answer',
+                                     '_auth_context': {'operator_authenticated': True}, 'selections': ['approve']})
+        assert reply['type'] == 'prompt.answer.ok', reply
+        [before] = await _queued(store, 'notification_answer')
+        assert before['attempts'] == 0 and before['recipient_stream_id'] == ASKER
+        result = await ctl._finish_handoff({'handoff_from_stream_id': ASKER}, successor)
+        assert result['state'] == 'complete' and result['notices_moved'] == 0, result
+        [after] = await _queued(store, 'notification_answer')
+        assert (after['recipient_stream_id'], after['metadata']) == (ASKER, before['metadata'])
+        assert (after['metadata']['producer_stream_id'], after['metadata']['producer_session_generation']) == (ASKER, gen)
+        await queue.drain_once(kinds=['notification_answer'], force=True)
+        [ended] = await _queued(store, 'notification_answer')
+        assert ended['terminal_at'] and 'question_producer_gone' in (ended['last_error'] or '')
+        assert not [p for p in provider.pastes if 'q-answer' in p or nid in p]
+        record = await notify._db.call('get_notification', nid)
+        assert record['resolution']['delivery_status'] == 'failed'
+    asyncio.run(_question_handoff(tmp_path, body))
+
+
+def test_transferred_snooze_follows_successor_through_its_guard(tmp_path):
+    from test_typed_question_cards import FUTURE, _snooze
+
+    async def body(env, ctl, gen, successor, sgen):
+        notify, queue, comms, provider, sessions, store = env
+        await _ask_open(env, 'q-snooze')
+        assert (await notify.prompt(_snooze('q-snooze', FUTURE)))['type'] == 'prompt.snooze.ok'
+        [before] = await _queued(store, 'notification_snoozed')
+        assert before['attempts'] == 0
+        result = await ctl._finish_handoff({'handoff_from_stream_id': ASKER}, successor)
+        assert result['prompts_moved'] == 1 and result['notices_moved'] == 1
+        [row] = await _queued(store, 'notification_snoozed')
+        assert row['recipient_stream_id'] == successor
+        assert (row['metadata']['producer_stream_id'], row['metadata']['producer_session_generation']) == (successor, sgen)
+        assert await notify._snooze_delivery_guard(row) is None
+        # A retried custody move finds nothing left and keeps the successor pair.
+        again = await store.handoff_custody_move(ASKER, gen, successor, sgen)
+        assert again['notices_moved'] == 0
+        [row] = await _queued(store, 'notification_snoozed')
+        assert (row['metadata']['producer_stream_id'], row['metadata']['producer_session_generation']) == (successor, sgen)
+    asyncio.run(_question_handoff(tmp_path, body))
+
+
+def test_snooze_for_untransferred_question_stays():
+    async def run():
+        async with environment() as (store, sessions, ctl, server, tmux, opened):
+            gen, _ = await seats(store, opened)
+            # No question moved with this handoff, so its snooze keeps the asking pair.
+            await enqueue(store, 'snooze-orphan', None, kind='notification_snoozed', notification_id='n-none',
+                          until='2040-01-01T00:00:00Z', producer_stream_id=SOURCE, producer_session_generation=gen)
+            result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
+            assert result['notices_moved'] == 0
+            row = await notice(store, 'snooze-orphan')
+            assert row['recipient_stream_id'] == SOURCE
+            assert (row['metadata']['producer_stream_id'], row['metadata']['producer_session_generation']) == (SOURCE, gen)
+    asyncio.run(run())
+
+
+def test_notice_identity_matches_the_drain_fence():
+    """Each kind's fence key is the generation the drain hands to the delivery fence."""
+    from outbound_notices import notice_identity
+
+    class Capture:
+        def __init__(self):
+            self.message = None
+
+        async def deliver_outbound_notice(self, msg, *, check_existing=False):
+            self.message = msg
+            return {'delivery_status': 'delivered'}
+
+    kinds = ['owed_due', 'heartbeat_silence', 'spawn_delivery_failed', 'thread_delivery',
+             'notification_answer', 'notification_snoozed', 'gate_queue', 'screen_lease_contended']
+    keys = ('generation', 'recipient_generation', 'parent_generation', 'root_generation',
+            'producer_session_generation', 'authority_generation')
+
+    async def run():
+        async with environment() as (store, sessions, ctl, server, tmux, opened):
+            for kind in kinds:
+                capture = Capture()
+                queue = OutboundNoticeQueue(store, capture, config=OutboundNoticeConfig(), owner='pin')
+                metadata = {key: 'g-' + key for key in keys}
+                await store.enqueue_outbound_notice(notice_id='pin-' + kind, kind=kind, dedupe_key='pin-' + kind,
+                                                    recipient_stream_id=SOURCE, tell_id='pin-' + kind,
+                                                    body='pin', metadata=metadata)
+                await queue.deliver_now('pin-' + kind)
+                fenced = (capture.message or {}).get('_notification_answer_generation')
+                assert fenced == 'g-' + notice_identity(kind)[2], kind
     asyncio.run(run())

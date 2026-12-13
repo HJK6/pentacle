@@ -4284,9 +4284,13 @@ class SpawnCtl:
                             handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
                             str(successor.get("session_generation") or ""))
                         stage = "custody"
+                        owned = frozenset()
+                        if notify is not None:
+                            owned = await notify.questions_owned_by(
+                                successor_stream_id, str(successor.get("session_generation") or ""))
                         moved = await self.store.handoff_custody_move(
                             handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
-                            str(successor.get("session_generation") or ""))
+                            str(successor.get("session_generation") or ""), owned)
                         result["notices_moved"] = moved["notices_moved"]
                         result["holds_moved"] = moved["holds_moved"]
                         stage = "source_close"
