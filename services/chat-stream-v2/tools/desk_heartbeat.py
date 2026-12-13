@@ -20,12 +20,17 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
 LOG = logging.getLogger("heartbeat")
 COOLDOWN = 3600
 MAX_PENDING_PER_PING = 24
+# Each ping tells the daemon which modes this timer honors; passive is refused until it sees this.
+TIMER = {"version": 2, "modes": ["on", "off", "passive"]}
+SUPERVISED = ("on", "passive")
+OUTAGE_PINGS = 2
+DISPATCH_STALL_S = 900
 
 
 def read_json(path, default=None):
@@ -125,11 +130,36 @@ class Timer:
         self.state["pending"][run["id"]] = run.copy()
         self.state.pop("attempt", None)
 
-    def decide(self, run):
+    def passive(self, run):
+        """Check the local desk binding without pane input. A remote desk is unknown, never dead."""
+        if self.state.get("last_stream"):
+            run["stream"] = self.state["last_stream"]
+        if self.state.get("coverage") == "remote":
+            return "coverage_unknown"
+        binding = self.state.get("binding")
+        current = None
+        if binding is not None:
+            run["stream"] = binding["stream_id"]
+            try:
+                current, _ = self.activity(binding)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        if current is None:
+            run["outcome"] = "refused"
+            return "target_invalid"
+        self.state["last_activity"] = current
+        if self.now >= binding["expires_at"]:
+            run["outcome"] = "refused"
+            return "binding_expired"
+        return "healthy"
+
+    def decide(self, run, confirmed):
         seed_until = self.state.get("seed_until")
         if seed_until is not None and self.now >= seed_until:
             LOG.info("heartbeat initial_binding_expired")
             self.state.update(mode="off", seed_until=None, binding=None)
+        if self.state["mode"] == "passive":
+            return self.passive(run)
         if self.state["mode"] != "on":
             return "off"
         if self.now - self.state.get("cooldown_at", -COOLDOWN) < COOLDOWN:
@@ -162,6 +192,9 @@ class Timer:
         uncertain = self.state.get("uncertain")
         if uncertain and uncertain["generation"] == binding["generation"] and current <= uncertain["activity"]:
             return "previous_input_unknown"
+        # A cached or seeded on is never enough: pane input needs this tick's daemon reply.
+        if not confirmed:
+            return "mode_unconfirmed"
 
         attempt = {"run": run.copy(), "generation": binding["generation"], "activity": current}
 
@@ -192,10 +225,19 @@ class Timer:
         self.state["pending"][run["id"]] = run.copy()
         self.save()
 
-    def alert(self, run):
+    def alert(self, run, reply):
+        """Judge a sent run against this tick's reply; a stale mode, desk or coverage never mails."""
         episode = self.state.get("episode")
         outcome = run["outcome"]
-        if outcome == "confirmed" or (outcome != "refused" and episode and not episode["qualified"]):
+        # A landed beat or a healthy passive check proves recovery.
+        if outcome == "confirmed" or run["reason"] == "healthy" or (
+                outcome != "refused" and episode and not episode["qualified"]):
+            self.state["episode"] = None
+            return
+        if reply is None:
+            return
+        if self.state["mode"] not in SUPERVISED or self.state.get("coverage") == "remote" or (
+                outcome == "refused" and self.state["mode"] == "passive" and self.passive({}) == "healthy"):
             self.state["episode"] = None
             return
         if outcome == "refused" and episode is None:
@@ -206,34 +248,84 @@ class Timer:
             return
         if not episode["qualified"]:
             episode["qualified"] = True
-            self.report_incident(run, episode, "intent")
-        if self.state["mode"] != "on":
-            return
+            self.report_incident(self.carrier(run), episode, "intent")
+        fields = {"headline": "{label}'s desk failed its passive heartbeat check",
+                  "detail": "A passive heartbeat check could not verify the local desk pane."
+                  } if self.state["mode"] == "passive" else {}
+        if (status := self.outside_mail(episode, send=outcome == "refused", **fields)) is not None:
+            self.report_incident(self.carrier(run), episode, status)
 
+    def carrier(self, run):
+        """A neutral receipt for an incident; a run already sent to the daemon is never changed."""
+        return {"id": str(uuid4()), "at": self.now, "outcome": "not_due", "reason": "incident",
+                "stream": run.get("stream")}
+
+    def outside_mail(self, episode, *, send=True, **fields):
+        """Send at most one mail per episode, durable across restarts; return its state."""
         path = self.root / ("mail-" + episode["id"] + ".json")
         record = read_json(path, {"state": "intent", "tries": 0, "episode": episode["id"],
                                  "first_at": episode["first_at"], "reason": episode["reason"],
-                                 "stream": episode["stream"]})
+                                 "stream": episode["stream"], **fields})
         if record["state"] == "inflight":
             record["state"] = "unknown"
             save_json(path, record)
-        if record["state"] == "intent" and outcome == "refused":
-            try:
-                status = self.mail(path, record)
-            except (OSError, ValueError, ImportError, KeyError):
-                status = "mail_unavailable"
-        elif record["state"] == "intent":
-            return
-        else:
-            status = record["state"]
-        self.report_incident(run, episode, status)
+        if record["state"] != "intent":
+            return record["state"]
+        if not send:
+            return None
+        try:
+            return self.mail(path, record)
+        except (OSError, ValueError, ImportError, KeyError):
+            return "mail_unavailable"
 
-    def run(self):
-        self.recover()
-        run = {"id": str(uuid4()), "at": self.now, "outcome": "not_due"}
-        run["reason"] = self.decide(run)
-        self.alert(run)
-        self.save()
+    def outage_alert(self, run):
+        """Mail once when the daemon misses consecutive pings; there is no pane input to fall back on."""
+        outage = self.state["outage"]
+        if outage["count"] < OUTAGE_PINGS or self.state["mode"] not in SUPERVISED:
+            return
+        # An open desk incident that already mailed may be this same outage.
+        if (desk := self.state.get("episode")) and desk.get("reported") not in (None, "intent"):
+            return
+        episode = self.state.get("outage_episode")
+        if episode is None:
+            episode = {"id": str(uuid4()), "first_at": outage["since"], "reason": "daemon_unreachable",
+                       "stream": self.state.get("last_stream")}
+            self.state["outage_episode"] = episode
+            self.save()
+        status = self.outside_mail(episode, headline="{label}'s daemon is not answering the heartbeat",
+                                   detail=f"The local daemon has not answered since {utc(outage['since'])}.")
+        self.report_incident(self.carrier(run), episode, status)
+
+    def dispatch_alert(self, run, dispatch):
+        """Mail once when an operator dispatch stays unanswered while the desk shows no work."""
+        if (dispatch is None or self.state["mode"] not in SUPERVISED
+                or self.state.get("coverage") != "local"):
+            self.state["dispatch_episode"] = None
+            return
+        episode = self.state.get("dispatch_episode")
+        if episode is not None and episode["dispatch"] != dispatch["id"]:
+            episode = self.state["dispatch_episode"] = None
+        # A desk incident explains the silence; only a supervised, reachable desk is judged here.
+        binding = self.state.get("binding")
+        if (self.now - dispatch["delivered_at"] < DISPATCH_STALL_S or binding is None
+                or run["outcome"] == "refused" or self.state.get("episode")):
+            return
+        try:
+            if self.activity(binding)[1]:
+                return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return
+        if episode is None:
+            episode = {"id": str(uuid5(NAMESPACE_URL, "pentacle-heartbeat-dispatch:" + dispatch["id"])),
+                       "first_at": dispatch["delivered_at"], "reason": "dispatch_unanswered",
+                       "stream": binding["stream_id"], "dispatch": dispatch["id"]}
+            self.state["dispatch_episode"] = episode
+        status = self.outside_mail(episode, headline="{label} has not answered an operator message",
+                                   detail=(f"Dispatch {dispatch['id']} was delivered at "
+                                           f"{utc(dispatch['delivered_at'])} and has no acknowledgment."))
+        self.report_incident(self.carrier(run), episode, status)
+
+    def deliver(self, run):
         pending = [row for identity, row in self.state["pending"].items() if identity != run["id"]]
         try:
             reply = self.ping(run, pending[:MAX_PENDING_PER_PING], self.state.get("outage"))
@@ -242,16 +334,39 @@ class Timer:
             outage["count"] += 1
             self.state["outage"] = outage
             LOG.info("heartbeat ping_failed")
-        else:
-            self.state["outage"] = None
-            if reply is not None:
-                for identity in [*reply["accepted"], run["id"]]:
-                    self.state["pending"].pop(identity, None)
-                self.state.update(mode=reply["mode"], idle_minutes=reply["idle_minutes"],
-                                  seed_until=None, binding=None)
-                self.save()
-                self.refresh(reply["desk"])
+            self.save()
+            return None
+        self.state.update(outage=None, outage_episode=None)
+        if reply is not None:
+            for identity in [*reply["accepted"], run["id"]]:
+                self.state["pending"].pop(identity, None)
+            self.state.update(mode=reply["mode"], idle_minutes=reply["idle_minutes"],
+                              coverage=reply.get("coverage"), seed_until=None, binding=None)
+            self.save()
+            self.refresh(reply["desk"])
         self.save()
+        return reply
+
+    def tick(self, confirmed):
+        run = {"id": str(uuid4()), "at": self.now, "outcome": "not_due"}
+        run["reason"] = self.decide(run, confirmed)
+        self.save()
+        reply = self.deliver(run)
+        if run["reason"] != "mode_unconfirmed":
+            self.alert(run, reply)
+        if reply is None:
+            self.outage_alert(run)
+        self.save()
+        return run, reply
+
+    def run(self):
+        self.recover()
+        run, reply = self.tick(confirmed=False)
+        if run["reason"] == "mode_unconfirmed" and reply is not None and self.state["mode"] == "on":
+            run, reply = self.tick(confirmed=True)
+        if reply is not None:
+            self.dispatch_alert(run, reply.get("dispatch"))
+            self.save()
         LOG.info("heartbeat outcome=%s reason=%s", run["outcome"], run["reason"])
         return run
 
@@ -367,10 +482,11 @@ class Checker:
             return "mail_unavailable"
         record.setdefault("recipient_digest", digest)
         record.setdefault("message_id", f"<heartbeat-{record['episode']}@pentacle.invalid>")
-        record.setdefault("subject", ("[HEARTBEAT PROOF] " if proof else "")
-                          + f"{label} heartbeat could not reach {label}'s pane")
+        headline = record.get("headline", "{label} heartbeat could not reach {label}'s pane")
+        record.setdefault("subject", ("[HEARTBEAT PROOF] " if proof else "") + headline.format(label=label))
         record.setdefault("body", (
-            f"A {label} heartbeat could not be pasted. Host: {self.config['local_host']}.\n"
+            record.get("detail", f"A {label} heartbeat could not be pasted.")
+            + f" Host: {self.config['local_host']}.\n"
             f"Desk seat: {record['stream'] or 'unknown'}. First failed run: {utc(record['first_at'])}.\n"
             f"Reason: {record['reason']}."
         ))
@@ -406,7 +522,8 @@ def ping_loopback(url, current, pending, outage):
         async with asyncio.timeout(10):
             async with connect(url, proxy=None, close_timeout=0.1) as conn:
                 await conn.send(json.dumps({"type": "heartbeat.ping", "request_id": current["id"],
-                                            "current": current, "pending": pending, "outage": outage}))
+                                            "current": current, "pending": pending, "outage": outage,
+                                            "timer": TIMER}))
                 while True:
                     reply = json.loads(await conn.recv())
                     if reply.get("request_id") == current["id"]:

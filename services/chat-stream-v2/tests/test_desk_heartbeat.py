@@ -183,3 +183,166 @@ async def test_wait_ready_value_error_does_not_end_loop(monkeypatch):
     finally:
         loop.cancel()
         await asyncio.gather(loop, return_exceptions=True)
+
+
+TIMER = {"version": 2, "modes": ["on", "off", "passive"]}
+
+
+def test_passive_needs_a_recent_ping_from_a_passive_capable_timer(tmp_path):
+    async def body(h):
+        from desk_heartbeat import DeskHeartbeat
+
+        now = [10_000]
+        server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
+                                 local_host="fixture")
+        feature = DeskHeartbeat(server, clock=lambda: now[0])
+        await feature.initialize()
+
+        async def passive():
+            return await h.ledger.request("setting.set", {"name": "heartbeat.mode", "value": "passive"}, OPERATOR)
+
+        with pytest.raises(ValueError, match="heartbeat_timer_upgrade_required"):
+            await passive()
+        await feature.ping(sample(now[0]), [], None)
+        with pytest.raises(ValueError, match="heartbeat_timer_upgrade_required"):
+            await passive()
+        await feature.ping(sample(now[0]), [], None, {"version": 1, "modes": ["on", "off"]})
+        with pytest.raises(ValueError, match="heartbeat_timer_upgrade_required"):
+            await passive()
+        for invalid in ({"version": 2}, {"version": 0, "modes": ["on"]}, {"version": 2, "modes": ["later"]},
+                        {"version": 2, "modes": []}, {"version": True, "modes": ["on"]}):
+            with pytest.raises(ValueError, match="heartbeat_timer_invalid"):
+                await feature.ping(sample(now[0]), [], None, invalid)
+
+        import time as clock
+        stale = clock.time() - 901
+
+        def age(conn):
+            with conn:
+                conn.execute("UPDATE kv SET v=? WHERE k='heartbeat.timer'",
+                             (json.dumps(TIMER | {"at": stale}),))
+        await feature.ping(sample(now[0]), [], None, TIMER)
+        await h.store.submit(age)
+        with pytest.raises(ValueError, match="heartbeat_timer_upgrade_required"):
+            await passive()
+        now[0] = clock.time()
+        await feature.ping(sample(now[0]), [], None, TIMER | {"version": 3})
+        assert (await passive())["value"] == "passive"
+        status = await feature.status(OPERATOR)
+        assert status["mode"] == "passive" and status["timer"]["version"] == 3
+        assert status["timer"]["modes"] == TIMER["modes"]
+        reply = await feature.ping(sample(now[0]), [], None, TIMER)
+        assert reply["mode"] == "passive"
+        with pytest.raises(ValueError, match="thread_setting_invalid"):
+            await h.ledger.request("setting.set", {"name": "thread.filing.enabled", "value": "passive"}, OPERATOR)
+
+        # Passive keeps the daemon's own timer-silence notice.
+        now[0] += 900
+        assert await feature.tick()
+        assert not await feature.tick()
+        await h.ledger.request("setting.set", {"name": "heartbeat.mode", "value": "on"}, OPERATOR)
+        assert (await feature.ping(sample(now[0]), [], None))["mode"] == "on"
+    run(tmp_path, body)
+
+
+def test_old_daemon_reads_a_stored_passive_as_off(tmp_path):
+    async def body(h):
+        import thread_tags as tags
+
+        def store_passive(conn):
+            with conn:
+                conn.execute("INSERT INTO kv(k,v) VALUES ('heartbeat.mode','passive') "
+                             "ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+        await h.store.submit(store_passive)
+        original = tags.setting_value
+
+        def old_reader(name, value):
+            if name == tags.HEARTBEAT_MODE and value == "passive":
+                raise ValueError("thread_setting_invalid")
+            return original(name, value)
+        tags.setting_value = old_reader
+        try:
+            assert await h.store.read_feature(lambda conn: tags.setting(conn, tags.HEARTBEAT_MODE)) == "off"
+        finally:
+            tags.setting_value = original
+        assert await h.store.read_feature(lambda conn: tags.setting(conn, tags.HEARTBEAT_MODE)) == "passive"
+    run(tmp_path, body)
+
+
+def test_reply_reports_coverage_and_only_a_silent_unanswered_operator_dispatch(tmp_path):
+    async def body(h):
+        from desk_heartbeat import DeskHeartbeat
+        from test_assistant_owed import reply as publication
+
+        server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
+                                 local_host="elsewhere")
+        feature = DeskHeartbeat(server)
+        await feature.initialize()
+
+        async def ping():
+            return await feature.ping(sample(feature.clock()), [], None, TIMER)
+
+        assert (await ping())["coverage"] == "remote"
+        server.local_host = ROOT.split(":", 1)[0]
+        assert (await ping())["coverage"] == "unverified"
+
+        def seed_observer(conn):
+            host, name = ROOT.split(":", 1)
+            observer = {"generation": h.generation, "pane_pid": "4242", "pane_started_at": "fixture",
+                        "transcript": {"path": "/fixture"}}
+            with conn:
+                conn.execute("UPDATE sessions SET observer_binding=?,jsonl_path=? WHERE host=? AND session_name=?",
+                             (json.dumps(observer), "/fixture", host, name))
+        await h.store.submit(seed_observer)
+        first = await ping()
+        assert first["coverage"] == "local" and first["dispatch"] is None
+
+        route = await h.route("operator-1")
+        marker = (await ping())["dispatch"]
+        assert set(marker) == {"id", "delivered_at"} and marker["id"] == route["dispatch_id"]
+        assert abs(marker["delivered_at"] - feature.clock()) < 60
+        # The delivered user turn alone is not desk work.
+        await h.dispatch_user(route, "user-1")
+        assert (await ping())["dispatch"]["id"] == route["dispatch_id"]
+        await h.ingest("ASSIST_TEXT", "Working on it", "assistant-1")
+        assert (await ping())["dispatch"] is None
+
+        second = await h.route("operator-2")
+        assert (await ping())["dispatch"]["id"] == second["dispatch_id"]
+        await h.composite.publish(publication(h, second, owes="none"), actor_stream_id=ROOT)
+        assert (await ping())["dispatch"] is None
+
+        third = await h.route("operator-3")
+
+        def as_peer(conn):
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_routes SET actor_stream_id='peer:other' "
+                             "WHERE dispatch_id=?", (third["dispatch_id"],))
+        await h.store.submit(as_peer)
+        assert (await ping())["dispatch"] is None
+    run(tmp_path, body)
+
+
+def test_outside_incidents_record_their_own_failure_titles(tmp_path):
+    async def body(h):
+        from desk_heartbeat import DeskHeartbeat
+
+        server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
+                                 local_host="fixture")
+        feature = DeskHeartbeat(server)
+        await feature.initialize()
+        now = feature.clock()
+        carriers = []
+        for reason in ("daemon_unreachable", "dispatch_unanswered"):
+            incident = {"id": str(uuid4()), "first_at": now - 30, "reason": reason,
+                        "version": 1, "mail": "sent", "stream": ROOT}
+            carriers.append(sample(now - 10, reason="incident", failure=incident))
+        await feature.ping(sample(now, reason="healthy"), carriers, None, TIMER)
+        rows = await h.store.read_feature(lambda conn: sorted(tuple(row) for row in conn.execute(
+            "SELECT opening_words,json_extract(pointer_json,'$.reason') FROM v2_thread_entries "
+            "WHERE subject_kind='heartbeat_failure'")))
+        assert rows == [("Heartbeat could not reach the daemon", "daemon_unreachable"),
+                        ("Operator dispatch is unanswered", "dispatch_unanswered")]
+        with pytest.raises(ValueError, match="heartbeat_run_invalid"):
+            await feature.ping(sample(now, "refused", "daemon_unreachable"), [], None)
+    run(tmp_path, body)

@@ -28,6 +28,9 @@ PARENT_REPORT_DELIVERY = "thread.delivery.parent_report.enabled"
 SUBSCRIBER_TIMING = "thread.delivery.subscriber_timing.enabled"
 HEARTBEAT_MODE = "heartbeat.mode"
 HEARTBEAT_IDLE = "heartbeat.idle_minutes"
+# Last timer self-report; passive is refused until a recent ping proves the loaded timer supports it.
+HEARTBEAT_TIMER = "heartbeat.timer"
+TIMER_PROOF_S = 900
 DEFAULTS = {
     REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
@@ -162,7 +165,7 @@ def setting_value(name, value):
             return value
         raise ValueError("thread_setting_invalid")
     if name != KINDS:
-        if value in {"on", "off"}:
+        if value in {"on", "off"} or name == HEARTBEAT_MODE and value == "passive":
             return value
     else:
         kinds = [part.strip() for part in value.split(",")]
@@ -189,6 +192,11 @@ def set_setting(conn, name, value):
     value = setting_value(name, value)
     if name in RETIRED and value != DEFAULTS[name]:
         raise ValueError("thread_setting_retired")
+    if name == HEARTBEAT_MODE and value == "passive":
+        timer = heartbeat_timer(conn)
+        if (timer is None or "passive" not in timer["modes"]
+                or not 0 <= datetime.now(timezone.utc).timestamp() - timer["at"] <= TIMER_PROOF_S):
+            raise ValueError("heartbeat_timer_upgrade_required")
     conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                  (name, value))
     if name == FILING and value == "on":
@@ -296,6 +304,19 @@ def heartbeat_settings(conn):
     return {"mode": setting(conn, HEARTBEAT_MODE), "idle_minutes": int(setting(conn, HEARTBEAT_IDLE))}
 
 
+def heartbeat_timer(conn):
+    row = conn.execute("SELECT v FROM kv WHERE k=?", (HEARTBEAT_TIMER,)).fetchone()
+    try:
+        return json.loads(row[0]) if row else None
+    except ValueError:
+        return None
+
+
+def record_heartbeat_timer(conn, timer, now):
+    conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                 (HEARTBEAT_TIMER, json.dumps(timer | {"at": now}, sort_keys=True, separators=(",", ":"))))
+
+
 def heartbeat_last_ping(conn):
     return conn.execute(
         "SELECT id,live_at,outage_json FROM v2_heartbeat_runs WHERE live_at IS NOT NULL "
@@ -322,8 +343,10 @@ def heartbeat_entry(conn, subject):
     happened = timestamp(datetime.fromtimestamp(row["first_at"], timezone.utc))
     pointer = {"source": "heartbeat_failure", "id": identity, "placement": "unknown",
                "placement_reason": "seatless_timer", "reason": row["reason"], "mail": row["mail"]}
-    return Entry(subject, "failure", happened, "heartbeat", "Heartbeat could not reach the desk", pointer,
-                 detail="heartbeat")
+    title = {"daemon_unreachable": "Heartbeat could not reach the daemon",
+             "dispatch_unanswered": "Operator dispatch is unanswered"}.get(row["reason"],
+                                                                           "Heartbeat could not reach the desk")
+    return Entry(subject, "failure", happened, "heartbeat", title, pointer, detail="heartbeat")
 
 
 def record_heartbeat_run(conn, run, now, *, live, outage=None):
