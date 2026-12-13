@@ -35,6 +35,9 @@ async def seeded(tmp_path, monkeypatch):
     clock = [now - 6 * 3600]
     monkeypatch.setattr(time, 'time', lambda: clock[0])
     monkeypatch.setenv('PENTACLE_LANE_DIGEST_S', '5')
+    # These cases pin readback outcomes; the settle deadline is tested on its own.
+    import outbound_notices
+    monkeypatch.setattr(outbound_notices, 'PROOF_SETTLE_S', 10 * 24 * 3600.0)
     store = Store(str(tmp_path / 'fixture.db')); store.start()
     def bind_archive(conn):
         from retention import initialize_history_pair
@@ -455,6 +458,27 @@ def test_missing_archive_after_anchor_restore_is_not_absence(tmp_path, monkeypat
             tell = await store.get_tell_delivery(old['tell_id'])
             assert tell['reply']['proof_event_id'] == positive
             assert tell['reply']['submission_attempts'] == 1
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_unknown_readback_past_settle_deadline_settles_unproved_not_absent(tmp_path, monkeypatch):
+    async def run():
+        import outbound_notices
+        store, queue, old, _, _, _ = await seeded(tmp_path, monkeypatch)
+        monkeypatch.setattr(outbound_notices, 'PROOF_SETTLE_S', 1800.0)
+        try:
+            def change(conn):
+                with conn:
+                    conn.execute('DELETE FROM v2_tell_deliveries WHERE tell_id=?', (old['tell_id'],))
+            await store.submit(change)
+            assert await queue.deliver_now(old['notice_id']) is False
+            row = await stored(store, old['notice_id'])
+            assert row['delivered_at'] is None
+            assert row['terminal_reason'].startswith('unproved_after_deadline')
+            assert row['terminal_reason'] != 'delivery_absent_after_bound'
+            assert 'digest_absence_readback' not in json.loads(row['metadata'])
         finally:
             store.stop()
     asyncio.run(run())

@@ -712,15 +712,9 @@ class OutboundNoticeQueue:
         authoritative_negative: bool = False, digest_readback: bool = True,
     ) -> str:
         attempts = max(1, int(row.get("attempts") or 1))
-        if (proof_pending and self._past_settle_deadline(row)
-                and row.get("kind") not in {NOTICE_KIND_LANE_DIGEST, NOTICE_KIND_NOTIFICATION_ANSWER}):
-            # Lane digests and answers keep their own proof-bound terminals.
-            await self._terminal(
-                row, f"unproved_after_deadline: no submission proof within {int(PROOF_SETTLE_S)}s",
-                "inspect the recipient transcript for the notice marker; never resend automatically",
-                undeliverable=True,
-            )
-            return "terminal"
+        # Proof-bound outcomes (digest readback, the answer bound, a closed
+        # recipient) run first; still-unknown proof then settles as unproved.
+        settle_due = proof_pending and self._past_settle_deadline(row)
         from work_item_tracking import resolved_notice
 
         metadata = row.get("metadata") or {}
@@ -763,6 +757,8 @@ class OutboundNoticeQueue:
             if proof_pending and not (
                 authoritative_negative and await self._terminal_proof_negative(row)
             ):
+                if settle_due:
+                    return await self._settle_unproved(row)
                 attempts = self.config.max_attempts - 1
             else:
                 await self._terminal(
@@ -771,6 +767,9 @@ class OutboundNoticeQueue:
                     "inspect transport and replay deliberately", undeliverable=True,
                 )
                 return "terminal"
+        if settle_due and not (digest_readback and row.get("kind") == NOTICE_KIND_LANE_DIGEST):
+            # A digest settles only after its original-generation readback at the bound.
+            return await self._settle_unproved(row)
         await self.store.fail_outbound_notice(
             str(row["notice_id"]),
             owner=self.owner,
@@ -789,6 +788,14 @@ class OutboundNoticeQueue:
     def _past_proof_floor(row: dict[str, Any]) -> bool:
         created = _epoch_from_iso(row.get("created_at"))
         return created is not None and time.time() - created >= PROOF_TERMINAL_BOUND_S
+
+    async def _settle_unproved(self, row: dict[str, Any]) -> str:
+        await self._terminal(
+            row, f"unproved_after_deadline: no submission proof within {int(PROOF_SETTLE_S)}s",
+            "inspect the recipient transcript for the notice marker; never resend automatically",
+            undeliverable=True,
+        )
+        return "terminal"
 
     @staticmethod
     def _past_settle_deadline(row: dict[str, Any]) -> bool:

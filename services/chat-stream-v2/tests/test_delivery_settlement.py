@@ -548,3 +548,23 @@ def test_outcome_to_closed_sender_is_dropped_with_log_line(clock, caplog):
         assert len(await _outcomes(store)) == 1
         assert any("delivery outcome dropped" in r.getMessage() for r in caplog.records)
     _run(body)
+
+
+def test_notification_answer_keeps_its_bound_before_the_deadline(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await _enqueue(queue, "n-answer", kind="notification_answer", age_s=PAST)
+        await queue.deliver_now("n-answer")
+        assert (await _row(store, "n-answer"))["terminal_reason"] == "unconfirmed_after_bound"
+    _run(body)
+
+
+def test_closed_recipient_negative_keeps_retry_budget_terminal(clock):
+    async def body(store):
+        await store.mark_closed("hosta", "parent", closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
+                                expected_generation=None)
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await _enqueue(queue, "n-neg", age_s=PAST)
+        await queue.deliver_now("n-neg")
+        assert (await _row(store, "n-neg"))["terminal_reason"].startswith("retry_budget_exhausted:")
+    _run(body)
