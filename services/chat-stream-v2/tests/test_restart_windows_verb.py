@@ -317,3 +317,22 @@ def test_assembled_daemon_registers_restart_windows(tmp_path):
 
     reply = _with_store(tmp_path, _expired_rows, body)
     assert reply["type"] == "restart.windows.ok" and reply["live"] == 0
+
+
+@pytest.mark.parametrize("missing", ["holds", "v2_screen_leases"])
+def test_missing_window_table_is_unreadable_not_clear(tmp_path, missing):
+    # A live freeze with another window table absent must never read as clear:
+    # the verb refuses, so the CLI exits 1 and the release refuses.
+    def seed(conn, now):
+        conn.execute("INSERT INTO v2_spawn_admission_hold(host, held_until, reason, set_at) VALUES(?,?,?,?)",
+                     ("thoth", now + 600, "live freeze", now))
+        conn.execute(f"DROP TABLE {missing}")
+
+    async def body(store):
+        from sessions import VerbError
+        with pytest.raises(VerbError) as refused:
+            await _verb(store)
+        return refused.value
+
+    refused = _with_store(tmp_path, seed, body)
+    assert refused.code == "restart_windows_unreadable"

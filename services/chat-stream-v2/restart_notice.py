@@ -339,14 +339,8 @@ async def windows_snapshot(store: Any, now: float) -> dict:
     reader = RestartNotice(store=store, composite=None, deliver=None, probe=None, instance_id="restart-windows")
 
     async def rows(sql: str, args: tuple = ()) -> list[dict]:
-        def op(conn: sqlite3.Connection) -> list[dict]:
-            try:
-                return [dict(r) for r in conn.execute(sql, args)]
-            except sqlite3.OperationalError as exc:
-                if "no such table" in str(exc):
-                    return []
-                raise
-        return await store.read_feature(op)
+        # No missing-table fallback: an absent window table must not read as clear.
+        return await store.read_feature(lambda conn: [dict(r) for r in conn.execute(sql, args)])
 
     reader._rows = rows
     data = await reader._windows(now)
@@ -377,6 +371,9 @@ def wire_handlers(store: Any, error_alerts: Callable[[], Any] = lambda: None) ->
         except (FeatureReadTimeout, StoreReadBusy) as exc:
             raise VerbError("restart_windows_busy", "Restart window read timed out",
                             retryable=True, action_committed=False) from exc
+        except sqlite3.OperationalError as exc:
+            raise VerbError("restart_windows_unreadable", "A restart window table could not be read",
+                            action_committed=False) from exc
         return {"type": "restart.windows.ok", **result}
 
     async def restart_override_fact(msg: dict) -> dict:
