@@ -109,6 +109,20 @@ async function typedQuestions(ctx) {
     report.ok('the list fits at 440 wide', await session.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'));
     await shot('next-typed-list-440.png');
     report.ok('the Questions card takes the stage under 600 px', await session.eval("!!document.querySelector('.questions-face:not([hidden])') && document.querySelector('.pane').hidden"));
+
+    // Under 600 px one card shows: the picture opens Design in place of the card, and closing Design returns to the same
+    // question on the same screen.
+    await session.click('.nq-row[data-question-id="typed-review-again"]');
+    await wait("!!document.querySelector('.nq-shot')", 'the review card at phone width');
+    await session.click('[aria-label="Next screen"]');
+    const where = await session.eval("document.querySelector('.nq-nav-where').textContent");
+    await session.click('.nq-shot');
+    await wait("!document.querySelector('.design-card').hidden && document.querySelector('.lanes-card').hidden", 'Design replaces the card under 600 px');
+    await shot('next-typed-review-design-440.png');
+    await session.click('.design-card [aria-label="Close"]');
+    await wait("document.querySelector('.design-card').hidden && !document.querySelector('.lanes-card').hidden && !!document.querySelector('.nq-shot')", 'closing Design returns to the card');
+    report.ok('closing Design returns to the same review question on the same screen',
+      await session.eval(`document.querySelector('.nq-page').dataset.questionId === 'typed-review-again' && document.querySelector('.nq-nav-where').textContent === ${JSON.stringify(where)}`), { where });
   } finally { await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: capture.identifier }); }
 }
 
