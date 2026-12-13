@@ -901,6 +901,105 @@
     "not_applicable": null
   },
   {
+    "command": "assistant owed remind",
+    "argv": [
+      "assistant",
+      "owed",
+      "remind",
+      "--message-id",
+      "fixture",
+      "--text",
+      "fixture",
+      "--at",
+      "+1h"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed edit",
+    "argv": [
+      "assistant",
+      "owed",
+      "edit",
+      "--by-message",
+      "fixture",
+      "--text",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed done",
+    "argv": [
+      "assistant",
+      "owed",
+      "done",
+      "--by-message",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed cancel",
+    "argv": [
+      "assistant",
+      "owed",
+      "cancel",
+      "--by-message",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed snooze",
+    "argv": [
+      "assistant",
+      "owed",
+      "snooze",
+      "--by-message",
+      "fixture",
+      "--until",
+      "+1d"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed pause",
+    "argv": [
+      "assistant",
+      "owed",
+      "pause",
+      "--by-message",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant owed resume",
+    "argv": [
+      "assistant",
+      "owed",
+      "resume",
+      "--by-message",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_owed",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "account",
     "argv": [
       "account",

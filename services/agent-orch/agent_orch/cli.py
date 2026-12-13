@@ -2028,7 +2028,8 @@ def assistant_priorities(args):
 def assistant_owed(args):
     payload = {"type": "assistant.owed." + args.owed_action}
     if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
-    for key in ("owed_id", "label", "message_id", "publication_key", "due", "spec_id", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since"):
+    for key in ("owed_id", "label", "message_id", "publication_key", "due", "spec_id", "lane_id", "delivered_by", "withdrawn_by", "superseded_by", "void", "reason", "closed", "since",
+                "text", "at", "interval", "local_time", "tz", "extra", "by_message", "until", "followup_interval", "followup_extra"):
         value = getattr(args,key,None)
         if value is not None: payload[key] = value
     return _assistant_call(args,payload)
@@ -6510,12 +6511,28 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "list": p.add_argument("--revision", type=int); p.add_argument("--json", action="store_true")
     owed_parser = assistant_sub.add_parser("owed", help="read and manage follow-up items")
     owed_sub = owed_parser.add_subparsers(dest="owed_action", required=True)
-    for action in ("open", "close", "list", "show"):
+    for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume"):
         owed_flags_parser = owed_sub.add_parser(action)
         owed_flags_parser.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
         owed_flags_parser.add_argument("--timeout", type=float, default=30)
         owed_flags_parser.set_defaults(func=assistant_owed)
         if action in {"show", "close"}: owed_flags_parser.add_argument("owed_id")
+        if action in {"edit", "done", "cancel", "snooze", "pause", "resume"}:
+            # The reminder is named by the user's reply target; an id is only for naming one when no reply target exists.
+            owed_flags_parser.add_argument("owed_id", nargs="?")
+            owed_flags_parser.add_argument("--by-message", required=True, help="The user's message that asked for this change")
+        if action in {"remind", "edit"}:
+            owed_flags_parser.add_argument("--text", required=action == "remind")
+            owed_flags_parser.add_argument("--at", help="First (or next) notice time: offset-bearing ISO-8601 or +2h")
+            owed_flags_parser.add_argument("--every", dest="interval", help="Repeat interval such as 30m, 6h or 1d")
+            owed_flags_parser.add_argument("--local-time", help="Daily HH:MM in --tz")
+            owed_flags_parser.add_argument("--tz", help="IANA timezone, for example America/Chicago")
+            owed_flags_parser.add_argument("--extra", help="Extra notices after the first: 0, a count or unlimited")
+        if action == "remind": owed_flags_parser.add_argument("--message-id", required=True)
+        if action == "snooze": owed_flags_parser.add_argument("--until", required=True)
+        if action in {"open", "edit"}:
+            owed_flags_parser.add_argument("--followup-interval", help="Desk promise: interval between internal follow-ups")
+            owed_flags_parser.add_argument("--followup-extra", help="Desk promise: extra internal follow-ups, a count or unlimited")
         if action == "open":
             owed_flags_parser.add_argument("--label", required=True)
             source = owed_flags_parser.add_mutually_exclusive_group(required=True)
