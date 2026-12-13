@@ -319,8 +319,10 @@ input keeps its original IDs and is never resent.
   the receipt ID, attempts and identity. `agent-orch send-receipt` then shows
   `confirmation_status` `unproved_after_deadline` with `do_not_resubmit`.
   Earlier proof wins. Replaying the same request ID coalesces to the settled
-  receipt without delivering again. Proof that arrives after settlement is not
-  yet recorded for sends.
+  receipt without delivering again. Proof that arrives after settlement is
+  recorded once as a further `unproved_after_deadline` row with reason
+  `late_proof:late_user_proof`, so readback adds `late_proof` and the terminal
+  result stays as it was.
 
 Each adverse outbox terminal enqueues one `delivery_outcome` notice in the
 terminal transaction, with dedupe key `outcome:<notice id>`, and writes one
