@@ -65,7 +65,9 @@ def test_c11_authenticated_tell_is_deduplicated(chat):
     client = chat.client()
     client.subscribe()
     sender = chat.spawn(client, unique("sender"))
-    recipient = chat.spawn(client, recipient_name, parent_stream_id=sender.stream_id)
+    # A named parent must be one the caller may act for: the sender spawns its child.
+    recipient = chat.spawn(client, recipient_name, parent_stream_id=sender.stream_id,
+                           from_stream_id=sender.stream_id, stream_token=chat.token(sender))
     tell_id, text = unique("tell"), unique("peer-turn")
     fields = {"tell_id": tell_id, "text": text, "from_stream_id": sender.stream_id,
               "stream_token": chat.token(sender), "to_stream_id": recipient.stream_id}

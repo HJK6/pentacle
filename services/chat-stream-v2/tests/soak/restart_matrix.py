@@ -910,7 +910,10 @@ def seed_seats(cell: Cell, *names: str, parent: str | None = None,
         if spec_id:
             payload["spec_id"] = spec_id
         if parent and name != parent:
+            # A named parent must be one the caller may act for: the parent commissions with its own token.
             payload["parent_stream_id"] = f"{LOCAL_HOST}:{parent}"
+            payload["from_stream_id"] = payload["parent_stream_id"]
+            payload["stream_token"] = token_file(cell, parent).read_text(encoding="utf-8").strip()
         reply = rpc(cell.daemon.url, payload, timeout=60)
         if reply.get("type") != "spawn.ok":
             raise RuntimeError(f"seed spawn {name} failed: {reply}")
