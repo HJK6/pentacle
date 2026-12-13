@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from deploy import coordinated as c
+from test_plain_release import rig  # noqa: F401  (fixture)
 
 
 def test_actual_identity_and_account_verifier_accept_only_matching_source_pairs(tmp_path, monkeypatch):
@@ -160,3 +161,54 @@ def test_busy_outside_artifact_command_is_not_retried(monkeypatch):
     proof = ['python', '-c', 'closure']
     with pytest.raises(subprocess.CalledProcessError): runtime.remote_json(helper, proof)
     assert calls == [1]
+
+
+def test_helper_release_runs_same_preflight(rig, tmp_path, monkeypatch, capsys):
+    import json
+    from deploy import helper_release as helper
+    from test_plain_release import change, clean_prior
+    env, rt, state, shas = rig
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    change(state, windows="live")
+    args = SimpleNamespace(work=tmp_path / "work", target=shas["helper_change"], dry_run=False, override_windows=None)
+    assert helper.release(args) == 2
+    assert "no helper was staged" in capsys.readouterr().out
+    assert not args.work.exists()
+    clean_prior(rt, state, shas["prior"])
+    assert [call[0] for call in json.loads(state.read_text())["orch"]] == ["restart-windows"]
+    # The override reaches the preflight dry run and the real run alike.
+    seen = []
+    monkeypatch.setattr(helper.subprocess, "Popen", lambda argv, env: seen.append(argv) or SimpleNamespace(wait=lambda: 2))
+    args.override_windows = "urgent fix"
+    assert helper.release(args) == 2
+    assert seen == [[str(helper.PLAIN), shas["helper_change"], "--dry-run", "--override-windows", "urgent fix"]]
+
+
+@pytest.mark.parametrize("code,phase", [(7, "released"), (0, "released"), (6, "released"), (4, None), (130, None)])
+def test_helper_release_propagates_incomplete_override_evidence_as_released_7(tmp_path, monkeypatch, capsys, code, phase):
+    import json
+    from deploy import helper_release as helper
+    work = tmp_path / "work"
+    codes = iter([0, code])
+    monkeypatch.setattr(helper, "plain", lambda args, **kwargs: next(codes))
+
+    def prepare(args, work):
+        (work / "state.json").write_text(json.dumps({"hosts": [], "identity": "fixture", "policy": {}}))
+        return helper.read(work / "state.json"), None
+
+    monkeypatch.setattr(helper, "prepare", prepare)
+    monkeypatch.setattr(helper, "preimage", lambda work, state: None)
+    monkeypatch.setattr(helper, "rewrite", lambda work, state, policy: None)
+    result = helper.release(SimpleNamespace(work=work, target="a" * 40, dry_run=False, override_windows="urgent"))
+    state = json.loads((work / "state.json").read_text())
+    out = capsys.readouterr().out
+    assert state["plain_release_exit"] == code and state.get("phase") == phase
+    if code == 7:
+        assert result == 7 and "override-windows record or fact is incomplete" in out and "RELEASED" in out
+    elif code == 4:
+        assert result == 4 and "RELEASED" not in out
+    elif code == 130:
+        assert result == 5 and "RELEASED" not in out
+    else:
+        assert result == code

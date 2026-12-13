@@ -1685,14 +1685,8 @@ class Comms:
             def effective_pending(conn):
                 if callable(overdue_check):
                     return overdue_check(conn, stream_id=target, generation=msg["_assistant_authority_request_generation"])
-                from store_host_transfer import effective_ruling
-                row = effective_ruling(conn, conn.execute(
-                    "SELECT * FROM v2_assistant_lane_rulings WHERE ruling_request_id=?",
-                    (ruling_id,),
-                ).fetchone())
-                return bool(row and row['state']=='pending'
-                    and (row['authority_stream_id'],row['authority_generation'])
-                        == (target,current['session_generation']))
+                from store_host_transfer import ruling_authority_pending_conn
+                return ruling_authority_pending_conn(conn, ruling_id, target, current['session_generation'])
             valid = await self.store.submit(effective_pending)
             if not valid:
                 if callable(overdue_check):

@@ -23,7 +23,52 @@ From the tooling worktree:
 ```sh
 services/chat-stream-v2/deploy/plain_release.sh "$TARGET" --dry-run
 services/chat-stream-v2/deploy/plain_release.sh "$TARGET"
+services/chat-stream-v2/deploy/plain_release.sh "$TARGET" --override-windows "<reason>"
 ```
+
+### Restart windows
+
+Before any checkout, start or stop, both release paths read the live claims
+with `agent-orch restart-windows --json` (the daemon's `restart.windows` read):
+live spawn freezes, holds (gate leases included) and unexpired screen leases.
+The check runs the tooling checkout's own CLI (`python -m agent_orch.cli` from
+`services/agent-orch`), so an installed `agent-orch` that predates
+`restart-windows` does not matter; an `agent-orch` that rejects the subcommand
+counts as `unsupported`. Set `PENTACLE_RELEASE_AGENT_ORCH` to use another executable.
+
+- A live window refuses the release, dry-run included, and lists each window.
+- `unsupported`: the serving daemon predates the verb. The release warns and
+  proceeds, so the first release that ships the verb is compatible.
+- `busy`: the store read timed out. The release retries three times, two
+  seconds apart, then warns and proceeds.
+- `unreachable`: no daemon answered. The release warns and proceeds.
+- Any other reply (for example an authentication failure) refuses.
+
+`--override-windows "<reason>"` proceeds over live windows. The reason must be
+at most 2000 characters, the daemon's limit for the fact; a longer one refuses
+before any change. It requires
+`PENTACLE_RELEASE_RECORD_DIR` to name an existing writable directory. After the
+restart, the real run first writes the release record, whose `restart_windows`
+entry holds the reason, the window list and the deployer (`AGENT_ORCH_STREAM_ID`,
+else `user@host`). It then asks the serving daemon, with the daemon user's
+local-admin file proof over loopback
+(`agent-orch restart-windows --record-override`), to raise one
+`restart_overrode_windows` error fact under the daemon's own principal, and
+records that result as `override_fact`. If the record or the fact fails, the
+restart is never repeated: an otherwise clean release exits 7, and any other
+outcome (refusal, rollback, failure, interrupt, probe failure) keeps its own
+code with the missing evidence reported beside it. A restored prior may lack
+the verb, so a rollback usually reports the fact as missing. A dry run with the
+override records nothing. A real run that refuses or is interrupted before the
+restart owes no fact and records `override_fact` as `not_restarted`. Only live
+windows that were actually overridden are recorded.
+
+The read is a point-in-time snapshot. A claim taken after it and before the
+restart is an accepted race; every release record carries the read's `read_at`
+and outcome so a late collision is diagnosable. Releases never set a spawn
+freeze; only `agent-orch spawn-freeze` does. The helper route forwards
+`--override-windows` to `helper_release.py release`, whose plain dry run is the
+preflight before anything is staged.
 
 Preflight checks the current welcome and PID, refreshes origin refs, and
 requires a clean checkout, a reachable fast-forward commit, and unchanged
@@ -89,6 +134,7 @@ Never export `PENTACLE_RELEASE_PUTBACK_WORK` in a shell.
 | 4 | Forward release failed; the prior is restored and serving. |
 | 5 | Needs an operator. Preserve state; inspect checkout, PID, welcome and policy. |
 | 6 | Released and serving, but the delivery probe failed. |
+| 7 | Released and serving, but the `--override-windows` record or fact is incomplete. |
 
 Use `helper_release.py` in the same deploy directory when account helper code
 or its proof identity must move with the daemon. Run it with runtime Python:

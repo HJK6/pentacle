@@ -714,7 +714,9 @@ class GateQueue:
         marked = json.loads(row["notices"])
         if kind in marked or not front_desk:
             return
-        recipient = front_desk(conn)
+        # The desk binding: its generation fences the notice, and a desk rebind retargets it.
+        binding = front_desk(conn) or {}
+        recipient = binding.get("stream_id")
         if not recipient:
             return
         key = f"gate:{row['id']}:{kind}"
@@ -723,7 +725,8 @@ class GateQueue:
         notice_body = (f"Gate {row['id']} from {row['owner_stream']} for {row['spec']} at "
                        f"{row['commit_sha']} {detail}")
         notices.append({"kind": "gate_queue", "dedupe_key": key, "recipient_stream_id": recipient,
-                        "body": notice_body, "tell_id": key})
+                        "body": notice_body, "tell_id": key,
+                        "metadata": {"authority_generation": binding.get("generation")}})
 
     def _record_checks(self, conn, row, failures, now, front_desk, notices):
         before = json.loads(row["failures"])

@@ -12,6 +12,7 @@ dead, flushed by the existing restore/rebind paths). The first line starts with
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -317,6 +318,88 @@ Probe = Callable[[str, str], Awaitable[str]]
 Deliver = Callable[..., Awaitable[str]]
 
 
+# name, table, columns, live predicate (one `now` parameter), order. SQLite parses
+# ISO timestamps (including offsets); lexical ordering would misclassify
+# equivalent instants. Legacy no-expiry holds remain.
+WINDOW_KINDS = (
+    ("admission", "v2_spawn_admission_hold", ("host", "held_until", "reason", "provider"), "held_until > ?",
+     "held_until"),
+    ("holds", "holds", ("resource", "owner_stream", "reason", "expires_at"),
+     "released_at IS NULL AND (expires_at IS NULL OR expires_at='' "
+     "OR julianday(expires_at)>julianday(?,'unixepoch'))", "expires_at"),
+    ("screen", "v2_screen_leases", ("host", "holder_stream_id", "expires_at"),
+     "released_at IS NULL AND expires_at > ?", "expires_at"),
+)
+
+
+async def windows_snapshot(store: Any, now: float) -> dict:
+    """Live spawn freezes, holds (gate leases included) and screen leases for `restart.windows`.
+
+    A point-in-time read: a claim taken after it is an accepted race, made
+    diagnosable by the release record carrying `read_at`."""
+    reader = RestartNotice(store=store, composite=None, deliver=None, probe=None, instance_id="restart-windows")
+
+    async def rows(sql: str, args: tuple = ()) -> list[dict]:
+        # No missing-table fallback: an absent window table must not read as clear.
+        return await store.read_feature(lambda conn: [dict(r) for r in conn.execute(sql, args)])
+
+    reader._rows = rows
+    data = await reader._windows(now)
+    return {**data, "live": sum(data["counts"].values()), "read_at": now}
+
+
+OVERRIDE_TEXT_MAX = 2000
+
+
+def override_fact(target: str, preflight: str):
+    """The typed fact for one release that restarted over live windows."""
+    from error_adapters import ErrorFact
+    if not (re.fullmatch(r"[0-9a-f]{40}", target or "")
+            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", preflight or "")):
+        return None
+    episode = "restart_overrode_windows:" + hashlib.sha256(f"{target}\0{preflight}".encode()).hexdigest()[:40]
+    return ErrorFact("system_deploy", "restart_overrode_windows", episode)
+
+
+def wire_handlers(store: Any, error_alerts: Callable[[], Any] = lambda: None) -> dict:
+    """`restart.windows` (read) and `restart.override_fact` (release record); main wires them,
+    so the chat core never imports this module."""
+    async def restart_windows(_msg: dict) -> dict:
+        from store import FeatureReadTimeout, StoreReadBusy
+        from sessions import VerbError
+        try:
+            result = await windows_snapshot(store, time.time())
+        except (FeatureReadTimeout, StoreReadBusy) as exc:
+            raise VerbError("restart_windows_busy", "Restart window read timed out",
+                            retryable=True, action_committed=False) from exc
+        except sqlite3.OperationalError as exc:
+            raise VerbError("restart_windows_unreadable", "A restart window table could not be read",
+                            action_committed=False) from exc
+        return {"type": "restart.windows.ok", **result}
+
+    async def restart_override_fact(msg: dict) -> dict:
+        # Only the daemon user on this host proves the local-admin file over
+        # loopback; a release runs as that user. The daemon raises the fact
+        # under its own principal; caller text is never provenance.
+        from sessions import VerbError
+        auth = msg.get("_auth_context") or {}
+        if not (auth.get("peer_loopback") and auth.get("local_admin_verified")):
+            raise VerbError("restart_override_unauthorized", "Use the local-admin proof from the daemon host")
+        fact = override_fact(msg.get("target"), msg.get("preflight"))
+        reason = msg.get("reason")
+        if fact is None or not isinstance(reason, str) or not reason.strip() or len(reason) > OVERRIDE_TEXT_MAX:
+            raise VerbError("restart_override_invalid", "target, preflight and reason are required")
+        sink = error_alerts()
+        nid = await sink.emit(fact) if sink is not None else None
+        if nid is None:
+            raise VerbError("restart_override_sink_unavailable", "The error-alert sink did not record the fact")
+        log.warning("restart override target=%s preflight=%s notification=%s",
+                    msg["target"][:12], msg["preflight"], nid)
+        return {"type": "restart.override_fact.ok", "notification_id": nid, "episode_id": fact.episode_id}
+
+    return {"restart.windows": restart_windows, "restart.override_fact": restart_override_fact}
+
+
 class RestartNotice:
     """Single-shot per process: capture at the hook, run once in the background."""
 
@@ -433,28 +516,23 @@ class RestartNotice:
         return sorted(found.values(), key=lambda q: _epoch(q.get("created_at")) or 0.0)
 
     async def _windows(self, now: float, limit: int | None = None) -> dict:
-        """Shared read-only window inventory, with counts independent of row caps."""
+        """Shared read-only window inventory, with counts independent of row caps.
+
+        One statement reads every kind, so rows and counts come from one
+        snapshot; counts are taken from the uncapped rows before the cap. Every
+        table is required: a missing one raises, so no live window reads as none."""
+        parts, args = [], []
+        for rank, (_name, table, columns, where, order) in enumerate(WINDOW_KINDS):
+            padded = [*columns, *["NULL"] * (4 - len(columns))]
+            parts.append(f"SELECT {rank} AS k, " + ", ".join(f"{c} AS c{i}" for i, c in enumerate(padded)) +
+                         f", {order} AS o FROM {table} WHERE {where}")
+            args.append(now)
+        rows = await self._rows(" UNION ALL ".join(parts) + " ORDER BY k, o", tuple(args))
         result: dict[str, Any] = {"counts": {}}
-        # SQLite parses ISO timestamps (including offsets); lexical ordering
-        # would misclassify equivalent instants. Legacy no-expiry holds remain.
-        queries = (
-            ("admission", "SELECT host, held_until, reason, provider FROM v2_spawn_admission_hold "
-             "WHERE held_until > ?", (now,), "held_until"),
-            ("holds", "SELECT resource, owner_stream, reason, expires_at FROM holds "
-             "WHERE released_at IS NULL AND (expires_at IS NULL OR expires_at='' "
-             "OR julianday(expires_at)>julianday(?,'unixepoch'))", (now,), "expires_at"),
-            ("screen", "SELECT host, holder_stream_id, expires_at FROM v2_screen_leases "
-             "WHERE released_at IS NULL" + (" AND expires_at > ?" if limit is not None else ""),
-             (now,) if limit is not None else (), "expires_at"),
-        )
-        for name, query, args, order in queries:
-            counts = await self._rows("SELECT COUNT(*) AS n FROM (" + query + ")", args)
-            result["counts"][name] = counts[0]["n"] if counts else 0
-            query += " ORDER BY " + order
-            if limit is not None:
-                query += " LIMIT ?"
-                args = (*args, max(0, int(limit)))
-            result[name] = await self._rows(query, args)
+        for rank, (name, _table, columns, _where, _order) in enumerate(WINDOW_KINDS):
+            found = [{c: row[f"c{i}"] for i, c in enumerate(columns)} for row in rows if row["k"] == rank]
+            result["counts"][name] = len(found)
+            result[name] = found if limit is None else found[:max(0, int(limit))]
         return result
 
     async def _rulings(self, limit: int | None = None) -> dict:

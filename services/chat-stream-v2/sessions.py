@@ -1263,8 +1263,10 @@ class Sessions:
         for child in await self.store.children_of(old_parent_stream_id):
             if child.get("stream_id") == new_parent_stream_id:
                 continue
+            # Handoff: the custody step alone readdresses the children's fired notices.
             row = await self.store.update_session(
-                child["host"], child["session_name"], parent_stream_id=new_parent_stream_id, transfer_child_watch_custody=True
+                child["host"], child["session_name"], parent_stream_id=new_parent_stream_id, transfer_child_watch_custody=True,
+                defer_child_watch_notices=True,
             )
             if row is None:
                 continue
