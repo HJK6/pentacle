@@ -7,6 +7,16 @@ import pytest
 from provider_account_host import NativeHost
 from provider_accounts import AccountError
 
+
+@pytest.fixture(autouse=True)
+def _removable_tmp_path(tmp_path):
+    """Installed release trees are read-only by design; give the owner write
+    access back so pytest and the gate can remove the base temp directory."""
+    yield
+    for path in (tmp_path, *tmp_path.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            path.chmod(path.stat().st_mode | 0o700)
+
 @pytest.mark.parametrize("provider,platform",[("codex","macos"),("claude","macos"),("claude","wsl")])
 def test_host_final_home_activation_idempotence_and_wrong_login_isolation(tmp_path,provider,platform):
     private=tmp_path/"private"; private.mkdir(mode=0o700)

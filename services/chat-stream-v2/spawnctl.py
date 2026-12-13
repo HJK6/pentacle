@@ -386,6 +386,9 @@ class SpawnCtlHooks:
     on_token_staged: Callable[..., None] = _ignore  # (stream_id=, operation=)
     on_native_delivery_failed: Callable[..., Awaitable[None]] = _ignore_async
     on_authority_carried: Callable[..., Awaitable[None]] = _ignore_async  # (moved, successor, scheduled)
+    #: (conn, message, now, *, host, session_name) -> the admitted canary or None, run inside the
+    #: admitting store txn. Unwired, no upgrade canary is admitted under a hold.
+    upgrade_canary_admits: Callable[..., Any] | None = None
 
 
 class SpawnCtl:
@@ -2453,9 +2456,9 @@ class SpawnCtl:
         if hold is not None and hold.get("provider") is not None and hold["provider"] != provider_hint:
             # A provider-scoped hold is decided in the claim txn on the resolved provider.
             hold = None
-        if hold is not None and msg.get("_provider_cli_upgrade_canary"):
-            import provider_cli_upgrade
-            if await self.store.submit(lambda conn: provider_cli_upgrade.canary_admits(
+        canary_admits = self.hooks.upgrade_canary_admits
+        if hold is not None and msg.get("_provider_cli_upgrade_canary") and canary_admits is not None:
+            if await self.store.submit(lambda conn: canary_admits(
                     conn, msg, time.time(), host=host, session_name=str(msg.get("session_name") or ""))) is not None:
                 upgrade_canary = msg
                 hold = None
@@ -2642,6 +2645,7 @@ class SpawnCtl:
                     refuse_if_held=True,
                     **({"qualification_message": qualification} if qualification is not None else {}),
                     admission_provider=admission_provider, upgrade_canary=upgrade_canary,
+                    upgrade_canary_admits=canary_admits,
                     **commissioner_options,
                 )
                 status = claim["status"]
@@ -2665,6 +2669,7 @@ class SpawnCtl:
                 host, name, ttl_s=RESERVATION_TTL_S, request_id=request_id,
                 nonce=nonce, owner_instance_id=self.instance_id, refuse_if_held=True,
                 admission_provider=admission_provider, upgrade_canary=upgrade_canary,
+                upgrade_canary_admits=canary_admits,
                 **commissioner_options,
             ):
                 # Keyless NEW admission: the reservation is refused in-txn if held; a

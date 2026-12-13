@@ -502,6 +502,14 @@ def hold_applies(row: Any, provider: str | None) -> bool:
     return scope is None or not provider or scope == provider
 
 
+def _canary_admitted(conn: sqlite3.Connection, admits: Callable[..., Any] | None,
+                     canary: dict[str, Any] | None, now: float, host: str, session_name: str) -> Any:
+    """The wired upgrade hook's verdict on a held canary; with no hook or no canary, None (refused)."""
+    if admits is None or canary is None:
+        return None
+    return admits(conn, canary, now, host=host, session_name=session_name)
+
+
 def _admission_held(conn: sqlite3.Connection, host: str, now: float,
                     provider: str | None = None) -> bool:
     """Is a spawn admission freeze active for `host` and `provider` right now?
@@ -5914,6 +5922,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         commissioner_check: SpawnCommissionerCheck | None = None,
         admission_provider: str | None = None,
         upgrade_canary: dict[str, Any] | None = None,
+        upgrade_canary_admits: Callable[..., Any] | None = None,
     ) -> bool:
         """Atomically claim `host:session_name`. False if a live session holds
         it, an unexpired reservation exists, OR (with `refuse_if_held`, the
@@ -5937,9 +5946,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
             # The keyless path is always a NEW admission (no replay), so a live
             # hold refuses it in this same serialized txn.
             if refuse_if_held and _admission_held(conn, host, now, admission_provider):
-                import provider_cli_upgrade
-                if provider_cli_upgrade.canary_admits(conn, upgrade_canary, now, host=host,
-                                                      session_name=session_name) is None:
+                if _canary_admitted(conn, upgrade_canary_admits, upgrade_canary, now, host, session_name) is None:
                     conn.commit()
                     return False
             # INV-6 (intent-aware expiry): sweep only reservations that are BOTH
@@ -7176,6 +7183,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         commissioner_check: SpawnCommissionerCheck | None = None,
         admission_provider: str | None = None,
         upgrade_canary: dict[str, Any] | None = None,
+        upgrade_canary_admits: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Atomically resolve a keyed spawn in ONE single-writer op — closing the
         lookup-then-reserve race that let concurrent / re-fired same-key spawns
@@ -7240,9 +7248,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     return {"status": "frozen"}
             canary = None
             if refuse_if_held and qualification is None and _admission_held(conn, host, now, admission_provider):
-                import provider_cli_upgrade
-                canary = provider_cli_upgrade.canary_admits(conn, upgrade_canary, now, host=host,
-                                                            session_name=session_name)
+                canary = _canary_admitted(conn, upgrade_canary_admits, upgrade_canary, now, host, session_name)
             if _initial_admission_paused(conn) or (refuse_if_held and _admission_held(conn, host, now, admission_provider)
                                                    and qualification is None and canary is None):
                 conn.commit()

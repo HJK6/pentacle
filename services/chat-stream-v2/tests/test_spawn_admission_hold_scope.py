@@ -122,6 +122,8 @@ def test_sealed_canary_is_the_only_request_admitted_under_its_own_hold(daemon, t
             elif case == "closed-operation":
                 await write(daemon.store, lambda c: (c.execute(
                     "UPDATE kv SET v=json_set(v,'$.state','rolled_back') WHERE k='provider_cli.upgrade:codex'"), c.commit()))
+            from main import attach_spawnctl_reactions
+            attach_spawnctl_reactions(daemon.spawnctl)  # the wired hook decides the canary; core never imports it
             if case == "sealed":
                 reply = await daemon.spawnctl.spawn(message, HOST)
                 assert reply["type"] == "spawn.ok", reply
@@ -134,3 +136,29 @@ def test_sealed_canary_is_the_only_request_admitted_under_its_own_hold(daemon, t
                     "spawn_frozen", "account_control_unauthorized", "provider_cli_pin_unavailable"}, exc.value
             assert native.created == (1 if case == "sealed" else 0)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("hook", ["absent", "refuses", "admits"])
+@pytest.mark.parametrize("keyed", [False, True], ids=["reserve", "atomic-claim"])
+def test_store_admission_decides_a_canary_only_through_the_wired_hook(daemon, keyed, hook):  # noqa: F811
+    """Both store transactions ask the hook spawn control passes in; with no hook a held
+    canary is refused, so the decision never depends on chat core importing the feature."""
+    calls = []
+
+    def admits(conn, message, now, *, host, session_name):
+        calls.append((message["_provider_cli_upgrade_canary"], host, session_name))
+        return message if hook == "admits" else None
+
+    async def run():
+        await write(daemon.store, lambda c: scoped_hold(c, "codex"))
+        options = {"admission_provider": "codex", "upgrade_canary": {"_provider_cli_upgrade_canary": "op-1"},
+                   **({} if hook == "absent" else {"upgrade_canary_admits": admits})}
+        if keyed:
+            claim = await daemon.store.atomic_claim_or_replay(
+                HOST, "hook-canary", idempotency_key="h" * 32, request_payload_hash="p", ttl_s=60,
+                refuse_if_held=True, **options)
+            return claim["status"] == "claimed"
+        return await daemon.store.reserve_stream_id(HOST, "hook-canary", ttl_s=60, refuse_if_held=True, **options)
+
+    assert asyncio.run(run()) is (hook == "admits")
+    assert calls == ([] if hook == "absent" else [("op-1", HOST, "hook-canary")])
