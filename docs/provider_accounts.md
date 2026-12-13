@@ -224,7 +224,10 @@ health or defaults. A new explicitly chosen operation ID can proceed through
 the existing host locks. Store connections alone do not interrupt requests.
 
 Launch admission, first-input artifact checks and recovery-status host probes
-share the collector's per-host mutex. Coordinator-only status reads remain
+share the collector's per-host mutex. The mutex is first-come, first-served and
+the collector queues one routine observation per host at a time, so a launch or
+first input waits for at most the observation already running on that host.
+Hosts are still collected in parallel. Coordinator-only status reads remain
 available while host work is running. A failed host command preserves its
 bounded scalar error code, such as `account_busy` or
 `provider_executable_missing`; provider output and arbitrary context are not
@@ -446,7 +449,12 @@ performs native login in the final absolute generation home, validates subscript
 identity/storage, makes a minimal turn with the configured model/effort and
 activates atomically. Codex uses explicit `CODEX_HOME` with file credentials;
 Claude uses explicit `CLAUDE_CONFIG_DIR`, directory-specific native Keychain on
-macOS and file storage on WSL. OS `HOME` remains unchanged. New homes are 0700;
+macOS and file storage on WSL. OS `HOME` remains unchanged. On WSL, helper
+children and account-bound seats get a live `WSL_INTEROP` resolved at launch:
+the current value if its socket accepts a connection, otherwise the first live
+`/run/WSL/*_interop` socket. Without one, every Windows call (Claude Code's
+startup registry probe included) stalls on the boot session's dead socket.
+New homes are 0700;
 registry and credential files are 0600. Auth-environment overrides are scrubbed;
 paid API/Console authentication is rejected.
 
