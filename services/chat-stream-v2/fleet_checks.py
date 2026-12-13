@@ -7,25 +7,27 @@ raises a notice. Nothing here calls a model, spawns a seat or changes a lane, it
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, time as dtime, timedelta
 import hashlib
 import json
 import logging
+import os
+from pathlib import Path
+import re
 import sqlite3
 import time
 from types import SimpleNamespace
 from uuid import uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from outbound_notices import build_notice_body
+from outbound_notices import NoticeDecision, build_notice_body
 import thread_delivery_resolver as resolver
 import thread_tags as tags
 from store_routing import _insert_outbound_notice_conn
 from store_work_lanes import _session_conn
 from store_work_index import _decode_observations, _state_conn, effective_membership_ids_conn
 from thread_ledger import _actor_role
-from work_attendance import WORKING_STATUSES, attendance_conn, attendance_ids, attendance_rows_conn, item_seat
+from work_attendance import WORKING_STATUSES, attendance_ids, attendance_rows_conn, item_lead_live, item_seat
 from work_unattended import _epoch
 
 
@@ -35,16 +37,59 @@ BACKOFF_BASE_S = 30
 BACKOFF_MAX_S = 600
 FAULT_AFTER = 3
 LIST_LIMIT = 50
+LANE_LIMIT = 500
+KEYED_LIMIT = 200
+EVIDENCE_KEEP = 500
 GAP_NOTICE, FAULT_NOTICE = tags.CHECK_NOTICE_KINDS
-# Daily checks fire at a local wall-clock time, so a daylight-saving change never moves them.
-ANCHORS = {"guidance": ("America/Chicago", 8, 55)}
+GUARD_RELEASED = "fleet_gap_released"
 TRANSFER_DONE = ("committed", "complete", "cancelled", "failed", "expired")
+LEAD_ROLES = {"lead", "nexus"}
 ERRORS = (TimeoutError, sqlite3.Error, OSError, ValueError)
+CONFIG_ENV = "PENTACLE_FLEET_CHECKS_CONFIG"
+CLOCK_TIME = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 
 
-def next_due(key, interval_s, after):
-    """The next evaluation after `after`; a daily default follows the key's local anchor."""
-    anchor = ANCHORS.get(key)
+class Anchors:
+    """Local wall-clock times for daily checks, read from the owner-only deployment file named by the environment.
+
+    The file holds {"anchors": {"<key>": {"time": "HH:MM", "timezone": "Area/City"}}}. With no file there is no
+    anchor and a daily check simply repeats on its interval from the moment it is enabled. Anchors follow the
+    local clock through daylight-saving changes. A file that cannot be read is reported, never guessed.
+    """
+
+    def __init__(self, path=None):
+        self.path, self.cached, self.error = path, None, None
+
+    def load(self):
+        path = self.path or os.environ.get(CONFIG_ENV)
+        if not path:
+            self.cached, self.error = ({}, None), None
+            return {}
+        try:
+            stamp = os.stat(path).st_mtime_ns
+        except OSError:
+            self.error = "fleet_checks_config_unreadable"
+            return {}
+        if self.cached and self.cached[0] == (path, stamp):
+            return self.cached[1]
+        try:
+            raw = json.loads(Path(path).read_text())
+            found = {}
+            for key, spec in (raw.get("anchors") or {}).items():
+                match = CLOCK_TIME.fullmatch(spec["time"]) if isinstance(spec, dict) else None
+                if key not in tags.CHECK_KEYS or not match:
+                    raise ValueError("anchor")
+                found[key] = (str(ZoneInfo(spec["timezone"])), int(match[1]), int(match[2]))
+            self.cached, self.error = ((path, stamp), found), None
+            return found
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ZoneInfoNotFoundError):
+            self.error = "fleet_checks_config_invalid"
+            return {}
+
+
+def next_due(key, interval_s, after, anchors=None):
+    """The next evaluation after `after`; a daily default follows its configured local anchor, if any."""
+    anchor = (anchors or {}).get(key)
     if anchor is None or interval_s != tags.CHECK_KEYS[key]:
         return after + interval_s
     zone = ZoneInfo(anchor[0])
@@ -69,63 +114,82 @@ def _live(row):
             and row.get("pane_status") != "pane_dead" and row.get("offline_since_ts") is None)
 
 
-def classify(conn, now, desk, *, only=None):
-    """Verdict per open working lane: gap, covered, healthy, excluded, idle or unknown. Reads only."""
-    lanes = [dict(row) for row in conn.execute(
-        "SELECT lane_id,title,bound_stream_id,bound_generation FROM v2_assistant_composite_lanes "
-        "WHERE work_state='active' ORDER BY lane_id")]
-    if only is not None:
-        lanes = [lane for lane in lanes if lane["lane_id"] in only]
+def seat_facts(rows, desk, now):
+    """From seat rows: live lead or Nexus owners and uncertain ones per item, and items with a valid future ETA."""
+    owners, uncertain, seats, waits = {}, {}, {}, set()
+    for row in rows:
+        stream = row["stream_id"]
+        if not item_seat(row, stream, desk):
+            continue
+        lead = row.get("role") in LEAD_ROLES and row.get("pane_status") != "pane_dead"
+        live = item_lead_live(row)
+        try:
+            card = json.loads(row.get("status_card") or "{}")
+        except ValueError:
+            card = {}
+        eta = _epoch(card.get("eta_at")) if isinstance(card, dict) else None
+        for spec in attendance_ids(row):
+            seats.setdefault(spec, []).append(stream)
+            if lead:
+                (owners if live else uncertain).setdefault(spec, []).append(stream)
+            if eta is not None and eta > now and _live(row):
+                waits.add(spec)
+    return owners, uncertain, seats, waits
+
+
+def classify(conn, now, desk, *, only=None, members=None):
+    """Verdict per open working lane: gap, covered, healthy, excluded, idle or unknown. Reads only.
+
+    With no `only` this is the full, bounded scan and it belongs on a reader: it raises ValueError when the work
+    index is unavailable, so the caller's backoff and fault path takes over. With `only` and `members` (lane to
+    items) it is a keyed recheck of those lanes and their items, small enough for the writer.
+    """
+    keyed = only is not None
+    query = "SELECT lane_id,title,bound_stream_id,bound_generation FROM v2_assistant_composite_lanes WHERE work_state='active'"
+    if keyed:
+        wanted = sorted(only)[:KEYED_LIMIT]
+        lanes = [dict(row) for row in conn.execute(
+            query + f" AND lane_id IN ({','.join('?' * len(wanted))}) ORDER BY lane_id", wanted)] if wanted else []
+    else:
+        lanes = [dict(row) for row in conn.execute(query + " ORDER BY lane_id LIMIT ?", (LANE_LIMIT,))]
     verdicts = {}
     if not lanes:
         return verdicts
     state = _state_conn(conn)
-    membership = effective_membership_ids_conn(conn)["membership"]
+    if not state["available"] and not keyed:
+        raise ValueError("work_index_unavailable")
+    membership = members if keyed else effective_membership_ids_conn(conn)["membership"]
     owned = {}
     for lane in lanes:
         for spec in membership.get(lane["lane_id"], ()):
             owned.setdefault(spec, set()).add(lane["lane_id"])
-    if only is not None:
-        for row in conn.execute("SELECT lane_id FROM v2_assistant_composite_lanes WHERE work_state='active'"):
-            for spec in membership.get(row[0], ()):
-                owned.setdefault(spec, set()).add(row[0])
-    specs = sorted({spec for lane in lanes for spec in membership.get(lane["lane_id"], ())})
+    specs = sorted(owned)
     observations = _decode_observations(conn, specs, state) if state["available"] else {}
-    attendance = attendance_conn(conn)
-    deferred = {spec for spec, until in conn.execute("SELECT spec_id,until_at FROM v2_work_item_deferrals")
-                if (_epoch(until) or 0) > now}
-    waits, seats = set(), {}
-    for row in attendance_rows_conn(conn):
-        if not item_seat(row, row["stream_id"], desk):
-            continue
-        for spec in attendance_ids(row):
-            seats.setdefault(spec, []).append(row["stream_id"])
-            try:
-                card = json.loads(row.get("status_card") or "{}")
-            except ValueError:
-                card = {}
-            eta = _epoch(card.get("eta_at")) if isinstance(card, dict) else None
-            if eta is not None and eta > now and _live(row):
-                waits.add(spec)
+    owners, uncertain, seats, waits = seat_facts(
+        attendance_rows_conn(conn, specs[:KEYED_LIMIT]) if keyed else attendance_rows_conn(conn), desk, now)
+    marks = ",".join("?" * len(specs[:KEYED_LIMIT]))
+    deferred = {spec for spec, until in conn.execute(
+        "SELECT spec_id,until_at FROM v2_work_item_deferrals" + (f" WHERE spec_id IN ({marks})" if keyed else " LIMIT 5000"),
+        specs[:KEYED_LIMIT] if keyed else ()) if (_epoch(until) or 0) > now}
     try:
         moving = {row[0] for row in conn.execute(
             f"""SELECT s.source FROM v2_host_transfer_seats s JOIN v2_host_transfers t USING(command_id)
-                WHERE t.state NOT IN ({",".join("?" * len(TRANSFER_DONE))}) AND t.expires_at>?""",
+                WHERE t.state NOT IN ({",".join("?" * len(TRANSFER_DONE))}) AND t.expires_at>? LIMIT 5000""",
             (*TRANSFER_DONE, now))}
     except sqlite3.OperationalError:
         moving = set()
     for lane in lanes:
         lane_id, bound = lane["lane_id"], lane["bound_stream_id"]
         base = {"title": lane["title"], "bound": [bound, lane["bound_generation"]] if bound else None, "specs": []}
-        members = membership.get(lane_id, ())
-        if not members:
+        items = membership.get(lane_id, ())
+        if not items:
             verdicts[lane_id] = base | {"verdict": "idle", "reason": "no_items"}
             continue
         if not state["available"]:
             verdicts[lane_id] = base | {"verdict": "unknown", "reason": "index_unavailable"}
             continue
         working, unseen = [], []
-        for spec in members:
+        for spec in items:
             member = (observations.get(spec) or {}).get("member") or {}
             if (member.get("observation") or {}).get("quality") != "fresh":
                 unseen.append(spec)
@@ -142,27 +206,27 @@ def classify(conn, now, desk, *, only=None):
         if led:
             verdicts[lane_id] = base | {"verdict": "healthy", "reason": "lane_lead", "specs": working}
             continue
-        if any(len(owned.get(spec, ())) > 1 for spec in working):
+        if not keyed and any(len(owned.get(spec, ())) > 1 for spec in working):
             verdicts[lane_id] = base | {"verdict": "unknown", "reason": "conflicting_ownership", "specs": working}
             continue
         bound_row = _session_conn(conn, bound) if bound else None
         if bound and bound_row is None:
             verdicts[lane_id] = base | {"verdict": "unknown", "reason": "bound_seat_unrecorded", "specs": working}
             continue
-        uncovered = [spec for spec in working if not attendance.owners.get(spec)]
+        uncovered = [spec for spec in working if not owners.get(spec)]
         if not uncovered:
             verdicts[lane_id] = base | {"verdict": "covered", "reason": "item_lead", "specs": working}
             continue
-        uncertain = [spec for spec in uncovered if attendance.uncertain.get(spec)]
-        pending = [spec for spec in uncovered if spec not in uncertain]
+        unsure = [spec for spec in uncovered if uncertain.get(spec)]
+        pending = [spec for spec in uncovered if spec not in unsure]
         held = [spec for spec in pending if spec in deferred or spec in waits
                 or bound in moving or any(stream in moving for stream in seats.get(spec, ()))]
         remaining = [spec for spec in pending if spec not in held]
         if remaining:
             reason = "no_owner" if not bound else "lead_not_eligible"
             verdicts[lane_id] = base | {"verdict": "gap", "reason": reason, "specs": remaining}
-        elif uncertain:
-            verdicts[lane_id] = base | {"verdict": "unknown", "reason": "seat_liveness_unverified", "specs": uncertain}
+        elif unsure:
+            verdicts[lane_id] = base | {"verdict": "unknown", "reason": "seat_liveness_unverified", "specs": unsure}
         else:
             verdicts[lane_id] = base | {"verdict": "excluded", "reason": "valid_wait_or_handoff", "specs": held}
     return verdicts
@@ -198,7 +262,8 @@ class FleetHandler:
         desk = ctx.desk_pair(conn)
         if due:
             # Dispatch recheck: the lane, its owner and its items as they are now, never as first scanned.
-            fresh = classify(conn, now, desk, only={e["lane_id"] for e, _ in due}) if desk else {}
+            fresh = classify(conn, now, desk, only={e["lane_id"] for e, _ in due},
+                             members={e["lane_id"]: sorted(e["seen"]) for e, _ in due}) if desk else {}
             for episode, ripe in due:
                 verdict = fresh.get(episode["lane_id"])
                 if not verdict or verdict["verdict"] != "gap":
@@ -267,7 +332,7 @@ class FleetHandler:
                                   "WHERE notice_id=?", (entry["notice_id"],)).fetchone()
             if notice is None or notice["delivered_at"] or not notice["terminal_at"]:
                 continue
-            if notice["terminal_reason"] == tags.CHECK_OFF_REASON:
+            if notice["terminal_reason"] in tags.CHECK_WITHDRAWN:
                 del episode["handled"][spec]
             else:
                 entry["state"] = "unconfirmed"
@@ -365,7 +430,7 @@ def register_handler(key, handler):
 
 
 class FleetChecks:
-    def __init__(self, server, *, write, clock=time.time, desk=None):
+    def __init__(self, server, *, write, clock=time.time, desk=None, anchors=None):
         """`write` is the heartbeat's own writer caller; checks add none of their own."""
         self.server = server
         self.store = server.store
@@ -373,6 +438,7 @@ class FleetChecks:
         self.clock = clock
         self.handlers = HANDLERS
         self.desk = desk or (lambda conn: None)
+        self.anchors = anchors or Anchors()
 
     def context(self, pass_id):
         def pair(conn):
@@ -388,12 +454,95 @@ class FleetChecks:
         if role not in {"operator", "desk"}:
             raise ValueError("heartbeat_unauthorized")
 
+    def attach(self, outbound):
+        """Refuse a queued fleet notice at delivery once its reason no longer holds."""
+        outbound.register_kind(GAP_NOTICE, guard=self.gap_guard)
+        outbound.register_kind(FAULT_NOTICE, guard=self.fault_guard)
+
+    @staticmethod
+    def meta(row):
+        meta = row.get("metadata") or {}
+        return json.loads(meta) if isinstance(meta, str) else meta
+
+    async def gap_guard(self, row):
+        """Deliver only what is still true now; an attempted notice stays with the queue's own receipt recovery."""
+        meta, now = self.meta(row), self.clock()
+        gaps = meta.get("gaps") or []
+
+        def view(conn):
+            if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
+                return {"attempted": True}
+            desk = self.context("guard").desk_pair(conn)
+            mode = tags.check_settings(conn, "fleet")["mode"]
+            facts = {"attempted": False, "mode": mode, "desk": desk}
+            if mode != "on" or desk is None or desk != (row["recipient_stream_id"], meta.get("recipient_generation")):
+                return facts
+            lanes = {g["lane_id"] for g in gaps}
+            verdicts = classify(conn, now, desk, only=lanes, members={g["lane_id"]: g["specs"] for g in gaps})
+            open_now = {(r[0], r[1]) for r in conn.execute(
+                f"SELECT lane_id,occurrence FROM v2_fleet_gap WHERE closed_at IS NULL AND lane_id IN ({','.join('?' * len(lanes))})",
+                sorted(lanes))}
+            absorbed = associated_notices(conn, [spec for g in gaps for spec in g["specs"]])
+            facts["valid"] = [
+                bool((g["lane_id"], g["occurrence"]) in open_now and verdicts.get(g["lane_id"], {}).get("verdict") == "gap"
+                     and spec in verdicts[g["lane_id"]]["specs"] and spec not in absorbed)
+                for g in gaps for spec in g["specs"]]
+            return facts
+        facts = await self.store.read_feature(view)
+        if facts["attempted"]:
+            return None
+        if facts["mode"] != "on":
+            return NoticeDecision.terminal(tags.CHECK_OFF_REASON, "the check is not on")
+        if facts["desk"] is None:
+            return NoticeDecision.defer("desk_unknown", "wait for a bound desk")
+        if "valid" not in facts or not all(facts["valid"]):
+            # Items that are still real return to pending and go out in a fresh notice on the next wake.
+            await self.write(lambda conn: self.recheck_soon(conn, "fleet", now))
+            return NoticeDecision.terminal(GUARD_RELEASED, "released to the next pass")
+        return None
+
+    async def fault_guard(self, row):
+        meta = self.meta(row)
+
+        def view(conn):
+            if conn.execute("SELECT 1 FROM v2_tell_deliveries WHERE tell_id=?", (row["tell_id"],)).fetchone():
+                return {"attempted": True}
+            key = meta.get("check")
+            state = conn.execute("SELECT fault_notice_id,fail_count FROM v2_fleet_check_state WHERE key=?", (key,)).fetchone()
+            desk = self.context("guard").desk_pair(conn)
+            return {"attempted": False, "mode": tags.check_settings(conn, key)["mode"] if key in tags.CHECK_KEYS else "off",
+                    "current": bool(state and state[0] == row["notice_id"] and state[1] >= FAULT_AFTER), "desk": desk}
+        facts = await self.store.read_feature(view)
+        if facts["attempted"]:
+            return None
+        if facts["mode"] != "on":
+            return NoticeDecision.terminal(tags.CHECK_OFF_REASON, "the check is not on")
+        if not facts["current"]:
+            return NoticeDecision.terminal("fleet_check_recovered", "the source has recovered")
+        if facts["desk"] is None:
+            return NoticeDecision.defer("desk_unknown", "wait for a bound desk")
+        if facts["desk"] != (row["recipient_stream_id"], meta.get("recipient_generation")):
+            def reopen(conn):
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("UPDATE v2_fleet_check_state SET fault_notice_id=NULL WHERE key=? AND fault_notice_id=?",
+                                 (meta["check"], row["notice_id"]))
+            await self.write(reopen)
+            return NoticeDecision.terminal(GUARD_RELEASED, "the desk changed; the next failure raises it again")
+        return None
+
+    def recheck_soon(self, conn, key, now):
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE v2_fleet_check_state SET next_due_at=? WHERE key=? AND next_due_at>?", (now, key, now))
+
     async def read(self, auth):
         now = self.clock()
 
         def view(conn):
             self.authorize(conn, auth)
             overrides = {row[0] for row in conn.execute("SELECT k FROM kv WHERE k LIKE 'check.%'")}
+            anchors = self.anchors.load()
             rows = []
             for key in tags.CHECK_KEYS:
                 state = conn.execute("SELECT * FROM v2_fleet_check_state WHERE key=?", (key,)).fetchone()
@@ -414,10 +563,11 @@ class FleetChecks:
                     "outstanding_reason": state.get("outstanding_reason"),
                     "failures": state.get("fail_count", 0), "last_error": error, "cursor": state.get("cursor"),
                     "fault_notice_id": state.get("fault_notice_id"),
+                    "anchor": dict(zip(("timezone", "hour", "minute"), anchors[key])) if key in anchors else None,
                     "last_evidence": {"pass_id": evidence[0], "at": evidence[1], "mode": evidence[2],
                                       "payload": json.loads(evidence[3])} if evidence else None,
                 })
-            return {"checks": rows, "now": now}
+            return {"checks": rows, "now": now, "config_error": self.anchors.error}
         return await self.store.read_feature(view)
 
     async def remove(self, auth, key):
@@ -431,7 +581,7 @@ class FleetChecks:
         return await self.write(operation)
 
     def plan(self, conn, now):
-        due, schedule = [], []
+        due, schedule, anchors = [], [], self.anchors.load()
         for key in tags.CHECK_KEYS:
             config = tags.check_settings(conn, key)
             if config["mode"] == "off":
@@ -442,7 +592,7 @@ class FleetChecks:
             if state and state[0] is not None:
                 if now >= state[0]:
                     due.append(key)
-            elif key in ANCHORS and config["interval_s"] == tags.CHECK_KEYS[key]:
+            elif key in anchors and config["interval_s"] == tags.CHECK_KEYS[key]:
                 schedule.append(key)
             else:
                 due.append(key)
@@ -463,7 +613,7 @@ class FleetChecks:
             if config["mode"] != "off":
                 conn.execute("""INSERT INTO v2_fleet_check_state(key,next_due_at) VALUES (?,?)
                                 ON CONFLICT(key) DO UPDATE SET next_due_at=excluded.next_due_at
-                                WHERE next_due_at IS NULL""", (key, next_due(key, config["interval_s"], now)))
+                                WHERE next_due_at IS NULL""", (key, next_due(key, config["interval_s"], now, self.anchors.load())))
 
     async def run(self, key):
         """Evaluate one due check: read outside the writer, then one recheck-and-commit transaction."""
@@ -493,12 +643,16 @@ class FleetChecks:
             if state is None or (state[0], state[1]) != (digest, config["mode"]):
                 conn.execute("INSERT INTO v2_fleet_check_evidence(key,pass_id,at,mode,payload_json) VALUES (?,?,?,?,?)",
                              (key, ctx.pass_id, now, config["mode"], json.dumps(result["evidence"], sort_keys=True)))
+                conn.execute("DELETE FROM v2_fleet_check_evidence WHERE key=? AND id NOT IN "
+                             "(SELECT id FROM v2_fleet_check_evidence WHERE key=? ORDER BY id DESC LIMIT ?)",
+                             (key, key, EVIDENCE_KEEP))
             conn.execute("""INSERT INTO v2_fleet_check_state(key,cursor,last_eval_at,next_due_at,outstanding_reason,fail_count,
                             backoff_until,last_error,last_digest,last_mode) VALUES (?,?,?,?,?,0,NULL,NULL,?,?)
                             ON CONFLICT(key) DO UPDATE SET cursor=coalesce(excluded.cursor,cursor),last_eval_at=excluded.last_eval_at,
                             next_due_at=excluded.next_due_at,outstanding_reason=excluded.outstanding_reason,fail_count=0,
-                            backoff_until=NULL,last_error=NULL,last_digest=excluded.last_digest,last_mode=excluded.last_mode""",
-                         (key, result.get("cursor"), now, next_due(key, config["interval_s"], now),
+                            backoff_until=NULL,last_error=NULL,fault_notice_id=NULL,last_digest=excluded.last_digest,
+                            last_mode=excluded.last_mode""",
+                         (key, result.get("cursor"), now, next_due(key, config["interval_s"], now, self.anchors.load()),
                           result.get("outstanding"), digest, config["mode"]))
         return True
 

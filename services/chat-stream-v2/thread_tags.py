@@ -38,6 +38,8 @@ CHECK_MODES = ("off", "observe", "on")
 CHECK_INTERVAL_RANGE = (60, 86400)
 CHECK_NOTICE_KINDS = ("fleet_gap", "fleet_check_fault")
 CHECK_OFF_REASON = "fleet_check_off"
+# Reasons that mean a notice was withdrawn before anything was sent; its items return to pending.
+CHECK_WITHDRAWN = (CHECK_OFF_REASON, "fleet_gap_released")
 CHECK_SETTINGS = {f"check.{key}.{field}": (key, field) for key in CHECK_KEYS for field in ("mode", "interval_s")}
 DEFAULTS = {
     REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
@@ -247,6 +249,8 @@ def check_changed(conn, key, *, stop):
     """A changed or removed check is due again from the new setting; unsent actions stop when it no longer sends."""
     conn.execute("UPDATE v2_fleet_check_state SET next_due_at=NULL,backoff_until=NULL WHERE key=?", (key,))
     if stop:
+        # A fault notice withdrawn here ends that fault episode; a later run of failures raises a new one.
+        conn.execute("UPDATE v2_fleet_check_state SET fault_notice_id=NULL WHERE key=?", (key,))
         conn.execute(f"""UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?
                          WHERE kind IN ({",".join("?" * len(CHECK_NOTICE_KINDS))}) AND json_extract(metadata,'$.check')=?
                            AND delivered_at IS NULL AND terminal_at IS NULL
