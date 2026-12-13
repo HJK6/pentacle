@@ -400,6 +400,35 @@ def test_g1_cancel_racing_a_driver_cell_write_still_rolls_back_on_revision_3(tmp
     run(go())
 
 
+def test_g1_a_persistent_retry_class_step_in_the_driver_parks_after_the_retry_window(tmp_path, monkeypatch, request):
+    """QA3 R16-3: a retry-class step escaping a driver handler is retried within RETRY_WINDOW, then parks
+    with its own cause and a next action; it never loops without bound."""
+    async def go():
+        j = await Journey.open(tmp_path, monkeypatch)
+        try:
+            from provider_cli_upgrade import Step
+            calls = []
+
+            async def escaping(value):
+                # A retry-class Step that no handler below drive() absorbs, every time.
+                calls.append(value["state"])
+                raise Step("upgrade_launch_in_flight")
+            j.upgrades.promote = escaping
+            end = await j.start()
+            final = await observe(j, "final")
+            evidence(request, {"driver_end": repr(end), "set_pair_calls": len(calls), "final": final})
+            if not calls:
+                inconclusive("promotion was never reached")
+            assert not isinstance(end, Crash), ("driver retried without bound", len(calls))
+            assert final["state"] == "parked" and final["park_reason"] == "upgrade_launch_in_flight" and final["next_action"], (
+                final["state"], final["park_reason"])
+            assert final["active_pin_revision"] == 3 and final["terminal_receipt"] is None
+            await check(j)
+        finally:
+            j.close()
+    run(go())
+
+
 # == group 2: hold replaced or a new seat between settlement and restore ==================================
 
 @pytest.mark.parametrize("change", ["hold_replaced", "seat_appeared"])

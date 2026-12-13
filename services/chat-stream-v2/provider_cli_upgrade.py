@@ -610,6 +610,7 @@ class Upgrades:
             if prior is not None:
                 return await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
             if value["state"] in {"rolling_back"}:
+                self.launch(provider)  # a repeat cancel recovers a stalled rollback
                 return value
             value = await self.transition(value, "rolling_back", reason="cancel", cancel_requested=True)
             self.launch(provider)
@@ -673,6 +674,7 @@ class Upgrades:
     async def drive(self, provider):
         try:
             await self.service_debt(provider)
+            retry_since, changed = None, 0
             while not self.stopping:
                 value = await self.load(provider)
                 if not is_open(value) or value["state"] == "parked":
@@ -688,14 +690,22 @@ class Upgrades:
                             return
                     elif value["state"] == "promoting":
                         await self.promote(value)
+                    retry_since, changed = None, 0
                 except Step as exc:
                     # A retry-class step, such as a stale write refused after an operator cancel, re-reads the
-                    # record and continues from its current state; it never parks the operation.
+                    # record and continues from its current state, within RETRY_WINDOW; then it parks below.
                     if classify(exc.code) != "retry":
                         raise
                     log.info("subsystem=provider_cli_upgrade action=driver_retry provider=%s code=%s", provider, exc.code)
-                    if exc.code != "upgrade_record_changed":
-                        await self.sleep(RETRY_EVERY)
+                    if exc.code == "upgrade_record_changed":
+                        changed += 1
+                        if changed > 50:
+                            raise
+                        continue
+                    retry_since = self.clock() if retry_since is None else retry_since
+                    if self.clock() - retry_since >= RETRY_WINDOW:
+                        raise
+                    await self.sleep(RETRY_EVERY)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - an operation never dies silently
@@ -795,6 +805,8 @@ class Upgrades:
             outcome = await self.roll(value, key)
             progressed = True
             value = await self.load(value["provider"])
+            if value["state"] != "rolling":
+                return True  # cancelled or parked meanwhile: the driver continues from the current state
             if outcome == "rolled" and value["mode"].get("canary_only"):
                 await self.write({**value, "rehearsal_complete": True, "next_action": "provider cancel"},
                                  {"rehearsal_complete": key})
