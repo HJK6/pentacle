@@ -698,3 +698,15 @@ def test_undeliverable_blocked_request_reaches_the_member_once(tmp_path):
         assert outcome["recipient_stream_id"] == SENDER
 
     _harness_run(tmp_path, journey, front_desk=True)
+
+
+def test_existing_outcome_with_other_payload_keeps_the_terminal(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _RaisingComms("unknown_session"), config=_config())
+        await _enqueue(queue, "n-dupe", age_s=1.0)
+        await queue.enqueue(kind="delivery_outcome", dedupe_key="outcome:n-dupe", recipient_stream_id="hosta:child",
+                            tell_id="outcome:n-dupe", body="earlier outcome")
+        await queue.deliver_now("n-dupe")
+        assert (await _row(store, "n-dupe"))["terminal_at"]
+        assert [o["notice_id"] for o in await _outcomes(store)] == ["outcome:n-dupe"]
+    _run(body)

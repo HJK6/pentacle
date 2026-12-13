@@ -369,13 +369,21 @@ def enqueue_delivery_outcome_conn(
         "outbound notice adverse terminal notice=%s kind=%s recipient=%s reason=%s outcome_to=%s",
         row["notice_id"], row["kind"], row["recipient_stream_id"], reason[:200], target,
     )
-    return _insert_outbound_notice_conn(
-        conn, notice_id=key, kind=DELIVERY_OUTCOME_KIND, dedupe_key=key, recipient_stream_id=target,
-        tell_id=key, body=build_notice_body(key, body),
-        metadata={"original_notice_id": row["notice_id"], "original_kind": row["kind"],
-                  "original_recipient": row["recipient_stream_id"], "reason": reason[:400],
-                  "next_action": next_action[:400]},
-    )
+    try:
+        return _insert_outbound_notice_conn(
+            conn, notice_id=key, kind=DELIVERY_OUTCOME_KIND, dedupe_key=key, recipient_stream_id=target,
+            tell_id=key, body=build_notice_body(key, body),
+            metadata={"original_notice_id": row["notice_id"], "original_kind": row["kind"],
+                      "original_recipient": row["recipient_stream_id"], "reason": reason[:400],
+                      "next_action": next_action[:400]},
+        )
+    except ValueError as exc:
+        if "outbound_notice_conflict" not in str(exc):
+            raise
+        # One outcome per original notice: an earlier outcome stands and the
+        # terminal still commits.
+        log.warning("delivery outcome already recorded notice=%s", row["notice_id"])
+        return None
 
 
 # Retry interval for a logical FD notice while no front desk is eligible.

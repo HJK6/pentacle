@@ -639,11 +639,15 @@ class OutboundNoticeQueue:
         lease_s = max(0.1, float(self.config.lease_s))
 
         async def renew() -> None:
-            while True:
-                await asyncio.sleep(lease_s / 3)
-                if await self.store.claim_outbound_notice(
-                        str(row["notice_id"]), owner=self.owner, lease_s=lease_s, renew=True) is None:
-                    return
+            try:
+                while True:
+                    await asyncio.sleep(lease_s / 3)
+                    if await self.store.claim_outbound_notice(
+                            str(row["notice_id"]), owner=self.owner, lease_s=lease_s, renew=True) is None:
+                        return
+            except (sqlite3.Error, TimeoutError):
+                # The pane step continues; a lost renewal only reopens the reclaim race.
+                log.warning("outbound notice lease renewal failed notice=%s", row["notice_id"], exc_info=True)
 
         task = asyncio.create_task(renew())
         try:
