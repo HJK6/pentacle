@@ -80,12 +80,16 @@ anything. Existing inactivity and item-tracking escalation are unchanged.
 
 ## The guidance check
 
-The guidance key runs the guidance cursor's `run_check(conn, now, mode, *, cfg, desk, packet_dir)` when that
-module is present, and otherwise a stub that records `{"handler": "stub"}`. The handler reads its
-configuration at each pass from the owner-only JSON file named by `PENTACLE_GUIDANCE_CHECK_CONFIG`, with
-`repo`, `packet_dir` and a `scopes` list. The scopes are passed through unchanged. Nothing in code defaults
-them: a missing, unreadable or invalid file is a counted failure. The returned dict is stored as evidence
-and its `cursor` and `outstanding` fields are kept in the check's state.
+The guidance key is wired to a stub that records `{"handler": "stub"}`, so enabling it checks the schedule and
+the evidence path only. Merging the guidance cursor does not change that: nothing registers a real handler
+automatically. The real wiring is a follow-up integration change, built and independently reviewed after the
+cursor merges, against its actual API. It must pass the cursor's own configuration type, run it outside the
+writer's transaction because the cursor opens its own, and keep its git reads off the writer.
+
+`fleet_guidance.load_config` is ready for that change. It reads the owner-only JSON file named by
+`PENTACLE_GUIDANCE_CHECK_CONFIG` with `repo`, `packet_dir` and a `scopes` list, returns the scopes unchanged and
+has no default: a missing, unreadable or invalid file is an error. `register_handler("guidance", handler)` is
+the only way a handler replaces the stub.
 
 ## Rollback
 

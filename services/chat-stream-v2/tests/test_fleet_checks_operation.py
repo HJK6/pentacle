@@ -1,6 +1,7 @@
 """Fleet check operation: scheduling, catch-up, receipts, faults and the guidance handler."""
 from datetime import datetime
 import json
+import os
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -446,3 +447,22 @@ def test_a_missing_guidance_config_is_a_counted_failure_not_a_silent_pass(tmp_pa
         saved = await state(h, "guidance")
         assert saved["fail_count"] == 1 and saved["outstanding_reason"] == "read_failed:ValueError"
     run(tmp_path, body)
+
+
+def test_the_guidance_key_stays_on_the_stub_even_when_a_guidance_cursor_is_importable():
+    """Wiring the real cursor is a separate integration change built against its merged API."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = ("import sys, types\n"
+            "fake = types.ModuleType('guidance_cursor')\n"
+            "fake.run_check = lambda *args, **kwargs: {}\n"
+            "sys.modules['guidance_cursor'] = fake\n"
+            "import fleet_checks\n"
+            "print(type(fleet_checks.HANDLERS['guidance']).__name__)\n")
+    here = Path(__file__).parents[1]
+    result = subprocess.run([sys.executable, "-c", code], cwd=here, capture_output=True, text=True, timeout=60,
+                            env={**os.environ, "PYTHONPATH": os.pathsep.join([str(here), str(here.parent)])})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "StubHandler"

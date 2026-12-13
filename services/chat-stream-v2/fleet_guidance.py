@@ -1,6 +1,7 @@
-"""The `guidance` fleet check: run the guidance cursor with scopes and paths taken from deployment config.
+"""Deployment config for the `guidance` fleet check, and a handler shape for the later integration.
 
-The scope list and repository path are private deployment settings. They are read from an owner-only JSON file
+Nothing registers this handler: the guidance key runs its stub until the integration change is built against the
+merged guidance cursor. The scope list and repository path are private deployment settings. They are read from an owner-only JSON file
 named by the environment at each pass and passed through unchanged; nothing here supplies a default.
 """
 
@@ -12,13 +13,6 @@ import os
 from pathlib import Path
 
 CONFIG_ENV = "PENTACLE_GUIDANCE_CHECK_CONFIG"
-
-
-def available():
-    try:
-        return hasattr(importlib.import_module("guidance_cursor"), "run_check")
-    except ImportError:
-        return False
 
 
 def load_config(path=None):

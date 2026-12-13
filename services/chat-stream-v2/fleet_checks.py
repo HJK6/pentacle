@@ -18,7 +18,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from fleet_guidance import GuidanceHandler, available as guidance_available
 from outbound_notices import build_notice_body
 import thread_delivery_resolver as resolver
 import thread_tags as tags
@@ -352,9 +351,10 @@ class StubHandler:
         return {"evidence": {"handler": "stub"}, "outstanding": None}
 
 
+# The guidance key stays on its stub. Wiring the real cursor is a separate integration change built against
+# its merged API: it needs that module's own config type, no writer transaction around its own, and its git
+# reads outside the writer.
 HANDLERS = {"fleet": FleetHandler(), "guidance": StubHandler("guidance")}
-if guidance_available():
-    HANDLERS["guidance"] = GuidanceHandler()
 
 
 def register_handler(key, handler):
