@@ -1029,7 +1029,8 @@ def test_external_work_reminder_and_active_recipient_follow_handoff_once(variant
         for _ in range(2):
             await rig.outbound.drain_once(force=True)
         [row] = await rig.notices()
-        assert row['delivered_at'] and row['recipient_stream_id'] == target[0] and len(rig.h.tmux.pasted) == 1
+        # One paste of the original reminder at the successor; the fixture pane has no USER proof.
+        assert row['recipient_stream_id'] == target[0] and [nid in text for text in rig.h.tmux.pasted] == [True]
     exercise(check)
 
 

@@ -564,6 +564,19 @@ def _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_q
     return all(metadata.get(key) in (None,gen) for key in _RECIPIENT_SCALARS if key not in paired)
 
 
+def _follow_producer(conn,notice,metadata,source,target):
+    """Matching pending producer state moves with its notice; owed_due's notice is its own reference."""
+    from account_cap_monitor import POOL_NOTICES
+    from outbound_notices import NOTICE_KIND_EXTERNAL_WORK_DUE
+    if notice['kind'] in POOL_NOTICES:
+        from account_cap_monitor import follow_pending_notice_conn
+    elif notice['kind']==NOTICE_KIND_EXTERNAL_WORK_DUE:
+        from store_external_work import follow_pending_notice_conn
+    else:
+        return
+    follow_pending_notice_conn(conn,notice,metadata,source,target)
+
+
 def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
     """Readdress never-attempted notices of `sid`@`gen` that can belong to `target`@`tgen`.
 
@@ -579,6 +592,7 @@ def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=froze
         metadata=json.loads(notice['metadata'] or '{}')
         if not _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_questions,attached):
             continue
+        _follow_producer(conn,notice,dict(metadata),(sid,gen),(target,tgen))
         identity=notice_identity(notice['kind'])
         for skey,gkey in identity.follow:
             if (metadata.get(skey),metadata.get(gkey))==(sid,gen): metadata[skey],metadata[gkey]=target,tgen
