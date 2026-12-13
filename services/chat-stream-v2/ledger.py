@@ -607,8 +607,7 @@ class Ledger:
             from_stream_id = str(msg.get("from_stream_id") or msg.get("stream_id") or "").strip()
             if not from_stream_id:
                 return
-            caller = await self._authenticated_caller(msg)
-            if caller is not None and caller != from_stream_id:
+            if self._unauthorized_reporter(msg, from_stream_id) is not None:
                 return  # cross-stream claim: never file a rejection against a victim
             generation = await self._self_close_generation(from_stream_id)
             if generation is None:
@@ -639,26 +638,25 @@ class Ledger:
         result["_execution_owner"] = bool(owner)
         return result
 
-    async def _authenticated_caller(self, msg: dict[str, Any]) -> str | None:
-        """The caller's proven identity, or None when the frame carries no
-        identity signal (a legacy client — the mismatch gate cannot fire, so the
-        top-level terminate guard is the backstop).
-
-        A verified `stream_token` (hashed, matched to an open stream) is
-        authoritative and outranks any claim. Absent a resolvable token, the
-        env-derived `caller_stream_id` the CLI stamps from `AGENT_ORCH_STREAM_ID`
-        is the honest-caller signal that catches the misuse trap. A claimed
-        `caller_stream_id` is never authority OVER a resolved token: a token that
-        resolves to a different stream than the claim wins (the claim is spoofable
-        transport data; the token is not)."""
-        token = str(msg.get("stream_token") or "").strip()
-        if token:
-            token_hash = hashlib.sha256(token.encode()).hexdigest()
-            resolved = await self.store.stream_id_for_token_hash(token_hash)
-            if resolved:
-                return resolved
-        claim = str(msg.get("caller_stream_id") or "").strip()
-        return claim or None
+    @staticmethod
+    def _unauthorized_reporter(msg: dict[str, Any], from_stream_id: str) -> str | None:
+        """None when the frame may file as `from_stream_id`, else the offending
+        caller for the refusal. Identity comes only from the server-derived
+        `_auth_context`: a verified seat token files only as itself; an operator
+        or daemon service principal may file for a named seat; any other wire
+        frame (a tokenless loopback claim included) is refused. In-process calls
+        carry no context and are held only to their own caller claim."""
+        claims = {str(msg.get(k) or "").strip() for k in ("caller_stream_id", "from_stream_id")} - {""}
+        auth = msg.get("_auth_context")
+        if not isinstance(auth, dict):
+            claim = str(msg.get("caller_stream_id") or "").strip()
+            return claim if claim and claim != from_stream_id else None
+        if auth.get("token_verified"):
+            caller = str(auth.get("stream_id") or "").strip()
+            return None if caller and claims <= {caller} else (caller or "unverified")
+        if auth.get("operator_authenticated") or auth.get("service_authenticated"):
+            return None
+        return str(msg.get("caller_stream_id") or "").strip() or "unverified"
 
     async def _terminate_refusal(self, row: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any] | None:
         """Refuse an auto-confirmed terminate of a VISIBLE TOP-LEVEL SEAT (parent
@@ -724,11 +722,12 @@ class Ledger:
         # a report to itself; a cross-stream claim is rejected HERE, before any
         # ledger write, idempotency claim, broadcast, or close side effect. No
         # silent reattribution: the report is refused, not rebound.
-        caller = await self._authenticated_caller(msg)
-        if caller is not None and caller != from_stream_id:
+        caller = self._unauthorized_reporter(msg, from_stream_id)
+        if caller is not None:
+            log.warning("report refused caller=%s claimed_from=%s", caller, from_stream_id)
             raise self._error(
-                "from_stream_id_forbidden",
-                "from_stream_id does not match the authenticated caller; "
+                "report_unauthorized",
+                "report requires a verified caller filing as itself; "
                 "cross-stream attribution is not permitted",
                 report_id,
                 caller_stream_id=caller,

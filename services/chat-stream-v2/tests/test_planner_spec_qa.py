@@ -297,3 +297,172 @@ def test_shared_spec_planner_cannot_adjudicate_unowned_commission(monkeypatch):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+# -- Final-phase adjudication reachability (daemon authority parity B5) -------
+
+import hashlib as _hashlib
+
+LANE_LEAD = 'localhost:lanelead'
+LANE_TOKEN = 'qa-lane-lead-token'
+DESK = 'localhost:desk'
+DESK_TOKEN = 'qa-desk-token'
+
+
+async def _commissioned_reject(store, sessions, comms, ledger, *, phase, coordinator_role='lead'):
+    """One counted reject on a commission of `phase`, coordinated by LEAD."""
+    await store.update_session('localhost', 'lead', role=coordinator_role)
+    await store.update_session('localhost', 'qa1', phase=phase)
+    assert (await comms.send(send_msg('qa1')))['delivery'] == 'landed'
+    await ledger.ingest(report_msg('qa1'))
+    for name, token, role, specs in ((LANE_LEAD, LANE_TOKEN, 'lead', [SPEC]), (DESK, DESK_TOKEN, 'nexus', [])):
+        await sessions.open('localhost', name.split(':')[1], role=role, spec_ids=specs,
+                            spec_id=specs[0] if specs else None,
+                            token_hash=_hashlib.sha256(token.encode()).hexdigest(),
+                            token_hash_version='sha256:v1')
+
+
+async def _bind_lane_lead(store, stream_id=LANE_LEAD):
+    from work_lane_link import FIXTURE_LANE_ID, link_specs_conn
+    host, name = stream_id.split(':', 1)
+    generation = (await store.fetch_session(host, name))['session_generation']
+
+    def seed(conn):
+        link_specs_conn(conn, SPEC)
+        conn.execute("UPDATE v2_assistant_composite_lanes SET bound_stream_id=?,bound_generation=?,"
+                     "bound_backend_kind='lead' WHERE lane_id=?", (stream_id, generation, FIXTURE_LANE_ID))
+        conn.commit()
+    await store.submit(seed)
+
+
+def _bind_desk(store, stream_id=DESK):
+    async def holder(candidate, generation):
+        return candidate == stream_id
+    store.lifecycle_authority_holder = holder
+
+
+async def _adjudicate(server, *, as_stream, token, **fields):
+    return await issue(server, 'adjudicate', from_stream_id=as_stream, stream_token=token,
+                       report_id='reject-qa1', **fields)
+
+
+def test_planner_still_limited_to_spec_phase(monkeypatch):
+    async def run():
+        store, sessions, _, comms, ledger, server = await state()
+        try:
+            await _commissioned_reject(store, sessions, comms, ledger, phase='final')
+            await store.update_session('localhost', 'lead', role='planner', assigned_spec_id=SPEC)
+            result = await _adjudicate(server, as_stream=LEAD, token=TOKEN,
+                                       adjudicated_valid=True, reason='planner on final phase')
+            assert result['type'].endswith('.error'), result
+            assert result['error_code'] == 'qa_unauthorized'
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_desk_adjudicates_with_ruling_same_verdict_one_row(monkeypatch):
+    async def run():
+        store, sessions, _, comms, ledger, server = await state()
+        try:
+            await _commissioned_reject(store, sessions, comms, ledger, phase='final')
+            first = await _adjudicate(server, as_stream=LEAD, token=TOKEN,
+                                      adjudicated_valid=True, reason='coordinator ruling')
+            assert first['type'].endswith('.ok'), first
+            commission_before = (await issue(server, 'show'))['commissions']
+            # Without a ruling id the desk carries no spec and is refused.
+            _bind_desk(store)
+            refused = await _adjudicate(server, as_stream=DESK, token=DESK_TOKEN,
+                                        adjudicated_valid=True, reason='desk without ruling')
+            assert refused['type'].endswith('.error') and refused['error_code'] == 'qa_spec_mismatch', refused
+            ruled = await _adjudicate(server, as_stream=DESK, token=DESK_TOKEN, ruling_id='e4428cad-test',
+                                      adjudicated_valid=True, reason='front-desk ruling e4428cad')
+            assert ruled['type'].endswith('.ok'), ruled
+            assert ruled['changed'] is False
+            assert ruled['ruling_id'] == 'e4428cad-test'
+            rows = await store.submit(lambda conn: [dict(r) for r in conn.execute(
+                "SELECT * FROM v2_qa_adjudications WHERE ruling_id=?", ('e4428cad-test',))])
+            assert len(rows) == 1 and rows[0]['report_id'] == 'reject-qa1' and rows[0]['actor'] == DESK
+            assert (await issue(server, 'show'))['commissions'] == commission_before
+            # A ruling from a seat that is not the bound desk is refused.
+            store.lifecycle_authority_holder = _never
+            stranger = await _adjudicate(server, as_stream=DESK, token=DESK_TOKEN, ruling_id='e4428cad-other',
+                                         adjudicated_valid=False, reason='not the desk')
+            assert stranger['type'].endswith('.error') and stranger['error_code'] == 'qa_unauthorized', stranger
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+async def _never(*_):
+    return False
+
+
+def test_desk_ruling_replay_inserts_nothing_and_show_projects_ruling_id(monkeypatch):
+    async def run():
+        store, sessions, _, comms, ledger, server = await state()
+        try:
+            await _commissioned_reject(store, sessions, comms, ledger, phase='final')
+            _bind_desk(store)
+            params = dict(ruling_id='e4428cad-replay', adjudicated_valid=True, reason='front-desk ruling')
+            first = await _adjudicate(server, as_stream=DESK, token=DESK_TOKEN, **params)
+            assert first['type'].endswith('.ok'), first
+            count = lambda: store.submit(lambda conn: conn.execute(
+                "SELECT COUNT(*) FROM v2_qa_adjudications").fetchone()[0])
+            before = await count()
+            replay = await _adjudicate(server, as_stream=DESK, token=DESK_TOKEN, **params)
+            assert replay['type'].endswith('.ok'), replay
+            assert replay['replayed'] is True and replay['ruling_id'] == 'e4428cad-replay'
+            assert await count() == before
+            # The operator may rule too, on the same path.
+            operator = await server._on_qa_issue({
+                'type': 'coordination.spec_issue.adjudicate', 'spec_id': SPEC, 'surface': 'admission',
+                'cycle': 1, 'report_id': 'reject-qa1', 'ruling_id': 'operator-ruling',
+                'adjudicated_valid': True, 'reason': 'operator ruling',
+                '_auth_context': {'operator_authenticated': True, 'operator_principal': 'operator:TEST'}})
+            assert operator['ruling_id'] == 'operator-ruling', operator
+            shown = await issue(server, 'show')
+            rulings = [row['ruling_id'] for row in shown['adjudications']]
+            assert rulings.count('e4428cad-replay') == 1 and 'operator-ruling' in rulings, shown
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+PRINCIPALS = ('lane_lead', 'planner', 'desk_ruling')
+
+
+@pytest.mark.parametrize('phase', ['spec', 'qa', 'final', None])
+def test_every_commission_phase_has_a_reachable_adjudicator(monkeypatch, phase):
+    """Each commission phase class store_qa distinguishes (SPEC vs every other
+    phase, including unset) has at least one open principal that passes the full
+    adjudicate authority check when the coordinator is out of reach."""
+    async def attempt(principal):
+        store, sessions, _, comms, ledger, server = await state()
+        try:
+            await _commissioned_reject(store, sessions, comms, ledger, phase=phase or '')
+            if principal == 'lane_lead':
+                await _bind_lane_lead(store)
+                actor, token, extra = LANE_LEAD, LANE_TOKEN, {}
+            elif principal == 'planner':
+                await sessions.open('localhost', 'planner', role='planner', spec_id=SPEC, spec_ids=[SPEC],
+                                    assigned_spec_id=SPEC, token_hash=_hashlib.sha256(b'planner').hexdigest(),
+                                    token_hash_version='sha256:v1')
+                await store.update_session('localhost', 'lead', parent_stream_id='localhost:planner')
+                actor, token, extra = 'localhost:planner', 'planner', {}
+            else:
+                _bind_desk(store)
+                actor, token, extra = DESK, DESK_TOKEN, {'ruling_id': f'reach-{phase}'}
+            result = await _adjudicate(server, as_stream=actor, token=token, adjudicated_valid=True,
+                                       reason='reachability', **extra)
+            return result['type'].endswith('.ok')
+        finally:
+            store.stop()
+
+    async def run():
+        reachable = [p for p in PRINCIPALS if await attempt(p)]
+        assert reachable, f'no reachable adjudicator for phase {phase!r}'
+        if phase == 'spec':
+            assert 'planner' in reachable
+        assert {'lane_lead', 'desk_ruling'} <= set(reachable), reachable
+    asyncio.run(run())

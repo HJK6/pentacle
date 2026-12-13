@@ -154,6 +154,28 @@ def test_spec_issue_cli_list_and_clear_payloads(monkeypatch, capsys, tmp_path):
     capsys.readouterr()
 
 
+def test_spec_issue_adjudicate_cli_sends_ruling_id(monkeypatch, capsys, tmp_path):
+    calls: list[dict] = []
+
+    async def fake_coordination_once(config, payload, timeout):
+        calls.append(payload)
+        return {"type": "coordination.spec_issue.adjudicate.ok", "request_id": "a", "changed": False}
+
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hosta", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hosta:desk")
+    monkeypatch.setattr(cli, "coordination_once", fake_coordination_once)
+    base = ["spec-issue", "adjudicate", "reject-1", "--spec-id", "repo__topic", "--surface", "final",
+            "--cycle", "1", "--valid", "--reason", "desk ruling"]
+    args = cli.build_parser().parse_args([*base, "--ruling", "e4428cad"])
+    assert args.func(args) == 0
+    assert calls[0]["ruling_id"] == "e4428cad"
+    assert calls[0]["adjudicated_valid"] is True and calls[0]["report_id"] == "reject-1"
+    args = cli.build_parser().parse_args(base)
+    assert args.func(args) == 0
+    assert "ruling_id" not in calls[1]
+    capsys.readouterr()
+
+
 def test_report_cli_sends_discharges(monkeypatch, tmp_path):
     calls: dict[str, dict] = {}
 

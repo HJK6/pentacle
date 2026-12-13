@@ -112,6 +112,10 @@ def initialize(conn):
         id INTEGER PRIMARY KEY, report_id TEXT NOT NULL, adjudicated_valid INTEGER NOT NULL,
         actor TEXT NOT NULL, actor_generation TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL)"""
     )
+    if "ruling_id" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_qa_adjudications)")}:
+        conn.execute("ALTER TABLE v2_qa_adjudications ADD COLUMN ruling_id TEXT")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS v2_qa_adjudication_ruling
+        ON v2_qa_adjudications(report_id,ruling_id) WHERE ruling_id IS NOT NULL""")
     conn.execute("""CREATE TABLE IF NOT EXISTS v2_qa_diagnoses (
         diagnosis_id TEXT PRIMARY KEY, spec_id TEXT NOT NULL, surface TEXT NOT NULL,
         cycle INTEGER NOT NULL, diagnosis TEXT NOT NULL, pivot TEXT NOT NULL,
@@ -263,6 +267,21 @@ def _custody_edge(conn, prior, successor):
         and row[0] == prior["session_generation"]
         and row[1] == successor["session_generation"]
     )
+
+
+def _lane_lead_owns(conn, actor, spec):
+    """The verified bound lead of a live lane whose membership names `spec`."""
+    from store_work_index import effective_member_ids, effective_membership_ids_conn
+    from store_work_lanes import work_lane_lead_qualifies
+    lanes = [dict(r) for r in conn.execute(
+        "SELECT * FROM v2_assistant_composite_lanes WHERE bound_stream_id=? AND bound_generation=? "
+        "AND work_state IN ('active','paused','blocked')",
+        (actor["stream_id"], actor["session_generation"]))]
+    if not lanes:
+        return False
+    snapshot = effective_membership_ids_conn(conn)
+    return any(spec in effective_member_ids(conn, lane, snapshot) and work_lane_lead_qualifies(lane, actor)
+               for lane in lanes)
 
 
 def _authorized_lineage(conn, actor, commission):
@@ -650,7 +669,9 @@ class QaStoreMixin:
             return lambda conn: op(conn, transaction=False)
         return await self._submit_spec_commit(op)
 
-    async def qa_issue(self, verb, msg, *, actor="", actor_generation=""):
+    async def qa_issue(self, verb, msg, *, actor="", actor_generation="", ruling_authority=False):
+        """`ruling_authority` is set only by qa_dispatch after it verified the
+        bound front desk or the operator for a frame carrying `ruling_id`."""
         msg = copy.deepcopy(msg)
         spec, surface, cycle = _scope(msg)
 
@@ -679,10 +700,21 @@ class QaStoreMixin:
                                 (spec, surface),
                             )
                         ],
+                        "adjudications": [
+                            dict(r)
+                            for r in conn.execute(
+                                "SELECT a.* FROM v2_qa_adjudications a WHERE a.report_id IN "
+                                "(SELECT report_id FROM v2_qa_commissions WHERE spec_id=? AND surface=? "
+                                "AND report_id IS NOT NULL) ORDER BY a.id",
+                                (spec, surface),
+                            )
+                        ],
                     }
                 else:
                     resolve.check(conn)
-                    caller = self._qa_actor(conn, actor, actor_generation, spec, resolve)
+                    ruling_id = (_text(msg.get("ruling_id"), "ruling_id", 128)
+                                 if ruling_authority and verb == "adjudicate" else None)
+                    caller = None if ruling_id else self._qa_actor(conn, actor, actor_generation, spec, resolve)
                     if verb == "adjudicate":
                         report_id = _text(msg.get("report_id"), "report_id", 256)
                         valid = msg.get("adjudicated_valid")
@@ -718,9 +750,14 @@ class QaStoreMixin:
                                 "report generation/commission does not match scope",
                                 candidate_msg_ids=candidate_msg_ids,
                             )
-                        self._qa_planner_phase(caller, commission["phase"])
+                        if caller is not None:
+                            self._qa_planner_phase(caller, commission["phase"])
+                        # A desk/operator ruling, or the bound lead of the lane that
+                        # owns the spec, reaches a commission outside its lineage.
                         if report["from_stream_id"] == actor or (
-                            commission["coordinator"] and not _authorized_lineage(conn, caller, commission)
+                            caller is not None and commission["coordinator"]
+                            and not _authorized_lineage(conn, caller, commission)
+                            and not _lane_lead_owns(conn, caller, spec)
                         ):
                             raise QaError(
                                 "qa_unauthorized",
@@ -732,7 +769,17 @@ class QaStoreMixin:
                                 "commission already selected its representative report",
                                 report_id=commission["report_id"],
                             )
-                        changed = (
+                        prior = conn.execute(
+                            "SELECT * FROM v2_qa_adjudications WHERE report_id=? AND ruling_id=?",
+                            (report_id, ruling_id),
+                        ).fetchone() if ruling_id else None
+                        if prior is not None and bool(prior["adjudicated_valid"]) != valid:
+                            raise QaError(
+                                "qa_ruling_conflict",
+                                "ruling already recorded a different verdict for this report",
+                                ruling_id=ruling_id,
+                            )
+                        changed = prior is None and (
                             commission["report_id"] is None
                             or bool(commission["adjudicated_valid"]) != valid
                         )
@@ -749,8 +796,11 @@ class QaStoreMixin:
                                     commission["msg_id"],
                                 ),
                             )
+                        if changed or (ruling_id and prior is None):
+                            # A ruling is recorded even when the verdict is unchanged;
+                            # the commission row is then left untouched.
                             conn.execute(
-                                "INSERT INTO v2_qa_adjudications(report_id,adjudicated_valid,actor,actor_generation,reason,created_at) VALUES(?,?,?,?,?,?)",
+                                "INSERT INTO v2_qa_adjudications(report_id,adjudicated_valid,actor,actor_generation,reason,created_at,ruling_id) VALUES(?,?,?,?,?,?,?)",
                                 (
                                     report_id,
                                     int(valid),
@@ -758,6 +808,7 @@ class QaStoreMixin:
                                     actor_generation,
                                     reason,
                                     time.time(),
+                                    ruling_id,
                                 ),
                             )
                         result = {
@@ -768,6 +819,13 @@ class QaStoreMixin:
                             "cycle": cycle,
                             "changed": changed,
                         }
+                        if ruling_id:
+                            stored = prior or conn.execute(
+                                "SELECT * FROM v2_qa_adjudications WHERE report_id=? AND ruling_id=?",
+                                (report_id, ruling_id),
+                            ).fetchone()
+                            result.update(ruling_id=ruling_id, replayed=prior is not None,
+                                          adjudication=dict(stored))
                     elif verb == "diagnose":
                         ident = _text(msg.get("diagnosis_id"), "diagnosis_id", 128)
                         diagnosis = _text(msg.get("diagnosis"), "diagnosis")

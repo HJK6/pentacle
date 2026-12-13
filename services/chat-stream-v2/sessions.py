@@ -879,6 +879,31 @@ class Sessions:
             overlay = {"title": title, "display_name": title, "title_source": "agent"} if title else {}
             return self._cache(row, **overlay)
 
+    async def may_mutate_seat(self, auth: dict[str, Any] | None,
+                              target_row: dict[str, Any] | None) -> str | None:
+        """The one rule for changing another seat: None when the caller is the
+        target itself (verified, same generation), its direct parent (verified),
+        the bound front desk principal, or the operator; otherwise the refusal
+        code. A daemon service principal is the daemon itself and passes like
+        the operator. `close`, `reparent` and `compact` keep stricter paths."""
+        auth = auth if isinstance(auth, dict) else {}
+        if auth.get("operator_authenticated") or auth.get("service_authenticated"):
+            return None
+        target = target_row if isinstance(target_row, dict) else {}
+        caller = str(auth.get("stream_id") or "").strip() if auth.get("token_verified") else ""
+        target_id = str(target.get("stream_id") or "").strip() or (
+            f"{target['host']}:{target['session_name']}" if target.get("host") and target.get("session_name") else "")
+        if caller and target_id and str(target.get("status") or "open") == "open":
+            if caller == target_id and auth.get("session_generation") == target.get("session_generation"):
+                return None
+            if caller == str(target.get("parent_stream_id") or "").strip():
+                return None
+            if await self.assistant.manager_holds(auth):
+                return None
+        # Logged for one release so a legitimate cross-seat caller is visible.
+        log.warning("seat mutation refused caller=%s target=%s", caller or "unverified", target_id or "missing")
+        return "seat_mutation_unauthorized"
+
     async def resolve(self, msg: dict[str, Any]) -> tuple[str, str]:
         """Resolve the target the daemon was addressed with, accepting every
         wire form a real consumer sends: `stream_id`, `host`+`session_name`, or
@@ -1196,6 +1221,12 @@ class Sessions:
         ).strip()
 
         holder, by_front_desk = await self.assistant.authorize_role(target, role, auth)
+        if role == "lead":
+            # `lead` is read as authority (QA, work lanes, reports), so it takes
+            # the one seat-mutation rule; nexus and protected roles stay stricter.
+            code = await self.may_mutate_seat(auth, {**target, "stream_id": stream_id})
+            if code:
+                raise VerbError(code, "role=lead requires the seat itself, its parent, the front desk or the operator")
 
         if role == "nexus":
             # `operator` is the daemon-minted operator_authenticated context: a
