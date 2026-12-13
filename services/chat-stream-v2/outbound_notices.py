@@ -794,12 +794,18 @@ class OutboundNoticeQueue:
         return created is not None and time.time() - created >= PROOF_TERMINAL_BOUND_S
 
     async def _settle_unproved(self, row: dict[str, Any]) -> str:
-        await self._terminal(
+        if await self._terminal(
             row, f"unproved_after_deadline: no submission proof within {int(PROOF_SETTLE_S)}s",
             "inspect the recipient transcript for the notice marker; never resend automatically",
             undeliverable=True,
+        ):
+            return "terminal"
+        # Proof won the race; the next evidence-only claim completes it as delivered.
+        await self.store.fail_outbound_notice(
+            str(row["notice_id"]), owner=self.owner, error="submission_proof_pending",
+            next_attempt_at=time.time(), next_action="complete from the committed proof; never resend",
         )
-        return "terminal"
+        return "retry"
 
     @staticmethod
     def _past_settle_deadline(row: dict[str, Any]) -> bool:
@@ -819,7 +825,7 @@ class OutboundNoticeQueue:
 
     async def _terminal(self, row: dict[str, Any], reason: str, next_action: str,
                         *, disposition: str | None = None, undeliverable: bool = False,
-                        failure_code: str | None = None) -> None:
+                        failure_code: str | None = None) -> bool:
         committed = await self.store.terminal_outbound_notice(
             str(row["notice_id"]),
             owner=self.owner,
@@ -848,6 +854,7 @@ class OutboundNoticeQueue:
                 await callback(row, reason, next_action)
             except Exception:  # noqa: BLE001 - terminal state is already durable
                 log.exception("outbound notice terminal callback failed notice=%s", row.get("notice_id"))
+        return bool(committed)
 
     async def settle_expired_receipts(self) -> list[str]:
         """One bounded pass over standalone receipts past the settle deadline."""

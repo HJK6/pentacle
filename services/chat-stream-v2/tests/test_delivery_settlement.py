@@ -767,3 +767,23 @@ def test_bare_send_admission_does_not_settle():
         assert await queue.settle_expired_receipts() == []
         assert (await store.get_send_receipt("hosta:parent", "s-admit"))["delivery"] != "unproved_after_deadline"
     _send_run(body)
+
+
+def test_linked_tell_proved_just_before_expiry_keeps_delivered_path(clock):
+    async def body(store):
+        class _ProvedMeanwhile:
+            async def deliver_outbound_notice(self, message, *, check_existing=False):
+                from comms import payload_digest
+                reply = {"tell_id": message["tell_id"], "delivery_status": "delivered", "submission_confirmed": True}
+                await store.put_tell_delivery(message["tell_id"], {
+                    "payload_digest": payload_digest("hosta:parent", "x"), "reply": reply, "delivery": reply})
+                return {"type": "tell.ok", "delivery_status": "proof_pending", "submission_confirmed": False,
+                        "proof_state": "pending"}
+
+        queue = OutboundNoticeQueue(store, _ProvedMeanwhile(), config=_config())
+        await _enqueue(queue, "n-raced", age_s=PAST)
+        assert await queue.deliver_now("n-raced") is False
+        row = await _row(store, "n-raced")
+        assert row["terminal_at"] is None and row["lease_owner"] is None
+        assert await _outcomes(store) == []
+    _run(body)

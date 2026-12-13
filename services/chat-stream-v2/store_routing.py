@@ -3239,6 +3239,13 @@ class _RoutingStoreMixin:
 
         def _op(conn: sqlite3.Connection) -> bool:
             with conn:
+                if reason.startswith("unproved_after_deadline") and conn.execute(
+                        "SELECT 1 FROM v2_tell_deliveries t JOIN v2_outbound_notices n ON n.tell_id=t.tell_id "
+                        "WHERE n.notice_id=? AND json_valid(t.reply) "
+                        "AND json_extract(t.reply,'$.delivery.delivery_status')='delivered'",
+                        (notice_id,)).fetchone():
+                    # Positive proof committed first: expiry writes nothing.
+                    return False
                 cur = conn.execute(
                 """UPDATE v2_outbound_notices
                    SET terminal_at=?, terminal_reason=?, last_error=?, next_action=?,
