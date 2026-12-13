@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Change another seat's title, visibility, status card or `lead` role, or name it as a spawn parent, only as that seat, its parent, the front desk or the operator; anyone else gets `seat_mutation_unauthorized`. A report is accepted only from its own verified seat (or the operator) and otherwise refused `report_unauthorized`. See [seat mutation authority](services/agent-orch/README.md#seat-mutation-authority).
+- Let the lane lead adjudicate any QA commission on its spec, and the front desk or operator rule with `agent-orch spec-issue adjudicate --ruling <id>`; `spec-issue show` lists the recorded rulings. See [QA dispatch counter](docs/qa-dispatch-counter.md).
 - Start account seats on WSL hosts without a Windows-interop stall: seats and account checks there get a live `WSL_INTEROP`, and a launch waits for at most the one account check already running on its host. See [provider accounts](docs/provider_accounts.md).
 - Let an agent send a card kind and structured details with a question (`agent-orch prompt ask --kind`, `--card-file`, `--kind review`), delivered to clients with every answer path unchanged, and tell the asking seat when a question is snoozed to a new time. See [typed question cards](docs/typed_question_cards.md).
 
