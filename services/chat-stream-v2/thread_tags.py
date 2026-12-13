@@ -31,6 +31,7 @@ HEARTBEAT_IDLE = "heartbeat.idle_minutes"
 # Last timer self-report; passive is refused until a recent ping proves the loaded timer supports it.
 HEARTBEAT_TIMER = "heartbeat.timer"
 TIMER_PROOF_S = 900
+PASSIVE_TIMER_VERSION = 2
 DEFAULTS = {
     REQUIRED: "off", KINDS: "goal,lane", FILING: "off", DELIVERY_SHADOW: "on", REQUEST_DELIVERY: "off",
     SUBSCRIPTION_DELIVERY: "on", PARENT_REPORT_DELIVERY: "on", SUBSCRIBER_TIMING: "on",
@@ -194,7 +195,7 @@ def set_setting(conn, name, value):
         raise ValueError("thread_setting_retired")
     if name == HEARTBEAT_MODE and value == "passive":
         timer = heartbeat_timer(conn)
-        if (timer is None or "passive" not in timer["modes"]
+        if (timer is None or timer["version"] < PASSIVE_TIMER_VERSION or "passive" not in timer["modes"]
                 or not 0 <= datetime.now(timezone.utc).timestamp() - timer["at"] <= TIMER_PROOF_S):
             raise ValueError("heartbeat_timer_upgrade_required")
     conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -313,6 +314,10 @@ def heartbeat_timer(conn):
 
 
 def record_heartbeat_timer(conn, timer, now):
+    """Keep the latest timer's own report; a legacy ping without one withdraws any earlier proof."""
+    if timer is None:
+        conn.execute("DELETE FROM kv WHERE k=?", (HEARTBEAT_TIMER,))
+        return
     conn.execute("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                  (HEARTBEAT_TIMER, json.dumps(timer | {"at": now}, sort_keys=True, separators=(",", ":"))))
 

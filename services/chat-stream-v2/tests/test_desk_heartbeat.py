@@ -346,3 +346,46 @@ def test_outside_incidents_record_their_own_failure_titles(tmp_path):
         with pytest.raises(ValueError, match="heartbeat_run_invalid"):
             await feature.ping(sample(now, "refused", "daemon_unreachable"), [], None)
     run(tmp_path, body)
+
+
+def test_a_silent_dispatch_behind_many_worked_ones_is_still_reported(tmp_path):
+    async def body(h):
+        from desk_heartbeat import DeskHeartbeat
+
+        server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
+                                 local_host="fixture")
+        feature = DeskHeartbeat(server)
+        await feature.initialize()
+        for index in range(25):
+            await h.route(f"worked-{index}")
+            await h.ingest("ASSIST_TEXT", f"Working on {index}", f"assistant-{index}")
+        fresh = await h.route("silent")
+        marker = (await feature.ping(sample(feature.clock()), [], None, TIMER))["dispatch"]
+        assert marker is not None and marker["id"] == fresh["dispatch_id"]
+    run(tmp_path, body)
+
+
+def test_a_legacy_or_wrong_version_ping_withdraws_the_passive_proof(tmp_path):
+    async def body(h):
+        from desk_heartbeat import DeskHeartbeat
+
+        server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
+                                 local_host="fixture")
+        feature = DeskHeartbeat(server)
+        await feature.initialize()
+
+        async def passive():
+            return await h.ledger.request("setting.set", {"name": "heartbeat.mode", "value": "passive"}, OPERATOR)
+
+        await feature.ping(sample(feature.clock()), [], None, TIMER)
+        # The loaded timer was rolled back: its next ping carries no report.
+        await feature.ping(sample(feature.clock()), [], None)
+        assert (await feature.status(OPERATOR))["timer"] is None
+        with pytest.raises(ValueError, match="heartbeat_timer_upgrade_required"):
+            await passive()
+        await feature.ping(sample(feature.clock()), [], None, {"version": 1, "modes": ["on", "off", "passive"]})
+        with pytest.raises(ValueError, match="heartbeat_timer_upgrade_required"):
+            await passive()
+        await feature.ping(sample(feature.clock()), [], None, TIMER)
+        assert (await passive())["value"] == "passive"
+    run(tmp_path, body)

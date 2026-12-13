@@ -479,3 +479,31 @@ def test_a_stale_local_desk_with_an_unanswered_dispatch_mails_once(tmp_path):
     # Once the desk answers checks again, the still-unanswered dispatch is its own case.
     assert [mail["reason"] for mail in f.mails] == ["target_invalid", "dispatch_unanswered"]
     assert f.mails[1]["stream"] == "fixture:desk"
+
+
+@pytest.mark.parametrize("result", ["mail_unavailable", "failed"])
+def test_a_desk_mail_that_did_not_go_never_hides_a_later_outage(tmp_path, result):
+    f = passive_start(tmp_path)
+    original = f.mail
+    f.mail = lambda path, record: result
+    f.readable = False
+    step(f, tmp_path, 2)
+    f.mail = original
+    f.answer = False
+    step(f, tmp_path, 3)
+    assert [mail["reason"] for mail in f.mails] == ["daemon_unreachable"]
+
+
+def test_an_uncertain_desk_mail_still_absorbs_the_outage(tmp_path):
+    f = passive_start(tmp_path)
+    f.readable = False
+    f.crashes = True
+    step(f, tmp_path)
+    with pytest.raises(Interrupted):
+        step(f, tmp_path)
+    f.crashes = False
+    step(f, tmp_path)
+    assert read_json(tmp_path / "state.json")["episode"]["reported"] == "unknown"
+    f.answer = False
+    step(f, tmp_path, 3)
+    assert f.sent == 1

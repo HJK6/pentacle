@@ -283,8 +283,8 @@ class Timer:
         outage = self.state["outage"]
         if outage["count"] < OUTAGE_PINGS or self.state["mode"] not in SUPERVISED:
             return
-        # An open desk incident that already mailed may be this same outage.
-        if (desk := self.state.get("episode")) and desk.get("reported") not in (None, "intent"):
+        # An open desk incident whose mail was sent, or may have been, can be this same outage.
+        if (desk := self.state.get("episode")) and desk.get("reported") in ("sent", "unknown"):
             return
         episode = self.state.get("outage_episode")
         if episode is None:

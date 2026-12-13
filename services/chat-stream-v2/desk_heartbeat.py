@@ -21,8 +21,6 @@ import thread_tags as tags
 
 LOG = logging.getLogger(__name__)
 SILENCE_S = 900
-# A pending operator dispatch older than this is not reported to the timer.
-DISPATCH_WINDOW_S = 86_400
 RUN_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 STREAM = re.compile(r"[A-Za-z0-9_.-]{1,80}:[A-Za-z0-9_.-]{1,100}")
 OUTCOMES = {
@@ -179,36 +177,43 @@ class DeskHeartbeat:
         return "local" if self.timer_desk(row) else "unverified"
 
     def pending_dispatch(self, conn, row):
-        """Oldest landed operator dispatch to this desk with no publication and no desk work since."""
+        """Oldest landed operator dispatch to this desk generation with no publication and no desk work since."""
         if row is None:
             return None
         composite = self.server.assistant_composite
-        cutoff = datetime.fromtimestamp(self.clock() - DISPATCH_WINDOW_S, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-        routes = conn.execute(
+        candidates = []
+        for route in conn.execute(
             """SELECT dispatch_id,route_json FROM v2_assistant_composite_routes r
                WHERE stream_id=? AND routing_state='resolved' AND delivery_state='landed'
                  AND dispatch_id IS NOT NULL AND actor_stream_id LIKE 'operator:%'
-                 AND route_target=? AND coalesce(route_target_generation,?)=? AND updated_at>=?
+                 AND route_target=? AND route_target_generation=?
                  AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
                                  WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id)
-               ORDER BY created_at,route_id LIMIT 20""",
-            (composite.config.stream_id, row["stream_id"], row["session_generation"],
-             row["session_generation"], cutoff)).fetchall()
-        for route in routes:
+               ORDER BY created_at,route_id""",
+            (composite.config.stream_id, row["stream_id"], row["session_generation"])):
             try:
                 meta = json.loads(route["route_json"] or "{}")
             except ValueError:
                 continue
             landed = epoch((meta.get("timings") or {}).get("landed_at"))
-            if meta.get("desk_dispatch") or landed is None:
-                continue
-            placeholders = ",".join("?" * len(GENUINE_ACTIVITY))
-            if conn.execute(
-                f"""SELECT 1 FROM session_event_tail WHERE recorded_at>? AND stream_id=?
-                    AND json_extract(event_json,'$.kind') IN ({placeholders}) LIMIT 1""",
-                (landed, row["stream_id"], *GENUINE_ACTIVITY)).fetchone():
-                continue
-            return {"id": route["dispatch_id"], "delivered_at": landed}
+            if not meta.get("desk_dispatch") and landed is not None:
+                candidates.append((route["dispatch_id"], landed))
+        if not candidates:
+            return None
+        # Walk back only to the latest desk work, or to the oldest candidate if there is none since.
+        oldest, latest = min(landed for _, landed in candidates), None
+        for event in conn.execute(
+            """SELECT recorded_at,json_extract(event_json,'$.kind') AS kind FROM session_event_tail
+               WHERE stream_id=? AND session_created_at=? ORDER BY event_id DESC""",
+            (row["stream_id"], row["created_at"])):
+            if event["recorded_at"] <= oldest:
+                break
+            if event["kind"] in GENUINE_ACTIVITY:
+                latest = event["recorded_at"]
+                break
+        for dispatch_id, landed in candidates:
+            if latest is None or landed >= latest:
+                return {"id": dispatch_id, "delivered_at": landed}
         return None
 
     async def status(self, auth):
@@ -252,8 +257,7 @@ class DeskHeartbeat:
                 for row in pending:
                     tags.record_heartbeat_run(conn, row, now, live=False)
                 tags.record_heartbeat_run(conn, current, now, live=True, outage=outage)
-                if timer is not None:
-                    tags.record_heartbeat_timer(conn, timer, now)
+                tags.record_heartbeat_timer(conn, timer, now)
                 desk = self.desk(conn)
                 return tags.heartbeat_settings(conn) | {
                     "accepted": [*(row["id"] for row in pending), current["id"]],
