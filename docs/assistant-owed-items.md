@@ -39,8 +39,54 @@ Each outbox pass queues an overdue open item for the currently bound desk. The d
 
 `PENTACLE_ASSISTANT_OWES_REQUIRED` defaults off. When enabled, a final prose reply to an operator-written dispatch must provide `--owes`. All batch members must be operator-written for this requirement. Desk dispatches, scoped or outside-assistant input, status acknowledgments, questions, other reply kinds and proactive notes do not trigger it. Other owed features work with the switch off. Existing-key retries are compared before this requirement is evaluated.
 
+## Per-reminder follow-up
+
+Two outcomes stay separate. A **desk promise** closes on delivery evidence or a valid operator change, as above. A **private task reminder** stays open until the user marks it done or cancels it; sending or reading a nudge never completes it, and `--closes`, `--delivered-by`, `--withdrawn-by` and `--superseded-by` refuse a task (`assistant_owed_task_close_invalid`). A record with no follow-up row is the legacy one-shot and behaves exactly as before.
+
+### Setting
+
+One setting per reminder: an interval, an optional daily local time with an IANA timezone, and extra notices of `0`, a count (up to 1000) or `unlimited`. That covers three choices: once (`0`), bounded (`N` extra at an interval) and until done (`unlimited`, usually a daily local time). Intervals are 60 seconds to 366 days; a local time needs a whole number of days. Invalid values refuse atomically (`assistant_owed_followup_invalid`).
+
+Additive side tables hold it; `v2_assistant_owed` keeps its shape:
+
+- `v2_assistant_owed_followup`: kind (`promise` or `task`), the task text, the setting, schedule `revision`, state (`active` or `paused`), `next_at`, `sent`, and the last accepted operator message.
+- `v2_assistant_owed_receipt`: one row per delivered notice, keyed `<owed-id>:<revision>:<occurrence>`, with the publication key of a task nudge, a `stale` state for a late callback after an edit, and the count of collapsed slots.
+
+### Task reminders
+
+```sh
+agent-orch assistant owed remind --message-id <operator-message> --text "<approved text>" \
+  --local-time 09:00 --tz America/Chicago --extra unlimited
+agent-orch assistant owed remind --message-id <id> --text "..." --at +2h --every 1d --extra 2
+```
+
+`--message-id` is the user's message that asked for it; the same message and text return the original reminder. A task takes no spec or lane. Its text lives only in the follow-up table: the owed `label` is the generic `private task reminder`, so briefs, lane summaries and outbox notices never carry it. `show` and `list` return it to the operator and current desk only.
+
+A nudge is one proactive prose publication in the private Bart chat (note type `reminder`, ref `owed:<id>`, key `reminder:<id>:r<revision>:o<occurrence>`), written by the daemon as the bound desk. No model runs and nothing goes to a lane or the outbox. The guard, receipt, publication and next time commit in one `BEGIN IMMEDIATE`, so an edit, pause, snooze or completion either lands first and voids the send, or lands after it; there is no uncertain attempt to retry. Live fan-out and push run after the commit and are best-effort; the durable event is the delivery. With no valid binding the reminder stays due and sends on a later pass.
+
+### Desk promises
+
+A promise with a setting gets internal follow-ups to the current desk through the existing `owed_due` outbox kind (id `owed_due:<id>:r<revision>:o<n>:<desk>:<generation>`, generation-fenced, so handoff follows the current desk). The first follow-up is armed from the first delivered due notice. Its guard retires a stale revision, a closed item or a changed binding; the delivered callback, or the tick if the callback was lost, writes the receipt and arms the next one. Only a current-revision receipt advances the schedule. An ignored promise stays open and visible; only the desk judges it.
+
+```sh
+agent-orch assistant owed open --label "result" --message-id <id> --due +2h --followup-interval 30m --followup-extra 1
+agent-orch assistant owed edit <owed-id> --by-message <operator-message> --followup-interval 1h
+```
+
+The reviewed default is one extra notice 30 minutes after the first delivered due notice. It is **off** and needs operator approval to turn on: it applies only to promises opened while `PENTACLE_ASSISTANT_OWED_PROMISE_FOLLOWUP_DEFAULT` is `1`, `true`, `yes` or `on`. An explicit `--followup-interval` always works. Nothing in this change sets that switch.
+
+### Schedule, restart and clock
+
+The existing five-second outbox pass runs the due check from `next_at` with a read-only probe; nothing waits on the heartbeat. After every send, resume or edit, `next_at` is computed after the current time, so a long outage collapses to one nudge (the receipt records how many slots were skipped) and a restart cannot flood. Interval repeats keep their cadence from the scheduled time. A local time that does not exist on a spring-forward day fires at the next valid local minute; a repeated one fires once, on its first pass, because each daily slot is keyed by its local date.
+
+### Changes and replies
+
+`done`, `cancel`, `snooze --until`, `pause`, `resume` and `edit` each require `--by-message <the user's message>`, which must be a later operator-written message and is never reused for a different change (an exact replay is a no-op). Every change bumps the schedule revision, which retires any queued notice for the old one. A snooze moves the next occurrence only, with no repeats before it expires, then the normal slots resume; pause, resume, edit and cancel affect that reminder alone.
+
+The reminder is resolved from the message's reply target: a reply to a nudge maps through the receipt table to exactly one reminder. Without a reply target, the only open task that has been nudged is used; otherwise the verb refuses with `assistant_owed_reminder_ambiguous` and the candidate ids, and nothing changes. An explicit id that disagrees with the reply target is refused. A reply to a nudge is admitted even though a nudge is a proactive note (other proactive notes still refuse with `assistant_explicit_reply_unresolved`), and its dispatch carries `reminder_ref: <owed-id>` so the desk runs the verb without guessing. A reply to an ended reminder is admitted; the verb reports it is already closed and nothing re-arms. The desk handles the reply; the daemon does not parse a bare "done".
+
 ## Validation and release boundary
 
-Unit tests cover transactional open/close, replay, authorization, evidence, archived messages, refs, due state and a prior-release reader. Socket smoke tests run an isolated daemon child with the actual server/store/outbox/CLI and a synthetic provider, covering publish and send-file. They require the repository's isolated tmux test namespace even though no model is invoked.
+Unit tests cover transactional open/close, replay, authorization, evidence, archived messages, refs, due state and a prior-release reader. `tests/test_owed_followup.py` runs the follow-up cases on a virtual clock over 30 days: all three choices, restart collapse, handoff, edits, pause, snooze, cancellation at dispatch, both daylight-saving transitions, stale receipts, callback loss, wrong-recipient and private-text checks, and a reply of done to the actual nudge that stops the next day's send. Socket smoke tests run an isolated daemon child with the actual server/store/outbox/CLI and a synthetic provider, covering publish and send-file. They require the repository's isolated tmux test namespace even though no model is invoked.
 
-This source change does not enable the switch, publish guidelines, migrate live records or authorize deployment. Rollback leaves the additive table unread and preserves all existing row shapes; disabling the switch removes its sole new mandatory-field refusal.
+This source change does not enable the switch, create or change a live reminder or setting, publish guidelines, migrate live records or authorize deployment. The new tables are created empty on start. Rollback leaves the additive table unread and preserves all existing row shapes; disabling the switch removes its sole new mandatory-field refusal.
