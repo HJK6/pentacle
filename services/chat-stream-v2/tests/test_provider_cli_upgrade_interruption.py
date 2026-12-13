@@ -336,6 +336,70 @@ def test_g1_a_terminal_write_from_a_stale_record_is_refused(tmp_path, monkeypatc
     run(go())
 
 
+def test_g1_abandon_after_a_committed_promotion_finishes_done(tmp_path, monkeypatch, request):
+    """QA2 F-2: a park after the promotion receipt committed (for example a failed done write) is never
+    abandoned while the pin names this operation; abandon finishes the promotion instead."""
+    async def go():
+        j = await Journey.open(tmp_path, monkeypatch)
+        rows = {"ordering": "receipt_then_parked-abandon"}
+        try:
+            gate = pin_barrier(monkeypatch, "after")
+            await j.upgrades.start({"provider": j.provider, "version": j.entry["version"]}, AUTH)
+            try:
+                await asyncio.wait_for(gate["reached"].wait(), timeout=60)
+            except asyncio.TimeoutError:
+                evidence(request, rows)
+                inconclusive("the promotion receipt was never reached")
+            task = j.upgrades.tasks[j.provider]
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await raw(j, lambda v: {**v, "state": "parked", "parked_from": "promoting", "park_reason": "store_error",
+                                    "next_action": "fix the named cause, then rerun provider upgrade, or provider cancel, or provider abandon"})
+            rows["parked"] = await observe(j, "parked_after_receipt")
+            try:
+                result = await j.upgrades.abandon(j.provider, "operator ack", AUTH)
+                rows["abandon"] = {"state": result.get("state")}
+            except Exception as exc:  # noqa: BLE001 - an observation
+                rows["abandon"] = {"refused": getattr(exc, "code", repr(exc))}
+            rows["final"] = final = await observe(j, "final")
+            evidence(request, rows)
+            assert final["state"] != "abandoned", ("abandoned while the pin names this operation", final["state"])
+            await g1_oracle(j, final, {})
+        finally:
+            j.close()
+    run(go())
+
+
+def test_g1_cancel_racing_a_driver_cell_write_still_rolls_back_on_revision_3(tmp_path, monkeypatch, request):
+    """QA2 F-1 class: an acknowledged cancel that commits just before a stale driver cell write."""
+    async def go():
+        j = await Journey.open(tmp_path, monkeypatch)
+        rows = {"ordering": "cancel_racing_cell_write"}
+        try:
+            real = j.upgrades.write
+            fired = []
+
+            async def hooked(value, event=None):
+                if (not fired and event and event.get("cell") == "host-a:repin" and event.get("state") == "rolling"
+                        and value.get("state") == "rolling"):
+                    fired.append(value.get("record_revision"))
+                    rows["cancel_ack"] = (await j.upgrades.cancel(j.provider, AUTH))["state"]
+                return await real(value, event)
+            j.upgrades.write = hooked
+            await j.upgrades.start({"provider": j.provider, "version": j.entry["version"]}, AUTH)
+            rows["driver_end"] = repr(await j.idle())
+            rows["fired"] = fired
+            rows["final"] = final = await observe(j, "final")
+            evidence(request, rows)
+            if not fired:
+                inconclusive("the cell write was never reached")
+            assert rows["cancel_ack"] == "rolling_back"
+            await g1_oracle(j, final, {"state": "rolling_back"})
+        finally:
+            j.close()
+    run(go())
+
+
 # == group 2: hold replaced or a new seat between settlement and restore ==================================
 
 @pytest.mark.parametrize("change", ["hold_replaced", "seat_appeared"])

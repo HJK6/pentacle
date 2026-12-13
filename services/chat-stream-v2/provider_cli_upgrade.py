@@ -627,6 +627,10 @@ class Upgrades:
                 raise Step("provider_upgrade_not_open")
             if value["state"] != "parked":
                 raise Step("provider_upgrade_not_parked", state=value["state"])
+            prior = await self.promotion_receipt(value)
+            if prior is not None:
+                # The pin names this operation's promotion: it is finished, never abandoned.
+                return await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
             unresolved = await self.runtime.run(lambda a: owned_open(a, value))
             if unresolved:
                 raise unresolved_step(unresolved)
@@ -673,16 +677,25 @@ class Upgrades:
                 value = await self.load(provider)
                 if not is_open(value) or value["state"] == "parked":
                     return
-                if value["state"] == "staging":
-                    await self.staging(value)
-                elif value["state"] == "rolling":
-                    if not await self.rolling(value):
-                        return
-                elif value["state"] == "rolling_back":
-                    if not await self.rolling_back(value):
-                        return
-                elif value["state"] == "promoting":
-                    await self.promote(value)
+                try:
+                    if value["state"] == "staging":
+                        await self.staging(value)
+                    elif value["state"] == "rolling":
+                        if not await self.rolling(value):
+                            return
+                    elif value["state"] == "rolling_back":
+                        if not await self.rolling_back(value):
+                            return
+                    elif value["state"] == "promoting":
+                        await self.promote(value)
+                except Step as exc:
+                    # A retry-class step, such as a stale write refused after an operator cancel, re-reads the
+                    # record and continues from its current state; it never parks the operation.
+                    if classify(exc.code) != "retry":
+                        raise
+                    log.info("subsystem=provider_cli_upgrade action=driver_retry provider=%s code=%s", provider, exc.code)
+                    if exc.code != "upgrade_record_changed":
+                        await self.sleep(RETRY_EVERY)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - an operation never dies silently
@@ -792,11 +805,29 @@ class Upgrades:
             await self.sleep(RETRY_EVERY)
         return True
 
+    async def patch(self, value, mutate, event=None):
+        """Write a driver-owned field (a cell, hold or canary). A concurrent operator write such as cancel is
+        kept: on a stale-record refusal the change is re-applied to the current record of the same open
+        operation. Operation state changes never use this; they stay compare-and-swap."""
+        for _ in range(5):
+            try:
+                return await self.write(mutate(value), event)
+            except Step as exc:
+                if exc.code != "upgrade_record_changed":
+                    raise
+                current = await self.load(value["provider"])
+                if not is_open(current) or current["operation_id"] != value["operation_id"]:
+                    raise
+                value = current
+        raise Step("upgrade_record_changed")
+
     async def set_cell(self, value, key, **changes):
-        cells = dict(value["cells"])
-        cells[key] = {**cells[key], **changes}
-        return await self.write({**value, "cells": cells}, {"cell": key, **{k: v for k, v in changes.items()
-                                                             if k in {"state", "reason", "seats"}}})
+        def mutate(v):
+            cells = dict(v["cells"])
+            cells[key] = {**cells[key], **changes}
+            return {**v, "cells": cells}
+        return await self.patch(value, mutate, {"cell": key, **{k: v for k, v in changes.items()
+                                                                if k in {"state", "reason", "seats"}}})
 
     async def recover(self, value, key):
         """A roll interrupted by a restart, or a revert deferred for lack of an owned hold. Services are
@@ -812,7 +843,7 @@ class Upgrades:
             canary = (await self.load(provider)).get("canary")
             if canary and canary.get("cell") == key:
                 await self.effects.close_canary(provider, canary)
-                await self.write({**await self.load(provider), "canary": None})
+                await self.patch(await self.load(provider), lambda v: {**v, "canary": None})
             await self.ready_to_mutate(host, provider, cell["account"], hold)
             # Every owned attempt settles from durable evidence first; an unsettled one parks.
             await self.settle_cell(provider, key)
@@ -838,6 +869,8 @@ class Upgrades:
         timeouts = 0
         while True:
             value = await self.load(value["provider"])
+            if value["state"] != "rolling":
+                return "stopped"  # cancelled or parked meanwhile: rollback or the operator owns the cell now
             if value["cells"][key]["state"] == "rolling":
                 # An interrupted roll, or a revert deferred for lack of an owned hold, settles first.
                 try:
@@ -869,12 +902,15 @@ class Upgrades:
                 value = await self.load(value["provider"])
                 if not await self.entry_unchanged(value):
                     # A manual pin-set governs at once; the operation parks instead of classifying the cell.
+                    value = await self.set_cell(value, key, pending_failure=None)
                     await self.park(value, "provider_entry_changed", cell=key)
                     return "parked"
                 if kind == "hard":
-                    await self.transition(value, "rolling_back", reason=exc.code, failed_cell=key)
+                    cells = {**value["cells"], key: {**value["cells"][key], "pending_failure": None}}
+                    await self.transition({**value, "cells": cells}, "rolling_back", reason=exc.code, failed_cell=key)
                     return "reverted"
                 if kind == "park":
+                    value = await self.set_cell(value, key, pending_failure=None)
                     await self.park(value, exc.code, **{"cell": key, **exc.detail})
                     return "parked"
                 if exc.detail.get("other_operation"):
@@ -918,8 +954,7 @@ class Upgrades:
             peer_op = await self.load(peer)
             waits = bool(is_open(peer_op) and owner == "provider upgrade " + peer_op["operation_id"])
             raise Step("upgrade_host_held", **({"other_operation": True} if waits else {}))
-        holds = {**value.get("holds", {}), host: row}
-        await self.write({**value, "holds": holds}, {"hold": host})
+        await self.patch(value, lambda v: {**v, "holds": {**(v.get("holds") or {}), host: row}}, {"hold": host})
         return row
 
     async def hold_is(self, host, row):
@@ -951,10 +986,9 @@ class Upgrades:
                 if current == row:
                     a.conn.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,))
         await self.runtime.run(delete, settle_on_cancel=True)
-        value = await self.load(value["provider"])
-        holds = dict(value.get("holds") or {})
-        holds.pop(host, None)
-        await self.write({**value, "holds": holds}, {"hold_released": host})
+        await self.patch(await self.load(value["provider"]),
+                         lambda v: {**v, "holds": {h: r for h, r in (v.get("holds") or {}).items() if h != host}},
+                         {"hold_released": host})
 
     async def generation(self, value, cell):
         digits = value["version"].replace(".", "")
@@ -1229,11 +1263,11 @@ class Upgrades:
         name = request["session_name"]
         canary = {"host": cell["host"], "session_name": name, "request": request, "hold": hold,
                   "account": cell["account"], "generation": binding.generation, "cell": key}
-        value = await self.write({**value, "canary": canary}, {"canary": key})
+        value = await self.patch(value, lambda v: {**v, "canary": canary}, {"canary": key})
         try:
             async def on_seat(seat):
                 current = await self.load(value["provider"])
-                await self.write({**current, "canary": {**current["canary"], "seat_generation": seat}})
+                await self.patch(current, lambda v: {**v, "canary": {**v["canary"], "seat_generation": seat}})
             result = await self.effects.canary(value, {**request, "_marker": marker}, on_seat=on_seat)
         except Step:
             raise
@@ -1241,7 +1275,7 @@ class Upgrades:
             raise Step("upgrade_canary_failed", cause=_code(exc)) from None
         finally:
             value = await self.load(value["provider"])
-            await self.write({**value, "canary": None})
+            await self.patch(value, lambda v: {**v, "canary": None})
         admission = result.get("admission") or {}
         bound = result.get("binding") or {}
         candidate = (await self.target_pin(value))["providers"][value["provider"]]["artifacts"]
