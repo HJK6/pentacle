@@ -7,6 +7,16 @@ import pytest
 from provider_account_host import NativeHost
 from provider_accounts import AccountError
 
+
+@pytest.fixture(autouse=True)
+def _removable_tmp_path(tmp_path):
+    """Installed release trees are read-only by design; give the owner write
+    access back so pytest and the gate can remove the base temp directory."""
+    yield
+    for path in (tmp_path, *tmp_path.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            path.chmod(path.stat().st_mode | 0o700)
+
 @pytest.mark.parametrize("provider,platform",[("codex","macos"),("claude","macos"),("claude","wsl")])
 def test_host_final_home_activation_idempotence_and_wrong_login_isolation(tmp_path,provider,platform):
     private=tmp_path/"private"; private.mkdir(mode=0o700)
@@ -206,3 +216,311 @@ def test_host_adoption_refuses_unconfigured_symlinked_or_foreign_homes(tmp_path)
         result=host.handle('adopt',provider='codex',alias='ours',expected_generation='unenrolled',operation_id='y',generation='g')
         assert result['outcome']=='account_enrollment_failed'
         assert host.registry.active('codex','ours','host-a') is None
+
+
+# --- Upgrade release actions: stage, select and maintenance services --------
+
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+import provider_cli_release_host as release_host
+from provider_cli_artifact import platform_key
+from release_fixtures import Publisher
+
+
+@pytest.fixture
+def publisher(tmp_path, monkeypatch):
+    if shutil.which("gpg") is None:
+        pytest.skip("gpg is required for the signed manifest fixture")
+    value = Publisher(tmp_path, monkeypatch)
+    yield value
+    value.close()
+
+
+def release_config(tmp_path):
+    private = tmp_path / "private"; private.mkdir(mode=0o700, exist_ok=True)
+    root = private / "releases"
+    return {"host": "host-a", "registry": str(private / "registry.json"), "root": str(private / "homes"),
+            "release_root": str(root), "cells": {}}
+
+
+def recording_run(calls, team=None):
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[0] == "codesign":
+            return SimpleNamespace(returncode=0, stdout="", stderr=f"TeamIdentifier={team}\n")
+        return subprocess.run(argv, **kwargs)
+    return run
+
+
+OTHER_PLATFORM = "linux-arm64" if platform_key() != "linux-arm64" else "darwin-x64"
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("native", [True, False], ids=["native", "foreign-platform"])
+def test_release_stage_installs_read_only_and_repeats_the_same_receipt(tmp_path, publisher, provider, native):
+    platform = platform_key() if native else OTHER_PLATFORM
+    if provider == "codex":
+        publisher.codex("0.180.0", platform)
+    else:
+        publisher.claude("2.1.400", [platform])
+    version = "0.180.0" if provider == "codex" else "2.1.400"
+    calls = []
+    config = release_config(tmp_path)
+    receipt = release_host.stage(config, provider, version, platform,
+                                 run=recording_run(calls, release_host.TEAM_IDS[provider]))
+    executable = Path(receipt["executable"])
+    assert executable.is_relative_to(Path(config["release_root"]) / provider / version / platform)
+    assert receipt["artifact"]["native_sha256"] == hashlib.sha256(executable.read_bytes()).hexdigest()
+    assert receipt["artifact"]["provenance"].startswith(publisher.base)
+    assert not executable.stat().st_mode & 0o222
+    ran_version = any(c[-1] == "--version" for c in calls)
+    assert ran_version == native
+    if provider == "claude":
+        assert receipt["artifact"]["resource_sha256"] == receipt["artifact"]["native_sha256"]
+    publisher.files.clear()  # A repeat verifies the installed tree without any download.
+    again = release_host.stage(config, provider, version, platform, run=recording_run([], "unused"))
+    assert again == receipt
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("orphan", ["intact", "tampered"])
+def test_release_stage_recovers_a_tree_published_without_its_receipt(tmp_path, publisher, provider, orphan):
+    """A stage interrupted after the tree rename but before the receipt write is retried safely."""
+    platform = platform_key()
+    version = "0.180.0" if provider == "codex" else "2.1.400"
+    if provider == "codex":
+        publisher.codex(version, platform)
+    else:
+        publisher.claude(version, [platform])
+    config = release_config(tmp_path)
+    team = release_host.TEAM_IDS[provider]
+    receipt = release_host.stage(config, provider, version, platform, run=recording_run([], team))
+    target = Path(config["release_root"]) / provider / version / platform
+    (target.parent / (platform + ".receipt.json")).unlink()  # the helper died before the receipt
+    if orphan == "tampered":
+        executable = Path(receipt["executable"])
+        executable.parent.chmod(0o755)
+        executable.chmod(0o755)
+        executable.write_bytes(executable.read_bytes() + b"tampered")
+        executable.chmod(0o555)
+    if orphan == "intact":
+        again = release_host.stage(config, provider, version, platform, run=recording_run([], team))
+        assert again == receipt  # the published tree matched a fresh verified stage and keeps its receipt
+        assert not list(target.parent.glob(".stage-*"))
+    else:
+        with pytest.raises(AccountError, match="release_tree_changed"):
+            release_host.stage(config, provider, version, platform, run=recording_run([], team))
+        assert not (target.parent / (platform + ".receipt.json")).exists()
+        assert not list(target.parent.glob(".stage-*"))
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+@pytest.mark.parametrize("case", ["bad-signature", "wrong-checksum", "unsafe-member", "wrong-version-output",
+                                  "invalid-version", "missing-verifier", "unknown-key", "wrong-signer"])
+def test_release_stage_refusals_install_nothing_and_never_run_version_early(tmp_path, publisher, monkeypatch, provider, case):
+    if case == "unsafe-member" and provider == "claude":
+        pytest.skip("a Claude release is one binary, not an archive")
+    platform = platform_key()
+    version = "0.180.0" if provider == "codex" else "2.1.400"
+    options = {"bad_signature": case == "bad-signature", "bad_checksum": case == "wrong-checksum"}
+    if case == "wrong-version-output":
+        options["version_output"] = "something else"
+    if provider == "codex":
+        publisher.codex(version, platform, unsafe=case == "unsafe-member", **options)
+    else:
+        publisher.claude(version, [platform], **options)
+    expected = {"bad-signature": "release_signature_invalid", "wrong-checksum": "release_checksum_invalid",
+                "unsafe-member": "release_unsafe_member", "wrong-version-output": "release_version_mismatch",
+                "invalid-version": "release_request_invalid", "missing-verifier": "release_verifier_unavailable",
+                "unknown-key": "release_verifier_key_unknown", "wrong-signer": "release_signer_invalid"}[case]
+    if case == "invalid-version":
+        version = "0.180"
+    if case == "missing-verifier":
+        if provider == "codex":
+            monkeypatch.setitem(sys.modules, "cryptography.exceptions", None)
+        else:
+            monkeypatch.setattr(release_host.shutil, "which", lambda name: None)
+            monkeypatch.setattr(release_host.os.path, "exists", lambda path: False)
+    if case == "unknown-key":
+        if provider == "codex":
+            monkeypatch.setattr(release_host, "NPM_KEY_ID", "SHA256:another")
+        else:
+            from release_fixtures import foreign_signature
+            data = publisher.files[f"claude-code-releases/{version}/manifest.json"]
+            publisher.files[f"claude-code-releases/{version}/manifest.json.sig"] = foreign_signature(data)
+    calls = []
+    team = "WRONGTEAM" if case == "wrong-signer" else release_host.TEAM_IDS[provider]
+    if case == "wrong-signer" and sys.platform != "darwin":
+        pytest.skip("code signatures are checked on macOS only")
+    config = release_config(tmp_path)
+    with pytest.raises(AccountError) as refused:
+        release_host.stage(config, provider, version, platform, run=recording_run(calls, team))
+    assert str(refused.value) == expected
+    if case != "wrong-version-output":
+        assert not any(c[-1] == "--version" for c in calls)
+    target = Path(config["release_root"]) / provider / version
+    assert not (target / platform).exists() and not (target / (platform + ".receipt.json")).exists()
+
+
+def select_host(tmp_path, *, claude_roots=True):
+    config = release_config(tmp_path)
+    Path(config["release_root"]).mkdir(mode=0o700)
+    old = tmp_path / "old"; old.mkdir(); (old / "bin").mkdir()
+    (old / "bin" / "codex").write_text("old")
+    cells = {}
+    for key in ("codex:primary", "codex:spare", "claude:primary"):
+        cells[key] = {"enabled": True, "expected_provider_id": "id", "profile_ref": "p", "cwd": str(tmp_path),
+                      "executable": str(old / "bin" / "codex"), "version": "codex-cli 0.177.3",
+                      "executable_sha256": "a" * 64, "resource_root": str(old)}
+    if not claude_roots:
+        cells["claude:primary"].pop("resource_roots", None)
+    config["cells"] = cells
+    path = tmp_path / "private" / "host.json"
+    path.write_text(json.dumps(config)); path.chmod(0o600)
+    return NativeHost(config, config_path=path), path
+
+
+def staged_release(host, provider, version="0.180.0"):
+    root = Path(host.config["release_root"]) / provider / version / "darwin-arm64"
+    root.mkdir(parents=True)
+    executable = root / ("bin" if provider == "codex" else "")
+    executable.mkdir(exist_ok=True)
+    binary = executable / provider
+    binary.write_text("new " + version)
+    return {"provider": provider, "version": version, "platform": "darwin-arm64", "executable": str(binary),
+            "resource_root": str(root), "artifact": {"native_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}}
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_release_select_compare_and_set_restore_and_other_cells_preserved(tmp_path, provider):
+    host, path = select_host(tmp_path, claude_roots=False)
+    before = json.loads(path.read_text())
+    release = staged_release(host, provider)
+    result = host.handle_release("release-select", provider=provider, alias="primary", operation_id="op-1", release=release)
+    after = json.loads(path.read_text())
+    cell = after["cells"][provider + ":primary"]
+    assert cell["executable"] == release["executable"] and cell["executable_sha256"] == release["artifact"]["native_sha256"]
+    assert cell["version"] == ("codex-cli 0.180.0" if provider == "codex" else "0.180.0 (Claude Code)")
+    old = before["cells"][provider + ":primary"]
+    assert cell["resource_roots"] == {old["executable"]: old["resource_root"], release["executable"]: release["resource_root"]}
+    assert {k: v for k, v in after["cells"].items() if k != provider + ":primary"} == \
+        {k: v for k, v in before["cells"].items() if k != provider + ":primary"}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    # The same call repeats with the same receipt.
+    assert host.handle_release("release-select", provider=provider, alias="primary", operation_id="op-1", release=release) == result
+    restored = host.handle_release("release-select", provider=provider, alias="primary", operation_id="op-1", restore=True)
+    final = json.loads(path.read_text())["cells"][provider + ":primary"]
+    assert restored["restored"] and {k: final[k] for k in release_host.FIELDS} == {k: old[k] for k in release_host.FIELDS}
+    assert release["executable"] in final["resource_roots"]  # entries stay in place
+    assert host.handle_release("release-select", provider=provider, alias="primary", operation_id="op-1", restore=True)["restored"]
+
+
+def test_release_select_refuses_a_concurrent_write_and_an_unrelated_cell_edit(tmp_path, monkeypatch):
+    host, path = select_host(tmp_path)
+    release = staged_release(host, "codex")
+    real = release_host.tempfile.mkstemp
+    def racing(*args, **kwargs):
+        value = json.loads(path.read_text()); value["cells"]["codex:spare"]["version"] = "edited elsewhere"
+        path.write_text(json.dumps(value))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(release_host.tempfile, "mkstemp", racing)
+    with pytest.raises(AccountError, match="release_select_conflict"):
+        host.handle_release("release-select", provider="codex", alias="primary", operation_id="op-2", release=release)
+    assert json.loads(path.read_text())["cells"]["codex:spare"]["version"] == "edited elsewhere"
+    monkeypatch.setattr(release_host.tempfile, "mkstemp", real)
+    host.config = json.loads(path.read_text())
+    host.handle_release("release-select", provider="codex", alias="primary", operation_id="op-3", release=release)
+    value = json.loads(path.read_text()); value["cells"]["codex:primary"]["executable_sha256"] = "f" * 64
+    path.write_text(json.dumps(value))
+    with pytest.raises(AccountError, match="release_select_conflict"):
+        host.handle_release("release-select", provider="codex", alias="primary", operation_id="op-3", restore=True)
+
+
+def service_host(tmp_path, roots, *, stop=(), start=(), verify=None):
+    host, path = select_host(tmp_path)
+    host.config["maintenance_services"] = [{"name": "fixture-service", "providers": ["codex"], "stop": list(stop),
+                                            "start": list(start), **({"verify": verify} if verify else {}),
+                                            "process_roots": [str(r) for r in roots]}]
+    return host
+
+
+@pytest.mark.parametrize("case", ["release-root", "bound-executable", "contains-resource", "relative"])
+def test_maintenance_services_refuse_roots_covering_releases_or_bound_executables(tmp_path, case):
+    host, _ = select_host(tmp_path)
+    old = Path(host.config["cells"]["codex:primary"]["executable"]).parent
+    root = {"release-root": host.config["release_root"], "bound-executable": str(old),
+            "contains-resource": str(tmp_path), "relative": "relative/dir"}[case]
+    host.config["maintenance_services"] = [{"name": "s", "providers": ["codex"], "stop": [], "start": [],
+                                            "process_roots": [root]}]
+    with pytest.raises(AccountError, match="maintenance_services_invalid"):
+        host.handle_release("services-stop", provider="codex", operation_id="op-s", reconcile={"managed_launchers": []})
+
+
+FIXTURE_C = b"""#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "ignore") == 0) signal(SIGTERM, SIG_IGN);
+    for (int i = 0; i < 600; i++) usleep(100000);
+    return 0;
+}
+"""
+
+
+def _spawn_copy(directory, name, *args):
+    """A freshly built fixture process whose executed path lies in `directory`."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("a C compiler is required for the process fixture")
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / (name + ".c")
+    source.write_bytes(FIXTURE_C)
+    target = directory / name
+    subprocess.run([compiler, "-o", str(target), str(source)], check=True, capture_output=True)
+    return subprocess.Popen([str(target), *args])
+
+
+def test_services_stop_signals_only_declared_unmanaged_processes_and_start_repeats(tmp_path):
+    service_root = tmp_path / "service-root"
+    marker = tmp_path / "started"
+    host = service_host(tmp_path, [service_root], start=[["/usr/bin/touch", str(marker)]],
+                        verify=["/bin/test", "-f", str(marker)])
+    service = _spawn_copy(service_root, "service")
+    managed = _spawn_copy(service_root / "managed", "seat")
+    decoy = _spawn_copy(tmp_path / "elsewhere", "decoy")
+    try:
+        time.sleep(0.3)
+        result = release_host.services_stop(host, "codex", "op-s", {managed.pid})
+        assert [row["pid"] for row in result["signalled"]] == [service.pid]
+        assert service.wait(timeout=5) == -signal.SIGTERM
+        assert managed.poll() is None and decoy.poll() is None
+        assert release_host.services_start(host, "codex", "op-s")["started"] == ["fixture-service"]
+        marker.unlink()
+        assert release_host.services_start(host, "codex", "op-s")["repeat"] is True
+        assert not marker.exists()
+    finally:
+        for process in (service, managed, decoy):
+            if process.poll() is None:
+                process.kill()
+
+
+def test_services_stop_fails_busy_on_a_process_that_ignores_sigterm(tmp_path):
+    service_root = tmp_path / "service-root"
+    host = service_host(tmp_path, [service_root])
+    stubborn = _spawn_copy(service_root, "stubborn", "ignore")
+    try:
+        time.sleep(0.3)
+        with pytest.raises(AccountError, match="maintenance_service_busy") as busy:
+            release_host.services_stop(host, "codex", "op-b", set(), wait=1)
+        assert busy.value.context["processes"][0]["pid"] == stubborn.pid
+        assert busy.value.context["processes"][0]["path"].endswith("service-root/stubborn")
+        assert stubborn.poll() is None  # never SIGKILL
+    finally:
+        stubborn.kill()

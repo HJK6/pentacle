@@ -31,7 +31,7 @@ async def set_qualification(store, host, phase, *, cells=None):
 
     def seed(conn):
         with conn:
-            conn.execute("INSERT OR REPLACE INTO v2_spawn_admission_hold VALUES (?, ?, ?, ?)",
+            conn.execute("INSERT OR REPLACE INTO v2_spawn_admission_hold(host, held_until, reason, set_at) VALUES (?, ?, ?, ?)",
                          tuple(hold[key] for key in ("host", "held_until", "reason", "set_at")))
             conn.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)",
                          (qualification_admission.RECORD, json.dumps(state)))
