@@ -503,10 +503,29 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     # Undelivered durable notices keep ids/deduplication and delivery history.
     # Generation-bearing notification metadata is handled by the question
     # resolver/projection; watch facts use the exact transferred owner above.
-    for notice in conn.execute('SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=? AND delivered_at IS NULL AND terminal_at IS NULL',(sid,)).fetchall():
+    repoint_unclaimed_notices(conn,sid,gen,target,tgen)
+    from coordination_holds import reassign_owner_holds_conn
+    reassign_owner_holds_conn(conn,sid,gen,target,tgen)
+    _carry_routes(conn,cid,sid,gen,target,tgen)
+
+
+# Keys the delivery queue fences against the recipient's live generation.
+_RECIPIENT_GENERATION_KEYS=('generation','recipient_generation','parent_generation')
+
+
+def repoint_unclaimed_notices(conn,sid,gen,target,tgen):
+    """Readdress never-claimed undelivered notices of `sid`@`gen` to `target`@`tgen`.
+
+    Attempted or leased rows may already have reached the source and stay to
+    end by the existing rules. Returns the moved notice ids.
+    """
+    moved=[]
+    for notice in conn.execute("""SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=?
+            AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0 AND lease_owner IS NULL""",(sid,)).fetchall():
         metadata=json.loads(notice['metadata'] or '{}')
         if metadata.get('owner_generation') not in (None,gen): continue
-        for key in ('owner_generation','authority_generation','root_generation'):
+        if any(metadata.get(key) not in (None,gen) for key in _RECIPIENT_GENERATION_KEYS): continue
+        for key in ('owner_generation','authority_generation','root_generation')+_RECIPIENT_GENERATION_KEYS:
             if metadata.get(key)==gen: metadata[key]=tgen
         if (metadata.get('producer_stream_id'),metadata.get('producer_session_generation')) == (sid,gen):
             metadata.update(producer_stream_id=target,producer_session_generation=tgen)
@@ -516,7 +535,17 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
             notice['tell_id'],notice['body'],metadata_json,notice['source_stream_id'] or '',notice['episode_id'] or '')
         conn.execute('UPDATE v2_outbound_notices SET recipient_stream_id=?,metadata=?,payload_digest=? WHERE notice_id=?',
                      (target,metadata_json,projected_digest,notice['notice_id']))
-    _carry_routes(conn,cid,sid,gen,target,tgen)
+        moved.append(notice['notice_id'])
+    return moved
+
+
+def handoff_custody_move_conn(conn,sid,gen,target,tgen):
+    """One writer transaction: unclaimed notices and live advisory holds follow a handoff."""
+    from coordination_holds import reassign_owner_holds_conn
+    with conn:
+        notices=repoint_unclaimed_notices(conn,sid,gen,target,tgen)
+        holds=reassign_owner_holds_conn(conn,sid,gen,target,tgen)
+    return {'notices_moved':len(notices),'holds_moved':len(holds),'notice_ids':notices,'hold_ids':holds}
 
 
 # Unanswered direct operator routes whose CURRENT custody is a seat: resolved,

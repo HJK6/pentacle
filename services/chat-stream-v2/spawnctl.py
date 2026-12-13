@@ -4283,6 +4283,12 @@ class SpawnCtl:
                         result["watches_moved"] = await self.store.transfer_watch_custody(
                             handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
                             str(successor.get("session_generation") or ""))
+                        stage = "custody"
+                        moved = await self.store.handoff_custody_move(
+                            handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
+                            str(successor.get("session_generation") or ""))
+                        result["notices_moved"] = moved["notices_moved"]
+                        result["holds_moved"] = moved["holds_moved"]
                         stage = "source_close"
                         self.sessions.assistant.guard_close(source, "handed_off")
                         closed = await self.sessions._close_locked(src_host, src_name, reason="handed_off",
