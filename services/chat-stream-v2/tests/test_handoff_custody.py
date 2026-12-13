@@ -1115,3 +1115,79 @@ def test_filed_request_waiting_for_claim_follows_lead_handoff_and_proves_once(tm
         assert proofs[0]['reply']['to_stream_id'] == SEAT_A and proofs[0]['reply']['tell_id'] == carrier['notice_id']
 
     _run(tmp_path, body, front_desk=True)
+
+
+# -- a producer that still names a different recipient for the same notice keeps it on S ----
+
+def test_external_work_same_id_conflict_stays_and_pastes_once(monkeypatch):
+    from test_external_work import WATCH, exercise
+
+    async def check(rig):
+        source, generation = await rig.seat()
+        nid = (await rig.runtime.tick())['issued']
+        claim, moved = rig.store.claim_outbound_notice, []
+
+        async def state():
+            return await rig.store.submit(lambda c: tuple(c.execute(
+                'SELECT version,data FROM v2_external_work_state WHERE watch_id=?', (WATCH,)).fetchone()))
+
+        async def handoff_then_claim(*args, **kwargs):
+            # The drain paused just before its claim: T is bound, the same active id names
+            # another recipient generation, and the handoff runs custody.
+            if not moved:
+                target = await rig.seat('successor')
+
+                def conflict(c):
+                    with c:
+                        c.execute("UPDATE v2_external_work_state SET data=json_set(data,"
+                                  "'$.active_recipient.generation','other-generation') WHERE watch_id=?", (WATCH,))
+                await rig.store.submit(conflict)
+                before = await state()
+                moved.append(await rig.store.handoff_custody_move(source, generation, *target))
+                assert await state() == before
+            return await claim(*args, **kwargs)
+        monkeypatch.setattr(rig.store, 'claim_outbound_notice', handoff_then_claim)
+        for _ in range(2):
+            await rig.outbound.drain_once(force=True)
+        assert moved[0]['notices_moved'] == 0
+        assert len(rig.h.tmux.pasted) == 1 and nid not in rig.h.tmux.pasted[0]
+    exercise(check)
+
+
+def test_pool_same_id_conflict_stays_and_pastes_once(tmp_path):
+    from account_pool_control import read, write
+    from account_store import transaction
+    from test_usage_caps_daemon import ceiling, reading, rig
+
+    async def run():
+        store, runtime, clock, _ = await rig(tmp_path)
+        try:
+            transport = Recorded()
+            queue = OutboundNoticeQueue(store, transport, config=OutboundNoticeConfig(), owner='pool')
+            runtime.cap_monitor.attach(queue)
+            await ceiling(runtime)
+            await reading(runtime, clock, 19)
+            await runtime.cap_monitor.tick()
+            key, kind = 'account.cap-pool:codex:pool-primary', 'account_pool_cap_warning'
+            state = await runtime.run(lambda a: read(a, key))
+            state['pending'][kind]['metadata']['recipient_generation'] = 'other-generation'
+
+            def save(a):
+                with transaction(a.conn):
+                    write(a, key, state)
+            await runtime.run(save)
+            source, generation = await runtime.primary_pair()
+            target = ('host-a:successor', 'successor-generation')
+
+            async def successor():
+                return target
+            runtime.primary_pair = successor
+            moved = await store.handoff_custody_move(source, generation, *target)
+            assert moved['notices_moved'] == 0 and await runtime.run(lambda a: read(a, key)) == state
+            await queue.drain_once(kinds={kind}, force=True)
+            await runtime.cap_monitor.tick()
+            await queue.drain_once(kinds={kind}, force=True)
+            assert len(transport.pasted) == 1 and transport.pasted[0][1] == target[0]
+        finally:
+            store.stop()
+    asyncio.run(run())
