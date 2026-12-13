@@ -29,6 +29,8 @@ UNMARKED=""" (
 ) AS d
 WHERE o.owed_id=d.episode_id AND o.stream_id=d.source_stream_id AND o.due_notice_at IS NULL"""
 DUE="SELECT * FROM v2_assistant_owed WHERE stream_id=? AND state='open' AND due_at<=? AND due_notice_at IS NULL ORDER BY due_at LIMIT 100"
+PENDING_DUE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
+ AND recipient_stream_id=? AND json_extract(metadata,'$.generation')=? AND delivered_at IS NULL AND terminal_at IS NULL LIMIT 1"""
 
 
 def initialize(conn):
@@ -255,6 +257,8 @@ class OwedItems:
                     rows=conn.execute(DUE,(stream,stamp())).fetchall()
                     for row in rows:
                         nid=f"owed_due:{row['owed_id']}:{target}:{generation}"
+                        # A handoff carries the pending notice under its original id; it is this pair's reference.
+                        if conn.execute(PENDING_DUE,(stream,row['owed_id'],target,generation)).fetchone():continue
                         body=f"Owed item due: {row['owed_id']}\n{row['label']}\nDue: {row['due_at']}\nSource: {row['source_id']}"
                         _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,
                             recipient_stream_id=target,tell_id=nid,body=ensure_notice_marker(nid,body),source_stream_id=stream,

@@ -2906,6 +2906,11 @@ async def drain_sessions_once(
     )
 
 
+async def restart_windows_once(config: Config, *, timeout: float = 10.0) -> dict[str, Any]:
+    payload = {"type": "restart.windows", "request_id": f"restart-windows-{uuid.uuid4()}"}
+    return await _one_shot_rpc(config, payload, prefix="restart.windows", timeout=timeout)
+
+
 async def reconcile_status_once(
     config: Config,
     *,
