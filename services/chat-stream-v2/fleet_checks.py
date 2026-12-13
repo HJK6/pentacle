@@ -20,6 +20,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import guidance_cursor
+from fleet_guidance import GuidanceHandler
 from outbound_notices import NoticeDecision, build_notice_body
 import thread_delivery_resolver as resolver
 import thread_tags as tags
@@ -426,23 +428,7 @@ class FleetHandler:
         return ", ".join(f"{n} {name}" for name, n in counts.items() if n) or None
 
 
-class StubHandler:
-    """Placeholder for a key whose reviewed handler has not been registered in this build."""
-
-    def __init__(self, key):
-        self.key = key
-
-    def collect(self, conn, now, ctx):
-        return {}
-
-    def apply(self, conn, now, mode, collected, ctx):
-        return {"evidence": {"handler": "stub"}, "outstanding": None}
-
-
-# The guidance key stays on its stub. Wiring the real cursor is a separate integration change built against
-# its merged API: it needs that module's own config type, no writer transaction around its own, and its git
-# reads outside the writer.
-HANDLERS = {"fleet": FleetHandler(), "guidance": StubHandler("guidance")}
+HANDLERS = {"fleet": FleetHandler(), "guidance": GuidanceHandler()}
 
 
 def register_handler(key, handler):
@@ -478,9 +464,10 @@ class FleetChecks:
             raise ValueError("heartbeat_unauthorized")
 
     def attach(self, outbound):
-        """Refuse a queued fleet notice at delivery once its reason no longer holds."""
+        """Refuse a queued fleet or guidance notice at delivery once its reason no longer holds."""
         outbound.register_kind(GAP_NOTICE, guard=self.gap_guard)
         outbound.register_kind(FAULT_NOTICE, guard=self.fault_guard)
+        guidance_cursor.attach(outbound, enabled=lambda conn: tags.check_settings(conn, "guidance")["mode"] == "on")
 
     @staticmethod
     def meta(row):
@@ -676,7 +663,9 @@ class FleetChecks:
                             next_due_at=excluded.next_due_at,outstanding_reason=excluded.outstanding_reason,fail_count=0,
                             backoff_until=NULL,last_error=NULL,fault_notice_id=NULL,last_digest=excluded.last_digest,
                             last_mode=excluded.last_mode""",
-                         (key, result.get("cursor"), now, next_due(key, config["interval_s"], now, self.anchors.load()),
+                         (key, result.get("cursor"), now,
+                          min(next_due(key, config["interval_s"], now, self.anchors.load()),
+                              now + result.get("retry_after_s", float("inf"))),
                           result.get("outstanding"), digest, config["mode"]))
         return True
 

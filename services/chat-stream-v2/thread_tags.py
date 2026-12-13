@@ -256,6 +256,10 @@ def check_changed(conn, key, *, stop):
                            AND delivered_at IS NULL AND terminal_at IS NULL
                            AND (lease_until IS NULL OR lease_until <= unixepoch('now'))""",
                      (timestamp(), CHECK_OFF_REASON, *CHECK_NOTICE_KINDS, key))
+        if key == "guidance":
+            # Its batches return to failed, so a later pass re-queues them; a leased one is refused at delivery.
+            import guidance_cursor
+            guidance_cursor.withdraw_queued(conn, CHECK_OFF_REASON, datetime.now(timezone.utc).timestamp())
 
 
 def check_settings(conn, key):

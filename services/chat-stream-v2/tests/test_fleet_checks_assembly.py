@@ -23,7 +23,7 @@ OutboundNoticeQueue.__init__ = record
 
 async def watch():
     for _ in range(600):
-        if queues and {"fleet_gap", "fleet_check_fault"} <= set(queues[0]._guards):
+        if queues and {"fleet_gap", "fleet_check_fault", "guidance_batch"} <= set(queues[0]._guards):
             print(json.dumps(sorted(queues[0]._guards)), flush=True)
             os.kill(os.getpid(), signal.SIGTERM)
             return
@@ -52,7 +52,7 @@ sys.exit(main.run_bounded(main.run(args)))
 
 
 @pytest.mark.timeout(120)
-def test_the_daemon_assembly_registers_both_fleet_guards(tmp_path):
+def test_the_daemon_assembly_registers_the_fleet_and_guidance_guards(tmp_path):
     root = tmp_path / "daemon"
     root.mkdir(mode=0o700)
     for name in ("home", "projects", "tmp"):
@@ -65,5 +65,5 @@ def test_the_daemon_assembly_registers_both_fleet_guards(tmp_path):
     lines = [line for line in done.stdout.splitlines() if line.startswith("[")]
     assert lines, (done.stdout[-500:], done.stderr[-1500:])
     kinds = json.loads(lines[0])
-    assert {"fleet_gap", "fleet_check_fault", "owed_due"} <= set(kinds)
+    assert {"fleet_gap", "fleet_check_fault", "guidance_batch", "owed_due"} <= set(kinds)
     print("registered guard kinds:", kinds)

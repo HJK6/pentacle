@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from guidance_world import guidance_world
 from fleet_world import Clock, episodes, lane, make, notices, observe, put, rows, seat
 from test_desk_heartbeat import OPERATOR
 from test_assistant_owed import ROOT
@@ -87,8 +88,9 @@ def test_a_backlog_of_missed_ticks_becomes_one_pass(tmp_path):
     run(tmp_path, body)
 
 
-def test_a_quiet_day_makes_no_notice_no_spawn_and_no_model_input(tmp_path):
+def test_a_quiet_day_makes_no_notice_no_spawn_and_no_model_input(tmp_path, monkeypatch):
     async def body(h):
+        guidance_world(tmp_path, monkeypatch, quiet=True)
         feature, clock = None, Clock()
         feature = make(h, clock)
         await feature.initialize()
@@ -304,8 +306,9 @@ def test_restart_keeps_the_schedule_and_the_cursor(tmp_path):
     run(tmp_path, body)
 
 
-def test_independent_checks_one_failing_does_not_stop_the_other(tmp_path):
+def test_independent_checks_one_failing_does_not_stop_the_other(tmp_path, monkeypatch):
     async def body(h):
+        guidance_world(tmp_path, monkeypatch)
         clock = Clock()
         feature = make(h, clock)
         await feature.initialize()
@@ -386,6 +389,7 @@ def test_guidance_waits_for_the_configured_nine_then_runs_once_a_day(tmp_path, m
         from fleet_checks import next_due
 
         write_anchor(tmp_path, monkeypatch)
+        guidance_world(tmp_path, monkeypatch)
         clock = Clock(datetime(2026, 12, 13, 9, 30, tzinfo=CHICAGO).timestamp())
         feature = make(h, clock)
         await feature.initialize()
@@ -401,7 +405,7 @@ def test_guidance_waits_for_the_configured_nine_then_runs_once_a_day(tmp_path, m
         assert await feature.fleet.tick() == []
         shown = (await feature.fleet.read(OPERATOR))
         guidance = next(r for r in shown["checks"] if r["key"] == "guidance")
-        assert guidance["last_eval_at"] == due + 5 and guidance["last_evidence"]["payload"] == {"handler": "stub"}
+        assert guidance["last_eval_at"] == due + 5 and guidance["last_evidence"]["payload"]["status"] == "observe"
         assert guidance["anchor"] == {"timezone": "America/Chicago", "hour": 9, "minute": 0} and shown["config_error"] is None
     run(tmp_path, body)
 
@@ -409,6 +413,7 @@ def test_guidance_waits_for_the_configured_nine_then_runs_once_a_day(tmp_path, m
 def test_guidance_with_no_anchor_runs_when_enabled_and_then_every_interval(tmp_path, monkeypatch):
     async def body(h):
         monkeypatch.delenv("PENTACLE_FLEET_CHECKS_CONFIG", raising=False)
+        guidance_world(tmp_path, monkeypatch)
         clock = Clock()
         feature = make(h, clock)
         await feature.initialize()
@@ -499,53 +504,6 @@ def test_every_scan_is_bounded_and_the_writer_runs_only_keyed_attendance(tmp_pat
     run(tmp_path, body)
 
 
-class FakeCursor:
-    def __init__(self, result):
-        self.calls, self.result = [], result
-
-    def run_check(self, conn, now, mode, *, cfg, desk, packet_dir):
-        self.calls.append({"mode": mode, "cfg": cfg, "desk": desk, "packet_dir": packet_dir})
-        return self.result
-
-
-SCOPES = ["scope-one", "scope-two/", "scope-three/sub/", "scope-four/", "scope-five/", "scope-six"]
-
-
-def write_config(tmp_path, **fields):
-    path = tmp_path / "guidance.json"
-    path.write_text(json.dumps({"repo": "/srv/memory", "packet_dir": "/srv/packets", "scopes": SCOPES} | fields))
-    return str(path)
-
-
-def test_the_guidance_handler_passes_the_configured_scopes_through_unchanged(tmp_path):
-    async def body(h):
-        from fleet_checks import register_handler, HANDLERS
-        from fleet_guidance import GuidanceHandler
-
-        cursor = FakeCursor({"status": "observed", "batches": 2, "cursor": "abc123", "outstanding": "2 batches"})
-        previous = HANDLERS["guidance"]
-        register_handler("guidance", GuidanceHandler(config_path=write_config(tmp_path), module=cursor))
-        try:
-            clock = Clock()
-            feature = make(h, clock)
-            await feature.initialize()
-            await put(h, "check.guidance.mode", "observe")
-            await put(h, "check.guidance.interval_s", "60")
-            assert await feature.fleet.tick() == ["guidance"]
-        finally:
-            register_handler("guidance", previous)
-        (call,) = cursor.calls
-        assert call["cfg"]["scopes"] == SCOPES and len(call["cfg"]["scopes"]) == 6
-        assert call["cfg"]["repo"] == "/srv/memory" and call["packet_dir"] == "/srv/packets"
-        assert call["mode"] == "observe" and call["desk"]["stream_id"] == ROOT
-        saved = await state(h, "guidance")
-        assert (saved["cursor"], saved["outstanding_reason"]) == ("abc123", "2 batches")
-        (evidence,) = await rows(h, "SELECT payload_json FROM v2_fleet_check_evidence WHERE key='guidance'")
-        assert json.loads(evidence[0]) == {"status": "observed", "batches": 2, "cursor": "abc123",
-                                           "outstanding": "2 batches"}
-    run(tmp_path, body)
-
-
 @pytest.mark.parametrize("fields", [
     {"scopes": None}, {"scopes": []}, {"scopes": ["a", "a"]}, {"scopes": ["a", ""]}, {"scopes": "a"},
     {"repo": ""}, {"packet_dir": None},
@@ -563,43 +521,3 @@ def test_the_guidance_scopes_are_never_defaulted(tmp_path, fields):
         load_config(None)
     with pytest.raises(ValueError, match="guidance_config_unreadable"):
         load_config(str(tmp_path / "absent.json"))
-
-
-def test_a_missing_guidance_config_is_a_counted_failure_not_a_silent_pass(tmp_path, monkeypatch):
-    async def body(h):
-        from fleet_checks import register_handler, HANDLERS
-        from fleet_guidance import GuidanceHandler
-
-        monkeypatch.delenv("PENTACLE_GUIDANCE_CHECK_CONFIG", raising=False)
-        previous = HANDLERS["guidance"]
-        register_handler("guidance", GuidanceHandler(module=FakeCursor({})))
-        try:
-            clock = Clock()
-            feature = make(h, clock)
-            await put(h, "check.guidance.mode", "observe")
-            await put(h, "check.guidance.interval_s", "60")
-            await feature.fleet.tick()
-        finally:
-            register_handler("guidance", previous)
-        saved = await state(h, "guidance")
-        assert saved["fail_count"] == 1 and saved["outstanding_reason"] == "read_failed:ValueError"
-    run(tmp_path, body)
-
-
-def test_the_guidance_key_stays_on_the_stub_even_when_a_guidance_cursor_is_importable():
-    """Wiring the real cursor is a separate integration change built against its merged API."""
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    code = ("import sys, types\n"
-            "fake = types.ModuleType('guidance_cursor')\n"
-            "fake.run_check = lambda *args, **kwargs: {}\n"
-            "sys.modules['guidance_cursor'] = fake\n"
-            "import fleet_checks\n"
-            "print(type(fleet_checks.HANDLERS['guidance']).__name__)\n")
-    here = Path(__file__).parents[1]
-    result = subprocess.run([sys.executable, "-c", code], cwd=here, capture_output=True, text=True, timeout=60,
-                            env={**os.environ, "PYTHONPATH": os.pathsep.join([str(here), str(here.parent)])})
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "StubHandler"

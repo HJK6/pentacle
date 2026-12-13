@@ -360,17 +360,33 @@ def snapshot(conn, name=NAME):
             'gaps': many(conn, "SELECT kind,ref,state,reason FROM v2_guidance_gap WHERE name=? AND state!='closed' ORDER BY created_at,kind,ref", (name,))}
 
 
-def attach(outbound):
-    """Refuse a queued guidance notice once its batch is reviewed. Called by the wiring, not here."""
+def attach(outbound, enabled=None):
+    """Refuse a queued guidance notice at delivery once its batch is reviewed or superseded.
+
+    `enabled(conn)`, when given, says whether the check still sends. A notice that finds it off is refused and its
+    batch returns to failed, so the next pass that does send re-queues it.
+    """
     from outbound_notices import NoticeDecision
 
     async def guard(row):
         meta = row['metadata']
         meta = json.loads(meta) if isinstance(meta, str) else meta
+
         def check(c):
             r = one(c, 'SELECT state,attempt FROM v2_guidance_batch WHERE batch_id=?', (meta['batch_id'],))
-            return bool(r and r['state'] == 'prepared' and r['attempt'] == meta['attempt'])
-        if not await outbound.store.submit(check):
+            if not (r and r['state'] == 'prepared' and r['attempt'] == meta['attempt']):
+                return 'stale'
+            if enabled is not None and not enabled(c):
+                with c:
+                    c.execute('BEGIN IMMEDIATE')
+                    c.execute("UPDATE v2_guidance_batch SET state='failed' WHERE batch_id=? AND state='prepared' AND attempt=?",
+                              (meta['batch_id'], meta['attempt']))
+                return 'off'
+            return None
+        found = await outbound.store.submit(check)
+        if found == 'stale':
             return NoticeDecision.terminal('guidance_batch_stale', 'batch reviewed or superseded')
+        if found == 'off':
+            return NoticeDecision.terminal('fleet_check_off', 'the guidance check is not on')
         return None
     outbound.register_kind(NOTICE_KIND, guard=guard)

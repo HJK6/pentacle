@@ -113,16 +113,39 @@ anything. Existing inactivity and item-tracking escalation are unchanged.
 
 ## The guidance check
 
-The guidance key is wired to a stub that records `{"handler": "stub"}`, so enabling it checks the schedule and
-the evidence path only. Merging the guidance cursor does not change that: nothing registers a real handler
-automatically. The real wiring is a follow-up integration change, built and independently reviewed after the
-cursor merges, against its actual API. It must pass the cursor's own configuration type, run it outside the
-writer's transaction because the cursor opens its own, and keep its git reads off the writer.
+The `guidance` key runs the guidance cursor (`guidance_cursor`) on the same scheduler. It ships `off`.
 
-`fleet_guidance.load_config` is ready for that change. It reads the owner-only JSON file named by
-`PENTACLE_GUIDANCE_CHECK_CONFIG` with `repo`, `packet_dir` and a `scopes` list, returns the scopes unchanged and
-has no default: a missing, unreadable or invalid file is an error. `register_handler("guidance", handler)` is
-the only way a handler replaces the stub.
+Private deployment config is one owner-only JSON file named by `PENTACLE_GUIDANCE_CHECK_CONFIG`, read at each
+pass: `repo`, `packet_dir` and `scopes` (every scope the deployment wants read, passed to the selector's
+`Config` unchanged; there is no default, and a missing, unreadable or invalid file is a counted failure with its
+own code, never a silent pass). Optional, type-checked: `ref`, `exclude`, `max_commits`, `max_part_bytes`,
+`initial_since`, `initial_from`, `fallback_since`. The daily time is the `guidance` anchor in
+`PENTACLE_FLEET_CHECKS_CONFIG` (see above), kept in local time across both daylight transitions.
+
+A pass is two halves. On a reader, `collect` plans the pass: every git read, the batch and the staged packet file.
+In the writer, `apply` writes that plan inside the heartbeat's one transaction. The cursor opens no transaction
+of its own and the writer runs no git. If the read cursor moved between the halves, nothing is written and the
+pass runs again in five minutes; the same retry follows a missing desk (the batch is kept) and a mode that
+changed during the read.
+
+- `off`: nothing runs.
+- `observe`: the pass records what it would do (`status: observe` and `would`: the batch, the new read position,
+  retries, gaps, unpublished paths) as evidence and changes nothing: no cursor, batch, notice or packet file.
+- `on`: the pass advances the read cursor, stores the batch and queues one `guidance_batch` notice for the current
+  desk, fenced on its generation. `assistant.guidance.read` and `assistant.guidance.review` then work on the
+  stored packet unchanged. The outstanding reason counts unreviewed batches and open gaps.
+
+Setting the check to `off` or `observe`, or removing it, withdraws queued, unsent `guidance_batch` notices as
+`fleet_check_off` and returns their batches to failed, so a later `on` pass re-queues them under the next
+attempt. The queue's guard refuses a notice at delivery when its batch is already reviewed or superseded, or when
+the check is no longer `on` (this covers a notice leased at the moment of the change).
+
+## The writer's membership read
+
+Both checks read lane membership ids across all lanes in the writer (`effective_membership_ids_conn`, the store's
+own writer-safe form). It was timed at 500 active lanes of 20 items each in about 1 ms with no goal
+observations (`tests/test_fleet_checks_budget.py` fails above 0.5 s). The scan is bounded at 500 lanes: flag it
+for review before the fleet has 500 active lanes, and re-measure with goal observations present.
 
 ## Rollback
 
