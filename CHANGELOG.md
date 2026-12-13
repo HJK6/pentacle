@@ -11,7 +11,7 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
-- End committed deliveries that never prove arrival: after 30 minutes an outbox notice, managed desk copy or standalone `tell` settles as `unproved_after_deadline` without resending, and the sender (or parent, for a report) gets one outcome notice for each failed notice. List them with `agent-orch thread-ledger audit --outbox`. See the [daemon README](services/chat-stream-v2/README.md#proof-pending-settlement).
+- End committed deliveries that never prove arrival: after 30 minutes an outbox notice, managed desk copy, standalone `tell` or standalone `send` (shown by `agent-orch ledger get` and `agent-orch send-receipt`) settles as `unproved_after_deadline` without resending, and proof that arrives later is recorded as `late_proof`, and the sender (or parent, for a report) gets one outcome notice for each failed notice. List them with `agent-orch thread-ledger audit --outbox`. See the [daemon README](services/chat-stream-v2/README.md#proof-pending-settlement).
 
 - Start account seats on WSL hosts without a Windows-interop stall: seats and account checks there get a live `WSL_INTEROP`, and a launch waits for at most the one account check already running on its host. See [provider accounts](docs/provider_accounts.md).
 - Let an agent send a card kind and structured details with a question (`agent-orch prompt ask --kind`, `--card-file`, `--kind review`), delivered to clients with every answer path unchanged, and tell the asking seat when a question is snoozed to a new time. See [typed question cards](docs/typed_question_cards.md).

@@ -181,11 +181,15 @@ def test_transport_terminal_enqueues_one_outcome(clock):
     _run(body)
 
 
-@pytest.mark.parametrize("reply", [
-    {"error_code": "pool_at_cap"},
-    {"assistant_backend_ingress": "persisted_suppressed"},
-], ids=["pool_refusal", "persisted_suppressed"])
-def test_excluded_terminals_enqueue_nothing(clock, reply):
+def test_pool_refusal_enqueues_nothing(clock):
+    _excluded_terminal_enqueues_nothing({"error_code": "pool_at_cap"})
+
+
+def test_persisted_suppressed_enqueues_nothing(clock):
+    _excluded_terminal_enqueues_nothing({"assistant_backend_ingress": "persisted_suppressed"})
+
+
+def _excluded_terminal_enqueues_nothing(reply):
     async def body(store):
         queue = OutboundNoticeQueue(store, _ReplyComms(reply), config=_config())
         await _enqueue(queue, "n-excl", age_s=1.0)
@@ -470,8 +474,15 @@ def test_receipt_pass_with_no_eligible_row_writes_nothing(clock):
     _run(body)
 
 
-@pytest.mark.parametrize("order", ["proof_first", "settle_first"])
-def test_proof_order_against_settlement(clock, order):
+def test_proof_before_settlement_wins(clock):
+    _proof_order_against_settlement("proof_first")
+
+
+def test_proof_after_settlement_recorded_as_late_proof_no_resend(clock):
+    _proof_order_against_settlement("settle_first")
+
+
+def _proof_order_against_settlement(order):
     async def body(store):
         queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
         digest = await _pending_tell(store, "t-race", age_s=PAST)
