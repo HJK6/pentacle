@@ -351,9 +351,14 @@ def enqueue_delivery_outcome_conn(
     metadata = row.get("metadata") or "{}"
     metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
     report = row["kind"] == "report" or bool(metadata.get("report_id"))
+    subject = metadata.get("thread_subject")
+    # Ledger carriers name their sender in the thread subject.
+    sender = row.get("source_stream_id") or (
+        subject[1] if isinstance(subject, list) and len(subject) == 3 and subject[0] in {"request", "tell"}
+        and isinstance(subject[1], str) and subject[1] else None)
     # Sender for carriers and tells; the parent for report notices; the
     # recipient itself (a front desk) when no sender is recorded.
-    target = row["recipient_stream_id"] if report or not row.get("source_stream_id") else row["source_stream_id"]
+    target = row["recipient_stream_id"] if report or not sender else sender
     next_action = row.get("next_action") or "inspect the original notice; never resend automatically"
     body = (
         f"[delivery outcome] notice {row['notice_id']} ({row['kind']}) to {row['recipient_stream_id']} "

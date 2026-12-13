@@ -668,3 +668,33 @@ def test_report_notice_open_generation_settles_with_and_without_awaiter(awaiter)
             store.stop()
 
     asyncio.run(run())
+
+
+def test_undeliverable_blocked_request_reaches_the_member_once(tmp_path):
+    """Deterministic fixture: the lead closes after admission and before the first claim."""
+    from test_assistant_composite_addressing import SEAT_B, SENDER, _run as _harness_run
+    from test_thread_brief import OPERATOR
+    from test_thread_peer_ingress import _bind_lane_lead, setup_filing
+
+    async def journey(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await ledger.request("setting.set", {"name": "thread.delivery.request.enabled", "value": "on"}, OPERATOR)
+        await ledger.request("request", {"words": "Blocked on the fixture", "blocked": True,
+                                         "request_id": "blocked-1"}, h.peer())
+        carriers = await h.store.submit(lambda conn: [dict(r) for r in conn.execute(
+            "SELECT * FROM v2_outbound_notices WHERE kind='thread_delivery'")])
+        [carrier] = [c for c in carriers if c["recipient_stream_id"] == SEAT_B]
+        assert json.loads(carrier["metadata"])["thread_subject"][1] == SENDER
+        host, name = SEAT_B.split(":", 1)
+        await h.store.mark_closed(host, name, closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
+                                  expected_generation=h.gen[SEAT_B])
+        queue = OutboundNoticeQueue(h.store, h.comms)
+        await queue.deliver_now(carrier["notice_id"])
+        ended = await _row(h.store, carrier["notice_id"])
+        assert ended["terminal_at"] and json.loads(ended["metadata"])["terminal_transport_code"] == "unknown_session"
+        [outcome] = await _outcomes(h.store)
+        assert outcome["notice_id"] == f"outcome:{carrier['notice_id']}"
+        assert outcome["recipient_stream_id"] == SENDER
+
+    _harness_run(tmp_path, journey, front_desk=True)
