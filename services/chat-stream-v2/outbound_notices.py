@@ -141,8 +141,9 @@ def lane_ruling_overdue_role(notice_id: str, rid: str) -> str | None:
 
 _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # Kinds a handoff never readdresses: an answer belongs to its asking generation
-# (notifications store owner of record) and a cap reminder is about that seat.
-HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder"})
+# (notifications store owner of record); a cap reminder and a revoked screen
+# lease are about that seat itself.
+HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder", "screen_lease_revoked"})
 # Delivery forwards these fences only when present (legacy rows lack them).
 _OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 # Fences only the kind's registered guard checks; delivery forwards no wire field for them.

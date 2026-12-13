@@ -1221,3 +1221,15 @@ def test_pool_same_id_already_at_successor_moves_without_rewrite(tmp_path):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def test_revoked_screen_lease_notice_stays_with_its_seat():
+    async def run():
+        async with environment() as (store, sessions, ctl, server, tmux, opened):
+            gen, sgen = await seats(store, opened)
+            # The revoked lease was the retiring seat's own; the notice is about that seat.
+            await enqueue(store, 'revoked', None, kind='screen_lease_revoked', lease_id='l1', host='hostx')
+            result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
+            assert result['state'] == 'complete' and result['notices_moved'] == 0
+            assert (await notice(store, 'revoked'))['recipient_stream_id'] == SOURCE
+    asyncio.run(run())
