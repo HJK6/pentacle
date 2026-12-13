@@ -27,8 +27,6 @@ def test_publish_parser_supports_repeated_tag(tail):
      {"name": "thread.filing.enabled", "value": "on"}),
     (["brief", "--lane", "wl-example"], "brief", {"lane": "wl-example"}),
     (["audit"], "audit", {}),
-    (["audit", "--outbox", "--since", "2026-12-13T00:00:00Z"], "audit",
-     {"outbox": True, "since": "2026-12-13T00:00:00Z"}),
     (["rebuild"], "rebuild", {}),
     (["tag", "add", "--subject", "direct_message:input", "--tag", "none", "--none-reason", "No intake lane"],
      "tag.add", {"subject": "direct_message:input", "tag": "none", "none_reason": "No intake lane"}),
@@ -52,6 +50,8 @@ def test_publish_parser_supports_repeated_tag(tail):
       '["2026-12-13T05:00:00.000000Z", "input-1", "direct_message", "fixture:seat"]'], "timeline",
      {"lane": "wl-example", "limit": 2,
       "after_key": ["2026-12-13T05:00:00.000000Z", "input-1", "direct_message", "fixture:seat"]}),
+    (["audit", "--outbox", "--since", "2026-12-13T00:00:00Z"], "audit",
+     {"outbox": True, "since": "2026-12-13T00:00:00Z"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
