@@ -4873,6 +4873,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         attendance_available: bool = True,
         attendance_admission: tuple[str, str] | None = None,
         transfer_child_watch_custody: bool = False,
+        defer_child_watch_notices: bool = False,
         role_provenance: tuple[str, str | None, str | None] | None = None,
         authority_holder: tuple[str, str | None] | None = None,
         **fields: Any,
@@ -4967,7 +4968,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     if source and target and source["status"] == "open":
                         move_watch_custody_conn(conn, custody_child["parent_stream_id"], source["session_generation"],
                             cols["parent_stream_id"], target["session_generation"],
-                            child=(f"{host}:{session_name}", custody_child["session_generation"]))
+                            child=(f"{host}:{session_name}", custody_child["session_generation"]),
+                            defer_notices=defer_child_watch_notices)
                 lifecycle_watch_conn(conn, time.time())
                 install_default_conn(conn, f"{host}:{session_name}", time.time())
             except BaseException:

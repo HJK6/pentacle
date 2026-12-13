@@ -4282,7 +4282,7 @@ class SpawnCtl:
                         stage = "watch_custody"
                         result["watches_moved"] = await self.store.transfer_watch_custody(
                             handoff_from, str(source.get("session_generation") or ""), successor_stream_id,
-                            str(successor.get("session_generation") or ""))
+                            str(successor.get("session_generation") or ""), defer_notices=True)
                         stage = "custody"
                         owned = frozenset()
                         if notify is not None:
