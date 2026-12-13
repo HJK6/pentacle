@@ -492,3 +492,35 @@ def test_authenticated_freeze_stops_only_derived_home_and_survives_expiry(tmp_pa
             refused=await rpc(daemon,"spawn_unfreeze",host=selected.host,local_admin_token=local_admin.read(token))
             assert refused["error_code"]=="provider_cli_maintenance_compare_required"
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case",["match","mismatch"])
+def test_plain_hold_compare_and_clear_without_slot(tmp_path,monkeypatch,case):
+    from provider_cli_maintenance import slot,hold_digest
+    async def run():
+        async with ready_daemon(tmp_path,monkeypatch) as (daemon,store,runtime,host,selected,row,request):
+            await store.set_spawn_admission_hold(selected.host,held_until=NOW+1000,reason="plain")
+            before=await store.get_spawn_admission_hold(selected.host)
+            expected=hold_digest(before) if case=="match" else "f"*64
+            result=await rpc(daemon,"spawn_unfreeze",host=selected.host,
+                expected_hold_digest=expected,local_admin_token=request["local_admin_token"])
+            assert await runtime.run(lambda a:slot(a,selected.host)) is None
+            if case=="match":
+                assert result.get("ok") is True and result["hold_digest"]=="absent",result
+                assert await store.get_spawn_admission_hold(selected.host) is None
+            else:
+                assert result["error_code"]=="provider_cli_maintenance_hold_stale",result
+                assert await store.get_spawn_admission_hold(selected.host)==before
+    asyncio.run(run())
+
+
+def test_unscoped_hold_digest_is_unchanged_by_scope_column(tmp_path,monkeypatch):
+    from provider_cli_maintenance import hold,hold_digest
+    async def run():
+        async with ready_daemon(tmp_path,monkeypatch) as (daemon,store,runtime,host,selected,row,request):
+            await store.set_spawn_admission_hold(selected.host,held_until=NOW+1000,reason="plain")
+            held=await runtime.run(lambda a:hold(a,selected.host))
+            assert "provider" not in held
+            legacy={k:held[k] for k in ("host","held_until","reason","set_at")}
+            assert hold_digest(held)==hold_digest(legacy)
+    asyncio.run(run())

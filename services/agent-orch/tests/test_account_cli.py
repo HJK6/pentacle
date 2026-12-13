@@ -484,3 +484,19 @@ def test_usage_selector_routes_through_the_public_cli(
             assert json.loads(output.out) == host_rows
         else:
             assert output.out == usage_readback.render_table(host_rows) + "\n"
+
+
+def test_pin_status_prints_upgrade_candidate_cells_and_open_operations(monkeypatch,capsys):
+    from agent_orch import config,stream_id,wsclient
+    monkeypatch.setattr(config,"load_config",lambda:object())
+    monkeypatch.setattr(stream_id,"discover_leader_stream_id_short",lambda _:"fixture-host:front-desk")
+    reply={"type":"account.ok","fleet_complete":False,
+           "cells":[{"host":"fixture-host","provider":"codex","account":"spare","state":"pending","reason":"upgrade_candidate"}],
+           "upgrade_operations":[{"operation_id":"pcu-codex-fixture","provider":"codex","state":"rolling","cells":{},"holds":[]}]}
+    async def rpc(config,payload,**options):return reply
+    monkeypatch.setattr(wsclient,"account_once",rpc)
+    args=cli.build_parser().parse_args(["account","pin-status"])
+    assert args.func(args)==0
+    printed=json.loads(capsys.readouterr().out)
+    assert printed["cells"][0]["reason"]=="upgrade_candidate"
+    assert printed["upgrade_operations"][0]["operation_id"]=="pcu-codex-fixture"

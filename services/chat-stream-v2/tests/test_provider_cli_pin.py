@@ -364,3 +364,91 @@ def test_full_resource_tree_verification_refuses_support_file_change(tmp_path):
     from provider_accounts import AccountError
     with pytest.raises(AccountError,match="provider_cli_pin_mismatch"):
         verify(account,cell,pin,run=run,native_platform="darwin-arm64")
+
+
+def candidate_entry():
+    return {"version":"0.161.0","artifacts":{p:{"provenance":"https://releases.example.test/codex/0.161.0",
+        "native_sha256":"c"*64,"resource_sha256":"d"*64} for p in ("darwin-arm64","linux-x64")}}
+
+
+def open_operation(a,*,state="rolling",generations=("login-two",),base=None):
+    from provider_cli_pin import current
+    from provider_cli_upgrade import save
+    from account_store import transaction
+    with transaction(a.conn):save(a.conn,{"operation_id":"upgrade-fixture","provider":"codex","state":state,
+        "base":base or current(a)["providers"]["codex"],"candidate":candidate_entry(),
+        "cells":{"host-a:primary":{"state":"rolled","candidate_generations":list(generations)}}})
+
+
+def rolled():
+    return replace(binding(),generation="login-two",home="/private-fixture/host-a/codex/primary/login-two",
+                   version="0.161.0",executable_sha256="c"*64)
+
+
+@pytest.mark.parametrize("case",["accepted","no-operation","unrolled-cell","pin-set-changed-entry","terminal","old-release"])
+def test_candidate_accepted_only_for_a_cell_the_open_operation_rolled(case):
+    from provider_cli_pin import check,digest
+    async def run():
+        store,runtime=await setup()
+        try:
+            if case!="no-operation":
+                await runtime.run(lambda a:open_operation(a,state="rolled_back" if case=="terminal" else "rolling",
+                    generations=() if case=="unrolled-cell" else ("login-two",)))
+            if case=="pin-set-changed-entry":
+                pin=dict(release_pair(),revision=2);pin["providers"]["codex"]["version"]="0.162.0"
+                await runtime.operation({"action":"pin-set","pin":pin,"expected_revision":1,
+                    "operation_id":"manual","reason":"fixture","_auth_context":AUTH})
+            subject=binding() if case=="old-release" else rolled()
+            if case in {"accepted","old-release"}:
+                result=await runtime.run(lambda a:check(a,subject))
+                if case=="old-release":
+                    assert result["revision"]==1  # an unrolled cell stays on the active pin
+                else:
+                    assert result["revision"]==2 and result["providers"]["codex"]==candidate_entry()
+                    assert result["providers"]["claude"]==release_pair()["providers"]["claude"]
+                    # Admission verifies the artifact against, and records, the exact effective pin.
+                    await artifact_executor(runtime)
+                    row={"stream_id":"host-a:canary","session_generation":"one","account_binding":subject.public()}
+                    await runtime.run(lambda a:a.register(subject))
+                    await runtime.admit_launch(row)
+                    admitted=await runtime.run(lambda a:json.loads(a.conn.execute("SELECT v FROM kv WHERE k=?",
+                        ("provider_cli.admission:host-a:canary:one",)).fetchone()[0]))
+                    assert admitted["revision"]==2 and admitted["digest"]==digest(result)
+                    assert admitted["artifact"]["artifact"]==candidate_entry()["artifacts"]["darwin-arm64"]
+                    # The seat's input check compares its proved artifact with the same effective pin.
+                    await runtime.before_input(row)
+            else:
+                with pytest.raises(Exception,match="provider_cli_pin_mismatch"):
+                    await runtime.run(lambda a:check(a,subject))
+        finally: store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case",["open","promoted","rolled_back","other-provider-promoted"])
+def test_target_pin_follows_the_effective_pin_until_promotion(case):
+    from account_repin import target_pin
+    from provider_cli_pin import current,digest
+    from provider_cli_upgrade import effective
+    async def run():
+        store,runtime=await setup()
+        try:
+            await runtime.run(lambda a:open_operation(a))
+            target=await runtime.run(lambda a:effective(a.conn,"codex",current(a)))
+            value={"provider":"codex","expected_pin_revision":target["revision"],"expected_pin_digest":digest(target)}
+            if case=="promoted":
+                await runtime.operation({"action":"pin-set","pin":target,"expected_revision":1,
+                    "operation_id":"promote","reason":"fixture","_auth_context":AUTH})
+                await runtime.run(lambda a:open_operation(a,state="done",base=target["providers"]["codex"]))
+            elif case=="rolled_back":
+                await runtime.run(lambda a:open_operation(a,state="rolled_back"))
+            elif case=="other-provider-promoted":
+                pin=dict(release_pair(),revision=2);pin["providers"]["claude"]["version"]="2.1.400"
+                await runtime.operation({"action":"pin-set","pin":pin,"expected_revision":1,
+                    "operation_id":"claude-promote","reason":"fixture","_auth_context":AUTH})
+            if case in {"open","promoted"}:
+                assert await runtime.run(lambda a:target_pin(a,value))==target
+            else:
+                with pytest.raises(Exception,match="provider_cli_pin_stale"):
+                    await runtime.run(lambda a:target_pin(a,value))
+        finally: store.stop()
+    asyncio.run(run())

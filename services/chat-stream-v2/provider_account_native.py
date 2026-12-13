@@ -135,7 +135,9 @@ class CodexRPC:
                             or not isinstance(status["planType"], str) or not status["planType"]
                             or (self.account_status is not None and status != self.account_status)
                             or (startup_status is not None and status != startup_status)):
-                        raise AccountError("provider_identity_changed")
+                        # Names only, never values, so a refusal can say which key a new CLI added.
+                        extra = sorted(str(k) for k in status if k not in {"authMode", "planType"}) if isinstance(status, dict) else []
+                        raise AccountError("provider_identity_changed", **({"unexpected_keys": extra} if extra else {}))
                     startup_status = status
             if value.get("id") == identifier:
                 if "error" in value: raise AccountError(classify_error(value["error"]))
