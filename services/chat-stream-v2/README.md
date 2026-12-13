@@ -299,8 +299,12 @@ A committed delivery whose arrival is never proved settles once, 30 minutes
 input keeps its original IDs and is never resent.
 
 - An outbox notice settles in the queue's retry step and is filed
-  `undeliverable`. Lane digests and question answers keep their own
-  proof-bound terminals.
+  `undeliverable`. Outcomes already bound by proof run first: a lane digest's
+  original-generation readback, a question answer's `unconfirmed_after_bound`
+  and a closed recipient's `retry_budget_exhausted`. Proof that is still
+  unknown then settles as unproved, never as absence. Proof that arrives
+  later is recorded as `late_proof` in the notice metadata, and the terminal
+  state stays as it was.
 - A managed desk copy settles in the same step that applies its attempt
   bound, with `settlement_basis` `settle_deadline_passed`.
 - A standalone `tell` that no outbox notice owns settles in the queue's
@@ -309,6 +313,14 @@ input keeps its original IDs and is never resent.
   `unproved_after_deadline` with `do_not_resubmit` kept. Proof that commits
   first wins. Proof promoted afterwards is recorded on the same row as
   `late_proof`.
+- A standalone `send` settles in the same pass. The pass appends one
+  `accepted` receipt row with delivery `unproved_after_deadline` for the
+  effective pending attempt, read from the paired archive history, and keeps
+  the receipt ID, attempts and identity. `agent-orch send-receipt` then shows
+  `confirmation_status` `unproved_after_deadline` with `do_not_resubmit`.
+  Earlier proof wins. Replaying the same request ID coalesces to the settled
+  receipt without delivering again. Proof that arrives after settlement is not
+  yet recorded for sends.
 
 Each adverse outbox terminal enqueues one `delivery_outcome` notice in the
 terminal transaction, with dedupe key `outcome:<notice id>`, and writes one

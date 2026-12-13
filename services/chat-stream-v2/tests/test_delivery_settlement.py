@@ -629,3 +629,42 @@ def test_send_proof_before_settlement_wins():
         assert await queue.settle_expired_receipts() == []
         assert (await store.get_send_receipt("hosta:parent", "s-proved"))["delivery"] == "landed"
     _send_run(body)
+
+
+@pytest.mark.parametrize("awaiter", [False, True], ids=["no_awaiter", "awaiter"])
+def test_report_notice_open_generation_settles_with_and_without_awaiter(awaiter):
+    import time
+    from ledger import Ledger, child_report_ready_tell_id
+
+    async def run():
+        store = Store(":memory:")
+        store.start()
+        try:
+            sessions = assemble_sessions(store, local_host="hosta")
+            await sessions.open("hosta", "parent", provider="shell")
+            await sessions.open("hosta", "child", provider="shell", parent_stream_id="hosta:parent")
+            comms = _PendingComms()
+            queue = OutboundNoticeQueue(store, comms, config=_config())
+            ledger = Ledger(store, sessions=sessions, comms=comms, outbound=queue)
+            if awaiter:
+                assert (await store.register_awaiter("hosta:child", 7))["outcome"] == "pending"
+            row = await store.put_report({
+                "report_id": "report-settle", "from_stream_id": "hosta:child", "to_stream_id": "hosta:parent",
+                "msg_id": 7, "status": "done", "summary": "finished", "findings": [], "no_findings": True,
+                "next_action": "none", "ingested_at": "2026-12-13T00:00:00Z",
+            }, routing_snapshot=await ledger._report_routing_snapshot("hosta:child"))
+            await ledger._announce_child_report_ready(row)
+            notice_id = child_report_ready_tell_id("report-settle")
+            await store.submit(lambda conn: (conn.execute(
+                "UPDATE v2_outbound_notices SET created_at=? WHERE notice_id=?",
+                (notices_module._iso_from_epoch(time.time() - PAST), notice_id)), conn.commit()))
+            await queue.deliver_now(notice_id)
+            settled = await _row(store, notice_id)
+            assert settled["terminal_reason"].startswith("unproved_after_deadline")
+            assert settled["tell_id"] == notice_id
+            [outcome] = await _outcomes(store)
+            assert outcome["recipient_stream_id"] == "hosta:parent"
+        finally:
+            store.stop()
+
+    asyncio.run(run())
