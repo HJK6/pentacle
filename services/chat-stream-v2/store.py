@@ -1012,6 +1012,48 @@ def _mark_tell_unproved(payload):
     payload["reply"]["settled_unproved_at"] = iso_now()
 
 
+def _tell_settlement(payload):
+    """The deadline settlement a stored tell envelope carries, or None."""
+    reply = payload.get("reply") if isinstance(payload, dict) else None
+    if not isinstance(reply, dict) or reply.get("confirmation_status") not in (
+            "unproved_after_deadline", "late_proof"):
+        return None
+    return {"settled_unproved_at": reply.get("settled_unproved_at"),
+            "late_proof": reply.get("confirmation_status") == "late_proof"}
+
+
+def _write_tell_envelope(conn, tell_id, payload, settled, *, verified=False):
+    """The one write of an existing tell row's envelope.
+
+    ``settled`` is the stored row's settlement, read before this write built
+    ``payload``. A settled row stays settled: its time, ``do_not_resubmit`` and
+    ``confirmation_pending=false`` are kept; ``verified`` proof is recorded as
+    ``late_proof`` (also on an outbox notice settled unproved); any other
+    write keeps ``unproved_after_deadline``. Nothing is resent."""
+    if settled is not None:
+        late = settled["late_proof"] or verified
+        for part in (payload.get("reply"), payload.get("delivery")):
+            if isinstance(part, dict):
+                part.update(confirmation_status="late_proof" if late else "unproved_after_deadline",
+                            confirmation_pending=False, do_not_resubmit=True)
+                if late:
+                    part["late_proof"] = True
+        if settled["settled_unproved_at"] and isinstance(payload.get("reply"), dict):
+            payload["reply"]["settled_unproved_at"] = settled["settled_unproved_at"]
+    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                 (json.dumps(payload, separators=(",", ":")), tell_id))
+    if verified:
+        # A notice already settled unproved keeps its terminal state; the late
+        # proof is recorded on it.
+        delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else {}
+        conn.execute(
+            "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.late_proof',json(?)) "
+            "WHERE tell_id=? AND terminal_reason LIKE 'unproved_after_deadline%' AND delivered_at IS NULL",
+            (json.dumps({"at": delivery.get("delivery_ack_at") or iso_now(),
+                         "proof_event_id": delivery.get("proof_event_id")}), tell_id),
+        )
+
+
 def _expired_standalone_tell(conn, tell_id, created_at, payload, cutoff):
     """A committed tell still pending proof, created before ``cutoff``, that no
     outbox notice owns (those settle with their notice)."""
@@ -1029,8 +1071,7 @@ def settle_linked_tell_conn(conn, tell_id):
         return
     if isinstance(payload, dict) and _pending_tell_payload(payload):
         _mark_tell_unproved(payload)
-        conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                     (json.dumps(payload, separators=(",", ":")), tell_id))
+        _write_tell_envelope(conn, tell_id, payload, None)
 
 
 def expired_tell_candidates(conn, cutoff, limit, after_rowid=0):
@@ -6532,8 +6573,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 envelope["advisor_rule_intent"] = intent
                 for part in (envelope["reply"], delivery):
                     part["ledger_row_id"] = prior["ledger_row_id"]
-                conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                             (json.dumps(envelope, separators=(",", ":")), tell_id))
+                _write_tell_envelope(conn, tell_id, envelope, _tell_settlement(prior))
 
         await self.submit(prepare)
 
@@ -6745,13 +6785,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 delivery["ledger_row_id"] = row_id
                 changed = True
             if changed:
-                conn.execute(
-                    "UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                    (json.dumps(payload, separators=(",", ":")), tell_id),
-                )
+                _write_tell_envelope(conn, tell_id, payload, _tell_settlement(payload))
             if isinstance(delivery, dict):
                 store_exchange.append(conn, delivery.get("exchange"))
-                conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?", (json.dumps(payload, separators=(",", ":")), tell_id))
+                _write_tell_envelope(conn, tell_id, payload, _tell_settlement(payload))
             # Unresolved ordinary tells keep their no-second-paste custody.
             # Notice-owned rows retain their existing settlement/retention rules.
             conn.execute(
@@ -6835,14 +6872,14 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if not isinstance(reply, dict) or not isinstance(delivery, dict):
                     conn.rollback()
                     return None
+                settled = _tell_settlement(payload)
                 if settle_unproved_before is not None:
                     if not _expired_standalone_tell(conn, tell_id, row["created_at"], payload,
                                                     settle_unproved_before):
                         conn.rollback()
                         return None
                     _mark_tell_unproved(payload)
-                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    _write_tell_envelope(conn, tell_id, payload, None)
                     conn.commit()
                     return payload
                 if transport_not_started:
@@ -6852,8 +6889,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         conn.rollback()
                         return None
                     delivery["front_desk_no_input"] = True
-                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    _write_tell_envelope(conn, tell_id, payload, settled)
                     conn.commit()
                     return payload
                 if delivery.get("front_desk_no_input"):
@@ -6893,8 +6929,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     completed["reply"]["ledger_row_id"] = int(row["ledger_row_id"])
                     completed["delivery"]["ledger_row_id"] = int(row["ledger_row_id"])
                     store_exchange.append(conn, completed["delivery"].get("exchange"))
-                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                                 (json.dumps(completed, separators=(",", ":")), tell_id))
+                    final = completed["delivery"]
+                    _write_tell_envelope(conn, tell_id, completed, settled, verified=(
+                        final.get("delivery_status") == "delivered" and final.get("submission_confirmed") is True))
                     conn.commit()
                     return _decode_tell_envelope(conn.execute(
                         "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
@@ -6923,8 +6960,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return None
                     reply.update(exact)
                     delivery.update(exact)
-                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    _write_tell_envelope(conn, tell_id, payload, settled, verified=True)
                     conn.commit()
                     return _decode_tell_envelope(conn.execute(
                         "SELECT rowid AS ledger_row_id,reply,created_at FROM v2_tell_deliveries WHERE tell_id=?",
@@ -6948,8 +6984,6 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return None
 
                 acknowledged_at = iso_now()
-                # Proof after deadline settlement is recorded on the same row; nothing is resent.
-                late = reply.get("confirmation_status") == "unproved_after_deadline"
                 reply["delivery_status"] = "delivered"
                 reply["submission_confirmed"] = True
                 reply["delivery_ack_at"] = acknowledged_at
@@ -6971,26 +7005,12 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 delivery["delivery_status"] = "delivered"
                 delivery["submission_confirmed"] = True
                 delivery["delivered_at"] = acknowledged_at
-                if late:
-                    for part in (reply, delivery):
-                        part.update(late_proof=True, confirmation_status="late_proof", confirmation_pending=False)
                 delivery["delivery_ack_at"] = acknowledged_at
                 if isinstance(resolved_proof, dict):
                     reply.update(resolved_proof)
                     delivery.update(resolved_proof)
-                conn.execute(
-                    "UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
-                    (json.dumps(payload, separators=(",", ":")), tell_id),
-                )
-                # A notice already settled unproved keeps its terminal state;
-                # the late proof is recorded on it and nothing is resent.
-                conn.execute(
-                    "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.late_proof',json(?)) "
-                    "WHERE tell_id=? AND terminal_reason LIKE 'unproved_after_deadline%' AND delivered_at IS NULL",
-                    (json.dumps({"at": acknowledged_at,
-                                 "proof_event_id": (resolved_proof or {}).get("proof_event_id")
-                                 if isinstance(resolved_proof, dict) else None}), tell_id),
-                )
+                # Proof after deadline settlement is recorded as late_proof; nothing is resent.
+                _write_tell_envelope(conn, tell_id, payload, settled, verified=True)
                 conn.commit()
                 updated = conn.execute(
                     "SELECT rowid AS ledger_row_id, reply, created_at "

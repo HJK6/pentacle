@@ -914,3 +914,57 @@ def test_linked_tell_proved_just_before_expiry_keeps_delivered_path(clock):
         assert row["terminal_at"] is None and row["lease_owner"] is None
         assert await _outcomes(store) == []
     _run(body)
+
+
+# Settlement between the paste and the prepared finalize -------------------
+
+@pytest.mark.parametrize("echo", [False, True], ids=["no_echo", "confirmed_echo"])
+def test_settlement_before_prepared_finalize_is_kept(monkeypatch, echo):
+    import time
+    import comms as comms_module
+    from test_tell_late_proof_controls import setup
+
+    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(comms_module, "SUBMISSION_EVIDENCE_POLL_S", 0.001)
+
+    async def run():
+        store, _, comms, tmux, request = await setup()
+        tmux.append_on_paste = echo
+        tell_id = request["tell_id"]
+        queue = OutboundNoticeQueue(store, comms, config=_config())
+        promote, swept = store.promote_tell_delivery, []
+
+        async def settle_first(*args, **kwargs):
+            if kwargs.get("prepared_result") is not None and not swept:
+                await store.submit(lambda conn: (conn.execute(
+                    "UPDATE v2_tell_deliveries SET created_at=? WHERE tell_id=?",
+                    (time.time() - PAST, tell_id)), conn.commit()))
+                swept.append(await queue.settle_expired_receipts())
+            return await promote(*args, **kwargs)
+        store.promote_tell_delivery = settle_first
+        try:
+            await comms.tell(request)
+            assert swept == [[tell_id]] and len(tmux.pastes) == 1
+            tell = await _public_tell(store, tell_id)
+            assert tell["confirmation_pending"] is False and tell["do_not_resubmit"] is True
+            if echo:
+                assert (tell["confirmation_status"], tell["late_proof"]) == ("late_proof", True)
+            else:
+                assert tell["confirmation_status"] == "unproved_after_deadline" and "late_proof" not in tell
+            assert (await store.get_tell_delivery(tell_id))["reply"]["settled_unproved_at"]
+            assert await queue.settle_expired_receipts() == []
+            assert len(tmux.pastes) == 1
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_ledger_get_keeps_explicit_zero_submission_attempts(clock):
+    async def body(store):
+        await _pending_tell(store, "t-prepared", age_s=60.0)
+        await store.submit(lambda conn: (conn.execute(
+            "UPDATE v2_tell_deliveries SET reply=json_set(reply,'$.reply.submission_attempts',0,"
+            "'$.delivery.submission_attempts',0,'$.delivery.delivery_status','proof_unavailable') "
+            "WHERE tell_id='t-prepared'"), conn.commit()))
+        assert (await _public_tell(store, "t-prepared"))["submission_attempts"] == 0
+    _run(body)

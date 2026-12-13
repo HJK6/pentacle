@@ -1321,12 +1321,11 @@ def _tell_audit_record(record: dict[str, Any]) -> dict[str, Any]:
         "text_available": isinstance(text, str),
         "delivery_status": str(delivery.get("delivery_status") or reply.get("delivery_status") or "delivered"),
         "delivery_attempts": int(delivery.get("delivery_attempts") or 1),
-        "submission_attempts": int(
-            delivery.get("submission_attempts")
-            or reply.get("submission_attempts")
-            or delivery.get("delivery_attempts")
-            or 1
-        ),
+        # A preparation records an explicit zero: no input was made.
+        "submission_attempts": int(next(
+            (value for value in (delivery.get("submission_attempts"), reply.get("submission_attempts"),
+                                 delivery.get("delivery_attempts"))
+             if value is not None), 1)),
         "submission_confirmed": bool(submission_confirmed),
         "enqueued_at": delivery.get("enqueued_at"),
         "delivered_at": delivered_at,
