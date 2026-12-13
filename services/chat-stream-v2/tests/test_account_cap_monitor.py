@@ -187,3 +187,30 @@ def test_proved_no_input_tell_receipt_does_not_suppress_cap_notice():
             assert not await runtime.cap_monitor.suppressed(runtime.sessions.get(worker['stream_id']))
         finally: store.stop()
     asyncio.run(run())
+
+
+def limit_rows(runtime):
+    return runtime.run(lambda a:a.conn.execute(
+        "SELECT body FROM v2_outbound_notices WHERE kind='account_control_limit_reached' ORDER BY created_at,notice_id").fetchall())
+
+
+async def pool_tick(runtime,clock,*,reset_at,reset_id,pct=21,step=80):
+    """Record one collection of the capped pool and run the real monitor tick."""
+    clock[0]+=step
+    obs=observation(binding());obs['observed_at']=clock[0]
+    obs['windows']['weekly'].update(pct=pct,reset_at=reset_at,reset_id=reset_id)
+    await runtime.record_observation(binding(),obs)
+    await runtime.tick()
+
+
+def test_limit_notice_is_written_once_while_provider_resets_at_jitters():
+    async def run():
+        store,runtime,clock,worker,notices,sample,_=await fixture()
+        try:
+            reset=NOW+7*86400
+            for tick,jitter in enumerate((0.34,0.415,0.872,0.063,0.281)):
+                await pool_tick(runtime,clock,reset_at=reset+jitter,
+                                reset_id=datetime.fromtimestamp(reset+jitter,timezone.utc).isoformat())
+                assert len(await limit_rows(runtime))==1,f'tick {tick}'
+        finally: store.stop()
+    asyncio.run(run())
