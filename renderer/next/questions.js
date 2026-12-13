@@ -334,6 +334,12 @@ function createQuestions(options = {}) {
     onSnoozed: (item, until) => {
       localSnoozes.set(item.id, until);
       releaseDesign(item.id);
+      // Sent to Later from the Questions card: it moves on at once to the next question, or the list.
+      if (until && view.mode === 'one' && view.id === item.id) {
+        const next = nextAfter(item.id, view.order, view.order.filter(id => id !== item.id));
+        view.mode = next ? 'one' : 'list';
+        view.id = next;
+      }
       refresh();
     },
   });

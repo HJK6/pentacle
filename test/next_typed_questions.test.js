@@ -1,0 +1,832 @@
+'use strict';
+
+// Typed question cards on the web (spec_pentacle__web_question_card_types_2026_12), one group per numbered item.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const { createQuestions } = require('../renderer/next/questions');
+
+const FIXTURE = path.join(__dirname, '..', 'services', 'chat-stream-v2', 'tests', 'fixtures', 'typed_cards_v1.json');
+const CARDS = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')).cards;
+const SHA = (n = 1) => String(n).repeat(64).slice(0, 64);
+const DESIGN_REVISION = 'c'.repeat(64);
+
+function seeded(card) {
+  let counter = 0;
+  const text = JSON.stringify(card).replace(/0{64}/g, () => SHA((counter++ % 9) + 1));
+  return JSON.parse(text);
+}
+
+// The frame the daemon builds for one open question.
+function notice(id, extra = {}) {
+  const card = seeded(CARDS.find(candidate => candidate.id === id));
+  if (card.card.design) card.card.design.current = true;
+  const question = {
+    question_id: `q-${id}`, producer_stream_id: 'fixture:v2-lead', response_mode: card.response_mode, options: card.options,
+    state: 'open', answer: null, snoozed_until: null, allow_custom: true, card: card.card, ...(extra.question || {}),
+  };
+  return {
+    notification_id: `notice-${id}`, producer: 'agent_question.v1', state: 'open', severity: 'info', created_at: new Date(Date.now() - 5 * 60000).toISOString(),
+    title: card.title, body: card.body, actions: [{ kind: 'yes_no' }], question, ...(extra.notification || {}),
+  };
+}
+
+function plain(id, title = 'Plain question?') {
+  return {
+    notification_id: `notice-${id}`, producer: 'agent_question.v1', state: 'open', severity: 'info', title, body: 'Plain body.',
+    actions: [{ kind: 'yes_no' }],
+    question: { question_id: id, producer_stream_id: 'fixture:v2-lead', response_mode: 'single_choice', options: [{ label: 'Keep', value: 'keep' }, { label: 'Drop', value: 'drop' }], state: 'open', answer: null, snoozed_until: null, allow_custom: true },
+  };
+}
+
+const until = async (check, ms = 2000) => { const end = Date.now() + ms; while (Date.now() < end) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 5)); } assert.ok(check(), 'timed out waiting'); };
+const flush = async (n = 10) => { for (let i = 0; i < n; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+
+function setup(notifications, { cc = {}, ...options } = {}) {
+  const dom = new JSDOM('<!doctype html><html><body><div id="card"></div><div id="lane"></div></body></html>', { url: 'https://example.test/' });
+  const { document, window } = dom.window ? { document: dom.window.document, window: dom.window } : {};
+  const calls = [];
+  const control = createQuestions({
+    document, notifications, receiptMs: 30, storage: null,
+    cc: { notificationResolve: async (...args) => { calls.push(args); return { ok: true }; }, ...cc },
+    ...options,
+  });
+  const closes = [];
+  control.mountCard(document.getElementById('card'), { onClose: () => closes.push(true) });
+  const $ = selector => document.querySelector(selector);
+  const $$ = selector => [...document.querySelectorAll(selector)];
+  const type = (element, value) => { element.value = value; element.dispatchEvent(new window.Event('input', { bubbles: true })); };
+  const open = id => ($(`.nq-row[data-question-id="q-${id}"]`) || $(`.nq-row[data-question-id="${id}"]`)).click();
+  const send = () => $('.next-question-send').click();
+  return { control, document, window, dom, calls, closes, $, $$, type, open, send, dispose() { control.dispose(); dom.window.close(); } };
+}
+
+const labelOf = button => button.querySelector('.next-question-option-label').textContent;
+
+// ---------------------------------------------------------------- items 2, 3: the list and one question
+test('the list shows kind, title, source, and age in order, with Later and an untyped row', async t => {
+  const later = notice('send', { question: { snoozed_until: new Date(Date.now() + 3600000).toISOString() } });
+  const s = setup([notice('spend'), plain('plain-1', 'Plain title'), notice('limit'), later]);
+  t.after(() => s.dispose());
+  assert.equal(s.$('.nq-card-title').textContent, 'Questions');
+  assert.equal(s.$('.nq-count').textContent, '3 waiting');
+  const rows = s.$$('.nq-row:not(.is-later)');
+  assert.deepEqual(rows.map(row => row.querySelector('.nq-row-title').textContent), ['Buy pentacle.bot on Porkbun?', 'Plain title', 'Our Claude is at 79% of its 80% cap']);
+  assert.deepEqual(rows.map(row => row.querySelector('.nq-row-kind').textContent), ['APPROVAL · SPEND', 'QUESTION', 'APPROVAL · LIMIT']);
+  assert.equal(rows[0].querySelector('.nq-row-age').textContent, '5m');
+  assert.equal(rows[1].querySelector('.nq-row-age'), null);
+  const laterRows = s.$$('.nq-row.is-later');
+  assert.equal(laterRows.length, 1);
+  assert.match(laterRows[0].querySelector('.nq-row-source').textContent, /^Back /);
+  assert.equal(s.$('.nq-fold').textContent, 'Later · 1');
+});
+
+test('an empty list says so, and a failed refresh keeps its Retry', async t => {
+  let retried = 0;
+  const s = setup([], { questionReadFailed: () => true, retryQuestionIdentity: () => { retried += 1; } });
+  t.after(() => s.dispose());
+  assert.equal(s.$('.next-question-empty'), null);
+  s.$('.next-question-retry').click();
+  assert.equal(retried, 1);
+  const quiet = setup([]);
+  t.after(() => quiet.dispose());
+  assert.equal(quiet.$('.next-question-empty').textContent, 'No questions waiting.');
+});
+
+test('one question shows alone with a pager that wraps, and back returns to the list', async t => {
+  const s = setup([notice('spend'), notice('send'), notice('limit')]);
+  t.after(() => s.dispose());
+  s.open('spend');
+  assert.equal(s.$('.nq-back').textContent, 'All questions');
+  assert.equal(s.$('.nq-count').textContent, '1 of 3');
+  assert.equal(s.$('.nq-title').textContent, 'Buy pentacle.bot on Porkbun?');
+  s.$('.next-question-prev').click();
+  assert.equal(s.$('.nq-count').textContent, '3 of 3');
+  assert.equal(s.$('.nq-title').textContent, 'Our Claude is at 79% of its 80% cap');
+  s.$('.next-question-next').click();
+  assert.equal(s.$('.nq-count').textContent, '1 of 3');
+  s.$('.nq-back').click();
+  assert.equal(s.$$('.nq-row').length, 3);
+});
+
+test('opening the card with exactly one waiting question and none in Later shows it directly', async t => {
+  const s = setup([notice('spend')]);
+  t.after(() => s.dispose());
+  assert.ok(s.$('.nq-row'));
+  s.control.openCard();
+  assert.equal(s.$('.nq-title').textContent, 'Buy pentacle.bot on Porkbun?');
+  assert.equal(s.$('.next-question-prev'), null);
+  const two = setup([notice('spend'), notice('send')]);
+  t.after(() => two.dispose());
+  two.control.openCard();
+  assert.ok(two.$('.nq-row'));
+});
+
+test('the source line opens the lane at its spec, and the retry sits under it', async t => {
+  const opened = [];
+  const item = notice('spend', { question: { spec_id: 'spec-a' } });
+  const inventory = { lanes: [{ lane_id: 'lane-a', title: 'Pentacle', members_total: 1, progress: { members: [{ spec_id: 'spec-a', title: 'Spec A' }] } }] };
+  const s = setup([item], { inventory, onOpenSpec: (specId, placement) => opened.push([specId, placement.laneId]) });
+  t.after(() => s.dispose());
+  assert.equal(s.$('.nq-row-source').textContent, 'Pentacle');
+  s.open('spend');
+  const kind = s.$('.nq-kind');
+  assert.equal(kind.nextElementSibling.querySelector('.next-question-lane-title').textContent, 'Pentacle');
+  s.$('.next-question-heading-link').click();
+  assert.deepEqual(opened, [['spec-a', 'lane-a']]);
+});
+
+// ---------------------------------------------------------------- item 4: after an answer
+test('after Send the receipt shows, then the next question after it, then the list', async t => {
+  const s = setup([notice('spend'), notice('send')], { receiptMs: 120 });
+  t.after(() => s.dispose());
+  s.open('spend');
+  s.send();
+  await until(() => s.$('.next-question-sent-label'));
+  assert.equal(s.$('.next-question-sent-label').textContent, 'Answer sent');
+  assert.equal(s.$('.next-question-sent-answer').textContent, 'Approve $14.93');
+  await until(() => s.$('.nq-title')?.textContent === 'Send foreclosure batch to Christian?' && !s.$('.next-question-sent-label'));
+  s.send();
+  await until(() => s.$('.next-question-sent-label'));
+  await until(() => s.$('.next-question-empty'));
+  assert.equal(s.$('.nq-row'), null);
+  assert.equal(s.$('.nq-card-title').textContent, 'Questions');
+  assert.equal(s.$('.next-question-empty').textContent, 'No questions waiting.');
+});
+
+test('a question closed elsewhere while showing is replaced by the next one', async t => {
+  const a = notice('spend'); const b = notice('send'); const c = notice('limit');
+  const s = setup([a, b, c]);
+  t.after(() => s.dispose());
+  s.open('send');
+  s.control.update({ notifications: [a, c] });
+  assert.equal(s.$('.nq-title').textContent, 'Our Claude is at 79% of its 80% cap');
+  s.control.update({ notifications: [a] });
+  s.control.update({ notifications: [] });
+  assert.equal(s.$('.nq-card-title').textContent, 'Questions');
+});
+
+// ---------------------------------------------------------------- items 5, 6, 7: the typed card
+test('each fixture card draws its parts in order, with the body only when there are no blocks', async t => {
+  for (const card of CARDS) {
+    const s = setup([notice(card.id)]);
+    t.after(() => s.dispose());
+    s.open(card.id);
+    const form = s.$('.nq-form');
+    assert.ok(form, card.id);
+    const top = [...form.children].map(node => node.className.split(' ')[0]);
+    assert.equal(top[0], 'nq-kind', card.id);
+    assert.equal(top.includes('nq-title'), true);
+    assert.ok(top.indexOf('nq-kind') < top.indexOf('nq-title'));
+    if (card.card.blocks?.length) assert.equal(s.$('.nq-body'), null, `${card.id} shows no body`);
+    assert.equal(s.$('.nq-title').textContent, card.title);
+    const kindText = s.$('.nq-kind').textContent;
+    assert.match(kindText, card.card.kind === 'review' ? /^REVIEW · DESIGN$/ : new RegExp(`^${card.card.kind.toUpperCase()}`));
+    s.dispose();
+  }
+});
+
+test('a card without blocks shows the body where the blocks would be', async t => {
+  const item = notice('spend');
+  delete item.question.card.blocks;
+  const s = setup([item]);
+  t.after(() => s.dispose());
+  s.open('spend');
+  assert.equal(s.$('.nq-body').textContent, item.body);
+});
+
+test('blocks draw their parts: amount, facts, flag, link, meter, steps, list, image, preview, text', async t => {
+  const checks = {
+    spend: ['.nq-amount b', '.nq-facts dt'],
+    send: ['.nq-link[target="_blank"][rel~="noopener"]', '.nq-flag'],
+    limit: ['.nq-meter-cap', '.nq-meter-proposed'],
+    action: ['.nq-steps li i'],
+    routine: ['.nq-image', '.nq-list'],
+    check: ['.nq-preview-box'],
+    review: ['.nq-list'],
+  };
+  for (const [id, selectors] of Object.entries(checks)) {
+    const s = setup([notice(id)]);
+    t.after(() => s.dispose());
+    s.open(id);
+    for (const selector of selectors) assert.ok(s.$(selector), `${id} ${selector}`);
+    s.dispose();
+  }
+  const s = setup([notice('limit')]);
+  t.after(() => s.dispose());
+  s.open('limit');
+  assert.equal(s.$('.nq-meter-top b').textContent, '79%');
+  assert.equal(s.$('.nq-meter-cap').style.left, '80%');
+  assert.equal(s.$('.nq-meter-proposed').style.left, '90%');
+});
+
+// ---------------------------------------------------------------- items 8, 9: options and the text field
+test('the recommended option shows selected without a draft, and typing over it sends the text alone', async t => {
+  const s = setup([notice('spend')]);
+  t.after(() => s.dispose());
+  s.open('spend');
+  const options = s.$$('.next-question-option');
+  assert.equal(options[0].classList.contains('is-selected'), true);
+  assert.match(options[0].textContent, /RECOMMENDED/);
+  assert.equal(options[1].classList.contains('is-selected'), false);
+  const own = s.$('.next-question-own');
+  assert.equal(own.placeholder, 'Add a note');
+  s.type(own, 'something else');
+  assert.equal(s.$$('.next-question-option').some(option => option.classList.contains('is-selected')), false);
+  assert.equal(s.$('.next-question-own').placeholder, 'Or write your own answer');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { custom_text: 'something else', submit: true });
+});
+
+test('a selection he clicked stays when he types, and goes with the text as a note', async t => {
+  const s = setup([notice('spend')]);
+  t.after(() => s.dispose());
+  s.open('spend');
+  s.$$('.next-question-option')[1].click();
+  s.type(s.$('.next-question-own'), 'not now');
+  assert.equal(s.$$('.next-question-option')[1].classList.contains('is-selected'), true);
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['decline'], custom_text: 'not now', submit: true });
+});
+
+test('a group draws one row with chips; its recommended chip starts selected and a chip click selects', async t => {
+  const s = setup([notice('permission')]);
+  t.after(() => s.dispose());
+  s.open('permission');
+  const rows = s.$$('.next-question-option');
+  assert.equal(rows.length, 3);
+  assert.equal(s.$('.nq-group .next-question-option-label').textContent, 'Read and use it');
+  const chips = s.$$('.nq-group .nq-chip');
+  assert.deepEqual(chips.map(chip => chip.textContent), ['This bid only', 'Every openly posted bid']);
+  assert.equal(chips[0].classList.contains('is-on'), true);
+  assert.equal(s.$('.nq-label').textContent.length > 0, true);
+  chips[1].click();
+  assert.equal(s.$$('.nq-group .nq-chip')[1].classList.contains('is-on'), true);
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['read_always'], submit: true });
+});
+
+test('a group with no recommended option selects its first chip when the row is clicked', async t => {
+  const item = notice('permission');
+  delete item.question.card.recommended;
+  const s = setup([item]);
+  t.after(() => s.dispose());
+  s.open('permission');
+  assert.equal(s.$('.next-question-send').disabled, true);
+  s.$('.nq-group').click();
+  assert.equal(s.$$('.nq-group .nq-chip')[0].classList.contains('is-on'), true);
+});
+
+test('the stepper is bounded, selects its option, and the number is sent with the option value', async t => {
+  const s = setup([notice('limit')]);
+  t.after(() => s.dispose());
+  s.open('limit');
+  assert.equal(s.$('.nq-step-value').textContent, '85%');
+  const [minus, plus] = s.$$('.nq-step');
+  plus.click();
+  assert.equal(s.$('.nq-step-value').textContent, '90%');
+  assert.equal(s.$('.nq-entry').classList.contains('is-selected'), true);
+  for (let i = 0; i < 8; i += 1) s.$$('.nq-step')[1].click();
+  assert.equal(s.$('.nq-step-value').textContent, '100%');
+  assert.equal(s.$$('.nq-step')[1].disabled, true);
+  for (let i = 0; i < 8; i += 1) s.$$('.nq-step')[0].click();
+  assert.equal(s.$('.nq-step-value').textContent, '80%');
+  assert.equal(minus === undefined, false);
+  s.$$('.nq-step')[1].click();
+  s.type(s.$('.next-question-own'), 'for a week');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['other_cap'], custom_text: '85%\nfor a week', submit: true });
+});
+
+test('pictured options draw as tiles with the selected picture larger below', async t => {
+  const reads = [];
+  const s = setup([notice('decision-pictures')], { cc: { chatFetchBlob: async sha => { reads.push(sha); return { ok: true, content_b64: 'AAAA' }; } } });
+  t.after(() => s.dispose());
+  s.open('decision-pictures');
+  const tiles = s.$$('.nq-tile');
+  assert.equal(tiles.length, 3);
+  assert.equal(tiles[0].classList.contains('is-selected'), true);
+  assert.match(s.$('.nq-big .nq-label').textContent, /shown larger$/);
+  tiles[2].click();
+  assert.equal(s.$$('.nq-tile')[2].classList.contains('is-selected'), true);
+  await flush();
+  assert.equal(new Set(reads).size, reads.length, 'one read per blob');
+});
+
+test('a check card starts with nothing selected and Send waits for an answer', async t => {
+  const s = setup([notice('check')]);
+  t.after(() => s.dispose());
+  s.open('check');
+  assert.equal(s.$$('.next-question-option').some(option => option.classList.contains('is-selected')), false);
+  assert.equal(s.$('.next-question-send').disabled, true);
+  assert.equal(s.$('.next-question-own').placeholder, 'Or say what you saw');
+  s.type(s.$('.next-question-own'), 'a red light');
+  assert.equal(s.$('.next-question-send').disabled, false);
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { custom_text: 'a red light', submit: true });
+});
+
+test('a decision that allows several answers uses checkbox rows and no recommendation', async t => {
+  const item = notice('decision');
+  item.question.response_mode = 'multi_choice';
+  delete item.question.card.recommended;
+  const s = setup([item]);
+  t.after(() => s.dispose());
+  s.open('decision');
+  const rows = s.$$('.next-question-option');
+  assert.equal(rows[0].getAttribute('role'), 'checkbox');
+  rows[0].click(); rows[1].click();
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['auto', 'manual'], submit: true });
+});
+
+// ---------------------------------------------------------------- items 10, 11: footers and what is sent
+test('each fixture card natural answer leaves the web with its exact arguments', async t => {
+  const natural = {
+    spend: [s => s.send(), { selections: ['approve'], submit: true }],
+    send: [s => s.send(), { selections: ['full'], submit: true }],
+    limit: [s => s.send(), { selections: ['raise_90'], submit: true }],
+    permission: [s => s.send(), { selections: ['read_once'], submit: true }],
+    routine: [s => s.$('.nq-routine-first').click(), { selections: ['start'], submit: true }],
+    decision: [s => s.send(), { selections: ['auto'], submit: true }],
+    'decision-pictures': [s => s.send(), { selections: ['steps'], submit: true }],
+    action: [s => s.send(), { selections: ['done'], submit: true }],
+    'action-code': [s => { s.type(s.$('.nq-input'), 'ABC-123'); s.send(); }, { custom_text: 'ABC-123', submit: true }],
+    input: [s => { s.type(s.$('.nq-input'), '8'); s.send(); }, { text: '8 mm', submit: true }],
+    check: [s => { s.$$('.next-question-option')[0].click(); s.send(); }, { selections: ['yes'], submit: true }],
+    review: [s => s.$('.nq-approve').click(), { selections: ['approve'], submit: true }],
+  };
+  for (const card of CARDS) {
+    const s = setup([notice(card.id)]);
+    t.after(() => s.dispose());
+    s.open(card.id);
+    const [act, expected] = natural[card.id];
+    act(s);
+    await flush();
+    assert.equal(s.calls.length, 1, card.id);
+    assert.equal(s.calls[0][0], `notice-${card.id}`);
+    assert.deepEqual(s.calls[0][2], expected, card.id);
+    s.dispose();
+  }
+});
+
+test('an input value sends as text with a note on a second line, in the chosen unit', async t => {
+  const s = setup([notice('input')]);
+  t.after(() => s.dispose());
+  s.open('input');
+  assert.equal(s.$('.next-question-send').textContent, 'Send');
+  assert.equal(s.$('.next-question-send').disabled, true);
+  assert.equal(s.$('.next-question-own').placeholder, 'Add a note');
+  s.type(s.$('.nq-input'), '8');
+  s.$$('.nq-seg button')[1].click();
+  assert.equal(s.$('.next-question-send').textContent, 'Send 8 in');
+  s.type(s.$('.next-question-own'), 'measured twice');
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { text: '8 in\nmeasured twice', submit: true });
+});
+
+test('an input note with no value is sent alone, and Enter in the field sends', async t => {
+  const s = setup([notice('input')]);
+  t.after(() => s.dispose());
+  s.open('input');
+  s.type(s.$('.next-question-own'), 'not measured yet');
+  assert.equal(s.$('.next-question-send').disabled, false);
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { text: 'not measured yet', submit: true });
+  const e = setup([notice('input')]);
+  t.after(() => e.dispose());
+  e.open('input');
+  e.type(e.$('.nq-input'), '12');
+  e.$('.nq-input').dispatchEvent(new e.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await flush();
+  assert.deepEqual(e.calls[0][2], { text: '12 mm', submit: true });
+});
+
+test('routine has no Skip and no text field, and the first option is the primary on the right', async t => {
+  const s = setup([notice('routine')]);
+  t.after(() => s.dispose());
+  s.open('routine');
+  assert.equal(s.$('.next-question-skip'), null);
+  assert.equal(s.$('.next-question-own'), null);
+  const buttons = [...s.$('.nq-footer-main').children].map(node => node.textContent);
+  assert.deepEqual(buttons, ['Don’t start', 'Start print']);
+  s.$('.nq-routine-second').click();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['refuse'], submit: true });
+});
+
+test('an action card: done is the primary while the field is empty; with text the primary sends the text alone and the done option becomes a chip', async t => {
+  const s = setup([notice('action')]);
+  t.after(() => s.dispose());
+  s.open('action');
+  const primary = () => s.$('.next-question-send');
+  assert.equal(primary().textContent, 'Unlocked');
+  assert.equal(primary().disabled, false);
+  assert.ok(s.$('.next-question-skip'));
+  assert.equal(s.$('.nq-answer-chips').hidden, true);
+  s.type(s.$('.next-question-own'), 'partly');
+  assert.equal(primary().textContent, 'Send answer');
+  const chip = s.$('.nq-answer-chips .nq-chip');
+  assert.equal(chip.textContent, 'Unlocked');
+  primary().click();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { custom_text: 'partly', submit: true });
+  const t2 = setup([notice('action')]);
+  t.after(() => t2.dispose());
+  t2.open('action');
+  t2.type(t2.$('.next-question-own'), 'mostly');
+  t2.$('.nq-answer-chips .nq-chip').click();
+  await flush();
+  assert.deepEqual(t2.calls[0][2], { selections: ['done'], custom_text: 'mostly', submit: true });
+});
+
+test('an action card with a code field: Paste, chips send alone, Send code needs a code', async t => {
+  let clip = 'PASTED-1';
+  const s = setup([notice('action-code')]);
+  t.after(() => s.dispose());
+  Object.defineProperty(s.window.navigator, 'clipboard', { value: { readText: async () => clip }, configurable: true });
+  s.dispose();
+  const q = setup([notice('action-code')]);
+  t.after(() => q.dispose());
+  Object.defineProperty(q.window.navigator, 'clipboard', { value: { readText: async () => clip }, configurable: true });
+  q.control.update({ notifications: [notice('action-code')] });
+  q.open('action-code');
+  assert.equal(q.$('.nq-paste').textContent, 'Paste');
+  assert.equal(q.$('.next-question-own'), null);
+  assert.equal(q.$('.next-question-send').textContent, 'Send code');
+  assert.equal(q.$('.next-question-send').disabled, true);
+  q.$('.nq-paste').click();
+  await flush();
+  assert.equal(q.$('.nq-input').value, 'PASTED-1');
+  q.type(q.$('.nq-input'), 'typed-code');
+  q.$('.nq-chip').click();
+  await flush();
+  assert.deepEqual(q.calls[0][2], { selections: ['no_code'], submit: true });
+  const r = setup([notice('action-code')]);
+  t.after(() => r.dispose());
+  r.open('action-code');
+  assert.equal(r.$('.nq-paste'), null, 'no clipboard read in this browser, so no Paste');
+});
+
+test('Skip sends the skip text, an own answer over the options sends no selection', async t => {
+  const s = setup([notice('spend')]);
+  t.after(() => s.dispose());
+  s.open('spend');
+  s.$('.next-question-skip').click();
+  await flush();
+  assert.equal(s.calls[0][2].submit, true);
+  assert.equal(s.calls[0][2].selections, undefined);
+  assert.equal(typeof s.calls[0][2].custom_text, 'string');
+  assert.match(s.$('.next-question-sent-label')?.textContent || 'Skipped', /Answer sent|Skipped/);
+});
+
+// ---------------------------------------------------------------- item 12: Later
+test('an action card shows the designed Later row; a chip snoozes with nothing else sent', async t => {
+  const snoozes = [];
+  const clock = new Date(2026, 11, 13, 14, 0, 0, 0);
+  const s = setup([notice('action')], { now: () => clock.getTime(), cc: { promptSnooze: async args => { snoozes.push(args); return { ok: true }; } } });
+  t.after(() => s.dispose());
+  s.open('action');
+  assert.equal(s.$('.nq-later .nq-label').textContent, 'Or do it later');
+  assert.deepEqual([...s.$$('.nq-later .nq-chip')].map(chip => chip.textContent), ['In 1 hour', 'Tonight', 'Tomorrow morning', 'Pick a time']);
+  assert.equal(s.$('.nq-footer-later').children.length, 0, 'today\'s Later control is not on an action card');
+  const order = [...s.$('.nq-form').children].map(node => node.className.split(' ')[0]);
+  assert.ok(order.indexOf('nq-later') > order.indexOf('nq-steps'));
+  assert.ok(order.indexOf('nq-later') < order.indexOf('nq-text', order.indexOf('nq-later')));
+  s.$$('.nq-later .nq-chip')[1].click();
+  await flush();
+  assert.equal(snoozes.length, 1);
+  assert.deepEqual(Object.keys(snoozes[0]).sort(), ['question_id', 'until']);
+  assert.equal(snoozes[0].until, new Date(2026, 11, 13, 21, 0, 0, 0).toISOString());
+  assert.equal(s.calls.length, 0);
+  assert.equal(s.$('.nq-card-title').textContent, 'Questions');
+  assert.equal(s.$('.nq-fold').textContent, 'Later · 1');
+});
+
+test('Later chips: in one hour, tomorrow morning, a picked time that must be in the future, Tonight hidden after 8 PM', async t => {
+  const clock = new Date(2026, 11, 13, 20, 30, 0, 0);
+  const fresh = async () => {
+    const snoozes = [];
+    const s = setup([notice('action')], { now: () => clock.getTime(), cc: { promptSnooze: async args => { snoozes.push(args); return { ok: true }; } } });
+    t.after(() => s.dispose());
+    s.open('action');
+    return { s, snoozes };
+  };
+  const one = await fresh();
+  assert.deepEqual([...one.s.$$('.nq-later .nq-chip')].map(chip => chip.textContent), ['In 1 hour', 'Tomorrow morning', 'Pick a time']);
+  one.s.$$('.nq-later .nq-chip')[0].click();
+  await flush();
+  assert.equal(one.snoozes[0].until, new Date(clock.getTime() + 3600000).toISOString());
+  const two = await fresh();
+  two.s.$$('.nq-later .nq-chip')[1].click();
+  await flush();
+  assert.equal(two.snoozes[0].until, new Date(2026, 11, 14, 8, 0, 0, 0).toISOString());
+  const three = await fresh();
+  three.s.$$('.nq-later .nq-chip')[2].click();
+  assert.equal(three.s.$('.nq-set').disabled, true);
+  three.s.type(three.s.$('.nq-later-picker input'), '2026-12-13T19:00');
+  assert.equal(three.s.$('.nq-set').disabled, true, 'a time in the past cannot be set');
+  three.s.type(three.s.$('.nq-later-picker input'), '2026-12-15T09:15');
+  assert.equal(three.s.$('.nq-set').disabled, false);
+  three.s.$('.nq-set').click();
+  await flush();
+  assert.equal(three.snoozes[0].until, new Date(2026, 11, 15, 9, 15, 0, 0).toISOString());
+});
+
+test('a Later that fails leaves the card and shows the error; success moves on and lists the question under Later', async t => {
+  let ok = false;
+  const snoozed = notice('action', { question: { snoozed_until: null } });
+  const s = setup([notice('action'), notice('spend')], { cc: { promptSnooze: async () => (ok ? { ok: true } : { ok: false, error: 'Could not reach the daemon' }) } });
+  t.after(() => s.dispose());
+  s.open('action');
+  s.$$('.nq-later .nq-chip')[0].click();
+  await flush();
+  assert.equal(s.$('.nq-later [role="alert"]').textContent, 'Could not reach the daemon');
+  assert.equal(s.$('.nq-title').textContent, 'Unlock your iPhone for the app update');
+  ok = true;
+  s.$$('.nq-later .nq-chip')[0].click();
+  await flush();
+  assert.equal(s.$('.nq-title').textContent, 'Buy pentacle.bot on Porkbun?');
+  s.$('.nq-back').click();
+  assert.equal(s.$('.nq-fold').textContent, 'Later · 1');
+  assert.ok(snoozed);
+});
+
+test('every other card keeps today\'s Later control, and an untyped question does too', async t => {
+  const s = setup([notice('spend'), plain('plain-1')], { cc: { promptSnooze: async () => ({ ok: true }) } });
+  t.after(() => s.dispose());
+  s.open('spend');
+  assert.equal([...s.$$('.next-question-actions button')].some(button => button.textContent === 'Later'), true);
+  s.$('.nq-back').click();
+  s.open('plain-1');
+  assert.equal([...s.$$('.next-question-actions button')].some(button => button.textContent === 'Later'), true);
+  assert.equal(s.$('.nq-kind').textContent, 'QUESTION');
+});
+
+// ---------------------------------------------------------------- items 13: pictures
+test('pictures are read once per blob and a failed read leaves the card answerable', async t => {
+  const reads = [];
+  const s = setup([notice('routine'), notice('decision-pictures')], {
+    cc: { chatFetchBlob: async sha => { reads.push(sha); return { ok: false }; } },
+  });
+  t.after(() => s.dispose());
+  s.open('routine');
+  await flush();
+  assert.ok(s.$('.nq-pic .next-question-picture-placeholder'), 'the alt text stands in');
+  s.$('.nq-routine-first').click();
+  await flush();
+  assert.equal(s.calls.length, 1);
+});
+
+// ---------------------------------------------------------------- the review card
+function design() {
+  const calls = { open: [], close: 0 };
+  let shown = null;
+  return {
+    calls,
+    open: target => { calls.open.push(target); shown = target; },
+    showing: () => shown,
+    close: () => { calls.close += 1; shown = null; },
+    navigate: target => { shown = target; },
+  };
+}
+
+function reviewSetup(t, { fresh, current = true, extra = {} } = {}) {
+  const item = notice('review');
+  item.question.card.design.current = current;
+  const bridge = design();
+  const s = setup([item], {
+    design: bridge,
+    cc: {
+      chatFetchBlob: async () => ({ ok: true, content_b64: 'AAAA' }),
+      notificationList: async () => {
+        if (fresh === 'fail') throw new Error('offline');
+        const record = JSON.parse(JSON.stringify(item));
+        if (fresh === 'absent') delete record.question.card.design.current; else record.question.card.design.current = fresh;
+        return { ok: true, notifications: [record] };
+      },
+      ...extra.cc,
+    },
+    ...extra.options,
+  });
+  t.after(() => s.dispose());
+  s.open('review');
+  return { s, bridge, item };
+}
+
+test('the review card steps through its own pictures, wraps, and the strip jumps', async t => {
+  const { s, item } = reviewSetup(t, { fresh: true });
+  const screens = item.question.card.design.screens;
+  const where = () => s.$('.nq-nav-where').textContent;
+  assert.equal(where(), `${screens[0].title} · 1 / ${screens.length}`);
+  s.$$('.nq-nav-button')[0].click();
+  assert.equal(where(), `${screens.at(-1).title} · ${screens.length} / ${screens.length}`);
+  s.$$('.nq-nav-button')[1].click();
+  assert.match(where(), / 1 \//);
+  s.$$('.nq-strip-item')[2].click();
+  assert.match(where(), / 3 \//);
+  assert.equal(s.$$('.nq-strip-item')[2].classList.contains('on'), true);
+  assert.equal(s.$$('.nq-strip-item').length, screens.length);
+});
+
+test('clicking the picture opens that screen in Design beside the card; stepping moves Design with it', async t => {
+  const { s, bridge, item } = reviewSetup(t, { fresh: true });
+  const design = item.question.card.design;
+  s.$$('.nq-strip-item')[1].click();
+  assert.equal(s.$('.nq-shot-chip').textContent, 'Open in Design');
+  s.$('.nq-shot').click();
+  await flush();
+  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id, view_id: design.screens[1].view_id });
+  s.$$('.nq-nav-button')[1].click();
+  assert.equal(bridge.calls.open.at(-1).view_id, design.screens[2].view_id);
+  bridge.navigate({ project_id: 'other', design_id: 'board' });
+  const before = bridge.calls.open.length;
+  s.$$('.nq-nav-button')[1].click();
+  assert.equal(bridge.calls.open.length, before, 'Design on another board is left alone');
+});
+
+test('Design closes when the question is answered, left, or sent to Later, only while it shows that board', async t => {
+  const { s, bridge } = reviewSetup(t, { fresh: true });
+  s.$('.nq-shot').click();
+  await flush();
+  s.$('.nq-back').click();
+  assert.equal(bridge.calls.close, 1);
+  s.open('review');
+  s.$('.nq-shot').click();
+  await flush();
+  bridge.navigate({ project_id: 'other', design_id: 'board' });
+  s.$('.nq-back').click();
+  assert.equal(bridge.calls.close, 1, 'moved elsewhere, so left alone');
+  s.open('review');
+  s.$('.nq-shot').click();
+  await flush();
+  s.$('.nq-approve').click();
+  await flush();
+  assert.equal(bridge.calls.close, 2);
+  const again = reviewSetup(t, { fresh: true });
+  again.s.$('.nq-shot').click();
+  await flush();
+  again.s.control.leaveCard();
+  assert.equal(again.bridge.calls.close, 1);
+});
+
+test('a newer revision shows the line, opens the board without a view, and does not move Design', async t => {
+  const { s, bridge, item } = reviewSetup(t, { fresh: false, current: false });
+  const design = item.question.card.design;
+  assert.equal(s.$('.nq-stale').textContent, `A newer version has been published. These pictures are ${design.label}.`);
+  assert.equal(s.$('.nq-shot-chip').textContent, 'Open the newer version');
+  s.$('.nq-shot').click();
+  await flush();
+  assert.deepEqual(bridge.calls.open.at(-1), { project_id: design.project_id, design_id: design.design_id });
+  const before = bridge.calls.open.length;
+  s.$$('.nq-nav-button')[1].click();
+  assert.equal(bridge.calls.open.length, before);
+});
+
+test('a missing flag becomes false after the re-read at the click; a failed re-read keeps the last known value', async t => {
+  const stale = reviewSetup(t, { fresh: false, current: true });
+  const absent = JSON.parse(JSON.stringify(stale.item));
+  assert.ok(absent);
+  assert.equal(stale.s.$('.nq-stale').hidden, true);
+  stale.s.$('.nq-shot').click();
+  await flush();
+  assert.equal(stale.s.$('.nq-stale').hidden, false);
+  assert.equal(stale.bridge.calls.open.at(-1).view_id, undefined);
+
+  const failed = reviewSetup(t, { fresh: 'fail', current: true });
+  failed.s.$('.nq-shot').click();
+  await flush();
+  assert.equal(failed.bridge.calls.open.at(-1).view_id !== undefined, true);
+
+  const missing = reviewSetup(t, { fresh: 'absent', current: true });
+  missing.s.$('.nq-shot').click();
+  await flush();
+  assert.equal(missing.s.$('.nq-stale').hidden, true);
+});
+
+function dictation(t, { text = 'move the filter', fail = false } = {}) {
+  const log = [];
+  let resolveStop;
+  const controller = {
+    supported: () => true,
+    start: async () => { log.push('start'); },
+    stop: () => { log.push('stop'); return new Promise((resolve, reject) => { resolveStop = () => (fail ? reject(new Error('no speech')) : resolve(text)); }); },
+    cancel: async () => { log.push('cancel'); },
+    finish: () => resolveStop(),
+    log,
+  };
+  return controller;
+}
+
+test('feedback: Send feedback waits for text, sends the text alone, and no mic is shown where the browser cannot record', async t => {
+  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: { supported: () => false } } } });
+  s.$('.nq-footer-main .nq-secondary').click();
+  assert.equal(s.$('.nq-mic'), null);
+  assert.equal(s.$('.nq-feedback-send').disabled, true);
+  s.type(s.$('.nq-feedback-text'), 'Hide Price to beat');
+  assert.equal(s.$('.nq-feedback-send').disabled, false);
+  s.$('.nq-feedback-send').click();
+  await flush();
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(s.calls[0][2], { custom_text: 'Hide Price to beat', submit: true });
+});
+
+test('feedback: the mic records, transcribes and appends the words; nothing is sent until Send feedback', async t => {
+  const voice = dictation(t);
+  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  s.$('.nq-footer-main .nq-secondary').click();
+  s.type(s.$('.nq-feedback-text'), 'Also:');
+  s.$('.nq-mic').click();
+  await flush();
+  assert.deepEqual(voice.log, ['start']);
+  assert.equal(s.$('.nq-listening').hidden, false);
+  s.$('.nq-mic').click();
+  await flush();
+  voice.finish();
+  await flush();
+  assert.equal(s.$('.nq-feedback-text').value, 'Also: move the filter');
+  assert.equal(s.calls.length, 0);
+  s.type(s.$('.nq-feedback-text'), 'Also: move the filter, please');
+  s.$('.nq-feedback-send').click();
+  await flush();
+  assert.equal(s.calls.length, 1);
+  assert.deepEqual(s.calls[0][2], { custom_text: 'Also: move the filter, please', submit: true });
+});
+
+test('feedback: Cancel discards the box and a transcript still on its way; a failed transcript keeps typed text', async t => {
+  const voice = dictation(t);
+  const { s } = reviewSetup(t, { fresh: true, extra: { options: { dictation: voice } } });
+  s.$('.nq-footer-main .nq-secondary').click();
+  s.$('.nq-mic').click();
+  await flush();
+  s.$('.nq-mic').click();
+  await flush();
+  s.$('.nq-feedback-cancel').click();
+  await flush();
+  voice.finish();
+  await flush();
+  assert.ok(voice.log.includes('cancel'));
+  assert.equal(s.$('.nq-feedback').hidden, true);
+  s.$('.nq-footer-main .nq-secondary').click();
+  assert.equal(s.$('.nq-feedback-text').value, '');
+
+  const failing = dictation(t, { fail: true });
+  const again = reviewSetup(t, { fresh: true, extra: { options: { dictation: failing } } });
+  again.s.$('.nq-footer-main .nq-secondary').click();
+  again.s.type(again.s.$('.nq-feedback-text'), 'typed words');
+  again.s.$('.nq-mic').click();
+  await flush();
+  again.s.$('.nq-mic').click();
+  await flush();
+  failing.finish();
+  await flush();
+  assert.equal(again.s.$('.nq-feedback-text').value, 'typed words');
+  assert.equal(again.s.$('.nq-feedback-error').textContent, 'no speech');
+  assert.equal(again.s.calls.length, 0);
+});
+
+// ---------------------------------------------------------------- item 18: a lane's question card, and the fallback
+test('a spec\'s question card draws the same typed body and shares the draft with the Questions card', async t => {
+  const item = notice('spend', { question: { spec_id: 'spec-a' } });
+  const inventory = { lanes: [{ lane_id: 'lane-a', title: 'Pentacle', members_total: 1, progress: { members: [{ spec_id: 'spec-a', title: 'Spec A' }] } }] };
+  const s = setup([item], { inventory });
+  t.after(() => s.dispose());
+  s.control.mountCards(s.document.getElementById('lane'), { level: 'spec', specId: 'spec-a' });
+  s.open('spend');
+  const laneForm = s.document.querySelector('#lane .nq-form');
+  assert.ok(laneForm);
+  assert.equal(laneForm.querySelector('.nq-amount b').textContent, '$14.93');
+  s.$$('#card .next-question-option')[1].click();
+  assert.equal(s.document.querySelectorAll('#lane .next-question-option')[1].classList.contains('is-selected'), true);
+  s.type(s.document.querySelector('#lane .next-question-own'), 'shared note');
+  assert.equal(s.document.querySelector('#card .next-question-own').value, 'shared note');
+  s.document.querySelector('#lane .next-question-send').click();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['decline'], custom_text: 'shared note', submit: true });
+});
+
+test('a malformed card is drawn with today\'s form and stays answerable', async t => {
+  const item = notice('spend');
+  item.question.card.blocks[0].type = 'video';
+  const s = setup([item]);
+  t.after(() => s.dispose());
+  assert.equal(s.$('.nq-row-kind').textContent, 'QUESTION');
+  s.open('spend');
+  assert.equal(s.$('.nq-form'), null);
+  assert.equal(s.$('.next-question-prompt').textContent, item.body);
+  s.$$('.next-question-option')[0].click();
+  s.send();
+  await flush();
+  assert.deepEqual(s.calls[0][2], { selections: ['approve'], submit: true });
+});

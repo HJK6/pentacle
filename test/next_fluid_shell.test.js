@@ -1233,11 +1233,11 @@ async function openCustomLater(t, sendBridge) {
   const controller = s.window.PentacleChatStore;
   await flush();
   s.$('button[aria-label="Questions (1)"]').click();
-  const action = label => [...s.window.document.querySelectorAll('.questions-popover button')]
+  const action = label => [...s.window.document.querySelectorAll('.questions-face button')]
     .find(button => button.textContent === label);
   action('Later').click();
   action('Something else').click();
-  const input = s.$('.questions-popover .next-question-later textarea');
+  const input = s.$('.questions-face .next-question-later textarea');
   input.value = 'After the review';
   input.dispatchEvent(new s.window.Event('input', { bubbles: true }));
   action('Send to front desk').click();
@@ -1265,8 +1265,8 @@ async function openCustomLater(t, sendBridge) {
     assert.equal(delivered[0].client_origin, true);
     assert.equal(delivered[0].receiptDirectMatch, true);
     assert.ok(Number.isFinite(delivered[0].correlatedDaemonSeq));
-    assert.equal(s.$('.questions-popover .next-question-later [role="status"]')?.textContent, 'Message sent');
-    assert.equal(s.$('.questions-popover .next-question-later [role="alert"]'), null);
+    assert.equal(s.$('.questions-face .next-question-later [role="status"]')?.textContent, 'Message sent');
+    assert.equal(s.$('.questions-face .next-question-later [role="alert"]'), null);
     assert.equal(action('Sending…'), undefined);
   }
   return { action, attempts, echo, frames, assertSent, $: s.$ };
@@ -1284,7 +1284,7 @@ test('custom Later confirms a correlated assistant USER event after the send row
 test('custom Later clears a definitive error after retrying the same optimistic ID', async t => {
   const later = await openCustomLater(t, async (_, count) =>
     count === 1 ? { ok: false, error: 'Fixture send refused' } : { ok: true });
-  assert.equal(later.$('.questions-popover .next-question-later [role="alert"]')?.textContent, 'Fixture send refused');
+  assert.equal(later.$('.questions-face .next-question-later [role="alert"]')?.textContent, 'Fixture send refused');
   later.action('Retry').click();
   await flush();
   const [original, retry] = later.attempts;
@@ -1322,7 +1322,7 @@ test('custom Later keeps the matching landed frame over a different USER and lat
   later.echo(attempt, 'another-optimistic-id');
   assert.equal(later.action('Sending…')?.disabled, true, 'matching text on another ID is insufficient');
   later.echo(attempt);
-  const beforeReply = later.$('.questions-popover .next-question-later [role="status"]')?.textContent;
+  const beforeReply = later.$('.questions-face .next-question-later [role="status"]')?.textContent;
   finishDispatch({ ok: false, error: 'Reply lost after commit' });
   await flush();
   later.assertSent();
