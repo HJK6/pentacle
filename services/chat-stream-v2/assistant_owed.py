@@ -11,6 +11,10 @@ from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 from retention import history_query
 
+log=logging.getLogger('chat_streamd_v2.assistant_owed')
+# The only refusals that mean the desk cannot publish right now; a reminder waits on these and nothing else.
+DESK_UNAVAILABLE=frozenset({'assistant_publish_provenance_unverified','assistant_composite_projection_unavailable'})
+
 FIELDS = ('owes', 'owes_due', 'owes_spec', 'owes_lane', 'closes')
 DDL = '''CREATE TABLE IF NOT EXISTS v2_assistant_owed (
  owed_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL, label TEXT NOT NULL,
@@ -190,7 +194,7 @@ def publication_effects(conn,stream,key,payload,flags,actor,generation,*,duplica
 
 
 class OwedItems:
-    def __init__(self,composite):self.composite=composite;self.store=composite.store;self.server=None;self.outbound=None;self.clock=time.time
+    def __init__(self,composite):self.composite=composite;self.store=composite.store;self.server=None;self.outbound=None;self.clock=time.time;self.faults={}
     def binding(self,conn):
         from store_assistant_binding import _binding_conn
         return _binding_conn(conn,self.composite._env_binding(),name=self.composite.config.name,include_target=False)
@@ -283,6 +287,12 @@ class OwedItems:
             after=dict(f,sent=f['sent']+1)
             nxt=fup.iso(instant(delivered_at)+timedelta(seconds=f['interval_s'])) if fup.remaining(after) else None
             conn.execute('UPDATE v2_assistant_owed_followup SET sent=?,last_sent_at=?,next_at=?,updated_at=? WHERE owed_id=?',(after['sent'],delivered_at,nxt,delivered_at,oid))
+    def fault(self,f,exc):
+        """Report a reminder that cannot be processed, once per schedule revision; the others carry on."""
+        key=(f['owed_id'],f['revision'])
+        if key not in self.faults:
+            self.faults[key]=str(exc).split(':',1)[0]
+            log.error('subsystem=assistant_owed action=followup_failed owed_id=%s revision %s error=%s',f['owed_id'],f['revision'],self.faults[key])
     def followups(self,conn,stream,now,nowdt,target,generation):
         """Reconcile, arm and send follow-ups inside the writer. Returns task events for fanout after commit."""
         import owed_followup as fup
@@ -297,11 +307,14 @@ class OwedItems:
         if not (target and generation):return []
         for f in conn.execute("SELECT f.*,o.label,o.due_at,o.source_id,o.owed_id AS oid FROM v2_assistant_owed_followup f JOIN v2_assistant_owed o ON o.owed_id=f.owed_id "
                 "WHERE f.stream_id=? AND f.kind='promise' AND f.state='active' AND f.next_at<=? AND o.state='open' ORDER BY f.next_at LIMIT 100",(stream,fup.iso(nowdt))).fetchall():
-            if fup.remaining(dict(f)):self.followup_notice(conn,dict(f,owed_id=f['oid']),target,generation,f['sent']+1,f['revision'],f['label'])
+            try:
+                if fup.remaining(dict(f)):self.followup_notice(conn,dict(f,owed_id=f['oid']),target,generation,f['sent']+1,f['revision'],f['label'])
+            except Exception as exc:self.fault(dict(f,owed_id=f['oid']),exc)
         events=[]
         for f in conn.execute("SELECT f.* FROM v2_assistant_owed_followup f JOIN v2_assistant_owed o ON o.owed_id=f.owed_id WHERE f.stream_id=? AND f.kind='task' "
                 "AND f.state='active' AND f.next_at<=? AND o.state='open' ORDER BY f.next_at LIMIT 50",(stream,fup.iso(nowdt))).fetchall():
-            events.extend(self.nudge(conn,dict(f),now,nowdt,target,generation))
+            try:events.extend(self.nudge(conn,dict(f),now,nowdt,target,generation))
+            except Exception as exc:self.fault(f,exc)
         return events
     def nudge(self,conn,f,now,nowdt,target,generation):
         """One private task nudge: guard, receipt, chat publication and next time commit together or not at all."""
@@ -329,17 +342,21 @@ class OwedItems:
         try:
             if conn.execute('SELECT 1 FROM v2_assistant_owed_receipt WHERE notice_key=?',(key,)).fetchone():stored=None
             else:
-                stored=_record_publication_conn(conn,stream_id=stream,publication_key=pub,dispatch_id='',reply_to_message_id=None,reply_to_question_id=None,
-                    publish_kind='prose',attachment_ids=[],evidence_refs=[],canonical_payload=payload,event=event,actor_stream_id=target,
-                    actor_generation=generation,proactive_binding_name=self.composite.config.name,proactive_env_binding=self.composite._env_binding())
+                try:
+                    stored=_record_publication_conn(conn,stream_id=stream,publication_key=pub,dispatch_id='',reply_to_message_id=None,reply_to_question_id=None,
+                        publish_kind='prose',attachment_ids=[],evidence_refs=[],canonical_payload=payload,event=event,actor_stream_id=target,
+                        actor_generation=generation,proactive_binding_name=self.composite.config.name,proactive_env_binding=self.composite._env_binding())
+                except ValueError as exc:
+                    if str(exc).split(':',1)[0] not in DESK_UNAVAILABLE:raise
+                    # The bound desk cannot publish now; keep the reminder due and retry on a later pass.
+                    conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');return []
                 conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,publication_key,collapsed,delivered_at) VALUES(?,?,?,?,?,?,?,?,?)',
                     (key,oid,rev,occ,target,'task',pub,skipped,stamped))
             conn.execute('UPDATE v2_assistant_owed_followup SET sent=sent+?,last_sent_at=?,next_at=?,next_occ=?,last_occ=?,snooze_until=NULL,updated_at=? WHERE owed_id=? AND revision=?',
                 (1 if stored else 0,stamped if stored else f['last_sent_at'],nxt,nocc,last,stamped,oid,rev))
             conn.execute('RELEASE nudge')
-        except ValueError:
-            # The bound desk cannot publish now; keep the reminder due and retry on a later pass.
-            conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');return []
+        except BaseException:
+            conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');raise
         return [stored['event']] if stored else []
     async def tick(self):
         from store_routing import _insert_outbound_notice_conn

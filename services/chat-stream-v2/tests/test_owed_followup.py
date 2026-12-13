@@ -577,3 +577,30 @@ def test_void_after_queueing_retires_the_promise_followup(tmp_path):
         clock.advance(7200); await tick(h)
         assert len([n for n in await notices(h) if not n['delivered_at'] and not n['terminal_at']]) == 1  # only the retired one remains queued
     run(tmp_path, body)
+
+
+def test_invalid_stored_schedule_is_reported_once_and_does_not_block_others(tmp_path, caplog):
+    async def body(h):
+        clock = Clock(); clock.at('2027-01-04T12:00:00Z'); setup(h, clock)
+        bad = await remind(h, 'req-bad', text='Broken one', local_time='09:00', tz=CHI, extra='unlimited')
+        good = await remind(h, 'req-good', text='Healthy one', local_time='10:00', tz=CHI, extra='unlimited')
+        await h.store.submit(lambda c: (c.execute("UPDATE v2_assistant_owed_followup SET tz='Nowhere/City' WHERE owed_id=?", (bad['owed_id'],)), c.commit()))
+        with caplog.at_level('ERROR'):
+            await run_days(h, clock, 2, 7200)
+        texts = [json.loads(n['canonical_payload_json'])['message'] for n in await nudges(h)]
+        assert texts and set(texts) == {'Healthy one'}  # one bad record neither stops the others nor sends
+        reports = [r for r in caplog.records if bad['owed_id'] in r.getMessage()]
+        assert len(reports) == 1 and 'revision 1' in reports[0].getMessage() and 'Broken one' not in reports[0].getMessage()
+        assert h.composite.owed.faults == {(bad['owed_id'], 1): 'assistant_owed_followup_invalid'}
+    run(tmp_path, body)
+
+
+def test_unbound_desk_is_the_only_silent_hold(tmp_path, monkeypatch, caplog):
+    async def body(h):
+        clock = setup(h); await remind(h, at='+1h', interval='1d', extra='unlimited')
+        clock.advance(4000)
+        monkeypatch.setattr(h.composite, '_env_binding', lambda: {})
+        with caplog.at_level('ERROR'):
+            await tick(h); await tick(h)
+        assert await nudges(h) == [] and not caplog.records and h.composite.owed.faults == {}
+    run(tmp_path, body)
