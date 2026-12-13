@@ -818,6 +818,9 @@ class OutboundNoticeQueue:
             delivery_disposition={"hold": "next_wake", "drop": "dropped"}.get(disposition, disposition),
             terminal_transport_code=failure_code,
         )
+        if committed and row.get("kind") == "delivery_outcome":
+            log.warning("delivery outcome dropped notice=%s recipient=%s reason=%s",
+                        row.get("notice_id"), row.get("recipient_stream_id"), reason[:200])
         if (committed and undeliverable and row.get('kind') == NOTICE_KIND_LANE_DIGEST
                 and self.front_desk_digest is not None):
             self.front_desk_digest.record_notice(row, "failure", failure_detail="delivery")

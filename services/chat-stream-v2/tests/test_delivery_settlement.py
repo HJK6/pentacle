@@ -512,3 +512,39 @@ def test_outbox_proof_after_settlement_recorded_as_late_proof_no_resend(clock):
         assert comms.calls == 1 and len(await _outcomes(store)) == 1
         assert notice["notice_id"] == "n-late-proof"
     _run(body)
+
+
+def test_replaced_recipient_routes_to_current_seat(tmp_path):
+    from test_assistant_composite_addressing import SEAT_A, SEAT_B, _run as _harness_run
+
+    async def journey(h):
+        original = {"notice_id": "orig-desk", "kind": "wake", "recipient_stream_id": SEAT_A,
+                    "source_stream_id": None, "metadata": "{}", "next_action": "inspect"}
+
+        def outcome(conn):
+            with conn:
+                return store_routing.enqueue_delivery_outcome_conn(conn, original, "unproved_after_deadline")
+        saved = await h.store.submit(outcome)
+        assert saved["recipient_stream_id"] == SEAT_A
+        await h.move_to_b()
+        claimed = await h.store.claim_outbound_notice(saved["notice_id"], owner="fixture", lease_s=30, force=True)
+        assert claimed is not None and claimed["recipient_stream_id"] == SEAT_B
+
+    _harness_run(tmp_path, journey, front_desk=True)
+
+
+def test_outcome_to_closed_sender_is_dropped_with_log_line(clock, caplog):
+    async def body(store):
+        await store.mark_closed("hosta", "child", closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
+                                expected_generation=None)
+        queue = OutboundNoticeQueue(store, _RaisingComms("unknown_session"), config=_config())
+        await _enqueue(queue, "n-closed", age_s=1.0)
+        await queue.deliver_now("n-closed")
+        [outcome] = await _outcomes(store)
+        assert outcome["recipient_stream_id"] == "hosta:child"
+        with caplog.at_level("WARNING"):
+            await queue.deliver_now(outcome["notice_id"])
+        assert (await _row(store, outcome["notice_id"]))["terminal_at"]
+        assert len(await _outcomes(store)) == 1
+        assert any("delivery outcome dropped" in r.getMessage() for r in caplog.records)
+    _run(body)
