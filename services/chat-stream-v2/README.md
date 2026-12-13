@@ -292,6 +292,77 @@ legacy queue rows receive no inferred identity or backfill.
 `agent-orch ledger get <tell_id>` remains read-only. Do not resend or manually
 terminalize a pending notice to obtain fresh debt delivery.
 
+## Proof-pending settlement
+
+A committed delivery whose arrival is never proved settles once, 30 minutes
+(`PROOF_SETTLE_S`) after it was created, as `unproved_after_deadline`. The
+input keeps its original IDs and is never resent.
+
+- An outbox notice settles in the queue's retry step and is filed
+  `undeliverable`. Outcomes already bound by proof run first: a lane digest's
+  original-generation readback, a question answer's `unconfirmed_after_bound`
+  and a closed recipient's `retry_budget_exhausted`. Proof that is still
+  unknown then settles as unproved, never as absence. Proof that arrives
+  later is recorded as `late_proof` in the notice metadata, and the terminal
+  state stays as it was. The tell row the notice owns settles in the same
+  transaction, so `agent-orch ledger get` shows the same outcome.
+- A managed desk copy settles in the same step that applies its attempt
+  bound, with `settlement_basis` `settle_deadline_passed`. Its prepared tell
+  row settles in the same transaction; the row still records no committed
+  input.
+- A standalone `tell` that no outbox notice owns settles in the queue's
+  periodic pass, at most 32 rows each 5 s tick, through the tell promotion
+  writer. `agent-orch ledger get <tell_id>` then shows `confirmation_status`
+  `unproved_after_deadline`, `confirmation_pending` false and
+  `do_not_resubmit` kept; after a late proof it shows `late_proof`. Proof that commits
+  first wins. Proof promoted afterwards is recorded on the same row as
+  `late_proof`.
+- A standalone `send` settles in the same pass. Tells and sends each get at
+  least 16 of the 32 rows when both are waiting, and each family resumes
+  after the last row it read, so rows the writer refuses cannot starve later
+  ones. The pass appends one
+  `accepted` receipt row with delivery `unproved_after_deadline` for the
+  effective pending attempt, read from the paired archive history, and keeps
+  the receipt ID, attempts and identity. `agent-orch send-receipt` then shows
+  `confirmation_status` `unproved_after_deadline` with `do_not_resubmit`.
+  Earlier proof wins. Replaying the same request ID coalesces to the settled
+  receipt without delivering again. Proof that arrives after settlement is
+  recorded once as a further `unproved_after_deadline` row with reason
+  `late_proof:late_user_proof`, so readback adds `late_proof` and the terminal
+  result stays as it was.
+
+Each adverse outbox terminal enqueues one `delivery_outcome` notice in the
+terminal transaction, with dedupe key `outcome:<notice id>`, and writes one
+`outbound notice adverse terminal` log line. The adverse reasons are
+`unproved_after_deadline`, `submission_proof_unavailable`,
+`retry_budget_exhausted`, `tell_row_missing`, `unconfirmed_after_bound` and
+the transport terminal codes other than account pool refusals. The notice
+goes to the sender: the row's source stream, or for a ledger request or tell
+carrier the stream named in its thread subject. A report notice's outcome
+goes to its parent, and a notice with no recorded sender reports to its own
+recipient, which follows the current front desk at claim. Pool refusals,
+suppression, hold and drop dispositions and feature supersessions enqueue
+nothing, and an outcome notice never produces another. The supersessions are
+`assistant_ruling_overdue_stale`, `pool_notice_stale` and a lane ruling
+request that ends `unknown_session` because the ruling is no longer pending.
+
+While a pane step is in flight the delivering drain renews its claim lease,
+so a periodic reclaim cannot start a second attempt. Delivered callbacks run
+only when the completing write committed.
+
+`agent-orch thread-ledger audit --outbox [--since <iso>]` lists terminal rows
+since the time and pending rows past the deadline, with ID, kind, recipient,
+attempts and reason (at most 200 of each). Before a release that adds
+settlement, count the rows the first passes will settle with a read-only
+query on `~/.local/share/pentacle-stream/sessions.db`:
+
+```sql
+SELECT kind, COUNT(*) FROM v2_outbound_notices
+WHERE delivered_at IS NULL AND terminal_at IS NULL
+  AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 minutes')
+GROUP BY kind;
+```
+
 ## Front desk close authority
 
 The verified current direct-primary front desk is the lifecycle principal:
