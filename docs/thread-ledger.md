@@ -504,11 +504,47 @@ agent-orch thread-ledger setting set heartbeat.mode on
 agent-orch thread-ledger setting set heartbeat.idle_minutes 60
 ```
 
-The mode defaults to `off`, and the idle threshold accepts 1–1440 minutes
-with a default of 60. The daemon stops creating silence notices when mode
-is off. The timer applies settings in its next successful native loopback
-reply. A receipt describes the evaluation before that reply, so the first
-ping from a fresh timer can have reason `off` while the daemon mode is `on`.
+The mode is `off`, `on` or `passive` and defaults to `off`. The idle
+threshold accepts 1–1440 minutes with a default of 60. The daemon stops
+creating silence notices when mode is off. The timer applies settings in its
+next successful native loopback reply. A receipt describes the evaluation
+before that reply, so the first ping from a fresh timer can have reason `off`
+while the daemon mode is `on`.
+
+In `on` the timer pastes an idle beat only after the same tick's daemon reply
+says `on`. A cached or seeded `on` and a failed ping never paste. Such a tick
+records `mode_unconfirmed`, and when the reply confirms `on` a second receipt
+in the same tick records the paste.
+
+In `passive` the timer never pastes. Every tick checks the local desk binding,
+its generation and expiry and the native pane, and records `healthy`,
+`target_invalid` or `binding_expired`. A desk bound on another host records
+`coverage_unknown` and is never treated as dead. An idle healthy hour sends
+nothing. Each ping reports the timer version and the modes it honors, and
+setting `passive` is refused with `heartbeat_timer_upgrade_required` unless a
+ping in the last 15 minutes came from a passive-capable timer. A daemon
+without passive support reads a stored `passive` as `off`.
+
+The ping reply carries `coverage` (`local`, `remote`, `unverified` or `none`)
+and `dispatch`, which is the oldest landed operator dispatch to the current desk
+generation that has no publication yet and no assistant text or tool event
+from the desk since it landed. There is no age or row limit. Desk work after a
+dispatch removes it from the marker, so an older dispatch never hides a newer
+silent one. A dispatch is reported only while the desk has been silent since
+it landed. The marker carries only the dispatch ID and delivery time. Existing
+`dispatch_no_reply` and unanswered handling are unchanged.
+
+In `on` or `passive` the timer sends one outside email in each case:
+
+- two consecutive due binding refusals;
+- two consecutive missed daemon pings (`daemon_unreachable`);
+- the same reported dispatch still unanswered 15 minutes after delivery while the
+  pane shows no running work (`dispatch_unanswered`).
+
+Each email is keyed by its episode or dispatch and survives restarts. A
+healthy check or reply clears the episode. While the daemon is missing pings,
+the outage email covers binding failures. Incident receipts use the neutral
+reason `incident` so a run the daemon already accepted is never changed.
 
 `heartbeat.ping` records the current run and replays pending runs by UUID.
 Only a unique live ping refreshes liveness. Rebuild uses
@@ -521,7 +557,7 @@ timer's failure ID. Mail results update that entry.
 
 After 15 minutes since the later of daemon boot and the last unique live
 ping, the daemon can queue one urgent silence notice per last ping while
-mode is on. The silence path queues a desk notice independently of the
+mode is on or passive. The silence path queues a desk notice independently of the
 paste failure and its email.
 
 ## Settings and rebuild
