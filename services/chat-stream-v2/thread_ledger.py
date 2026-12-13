@@ -569,8 +569,9 @@ class ThreadLedger:
         """Alert this boot's initialize outcome once the error-alert sink is attached.
 
         A failure records one `thread_ledger_initialize_failed` fact and keeps its
-        episode in kv; the next boot whose initialize succeeds closes that same
-        episode as `recovered` and clears the key. A clean boot with no key is silent.
+        episode in kv; later failed boots keep that open episode, and the next boot
+        whose initialize succeeds closes it as `recovered` and clears the key. A
+        clean boot with no key is silent.
         """
         from error_adapters import ErrorFact
 
@@ -583,10 +584,23 @@ class ThreadLedger:
                         conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (INIT_EPISODE_KEY, value))
             return op
 
+        def saved_episode(conn):
+            row = conn.execute("SELECT v FROM kv WHERE k=?", (INIT_EPISODE_KEY,)).fetchone()
+            return row and row[0]
+
         if getattr(alerts, "sink", None) is None:
             log.warning("subsystem=thread_ledger action=init_announce_skipped reason=sink_unavailable")
             return
         if not self.available:
+            try:
+                open_episode = await self.write(saved_episode)
+            except Exception:
+                open_episode = None
+                log.exception("subsystem=thread_ledger action=init_episode_read_failed")
+            if open_episode:
+                # Consecutive failed boots are one incident; the next good boot recovers it.
+                log.warning("subsystem=thread_ledger action=init_episode_still_open")
+                return
             episode = "thread_ledger_init:" + boot_id
             fact = ErrorFact("daemon_feature", "thread_ledger_initialize_failed", episode)
             if await alerts.error(fact) is None:
@@ -596,8 +610,7 @@ class ThreadLedger:
             except Exception:
                 log.exception("subsystem=thread_ledger action=init_episode_save_failed")
             return
-        episode = await self.write(lambda conn: (row := conn.execute(
-            "SELECT v FROM kv WHERE k=?", (INIT_EPISODE_KEY,)).fetchone()) and row[0])
+        episode = await self.write(saved_episode)
         if not episode:
             return
         fact = ErrorFact("daemon_feature", "thread_ledger_initialize_failed", episode, condition="recovered")

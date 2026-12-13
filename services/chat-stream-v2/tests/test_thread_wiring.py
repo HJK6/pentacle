@@ -584,3 +584,20 @@ async def test_clean_boot_emits_nothing(subject, monkeypatch):
     await ledger.announce_initialize(alerts, boot_id="fixture:1:clean")
     assert await _ledger_facts(s) == []
     assert await s.store.get(thread_ledger.INIT_EPISODE_KEY) is None
+
+
+@pytest.mark.asyncio
+async def test_consecutive_failed_boots_keep_one_episode_until_recovery(subject, monkeypatch):
+    s = subject
+    for boot in ("fixture:1:a", "fixture:2:b"):
+        failed, alerts = await _ledger_boot(s, monkeypatch, fail=True)
+        await failed.announce_initialize(alerts, boot_id=boot)
+    [fact] = await _ledger_facts(s)
+    assert (fact["condition"], fact["episode_id"]) == ("active", "thread_ledger_init:fixture:1:a")
+    assert await s.store.get(thread_ledger.INIT_EPISODE_KEY) == "thread_ledger_init:fixture:1:a"
+    ledger, alerts = await _ledger_boot(s, monkeypatch, fail=False)
+    await ledger.announce_initialize(alerts, boot_id="fixture:3:c")
+    facts = await _ledger_facts(s)
+    assert [(f["condition"], f["episode_id"]) for f in facts] == [("recovered", "thread_ledger_init:fixture:1:a")]
+    assert not [f for f in facts if f["condition"] == "active"]
+    assert await s.store.get(thread_ledger.INIT_EPISODE_KEY) is None
