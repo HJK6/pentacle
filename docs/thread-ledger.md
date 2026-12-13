@@ -238,6 +238,15 @@ attempted pair, with the verified sender and lane when available. The failure
 records uncertainty and the condition that ended retries. The daemon sends
 no successor copy.
 
+A proof-pending notice that passes the 30-minute settle deadline ends as
+`unproved_after_deadline` and is filed `undeliverable`, as is
+`tell_row_missing`. `cancelled` is reserved for deliberate supersession. The
+`delivery_outcome` notice that reports an adverse terminal is not filed as a
+delivery of its own. `thread-ledger audit --outbox [--since <timestamp>]` lists
+terminal outbox rows and pending rows past the deadline instead of the
+coverage sections. See the
+[daemon README](../services/chat-stream-v2/README.md#proof-pending-settlement).
+
 An attachment records the existing wake receipt and its held members. A
 deadline batch records its own notice and attempt. Logical batch and member
 rows are distinct from physical pane inputs. Retargeting and retries keep the
