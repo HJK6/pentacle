@@ -115,7 +115,7 @@ def test_schedule_materialized_before_cap_checks_current_control_at_fire(tmp_pat
     asyncio.run(run())
 
 
-async def fixture(tmp_path, *, provider="codex"):
+async def fixture(tmp_path, *, provider="codex", aliases=("primary", "spare"), launch_alias="spare"):
     store, sessions, _, comms, _, server = await state(tmp_path/'state.db')
     from test_window_schedule_contract import spec_tree
     class Catalog:
@@ -133,7 +133,7 @@ async def fixture(tmp_path, *, provider="codex"):
             self.launches += 1
             await super().new_session(*args, **kwargs)
         async def pretrust_codex_cwd(self, path, **kwargs):
-            assert kwargs['code_home'] == str(tmp_path/'spare')
+            assert kwargs['code_home'] == str(tmp_path/launch_alias)
     pane = Pane()
     ctl = SpawnCtl(store, sessions, tmux=pane, specs=Catalog(),
         machine=launch.local_machine('localhost', cwd=str(tmp_path), codex_bin='/bin/echo'),
@@ -146,7 +146,7 @@ async def fixture(tmp_path, *, provider="codex"):
         spec_binding_provenance=[{'spec_id': SPEC, 'provenance': 'spawn_explicit',
             'granting_principal': 'operator', 'granted_at': '2026-11-06T00:00:00Z'}])
     await sessions.refresh()
-    for alias in ('primary', 'spare'):
+    for alias in aliases:
         await runtime.run(lambda a, alias=alias: a.register(replace(
             binding(alias, host='localhost', provider=provider), home=str(tmp_path/alias))))
     await runtime.run(lambda a: a.set_default(host='localhost', provider=provider, alias='primary'))

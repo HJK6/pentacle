@@ -43,6 +43,20 @@ RECURRING_TEMPLATE_KEYS = frozenset({
     "parent", "spec_id", "spec_ids", "objective", "initial_prompt", "self_close_on_completion",
 })
 RECURRING_SCHEDULE_KEYS = ("every", "at_time", "days", "tz")
+RECURRING_PROOF_VERBS = frozenset({"schedule.recurring.create", "schedule.recurring.update"})
+# The bound primary FD's audited override of a rule it did not create.
+FD_OVERRIDE_VERB = "schedule.recurring.fd_override"
+# A switch accepts exactly these keys; internal ``_`` context is the daemon's own.
+FD_OVERRIDE_SET_KEYS = frozenset({
+    "provider", "account", "model", "reason", "recurring_id", "expected_generation",
+    "type", "request_id", "from_stream_id", "stream_token", "token", "identity_token",
+})
+FD_OVERRIDE_REASON_MAX = 500
+# Admission codes meaning the destination cannot run the stored model.
+FD_OVERRIDE_MODEL_INCOMPATIBLE = frozenset({"spawn_model_unsupported", "spawn_model_retired"})
+# Receipts are read newest first in batches; this bounds one read, never the walk.
+RECOVERY_LINK_BATCH = 32
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 log = logging.getLogger("chat_streamd_v2.window_schedule")
 
 
@@ -399,24 +413,40 @@ class WindowSchedule:
     def _receipt_command(surface: str, request_id: str, phase: str) -> str:
         return f"agent-orch {surface} receipt {request_id} --phase {phase}"
 
-    async def _get_receipt(self, request_id: str, phase: str) -> dict[str, Any] | None:
+    async def _get_receipt(
+        self, request_id: str, phase: str, *, front_desk: tuple[dict[str, Any], str] | None = None,
+    ) -> dict[str, Any] | None:
+        """The stored receipt; with ``front_desk=(msg, actor)`` an FD override receipt also
+        carries, privately, whether that requester is the bound primary FD in the same read."""
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            return _row(conn.execute(
-                "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase=?",
-                (request_id, phase),
-            ).fetchone())
+            if front_desk is None:
+                return _row(conn.execute(
+                    "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase=?",
+                    (request_id, phase),
+                ).fetchone())
+            conn.execute("BEGIN")
+            try:
+                stored = _row(conn.execute(
+                    "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase=?",
+                    (request_id, phase),
+                ).fetchone())
+                if stored is not None and stored.get("verb") == FD_OVERRIDE_VERB:
+                    stored["_front_desk_current"] = self._bound_primary_fd_tx(conn, *front_desk) is not None
+                return stored
+            finally:
+                conn.rollback()
         return await self.store.submit(op)
 
     async def _mutation_replay(
         self, msg: dict[str, Any], *, phase: str, surface: str,
-        actor_kind: str, actor_id: str,
+        actor_kind: str, actor_id: str, verb: str | None = None,
     ) -> dict[str, Any] | None:
         request_id = _valid_uuid(msg.get("request_id"))
         stored = await self._get_receipt(request_id, phase)
         if stored is None:
             return None
         self._check_receipt(
-            stored, surface=surface, verb=str(msg.get("type") or ""),
+            stored, surface=surface, verb=verb or str(msg.get("type") or ""),
             actor_kind=actor_kind, actor_id=actor_id, payload_sha=_payload_sha(msg),
         )
         return _decode(stored.get("result_json"), {})
@@ -485,14 +515,19 @@ class WindowSchedule:
         phase = str(msg.get("phase") or "").strip()
         if not operation_id or not phase:
             raise VerbError("invalid_request", "operation_request_id and phase are required")
-        stored = await self._get_receipt(operation_id, phase)
+        stored = await self._get_receipt(operation_id, phase, front_desk=(msg, actor) if kind == "seat" else None)
         if stored is None:
             raise VerbError("not_found", "receipt not found")
+        front_desk_current = stored.pop("_front_desk_current", False)
         if stored.get("surface") != surface:
             raise VerbError("not_found", "receipt not found")
-        target_id = str(stored.get("target_id") or "")
-        target = await self._schedule_target(target_id)
-        visible = self._schedule_visible(target, kind, actor)
+        if stored.get("verb") == FD_OVERRIDE_VERB:
+            # Readable by the operator, a nexus and whoever is the bound primary FD now.
+            visible = kind in {"operator", "nexus"} or front_desk_current
+        else:
+            target_id = str(stored.get("target_id") or "")
+            target = await self._schedule_target(target_id)
+            visible = self._schedule_visible(target, kind, actor)
         if not visible:
             raise VerbError("not_found", "receipt not found")
         return {
@@ -526,15 +561,20 @@ class WindowSchedule:
                 "owner_session_generation": owner_generation}
 
     @staticmethod
-    def _proved_recovery_subset_tx(conn, receipt, row, *, verbs):
-        """Missing, expired or mismatched proof leaves ordinary scheduling intact."""
+    def _proved_recovery_subset_tx(conn, receipt, row, *, verbs, digest=None):
+        """Missing, expired or mismatched proof leaves ordinary scheduling intact.
+
+        ``digest`` replaces the row's template digest when an override chain
+        proves which earlier template this receipt admitted.
+        """
         if (not receipt or receipt.get("surface") != "schedule" or receipt.get("phase") != "row_committed"
                 or receipt.get("verb") not in verbs or str(receipt.get("retain_until") or "") <= _now()
                 or receipt.get("target_id") != row.get("schedule_id", row.get("recurring_id"))
                 or (row.get("schedule_id") and receipt.get("request_id") != row.get("request_id"))):
             return []
         measured = _decode(receipt.get("measured_state_json"), {})
-        if not isinstance(measured, dict) or measured.get("configured_recovery_template_sha256") != _recovery_template_digest(row):
+        if not isinstance(measured, dict) or measured.get("configured_recovery_template_sha256") != (
+                _recovery_template_digest(row) if digest is None else digest):
             return []
         subset = measured.get("configured_recovery_explicit_spec_ids")
         if (not isinstance(subset, list) or not all(isinstance(s, str) for s in subset)
@@ -574,14 +614,65 @@ class WindowSchedule:
         return subset
 
     @staticmethod
+    def _recurring_receipts_tx(conn, recurring_id):
+        """A rule's committed template receipts, newest first, read in bounded batches."""
+        before = None
+        while True:
+            rows = conn.execute(
+                "SELECT rowid AS receipt_seq,* FROM v2_operation_receipts WHERE target_id=? "
+                "AND phase='row_committed' AND verb IN (?,?,?) AND (? IS NULL OR rowid<?) "
+                "ORDER BY rowid DESC LIMIT ?",
+                (recurring_id, *sorted(RECURRING_PROOF_VERBS), FD_OVERRIDE_VERB, before, before,
+                 RECOVERY_LINK_BATCH),
+            ).fetchall()
+            if not rows:
+                return
+            yield from (dict(row) for row in rows)
+            before = rows[-1]["receipt_seq"]
+
+    @staticmethod
+    def _template_link(receipt):
+        """Create, update and applied override switches prove templates; pauses and no-ops never do."""
+        if receipt["verb"] in RECURRING_PROOF_VERBS:
+            return True
+        measured = _decode(receipt.get("measured_state_json"), {})
+        return (receipt["verb"] == FD_OVERRIDE_VERB and isinstance(measured, dict)
+                and measured.get("action") == "set" and measured.get("outcome") == "applied")
+
+    @staticmethod
     def _recurring_recovery_subset_tx(conn, row):
-        receipt = _row(conn.execute(
-            "SELECT * FROM v2_operation_receipts WHERE target_id=? AND phase='row_committed' "
-            "AND verb IN ('schedule.recurring.create','schedule.recurring.update') ORDER BY rowid DESC LIMIT 1",
-            (row["recurring_id"],),
-        ).fetchone())
-        return WindowSchedule._proved_recovery_subset_tx(
-            conn, receipt, row, verbs={"schedule.recurring.create", "schedule.recurring.update"})
+        """The explicit subset proved for this template; override switches chain back to their root.
+
+        Each switch cites the proof it replaced. The walk only moves to strictly
+        earlier retained receipts, so it ends at a create/update root or fails
+        closed; the subset can only narrow and the FD is never the creator.
+        """
+        receipts = WindowSchedule._recurring_receipts_tx(conn, row["recurring_id"])
+        link = next((receipt for receipt in receipts if WindowSchedule._template_link(receipt)), None)
+        digest, subset, seen = _recovery_template_digest(row), None, set()
+        while link is not None and link["verb"] == FD_OVERRIDE_VERB:
+            measured = _decode(link.get("measured_state_json"), {})
+            if not isinstance(measured, dict):
+                return []
+            recorded = measured.get("configured_recovery_explicit_spec_ids")
+            if (link["request_id"] in seen or str(link.get("retain_until") or "") <= _now()
+                    or measured.get("configured_recovery_template_sha256") != digest
+                    or not isinstance(recorded, list) or not all(isinstance(s, str) for s in recorded)
+                    or not SHA256_RE.match(str(measured.get("prior_template_sha256") or ""))
+                    or not isinstance(measured.get("prior_proof_request_id"), str)):
+                return []
+            seen.add(link["request_id"])
+            subset = set(recorded) if subset is None else subset & set(recorded)
+            cited, digest = measured.get("prior_proof_request_id"), measured["prior_template_sha256"]
+            link = next((receipt for receipt in receipts if cited and receipt["request_id"] == cited), None)
+            if link is None or not WindowSchedule._template_link(link):
+                return []
+        proved = WindowSchedule._proved_recovery_subset_tx(
+            conn, link, row, verbs=RECURRING_PROOF_VERBS, digest=None if subset is None else digest)
+        if subset is None:
+            return proved
+        owner = set(_decode(row.get("owner_spec_ids_json"), []))
+        return [spec_id for spec_id in proved if spec_id in subset and spec_id in owner]
 
     async def schedule_insert(self, msg: dict[str, Any]) -> dict[str, Any]:
         # Objective resolution is lineage-aware and needs the parent, computed below.
@@ -1077,8 +1168,13 @@ class WindowSchedule:
             if effective_owner == schedule.get('owner_stream_id'):
                 owner_generation = effective_generation
         source_id = str(schedule.get("handoff_from_stream_id") or "")
-        if schedule.get("account") is not None and not await self._account_owner_current(schedule):
-            oracle_error = "stale_owner_generation"
+        if schedule.get("account") is not None:
+            if _decode(schedule.get("account_owner_json"), {}).get("kind") == "front_desk":
+                owner_current = await self.store.submit(self._front_desk_owner_current_tx)
+            else:
+                owner_current = await self._account_owner_current(schedule)
+            if not owner_current:
+                oracle_error = "stale_owner_generation"
         policy = getattr(self.sessions, "assistant", None)
         source = (await self.store.fetch_session(*source_id.split(":", 1))
                   if policy and ":" in source_id else None)
@@ -1426,6 +1522,48 @@ class WindowSchedule:
             log.warning("recurring retirement authority unavailable")
             return set()
 
+    @staticmethod
+    def _bound_primary_fd_tx(conn: sqlite3.Connection, msg: dict[str, Any], actor: str) -> dict[str, Any] | None:
+        """The verified requester when it is the exact bound primary FD now, else None.
+
+        Requires a configured primary desk and its enabled policy, read in this
+        transaction. The legacy grant, secondary desks, aliases and predecessor
+        generations never qualify; an unreadable binding grants nothing.
+        """
+        auth = msg.get("_auth_context") or {}
+        generation = auth.get("session_generation")
+        if not auth.get("token_verified") or auth.get("stream_id") != actor or not generation:
+            return None
+        try:
+            import store_lifecycle_authority as authority
+            front_desk = authority.configured(conn)
+            if not front_desk or not authority.holder_is(conn, actor, generation):
+                return None
+        except Exception:
+            log.warning("recurring override authority unavailable")
+            return None
+        return {"stream_id": actor, "generation": generation, "binding": front_desk["name"]}
+
+    def _recurring_access_tx(
+        self, conn: sqlite3.Connection, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """(rule, fd): today's access first; otherwise only the bound primary FD reaches a rule.
+
+        ``fd`` is None on today's paths and names the proved FD on the override path.
+        """
+        try:
+            return self._recurring_target_tx(conn, msg, kind, actor, retirement=retirement), None
+        except VerbError as exc:
+            if exc.code != "not_found" or kind != "seat":
+                raise
+            row = _row(conn.execute(
+                _RECURRING_SELECT + "WHERE r.recurring_id=?", (str(msg.get("recurring_id") or ""),),
+            ).fetchone())
+            fd = self._bound_primary_fd_tx(conn, msg, actor) if row is not None else None
+            if fd is None:
+                raise
+            return row, fd
+
     def _recurring_target_tx(
         self, conn: sqlite3.Connection, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool = False,
     ) -> dict[str, Any]:
@@ -1439,11 +1577,14 @@ class WindowSchedule:
         return row
 
     async def _recurring_target(
-        self, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool = False,
-    ) -> dict[str, Any]:
-        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+        self, msg: dict[str, Any], kind: str, actor: str, *, retirement: bool = False, override: bool = False,
+    ) -> Any:
+        """The rule under today's access; with ``override`` a ``(rule, fd)`` pair (see ``_recurring_access_tx``)."""
+        def op(conn: sqlite3.Connection) -> Any:
             conn.execute("BEGIN")
             try:
+                if override:
+                    return self._recurring_access_tx(conn, msg, kind, actor, retirement=retirement)
                 return self._recurring_target_tx(conn, msg, kind, actor, retirement=retirement)
             finally:
                 conn.rollback()
@@ -1492,6 +1633,23 @@ class WindowSchedule:
         elif auth.get("operator_authenticated") is True and auth.get("credential_id"):
             return _compact({"kind": "operator", "credential_id": auth["credential_id"]})
         raise VerbError("account_control_unauthorized", "explicit schedules need a current launch owner")
+
+    @staticmethod
+    def _front_desk_owner_current_tx(conn: sqlite3.Connection) -> bool:
+        """An FD-set account fires while an enabled, open, unretired bound primary exists.
+
+        Policy and principal are read in one transaction.
+        """
+        conn.execute("BEGIN")
+        try:
+            import store_lifecycle_authority as authority
+            front_desk = authority.configured(conn)
+            return bool(front_desk and authority.policy_state(conn)["state"] == "enabled"
+                        and authority.front_desk_principal(conn, front_desk))
+        except Exception:
+            return False
+        finally:
+            conn.rollback()
 
     async def _account_owner_current(self, schedule):
         owner = _decode(schedule.get("account_owner_json"), {})
@@ -1734,9 +1892,10 @@ class WindowSchedule:
             conn.execute("BEGIN")
             try:
                 creators = {actor} | self._retirement_creators_tx(conn, msg, actor) if kind == "seat" else set()
+                every = kind != "seat" or self._bound_primary_fd_tx(conn, msg, actor) is not None
                 rows = conn.execute(_RECURRING_SELECT + "ORDER BY r.created_at,r.recurring_id").fetchall()
                 return [_project_recurring(dict(row)) or {} for row in rows
-                        if kind != "seat" or row["created_by_stream_id"] in creators]
+                        if every or row["created_by_stream_id"] in creators]
             finally:
                 conn.rollback()
         async with self.store.front_desk_fence():
@@ -1745,16 +1904,22 @@ class WindowSchedule:
 
     async def recurring_get(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
-        row = await self._recurring_target(msg, kind, actor, retirement=True)
-        return {"type": "schedule.recurring.get.ok", "recurring": _project_recurring(row, include_prompt=True)}
+        row, fd = await self._recurring_target(msg, kind, actor, retirement=True, override=True)
+        # A foreign rule read by the FD omits the full prompt; the preview remains.
+        return {"type": "schedule.recurring.get.ok", "recurring": _project_recurring(row, include_prompt=fd is None)}
 
     async def _recurring_write(
         self, rule_row: dict[str, Any], assignments: dict[str, Any], *, expected_generation: Any,
         recompute: dict[str, Any] | None = None,
         recovery_proof: dict[str, Any] | None = None,
         retirement_auth: tuple[dict[str, Any], str, str] | None = None,
+        transaction: Callable[[sqlite3.Connection], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """One CAS-guarded UPDATE: bumps ``generation`` and, with ``recompute``, re-arms from now."""
+        """One CAS-guarded UPDATE: bumps ``generation`` and, with ``recompute``, re-arms from now.
+
+        A caller-built ``transaction`` (the FD override) runs instead under the same
+        fence, and its own result is returned.
+        """
         recurring_id = str(rule_row["recurring_id"])
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1798,12 +1963,16 @@ class WindowSchedule:
                 raise
 
         async with self.store.front_desk_fence():
-            await self.store.submit(op)
+            result = await self.store.submit(transaction or op)
+        if transaction is not None:
+            return result
         return await self._recurring_row(recurring_id) or {}
 
     async def recurring_update(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, seat = await self._actor(msg)
-        row = await self._recurring_target(msg, kind, actor)
+        row, fd = await self._recurring_target(msg, kind, actor, override=True)
+        if fd is not None:
+            return await self._recurring_override_set(msg, actor, row, fd)
         expected = msg.get("expected_generation")
         assignments: dict[str, Any] = {}
         recovery_proof = None
@@ -1859,9 +2028,188 @@ class WindowSchedule:
         await self._broadcast_recurring("recurring_updated", str(row["recurring_id"]))
         return {"type": "schedule.recurring.update.ok", "recurring": _project_recurring(updated)}
 
+    @staticmethod
+    def _override_reason(msg: dict[str, Any]) -> str:
+        import store_lifecycle_authority as authority
+        reason = authority.scrub(msg.get("reason"), FD_OVERRIDE_REASON_MAX + 1)
+        if not reason or len(reason) > FD_OVERRIDE_REASON_MAX:
+            raise VerbError("not_authorized",
+                            f"changing another creator's rule needs a reason of 1-{FD_OVERRIDE_REASON_MAX} characters")
+        return reason
+
+    async def _override_replay(self, msg: dict[str, Any], actor: str) -> dict[str, Any] | None:
+        return await self._mutation_replay(msg, phase="row_committed", surface="schedule",
+                                           actor_kind="seat", actor_id=actor, verb=FD_OVERRIDE_VERB)
+
+    async def _recurring_override_set(
+        self, msg: dict[str, Any], actor: str, row: dict[str, Any], fd: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Switch another creator's rule to a new provider or account in place.
+
+        Admission re-runs on the destination with the stored spec ids, model and
+        effort, so no default drifts; a new model is accepted only when the
+        destination cannot run the stored one. Nothing else in the rule changes.
+        """
+        replay = await self._override_replay(msg, actor)
+        if replay is not None:
+            return replay
+        forbidden = sorted(key for key in msg if not str(key).startswith("_") and key not in FD_OVERRIDE_SET_KEYS)
+        if forbidden:
+            raise VerbError("not_authorized",
+                            "an override changes only provider, account and model; refused: " + ",".join(forbidden))
+        reason = self._override_reason(msg)
+        requested_provider = str(msg.get("provider") or "").strip()
+        provider = requested_provider or str(row["resolved_provider"])
+        if provider == row["resolved_provider"] and ("account" not in msg or msg["account"] == row.get("account")):
+            raise VerbError("override_no_change", "an override must change the provider or the account")
+        account = msg["account"] if "account" in msg else row.get("account")
+        fields = {
+            **({"account": account} if account is not None else {}),
+            "provider": provider, "effort": row["resolved_effort"], "target_host": row["target_host"],
+            "role": row.get("role"), "phase": row.get("phase"), "visibility": row.get("visibility"),
+            "parent": row["parent_mode"], "spec_ids": _decode(row["owner_spec_ids_json"], []),
+            "objective": row["objective"] if row.get("objective_source") == "explicit" else None,
+            "initial_prompt": base64.b64decode(row["prompt_b64"]).decode("utf-8"),
+            "self_close_on_completion": (
+                None if row.get("self_close_on_completion") is None else bool(row["self_close_on_completion"])
+            ),
+            "name": row["name"],
+        }
+
+        async def admit(model: str) -> dict[str, Any]:
+            # Not a seat admission: the FD need not hold the rule's specs.
+            return await self._recurring_template(
+                msg, {**fields, "model": model}, kind="front_desk", actor=actor, seat=None,
+                admission_name=f"recurring-{str(row['recurring_id'])[-12:]}",
+            )
+
+        stored_model, model = str(row["resolved_model"]), str(msg.get("model") or "").strip()
+        try:
+            template = await admit(stored_model)
+        except VerbError as exc:
+            if exc.code not in FD_OVERRIDE_MODEL_INCOMPATIBLE:
+                raise
+            if not model:
+                raise VerbError("model_required", f"{provider} cannot run {stored_model}; pass a compatible --model") from None
+            template = await admit(model)
+        else:
+            if model and model != stored_model:
+                raise VerbError("model_change_not_required", f"{provider} runs the stored model {stored_model}; omit --model")
+            model = ""
+        if template["resolved_effort"] != row["resolved_effort"]:
+            raise VerbError("invalid_request", "the destination changed the stored effort")
+        assignments = {"account": template["account"], "resolved_provider": template["resolved_provider"]}
+        if requested_provider:
+            assignments["requested_provider"] = template["requested_provider"]
+        if model:
+            assignments.update(requested_model=template["requested_model"], resolved_model=template["resolved_model"])
+        result = await self._recurring_write(row, {}, expected_generation=None, transaction=self._recurring_override_tx(
+            msg, actor, row, fd, action="set", reason=reason, assignments=assignments,
+            result_type="schedule.recurring.update.ok"))
+        await self._broadcast_recurring("recurring_updated", str(row["recurring_id"]))
+        return result
+
+    def _recurring_override_tx(
+        self, msg: dict[str, Any], actor: str, row: dict[str, Any], fd: dict[str, Any], *,
+        action: str, reason: str, assignments: dict[str, Any] | None, result_type: str,
+    ) -> Callable[[sqlite3.Connection], dict[str, Any]]:
+        """Build the override transaction: re-prove the FD, compare-and-set the generation read at lookup,
+        and write the change (or an audited no-op pause) with its receipt."""
+        request_id = _valid_uuid(msg.get("request_id"))
+        recurring_id = str(row["recurring_id"])
+        expected = msg.get("expected_generation")
+        payload_sha = _payload_sha(msg)
+
+        def side(value: dict[str, Any]) -> dict[str, Any]:
+            return {"provider": value.get("resolved_provider"), "account": value.get("account"),
+                    "model": value.get("resolved_model"), "state": value.get("state")}
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                stored = _row(conn.execute(
+                    "SELECT * FROM v2_operation_receipts WHERE request_id=? AND phase='row_committed'", (request_id,),
+                ).fetchone())
+                if stored is not None:
+                    self._check_receipt(stored, surface="schedule", verb=FD_OVERRIDE_VERB, actor_kind="seat",
+                                        actor_id=actor, payload_sha=payload_sha)
+                    conn.rollback()
+                    return _decode(stored.get("result_json"), {})
+                current = _row(conn.execute(
+                    "SELECT * FROM v2_recurring_schedules WHERE recurring_id=?", (recurring_id,),
+                ).fetchone())
+                if current is None or self._bound_primary_fd_tx(conn, msg, actor) != fd:
+                    raise VerbError("not_found", "recurring schedule not found")
+                if expected is not None and int(expected) != int(current["generation"]):
+                    raise VerbError("generation_conflict", "recurring schedule changed; re-read and retry")
+                if current["generation"] != row["generation"]:
+                    raise VerbError("generation_conflict", "recurring schedule changed; re-read and retry")
+                timestamp = _iso(datetime.now(timezone.utc))
+                values = dict(assignments or {})
+                if action == "set":
+                    values["account_owner_json"] = None if values["account"] is None else _compact({
+                        "kind": "front_desk", "binding": fd["binding"], "set_by": actor,
+                        "set_generation": fd["generation"], "request_id": request_id})
+                elif current["state"] != "paused":
+                    values["state"] = "paused"
+                if values:
+                    values.update(updated_at=timestamp, generation=int(current["generation"]) + 1)
+                    conn.execute(
+                        "UPDATE v2_recurring_schedules SET " + ",".join(f"{key}=?" for key in values)
+                        + " WHERE recurring_id=? AND generation=?",
+                        (*values.values(), recurring_id, current["generation"]),
+                    )
+                after = {**current, **values}
+                measured = {
+                    "authority": "front_desk", "binding": fd["binding"], "actor_generation": fd["generation"],
+                    "creator": current.get("created_by_stream_id"), "reason": reason, "action": action,
+                    "outcome": "applied" if values else "noop", "before": side(current), "after": side(after),
+                    "generation_before": current["generation"], "generation_after": after["generation"],
+                    "prior_template_sha256": _recovery_template_digest(current),
+                }
+                if action == "set":
+                    # Link this switch to the proof it replaces so recovery tags survive it.
+                    link = next((receipt for receipt in self._recurring_receipts_tx(conn, recurring_id)
+                                 if self._template_link(receipt)), None)
+                    measured.update(
+                        prior_proof_request_id=link["request_id"] if link else None,
+                        configured_recovery_template_sha256=_recovery_template_digest(after),
+                        configured_recovery_explicit_spec_ids=self._recurring_recovery_subset_tx(conn, current),
+                    )
+                result = {
+                    "type": result_type, "request_id": request_id,
+                    "recurring": _project_recurring(_row(conn.execute(
+                        _RECURRING_SELECT + "WHERE r.recurring_id=?", (recurring_id,),
+                    ).fetchone())),
+                    "receipt_command": self._receipt_command("schedule", request_id, "row_committed"),
+                }
+                self._insert_receipt_tx(
+                    conn, request_id=request_id, phase="row_committed", surface="schedule", verb=FD_OVERRIDE_VERB,
+                    actor_kind="seat", actor_id=actor, payload_sha=payload_sha, target_id=recurring_id,
+                    measured=measured, result=result, measured_at=timestamp,
+                )
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+
+        return op
+
     async def recurring_pause(self, msg: dict[str, Any]) -> dict[str, Any]:
         kind, actor, _ = await self._actor(msg)
-        row = await self._recurring_target(msg, kind, actor, retirement=True)
+        # Own and FD-alias rules keep today's path; any other rule is an audited FD override.
+        row, fd = await self._recurring_target(msg, kind, actor, retirement=True, override=True)
+        if fd is not None:
+            replay = await self._override_replay(msg, actor)
+            if replay is not None:
+                return replay
+            reason = self._override_reason(msg)
+            result = await self._recurring_write(row, {}, expected_generation=None, transaction=self._recurring_override_tx(
+                msg, actor, row, fd, action="pause", reason=reason, assignments=None,
+                result_type="schedule.recurring.pause.ok"))
+            await self._broadcast_recurring("recurring_paused", str(row["recurring_id"]))
+            return result
         if row["state"] == "paused":
             return {"type": "schedule.recurring.pause.ok", "recurring": _project_recurring(row)}
         updated = await self._recurring_write(
