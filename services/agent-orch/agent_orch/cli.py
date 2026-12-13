@@ -64,6 +64,7 @@ from .wsclient import (
     prompt_list_once,
     prompt_status_once,
     reconcile_status_once,
+    restart_windows_once,
     reparent_once,
     assistant_lifecycle_once,
     consent_once,
@@ -3990,6 +3991,47 @@ def drain_sessions(args: argparse.Namespace) -> int:
     return 0 if response.get("type") == "drain_sessions.ok" else 1
 
 
+# restart-windows exit codes; the release preflight branches on them.
+RESTART_WINDOWS_LIVE = 3
+RESTART_WINDOWS_UNSUPPORTED = 4
+RESTART_WINDOWS_UNREACHABLE = 69
+RESTART_WINDOWS_BUSY = 75
+
+
+def restart_windows(args: argparse.Namespace) -> int:
+    """Print live spawn freezes, holds and screen leases; exit 3 when any is live."""
+    try:
+        response = asyncio.run(restart_windows_once(load_config(), timeout=float(args.timeout)))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        response, exit_code, message = _direct_rpc_transport_error("restart.windows", None, exc)
+        if response.get("error_code") in {"timeout", "daemon_unreachable", "connection_dropped"}:
+            exit_code = RESTART_WINDOWS_UNREACHABLE
+        _print_response(response)
+        print(f"agent-orch restart-windows: {message}", file=sys.stderr)
+        return exit_code
+    error = response.get("error_code")
+    if response.get("type") != "restart.windows.ok":
+        _print_response(response)
+        print(f"agent-orch restart-windows: {error or response.get('type')}", file=sys.stderr)
+        return {"unsupported_in_v2": RESTART_WINDOWS_UNSUPPORTED,
+                "restart_windows_busy": RESTART_WINDOWS_BUSY}.get(error, 1)
+    if args.json:
+        print(json.dumps(response, separators=(",", ":")))
+    else:
+        print(f"live restart windows: {response.get('live', 0)} (read at {response.get('read_at')})")
+        for row in response.get("admission") or []:
+            print(f"  spawn freeze {row.get('host')} until {row.get('held_until')}: {row.get('reason') or ''}")
+        for row in response.get("holds") or []:
+            print(f"  hold {row.get('resource')} owner {row.get('owner_stream')} "
+                  f"expires {row.get('expires_at') or 'never'}: {row.get('reason') or ''}")
+        for row in response.get("screen") or []:
+            print(f"  screen lease {row.get('host')} holder {row.get('holder_stream_id')} "
+                  f"expires {row.get('expires_at')}")
+    return RESTART_WINDOWS_LIVE if response.get("live") else 0
+
+
 def reconcile_status(args: argparse.Namespace) -> int:
     timeout = float(getattr(args, "timeout", 30.0) or 30.0)
     try:
@@ -7010,6 +7052,11 @@ def build_parser() -> argparse.ArgumentParser:
     drain_sessions_parser.add_argument("stream_ids", nargs="+", help="exact host:session_name key to close")
     drain_sessions_parser.set_defaults(func=drain_sessions)
 
+    restart_windows_parser = subparsers.add_parser(
+        "restart-windows", help="list live spawn freezes, holds and screen leases; exit 3 when any is live")
+    restart_windows_parser.add_argument("--json", action="store_true")
+    restart_windows_parser.add_argument("--timeout", type=float, default=10.0)
+    restart_windows_parser.set_defaults(func=restart_windows)
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_sub = reconcile_parser.add_subparsers(dest="reconcile_command", required=True)
     reconcile_status_parser = reconcile_sub.add_parser("status")

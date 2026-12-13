@@ -228,6 +228,10 @@ def plain(args, *, dry_run=False, work=None):
     argv = [str(PLAIN), args.target]
     if dry_run:
         argv.append("--dry-run")
+    # The dry run is the restart preflight before anything is staged; the real
+    # run reads again and alone records the override.
+    if getattr(args, "override_windows", None):
+        argv += ["--override-windows", args.override_windows]
     # Ctrl-C reaches plain_release too; wait for its own recovery rather than killing it.
     child = subprocess.Popen(argv, env=env)
     while True:
@@ -345,6 +349,8 @@ def main():
             sub.add_argument("--hosts", nargs="+")
         if name == "release":
             sub.add_argument("--dry-run", action="store_true")
+            sub.add_argument("--override-windows", metavar="REASON",
+                             help="restart over live holds, gate or screen leases and spawn freezes; logged")
     args = parser.parse_args()
     args.work = args.work.absolute()
     if args.command in {"release", "rehearse"}:

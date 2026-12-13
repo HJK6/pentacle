@@ -1,0 +1,100 @@
+"""Restart preflight helpers for plain_release.sh: read live windows, shape the record, send the override fact.
+
+`read` runs `agent-orch restart-windows --json` once, lists any live window on
+stderr, prints the reply on stdout and exits with the CLI's code (0 none, 3 live,
+4 unsupported, 69 unreachable, 75 busy; anything else is unreadable).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+READ_SECONDS = 15
+FACT_PRODUCER = "restart_preflight"
+
+
+def agent_orch():
+    return os.environ.get("PENTACLE_RELEASE_AGENT_ORCH") or shutil.which("agent-orch") or "agent-orch"
+
+
+def listing(reply):
+    lines = []
+    for row in reply.get("admission") or []:
+        lines.append(f"spawn freeze {row.get('host')} until {row.get('held_until')}: {row.get('reason') or ''}")
+    for row in reply.get("holds") or []:
+        lines.append(f"hold {row.get('resource')} owner {row.get('owner_stream')} "
+                     f"expires {row.get('expires_at') or 'never'}: {row.get('reason') or ''}")
+    for row in reply.get("screen") or []:
+        lines.append(f"screen lease {row.get('host')} holder {row.get('holder_stream_id')} "
+                     f"expires {row.get('expires_at')}")
+    return lines
+
+
+def read():
+    try:
+        done = subprocess.run([agent_orch(), "restart-windows", "--json", "--timeout", "10"],
+                              capture_output=True, text=True, timeout=READ_SECONDS)
+    except FileNotFoundError:
+        print("restart windows: agent-orch not found", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired:
+        print(json.dumps({"error_code": "timeout"}))
+        return 69
+    try:
+        reply = json.loads(done.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        reply = {}
+    if done.returncode == 3:
+        for line in listing(reply):
+            print("  live " + line, file=sys.stderr)
+    elif done.returncode not in (0, 4, 69, 75):
+        print(f"restart windows: agent-orch exit {done.returncode}: {done.stderr.strip()[-300:]}", file=sys.stderr)
+    print(json.dumps(reply, separators=(",", ":")))
+    return done.returncode
+
+
+def record(outcome, reply, reason, deployer):
+    try:
+        data = json.loads(reply) if reply else {}
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    entry = {"outcome": outcome or None, "read_at": data.get("read_at"), "counts": data.get("counts"),
+             "windows": listing(data) if data.get("type") == "restart.windows.ok" else [],
+             "deployer": deployer}
+    if outcome == "overridden":
+        entry["override_reason"] = reason
+    print(json.dumps(entry, separators=(",", ":")))
+    return 0
+
+
+def fact(target, preflight, entry):
+    data = json.loads(entry)
+    body = "\n".join([f"Reason: {data.get('override_reason')}", f"Deployer: {data.get('deployer')}",
+                      f"Read at: {data.get('read_at')}", "Windows:", *("  " + w for w in data.get("windows") or [])])
+    done = subprocess.run([
+        agent_orch(), "notify", "--producer", FACT_PRODUCER, "--severity", "warning",
+        "--title", f"Restart of {target[:12]} overrode live windows",
+        "--message", body, "--dedup-key", f"restart_overrode_windows|{target[:12]}|{preflight}",
+    ], capture_output=True, text=True, timeout=60)
+    if done.returncode:
+        print(f"restart windows: notify exit {done.returncode}: {done.stderr.strip()[-300:]}", file=sys.stderr)
+    return done.returncode
+
+
+def main(argv):
+    if argv[:1] == ["read"] and len(argv) == 1:
+        return read()
+    if argv[:1] == ["record"] and len(argv) == 5:
+        return record(*argv[1:])
+    if argv[:1] == ["fact"] and len(argv) == 4:
+        return fact(*argv[1:])
+    print("usage: restart_windows.py read | record OUTCOME REPLY REASON DEPLOYER | fact TARGET PREFLIGHT RECORD",
+          file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

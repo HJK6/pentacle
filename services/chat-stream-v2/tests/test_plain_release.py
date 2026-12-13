@@ -32,6 +32,36 @@ def executable(path, body):
     path.chmod(0o700)
 
 
+# Fake agent-orch: `windows` in the fixture state picks the restart-windows reply.
+AGENT_ORCH = '''
+data.setdefault('orch', []).append(sys.argv[1:])
+state.write_text(json.dumps(data))
+if sys.argv[1] == 'notify':
+    sys.exit(0)
+assert sys.argv[1:] == ['restart-windows', '--json', '--timeout', '10'], sys.argv
+mode = data.get('windows', 'clear')
+reads = sum(call[0] == 'restart-windows' for call in data['orch'])
+if mode == 'busy_then_clear' and reads > 2:
+    mode = 'clear'
+live = {'resource': 'readback:restart', 'owner_stream': 'fixture:desk', 'reason': 'preflight readback',
+        'expires_at': '2099-01-01T00:00:00Z'}
+replies = {
+    'clear': (0, {'type': 'restart.windows.ok', 'live': 0, 'read_at': 1.5, 'admission': [], 'holds': [], 'screen': [],
+                  'counts': {'admission': 0, 'holds': 0, 'screen': 0}}),
+    'live': (3, {'type': 'restart.windows.ok', 'live': 1, 'read_at': 1.5, 'admission': [], 'holds': [live], 'screen': [],
+                 'counts': {'admission': 0, 'holds': 1, 'screen': 0}}),
+    'unsupported': (4, {'type': 'restart.windows.error', 'error_code': 'unsupported_in_v2'}),
+    'busy': (75, {'type': 'restart.windows.error', 'error_code': 'restart_windows_busy'}),
+    'busy_then_clear': (75, {'type': 'restart.windows.error', 'error_code': 'restart_windows_busy'}),
+    'unreachable': (69, {'type': 'restart.windows.error', 'error_code': 'daemon_unreachable'}),
+    'auth': (66, {'type': 'restart.windows.error', 'error_code': 'auth_failed'}),
+}
+code, reply = replies[mode]
+print(json.dumps(reply))
+sys.exit(code)
+'''
+
+
 @pytest.fixture
 def rig(tmp_path):
     origin, src, rt = (tmp_path / x for x in ("origin.git", "source", "runtime checkout"))
@@ -197,7 +227,7 @@ if pathlib.Path(sys.argv[1]).name == 'preimage_clone_pair.py':
     pathlib.Path(sys.argv[2]).mkdir()
     print(json.dumps({'dest': sys.argv[2], 'files': [{'name': 'sessions.db', 'bytes': 4096}]}))
     sys.exit(0)
-if pathlib.Path(sys.argv[1]).name == 'helper_release.py':
+if pathlib.Path(sys.argv[1]).name in ('helper_release.py', 'restart_windows.py'):
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 if pathlib.Path(sys.argv[1]).name == 'release_launchd.py':
     if 'FIXTURE_FAST_STOP' not in os.environ:
@@ -224,12 +254,14 @@ p.write_text(str(n + 31))
 print(n if sys.argv[1] == '+%s' else '00:00:00')
 ''')
     executable(bins / "sleep", "pass\n")
+    executable(bins / "agent-orch", common + AGENT_ORCH)
     home = tmp_path / "home"
     home.mkdir()
     env = {**os.environ, "HOME": str(home), "PATH": str(bins) + os.pathsep + os.environ["PATH"],
            "FIXTURE_STATE": str(state), "FIXTURE_CLOCK": str(clock), "FIXTURE_LOG": str(log),
            PREFIX + "RUNTIME_CHECKOUT": str(rt), PREFIX + "LAUNCHD_LABEL": "demo.daemon",
-           PREFIX + "RUNTIME_PYTHON": str(probe), PREFIX + "DAEMON_URL": "ws://127.0.0.1:12345"}
+           PREFIX + "RUNTIME_PYTHON": str(probe), PREFIX + "DAEMON_URL": "ws://127.0.0.1:12345",
+           PREFIX + "AGENT_ORCH": str(bins / "agent-orch"), "AGENT_ORCH_STREAM_ID": "fixture:deployer"}
     for setting in ("PUTBACK_WORK", "RECORD_DIR", "PROBE_TARGET", "PREIMAGE_DIR", "CANDIDATE_PLIST"):
         env.pop(PREFIX + setting, None)
     return env, rt, state, {"prior": prior, "target": target, "diverged": diverged,
@@ -606,7 +638,7 @@ def test_unstage_reports_restore_instruction(tmp_path, monkeypatch, capsys):
 
 
 RECORD_KEYS = ["target", "prior", "outcome", "exit_code", "preflight", "stop", "serving", "old_pid",
-               "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s"]
+               "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s", "restart_windows"]
 
 
 def preimage_rig(rig, tmp_path):
@@ -1041,3 +1073,123 @@ def test_changed_launchagent_signal_keeps_original_pid_after_label_disappears(ri
     assert data["calls"] == [calls["bootout"]] and data["pid"] == 100
     assert plist.read_bytes() == prior
     assert only_record(records)["outcome"] == "needs_human"
+
+
+def orch_calls(state):
+    return json.loads(state.read_text()).get("orch", [])
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_preflight_refuses_on_live_window_before_checkout(rig, dry):
+    env, rt, state, shas = rig
+    change(state, windows="live")
+    result = invoke(env, shas["target"], *(["--dry-run"] if dry else []))
+    assert result.returncode == 2 and "REFUSED: live restart windows" in result.stdout, result
+    assert "live hold readback:restart owner fixture:desk" in result.stderr
+    clean_prior(rt, state, shas["prior"])
+    assert "calls" not in json.loads(state.read_text())
+
+
+@pytest.mark.parametrize(("mode", "warning", "reads"), [
+    ("unsupported", "restart windows unsupported: the serving daemon predates restart.windows", 1),
+    ("busy", "restart windows store busy after 3 retries", 4),
+    ("unreachable", "restart windows unreachable", 1),
+    ("busy_then_clear", "restart windows: none live", 3),
+])
+def test_preflight_unsupported_busy_unreachable_proceed_with_warning(rig, tmp_path, mode, warning, reads):
+    env, rt, state, shas = rig
+    records = tmp_path / "records"
+    records.mkdir()
+    env[PREFIX + "RECORD_DIR"] = str(records)
+    change(state, windows=mode)
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    assert warning in result.stdout
+    assert result.stdout.count("store busy; retry") == min(reads - 1, 3)
+    assert [c[0] for c in orch_calls(state)] == ["restart-windows"] * reads
+    windows = only_record(records)["restart_windows"]
+    assert windows["outcome"] == ("clear" if mode == "busy_then_clear" else mode)
+    assert windows["deployer"] == "fixture:deployer" and "override_reason" not in windows
+
+
+def test_preflight_unreadable_reply_refuses(rig):
+    env, rt, state, shas = rig
+    change(state, windows="auth")
+    result = invoke(env, shas["target"])
+    assert result.returncode == 2 and "restart windows unreadable (rc=66)" in result.stdout, result
+    clean_prior(rt, state, shas["prior"])
+
+
+def test_override_logs_exactly_one_record_and_fact(rig, tmp_path):
+    env, rt, state, shas = rig
+    change(state, windows="live")
+    refused = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert refused.returncode == 2 and "needs PENTACLE_RELEASE_RECORD_DIR" in refused.stdout, refused
+    assert invoke(env, shas["target"], "--override-windows", " ").returncode == 2
+    records = tmp_path / "records"
+    records.mkdir()
+    env[PREFIX + "RECORD_DIR"] = str(records)
+    dry = invoke(env, shas["target"], "--dry-run", "--override-windows", "urgent fix")
+    assert dry.returncode == 0 and "WARNING: overriding live restart windows: urgent fix" in dry.stdout, dry
+    assert not list(records.iterdir()) and [c[0] for c in orch_calls(state)] == ["restart-windows"]
+    clean_prior(rt, state, shas["prior"])
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    record = only_record(records)
+    assert record["restart_windows"] == {
+        "outcome": "overridden", "read_at": 1.5, "counts": {"admission": 0, "holds": 1, "screen": 0},
+        "windows": ["hold readback:restart owner fixture:desk expires 2099-01-01T00:00:00Z: preflight readback"],
+        "deployer": "fixture:deployer", "override_reason": "urgent fix"}
+    notes = [c for c in orch_calls(state) if c[0] == "notify"]
+    assert len(notes) == 1
+    note = dict(zip(notes[0][1::2], notes[0][2::2]))
+    assert note["--producer"] == "restart_preflight" and note["--severity"] == "warning"
+    assert note["--dedup-key"] == f"restart_overrode_windows|{shas['target'][:12]}|{record['preflight']}"
+    assert "Reason: urgent fix" in note["--message"] and "readback:restart" in note["--message"]
+    assert "Deployer: fixture:deployer" in note["--message"]
+    assert json.loads(state.read_text())["restarts"] == [shas["target"]]
+
+
+def test_override_rollback_unaffected(rig, tmp_path):
+    env, rt, state, shas = rig
+    records = tmp_path / "records"
+    records.mkdir()
+    env[PREFIX + "RECORD_DIR"] = str(records)
+    change(state, windows="live", mode="putback")
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 4 and "PRIOR RESTORED" in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["prior"]
+    record = only_record(records)
+    assert record["outcome"] == "put_back" and record["restart_windows"]["outcome"] == "overridden"
+    assert len([c for c in orch_calls(state) if c[0] == "notify"]) == 1
+
+
+def test_bootstrap_paths_check_before_mutation(rig, tmp_path):
+    env, rt, state, shas = rig
+    # No running pid: the put-back path would check out and bootstrap.
+    git(rt, "checkout", "-q", "--detach", shas["target"])
+    change(state, pid=None, serving=None, loaded=False, windows="live")
+    result = invoke(env, shas["prior"])
+    assert result.returncode == 2 and "live restart windows" in result.stdout, result
+    assert git(rt, "rev-parse", "HEAD") == shas["target"] and "calls" not in json.loads(state.read_text())
+    git(rt, "checkout", "-q", "--detach", shas["prior"])
+    change(state, pid=100, serving=shas["prior"], loaded=True)
+    # Preimage path: bootout, clone and bootstrap never start.
+    env2, rt2, state2, shas2, records, calls = preimage_rig(rig, tmp_path)
+    change(state2, windows="live")
+    result = invoke(env2, shas2["target"])
+    assert result.returncode == 2 and "live restart windows" in result.stdout, result
+    assert "calls" not in json.loads(state2.read_text()) and not (tmp_path / "preimage").exists()
+    clean_prior(rt2, state2, shas2["prior"])
+
+
+def test_preflight_sets_no_spawn_freeze(rig, tmp_path):
+    env, rt, state, shas = rig
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0, result
+    assert orch_calls(state) == [["restart-windows", "--json", "--timeout", "10"]]
+    for script in ("plain_release.sh", "helper_release.py", "restart_windows.py"):
+        text = (DEPLOY / script).read_text()
+        assert "spawn-freeze" not in text and "spawn_freeze" not in text and "v2_spawn_admission_hold" not in text
+    comment = (DEPLOY.parent / "store.py").read_text()
+    assert "Only `agent-orch spawn-freeze`" in comment and "the deployer clears it" not in comment

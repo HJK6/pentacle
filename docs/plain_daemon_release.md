@@ -23,7 +23,39 @@ From the tooling worktree:
 ```sh
 services/chat-stream-v2/deploy/plain_release.sh "$TARGET" --dry-run
 services/chat-stream-v2/deploy/plain_release.sh "$TARGET"
+services/chat-stream-v2/deploy/plain_release.sh "$TARGET" --override-windows "<reason>"
 ```
+
+### Restart windows
+
+Before any checkout, start or stop, both release paths read the live claims
+with `agent-orch restart-windows --json` (the daemon's `restart.windows` read):
+live spawn freezes, holds (gate leases included) and unexpired screen leases.
+Set `PENTACLE_RELEASE_AGENT_ORCH` to pick the `agent-orch` executable; `PATH`
+is used otherwise.
+
+- A live window refuses the release, dry-run included, and lists each window.
+- `unsupported`: the serving daemon predates the verb. The release warns and
+  proceeds, so the first release that ships the verb is compatible.
+- `busy`: the store read timed out. The release retries three times, two
+  seconds apart, then warns and proceeds.
+- `unreachable`: no daemon answered. The release warns and proceeds.
+- Any other reply (for example an authentication failure) refuses.
+
+`--override-windows "<reason>"` proceeds over live windows. It requires
+`PENTACLE_RELEASE_RECORD_DIR`. The real run writes the reason, the window list
+and the deployer (`AGENT_ORCH_STREAM_ID`, else `user@host`) into the release
+record's `restart_windows` entry and, after the restart, sends one warning card
+from producer `restart_preflight`, which the daemon turns into one
+`restart_overrode_windows` error fact. A dry run with the override records
+nothing. Rollback to the prior checkout is unaffected.
+
+The read is a point-in-time snapshot. A claim taken after it and before the
+restart is an accepted race; every release record carries the read's `read_at`
+and outcome so a late collision is diagnosable. Releases never set a spawn
+freeze; only `agent-orch spawn-freeze` does. The helper route forwards
+`--override-windows` to `helper_release.py release`, whose plain dry run is the
+preflight before anything is staged.
 
 Preflight checks the current welcome and PID, refreshes origin refs, and
 requires a clean checkout, a reachable fast-forward commit, and unchanged

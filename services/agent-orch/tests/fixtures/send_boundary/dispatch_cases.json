@@ -2052,6 +2052,15 @@
     "not_applicable": null
   },
   {
+    "command": "restart-windows",
+    "argv": [
+      "restart-windows"
+    ],
+    "handler": "agent_orch.cli.restart_windows",
+    "network_entry": "restart_windows_once",
+    "not_applicable": null
+  },
+  {
     "command": "consent request",
     "argv": [
       "consent",

@@ -21,7 +21,7 @@ FAMILY_CODES: dict[str, frozenset[str]] = {
     "work_lane.v1": frozenset({"lane_stale", "lane_completed", "lane_estimate_missing", "lane_lead_lost", "lane_status_behind"}),
     "session_lifecycle": frozenset({"session_dead", "close_failed", "close_carcass", "reap_exhausted", "reap_fenced"}),
     "integrity": frozenset({"pin_drift", "close_claim_mismatch", "ingest_identity_blocked"}),
-    "system_deploy": frozenset({"deploy_failed"}),
+    "system_deploy": frozenset({"deploy_failed", "restart_overrode_windows"}),
     "system_backup": frozenset({"backup_failed"}),
     "bot_messaging": frozenset({"registration_failed", "delivery_failed"}),
     "voice_operation.v1": frozenset({
@@ -90,6 +90,15 @@ def _map_system_deploy(fields: Mapping[str, object]) -> ErrorFact | None:
     return _map_fields("system_deploy", "deploy_failed", fields, ("dedup_key",))
 
 
+def _map_restart_override(fields: Mapping[str, object]) -> ErrorFact | None:
+    """A release that restarted over live windows with `--override-windows`."""
+    dedup = fields.get("dedup_key")
+    if (fields.get("severity") != "warning" or not isinstance(dedup, str) or not re.fullmatch(
+            r"restart_overrode_windows\|[0-9a-f]{12}\|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", dedup)):
+        return None
+    return _map_fields("system_deploy", "restart_overrode_windows", fields, ("dedup_key",))
+
+
 def _map_system_backup(fields: Mapping[str, object]) -> ErrorFact | None:
     dedup = fields.get("dedup_key")
     if (fields.get("severity") != "critical" or not isinstance(dedup, str)
@@ -150,6 +159,7 @@ ADAPTERS: dict[str, Callable[[Mapping[str, object]], ErrorFact | None]] = {
     "pin_drift": _map_pin_drift,
     "close_claim_mismatch": lambda fields: _map_fields("integrity", "close_claim_mismatch", fields, ("report_id",)),
     "system_deploy_failed": _map_system_deploy,
+    "restart_overrode_windows": _map_restart_override,
     "system_backup_failed": _map_system_backup,
     "bot_messaging_failed": _map_bot_messaging,
     "operator_notification": _map_operator_notification,

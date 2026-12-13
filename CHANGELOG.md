@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Refuse a daemon release while a hold, gate lease, screen lease or spawn freeze is live, unless `--override-windows "<reason>"` is given; the override is recorded and raises one error fact. List the live windows with `agent-orch restart-windows`. See [plain daemon release](docs/plain_daemon_release.md#restart-windows).
+- Keep a running `agent-orch gate run` command alive however long the store stays busy; only the daemon ending the run, the command bound or an interrupt stops it. See [gate runner](docs/gate_queue.md).
 - Start account seats on WSL hosts without a Windows-interop stall: seats and account checks there get a live `WSL_INTEROP`, and a launch waits for at most the one account check already running on its host. See [provider accounts](docs/provider_accounts.md).
 - Let an agent send a card kind and structured details with a question (`agent-orch prompt ask --kind`, `--card-file`, `--kind review`), delivered to clients with every answer path unchanged, and tell the asking seat when a question is snoozed to a new time. See [typed question cards](docs/typed_question_cards.md).
 

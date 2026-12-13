@@ -317,6 +317,43 @@ Probe = Callable[[str, str], Awaitable[str]]
 Deliver = Callable[..., Awaitable[str]]
 
 
+async def windows_snapshot(store: Any, now: float) -> dict:
+    """Live spawn freezes, holds (gate leases included) and screen leases for `restart.windows`.
+
+    A point-in-time read: a claim taken after it is an accepted race, made
+    diagnosable by the release record carrying `read_at`."""
+    reader = RestartNotice(store=store, composite=None, deliver=None, probe=None, instance_id="restart-windows")
+
+    async def rows(sql: str, args: tuple = ()) -> list[dict]:
+        def op(conn: sqlite3.Connection) -> list[dict]:
+            try:
+                return [dict(r) for r in conn.execute(sql, args)]
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc):
+                    return []
+                raise
+        return await store.read_feature(op)
+
+    reader._rows = rows
+    data = await reader._windows(now)
+    return {**data, "live": sum(data["counts"].values()), "read_at": now}
+
+
+def wire_handlers(store: Any) -> dict:
+    """The read-only `restart.windows` verb; main wires it, so the chat core never imports this module."""
+    async def restart_windows(_msg: dict) -> dict:
+        from store import FeatureReadTimeout, StoreReadBusy
+        from sessions import VerbError
+        try:
+            result = await windows_snapshot(store, time.time())
+        except (FeatureReadTimeout, StoreReadBusy) as exc:
+            raise VerbError("restart_windows_busy", "Restart window read timed out",
+                            retryable=True, action_committed=False) from exc
+        return {"type": "restart.windows.ok", **result}
+
+    return {"restart.windows": restart_windows}
+
+
 class RestartNotice:
     """Single-shot per process: capture at the hook, run once in the background."""
 
@@ -444,8 +481,7 @@ class RestartNotice:
              "WHERE released_at IS NULL AND (expires_at IS NULL OR expires_at='' "
              "OR julianday(expires_at)>julianday(?,'unixepoch'))", (now,), "expires_at"),
             ("screen", "SELECT host, holder_stream_id, expires_at FROM v2_screen_leases "
-             "WHERE released_at IS NULL" + (" AND expires_at > ?" if limit is not None else ""),
-             (now,) if limit is not None else (), "expires_at"),
+             "WHERE released_at IS NULL AND expires_at > ?", (now,), "expires_at"),
         )
         for name, query, args, order in queries:
             counts = await self._rows("SELECT COUNT(*) AS n FROM (" + query + ")", args)
