@@ -686,55 +686,57 @@ class Upgrades:
                                                              if k in {"state", "reason", "seats"}}})
 
     async def recover(self, value, key):
-        """A roll interrupted by a restart: settle the repin, put the cell back, restore services, drop the hold."""
+        """A roll interrupted by a restart, or a revert deferred for lack of an owned hold. Services are
+        restarted first (cleanup never waits); every cell mutation then runs under this operation's own
+        current hold with the home drained, or the step retries."""
+        provider = value["provider"]
         cell = value["cells"][key]
         host = cell["host"]
-        intent = cell.get("repin_intent")
-        if intent:
-            try:
-                await self.effects.repin({**intent, "_auth_context": {}},
-                                         self.repin_authority(value["provider"], value["operation_id"]))
-            except Exception:  # noqa: BLE001 - the revert below reads the committed binding
-                pass
-            value = await self.set_cell(await self.load(value["provider"]), key, repin_intent=None)
-        if cell.get("intent") == "services_down" or cell.get("intent") == "selected":
+        if cell.get("intent") in ("services_down", "selected"):
             await self.start_services(value, host)
-        await self.drop_hold(await self.load(value["provider"]), host)
-        value = await self.load(value["provider"])
-        binding = await self.runtime.run(lambda a: a._available(a._cell(host, value["provider"], cell["account"])))
-        if cell.get("intent") == "selected" or binding.generation in (cell.get("candidate_generations") or []):
-            hold = await self.take_hold(value, host)
-            try:
-                canary = (await self.load(value["provider"])).get("canary")
-                if canary and canary.get("cell") == key:
-                    await self.effects.close_canary(value["provider"], canary)
-                    await self.write({**await self.load(value["provider"]), "canary": None})
-                # Revert only with this home empty and this operation's hold still current.
-                if await self.effects.seats(host, value["provider"], cell["account"]):
-                    raise Step("upgrade_home_busy")
-                if not await self.hold_is(host, hold):
-                    raise Step("upgrade_hold_lost")
-                await self.revert(await self.load(value["provider"]), key)
-            finally:
-                await self.drop_hold(await self.load(value["provider"]), host)
-        value = await self.load(value["provider"])
-        await self.set_cell(value, key, state="pending", intent=None)
+        hold = await self.take_hold(await self.load(provider), host)
+        try:
+            canary = (await self.load(provider)).get("canary")
+            if canary and canary.get("cell") == key:
+                await self.effects.close_canary(provider, canary)
+                await self.write({**await self.load(provider), "canary": None})
+            await self.ready_to_mutate(host, provider, cell["account"], hold)
+            intent = (await self.load(provider))["cells"][key].get("repin_intent")
+            if intent:
+                try:
+                    await self.effects.repin({**intent, "_auth_context": {}}, self.repin_authority(provider, value["operation_id"]))
+                except Exception:  # noqa: BLE001 - the revert below reads the committed binding
+                    pass
+                await self.set_cell(await self.load(provider), key, repin_intent=None)
+            value = await self.load(provider)
+            cell = value["cells"][key]
+            binding = await self.runtime.run(lambda a: a._available(a._cell(host, provider, cell["account"])))
+            if (cell.get("intent") == "selected" or cell.get("release_select")
+                    or binding.generation in (cell.get("candidate_generations") or [])):
+                await self.revert(value, key, hold)
+        finally:
+            await self.drop_hold(await self.load(provider), host)
+        await self.set_cell(await self.load(provider), key, state="pending", intent=None)
 
     async def roll(self, value, key):
         """Roll one cell with retries; returns the cell's final state."""
         started = self.clock()
         timeouts = 0
-        while value["cells"][key]["state"] == "rolling":
-            try:
-                await self.recover(value, key)
-            except Step as exc:
-                if classify(exc.code) != "retry":
-                    raise
-                await self.set_cell(await self.load(value["provider"]), key, last_outcome={"code": exc.code})
-                await self.sleep(RETRY_EVERY)
-            value = await self.load(value["provider"])
         while True:
             value = await self.load(value["provider"])
+            if value["cells"][key]["state"] == "rolling":
+                # An interrupted roll, or a revert deferred for lack of an owned hold, settles first.
+                try:
+                    await self.recover(value, key)
+                except Step as exc:
+                    if classify(exc.code) != "retry":
+                        raise
+                    await self.set_cell(await self.load(value["provider"]), key, last_outcome={"code": exc.code})
+                    if self.clock() - started >= RETRY_WINDOW and not exc.detail.get("other_operation"):
+                        await self.park(await self.load(value["provider"]), exc.code, cell=key)
+                        return "parked"
+                    await self.sleep(RETRY_EVERY)
+                continue
             try:
                 await self.roll_once(value, key)
                 return "rolled"
@@ -806,6 +808,15 @@ class Upgrades:
         current = await self.runtime.run(lambda a: hold_view(a.conn.execute(
             "SELECT * FROM v2_spawn_admission_hold WHERE host=?", (host,)).fetchone()))
         return current == row and float(row["held_until"]) > self.clock()
+
+    async def ready_to_mutate(self, host, provider, account, hold):
+        """A cell mutation needs this operation's own current hold and a freshly drained home."""
+        if hold is None or not await self.hold_is(host, hold):
+            raise Step("upgrade_hold_lost")
+        if await self.effects.seats(host, provider, account):
+            raise Step("upgrade_home_busy")
+        if await self.effects.in_flight(host, provider):
+            raise Step("upgrade_launch_in_flight")
 
     async def drop_hold(self, value, host):
         """Compare-delete only the exact row this operation wrote."""
@@ -924,10 +935,10 @@ class Upgrades:
                 # Reread the hold: a canary failing after its hold was replaced is a retry.
                 if exc.code.startswith("upgrade_canary") and not await self.hold_is(host, hold):
                     failure = Step("upgrade_canary_hold_lost")
-            await self.revert(await self.load(provider), key)
+            await self.revert_or_defer(provider, key, hold)
         except Exception as exc:  # noqa: BLE001
             failure = Step(str(exc) or type(exc).__name__)
-            await self.revert(await self.load(provider), key)
+            await self.revert_or_defer(provider, key, hold)
         finally:
             value = await self.load(provider)
             if stopped:
@@ -979,12 +990,32 @@ class Upgrades:
             raise Step("release_restore_unproven", cell=key)
         await self.set_cell(await self.load(value["provider"]), key, release_select=None)
 
-    async def revert(self, value, key):
-        """Put one cell back under the same hold: host config, then the active pin if the repin committed."""
+    async def revert_or_defer(self, provider, key, hold):
+        """Revert now under this roll's own hold, or leave the cell `rolling` with its journal for
+        recovery to settle once it owns a hold again."""
+        value = await self.load(provider)
+        cell = value["cells"][key]
+        binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], provider, cell["account"])))
+        if not cell.get("release_select") and binding.generation not in (cell.get("candidate_generations") or []):
+            # Nothing reached the host config or the binding: no mutation to undo.
+            await self.set_cell(value, key, state="pending", intent=None)
+            return
+        try:
+            await self.revert(value, key, hold)
+        except Step as exc:
+            if classify(exc.code) != "retry":
+                raise
+
+    async def revert(self, value, key, hold):
+        """Put one cell back under `hold`: host config, then the active pin if the repin committed.
+        Each host mutation first proves the hold is still this operation's and the home is drained."""
         from provider_cli_pin import current
         cell = value["cells"][key]
         try:
+            await self.ready_to_mutate(cell["host"], value["provider"], cell["account"], hold)
             await self.restore_select(value, key)
+            if not await self.hold_is(cell["host"], hold):
+                raise Step("upgrade_hold_lost")
             value = await self.load(value["provider"])
             binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
             if binding.generation in (cell.get("candidate_generations") or []):
@@ -994,6 +1025,10 @@ class Upgrades:
             generations = [g for g in value["cells"][key].get("candidate_generations") or [] if g != binding.generation]
             await self.set_cell(value, key, state="reverted" if value["state"] != "rolling" else "pending",
                                 candidate_generations=generations, intent=None)
+        except Step as exc:
+            if classify(exc.code) == "retry":
+                raise
+            raise Step("upgrade_revert_failed", cell=key, cause=exc.code) from None
         except Exception as exc:  # noqa: BLE001
             raise Step("upgrade_revert_failed", cell=key, cause=_code(exc)) from None
 
@@ -1075,7 +1110,8 @@ class Upgrades:
                 raise Step("upgrade_hold_lost")
             stopped = True
             await self.effects.services(host, value["provider"], value["operation_id"] + "-" + host, stop=True)
-            await self.restore_select(value, key)
+            await self.ready_to_mutate(host, value["provider"], cell["account"], hold)
+            await self.restore_select(await self.load(value["provider"]), key)
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
             pin = target or await self.runtime.run(current)

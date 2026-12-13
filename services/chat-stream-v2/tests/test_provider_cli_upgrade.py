@@ -702,9 +702,9 @@ def test_restart_mid_canary_closes_only_its_own_canary_and_proves_the_home_empty
             restarted = Upgrades(runtime, effects, sleep=sleep, clock=upgrades.clock)
             reverts = []
             real_revert = restarted.revert
-            async def watched_revert(value, key):
+            async def watched_revert(value, key, hold):
                 reverts.append((list(effects.seat_map.get(effects.home, [])), await holds(store)))
-                return await real_revert(value, key)
+                return await real_revert(value, key, hold)
             restarted.revert = watched_revert
             await restarted.resume()
             value = await settle(restarted)
@@ -713,6 +713,63 @@ def test_restart_mid_canary_closes_only_its_own_canary_and_proves_the_home_empty
             assert value.get("canary") is None and not (effects.foreign & set(effects.closed))
             assert effects.closed == ([] if other == "reused-name" else [effects.closed[0]])
             assert (waits[0] >= 3) == (other != "none")
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("step", ["select", "repin"])
+def test_interrupted_recovery_waits_for_its_own_hold_before_any_cell_mutation(step):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            async def noop(*args, **kwargs):
+                return await upgrades.load("codex")
+            async def crash(name, detail):
+                if effects.crashed:
+                    raise Crash()
+                if name == step and not effects.fired:
+                    effects.fired = effects.crashed = True
+                    effects.host = detail["host"]
+                    for method in ("drop_hold", "write", "set_cell", "start_services", "revert"):
+                        setattr(upgrades, method, noop)
+                    raise Crash()
+            effects.crashed = effects.fired = False
+            effects.hook = crash
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            with pytest.raises(Crash):
+                await asyncio.wait_for(upgrades.tasks["codex"], timeout=30)
+            effects.crashed, effects.hook = False, None
+            host = effects.host
+            def foreign(c):  # another writer replaced the stale hold while the daemon was down
+                c.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,))
+                c.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at,provider) VALUES (?,?,?,?,NULL)",
+                          (host, NOW + 10 ** 6, "deploy", NOW))
+                c.commit()
+            await store.submit(foreign)
+            restarted = Upgrades(runtime, effects, sleep=upgrades.sleep, clock=upgrades.clock)
+            unowned, during = [], []
+            async def watch(name, detail):
+                if name in MUTATIONS and detail.get("host") and not await owned_hold(store, restarted, detail["host"]):
+                    unowned.append((name, detail["host"]))
+            effects.hook = watch
+            waits = [0]
+            async def sleep(seconds):
+                waits[0] += 1
+                during.append(await store.submit(lambda c: c.execute(
+                    "SELECT reason FROM v2_spawn_admission_hold WHERE host=?", (host,)).fetchone()[0]))
+                if waits[0] == 3:
+                    await store.submit(lambda c: (c.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,)), c.commit()))
+                await upgrades.sleep(seconds)
+            restarted.sleep = sleep
+            calls_before = len(effects.calls)
+            await restarted.resume()
+            value = await settle(restarted)
+            assert value["state"] == "done", (value.get("park_reason"), value.get("park_detail"))
+            assert unowned == [] and during[:3] == ["deploy"] * 3  # the other writer's hold was never used or deleted
+            first = [n for n, _ in effects.calls[calls_before:]]
+            assert first[0] == "services-start"  # cleanup ran at once, before any wait for a hold
+            assert await holds(store) == 0 and all(effects.services_up.values())
         finally:
             store.stop()
     asyncio.run(run())
@@ -803,25 +860,74 @@ def test_record_is_readable_and_corruption_never_admits():
     asyncio.run(run())
 
 
-def test_a_hold_cleared_from_outside_mid_roll_is_lost_then_retried():
+MUTATIONS = ("select", "restore", "repin", "services-stop")
+
+
+async def owned_hold(store, upgrades, host):
+    """This operation's own recorded hold is the host's current, unexpired hold."""
+    from store import hold_view
+    value = await upgrades.load("codex")
+    current = await store.submit(lambda c: hold_view(c.execute(
+        "SELECT * FROM v2_spawn_admission_hold WHERE host=?", (host,)).fetchone()))
+    return current is not None and current == (value.get("holds") or {}).get(host) \
+        and float(current["held_until"]) > upgrades.clock()
+
+
+FOREIGN = {"held_until": NOW + 10 ** 6, "reason": "deploy", "set_at": NOW}
+
+
+@pytest.mark.parametrize("case", ["cleared-after-select", "replaced-after-select", "lost-before-revert-repin",
+                                  "lost-during-rollback-services-stop"])
+def test_every_cell_mutation_runs_under_a_current_owned_hold_and_another_writers_hold_is_never_touched(case):
     async def run():
         store, runtime, upgrades, effects = await fleet()
         try:
-            cleared = []
+            unowned, fired, foreign_seen = [], [], []
+            def set_foreign(host):
+                def write(c):
+                    c.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,))
+                    c.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at,provider) VALUES (?,?,?,?,NULL)",
+                              (host, FOREIGN["held_until"], FOREIGN["reason"], FOREIGN["set_at"]))
+                    c.commit()
+                return store.submit(write)
+            def clear(host):
+                return store.submit(lambda c: (c.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,)), c.commit()))
+            trigger = {"cleared-after-select": "select", "replaced-after-select": "select",
+                       "lost-before-revert-repin": "restore", "lost-during-rollback-services-stop": "services-stop"}[case]
+            if case == "lost-during-rollback-services-stop":
+                effects.fail["canary"] = lambda d: "upgrade_canary_failed" if d["host"] == "host-b" else None
+            if case == "lost-before-revert-repin":
+                effects.fail["canary"] = lambda d: "upgrade_canary_failed" if not fired else None
             async def hook(name, detail):
-                if name == "select" and not cleared:
-                    cleared.append(detail["host"])
-                    def clear(c, host=detail["host"]):
-                        c.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?", (host,))
-                        c.commit()
-                    await store.submit(clear)
+                host = detail.get("host")
+                if name in MUTATIONS and host and not await owned_hold(store, upgrades, host):
+                    unowned.append((name, host))
+                rollback = (await upgrades.load("codex"))["state"] == "rolling_back"
+                if name == trigger and not fired and (case != "lost-during-rollback-services-stop" or rollback):
+                    fired.append(host)
+                    if case == "replaced-after-select":
+                        await set_foreign(host)
+                    else:
+                        await clear(host)
             effects.hook = hook
+            waits = [0]
+            async def sleep(seconds):
+                waits[0] += 1
+                if case == "replaced-after-select" and fired:
+                    foreign_seen.append(await store.submit(lambda c: c.execute(
+                        "SELECT reason FROM v2_spawn_admission_hold WHERE host=?", (fired[0],)).fetchone() is not None))
+                    if waits[0] >= 4:  # the other writer finishes and clears its own hold
+                        await clear(fired[0])
+                await upgrades.clock.sleep(seconds)
+            upgrades.sleep = sleep
             await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
             value = await settle(upgrades)
-            assert value["state"] == "done"
-            assert any(name == "restore" for name, _ in effects.calls)
-            assert [c["last_outcome"]["code"] for c in value["cells"].values() if c.get("last_outcome")] == ["upgrade_hold_lost"]
+            assert fired, "the scenario never triggered"
+            assert unowned == [], unowned  # no select, restore, repin or services-stop without an owned hold
+            assert value["state"] in {"done", "rolled_back", "parked"}, value
             assert await holds(store) == 0 and all(effects.services_up.values())
+            if case == "replaced-after-select":
+                assert foreign_seen and all(foreign_seen[:3])  # never used or deleted while it stood
         finally:
             store.stop()
     asyncio.run(run())
