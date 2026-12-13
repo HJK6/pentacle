@@ -35,7 +35,7 @@ const {
   e9MovedRevisionFixture,
 } = require('./next_lanes_fixtures');
 
-const IDENTITY_RETRY = '.next-question-retry';
+const IDENTITY_RETRY = '[data-testid="next-question-identity-retry"]';
 
 function questionIdForKey(key) {
   return `${QUESTION_PREFIX}${String(key).replace(/[^a-zA-Z0-9_-]/g, '_')}`;

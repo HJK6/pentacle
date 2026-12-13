@@ -1165,6 +1165,7 @@ function createQuestions(options = {}) {
     if (placement.kind === 'unplaced' && (placement.retryIdentity || placement.retryReads?.length)) {
       const retry = element('button', 'next-question-retry', parent, 'Retry');
       retry.type = 'button';
+      retry.dataset.testid = 'next-question-identity-retry';
       retry.addEventListener('click', () => { void retryForQuestion(item.id); });
     }
   }

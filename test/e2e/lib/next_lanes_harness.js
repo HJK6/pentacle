@@ -676,7 +676,8 @@ async function notificationFor(ctx, questionId) {
 }
 
 async function waitForQuestion(ctx, questionId) {
-  const selector = `.questions-face .nq-row[data-question-id="${questionId}"]`;
+  // A lone waiting question opens directly, with no row.
+  const selector = `.questions-face .nq-row[data-question-id="${questionId}"], .questions-face .nq-page[data-question-id="${questionId}"]`;
   await ctx.session.waitFor(`!!document.querySelector(${json(selector)})`, { timeoutMs: ctx.timeoutMs });
 }
 

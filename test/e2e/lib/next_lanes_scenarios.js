@@ -111,7 +111,7 @@ async function listItem(ctx, id) {
       goal:heading?.querySelector('.next-question-goal-title')?.textContent.trim() || '',
       own:heading ? '' : row.querySelector('.nq-title')?.textContent.trim() || '',
       chat:heading?.querySelector('.next-question-chat-link')?.textContent.trim() || '',
-      retry:!!row.querySelector('.next-question-retry'), form:!!row.querySelector('.next-question-form'),
+      retry:!!row.querySelector('[data-testid="next-question-identity-retry"]'), form:!!row.querySelector('.next-question-form'),
       options:row.querySelectorAll('.next-question-option').length};
   })()`);
 }
