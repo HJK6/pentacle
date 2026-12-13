@@ -87,8 +87,14 @@ def test_real_outbox_and_comms_policy_deliver_once_to_bound_authority(change):
             await queue.drain_once(limit=5, force=True)
             await queue.drain_once(limit=5, force=True)
             row = await store.submit(lambda conn: dict(conn.execute("SELECT * FROM v2_outbound_notices").fetchone()))
+            outcomes = await store.submit(lambda conn: [dict(r) for r in conn.execute(
+                "SELECT * FROM v2_outbound_notices WHERE kind='delivery_outcome'")])
             if change:
-                assert not calls and row["terminal_at"] and not row["delivered_at"]
+                # The original never reaches a stale target; its requester gets one outcome notice.
+                original = [body for body in calls if not body.startswith("[pentacle-notice:outcome:")]
+                assert not original and row["terminal_at"] and not row["delivered_at"]
+                assert [o["dedupe_key"] for o in outcomes] == ["outcome:" + row["notice_id"]]
+                assert outcomes[0]["recipient_stream_id"] == row["source_stream_id"] != AUTHORITY_STREAM
             else:
                 assert len(calls) == 1 and row["delivered_at"] and not row["terminal_at"]
                 assert "[pentacle-notice:" in calls[0] and "authority_context=" in calls[0]

@@ -76,6 +76,7 @@ from submission_events import (
     EventProof,
     EventWatermark,
     PROOF_FAST_WAIT_S,
+    RULING_NOT_PENDING,
     submission_text_matches,
     system_submission_matches,
 )
@@ -1690,7 +1691,7 @@ class Comms:
             if not valid:
                 if callable(overdue_check):
                     raise VerbError("assistant_ruling_overdue_stale", "overdue ruling notice is no longer current")
-                raise VerbError("unknown_session", "ruling request no longer pending")
+                raise VerbError("unknown_session", RULING_NOT_PENDING)
 
     def _take_front_desk_context(self, route, session, watermark, wire, body, msg, verb, delivery):
         digest = self.front_desk_digest

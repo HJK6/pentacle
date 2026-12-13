@@ -9,7 +9,8 @@ VERBS = frozenset("thread_ledger." + name for name in (
     "request", "rows.list", "rows.set", "rows.remove",
 ))
 FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
-          "since", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words", "blocked")
+          "since", "outbox", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words",
+          "blocked")
 
 
 def _after_key(value):
@@ -54,7 +55,10 @@ def register(subparsers, handler):
     timeline.add_argument("--before", help="Strictly earlier than this time; skips entries tied with it")
     timeline.add_argument("--after-key", type=_after_key,
                           help="Continue after the printed next_key, with no gap at tied times")
-    verb(actions, "audit", "Count gaps and list open tagged instructions").add_argument("--since")
+    audit = verb(actions, "audit", "Count gaps and list open tagged instructions")
+    audit.add_argument("--since")
+    audit.add_argument("--outbox", action="store_true", default=None,
+                       help="List terminal outbox rows since --since and pending rows past their deadline")
     verb(actions, "rebuild", "Reconstruct the timeline from its source records")
     brief = verb(actions, "brief", "Read a goal or lane briefing").add_mutually_exclusive_group(required=True)
     brief.add_argument("--goal")
