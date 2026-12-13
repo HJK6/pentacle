@@ -42,6 +42,8 @@ class Fleet:
         self.fail = {}
         self.calls = []
         self.notices = []
+        self.seat_generation = {}
+        self.closed = []
         self.canaries = []
         self.hook = None
 
@@ -126,7 +128,7 @@ class Fleet:
         return [{"pid": 4242, "path": "/opt/unknown/codex"}]
 
     async def canary(self, value, request):
-        await self.step("canary", host=request["host"], account=request["account"])
+        await self.step("canary", host=request["host"], account=request["account"], session_name=request["session_name"])
         from provider_cli_pin import check
         from provider_cli_upgrade import canary_admits, wire_fields
         sealed = {k: v for k, v in request.items() if k != "_marker"}
@@ -138,6 +140,16 @@ class Fleet:
         pin = await self.runtime.run(lambda a: check(a, bound))
         self.canaries.append((request["host"], request["account"], bound.generation))
         return {"binding": bound.public(), "admission": {"artifact": {"artifact": pin["providers"][bound.provider]["artifacts"]["darwin-arm64"]}}}
+
+    async def close_canary(self, provider, canary):
+        """Close the named seat only if it is still the canary's own binding."""
+        key = (canary["host"], provider, canary["account"])
+        name = canary["session_name"]
+        if name not in self.seat_map.get(key, []) or self.seat_generation.get(name) != canary["generation"]:
+            return False
+        self.seat_map[key] = [s for s in self.seat_map[key] if s != name]
+        self.closed.append(name)
+        return True
 
     async def notify(self, stream, text, *, key):
         self.notices.append((stream, text))
@@ -610,6 +622,63 @@ def test_daemon_restart_during_a_cell_roll_continues_with_services_up_and_no_hol
             assert value["state"] == "done", (value.get("park_reason"), value.get("park_detail"))
             assert await holds(store) == 0 and all(effects.services_up.values())
             assert sorted(effects.config) == sorted((h, "codex", a) for h in HOSTS for a in ("primary", "spare"))
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("other", ["none", "unrelated-seat", "reused-name"])
+def test_restart_mid_canary_closes_only_its_own_canary_and_proves_the_home_empty_before_revert(other):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            async def noop(*args, **kwargs):
+                return await upgrades.load("codex")
+            async def hook(name, detail):
+                if effects.crashed:
+                    raise Crash()
+                if name == "canary" and not effects.fired:
+                    effects.fired = effects.crashed = True
+                    record = (await upgrades.load("codex"))["canary"]
+                    home = (detail["host"], "codex", detail["account"])
+                    seat = detail["session_name"]
+                    effects.seat_map[home] = [seat]
+                    # The canary seat binds the cell's current generation; a reused name binds another.
+                    effects.seat_generation[seat] = record["generation"] if other != "reused-name" else "someone-else"
+                    if other == "unrelated-seat":
+                        effects.seat_map[home].append("operator-seat")
+                    effects.home = home
+                    for method in ("drop_hold", "write", "set_cell", "start_services", "revert"):
+                        setattr(upgrades, method, noop)
+                    raise Crash()
+            effects.crashed = effects.fired = False
+            effects.hook = hook
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            with pytest.raises(Crash):
+                await asyncio.wait_for(upgrades.tasks["codex"], timeout=30)
+            effects.crashed = False
+            effects.hook = None
+            waits = [0]
+            async def sleep(seconds):
+                waits[0] += 1
+                if waits[0] == 3:  # the operator closes the seat the operation does not own
+                    effects.seat_map[effects.home] = [s for s in effects.seat_map[effects.home] if s not in effects.foreign]
+                await upgrades.sleep(seconds)
+            effects.foreign = {"operator-seat"} | ({effects.seat_map[effects.home][0]} if other == "reused-name" else set())
+            restarted = Upgrades(runtime, effects, sleep=sleep, clock=upgrades.clock)
+            reverts = []
+            real_revert = restarted.revert
+            async def watched_revert(value, key):
+                reverts.append((list(effects.seat_map.get(effects.home, [])), await holds(store)))
+                return await real_revert(value, key)
+            restarted.revert = watched_revert
+            await restarted.resume()
+            value = await settle(restarted)
+            assert value["state"] == "done", (value.get("park_reason"), value.get("park_detail"))
+            assert reverts and reverts[0] == ([], 1)  # revert only with the home empty and the hold owned
+            assert value.get("canary") is None and not (effects.foreign & set(effects.closed))
+            assert effects.closed == ([] if other == "reused-name" else [effects.closed[0]])
+            assert (waits[0] >= 3) == (other != "none")
         finally:
             store.stop()
     asyncio.run(run())

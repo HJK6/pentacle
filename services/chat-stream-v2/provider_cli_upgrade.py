@@ -277,6 +277,18 @@ class Effects:
         finally:
             await self.runtime.sessions.close(host, name, "provider upgrade canary", close_kind="session_close")
 
+    async def close_canary(self, provider, canary):
+        """Close the operation's own canary seat after a restart. A seat under that name bound to
+        any other login generation, or already closed, is left alone."""
+        row = await self.runtime.store.fetch_session(canary["host"], canary["session_name"])
+        if not row or row.get("status") == "closed":
+            return False
+        if row.get("provider") != provider or (row.get("account_binding") or {}).get("generation") != canary["generation"]:
+            return False
+        await self.runtime.sessions.close(canary["host"], canary["session_name"], "provider upgrade canary",
+                                          close_kind="session_close")
+        return True
+
     async def notify(self, stream_id, text, *, key):
         """One durable outbound notice per transition `key` to the commissioning seat. The queue owns
         delivery and retries; a failure to enqueue is logged and never reaches the operation record."""
@@ -673,8 +685,17 @@ class Upgrades:
         value = await self.load(value["provider"])
         binding = await self.runtime.run(lambda a: a._available(a._cell(host, value["provider"], cell["account"])))
         if cell.get("intent") == "selected" or binding.generation in (cell.get("candidate_generations") or []):
-            await self.take_hold(value, host)
+            hold = await self.take_hold(value, host)
             try:
+                canary = (await self.load(value["provider"])).get("canary")
+                if canary and canary.get("cell") == key:
+                    await self.effects.close_canary(value["provider"], canary)
+                    await self.write({**await self.load(value["provider"]), "canary": None})
+                # Revert only with this home empty and this operation's hold still current.
+                if await self.effects.seats(host, value["provider"], cell["account"]):
+                    raise Step("upgrade_home_busy")
+                if not await self.hold_is(host, hold):
+                    raise Step("upgrade_hold_lost")
                 await self.revert(await self.load(value["provider"]), key)
             finally:
                 await self.drop_hold(await self.load(value["provider"]), host)
@@ -685,8 +706,15 @@ class Upgrades:
         """Roll one cell with retries; returns the cell's final state."""
         started = self.clock()
         timeouts = 0
-        if value["cells"][key]["state"] == "rolling":
-            await self.recover(value, key)
+        while value["cells"][key]["state"] == "rolling":
+            try:
+                await self.recover(value, key)
+            except Step as exc:
+                if classify(exc.code) != "retry":
+                    raise
+                await self.set_cell(await self.load(value["provider"]), key, last_outcome={"code": exc.code})
+                await self.sleep(RETRY_EVERY)
+            value = await self.load(value["provider"])
         while True:
             value = await self.load(value["provider"])
             try:
