@@ -35,7 +35,9 @@ def enrolled(registry, provider="codex", alias="primary", host="host-a", generat
     ("codex", "macos", "file"), ("codex", "wsl", "file"),
     ("claude", "macos", "keychain"), ("claude", "wsl", "file"),
 ])
-def test_native_final_home_and_atomic_activation(registry, provider, platform, store):
+def test_native_final_home_and_atomic_activation(registry, provider, platform, store, monkeypatch):
+    # Exact dictionary: a WSL host's own live interop socket is covered in test_wsl_interop_launch.
+    monkeypatch.setattr(accounts, "live_wsl_interop", lambda current=None: None)
     draft = registry.prepare(provider=provider, alias="primary", host="host-a", generation="first",
                              profile_ref="browser-a", executable="/bin/echo", version="fixture-1", platform=platform)
     assert Path(draft.home).stat().st_mode & 0o777 == 0o700

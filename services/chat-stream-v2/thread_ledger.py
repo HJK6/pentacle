@@ -36,6 +36,8 @@ LOCK_FREE_READS = frozenset("thread_ledger." + action for action in
                              "subscription.list", "rebuild", "rows.list"))
 REBUILD_PAGE_SIZE = 200
 READINESS_TIMEOUT = 10.0
+#: kv key holding the episode of an announced initialize failure until a later boot recovers it.
+INIT_EPISODE_KEY = "thread_ledger.init_episode"
 log = logging.getLogger(__name__)
 SOURCE_READ_ERRORS = (RetentionError, sqlite3.Error, OSError, KeyError, TypeError, ValueError)
 
@@ -161,7 +163,25 @@ def _entry_out(row):
     return item
 
 
-def timeline_rows(conn, target, *, limit=50, before=None, kinds=None, goal_lanes=None):
+#: Timeline order; `after_key` is the last returned row's values for these columns.
+TIMELINE_KEY = ("happened_at", "subject_id", "subject_kind", "subject_stream")
+
+
+def _after_key(value):
+    if (not isinstance(value, (list, tuple)) or len(value) != len(TIMELINE_KEY)
+            or not all(isinstance(part, str) for part in value)):
+        raise ValueError("thread_after_key_invalid")
+    _date(value[0])
+    return tuple(value)
+
+
+def timeline_key(row):
+    return [row[name] for name in TIMELINE_KEY]
+
+
+def timeline_rows(conn, target, *, limit=50, before=None, after_key=None, kinds=None, goal_lanes=None):
+    """Newest first. `before` is strictly-earlier by timestamp alone, so it skips
+    entries tied with the last one seen; `after_key` continues exactly after a row."""
     kind, identity = target
     if type(limit) is not int or not 0 < limit < 2**63:
         raise ValueError("thread_limit_invalid")
@@ -187,6 +207,11 @@ def timeline_rows(conn, target, *, limit=50, before=None, kinds=None, goal_lanes
     if before is not None:
         where.append("e.happened_at<?")
         params.append(_date(before))
+    if after_key is not None:
+        happened, *subject = _after_key(after_key)
+        where.append("(e.happened_at<? OR (e.happened_at=? AND "
+                     "(e.subject_id,e.subject_kind,e.subject_stream)>(?,?,?)))")
+        params.extend((happened, happened, *subject))
     if kinds:
         where.append("e.entry_kind IN (" + ",".join("?" for _ in kinds) + ")")
         params.extend(kinds)
@@ -493,6 +518,7 @@ class ThreadLedger:
         self.memory_root, _ = _resolve_specs_memory_root()
         self._ready = asyncio.Event()
         self.available = False
+        self.init_error = None
         self.subscriber_timing = False
 
     @property
@@ -533,10 +559,64 @@ class ThreadLedger:
             if self.shadow is not None:
                 await self.shadow.start(self)
             self.available = True
-        except Exception:
+        except Exception as exc:
+            self.init_error = f"{type(exc).__name__}: {exc}"
             log.exception("subsystem=thread_ledger action=initialize_failed")
         finally:
             self._ready.set()
+
+    async def announce_initialize(self, alerts, *, boot_id):
+        """Alert this boot's initialize outcome once the error-alert sink is attached.
+
+        A failure records one `thread_ledger_initialize_failed` fact and keeps its
+        episode in kv; later failed boots keep that open episode, and the next boot
+        whose initialize succeeds closes it as `recovered` and clears the key. A
+        clean boot with no key is silent.
+        """
+        from error_adapters import ErrorFact
+
+        def key_op(value):
+            def op(conn):
+                with conn:
+                    if value is None:
+                        conn.execute("DELETE FROM kv WHERE k=?", (INIT_EPISODE_KEY,))
+                    else:
+                        conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (INIT_EPISODE_KEY, value))
+            return op
+
+        def saved_episode(conn):
+            row = conn.execute("SELECT v FROM kv WHERE k=?", (INIT_EPISODE_KEY,)).fetchone()
+            return row and row[0]
+
+        if getattr(alerts, "sink", None) is None:
+            log.warning("subsystem=thread_ledger action=init_announce_skipped reason=sink_unavailable")
+            return
+        if not self.available:
+            try:
+                open_episode = await self.write(saved_episode)
+            except Exception:
+                open_episode = None
+                log.exception("subsystem=thread_ledger action=init_episode_read_failed")
+            if open_episode:
+                # Consecutive failed boots are one incident; the next good boot recovers it.
+                log.warning("subsystem=thread_ledger action=init_episode_still_open")
+                return
+            episode = "thread_ledger_init:" + boot_id
+            fact = ErrorFact("daemon_feature", "thread_ledger_initialize_failed", episode)
+            if await alerts.error(fact) is None:
+                return
+            try:
+                await self.write(key_op(episode))
+            except Exception:
+                log.exception("subsystem=thread_ledger action=init_episode_save_failed")
+            return
+        episode = await self.write(saved_episode)
+        if not episode:
+            return
+        fact = ErrorFact("daemon_feature", "thread_ledger_initialize_failed", episode, condition="recovered")
+        if await alerts.error(fact) is None:
+            log.warning("subsystem=thread_ledger action=init_episode_stale")
+        await self.write(key_op(None))
 
     async def wait_ready(self):
         try:
@@ -634,6 +714,7 @@ class ThreadLedger:
                                                or entry_kind not in tags.SUBJECT_KINDS | {"lane_update", "delivery", "failure"}):
                     raise ValueError("thread_entry_kind_invalid")
                 rows = timeline_rows(conn, target, limit=args.get("limit", 50), before=args.get("before"),
+                                     after_key=args.get("after_key"),
                                      kinds=(entry_kind,) if entry_kind else None)
                 for row in rows:
                     if row["subject_kind"] != "delivery":
@@ -648,7 +729,10 @@ class ThreadLedger:
                             row["timing_fallback"] = {"requested": timing["requested_timing"],
                                                       "reason": timing["timing_reason"], "row": timing["rule"]}
                 result["entries"] = rows
+                result["next_key"] = timeline_key(rows[-1]) if rows else None
                 lines = [entry_line(row) for row in rows]
+                if rows:
+                    lines.append("next: --after-key '" + json.dumps(result["next_key"]) + "'")
             elif action == "audit" and args.get("outbox"):
                 since = args.get("since")
                 listing = delivery.outbox_audit(conn, _date(since) if since is not None else None)

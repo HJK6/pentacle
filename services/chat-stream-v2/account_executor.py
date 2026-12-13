@@ -21,13 +21,58 @@ _HOST_FAILURE_OUTCOMES={
     "provider_cli_pin_unavailable", "provider_cli_verification_unavailable", "account_repin_home_busy",
     "account_repin_occupancy_unavailable",
 }
+# The helper takes its host lock before a release action does anything, so a busy
+# reply changed nothing and the same call is sent again (about 90 seconds in all).
+RELEASE_BUSY_DELAYS=(1, 2, 4, 8, 15, 15, 15, 15, 15)
 
 
 class AccountExecutor:
-    def __init__(self, runtime, hosts, *, execute=None):
+    def __init__(self, runtime, hosts, *, execute=None, sleep=asyncio.sleep):
         self.runtime, self.hosts = runtime, hosts
         self.execute = execute or self._execute
+        self._sleep = sleep
         self._host_locks = {}
+
+    async def release(self, host, provider, action, operation_id, **options):
+        """One host-scoped upgrade action through the same configured helper."""
+        for delay in (*RELEASE_BUSY_DELAYS, None):
+            try:
+                return await self._release_once(host, provider, action, operation_id, **options)
+            except AccountError as exc:
+                if exc.detail != "account_busy" or delay is None: raise
+            await self._sleep(delay)
+
+    async def _release_once(self, host, provider, action, operation_id, *, alias=None, version=None, platform=None,
+                            release=None, restore=False, reconcile=None):
+        configuration = self.runtime.policy.get("executors", {}).get(host)
+        if not configuration or not self.hosts: raise AccountError("account_host_executor_unavailable")
+        args = [configuration["python"], configuration["script"], action, "--provider", provider,
+                "--operation-id", hashlib.sha256(operation_id.encode()).hexdigest()]
+        if alias: args += ["--account", alias]
+        if version: args += ["--version", version]
+        if platform: args += ["--platform", platform]
+        if release is not None:
+            from provider_cli_pin import canonical
+            args += ["--release-json", canonical(release)]
+        if restore: args.append("--restore")
+        if reconcile is not None:
+            from provider_cli_pin import canonical
+            args += ["--reconcile-json", canonical(reconcile)]
+        try:
+            code, output = await self.hosts.run_command(host, *args,
+                timeout={"release-stage": 900, "release-select": 100}.get(action, 150))
+            if len(output) > 65536: raise AccountError("account_host_response_invalid")
+            result = json.loads(output)
+        except AccountError: raise
+        except TimeoutError: raise AccountError("provider_timeout") from None
+        except Exception: raise AccountError("account_host_unreachable") from None
+        if not isinstance(result, dict) or not isinstance(result.get("outcome"), str):
+            raise AccountError("account_host_response_invalid")
+        if result["outcome"] != "ok":
+            detail = {k: result[k] for k in ("verifier", "service", "processes", "reason") if k in result}
+            raise AccountError(result["outcome"] if re.fullmatch(r"[a-z][a-z0-9_]{0,79}", result["outcome"])
+                               else "account_host_response_invalid", host=host, provider=provider, **detail)
+        return result
 
     async def _execute(self, account, action, operation_id, generation=None, *, pin=None, reconcile=None):
         if action=="observe" and pin is None:

@@ -48,6 +48,10 @@ def test_publish_parser_supports_repeated_tag(tail):
      "rows.set", {"lane": "wl-example", "kind": "request", "detail": "none", "timing": "dropped"}),
     (["rows", "remove", "--lane", "wl-example", "--kind", "request", "--detail", "none"], "rows.remove",
      {"lane": "wl-example", "kind": "request", "detail": "none"}),
+    (["timeline", "--lane", "wl-example", "--limit", "2", "--after-key",
+      '["2026-12-13T05:00:00.000000Z", "input-1", "direct_message", "fixture:seat"]'], "timeline",
+     {"lane": "wl-example", "limit": 2,
+      "after_key": ["2026-12-13T05:00:00.000000Z", "input-1", "direct_message", "fixture:seat"]}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []
@@ -158,3 +162,9 @@ def test_request_names_no_recipient(monkeypatch, capsys, tail, fields):
     assert args.func(args) == 0
     assert seen == [{"type": "thread_ledger.request", **fields}]
     assert capsys.readouterr().out == "Request filed\n"
+
+
+def test_timeline_after_key_must_be_the_printed_next_key():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["thread-ledger", "timeline", "--lane", "wl-example",
+                                       "--after-key", "2026-12-13T05:00:00Z"])
