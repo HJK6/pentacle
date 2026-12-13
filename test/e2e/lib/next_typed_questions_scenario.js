@@ -106,7 +106,9 @@ async function typedQuestions(ctx) {
     }
     await session.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 956, deviceScaleFactor: 1, mobile: false });
     await wait('window.innerWidth === 440', 'phone width');
-    report.ok('the list fits at 440 wide', await session.eval('document.documentElement.scrollWidth <= document.documentElement.clientWidth'));
+    const overflow = await session.eval(`(() => { const width = document.documentElement.clientWidth; return { width, scroll: document.documentElement.scrollWidth,
+      wide: [...document.querySelectorAll('body *')].filter(node => node.getBoundingClientRect().right > width + 1).slice(0, 6).map(node => node.className || node.tagName) }; })()`);
+    report.ok('the list fits at 440 wide', overflow.scroll <= overflow.width, overflow);
     await shot('next-typed-list-440.png');
     report.ok('the Questions card takes the stage under 600 px', await session.eval("!!document.querySelector('.questions-face:not([hidden])') && document.querySelector('.pane').hidden"));
 
