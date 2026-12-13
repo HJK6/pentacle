@@ -32,6 +32,7 @@ class Fleet:
     def __init__(self, runtime, clock):
         self.runtime, self.clock = runtime, clock
         self.config = {}
+        self.journal = {}
         self.services_up = {h: True for h in HOSTS}
         self.service_log = []
         self.seat_map = {}
@@ -69,12 +70,25 @@ class Fleet:
                 "resource_root": f"/releases/{provider}/{version}/{platform}"}
 
     async def select(self, host, provider, alias, op, release=None, restore=False):
-        await self.step("restore" if restore else "select", host=host, account=alias)
+        # Keyed by operation id like provider_cli_release_host.select: the journal (preimage and
+        # target) is saved before the config changes, and a restore finds it by the same id only.
+        await self.step("restore" if restore else "select", host=host, account=alias, op=op)
         key = (host, provider, alias)
+        prior = self.journal.get(op)
         if restore:
-            self.config.pop(key, None)
-        else:
-            self.config[key] = release
+            if prior is None:
+                return {"outcome": "ok", "restored": False}
+            if prior["preimage"] is None:
+                self.config.pop(key, None)
+            else:
+                self.config[key] = prior["preimage"]
+            self.journal[op] = {**prior, "state": "restored"}
+            return {"outcome": "ok", "restored": True}
+        if prior is not None and prior["state"] == "selected" and self.config.get(key) != release:
+            raise AccountError("release_select_conflict")
+        self.journal[op] = {"preimage": prior["preimage"] if prior else self.config.get(key),
+                            "target": release, "state": "selected"}
+        self.config[key] = release
         return {"outcome": "ok"}
 
     async def services(self, host, provider, op, *, stop):
@@ -272,6 +286,66 @@ def test_canary_failure_reverts_every_rolled_cell_and_keeps_the_pin(failing):
             await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
             again = await settle(upgrades)
             assert again["state"] == "done" and again["operation_id"] != value["operation_id"]
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_every_restore_uses_the_journal_id_its_select_recorded_before_dispatch():
+    """The revert after a committed repin restores host config under the select's own id."""
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.fail["canary"] = "upgrade_canary_failed"
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "rolled_back" and not effects.config
+            selects = [d["op"] for name, d in effects.calls if name == "select"]
+            restores = [d["op"] for name, d in effects.calls if name == "restore"]
+            assert selects and set(restores) == set(selects)  # no restore under an id nothing selected
+            assert all(j["state"] == "restored" for j in effects.journal.values())
+            assert all(not c.get("release_select") for c in value["cells"].values())
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_a_confirmed_select_without_restore_proof_parks_instead_of_rolling_back():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            effects.fail["canary"] = "upgrade_canary_failed"
+            async def lose_journal(name, detail):
+                if name == "restore":
+                    effects.journal.pop(detail["op"], None)
+            effects.hook = lose_journal
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "parked", value
+            assert "release_restore_unproven" in json.dumps(value)
+            assert effects.config  # config was not silently left as "restored"
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+def test_an_uncertain_select_reverts_without_proof_and_its_retry_reuses_the_same_journal_id():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            # The first select dies before the helper journals, so config never changed.
+            effects.fail["select"] = lambda d: "provider_timeout" if not any(n == "select" for n, _ in effects.calls[:-1]) else None
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "done", value
+            selects = [d["op"] for name, d in effects.calls if name == "select"]
+            restores = [d["op"] for name, d in effects.calls if name == "restore"]
+            assert restores == [selects[0]]  # the uncertain select was restored under its own id
+            assert selects[1] == selects[0] and effects.journal[selects[0]]["state"] == "selected"
+            # A repeated restore of a journaled select is idempotent and still proves the restore.
+            first = await effects.select("host-a", "codex", "primary", selects[1], restore=True)
+            again = await effects.select("host-a", "codex", "primary", selects[1], restore=True)
+            assert first["restored"] and again["restored"]
         finally:
             store.stop()
     asyncio.run(run())

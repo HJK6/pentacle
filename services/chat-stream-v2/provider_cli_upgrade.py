@@ -661,7 +661,7 @@ class Upgrades:
         if cell.get("intent") == "selected" or binding.generation in (cell.get("candidate_generations") or []):
             await self.take_hold(value, host)
             try:
-                await self.revert(await self.load(value["provider"]), key, selected=True)
+                await self.revert(await self.load(value["provider"]), key)
             finally:
                 await self.drop_hold(await self.load(value["provider"]), host)
         value = await self.load(value["provider"])
@@ -820,7 +820,7 @@ class Upgrades:
             raise Step("upgrade_home_busy")
         hold = await self.take_hold(value, host)
         value = await self.set_cell(await self.load(provider), key, state="rolling")
-        stopped = selected = False
+        stopped = False
         failure = None
         try:
             # A seat that appeared between the empty check and the hold makes this a retry.
@@ -831,9 +831,13 @@ class Upgrades:
             stopped = True
             await self.effects.services(host, provider, value["operation_id"] + "-" + host, stop=True)
             release = self.release_for(value, host)
-            value = await self.set_cell(await self.load(provider), key, intent="selected")
-            selected = True
-            await self.effects.select(host, provider, cell["account"], self.select_id(value, key), release=release)
+            # The select's journal id is recorded before dispatch; every restore uses that same id.
+            select_op = self.select_id(value, key)
+            value = await self.set_cell(await self.load(provider), key, intent="selected",
+                                        release_select={"op": select_op, "confirmed": False})
+            await self.effects.select(host, provider, cell["account"], select_op, release=release)
+            value = await self.set_cell(await self.load(provider), key,
+                                        release_select={"op": select_op, "confirmed": True})
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
             pin = await self.target_pin(value)
@@ -848,10 +852,10 @@ class Upgrades:
                 # Reread the hold: a canary failing after its hold was replaced is a retry.
                 if exc.code.startswith("upgrade_canary") and not await self.hold_is(host, hold):
                     failure = Step("upgrade_canary_hold_lost")
-            await self.revert(await self.load(provider), key, selected=selected)
+            await self.revert(await self.load(provider), key)
         except Exception as exc:  # noqa: BLE001
             failure = Step(str(exc) or type(exc).__name__)
-            await self.revert(await self.load(provider), key, selected=selected)
+            await self.revert(await self.load(provider), key)
         finally:
             value = await self.load(provider)
             if stopped:
@@ -890,14 +894,26 @@ class Upgrades:
                 await self.sleep(5)
         raise Step("maintenance_service_start_failed", host=host)
 
-    async def revert(self, value, key, *, selected):
+    async def restore_select(self, value, key):
+        """Put the cell's host config back from the journal its select wrote, under that select's own id.
+        A confirmed select must prove the restore. An unconfirmed one may never have reached the helper,
+        which journals before it writes, so a missing journal there means config never changed."""
+        record = value["cells"][key].get("release_select")
+        if not record:
+            return
+        cell = value["cells"][key]
+        result = await self.effects.select(cell["host"], value["provider"], cell["account"], record["op"], restore=True)
+        if not (result or {}).get("restored") and record.get("confirmed"):
+            raise Step("release_restore_unproven", cell=key)
+        await self.set_cell(await self.load(value["provider"]), key, release_select=None)
+
+    async def revert(self, value, key):
         """Put one cell back under the same hold: host config, then the active pin if the repin committed."""
         from provider_cli_pin import current
         cell = value["cells"][key]
         try:
-            if selected:
-                await self.effects.select(cell["host"], value["provider"], cell["account"], self.select_id(value, key),
-                                          restore=True)
+            await self.restore_select(value, key)
+            value = await self.load(value["provider"])
             binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
             if binding.generation in (cell.get("candidate_generations") or []):
                 active = await self.runtime.run(current)
@@ -990,7 +1006,7 @@ class Upgrades:
             await self.drained_launches(host, value["provider"])
             stopped = True
             await self.effects.services(host, value["provider"], value["operation_id"] + "-" + host, stop=True)
-            await self.effects.select(host, value["provider"], cell["account"], self.select_id(value, key), restore=True)
+            await self.restore_select(value, key)
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
             pin = target or await self.runtime.run(current)
