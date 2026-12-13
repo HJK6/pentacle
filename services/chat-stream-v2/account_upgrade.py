@@ -59,8 +59,9 @@ def _snapshot(ledger, payload, now):
         raise AccountError("account_login_generation_stale")
     default = ledger.conn.execute("SELECT * FROM v2_account_defaults WHERE host=? AND provider=?",
         (old.host, old.provider)).fetchone()
-    hold = ledger.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?", (old.host,)).fetchone()
-    if not hold or hold["held_until"] <= now:
+    from store import hold_view
+    hold = hold_view(ledger.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?", (old.host,)).fetchone())
+    if not hold or hold["held_until"] <= now or hold.get("provider") not in {None, old.provider}:
         raise AccountError("account_upgrade_hold_required")
     from provider_cli_maintenance import require_mutation
     require_mutation(ledger,old,now)

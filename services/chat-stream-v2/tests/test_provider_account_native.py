@@ -594,3 +594,13 @@ def test_codex_delayed_status_executor_ledger_health_and_attribution(tmp_path, n
         finally:
             store.stop()
     asyncio.run(journey())
+
+
+@pytest.mark.parametrize('notify_at', [None, 'quota'])
+def test_unexpected_status_key_names_reach_the_refusal_and_values_never_do(tmp_path, native_rpc, notify_at):
+    status = {'authMode': 'chatgpt', 'planType': 'pro', 'accountId': 'secret-account-value', 'workspace': 'secret-ws'}
+    scenario = {'startup': [status]} if notify_at is None else {'notify_at': notify_at, 'delayed': [status]}
+    with pytest.raises(AccountError, match='provider_identity_changed') as refused:
+        codex_observation(binding(tmp_path), rpc_factory=native_rpc(scenario))
+    assert refused.value.context['unexpected_keys'] == ['accountId', 'workspace']
+    assert 'secret' not in json.dumps(refused.value.context)

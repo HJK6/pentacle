@@ -25,8 +25,8 @@ def scope(binding):
 
 
 def hold(a,host):
-    row=a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?",(host,)).fetchone()
-    return dict(row) if row else None
+    from store import hold_view
+    return hold_view(a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?",(host,)).fetchone())
 
 
 def hold_digest(value):
@@ -162,7 +162,7 @@ def _begin(a,args,binding,now,owner,message=None):
         if held is not None:raise AccountError("provider_cli_maintenance_foreign_hold")
         if _binding(a,args)!=binding:raise AccountError("account_login_generation_stale")
         held={"host":binding.host,"held_until":now+args["ttl_s"],"reason":args["reason"],"set_at":now}
-        a.conn.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at) VALUES (?,?,?,?)",
+        a.conn.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at,provider) VALUES (?,?,?,?,NULL)",
             tuple(held[k] for k in ("host","held_until","reason","set_at")))
         value={"arguments":args,"binding":binding.public(),"scope":scope(binding),"hold":held,
             "sessions":_seats(a,binding),"owner":owner,"state":"settling"}
@@ -323,10 +323,14 @@ async def _unfreeze_locked(runtime,message,host):
             "reason":held["reason"] if held and held!=value["hold"] else None}
 
 
-async def legacy(runtime,host,*,clear=False,reason="",ttl=900):
+async def legacy(runtime,host,*,clear=False,reason="",ttl=900,expected_hold_digest=None):
     def commit(a):
         with transaction(a.conn):
             current=slot(a,host)
+            if expected_hold_digest is not None:
+                if not clear or current:raise AccountError("provider_cli_maintenance_compare_required")
+                if not isinstance(expected_hold_digest,str) or hold_digest(hold(a,host))!=expected_hold_digest:
+                    raise AccountError("provider_cli_maintenance_hold_stale")
             if current:
                 if clear or current["hold"]["held_until"]>runtime.clock():
                     raise AccountError("provider_cli_maintenance_compare_required")
@@ -339,7 +343,7 @@ async def legacy(runtime,host,*,clear=False,reason="",ttl=900):
             if clear:a.conn.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?",(host,))
             else:
                 if not math.isfinite(ttl) or ttl<=0:raise AccountError("provider_cli_maintenance_request_invalid")
-                a.conn.execute("INSERT OR REPLACE INTO v2_spawn_admission_hold(host,held_until,reason,set_at) VALUES (?,?,?,?)",
+                a.conn.execute("INSERT OR REPLACE INTO v2_spawn_admission_hold(host,held_until,reason,set_at,provider) VALUES (?,?,?,?,NULL)",
                     (host,runtime.clock()+ttl,reason or None,runtime.clock()))
                 if current:
                     # The existing authenticated freeze route creates a real

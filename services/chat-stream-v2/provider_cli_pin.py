@@ -87,6 +87,11 @@ def check(ledger, binding):
     try: observed = version(binding.provider, binding.version)
     except ValueError: observed = binding.version
     expected = pin["providers"][binding.provider]
+    if observed != expected["version"] or not any(a["native_sha256"] == binding.executable_sha256 for a in expected["artifacts"].values()):
+        # A cell an open upgrade operation rolled is admitted on its exact effective pin.
+        from provider_cli_upgrade import candidate_pin
+        candidate = candidate_pin(ledger.conn, binding, pin)
+        if candidate is not None: return candidate
     if observed != expected["version"]:
         log.warning("subsystem=provider_cli_pin bug_ref=fleet_cli_version_pin action=refused host=%s provider=%s account=%s revision=%s",
                     binding.host,binding.provider,binding.alias,pin["revision"])

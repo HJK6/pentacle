@@ -20,7 +20,8 @@ from provider_accounts import AccountError, Binding
 from account_store import AccountStore
 from account_repin_state import causes, generation_intents
 from provider_cli_maintenance import PREFIX as MAINTENANCE_PREFIX, status as maintenance_status
-from provider_cli_pin import current as current_pin
+from provider_cli_pin import check as check_pin, current as current_pin
+import provider_cli_upgrade
 
 
 SERVICE = "services/chat-stream-v2"
@@ -112,11 +113,26 @@ class Runtime:
             hosts.update(row[0] for row in conn.execute("SELECT host FROM v2_spawn_admission_hold"))
             hosts.update(row[0][len(MAINTENANCE_PREFIX):] for row in conn.execute(
                 "SELECT k FROM kv WHERE substr(k,1,?)=?", (len(MAINTENANCE_PREFIX), MAINTENANCE_PREFIX)))
+            binding_pins = {}
             try:
                 for host, provider, account in cells:
                     cell = {"host": host, "provider": provider, "account": account}
                     if causes(ledger, cell) or generation_intents(ledger, cell):
                         raise Invalid("in-flight account mutation/recovery blocks deployment")
+                # A release may run while an upgrade is open, never while one of its cells rolls.
+                for provider in provider_cli_upgrade.PROVIDERS:
+                    operation = provider_cli_upgrade.record(conn, provider)
+                    if provider_cli_upgrade.is_open(operation) and any(
+                            c.get("state") == "rolling" for c in (operation.get("cells") or {}).values()):
+                        raise Invalid("provider upgrade cell rolling blocks deployment")
+                # A rolled candidate cell is proved against the same exact effective pin admission uses.
+                for raw in selected:
+                    try:
+                        proved = check_pin(ledger, Binding(**raw))
+                    except AccountError:
+                        continue
+                    if proved is not None and proved != pin:
+                        binding_pins[Binding(**raw).key] = proved
                 for host in hosts:
                     maintenance = maintenance_status(ledger, host)
                     hold = maintenance["hold"]
@@ -137,7 +153,8 @@ class Runtime:
                 raise Invalid("account admission state invalid: " + str(exc)) from exc
             return {"pin": pin, "pin_digest": digest(pin), "bindings": bindings,
                     "bindings_digest": digest(bindings), "defaults": defaults,
-                    "selected_bindings": selected, "database": str(database)}
+                    "selected_bindings": selected, "database": str(database),
+                    **({"binding_pins": binding_pins} if binding_pins else {})}
 
     def remote_json(self, helper, argv):
         target = self.installer.Target(**helper["target"])
@@ -235,10 +252,11 @@ print(json.dumps(dict(identity=provider_cli_artifact.code_identity(),python=sys.
             binding = Binding(**raw)
             if binding.host != target.name or not binding.enabled:
                 continue
+            pin = accounts.get("binding_pins", {}).get(binding.key, accounts["pin"])
             proof = self.remote_json(helper, [helper["python"], helper["script"], "verify-artifact",
                 "--provider", binding.provider, "--account", binding.alias, "--login-generation", binding.generation,
-                "--operation-id", digest({"sha": sha, "binding": binding.key}), "--pin-json", canonical(accounts["pin"]).decode()])
-            validate_proof(binding, accounts["pin"], proof, consumer_identity=identity)
+                "--operation-id", digest({"sha": sha, "binding": binding.key}), "--pin-json", canonical(pin).decode()])
+            validate_proof(binding, pin, proof, consumer_identity=identity)
             proofs.append(proof)
         if {Binding(**r).provider for r in accounts["selected_bindings"] if r["host"] == target.name and r["enabled"]} != {"claude", "codex"}:
             raise Invalid("included host lacks both provider bindings")
