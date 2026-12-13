@@ -922,6 +922,7 @@ function syncLayout(admitted = null) {
     card.setVisible(visible.cards.includes(key), state.layout.solo === key, overlay);
   }
   designCard.hidden = !visible.cards.includes('dash') || !state.layout.dash.startsWith('design:');
+  if (designCard.hidden) designReturn = false;
   const catalogId = visible.cards.includes('dash') ? catalogSlotId(state.layout.dash) : null;
   const catalogEntry = catalogId ? hostedDashboards.find(catalogId) : null;
   const openSlot = catalogSlot(catalogEntry) === state.layout.dash ? state.layout.dash : null;
@@ -1032,9 +1033,14 @@ function openCatalog(slot) {
   syncLayout();
 }
 
+// Under 600 px, Design opened from a question card takes the stage; closing it brings the Questions card back.
+let designReturn = false;
 function closeDashboard() {
+  const back = designReturn && innerWidth < layout.PHONE_WIDTH;
+  designReturn = false;
   state.layout = layout.shut(state.layout, 'dash', innerWidth);
   syncLayout();
+  if (back) setLanesVisible(true, 'questions');
 }
 
 const stageLayout = mountStageLayout({
@@ -1228,7 +1234,11 @@ function laterMessageState(id) {
 
 // The Design beside a review card: the card opens it, steps it and closes it through these.
 const questionDesign = {
-  open: target => openDesign(target),
+  open: target => {
+    const back = innerWidth < layout.PHONE_WIDTH && lanesVisible() && seatFace === 'questions';
+    openDesign(target);
+    designReturn = designReturn || back;
+  },
   showing() {
     const slot = state.layout.dash;
     if (designCard.hidden || typeof slot !== 'string' || !slot.startsWith('design:')) return null;
