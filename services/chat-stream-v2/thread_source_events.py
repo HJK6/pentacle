@@ -34,7 +34,7 @@ NOTICE_KINDS = frozenset({
     "account_control_summary", "account_pool_cap_warning", "account_pool_meter_problem",
     "account_pool_meter_recovered", "assistant_composite_authority", "assistant_composite_authority_request",
     "assistant_lane_ruling_request", "codex_capacity_exhausted", "dispatch_no_reply", "external_work_due",
-    "fd_turn_budget", "gate_queue", "heartbeat_silence", "operator_close_children", "owed_due", "reconciler",
+    "fd_turn_budget", "gate_queue", "guidance_batch", "heartbeat_silence", "operator_close_children", "owed_due", "reconciler",
     "screen_lease_contended", "screen_lease_revoked", "send_swept", "spawn_delivery_failed",
     "status_card", "status_card_combined", "tree_idle", "wake", "wake_missed", "wake_urgent", "watch",
     "work_item_tracking",

@@ -40,6 +40,8 @@ NOTICE_KIND_TREE_IDLE = "tree_idle"
 NOTICE_KIND_LANE_DIGEST = "lane_digest"
 # A reminder that the front desk owes an external-work check; see external_work.py.
 NOTICE_KIND_EXTERNAL_WORK_DUE = "external_work_due"
+# A prepared guidance review batch for the current desk; the packet stays in guidance_cursor.
+NOTICE_KIND_GUIDANCE_BATCH = "guidance_batch"
 # A primary composite terminal or decision gate is still delivered through this
 # established durable outbox.  It is a narrow authority wake, not a second
 # inbox or routing queue.
@@ -151,7 +153,8 @@ GUARD_FENCES = {NOTICE_KIND_TREE_IDLE: "root_generation", NOTICE_KIND_LANE_DIGES
                 "account_pool_cap_warning": "recipient_generation",
                 "account_pool_meter_problem": "recipient_generation",
                 "account_pool_meter_recovered": "recipient_generation",
-                NOTICE_KIND_EXTERNAL_WORK_DUE: "recipient_generation"}
+                NOTICE_KIND_EXTERNAL_WORK_DUE: "recipient_generation",
+                NOTICE_KIND_GUIDANCE_BATCH: "recipient_generation"}
 
 
 class NoticeIdentity(NamedTuple):

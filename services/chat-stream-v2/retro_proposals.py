@@ -1,0 +1,344 @@
+"""Retro proposals discussed in the private Bart conversation.
+
+One numbered report holds versioned proposals. A decision binds to the version
+that was shown and is one of three explicit verbs. Discussion, silence, vague
+assent and a stale version change nothing. The daemon never reads assent out of
+free text: the desk records the structured verbs against a real operator input.
+All state lives in these tables so a desk or advisor handoff recovers it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+
+FIELDS = ('problem', 'change', 'benefit', 'downside', 'test')
+VERBS = ('approve', 'reject', 'discuss')
+STATE_OF = {'approve': 'approved', 'reject': 'rejected', 'discuss': 'discussing'}
+PREFIX = 'publication:'
+DDL = (
+    '''CREATE TABLE IF NOT EXISTS v2_retro_report (
+ report_id TEXT PRIMARY KEY, report_message_id TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL, withdrawn_at TEXT)''',
+    '''CREATE TABLE IF NOT EXISTS v2_retro_proposal (
+ proposal_id TEXT PRIMARY KEY, report_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending', current_version INTEGER NOT NULL DEFAULT 1,
+ UNIQUE(report_id, ordinal))''',
+    '''CREATE TABLE IF NOT EXISTS v2_retro_version (
+ proposal_id TEXT NOT NULL, version INTEGER NOT NULL, problem TEXT NOT NULL, change TEXT NOT NULL,
+ benefit TEXT NOT NULL, downside TEXT NOT NULL, test TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '[]',
+ digest TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(proposal_id, version))''',
+    '''CREATE TABLE IF NOT EXISTS v2_retro_decision (
+ decision_id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL, version INTEGER NOT NULL,
+ verb TEXT NOT NULL, source_message_id TEXT NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(proposal_id, version, verb, source_message_id))''',
+    '''CREATE TABLE IF NOT EXISTS v2_retro_dispatch (
+ proposal_id TEXT NOT NULL, version INTEGER NOT NULL, state TEXT NOT NULL, ref TEXT,
+ claimed_at TEXT NOT NULL, settled_at TEXT, PRIMARY KEY(proposal_id, version))''',
+    '''CREATE TABLE IF NOT EXISTS v2_retro_message (
+ message_id TEXT PRIMARY KEY, report_id TEXT NOT NULL, ordinal INTEGER, created_at TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS v2_retro_feedback (
+ feedback_id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL, version INTEGER NOT NULL,
+ kind TEXT NOT NULL, note TEXT NOT NULL, source_message_id TEXT NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(proposal_id, source_message_id, kind))''',
+)
+
+
+def initialize(conn):
+    for ddl in DDL:
+        conn.execute(ddl)
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_retro_decision_proposal ON v2_retro_decision(proposal_id,version)')
+
+
+def stamp(now):
+    return datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+
+def many(conn, sql, args=()):
+    cur = conn.execute(sql, args)
+    names = [c[0] for c in cur.description]
+    return [dict(zip(names, tuple(r))) for r in cur.fetchall()]
+
+
+def one(conn, sql, args=()):
+    rows = many(conn, sql, args)
+    return rows[0] if rows else None
+
+
+def message_key(value):
+    value = str(value or '').strip()
+    return value if not value or value.startswith(PREFIX) else PREFIX + value
+
+
+def digest_of(change):
+    return hashlib.sha256(' '.join(str(change).split()).lower().encode()).hexdigest()
+
+
+def clean(fields):
+    out = {}
+    for name in FIELDS:
+        value = fields.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'retro_proposal_incomplete:{name}')
+        out[name] = value.strip()
+    evidence = fields.get('evidence') or []
+    if not isinstance(evidence, (list, tuple)) or any(not isinstance(e, str) or not e for e in evidence):
+        raise ValueError('retro_proposal_evidence_invalid')
+    out['evidence'] = sorted(set(evidence))
+    return out
+
+
+def recycled(conn, digest, evidence):
+    """A change an earlier report had rejected, resubmitted without any new evidence."""
+    for row in many(conn, """SELECT v.evidence FROM v2_retro_version v JOIN v2_retro_decision d
+            ON d.proposal_id=v.proposal_id AND d.version=v.version AND d.verb='reject' WHERE v.digest=?""", (digest,)):
+        if not set(evidence) - set(json.loads(row['evidence'])):
+            return True
+    return False
+
+
+def open_report(conn, *, conversation_id, report_message_id, proposals, now):
+    """Record one numbered report. A quiet retro (nothing worth saying) writes nothing and returns None."""
+    key = message_key(report_message_id)
+    existing = one(conn, 'SELECT report_id FROM v2_retro_report WHERE report_message_id=?', (key,))
+    if existing:
+        return snapshot(conn, existing['report_id'])
+    kept, seen, suppressed, merged = [], set(), [], 0
+    for fields in proposals:
+        item = clean(fields)
+        digest = digest_of(item['change'])
+        if digest in seen:
+            merged += 1
+        elif recycled(conn, digest, item['evidence']):
+            suppressed.append(item['change'])
+        else:
+            seen.add(digest)
+            kept.append((item, digest))
+    if not kept:
+        return None
+    stamped = stamp(now)
+    report_id = 'retro-' + hashlib.sha256(f'{conversation_id}\0{key}'.encode()).hexdigest()[:12]
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        conn.execute('INSERT INTO v2_retro_report(report_id,report_message_id,conversation_id,created_at) VALUES(?,?,?,?)',
+                     (report_id, key, conversation_id, stamped))
+        for ordinal, (item, digest) in enumerate(kept, 1):
+            pid = f'{report_id}.{ordinal}'
+            conn.execute('INSERT INTO v2_retro_proposal(proposal_id,report_id,ordinal) VALUES(?,?,?)', (pid, report_id, ordinal))
+            conn.execute('INSERT INTO v2_retro_version(proposal_id,version,problem,change,benefit,downside,test,evidence,digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                         (pid, 1, item['problem'], item['change'], item['benefit'], item['downside'], item['test'],
+                          json.dumps(item['evidence']), digest, stamped))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return dict(snapshot(conn, report_id), suppressed=suppressed, merged=merged)
+
+
+def report_for(conn, conversation_id, reply_to):
+    """The report a reply targets: the report message itself, or a discussion message recorded under it."""
+    key = message_key(reply_to)
+    if not key:
+        return None
+    row = one(conn, 'SELECT * FROM v2_retro_report WHERE report_message_id=? AND conversation_id=?', (key, conversation_id))
+    ordinal = None
+    if row is None:
+        note = one(conn, 'SELECT report_id,ordinal FROM v2_retro_message WHERE message_id=?', (key,))
+        row = note and one(conn, 'SELECT * FROM v2_retro_report WHERE report_id=? AND conversation_id=?', (note['report_id'], conversation_id))
+        ordinal = note and note['ordinal']
+    return None if row is None else dict(row, ordinal=ordinal)
+
+
+def route_reply(conn, stream, input_identity):
+    """Bind a real operator composite input to a report through its reply target. No new channel."""
+    route = one(conn, 'SELECT * FROM v2_assistant_composite_routes WHERE stream_id=? AND input_identity=?', (stream, input_identity))
+    if route is None or not str(route['actor_stream_id'] or '').startswith('operator:'):
+        return {'status': 'unrelated'}
+    if json.loads(route['route_json'] or '{}').get('desk_dispatch'):
+        return {'status': 'unrelated'}
+    report = report_for(conn, stream, route['reply_to_message_id'])
+    if report is None:
+        return {'status': 'unrelated'}
+    return {'status': 'withdrawn' if report['state'] == 'withdrawn' else 'bound', 'report_id': report['report_id'],
+            'ordinal': report['ordinal'], 'source_message_id': input_identity, 'body': route['body']}
+
+
+def note_message(conn, report_id, message_id, ordinal, now):
+    """Remember a discussion message so a later reply to it returns to the same proposal."""
+    conn.execute('INSERT OR IGNORE INTO v2_retro_message(message_id,report_id,ordinal,created_at) VALUES(?,?,?,?)',
+                 (message_key(message_id), report_id, ordinal, stamp(now)))
+    conn.commit()
+
+
+def proposal(conn, report_id, ordinal):
+    return one(conn, 'SELECT * FROM v2_retro_proposal WHERE report_id=? AND ordinal=?', (report_id, ordinal))
+
+
+def decide(conn, *, conversation_id, reply_to_message_id, source_message_id, decisions, now):
+    """Apply explicit, versioned verbs. Anything else leaves the record untouched and says why."""
+    report = report_for(conn, conversation_id, reply_to_message_id)
+    if report is None:
+        return {'status': 'unrelated', 'results': []}
+    if report['state'] == 'withdrawn':
+        return {'status': 'withdrawn', 'report_id': report['report_id'], 'results': []}
+    if not decisions:
+        return {'status': 'clarify', 'report_id': report['report_id'], 'results': []}
+    results = []
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        for d in decisions:
+            ordinal = d.get('ordinal', report['ordinal']) if isinstance(d, dict) else None
+            version, verb = (d.get('version'), d.get('verb')) if isinstance(d, dict) else (None, None)
+            row = proposal(conn, report['report_id'], ordinal) if isinstance(ordinal, int) else None
+            if row is None or not isinstance(version, int) or verb not in VERBS:
+                results.append({'ordinal': ordinal, 'result': 'clarify'})
+            elif row['state'] == 'withdrawn':
+                results.append({'ordinal': ordinal, 'result': 'withdrawn'})
+            elif version != row['current_version']:
+                results.append({'ordinal': ordinal, 'result': 'stale_version', 'current_version': row['current_version']})
+            elif one(conn, "SELECT 1 AS x FROM v2_retro_dispatch WHERE proposal_id=? AND version=? AND state!='not_sent'", (row['proposal_id'], version)):
+                results.append({'ordinal': ordinal, 'result': 'already_dispatched'})
+            else:
+                conn.execute('INSERT OR IGNORE INTO v2_retro_decision(proposal_id,version,verb,source_message_id,created_at) VALUES(?,?,?,?,?)',
+                             (row['proposal_id'], version, verb, source_message_id, stamp(now)))
+                conn.execute('UPDATE v2_retro_proposal SET state=? WHERE proposal_id=?', (STATE_OF[verb], row['proposal_id']))
+                results.append({'ordinal': ordinal, 'result': STATE_OF[verb], 'version': version})
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    ok = [r for r in results if r['result'] in STATE_OF.values()]
+    return {'status': 'applied' if ok else 'rejected', 'report_id': report['report_id'], 'results': results}
+
+
+def revise(conn, report_id, ordinal, fields, now):
+    """A new version. Any earlier approval is void; it needs a fresh one."""
+    row = proposal(conn, report_id, ordinal)
+    if row is None or row['state'] == 'withdrawn':
+        raise ValueError('retro_proposal_unavailable')
+    item = clean(fields)
+    version = row['current_version'] + 1
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        conn.execute('INSERT INTO v2_retro_version(proposal_id,version,problem,change,benefit,downside,test,evidence,digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                     (row['proposal_id'], version, item['problem'], item['change'], item['benefit'], item['downside'], item['test'],
+                      json.dumps(item['evidence']), digest_of(item['change']), stamp(now)))
+        conn.execute("UPDATE v2_retro_proposal SET current_version=?,state='pending' WHERE proposal_id=?", (version, row['proposal_id']))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return {'proposal_id': row['proposal_id'], 'version': version}
+
+
+def withdraw(conn, report_id, now, ordinal=None):
+    """Stop pending work for one proposal or the whole report. Work already dispatched is not recalled."""
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        where, args = ('report_id=?', (report_id,)) if ordinal is None else ('report_id=? AND ordinal=?', (report_id, ordinal))
+        conn.execute(f"UPDATE v2_retro_proposal SET state='withdrawn' WHERE {where} AND proposal_id NOT IN "
+                     "(SELECT proposal_id FROM v2_retro_dispatch WHERE state='done')", args)
+        if ordinal is None:
+            conn.execute("UPDATE v2_retro_report SET state='withdrawn',withdrawn_at=? WHERE report_id=?", (stamp(now), report_id))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def dispatch_approved(conn, report_id, dispatcher, now):
+    """Hand each explicitly approved current version to its owner path exactly once.
+
+    The claim commits before the callback, so a crash in between leaves a claim
+    that a rerun reports as uncertain instead of sending twice; settle() resolves it."""
+    out = {'dispatched': [], 'uncertain': [], 'skipped': []}
+    for row in many(conn, "SELECT p.*, r.state AS report_state FROM v2_retro_proposal p JOIN v2_retro_report r USING(report_id) "
+                          "WHERE p.report_id=? ORDER BY p.ordinal", (report_id,)):
+        if row['state'] != 'approved' or row['report_state'] != 'open':
+            out['skipped'].append(row['ordinal'])
+            continue
+        version = row['current_version']
+        if not one(conn, "SELECT 1 AS x FROM v2_retro_decision WHERE proposal_id=? AND version=? AND verb='approve'", (row['proposal_id'], version)):
+            out['skipped'].append(row['ordinal'])
+            continue
+        prior = one(conn, 'SELECT state FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
+        if prior and prior['state'] != 'not_sent':
+            out['uncertain' if prior['state'] == 'claimed' else 'skipped'].append(row['ordinal'])
+            continue
+        conn.execute("INSERT INTO v2_retro_dispatch(proposal_id,version,state,claimed_at) VALUES(?,?,'claimed',?) "
+                     "ON CONFLICT(proposal_id,version) DO UPDATE SET state='claimed',claimed_at=excluded.claimed_at,settled_at=NULL",
+                     (row['proposal_id'], version, stamp(now)))
+        conn.commit()
+        ref = dispatcher(dict(version_of(conn, row['proposal_id'], version), report_id=report_id, ordinal=row['ordinal']))
+        settle(conn, row['proposal_id'], version, 'done', ref, now)
+        out['dispatched'].append({'ordinal': row['ordinal'], 'version': version})
+    return out
+
+
+def settle(conn, proposal_id, version, outcome, ref, now):
+    """Resolve a claim: done (it was sent) or not_sent (it was not, so a later dispatch may retry)."""
+    if outcome not in ('done', 'not_sent'):
+        raise ValueError('retro_dispatch_outcome_invalid')
+    conn.execute('UPDATE v2_retro_dispatch SET state=?,ref=?,settled_at=? WHERE proposal_id=? AND version=?',
+                 (outcome, None if ref is None else str(ref), stamp(now), proposal_id, version))
+    conn.commit()
+
+
+def version_of(conn, proposal_id, version):
+    row = one(conn, 'SELECT * FROM v2_retro_version WHERE proposal_id=? AND version=?', (proposal_id, version))
+    if row is None:
+        raise ValueError('retro_version_not_found')
+    row['evidence'] = json.loads(row['evidence'])
+    return row
+
+
+def snapshot(conn, report_id):
+    """Everything a new desk or advisor needs, from the tables alone. Rejected and pending stay apart."""
+    report = one(conn, 'SELECT * FROM v2_retro_report WHERE report_id=?', (report_id,))
+    if report is None:
+        raise ValueError('retro_report_not_found')
+    groups = {'approved': [], 'pending': [], 'discussing': [], 'rejected': [], 'withdrawn': []}
+    for row in many(conn, 'SELECT * FROM v2_retro_proposal WHERE report_id=? ORDER BY ordinal', (report_id,)):
+        dispatch = one(conn, 'SELECT state,ref FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], row['current_version']))
+        groups[row['state']].append({'ordinal': row['ordinal'], 'proposal_id': row['proposal_id'], 'version': row['current_version'],
+                                     'change': version_of(conn, row['proposal_id'], row['current_version'])['change'],
+                                     'dispatch': dispatch and dispatch['state']})
+    return {'report_id': report_id, 'report_message_id': report['report_message_id'], 'state': report['state'],
+            'proposals': sum(len(v) for v in groups.values()), **groups}
+
+
+def record_feedback(conn, report_id, ordinal, kind, note, source_message_id, now):
+    """Operator feedback on a suggestion's usefulness. It informs the next review and changes no state."""
+    row = proposal(conn, report_id, ordinal)
+    if row is None:
+        raise ValueError('retro_proposal_unavailable')
+    conn.execute('INSERT OR IGNORE INTO v2_retro_feedback(proposal_id,version,kind,note,source_message_id,created_at) VALUES(?,?,?,?,?,?)',
+                 (row['proposal_id'], row['current_version'], kind, note, source_message_id, stamp(now)))
+    conn.commit()
+
+
+def selection_feedback(conn):
+    return many(conn, """SELECT f.kind, f.note, f.proposal_id, f.version, v.problem, v.change FROM v2_retro_feedback f
+        JOIN v2_retro_version v ON v.proposal_id=f.proposal_id AND v.version=f.version ORDER BY f.feedback_id""")
+
+
+def context_packet(conn, report_id, *, source_message_id, feedback, ordinals=None):
+    """What the retro advisor receives for one reply: the report message, the exact feedback, evidence,
+    the current versions of the proposals discussed and their prior decisions. Nothing else."""
+    report = one(conn, 'SELECT * FROM v2_retro_report WHERE report_id=?', (report_id,))
+    rows = many(conn, 'SELECT * FROM v2_retro_proposal WHERE report_id=? ORDER BY ordinal', (report_id,))
+    chosen = [r for r in rows if ordinals is None or r['ordinal'] in ordinals]
+    out = {'report_message_id': report['report_message_id'], 'reply_message_id': source_message_id, 'feedback': feedback,
+           'proposals': [], 'prior_decisions': [], 'other_proposals': []}
+    for r in rows:
+        if r not in chosen:
+            out['other_proposals'].append({'ordinal': r['ordinal'], 'state': r['state'], 'version': r['current_version']})
+            continue
+        cur = version_of(conn, r['proposal_id'], r['current_version'])
+        out['proposals'].append({'ordinal': r['ordinal'], 'state': r['state'], 'version': r['current_version'],
+                                 **{k: cur[k] for k in (*FIELDS, 'evidence')}})
+        for d in many(conn, 'SELECT version,verb,source_message_id,created_at FROM v2_retro_decision WHERE proposal_id=? ORDER BY decision_id', (r['proposal_id'],)):
+            out['prior_decisions'].append(dict(d, ordinal=r['ordinal']))
+    out['selection_feedback'] = [f for f in selection_feedback(conn)
+                                 if f['proposal_id'] in {r['proposal_id'] for r in chosen}]
+    return out
