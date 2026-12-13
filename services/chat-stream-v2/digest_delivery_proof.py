@@ -260,6 +260,8 @@ def _original_closed(conn, row, delivery, now):
 
 
 def _settle_managed(conn, claim, owner, receipt, max_attempts, retry_at, positive_only):
+    from outbound_notices import PROOF_SETTLE_S
+    from store_routing import enqueue_delivery_outcome_conn
     from tell_proof import retained_proof
     from thread_delivery_events import managed_failure_source
 
@@ -299,7 +301,8 @@ def _settle_managed(conn, claim, owner, receipt, max_attempts, retry_at, positiv
         count_reached = row["attempts"] >= max_attempts
         bounded = count_reached and floor is not None and now >= floor
         closed = prepared and _original_closed(conn, row, payload["delivery"], now)
-        if not (closed or bounded):
+        expired = notice_at is not None and now >= notice_at + PROOF_SETTLE_S
+        if not (closed or bounded or expired):
             if count_reached and floor is not None:
                 retry_at = min(retry_at, floor)
             conn.execute(
@@ -313,7 +316,8 @@ def _settle_managed(conn, claim, owner, receipt, max_attempts, retry_at, positiv
         evidence = {
             "tell_id": row["tell_id"], "recipient_stream_id": row["recipient_stream_id"],
             "recipient_generation": meta.get("root_generation"), "admitted_at": row["created_at"],
-            "settlement_basis": "original_binding_closed" if closed else "retry_bound_exhausted",
+            "settlement_basis": ("original_binding_closed" if closed else "retry_bound_exhausted"
+                                 if bounded else "settle_deadline_passed"),
             "proof_gap": "eligible_original_proof_unavailable" if prepared else state,
             **managed_failure_source(conn, row, meta),
         }
@@ -333,13 +337,18 @@ def _settle_managed(conn, claim, owner, receipt, max_attempts, retry_at, positiv
         if prepared:
             evidence.update(watermark=delivery["proof_watermark"], submission_attempts=0)
         meta.update(delivery_undeliverable=True, attempted_delivery_failure=evidence)
+        reason = "submission_proof_unavailable" if closed or bounded else "unproved_after_deadline"
+        next_action = "inspect the original recipient evidence; retain the original notice and tell"
         conn.execute(
-            "UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason='submission_proof_unavailable',"
-            "last_error='submission_proof_unavailable',next_action=?,metadata=?,"
+            "UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=?,"
+            "last_error=?,next_action=?,metadata=?,"
             "lease_owner=NULL,lease_until=NULL WHERE notice_id=?",
-            (iso_now(), "inspect the original recipient evidence; retain the original notice and tell",
-             json.dumps(meta, sort_keys=True), row["notice_id"]),
+            (iso_now(), reason, reason, next_action, json.dumps(meta, sort_keys=True), row["notice_id"]),
         )
+        if reason == "unproved_after_deadline":
+            from store import settle_linked_tell_conn
+            settle_linked_tell_conn(conn, row["tell_id"])
+        enqueue_delivery_outcome_conn(conn, {**row, "next_action": next_action}, reason)
         return {"state": "terminal"}
 
 

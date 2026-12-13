@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
+import time
 
 from submission_events import COMMITTED_PENDING_PROOF_STATUSES
 import store_lifecycle_authority
@@ -588,7 +589,8 @@ def _notice_outcome(row, meta):
     if (meta.get("delivery_undeliverable") is True
             or meta.get("terminal_transport_code") in {"unknown_session", "unsupported_host", "seat_closed_by_account_control"}
             or (meta.get("event_kind"), meta.get("event_detail")) == ("failure", "delivery")
-            or reason.startswith("retry_budget_exhausted:") or reason == "delivery_absent_after_bound"):
+            or reason.startswith(("retry_budget_exhausted:", "tell_row_missing", "unproved_after_deadline"))
+            or reason == "delivery_absent_after_bound"):
         return "undeliverable"
     if meta.get("delivery_disposition") == "dropped":
         return "discarded"
@@ -1022,7 +1024,8 @@ class DeliveryFiling:
                 elif "waiting_id" in row.keys():
                     _forget_wait(conn, TELL_WAIT, row["waiting_id"])
             for row in (*notices, *waiting_notices):
-                if _outbox_rollout_eligible(row):
+                # An outcome notice reports on a filed delivery; it is not filed itself.
+                if row["kind"] != "delivery_outcome" and _outbox_rollout_eligible(row):
                     if decision := notice_decision(conn, row, start, joins):
                         _write_decision(conn, decision)
                     if not _settled_notice(conn, row):
@@ -1384,6 +1387,41 @@ def _native_gaps(conn, start):
                                   "staged_paste": startup["staged"], "direct_paste": startup["direct"]},
         "heartbeat_timer_paste": {"confirmed": beats.get("confirmed", 0), "uncertain": beats.get("uncertain", 0)},
     }
+
+
+OUTBOX_AUDIT_LIMIT = 200
+
+
+def outbox_audit(conn, since=None, *, now=None):
+    """Terminal outbox rows since a time and pending rows past their settle deadline."""
+    from outbound_notices import PROOF_SETTLE_S, _iso_from_epoch
+
+    cutoff = _iso_from_epoch((time.time() if now is None else now) - PROOF_SETTLE_S)
+    columns = "notice_id,kind,recipient_stream_id,attempts,created_at,terminal_at,terminal_reason,last_error"
+    terminal = conn.execute(
+        f"SELECT {columns} FROM {OUTBOX} WHERE terminal_at IS NOT NULL AND terminal_at>=? "
+        "ORDER BY terminal_at DESC LIMIT ?", (since or "", OUTBOX_AUDIT_LIMIT)).fetchall()
+    overdue = conn.execute(
+        f"SELECT {columns} FROM {OUTBOX} WHERE delivered_at IS NULL AND terminal_at IS NULL "
+        "AND created_at<? ORDER BY created_at LIMIT ?", (cutoff, OUTBOX_AUDIT_LIMIT)).fetchall()
+
+    def item(row, state):
+        return {"notice_id": row["notice_id"], "kind": row["kind"], "recipient": row["recipient_stream_id"],
+                "attempts": row["attempts"], "state": state, "created_at": row["created_at"],
+                "terminal_at": row["terminal_at"],
+                "reason": row["terminal_reason"] if state == "terminal" else row["last_error"]}
+    return {"since": since, "deadline_cutoff": cutoff, "limit": OUTBOX_AUDIT_LIMIT,
+            "terminal": [item(row, "terminal") for row in terminal],
+            "overdue": [item(row, "overdue") for row in overdue]}
+
+
+def outbox_audit_lines(listing):
+    lines = [f"outbox terminal {len(listing['terminal'])}, overdue pending {len(listing['overdue'])}"
+             + (f" since {listing['since']}" if listing.get("since") else "")]
+    for row in (*listing["terminal"], *listing["overdue"]):
+        lines.append(f"{row['state']} {row['notice_id']} {row['kind']} to {row['recipient']} "
+                     f"attempts {row['attempts']}: {row['reason'] or '-'}")
+    return lines
 
 
 def audit(conn, since=None, *, outbound_subjects=_no_source, inline_subject=_no_source):
