@@ -41,6 +41,8 @@ NOTICE_KIND_TREE_IDLE = "tree_idle"
 NOTICE_KIND_LANE_DIGEST = "lane_digest"
 # A reminder that the front desk owes an external-work check; see external_work.py.
 NOTICE_KIND_EXTERNAL_WORK_DUE = "external_work_due"
+# A prepared guidance review batch for the current desk; the packet stays in guidance_cursor.
+NOTICE_KIND_GUIDANCE_BATCH = "guidance_batch"
 # A primary composite terminal or decision gate is still delivered through this
 # established durable outbox.  It is a narrow authority wake, not a second
 # inbox or routing queue.
@@ -54,6 +56,8 @@ TRACKING_INPUT_TOKEN = object()
 
 # Only kinds explicitly intended to interrupt an active turn belong here.
 HEARTBEAT_SILENCE = "heartbeat_silence"
+# Fleet check notices go to the current desk, fenced on its generation like the silence notice.
+FLEET_CHECK_KINDS = frozenset({"fleet_gap", "fleet_check_fault"})
 _URGENT_KINDS = frozenset({"wake_urgent", "screen_lease_revoked", HEARTBEAT_SILENCE})
 
 _TERMINAL_CODES = frozenset({
@@ -116,7 +120,7 @@ def recipient_generation_key(kind: str) -> str | None:
     Mirrors the `_notification_answer_generation` and authority-generation
     mapping in `OutboundNoticeQueue._deliver_claimed`; None when unfenced.
     """
-    if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE:
+    if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS:
         return "recipient_generation"
     if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
                 "thread_delivery", "error_alert"}:
@@ -155,7 +159,8 @@ GUARD_FENCES = {NOTICE_KIND_TREE_IDLE: "root_generation", NOTICE_KIND_LANE_DIGES
                 "account_pool_cap_warning": "recipient_generation",
                 "account_pool_meter_problem": "recipient_generation",
                 "account_pool_meter_recovered": "recipient_generation",
-                NOTICE_KIND_EXTERNAL_WORK_DUE: "recipient_generation"}
+                NOTICE_KIND_EXTERNAL_WORK_DUE: "recipient_generation",
+                NOTICE_KIND_GUIDANCE_BATCH: "recipient_generation"}
 
 
 class NoticeIdentity(NamedTuple):
@@ -537,8 +542,11 @@ class OutboundNoticeQueue:
             if kind == "dispatch_no_reply":
                 from front_desk_digest import WAKE_TOKEN
                 message["_front_desk_wake_token"] = WAKE_TOKEN
-            if kind == HEARTBEAT_SILENCE:
+            if kind == HEARTBEAT_SILENCE or kind in FLEET_CHECK_KINDS or kind == NOTICE_KIND_GUIDANCE_BATCH:
                 message["_notification_answer_generation"] = metadata["recipient_generation"]
+            if kind in FLEET_CHECK_KINDS or kind == NOTICE_KIND_GUIDANCE_BATCH:
+                from front_desk_digest import WAKE_TOKEN
+                message["_front_desk_wake_token"] = WAKE_TOKEN
             if kind == "spawn_delivery_failed" and metadata.get("parent_generation"):
                 message["_notification_answer_generation"] = metadata["parent_generation"]
             if kind == "error_alert":
