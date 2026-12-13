@@ -53,7 +53,7 @@ def register(subparsers, handler):
     timeline.add_argument("--limit", type=int)
     timeline.add_argument("--before", help="Strictly earlier than this time; skips entries tied with it")
     timeline.add_argument("--after-key", type=_after_key,
-                          help="Continue after this next_key from a --json page, with no gap at tied times")
+                          help="Continue after the printed next_key, with no gap at tied times")
     verb(actions, "audit", "Count gaps and list open tagged instructions").add_argument("--since")
     verb(actions, "rebuild", "Reconstruct the timeline from its source records")
     brief = verb(actions, "brief", "Read a goal or lane briefing").add_mutually_exclusive_group(required=True)

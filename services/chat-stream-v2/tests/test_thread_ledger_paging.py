@@ -1,5 +1,7 @@
 """Timeline continuation by the four-field key loses nothing at tied timestamps."""
 
+import json
+
 import pytest
 
 import thread_tags as tags
@@ -71,6 +73,7 @@ def test_after_key_stable_across_rebuild(tmp_path, monkeypatch):
         await ledger.request("rebuild", {}, OPERATOR)
         rest = await ledger.request("timeline", {"stream": SENDER, "kind": "request", "limit": 5,
                                                  "after_key": first["next_key"]}, OPERATOR)
+        assert first["text"].endswith("next: --after-key '" + json.dumps(first["next_key"]) + "'")
         assert [row["subject_id"] for row in first["entries"] + rest["entries"]] == [
             "page-a", "page-b", "page-c", "page-old"]
         assert await _pages(ledger) == ["page-a", "page-b", "page-c", "page-old"]
@@ -87,3 +90,15 @@ def test_timestamp_before_keeps_strictly_earlier(tmp_path, monkeypatch):
                 await ledger.request("timeline", {"stream": SENDER, "after_key": bad}, OPERATOR)
 
     _check(tmp_path, monkeypatch, ["page-a", "page-b", "page-c"], check)
+
+
+def test_main_announces_after_the_sink_and_watches_every_task_before_waiting():
+    from pathlib import Path
+    source = (Path(__file__).parent.parent / "main.py").read_text()
+    sink = source.index("await server.configure_error_alerts(outbound, alerts)")
+    announce = source.index("announce_initialize(alerts, boot_id=lifecycle.instance_id)")
+    first_task = source.index("tasks: list[asyncio.Task] = [")
+    watch = source.index("task_watch.watch(tasks)")
+    stop = source.index("    await stop\n")
+    assert sink < announce < first_task < source.rindex("tasks.append(", 0, watch) < watch < stop
+    assert source.index("task_watch.stop()") > stop

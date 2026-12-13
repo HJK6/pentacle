@@ -69,8 +69,9 @@ agent-orch thread-ledger audit --since <timestamp>
 
 Entries come newest first, ordered by time and then by subject ID, kind and
 stream. Each timeline response carries `next_key`, the last entry's four
-ordering values, or null for an empty page. Pass it back unchanged as
-`--after-key` (the JSON list from `--json`) to read the next page with no gap or
+ordering values, or null for an empty page; the text output ends with the
+matching `next: --after-key '<next_key>'` line. Pass it back unchanged as
+`--after-key` to read the next page with no gap or
 repeat, even when several entries share one timestamp and after a `rebuild`.
 `--before` stays strictly earlier by timestamp alone, so it skips entries tied
 with the last one seen.

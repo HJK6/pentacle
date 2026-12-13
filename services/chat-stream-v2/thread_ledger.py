@@ -731,6 +731,8 @@ class ThreadLedger:
                 result["entries"] = rows
                 result["next_key"] = timeline_key(rows[-1]) if rows else None
                 lines = [entry_line(row) for row in rows]
+                if rows:
+                    lines.append("next: --after-key '" + json.dumps(result["next_key"]) + "'")
             elif action == "audit":
                 since = args.get("since")
                 categories, waiting = audit_rows(conn, since)
