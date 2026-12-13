@@ -1979,3 +1979,29 @@ def test_threaded_dedup_yields_single_open_row(tmp_path):
         assert len(open_rows) == 1
     finally:
         s.close()
+
+
+def test_a_typed_card_and_option_extras_are_stored_and_read_back_unchanged(tmp_path):
+    from pathlib import Path
+    fixture = Path(__file__).resolve().parents[2] / "agent-orch/tests/fixtures/typed_cards_v1.json"
+    path = str(tmp_path / "notifications.db")
+    store = NotificationStore(path)
+    cases = json.loads(fixture.read_text())["cards"]
+    for case in cases:
+        qid = f"q-{case['id']}"
+        envelope = {
+            "schema_version": 1, "question_id": qid, "title": case["title"], "body": case["body"],
+            "dedup_key": f"dk-{qid}", "producer_stream_id": "hosta:v2-x", "producer_session_generation": "g",
+            "response_mode": case["response_mode"], "options": case["options"], "allow_custom": True,
+            "card": case["card"],
+        }
+        actions = [{"kind": "yes_no", "action_id": f"a{i}", "choice": i == 0,
+                    "value": {"schema_version": 1, "question_id": qid, "answer": o["value"]}}
+                   for i, o in enumerate(case["options"])]
+        created = store.create_agent_question(envelope=envelope, actions=actions)
+        assert created["envelope"]["card"] == case["card"]
+    reopened = NotificationStore(path)
+    for case in cases:
+        stored = reopened.get_agent_question(f"q-{case['id']}")["envelope"]
+        assert stored["card"] == case["card"]
+        assert stored["options"] == case["options"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import json
 import os
@@ -16,9 +17,13 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+SERVICES_ROOT = Path(__file__).resolve().parents[2]
+if str(SERVICES_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVICES_ROOT))
+
 from .send_boundary import ServiceCredentialUnavailable, SeatCredentialUnavailable, resolve_outbound_identity, seat_credential_source_present, defer_stream_token
 from .config import load_config
-from . import screen_cli, external_work_cli, prompt_protocol, triage, work_lane_cli, work_project_cli
+from . import screen_cli, external_work_cli, prompt_protocol, question_card_cli, triage, work_lane_cli, work_project_cli
 from . import role_baseline, schema
 from .stream_id import discover_leader_stream_id_short, env_stream_id
 from .wsclient import (
@@ -86,9 +91,6 @@ from .wsclient import (
     upload_prompt_blob_once,
 )
 
-SERVICES_ROOT = Path(__file__).resolve().parents[2]
-if str(SERVICES_ROOT) not in sys.path:
-    sys.path.insert(0, str(SERVICES_ROOT))
 import _shared
 from _shared.report_payload_v1 import EXAMPLE_SUMMARY, SchemaError, validate as validate_report_payload
 from _shared.asset_schema import (
@@ -2812,7 +2814,21 @@ def _repo_facts(path: str) -> dict[str, str | None]:
     }
 
 
-def _prompt_envelope_from_args(args: argparse.Namespace) -> dict[str, object]:
+def _card_blob_uploader(args: argparse.Namespace):
+    """Upload one picture for a typed card and return its blob sha."""
+    config = load_config()
+    timeout = float(getattr(args, "timeout", 30.0) or 30.0)
+
+    def upload(data: bytes) -> str:
+        reply = asyncio.run(upload_blob_once(config, data, timeout=timeout))
+        if reply.get("type") != "upload_blob.ok":
+            raise RuntimeError(f"blob upload failed: {reply.get('error_code') or reply.get('type')}")
+        return str(reply["blob_sha"])
+
+    return upload
+
+
+def _prompt_envelope_from_args(args: argparse.Namespace, *, with_card: bool = True) -> dict[str, object]:
     producer_stream_id = (
         getattr(args, "from_stream_id", None)
         or os.environ.get("PENTACLE_STREAM_ID")
@@ -2824,12 +2840,22 @@ def _prompt_envelope_from_args(args: argparse.Namespace) -> dict[str, object]:
             raw_options.append(prompt_protocol.parse_option_json(raw))
         else:
             raw_options.append(prompt_protocol.parse_option(raw))
+    response_mode = str(getattr(args, "response_mode", "single_choice") or "single_choice")
+    card = None
+    if with_card:
+        if question_card_cli.wants_card(args):
+            card, raw_options = question_card_cli.build_card(
+                args, raw_options, response_mode=response_mode, upload=_card_blob_uploader(args))
+    else:
+        # The inline fallback keeps today's fields: no card, no card-only option keys.
+        raw_options = [dataclasses.replace(option, extras=None) for option in raw_options]
     envelope = prompt_protocol.build_envelope(
         title=str(getattr(args, "title", "") or ""),
         body=str(getattr(args, "body", "") or ""),
         context=getattr(args, "context", None),
-        response_mode=str(getattr(args, "response_mode", "single_choice") or "single_choice"),
+        response_mode=response_mode,
         raw_options=raw_options,
+        card=card,
         question_id=getattr(args, "question_id", None),
         producer_stream_id=producer_stream_id,
         producer_provider=getattr(args, "provider", None),
@@ -2935,7 +2961,7 @@ def prompt_ask(args: argparse.Namespace) -> int:
                 "ruling_request_id": durable.get("ruling_request_id") or ruling_request_id, "wait_error": str(exc),
                 "reconcile": f"agent-orch prompt status {envelope['question_id']}"}, separators=(",", ":")))
             return 75
-        envelope = envelope or _prompt_envelope_from_args(args)
+        envelope = prompt_protocol.without_card(envelope) if envelope else _prompt_envelope_from_args(args, with_card=False)
         response, _exit_code, message = _direct_rpc_transport_error("prompt", None, exc)
         fallback = prompt_protocol.fallback_response(envelope, error_code=str(response.get("error_code") or response.get("error") or "daemon_unreachable"), message=message)
         print(json.dumps(fallback, separators=(",", ":")))
@@ -6751,8 +6777,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--option-json",
         action=_PromptOptionAction,
         dest="prompt_options",
-        help='Choice option JSON: {"label":"Label","value":"value","description":"Optional detail"}.',
+        help='Choice option JSON: {"label":"Label","value":"value","description":"Optional detail"}. '
+             'With a card it may also carry group+chip, entry or image (at most one of them); an option '
+             'image is {"image": {"path": ..., "alt": ...}} or {"image": {"blob": {...}, "alt": ...}}.',
     )
+    question_card_cli.add_arguments(prompt_ask_parser)
     prompt_ask_parser.set_defaults(func=prompt_ask)
 
     prompt_status_parser = prompt_sub.add_parser("status")

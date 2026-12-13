@@ -1373,8 +1373,10 @@ class NotificationStore(ErrorNotificationMixin):
                     question["dedup_key"] = None
             return question
 
-    def snooze_agent_question(self, question_id: str, until: str | None) -> tuple[dict, bool]:
-        """Set a return time and permanently clear the linked notification's TTL."""
+    def snooze_agent_question(self, question_id: str, until: str | None) -> tuple[dict, bool, str | None]:
+        """Set a return time and permanently clear the linked notification's TTL.
+
+        Returns the question, whether anything changed and the return time it replaced."""
         with self._lock:
             self._require_open()
             with self._conn:
@@ -1384,8 +1386,9 @@ class NotificationStore(ErrorNotificationMixin):
                     raise NotificationNotFound(question_id)
                 if question["state"] != QUESTION_STATE_OPEN:
                     raise NotificationTerminalState(question["state"])
-                if until is None and question["snoozed_until"] is None:
-                    return question, False
+                previous = question["snoozed_until"]
+                if until is None and previous is None:
+                    return question, False, previous
                 if until is not None:
                     try:
                         if not _SNOOZE_UTC_TIMESTAMP.fullmatch(until):
@@ -1405,7 +1408,7 @@ class NotificationStore(ErrorNotificationMixin):
                     (until, question_id),
                 )
                 question["snoozed_until"] = until
-                return question, True
+                return question, True, previous
 
     def return_due_snoozed_questions(self) -> list[str]:
         """Clear each due open question once and return its notification ID."""

@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager, nullcontext
 
 from error_adapters import FAMILY_CODES, adapt
 import asyncio
+import copy
 import functools
 import json
 import logging
@@ -49,6 +50,7 @@ SERVICES_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVICES_ROOT))
 
+from _shared.question_card import CardFormatError, DESIGN_ID, collect_blobs, option_extras, validate_question_card
 from _shared.notifications_store import (
     InvalidNotification,
     NotificationNotFound,
@@ -57,11 +59,12 @@ from _shared.notifications_store import (
     NotificationStore,
     NotificationStoreError,
     NotificationTerminalState,
+    QUESTION_STATE_OPEN,
     TERMINAL_STATES,
 )
 from v2_runtime import env_number
 from message_envelopes import build_message_envelope
-from outbound_notices import NOTICE_KIND_NOTIFICATION_ANSWER, NoticeDecision
+from outbound_notices import NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED, NoticeDecision
 import voice_answers as voice_answers_v1
 
 log = logging.getLogger("chat_streamd_v2.notify")
@@ -123,6 +126,11 @@ def _is_assistant_composite_question(question: dict[str, Any] | None) -> bool:
         return False
     envelope = question.get("envelope")
     return isinstance(envelope, dict) and envelope.get("_assistant_composite_question_proxy") is True
+
+
+def _question_format_error(exc: CardFormatError) -> "QuestionFormatError":
+    return QuestionFormatError(field=exc.field, rule=exc.rule, message=exc.message,
+                               limit=exc.limit, actual=exc.actual)
 
 
 class QuestionFormatError(ValueError):
@@ -313,6 +321,43 @@ async def offline_close_notification(notify: Any, store: Any, deferred: dict[str
         log.exception("offline close notification failed stream=%s", sid)
 
 
+_POINTER_MAX_BYTES = 4096
+
+
+def _design_revision_current(design: dict) -> bool | None:
+    """True when the Design library's selected revision for the project is `revision_id`,
+    False when another is selected, None when the library cannot be read. The root is
+    resolved as `scripts/design-library.cjs` does."""
+    root = os.environ.get("PENTACLE_DESIGN_LIBRARY_ROOT") or str(
+        Path.home() / "agent-workspace" / "design-library")
+    project = design.get("project_id")
+    # The id rule keeps a stored card from steering the read outside the library root.
+    if not isinstance(project, str) or not DESIGN_ID.fullmatch(project):
+        return None
+    try:
+        with open(Path(root) / "projects" / project / "current.json", "rb") as fh:
+            raw = fh.read(_POINTER_MAX_BYTES + 1)
+        if len(raw) > _POINTER_MAX_BYTES:
+            return None
+        pointer = json.loads(raw)
+        if (pointer.get("schema") != "design-current.v1" or pointer.get("project_id") != design["project_id"]
+                or not isinstance(pointer.get("revision_id"), str)):
+            return None
+        return pointer["revision_id"] == design["revision_id"]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def _servable_card(card: dict, envelope: dict) -> bool:
+    """A card stored before the contract was checked (the key was once kept unread) is not served."""
+    try:
+        validate_question_card(card, response_mode=envelope.get("response_mode"),
+                               options=envelope.get("options") or [])
+    except CardFormatError:
+        return False
+    return True
+
+
 class Notify:
     """Questions + notifications, lifted. Injected with v2's `broadcast` (server
     fan-out) and `comms` (the one injection path for answer-back)."""
@@ -331,8 +376,11 @@ class Notify:
         lane_rulings: Any = None,
         assistant_stream_id: str = "",
         alerts: Any = None,
+        blob_check: Callable[[dict], Awaitable[str | None]] | None = None,
     ) -> None:
         self._db = _StoreThread(db_path)
+        #: Whether a blob is in the blob store; a typed card may name only blobs that are.
+        self._blob_check = blob_check
         self._goal_question_input = asyncio.Lock()
         self.alerts = alerts
         self._comms = comms
@@ -349,6 +397,8 @@ class Notify:
             outbound.register_kind(NOTICE_KIND_NOTIFICATION_ANSWER, guard=self._answer_delivery_guard,
                                    lock_factory=self._answer_delivery_lock,
                                    on_delivered=self._answer_delivered, on_terminal=self._answer_terminal)
+            outbound.register_kind(NOTICE_KIND_NOTIFICATION_SNOOZED, guard=self._snooze_delivery_guard,
+                                   lock_factory=self._answer_delivery_lock)
         configured_recovery_age = (
             DEFAULT_NOTIFICATION_RECOVERY_STALE_AFTER_S
             if recovery_stale_after_s is None
@@ -510,6 +560,12 @@ class Notify:
         }
         if envelope.get("allow_custom") is True:
             payload["allow_custom"] = True
+        if isinstance(envelope.get("card"), dict) and _servable_card(envelope["card"], envelope):
+            payload["card"] = copy.deepcopy(envelope["card"])
+            design = payload["card"].get("design")
+            if isinstance(design, dict):
+                # Computed at delivery, never stored: is this still the library's selected revision?
+                design["current"] = _design_revision_current(design)
         return payload
 
     async def _serialize(self, record: dict | None) -> dict | None:
@@ -919,6 +975,7 @@ class Notify:
         if not isinstance(envelope, dict):
             return self._prompt_error(request_id, "prompt_invalid", message="envelope must be an object")
         envelope, actions = self._validate_prompt_envelope_and_actions(envelope, msg.get("actions"))
+        await self._require_card_blobs(envelope)
         producer = str(envelope.get("producer_stream_id") or "").strip()
         question_id = str(envelope.get("question_id") or "")
         if not producer:
@@ -1011,6 +1068,23 @@ class Notify:
                 return {**held, "request_id": request_id}
         return await self._prompt_publish(frozen, request_id=request_id, spec_omitted=spec_omitted)
 
+    async def _require_card_blobs(self, envelope: dict) -> None:
+        """A typed card names only pictures that are already in the blob store."""
+        card = envelope.get("card")
+        if card is None or self._blob_check is None:
+            return
+        claims = {(b["sha"], b["mime"], b["bytes"]): b for b in collect_blobs(card, envelope["options"])}
+        for blob in claims.values():
+            problem = await self._blob_check(blob)
+            if problem == "missing":
+                raise QuestionFormatError(
+                    field="card", rule="card_blob_missing",
+                    message=f"names a blob that is not in the blob store ({blob['sha'][:12]}); upload it first")
+            if problem:
+                raise QuestionFormatError(
+                    field="card", rule="card_blob_mismatch",
+                    message=f"gives a size or picture type that differs from the stored blob ({blob['sha'][:12]})")
+
     async def _prompt_publish(self, frozen: dict, request_id: str, *, spec_omitted: bool = False) -> dict:
         envelope, actions = frozen["envelope"], frozen["actions"]
         question_id = str(envelope.get("question_id") or "")
@@ -1068,7 +1142,7 @@ class Notify:
 
     @staticmethod
     def _prompt_notice_material(envelope: dict, actions: object) -> dict[str, Any]:
-        return {
+        material = {
             "envelope": {
                 key: envelope.get(key)
                 for key in (
@@ -1080,6 +1154,11 @@ class Notify:
             },
             "actions": list(actions) if isinstance(actions, list) else [],
         }
+        # Only a typed question adds the key: a question held or stored before cards
+        # keeps its digest.
+        if envelope.get("card") is not None:
+            material["envelope"]["card"] = envelope["card"]
+        return material
 
     async def _prompt_answer(self, msg: dict, request_id: str) -> dict:
         qid = str(msg.get("question_id") or "")
@@ -1395,10 +1474,46 @@ class Notify:
         if "until" not in msg or (until is not None and not isinstance(until, str)):
             return self._prompt_error(request_id, "prompt_invalid", question_id=qid,
                                       message="until must be a future UTC timestamp or null")
-        question, changed = await self._db.call("snooze_agent_question", qid, until)
+        question, changed, previous = await self._db.call("snooze_agent_question", qid, until)
+        # Only a new future time tells the asker: a retry with the same time and a clear do not.
+        # Queued before the broadcast so a failed fan-out cannot lose the notice.
+        if until is not None and question.get("snoozed_until") != previous:
+            await self._queue_snooze_notice(question, _actor_provenance(msg)["by"])
         if changed:
             await self._broadcast_notification_by_id(question["notification_id"])
         return {"type": "prompt.snooze.ok", "request_id": request_id, "ok": True, "question": question}
+
+    async def _queue_snooze_notice(self, question: dict, by: str) -> None:
+        """Tell the asking seat, through the answer outbox, that its question was put off."""
+        producer = _nullable_text(question.get("producer_stream_id"))
+        generation = _nullable_text(question.get("producer_session_generation"))
+        if self._outbound is None or not producer or not generation:
+            return
+        until = str(question["snoozed_until"])
+        notice_id = f"notification-snoozed-{uuid.uuid4().hex}"
+        nid = str(question["notification_id"])
+        body = f"[notification.snoozed]\nnotification_id={nid}\nuntil={until}\nby={by}"
+        await self._outbound.enqueue(
+            kind=NOTICE_KIND_NOTIFICATION_SNOOZED, dedupe_key=notice_id, recipient_stream_id=producer,
+            body=body, tell_id=notice_id,
+            metadata={"notification_id": nid, "question_id": question.get("question_id"),
+                      "producer_stream_id": producer, "producer_session_generation": generation,
+                      "until": until, "by": by})
+
+    async def _snooze_delivery_guard(self, row: dict) -> NoticeDecision | None:
+        metadata = self._notice_metadata(row)
+        host, name = self._sessions.split(metadata["producer_stream_id"])
+        current = await self._comms.store.fetch_session(host, name)
+        if (current is None or current.get("status") != "open"
+                or current.get("session_generation") != metadata["producer_session_generation"]):
+            return NoticeDecision.terminal(
+                "question_producer_gone", "the asking generation is gone; nothing to tell")
+        question = await self._db.call("get_agent_question_for_notification", metadata["notification_id"])
+        if (not isinstance(question, dict) or question.get("state") != QUESTION_STATE_OPEN
+                or question.get("snoozed_until") != metadata["until"]):
+            return NoticeDecision.terminal(
+                "question_changed", "the question was answered, cleared or snoozed again; nothing to tell")
+        return None
 
     async def open_goal_questions(self) -> frozenset[str]:
         """Read all pending disposition keys, including snoozed questions."""
@@ -2191,8 +2306,11 @@ class Notify:
         options = envelope.get("options")
         if not isinstance(options, list):
             raise ValueError("options must be a list")
-        normalized_options: list[dict[str, str]] = []
+        normalized_options: list[dict[str, Any]] = []
         seen_values: set[str] = set()
+        card = envelope.get("card") if "card" in envelope else None
+        if "card" in envelope and card is None:
+            raise QuestionFormatError(field="card", rule="card_type", message="must be an object")
         for option in options:
             if not isinstance(option, dict):
                 raise ValueError("options must contain objects")
@@ -2228,6 +2346,11 @@ class Notify:
                                               limit=QUESTION_OPTION_DESC_MAX, actual=len(clean))
                 if clean:
                     normalized_option["description"] = clean
+            if card is not None:
+                try:
+                    normalized_option.update(copy.deepcopy(option_extras(option, f"options[{len(normalized_options)}]")))
+                except CardFormatError as exc:
+                    raise _question_format_error(exc) from exc
             normalized_options.append(normalized_option)
         allow_custom = envelope.get("allow_custom")
         if allow_custom is not None and not isinstance(allow_custom, bool):
@@ -2270,6 +2393,11 @@ class Notify:
             if expected_kind == "yes_no" and not isinstance(action.get("choice"), bool):
                 raise ValueError("yes_no prompt actions require choice bool")
             normalized_actions.append(action)
+        if card is not None:
+            try:
+                validate_question_card(card, response_mode=response_mode, options=normalized_options)
+            except CardFormatError as exc:
+                raise _question_format_error(exc) from exc
         normalized_envelope = dict(envelope)
         normalized_envelope.update({
             "schema_version": 1, "question_id": question_id, "title": title, "body": body,
