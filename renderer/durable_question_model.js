@@ -36,6 +36,8 @@ function durableQuestionOptionBModel(notification) {
         ? opt.value
         : (opt?.label || String(index + 1)),
       description: typeof opt?.description === 'string' ? opt.description : undefined,
+      // The typed card's extras travel with the option; only its reader decides what they mean.
+      ...Object.fromEntries(['group', 'chip', 'entry', 'image'].filter(key => opt?.[key] !== undefined).map(key => [key, opt[key]])),
     })),
   };
 }
