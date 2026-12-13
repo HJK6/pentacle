@@ -61,15 +61,22 @@ def attendance_desk_conn(conn):
     return (desk["stream_id"], desk["session_generation"]) if desk else None
 
 
-def attendance_rows_conn(conn):
+def attendance_rows_conn(conn, specs=None):
+    """Open seats that lead, or claim an item. With `specs`, only seats that may claim one of those items."""
+    if specs is None:
+        where, params = ("(s.role IN ('lead','nexus') OR s.assigned_spec_id IS NOT NULL "
+                         "OR s.spec_id IS NOT NULL OR s.spec_ids IS NOT NULL)"), ()
+    else:
+        # A keyed superset; the caller still reads each row's real claims through attendance_ids.
+        specs = list(dict.fromkeys(specs))[:200]
+        where = "(" + " OR ".join("s.assigned_spec_id=? OR s.spec_id=? OR s.spec_ids LIKE ?" for _ in specs) + ")" if specs else "0"
+        params = tuple(value for spec in specs for value in (spec, spec, f"%{spec}%"))
     for raw in conn.execute(
             "SELECT s.host,s.session_name,s.role,s.status,s.provider,s.pane_status,s.offline_since_ts,"
             "s.presumed_dead_at,s.spec_id,s.spec_ids,s.assigned_spec_id,s.spec_binding_provenance,"
             "s.visibility,s.parent_stream_id,s.status_card,"
             "g.generation AS session_generation FROM sessions s "
-            "LEFT JOIN v2_session_generations g USING(host,session_name) WHERE s.status='open' "
-            "AND (s.role IN ('lead','nexus') OR s.assigned_spec_id IS NOT NULL "
-            "OR s.spec_id IS NOT NULL OR s.spec_ids IS NOT NULL)"):
+            "LEFT JOIN v2_session_generations g USING(host,session_name) WHERE s.status='open' AND " + where, params):
         row = dict(raw)
         row["stream_id"] = f"{row['host']}:{row['session_name']}"
         yield row

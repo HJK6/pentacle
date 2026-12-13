@@ -10,11 +10,11 @@ Each built-in key has a mode and an interval, stored with the persistent heartbe
 | Key | Mode setting | Interval setting | Default interval |
 | --- | --- | --- | --- |
 | `fleet` | `check.fleet.mode` | `check.fleet.interval_s` | 300 seconds |
-| `guidance` | `check.guidance.mode` | `check.guidance.interval_s` | 86400 seconds, daily at 08:55 America/Chicago |
+| `guidance` | `check.guidance.mode` | `check.guidance.interval_s` | 86400 seconds, once a day |
 
-Modes are `off`, `observe` and `on`. An interval is a whole number of seconds from 60 to 86400. The daily
-default follows its local wall-clock time through daylight-saving changes; any other interval is a plain
-interval. A new kind of check needs a reviewed handler and a default in `thread_tags.py`; there is no scope
+Modes are `off`, `observe` and `on`. An interval is a whole number of seconds from 60 to 86400. A daily
+default can follow a local wall-clock time, supplied only by deployment configuration (below); any other
+interval is a plain interval. A new kind of check needs a reviewed handler and a default in `thread_tags.py`; there is no scope
 registry and no dynamic code.
 
 The operator and the desk change settings without a restart, through the existing ledger setting path:
@@ -36,6 +36,20 @@ lock-free.
 Changing a check's mode or interval, or removing it, makes it due again from the new setting. Any mode other
 than `on`, and removal, withdraw that check's notices that have not been sent.
 
+## Deployment config
+
+The daily time lives in private deployment config, never in code. `PENTACLE_FLEET_CHECKS_CONFIG` names an
+owner-only JSON file:
+
+```json
+{"anchors": {"guidance": {"time": "09:00", "timezone": "America/Chicago"}}}
+```
+
+With no file there is no anchor, and a daily check first runs when it is enabled and then every interval. The
+approved pilot supplies `09:00` `America/Chicago` here. The anchor follows the local clock through
+daylight-saving changes. An unreadable or invalid file is reported as `config_error` in
+`agent-orch heartbeat checks` and treated as no anchor; it is never guessed.
+
 ## Operation
 
 Each wake compares the current time with each enabled check's next due time. A due check reads its source
@@ -48,9 +62,16 @@ computed from the time of the pass. Evidence is appended only when it changes, s
 - A disable queued behind a running pass wins at dispatch.
 - An uncertain receipt is kept. A notice with an attempt but no receipt is never resent; one that ended
   without a receipt marks its items `unconfirmed` and stays visible in the outstanding reason.
-- An unavailable read retries with backoff of 30 seconds doubling to 10 minutes. The third failure in a row
-  in `on` mode raises one persistent `fleet_check_fault` notice to the desk; observe mode records the failures
-  without a notice. A successful pass clears the failure count.
+- An unavailable read, including an unavailable work index, retries with backoff of 30 seconds doubling to 10
+  minutes. The third failure in a row in `on` mode raises one persistent `fleet_check_fault` notice to the
+  desk; observe mode records the failures without a notice. A successful pass clears the failure count and
+  ends the fault episode, so a later run of three failures raises a new fault.
+- Scans are bounded: at most 500 lanes per pass, keyed observation reads for their items, and at most 500
+  evidence rows kept per check. The full scan runs on a reader. The writer only rechecks the few lanes about
+  to be notified, with keyed reads of their items and of the seats that may claim them. A keyed recheck judges
+  at most 200 items. Items past that are never inferred unowned: they are not notified, they stay pending,
+  the pass records them as `unchecked` in its evidence and in the outstanding reason, and the next pass takes
+  them.
 - A fault in a check is logged and never stops the heartbeat's ping and silence handling.
 
 ## The fleet check
@@ -69,11 +90,23 @@ It looks at open lanes whose work state is `active`. A lane is a gap when it has
   unexpired host transfer involving its seat. When the wait or ETA passes, the item counts again.
 - `idle`: no working items. Paused, blocked and done lanes are not examined.
 
-A gap must hold for 10 minutes. Then, at dispatch, the lane is classified again. If an unattended
+A gap must hold for 10 minutes. Then, at dispatch, the lane is rechecked. If an unattended
 item-tracking notice already exists for an affected item, the gap is recorded against that notice and nothing
 new is sent. Other items go in one `fleet_gap` notice per pass to the current desk, fenced on its
 generation. It is sent once per item per gap occurrence, and a gap that ends starts a new occurrence if it
 recurs. A desk handoff moves an unsent notice to the successor through the existing custody move.
+
+## Delivery guards
+
+The daemon registers a guard for `fleet_gap` and `fleet_check_fault` with the outbound queue. At delivery, a
+notice is refused unless it is still true: the check is `on`, the recipient is the current desk at its recorded
+generation, and, for a gap, each item is still a gap of its original occurrence with no unattended
+item-tracking notice. Lane membership, the owner and the lane's lead are recomputed at that moment, not read
+from the notice, so an item that moved to another lane, became ambiguous between two lanes or gained an owner
+is withdrawn, and an item the guard cannot fully recheck is released, never delivered. A notice that fails is withdrawn unsent as `fleet_check_off` or `fleet_gap_released`,
+and its still-valid items go out in a fresh notice on the next wake; stale items are dropped. A fault notice
+is refused once its check recovers. A notice with a recorded delivery attempt is never withdrawn: the queue's
+own receipt recovery keeps it.
 
 The notice is a request for a decision. It takes no action, files no staffing request, and does not close
 anything. Existing inactivity and item-tracking escalation are unchanged.

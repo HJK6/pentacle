@@ -1240,6 +1240,7 @@ async def run(args: argparse.Namespace) -> int:
     for composite in server.assistant_composites.values():
         composite.owed.server = server
         composite.owed.attach(outbound)
+    server.desk_heartbeat.fleet.attach(outbound)
     from thread_delivery_events import SourceJoins
     from thread_filing import ThreadLedgerFiling
     from thread_source_events import inline_subject, outbound_subjects

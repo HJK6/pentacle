@@ -324,41 +324,178 @@ def test_independent_checks_one_failing_does_not_stop_the_other(tmp_path):
     run(tmp_path, body)
 
 
+CHICAGO_NINE = {"guidance": ("America/Chicago", 9, 0)}
+
+
 @pytest.mark.parametrize("after,expected", [
-    (datetime(2026, 3, 7, 12, 0, tzinfo=CHICAGO), datetime(2026, 3, 8, 8, 55, tzinfo=CHICAGO)),
-    (datetime(2026, 3, 8, 9, 0, tzinfo=CHICAGO), datetime(2026, 3, 9, 8, 55, tzinfo=CHICAGO)),
-    (datetime(2026, 10, 31, 12, 0, tzinfo=CHICAGO), datetime(2026, 11, 1, 8, 55, tzinfo=CHICAGO)),
-    (datetime(2026, 11, 1, 8, 55, tzinfo=CHICAGO), datetime(2026, 11, 2, 8, 55, tzinfo=CHICAGO)),
-    (datetime(2026, 12, 13, 8, 54, 59, tzinfo=CHICAGO), datetime(2026, 12, 13, 8, 55, tzinfo=CHICAGO)),
+    (datetime(2026, 3, 7, 12, 0, tzinfo=CHICAGO), datetime(2026, 3, 8, 9, 0, tzinfo=CHICAGO)),
+    (datetime(2026, 3, 8, 9, 0, tzinfo=CHICAGO), datetime(2026, 3, 9, 9, 0, tzinfo=CHICAGO)),
+    (datetime(2026, 10, 31, 12, 0, tzinfo=CHICAGO), datetime(2026, 11, 1, 9, 0, tzinfo=CHICAGO)),
+    (datetime(2026, 11, 1, 9, 0, tzinfo=CHICAGO), datetime(2026, 11, 2, 9, 0, tzinfo=CHICAGO)),
+    (datetime(2026, 12, 13, 8, 59, 59, tzinfo=CHICAGO), datetime(2026, 12, 13, 9, 0, tzinfo=CHICAGO)),
 ])
-def test_the_guidance_anchor_is_local_time_across_daylight_saving(after, expected):
+def test_the_configured_anchor_is_local_time_across_daylight_saving(after, expected):
     from fleet_checks import next_due
 
-    assert next_due("guidance", 86400, after.timestamp()) == expected.timestamp()
-    # A custom interval is a plain interval, and the fleet check has no anchor.
-    assert next_due("guidance", 7200, after.timestamp()) == after.timestamp() + 7200
-    assert next_due("fleet", 300, after.timestamp()) == after.timestamp() + 300
+    assert next_due("guidance", 86400, after.timestamp(), CHICAGO_NINE) == expected.timestamp()
+    # A custom interval is a plain interval, and so is a key with no anchor.
+    assert next_due("guidance", 7200, after.timestamp(), CHICAGO_NINE) == after.timestamp() + 7200
+    assert next_due("fleet", 300, after.timestamp(), CHICAGO_NINE) == after.timestamp() + 300
 
 
-def test_guidance_waits_for_its_anchor_then_runs_once_a_day(tmp_path):
+def test_with_no_deployment_anchor_the_default_is_a_plain_interval():
+    from fleet_checks import next_due
+
+    assert next_due("guidance", 86400, 1000.0) == 1000.0 + 86400
+    assert next_due("guidance", 86400, 1000.0, {}) == 1000.0 + 86400
+
+
+def write_anchor(tmp_path, monkeypatch, **spec):
+    path = tmp_path / "fleet.json"
+    path.write_text(json.dumps({"anchors": {"guidance": {"time": "09:00", "timezone": "America/Chicago"} | spec}}))
+    monkeypatch.setenv("PENTACLE_FLEET_CHECKS_CONFIG", str(path))
+    return path
+
+
+def test_the_anchor_comes_from_deployment_config_and_the_code_carries_none(tmp_path, monkeypatch):
+    import fleet_checks
+    from pathlib import Path
+
+    source = Path(fleet_checks.__file__).read_text()
+    assert "America/Chicago" not in source and "8, 55" not in source
+    monkeypatch.delenv("PENTACLE_FLEET_CHECKS_CONFIG", raising=False)
+    assert fleet_checks.Anchors().load() == {}
+    write_anchor(tmp_path, monkeypatch)
+    assert fleet_checks.Anchors().load() == {"guidance": ("America/Chicago", 9, 0)}
+
+
+@pytest.mark.parametrize("spec", [{"time": "9:00"}, {"time": "24:00"}, {"timezone": "Nowhere/Land"}, {"time": None}])
+def test_an_invalid_anchor_is_reported_and_never_guessed(tmp_path, monkeypatch, spec):
+    import fleet_checks
+
+    write_anchor(tmp_path, monkeypatch, **spec)
+    anchors = fleet_checks.Anchors()
+    assert anchors.load() == {} and anchors.error == "fleet_checks_config_invalid"
+    monkeypatch.setenv("PENTACLE_FLEET_CHECKS_CONFIG", str(tmp_path / "absent.json"))
+    missing = fleet_checks.Anchors()
+    assert missing.load() == {} and missing.error == "fleet_checks_config_unreadable"
+
+
+def test_guidance_waits_for_the_configured_nine_then_runs_once_a_day(tmp_path, monkeypatch):
     async def body(h):
         from fleet_checks import next_due
 
-        clock = Clock(datetime(2026, 12, 13, 9, 0, tzinfo=CHICAGO).timestamp())
+        write_anchor(tmp_path, monkeypatch)
+        clock = Clock(datetime(2026, 12, 13, 9, 30, tzinfo=CHICAGO).timestamp())
         feature = make(h, clock)
         await feature.initialize()
         await put(h, "check.guidance.mode", "observe")
         assert await feature.fleet.tick() == []
         due = (await state(h, "guidance"))["next_due_at"]
-        assert due == datetime(2026, 12, 14, 8, 55, tzinfo=CHICAGO).timestamp()
+        assert due == datetime(2026, 12, 14, 9, 0, tzinfo=CHICAGO).timestamp()
         clock.at = due - 1
         assert await feature.fleet.tick() == []
         clock.at = due + 5
         assert await feature.fleet.tick() == ["guidance"]
-        assert (await state(h, "guidance"))["next_due_at"] == next_due("guidance", 86400, clock())
+        assert (await state(h, "guidance"))["next_due_at"] == next_due("guidance", 86400, clock(), CHICAGO_NINE)
         assert await feature.fleet.tick() == []
-        shown = next(r for r in (await feature.fleet.read(OPERATOR))["checks"] if r["key"] == "guidance")
-        assert shown["last_eval_at"] == due + 5 and shown["last_evidence"]["payload"] == {"handler": "stub"}
+        shown = (await feature.fleet.read(OPERATOR))
+        guidance = next(r for r in shown["checks"] if r["key"] == "guidance")
+        assert guidance["last_eval_at"] == due + 5 and guidance["last_evidence"]["payload"] == {"handler": "stub"}
+        assert guidance["anchor"] == {"timezone": "America/Chicago", "hour": 9, "minute": 0} and shown["config_error"] is None
+    run(tmp_path, body)
+
+
+def test_guidance_with_no_anchor_runs_when_enabled_and_then_every_interval(tmp_path, monkeypatch):
+    async def body(h):
+        monkeypatch.delenv("PENTACLE_FLEET_CHECKS_CONFIG", raising=False)
+        clock = Clock()
+        feature = make(h, clock)
+        await feature.initialize()
+        await put(h, "check.guidance.mode", "observe")
+        assert await feature.fleet.tick() == ["guidance"]
+        assert (await state(h, "guidance"))["next_due_at"] == pytest.approx(clock() + 86400)
+    run(tmp_path, body)
+
+
+def test_an_unavailable_work_index_takes_the_backoff_and_fault_path(tmp_path):
+    async def body(h):
+        from fleet_world import notices
+
+        clock = Clock()
+        feature = make(h, clock)
+        await feature.initialize()
+        await put(h, "check.fleet.mode", "on")
+        await lane(h, "wl-a", [SPEC], bound=await seat(h, "lead-dead", status="closed"))
+        await observe(h, {SPEC: "in_progress"}, available=False)
+        for expected in (1, 2, 3):
+            assert await feature.fleet.tick() == []
+            shown = await state(h)
+            assert shown["fail_count"] == expected and shown["outstanding_reason"] == "read_failed:ValueError"
+            clock.advance(shown["backoff_until"] - clock() + 1)
+        assert len(await notices(h, "fleet_check_fault")) == 1
+        assert await notices(h) == []
+        await observe(h, {SPEC: "in_progress"}, available=True)
+        assert await feature.fleet.tick() == ["fleet"]
+        assert (await state(h))["fail_count"] == 0
+    run(tmp_path, body)
+
+
+def test_a_later_run_of_failures_after_recovery_raises_a_new_fault(tmp_path):
+    async def body(h):
+        from fleet_world import notices
+
+        feature, clock, _ = await gap_world(h)
+        handler = feature.fleet.handlers["fleet"]
+        original = handler.collect
+        for cycle in (1, 2):
+            handler.collect = lambda *a: (_ for _ in ()).throw(TimeoutError("down"))
+            try:
+                for _ in range(3):
+                    await feature.fleet.tick()
+                    clock.advance(601)
+            finally:
+                handler.collect = original
+            assert len(await notices(h, "fleet_check_fault")) == cycle
+            assert (await state(h))["fault_notice_id"]
+            assert await feature.fleet.tick() == ["fleet"]
+            assert (await state(h))["fault_notice_id"] is None
+            clock.advance(301)
+    run(tmp_path, body)
+
+
+def test_every_scan_is_bounded_and_the_writer_runs_only_keyed_attendance(tmp_path, monkeypatch):
+    async def body(h):
+        import fleet_checks
+
+        feature, clock, _ = await gap_world(h)
+        seen, writer = [], [False]
+        real_rows, real_members, commit = fleet_checks.attendance_rows_conn, fleet_checks.effective_membership_ids_conn, feature.fleet.commit
+
+        def rows_spy(conn, specs=None):
+            seen.append(("attendance", writer[0], specs is None))
+            return real_rows(conn, specs)
+
+        def members_spy(conn):
+            seen.append(("membership", writer[0], True))
+            return real_members(conn)
+
+        def commit_spy(*args):
+            writer[0] = True
+            try:
+                return commit(*args)
+            finally:
+                writer[0] = False
+        monkeypatch.setattr(fleet_checks, "attendance_rows_conn", rows_spy)
+        monkeypatch.setattr(fleet_checks, "effective_membership_ids_conn", members_spy)
+        monkeypatch.setattr(feature.fleet, "commit", commit_spy)
+        await passes(feature, clock, 4)
+        assert len(await notices(h)) == 1
+        in_writer = [entry for entry in seen if entry[1]]
+        # Membership is the id-only form made for the writer; attendance is never read in full there.
+        assert in_writer and all(not full for name, _, full in in_writer if name == "attendance"), in_writer
+        assert any(name == "membership" for name, _, _ in in_writer) and any(name == "attendance" for name, _, _ in in_writer)
+        assert any(full for _, writes, full in seen if not writes)
     run(tmp_path, body)
 
 

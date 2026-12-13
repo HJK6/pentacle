@@ -111,14 +111,14 @@ EXPECTED_COUNTS = {
     "no_work": {"idle": 1}, "paused_lane": {}, "blocked_lane": {}, "stopped_item": {"idle": 1}, "valid_eta": {"excluded": 1},
     "future_wait": {"excluded": 1}, "healthy_lead": {"healthy": 1}, "item_lead_behind_stale_binding": {"covered": 1},
     "two_item_leads": {"covered": 1}, "conflicting_membership": {"unknown": 2}, "unknown_presence": {"unknown": 1},
-    "known_handoff": {"excluded": 1}, "unfresh_observation": {"unknown": 1}, "index_unavailable": {"unknown": 1},
+    "known_handoff": {"excluded": 1}, "unfresh_observation": {"unknown": 1},
 }
 
 
 @pytest.mark.parametrize("case", [
     "no_work", "paused_lane", "blocked_lane", "stopped_item", "valid_eta", "future_wait", "healthy_lead",
     "item_lead_behind_stale_binding", "two_item_leads", "conflicting_membership", "unknown_presence",
-    "known_handoff", "unfresh_observation", "index_unavailable",
+    "known_handoff", "unfresh_observation",
 ])
 def test_silent_cases(tmp_path, case):
     async def body(h):
@@ -161,8 +161,7 @@ def test_silent_cases(tmp_path, case):
                                  "VALUES ('cmd',?,?,'fixture-root:next')", (dead["stream"], dead["generation"]))
             await h.store.submit(transfer)
         await lane(h, "wl-a", [SPEC], bound=bound, state=state)
-        await observe(h, statuses, quality="stale" if case == "unfresh_observation" else "fresh",
-                      available=case != "index_unavailable")
+        await observe(h, statuses, quality="stale" if case == "unfresh_observation" else "fresh")
         await settle(feature, clock)
         assert await notices(h) == []
         assert await rows(h, "SELECT state FROM v2_fleet_gap WHERE state IN ('notified','associated')") == []
