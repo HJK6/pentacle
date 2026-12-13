@@ -371,6 +371,8 @@ returns the tags and unresolved targets. Ledger calls from a seat use its
 seat credential. An operator shell without a seat uses the operator credential.
 
 `agent-orch thread-ledger timeline --lane <lane-id>` lists a lane's activity.
+Page with `--after-key '<next_key>'`, copying `next_key` from the previous
+`--json` page; `--before <timestamp>` skips entries tied with that time.
 Use `thread-ledger tags` to read a subject's tag episodes and
 `thread-ledger tag add` or `tag remove` to correct them. See the
 [thread ledger guide](../../docs/thread-ledger.md) for settings, audit,

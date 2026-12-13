@@ -12,6 +12,7 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 ## Unreleased
 
 - A seat handoff now carries the retiring seat's unclaimed queued notices and live advisory holds to the successor; the spawn reply reports `notices_moved` and `holds_moved`. Closing a seat releases its advisory holds as `holder_closed`, and host transfer moves them. Gate and screen-contention notices for the front desk follow a desk rebind.
+- Alert the desk once when the thread ledger fails to start or a long-running daemon task stops before shutdown, and close the ledger alert when a later boot starts it. Request entries show their delivery decisions as soon as they are filed, and `agent-orch thread-ledger timeline --after-key` pages across entries that share a timestamp. See the [thread ledger guide](docs/thread-ledger.md).
 - Start account seats on WSL hosts without a Windows-interop stall: seats and account checks there get a live `WSL_INTEROP`, and a launch waits for at most the one account check already running on its host. See [provider accounts](docs/provider_accounts.md).
 - Let an agent send a card kind and structured details with a question (`agent-orch prompt ask --kind`, `--card-file`, `--kind review`), delivered to clients with every answer path unchanged, and tell the asking seat when a question is snoozed to a new time. See [typed question cards](docs/typed_question_cards.md).
 

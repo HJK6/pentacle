@@ -180,7 +180,11 @@ def file(conn, composite, args, *, role, actor, generation):
         reason = "desk_unavailable" if desk is None else "sender_is_recipient" if desk[0] == actor else "rows_silenced"
     conn.execute(f"UPDATE {TABLE} SET decisions=? WHERE sender_stream_id=? AND request_id=?",
                  (json.dumps({"deliveries": deliveries, "reason": reason}, sort_keys=True), actor, identity))
-    return _result(_row(conn, identity, actor))
+    # The entry was written with the provisional pointer; finalize it in this transaction.
+    saved = _row(conn, identity, actor)
+    conn.execute("UPDATE v2_thread_entries SET pointer_json=? WHERE rowid=?",
+                 (json.dumps(entry(saved).pointer, sort_keys=True), position))
+    return _result(saved)
 
 
 def _row_out(row, binding=None, overriding=None, active=True):
