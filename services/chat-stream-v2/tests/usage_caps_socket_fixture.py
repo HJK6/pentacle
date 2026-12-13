@@ -57,7 +57,7 @@ async def run(scratch):
                 await sample(21)
                 reply=await rpc({'type':'spawn','request_id':'cap-spawn','host':HOST,'session_name':'seat-a',
                     'provider':'codex','model':'gpt-6-luna','effort':'low','provision_only':True,
-                    'objective':'Isolated cap refusal'})
+                    'objective':'Isolated cap refusal','top_level':True})
                 assert reply.get('error_code')=='account_pool_cap_reached',reply
                 await sample(18)
                 clock[0]+=10

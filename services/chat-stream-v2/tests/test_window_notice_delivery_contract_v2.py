@@ -165,7 +165,7 @@ def test_report_ids_are_injective_and_foreign_actor_fails_before_mutation() -> N
             payload["caller_stream_id"] = "hosta:foreign"
             with pytest.raises(VerbError) as raised:
                 await Ledger(store, sessions=sessions, outbound=queue).report(payload)
-            assert raised.value.code == "from_stream_id_forbidden"
+            assert raised.value.code == "report_unauthorized"
             assert await store.get_report("foreign-report") is None
             assert queue.calls == []
         finally:

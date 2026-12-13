@@ -360,15 +360,19 @@ def snapshot(conn, name=NAME):
             'gaps': many(conn, "SELECT kind,ref,state,reason FROM v2_guidance_gap WHERE name=? AND state!='closed' ORDER BY created_at,kind,ref", (name,))}
 
 
-def attach(outbound, enabled=None):
-    """Refuse a queued guidance notice at delivery once its batch is reviewed or superseded.
+def attach(outbound, feature, enabled=None):
+    """Refuse a queued guidance notice once its batch is reviewed or superseded. Called by the wiring, not here.
 
-    `enabled(conn)`, when given, says whether the check still sends. A notice that finds it off is refused and its
-    batch returns to failed, so the next pass that does send re-queues it.
+    The check reads on the feature's reader. Until the feature's tables exist, and on a reader error or
+    timeout, the notice is deferred: not delivered and not decided. `enabled(conn)`, when given, says whether the
+    guidance check still sends; a notice that finds it off is refused, and its batch returns to failed through the
+    feature's writer so the next pass that does send re-queues it.
     """
     from outbound_notices import NoticeDecision
 
     async def guard(row):
+        if not feature.ready:
+            return NoticeDecision.defer('guidance_unavailable', 'guidance tables not initialised')
         meta = row['metadata']
         meta = json.loads(meta) if isinstance(meta, str) else meta
 
@@ -376,17 +380,21 @@ def attach(outbound, enabled=None):
             r = one(c, 'SELECT state,attempt FROM v2_guidance_batch WHERE batch_id=?', (meta['batch_id'],))
             if not (r and r['state'] == 'prepared' and r['attempt'] == meta['attempt']):
                 return 'stale'
-            if enabled is not None and not enabled(c):
-                with c:
-                    c.execute('BEGIN IMMEDIATE')
-                    c.execute("UPDATE v2_guidance_batch SET state='failed' WHERE batch_id=? AND state='prepared' AND attempt=?",
-                              (meta['batch_id'], meta['attempt']))
-                return 'off'
-            return None
-        found = await outbound.store.submit(check)
+            return 'off' if enabled is not None and not enabled(c) else None
+
+        def fail(c):
+            with c:
+                c.execute('BEGIN IMMEDIATE')
+                c.execute("UPDATE v2_guidance_batch SET state='failed' WHERE batch_id=? AND state='prepared' AND attempt=?",
+                          (meta['batch_id'], meta['attempt']))
+        try:
+            found = await feature.read(check)
+        except Exception:  # noqa: BLE001 - a reader error decides nothing
+            return NoticeDecision.defer('guidance_unavailable', 'guidance batch could not be read')
         if found == 'stale':
             return NoticeDecision.terminal('guidance_batch_stale', 'batch reviewed or superseded')
         if found == 'off':
+            await feature.write(fail)
             return NoticeDecision.terminal('fleet_check_off', 'the guidance check is not on')
         return None
     outbound.register_kind(NOTICE_KIND, guard=guard)

@@ -20,3 +20,14 @@ def guidance_world(tmp_path, monkeypatch, *, quiet=False, **fields):
     monkeypatch.setenv(ENV, str(path))
     repo.base, repo.packets, repo.config = base, packets, path
     return repo
+
+
+async def guidance_tables(h):
+    """The retro/guidance feature as the daemon boots it: tables created through its writer."""
+    from types import SimpleNamespace
+
+    from retro_guidance_rpc import RetroGuidance
+
+    feature = RetroGuidance(SimpleNamespace(store=h.store))
+    await feature.initialize()
+    return feature

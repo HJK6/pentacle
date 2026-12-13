@@ -9,9 +9,8 @@ import pytest
 import fleet_checks
 import guidance_cursor as gc
 import guidance_selector as sel
-import retro_guidance_rpc as rpc
 from fleet_world import Clock, make, notices, put, rows
-from guidance_world import SCOPES, guidance_world
+from guidance_world import SCOPES, guidance_tables, guidance_world
 from test_assistant_owed import ROOT
 from test_desk_heartbeat import OPERATOR
 from test_fleet_checks_operation import state, write_anchor
@@ -26,8 +25,15 @@ async def start(h, mode):
     clock = Clock()
     feature = make(h, clock)
     await feature.initialize()
+    feature.retro = await guidance_tables(h)
     await put(h, "check.guidance.mode", mode)
     return feature, clock
+
+
+def attach(feature, queue):
+    """Both guards as the daemon assembly registers them."""
+    feature.fleet.attach(queue)
+    feature.retro.attach(queue, enabled=feature.fleet.guidance_enabled)
 
 
 async def evidence(h):
@@ -177,7 +183,7 @@ def test_a_notice_leased_while_the_check_is_turned_off_is_refused_at_delivery(tm
         feature, clock = await start(h, "on")
         transport = Recorded()
         queue = OutboundNoticeQueue(h.store, transport)
-        feature.fleet.attach(queue)
+        attach(feature, queue)
         await feature.fleet.tick()
         (notice,) = await guidance_notices(h)
 
@@ -201,11 +207,11 @@ def test_a_reviewed_batch_is_not_delivered_from_a_stale_notice(tmp_path, monkeyp
         feature, clock = await start(h, "on")
         transport = Recorded()
         queue = OutboundNoticeQueue(h.store, transport)
-        feature.fleet.attach(queue)
+        attach(feature, queue)
         await feature.fleet.tick()
         (notice,) = await guidance_notices(h)
         batch_id = notice["meta"]["batch_id"]
-        await rpc.request(h.composite, "guidance", "review", {"batch_id": batch_id, "status": "reviewed",
+        await feature.retro.request(h.composite, "guidance", "review", {"batch_id": batch_id, "status": "reviewed",
                                                               "covered_parts": [1], "findings": 0,
                                                               "type": "assistant.guidance.review"}, auth(h))
         await queue.drain_once(kinds={"guidance_batch"}, force=True)
@@ -221,16 +227,16 @@ def test_an_on_mode_batch_is_delivered_read_and_reviewed_through_the_desk_verbs(
         feature, clock = await start(h, "on")
         transport = Recorded()
         queue = OutboundNoticeQueue(h.store, transport)
-        feature.fleet.attach(queue)
+        attach(feature, queue)
         await feature.fleet.tick()
         await queue.drain_once(kinds={"guidance_batch"}, force=True)
         (notice,) = await guidance_notices(h)
         assert transport.pasted == [(notice["tell_id"], ROOT)] and notice["delivered_at"]
         batch_id = notice["meta"]["batch_id"]
-        read = await rpc.request(h.composite, "guidance", "read", {"batch_id": batch_id, "packet": True,
+        read = await feature.retro.request(h.composite, "guidance", "read", {"batch_id": batch_id, "packet": True,
                                                                   "type": "assistant.guidance.read"}, auth(h))
         assert read["parts"] == 1 and "Rule A" in read["commission"] and read["packet"]["batch_id"] == batch_id
-        done = await rpc.request(h.composite, "guidance", "review", {"batch_id": batch_id, "status": "reviewed",
+        done = await feature.retro.request(h.composite, "guidance", "review", {"batch_id": batch_id, "status": "reviewed",
                                                                     "covered_parts": [1], "findings": 1,
                                                                     "type": "assistant.guidance.review"}, auth(h))
         assert done == {"status": "reviewed", "batch_id": batch_id, "covered_parts": [1]}
@@ -312,6 +318,7 @@ def test_a_source_that_cannot_be_read_is_a_counted_failure_with_its_reason(tmp_p
 def test_the_private_nine_oclock_anchor_holds_across_both_daylight_transitions(tmp_path, monkeypatch, start_at, expect):
     async def body(h):
         guidance_world(tmp_path, monkeypatch, quiet=True)
+        await guidance_tables(h)
         write_anchor(tmp_path, monkeypatch)
         clock = Clock(start_at.timestamp())
         feature = make(h, clock)

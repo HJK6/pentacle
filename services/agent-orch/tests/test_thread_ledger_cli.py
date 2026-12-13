@@ -50,6 +50,8 @@ def test_publish_parser_supports_repeated_tag(tail):
       '["2026-12-13T05:00:00.000000Z", "input-1", "direct_message", "fixture:seat"]'], "timeline",
      {"lane": "wl-example", "limit": 2,
       "after_key": ["2026-12-13T05:00:00.000000Z", "input-1", "direct_message", "fixture:seat"]}),
+    (["audit", "--outbox", "--since", "2026-12-13T00:00:00Z"], "audit",
+     {"outbox": True, "since": "2026-12-13T00:00:00Z"}),
 ])
 def test_thread_ledger_request(monkeypatch, capsys, tail, verb, fields):
     seen = []

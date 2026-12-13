@@ -733,6 +733,11 @@ class ThreadLedger:
                 lines = [entry_line(row) for row in rows]
                 if rows:
                     lines.append("next: --after-key '" + json.dumps(result["next_key"]) + "'")
+            elif action == "audit" and args.get("outbox"):
+                since = args.get("since")
+                listing = delivery.outbox_audit(conn, _date(since) if since is not None else None)
+                result["outbox"] = listing
+                lines = delivery.outbox_audit_lines(listing)
             elif action == "audit":
                 since = args.get("since")
                 categories, waiting = audit_rows(conn, since)
@@ -803,7 +808,7 @@ class ThreadLedger:
                 raise ValueError("thread_ledger_source_unavailable") from exc
         try:
             result = await self.store.read_feature(operation, slow=action in {"tags", "audit"})
-            if action == "audit":
+            if action == "audit" and not args.get("outbox"):
                 unread = await asyncio.to_thread(unread_spec_changes, self.memory_root, result.pop("memory_cursor"))
                 result["commits_not_yet_read"] = unread
                 coverage = unread if unread is not None else "unavailable"

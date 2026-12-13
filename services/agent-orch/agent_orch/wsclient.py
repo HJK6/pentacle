@@ -1925,6 +1925,16 @@ async def coordination_once(config: Config, payload: dict[str, Any], *, timeout:
     return await _one_shot_rpc(config, payload, prefix=prefix, timeout=timeout, from_stream_id=from_stream_id)
 
 
+async def operator_coordination_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    """A seatless coordination request on the operator credential when one is
+    configured; otherwise the plain request, which the daemon judges."""
+    payload.setdefault("request_id", f"{payload.get('type', 'coordination')}-{uuid.uuid4()}")
+    if (resolve_outbound_identity(None).kind == "operator"
+            and resolve_operator_token(config).form == "envelope"):
+        return await _operator_envelope_rpc(config, payload, caller=None, prefix="coordination", timeout=timeout)
+    return await coordination_once(config, payload, timeout=timeout)
+
+
 async def spawn_cancel_once(config: Config, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
     from_stream_id = payload.get("from_stream_id") if isinstance(payload.get("from_stream_id"), str) else None
     payload = defer_stream_token(payload, enabled=bool((from_stream_id)), keep=True)

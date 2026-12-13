@@ -7,9 +7,11 @@ import sqlite3
 import subprocess
 
 import pytest
+from types import SimpleNamespace
 
 import guidance_cursor as gc
 import guidance_selector as sel
+from retro_guidance_rpc import RetroGuidance
 from store_routing import OUTBOUND_NOTICE_DDL
 
 DESK = {'stream_id': 'fixture:desk', 'generation': 'gen-1'}
@@ -395,6 +397,11 @@ def test_the_real_store_creates_the_tables_and_fences_the_notice_to_the_desk_gen
         store = Store(str(tmp_path / 'store.db'))
         store.start()
         try:
+            names = "SELECT name FROM sqlite_master WHERE name LIKE 'v2_guidance_%' OR name LIKE 'v2_retro_%'"
+            assert await store.submit(lambda c: c.execute(names).fetchall()) == []
+            feature = RetroGuidance(SimpleNamespace(store=store))
+            await feature.initialize()
+            await feature.initialize()
             out = await store.submit(lambda c: gc.run_check(c, NOW, 'on', cfg=cfg_for(repo), desk=DESK))
             row = await store.submit(lambda c: dict(c.execute('SELECT kind,recipient_stream_id,metadata FROM v2_outbound_notices').fetchone()))
             tables = await store.submit(lambda c: {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE name LIKE 'v2_guidance_%' OR name LIKE 'v2_retro_%'")})
@@ -414,16 +421,18 @@ def test_the_delivery_guard_refuses_a_notice_once_its_batch_is_reviewed_or_super
     class Outbound:
         guards = {}
 
-        class store:
-            @staticmethod
-            async def submit(fn):
-                return fn(conn)
-
         def register_kind(self, kind, *, guard):
             self.guards[kind] = guard
+
+    class Feature:
+        ready = True
+
+        @staticmethod
+        async def read(fn):
+            return fn(conn)
     repo.commit({'AGENTS.md': doc(('Rule A', 'changed'), ('Rule B', 'keep b'))})
     out = check(conn, repo)
-    gc.attach(Outbound())
+    gc.attach(Outbound(), Feature)
     guard = Outbound.guards['guidance_batch']
     row = {'metadata': json.dumps({'batch_id': out['batch_id'], 'attempt': 1})}
     assert asyncio.run(guard(row)) is None
@@ -653,3 +662,71 @@ def test_coverage_is_incomplete_while_a_truncated_range_is_still_unread(repo, co
     second = check(conn, repo, max_commits=2)
     gc.record_review(conn, second['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
     assert gc.snapshot(conn)['coverage_complete'] is True
+
+
+def test_a_guidance_notice_queued_before_the_tables_exist_is_deferred_not_delivered_and_not_terminated(tmp_path):
+    import asyncio
+    from outbound_notices import OutboundNoticeQueue
+    from store import FeatureReadTimeout, Store
+
+    async def go():
+        store = Store(str(tmp_path / 'store.db'))
+        store.start()
+        try:
+            feature = RetroGuidance(SimpleNamespace(store=store))
+            outbound = OutboundNoticeQueue(store, None)
+            feature.attach(outbound)
+            notice = await outbound.enqueue(kind='guidance_batch', dedupe_key='guidance_batch:b1:1', tell_id='guidance_batch:b1:1',
+                                            recipient_stream_id='fixture-root:desk', body='[guidance_batch] b1',
+                                            metadata={'batch_id': 'b1', 'attempt': 1})
+            row = lambda: store.outbound_notice_for_dedupe('guidance_batch:b1:1')
+
+            async def settled():
+                got = await row()
+                return got['delivered_at'], got['terminal_at'], got['attempts'], got['last_error']
+            assert not await outbound.deliver_now(notice['notice_id'])
+            assert await settled() == (None, None, 0, 'guidance_unavailable')
+            await feature.initialize()
+            await store.submit(lambda c: c.execute(
+                "INSERT INTO v2_guidance_batch(batch_id,seq,name,to_sha,parts,packet_sha,packet,created_at) VALUES('b1',1,'guidance','x',1,'x','{}','now')"))
+            real_read = store.read_feature
+
+            async def broken(fn, **kwargs):
+                raise FeatureReadTimeout('reader unavailable')
+            store.read_feature = broken
+            assert not await outbound.deliver_now(notice['notice_id'])
+            assert await settled() == (None, None, 0, 'guidance_unavailable')
+            store.read_feature = real_read
+            assert not await outbound.deliver_now(notice['notice_id'])  # the guard admits it; there is no transport here
+            delivered, terminal, _, error = await settled()
+            assert delivered is None and terminal is None and error != 'guidance_unavailable'
+        finally:
+            store.stop()
+    asyncio.run(go())
+
+
+def test_the_desk_verbs_fail_closed_until_the_tables_exist_and_on_a_reader_error(tmp_path):
+    import asyncio
+    from store import FeatureReadTimeout, Store
+
+    async def go():
+        store = Store(str(tmp_path / 'store.db'))
+        store.start()
+        try:
+            feature = RetroGuidance(SimpleNamespace(store=store))
+            composite = SimpleNamespace(config=SimpleNamespace(stream_id='fixture-root:desk'))
+            operator = {'operator_authenticated': True, 'operator_principal': 'operator:fixture'}
+            with pytest.raises(ValueError, match='assistant_retro_unavailable'):
+                await feature.request(composite, 'retro', 'show', {'report_id': 'r'}, operator)
+            with pytest.raises(ValueError, match='assistant_retro_unavailable'):
+                await feature.request(composite, 'retro', 'open', {'report_message_id': 'publication:x'}, operator)
+            await feature.initialize()
+
+            async def broken(fn, **kwargs):
+                raise FeatureReadTimeout('reader unavailable')
+            store.read_feature = broken
+            with pytest.raises(ValueError, match='assistant_retro_unavailable'):
+                await feature.request(composite, 'retro', 'show', {'report_id': 'r'}, operator)
+        finally:
+            store.stop()
+    asyncio.run(go())

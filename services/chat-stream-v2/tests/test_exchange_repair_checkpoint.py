@@ -693,9 +693,18 @@ def test_socket_restart_keeps_replay_identity_and_never_redelivers(tmp_path):
                         first_tell = told
                     else:
                         assert told["duplicate"] and told["ledger_row_id"] == first_tell["ledger_row_id"]
-                    report = await rpc(dict(type="report", request_id="report-request", report_id="socket-report",
-                                            from_stream_id="test-host:child", stream_token="child-token",
-                                            msg_id=0, status="progress", summary="Synthetic progress (test report body)", findings=[], next_action="continue"))
+                    # The tell bound this connection to the parent; the child reports
+                    # as itself on its own connection, as a real client does.
+                    async with websockets.connect(f"ws://127.0.0.1:{port}") as child_ws:
+                        assert json.loads(await child_ws.recv())["type"] == "welcome"
+                        await child_ws.send(json.dumps(dict(
+                            type="report", request_id="report-request", report_id="socket-report",
+                            from_stream_id="test-host:child", stream_token="child-token",
+                            msg_id=0, status="progress", summary="Synthetic progress (test report body)",
+                            findings=[], next_action="continue")))
+                        async with asyncio.timeout(10):
+                            while (report := json.loads(await child_ws.recv())).get("request_id") != "report-request":
+                                pass
                     assert report["type"] == "report.ok", report
                     page = await rpc(dict(type="thread.read", request_id="thread-request", child_stream_id="test-host:child",
                                           stream_token="parent-token"))

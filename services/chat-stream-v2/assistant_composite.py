@@ -1024,11 +1024,11 @@ class AssistantComposite:
         import retro_proposals
         stream = self.config.stream_id
         def probe(conn):
-            try:
-                return retro_proposals.report_for(conn, stream, reply_id) is not None
-            except sqlite3.OperationalError:
-                return False  # retro tables not initialised: nothing is recorded
-        return bool(await self.store.submit(probe))
+            return retro_proposals.report_for(conn, stream, reply_id) is not None
+        try:
+            return bool(await self.store.read_feature(probe))
+        except Exception:  # noqa: BLE001 - retro tables not initialised or a reader error: nothing is admitted
+            return False
 
     async def _explicit_reply_target(self, route: dict[str, Any]) -> tuple[str, str, str | None] | None:
         """Use an explicit current correlation without spending a router turn."""

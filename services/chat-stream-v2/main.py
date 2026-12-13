@@ -585,6 +585,7 @@ def assemble_server(**kwargs) -> Server:
     from desk_heartbeat import DeskHeartbeat
     from host_transfer import HostTransfer
     from household import Household
+    from retro_guidance_rpc import RetroGuidance
     from seat_token_telemetry import SeatTokenTelemetry
     from thread_delivery_cutover import attachment_allowed, role_binding
     from thread_delivery_shadow import DeliveryShadow
@@ -620,6 +621,9 @@ def assemble_server(**kwargs) -> Server:
         server.store.subscriber_role_binding = role_binding
     server.handlers.update(server.thread_ledger.wire_handlers())
     server.lock_free_reads.update(LOCK_FREE_READS)
+    server.retro_guidance = RetroGuidance(server) if server.store is not None else None
+    if server.retro_guidance is not None:
+        server.handlers.update(server.retro_guidance.wire_handlers())
     server.desk_heartbeat = DeskHeartbeat(server)
     server.handlers.update(server.desk_heartbeat.wire_handlers())
     server.lock_free_reads.update({"heartbeat.status", "heartbeat.checks"})
@@ -793,6 +797,8 @@ async def run(args: argparse.Namespace) -> int:
         policy=load_policy(os.environ.get("PENTACLE_PROVIDER_ACCOUNT_POLICY")))
     account_runtime.attach(server, spawnctl, comms)
     account_runtime.cap_monitor.attach(outbound)
+    if server.retro_guidance is not None:
+        server.retro_guidance.attach(outbound, enabled=server.desk_heartbeat.fleet.guidance_enabled)
     from account_executor import AccountExecutor
     account_runtime.executor = AccountExecutor(account_runtime, hosts)
     # Fixed two-assistant map.  The primary reads the existing unprefixed
@@ -1391,6 +1397,12 @@ async def run(args: argparse.Namespace) -> int:
     startup_phase_started = time.monotonic()
     store.start()
     await server.thread_ledger.initialize()
+    if server.retro_guidance is not None:
+        # Before the outbound queue drains and until it completes, the verbs and the guidance guard fail closed.
+        try:
+            await server.retro_guidance.initialize()
+        except Exception:  # noqa: BLE001 - stay closed rather than stop the daemon
+            log.exception("retro guidance tables could not be initialised; its verbs stay unavailable")
     log.info("startup phase=store_start duration_s=%.6f", time.monotonic() - startup_phase_started)
     if server.authority_restore is not None:
         await server.authority_restore.initialize()

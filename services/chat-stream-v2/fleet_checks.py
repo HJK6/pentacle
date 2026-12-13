@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import guidance_cursor
 from fleet_guidance import GuidanceHandler
 from outbound_notices import NoticeDecision, build_notice_body
 import thread_delivery_resolver as resolver
@@ -464,10 +463,14 @@ class FleetChecks:
             raise ValueError("heartbeat_unauthorized")
 
     def attach(self, outbound):
-        """Refuse a queued fleet or guidance notice at delivery once its reason no longer holds."""
+        """Refuse a queued fleet notice at delivery once its reason no longer holds."""
         outbound.register_kind(GAP_NOTICE, guard=self.gap_guard)
         outbound.register_kind(FAULT_NOTICE, guard=self.fault_guard)
-        guidance_cursor.attach(outbound, enabled=lambda conn: tags.check_settings(conn, "guidance")["mode"] == "on")
+
+    @staticmethod
+    def guidance_enabled(conn):
+        """For the guidance notice guard: whether the guidance check still sends."""
+        return tags.check_settings(conn, "guidance")["mode"] == "on"
 
     @staticmethod
     def meta(row):

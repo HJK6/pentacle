@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from guidance_world import guidance_world
+from guidance_world import guidance_tables, guidance_world
 from fleet_world import Clock, episodes, lane, make, notices, observe, put, rows, seat
 from test_desk_heartbeat import OPERATOR
 from test_assistant_owed import ROOT
@@ -91,6 +91,7 @@ def test_a_backlog_of_missed_ticks_becomes_one_pass(tmp_path):
 def test_a_quiet_day_makes_no_notice_no_spawn_and_no_model_input(tmp_path, monkeypatch):
     async def body(h):
         guidance_world(tmp_path, monkeypatch, quiet=True)
+        await guidance_tables(h)
         feature, clock = None, Clock()
         feature = make(h, clock)
         await feature.initialize()
@@ -309,6 +310,7 @@ def test_restart_keeps_the_schedule_and_the_cursor(tmp_path):
 def test_independent_checks_one_failing_does_not_stop_the_other(tmp_path, monkeypatch):
     async def body(h):
         guidance_world(tmp_path, monkeypatch)
+        await guidance_tables(h)
         clock = Clock()
         feature = make(h, clock)
         await feature.initialize()
@@ -390,6 +392,7 @@ def test_guidance_waits_for_the_configured_nine_then_runs_once_a_day(tmp_path, m
 
         write_anchor(tmp_path, monkeypatch)
         guidance_world(tmp_path, monkeypatch)
+        await guidance_tables(h)
         clock = Clock(datetime(2026, 12, 13, 9, 30, tzinfo=CHICAGO).timestamp())
         feature = make(h, clock)
         await feature.initialize()
@@ -414,6 +417,7 @@ def test_guidance_with_no_anchor_runs_when_enabled_and_then_every_interval(tmp_p
     async def body(h):
         monkeypatch.delenv("PENTACLE_FLEET_CHECKS_CONFIG", raising=False)
         guidance_world(tmp_path, monkeypatch)
+        await guidance_tables(h)
         clock = Clock()
         feature = make(h, clock)
         await feature.initialize()

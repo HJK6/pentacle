@@ -8,6 +8,8 @@ from dataclasses import replace
 import pytest
 
 import retro_proposals as rp
+from types import SimpleNamespace
+from retro_guidance_rpc import RetroGuidance
 from store_routing import ASSISTANT_COMPOSITE_ROUTES_DDL as ROUTES_DDL
 from assistant_composite import AssistantComposite
 from store import Store
@@ -445,6 +447,7 @@ def test_a_real_operator_reply_to_a_proactive_retro_report_is_admitted_only_for_
 
     async def body(store, generation, make):
         h = await make(generation)
+        await RetroGuidance(SimpleNamespace(store=store)).initialize()
         await h.route('request-a')
         await h.composite.publish(note(h, 'retro-report-1', ref='message:request-a'), actor_stream_id=ROOT)
         await h.composite.publish(note(h, 'plain-note-1', ref='message:request-a'), actor_stream_id=ROOT)

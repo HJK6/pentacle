@@ -10,6 +10,7 @@ notices enter here so a restart cannot lose a report or reconciler tell.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -81,6 +82,9 @@ NOTICE_BACKOFF_BASE_S = 2.0
 NOTICE_BACKOFF_MAX_S = 60.0
 NOTICE_MAX_ATTEMPTS = 10
 NOTICE_FIRST_DELAY_S = 0.0
+# A proof-pending delivery settles as unproved once this long has passed since
+# the row was created; the input is never resent.
+PROOF_SETTLE_S = 1800.0
 # Each reconcile pass reads every error row, so it runs on a slower cadence
 # than notice delivery. Error alerts and their recovered/cancelled suppression
 # can lag by about 30-35 s (one interval plus up to one drain period); a
@@ -276,6 +280,8 @@ class OutboundNoticeQueue:
         self.error_alerts = None
         self.monotonic = time.monotonic
         self._error_alerts_reconciled_at: float | None = None
+        # Last rowid read per standalone receipt family; wraps after a short page.
+        self._receipt_cursor = {"tell": 0, "send": 0}
         self.thread_ledger = None
         self._guards: dict[str, Guard] = {}
         self._terminal_callbacks: dict[str, TerminalCallback] = {}
@@ -596,16 +602,17 @@ class OutboundNoticeQueue:
                 if result:
                     message["_thread_desk_timing"] = ResolvedTiming(*result)
             deliver_notice = getattr(self.comms, "deliver_outbound_notice", None)
-            if callable(deliver_notice):
-                reply = await deliver_notice(
-                    message,
-                    check_existing=int(row.get("attempts") or 0) > 1,
-                )
-            else:
-                # Small in-process test transports and older adapters expose
-                # only the established tell seam. Production Comms always has
-                # deliver_outbound_notice, which is where marker scans live.
-                reply = await self.comms.tell(message)
+            async with self._lease_renewed(row):
+                if callable(deliver_notice):
+                    reply = await deliver_notice(
+                        message,
+                        check_existing=int(row.get("attempts") or 0) > 1,
+                    )
+                else:
+                    # Small in-process test transports and older adapters expose
+                    # only the established tell seam. Production Comms always has
+                    # deliver_outbound_notice, which is where marker scans live.
+                    reply = await self.comms.tell(message)
         except Exception as exc:  # noqa: BLE001 - durable failure state below
             if desk_copy:
                 outcome = await self._attempted_desk_copy(row)
@@ -662,6 +669,7 @@ class OutboundNoticeQueue:
                     row,
                     "tell_row_missing: no delivery proof row (never persisted or pruned)",
                     "inspect the recipient transcript for the notice marker; resend deliberately only if absent",
+                    undeliverable=True,
                 )
                 return "terminal"
             authoritative_negative = proof_pending and reply.get("proof_state") == "pending"
@@ -688,12 +696,39 @@ class OutboundNoticeQueue:
             row = completed
         else:
             committed = await self.store.complete_outbound_notice(str(row["notice_id"]), owner=self.owner)
-            if committed and kind == NOTICE_KIND_LANE_DIGEST and self.front_desk_digest is not None:
+            if not committed:
+                # A reclaim found the row already completed; its callbacks ran then.
+                return "delivered"
+            if kind == NOTICE_KIND_LANE_DIGEST and self.front_desk_digest is not None:
                 self.front_desk_digest.record_notice(row, "delivered", proof_event_id=reply.get("proof_event_id"))
         callback = self._delivered_callbacks.get(kind)
         if callback is not None:
             await callback(row)
         return "delivered"
+
+    @asynccontextmanager
+    async def _lease_renewed(self, row: dict[str, Any]):
+        """Keep this owner's claim while a pane step outlives the lease."""
+        lease_s = max(0.1, float(self.config.lease_s))
+
+        async def renew() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(lease_s / 3)
+                    if await self.store.claim_outbound_notice(
+                            str(row["notice_id"]), owner=self.owner, lease_s=lease_s, renew=True) is None:
+                        return
+            except (sqlite3.Error, TimeoutError):
+                # The pane step continues; a lost renewal only reopens the reclaim race.
+                log.warning("outbound notice lease renewal failed notice=%s", row["notice_id"], exc_info=True)
+
+        task = asyncio.create_task(renew())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def _attempted_desk_copy(self, row, *, proof_pending=False):
         """Once attempted, enter only original-generation evidence reconciliation."""
@@ -754,6 +789,9 @@ class OutboundNoticeQueue:
         authoritative_negative: bool = False, digest_readback: bool = True,
     ) -> str:
         attempts = max(1, int(row.get("attempts") or 1))
+        # Proof-bound outcomes (digest readback, the answer bound, a closed
+        # recipient) run first; still-unknown proof then settles as unproved.
+        settle_due = proof_pending and self._past_settle_deadline(row)
         from work_item_tracking import resolved_notice
 
         metadata = row.get("metadata") or {}
@@ -796,6 +834,8 @@ class OutboundNoticeQueue:
             if proof_pending and not (
                 authoritative_negative and await self._terminal_proof_negative(row)
             ):
+                if settle_due:
+                    return await self._settle_unproved(row)
                 attempts = self.config.max_attempts - 1
             else:
                 await self._terminal(
@@ -804,6 +844,9 @@ class OutboundNoticeQueue:
                     "inspect transport and replay deliberately", undeliverable=True,
                 )
                 return "terminal"
+        if settle_due and not (digest_readback and row.get("kind") == NOTICE_KIND_LANE_DIGEST):
+            # A digest settles only after its original-generation readback at the bound.
+            return await self._settle_unproved(row)
         await self.store.fail_outbound_notice(
             str(row["notice_id"]),
             owner=self.owner,
@@ -823,6 +866,25 @@ class OutboundNoticeQueue:
         created = _epoch_from_iso(row.get("created_at"))
         return created is not None and time.time() - created >= PROOF_TERMINAL_BOUND_S
 
+    async def _settle_unproved(self, row: dict[str, Any]) -> str:
+        if await self._terminal(
+            row, f"unproved_after_deadline: no submission proof within {int(PROOF_SETTLE_S)}s",
+            "inspect the recipient transcript for the notice marker; never resend automatically",
+            undeliverable=True,
+        ):
+            return "terminal"
+        # Proof won the race; the next evidence-only claim completes it as delivered.
+        await self.store.fail_outbound_notice(
+            str(row["notice_id"]), owner=self.owner, error="submission_proof_pending",
+            next_attempt_at=time.time(), next_action="complete from the committed proof; never resend",
+        )
+        return "retry"
+
+    @staticmethod
+    def _past_settle_deadline(row: dict[str, Any]) -> bool:
+        created = _epoch_from_iso(row.get("created_at"))
+        return created is not None and time.time() - created >= PROOF_SETTLE_S
+
     async def _terminal_proof_negative(self, row: dict[str, Any]) -> bool:
         """A missing event is terminal only after time and lifecycle evidence."""
         if not self._past_proof_floor(row):
@@ -836,7 +898,7 @@ class OutboundNoticeQueue:
 
     async def _terminal(self, row: dict[str, Any], reason: str, next_action: str,
                         *, disposition: str | None = None, undeliverable: bool = False,
-                        failure_code: str | None = None) -> None:
+                        failure_code: str | None = None) -> bool:
         committed = await self.store.terminal_outbound_notice(
             str(row["notice_id"]),
             owner=self.owner,
@@ -846,6 +908,9 @@ class OutboundNoticeQueue:
             delivery_disposition={"hold": "next_wake", "drop": "dropped"}.get(disposition, disposition),
             terminal_transport_code=failure_code,
         )
+        if committed and row.get("kind") == "delivery_outcome":
+            log.warning("delivery outcome dropped notice=%s recipient=%s reason=%s",
+                        row.get("notice_id"), row.get("recipient_stream_id"), reason[:200])
         if (committed and undeliverable and row.get('kind') == NOTICE_KIND_LANE_DIGEST
                 and self.front_desk_digest is not None):
             self.front_desk_digest.record_notice(row, "failure", failure_detail="delivery")
@@ -856,11 +921,44 @@ class OutboundNoticeQueue:
             }, "notice", row["tell_id"])
             feature.record(fact, disposition, timing="next_wake" if disposition == "hold" else "dropped")
         callback = self._terminal_callbacks.get(str(row.get("kind") or ""))
-        if callback is not None:
+        if committed and callback is not None:
+            # A losing writer (lease lost to a reclaim) fires nothing.
             try:
                 await callback(row, reason, next_action)
             except Exception:  # noqa: BLE001 - terminal state is already durable
                 log.exception("outbound notice terminal callback failed notice=%s", row.get("notice_id"))
+        return bool(committed)
+
+    async def settle_expired_receipts(self) -> list[str]:
+        """One bounded pass over standalone receipts past the settle deadline.
+
+        Each family resumes after the last row it read, so rows the writer
+        refuses cannot hold the page, and a full page of one family leaves
+        half the budget to the other."""
+        from store import expired_send_candidates, expired_tell_candidates
+
+        cutoff = time.time() - PROOF_SETTLE_S
+        cursor = dict(self._receipt_cursor)
+        read = await self.store.read_feature(lambda conn: {
+            "tell": expired_tell_candidates(conn, cutoff, NOTICE_MAX_PER_PASS, cursor["tell"]),
+            "send": expired_send_candidates(conn, _iso_from_epoch(cutoff), NOTICE_MAX_PER_PASS, cursor["send"])})
+        tells = read["tell"][:NOTICE_MAX_PER_PASS - min(len(read["send"]), NOTICE_MAX_PER_PASS // 2)]
+        sends = read["send"][:NOTICE_MAX_PER_PASS - len(tells)]
+        for family, page in (("tell", tells), ("send", sends)):
+            more = len(read[family]) == NOTICE_MAX_PER_PASS or len(page) < len(read[family])
+            self._receipt_cursor[family] = page[-1][0] if more else 0
+        settled = []
+        # Each writer re-checks eligibility; a proof that committed first wins.
+        for _rowid, tell_id, digest in tells:
+            if await self.store.promote_tell_delivery(tell_id, digest, settle_unproved_before=cutoff):
+                settled.append(tell_id)
+                log.warning("standalone tell receipt settled unproved_after_deadline tell=%s", tell_id)
+        for _rowid, target, request in sends:
+            if await self.store.reconcile_send_receipt(target, request, settle_unproved_before=cutoff):
+                settled.append(f"send:{target}:{request}")
+                log.warning("standalone send receipt settled unproved_after_deadline to=%s request=%s",
+                            target, request)
+        return settled
 
     async def run_forever(self) -> None:
         """Restart sweep plus bounded periodic retry loop."""
@@ -874,6 +972,10 @@ class OutboundNoticeQueue:
                     else:
                         await asyncio.sleep(delay)
                 await self.drain_once()
+                try:
+                    await self.settle_expired_receipts()
+                except Exception:  # noqa: BLE001 - a failed receipt pass must not slow notice retries
+                    log.exception("standalone receipt settlement pass failed")
                 failures = 0
                 delay = NOTICE_INTERVAL_S
             except asyncio.CancelledError:
