@@ -9584,7 +9584,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     continue
                 pending = (latest["state"] == "accepted" and latest["delivery"] in PENDING_DELIVERIES
                            and latest["reason"] != "front_desk_held")
-                if already_bound and not pending:
+                # A deadline-settled attempt takes native proof once, as late_proof.
+                late = latest["delivery"] == SEND_UNPROVED_DELIVERY
+                if late and _send_late_proof(latest):
+                    continue
+                if already_bound and not (pending or late):
                     continue
                 key = (target, row["request_id"], row["receipt_id"])
                 physical = _physical_send_rows(conn, target, (row["request_id"], row["receipt_id"]))
@@ -9614,10 +9618,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                             continue
                 else:
                     continue
-                if proof is None:
+                if proof is None or (late and occurrence is None):
                     continue
                 settled = pending and occurrence is not None
-                if already_bound and not settled:
+                if already_bound and not (settled or late):
                     continue
                 attempts = latest["attempts"]
                 if already_bound and latest["delivery"] == "accepted":
@@ -9643,7 +9647,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     wire_digest=row["wire_digest"], display_text=row["display_text"], content_kind=row["content_kind"],
                     attachments_json=row["attachments_json"], delivery="landed" if settled else row["delivery"],
                     submission_confirmed=settled or bool(row["submission_confirmed"]),
-                    reason="late_user_proof" if settled else row["reason"],
+                    reason=("late_proof:native_user_proof" if late else
+                            "late_user_proof" if settled else row["reason"]),
                     attempts=attempts, created_at=iso_now(), from_stream_id=row["from_stream_id"],
                     actor_stream_id=row["actor_stream_id"], actor_trusted=bool(row["actor_trusted"]),
                     meta_json=json.dumps(meta, separators=(",", ":")))
