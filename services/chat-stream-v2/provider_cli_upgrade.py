@@ -176,6 +176,9 @@ UNCERTAIN_REPIN = frozenset({"provider_timeout", "account_host_unreachable"})
 UNRESOLVED = "upgrade_repin_unresolved"
 # An owned attempt record whose row state, scope or arguments disagree: never interpreted or replayed.
 CONFLICT = "upgrade_repin_record_conflict"
+# A forward step found the operation no longer rolling (an operator cancel won): no new forward effect starts;
+# the cell's journal is left for rollback.
+SUPERSEDED = "upgrade_superseded"
 # A transport ambiguity: if settlement proves the attempt committed, the commit is adopted as success.
 # Every other failure keeps its class policy after settlement (a hard failure still reverts).
 TRANSPORT = UNCERTAIN_REPIN | frozenset({"account_host_response_invalid"})
@@ -223,6 +226,13 @@ def owned_open(a, value):
             if status in ("open", "conflict"):
                 out.append((key, attempt, status))
     return out
+
+
+def outstanding(cell):
+    """Durable work a rollback must undo or clean up on a cell, whatever its planning state."""
+    return bool(cell["state"] == "rolled" or cell.get("candidate_generations") or cell.get("repin_intent")
+                or cell.get("release_select") or cell.get("intent") in ("services_down", "selected")
+                or cell.get("services_down"))
 
 
 def unresolved_step(found):
@@ -412,6 +422,8 @@ class Upgrades:
         self.tasks = {}
         self.stopping = False
         self.locks = {p: asyncio.Lock() for p in PROVIDERS}
+        self.wakes = set()
+        self.rollback_retry = {}
 
     # -- records ------------------------------------------------------------
 
@@ -431,9 +443,11 @@ class Upgrades:
         def commit(a):
             with transaction(a.conn):
                 stored = record(a.conn, value["provider"])
-                if (stored is not None and stored.get("operation_id") == value["operation_id"]
-                        and stored.get("record_revision", 0) != base):
-                    raise Step("upgrade_record_changed", state=stored.get("state"))
+                if stored is not None and stored.get("operation_id") == value["operation_id"]:
+                    if stored.get("record_revision", 0) != base:
+                        raise Step("upgrade_record_changed", state=stored.get("state"))
+                elif stored is not None and is_open(stored):
+                    raise Step("upgrade_record_changed", state=stored.get("state"), other_operation_id=stored.get("operation_id"))
                 if value["state"] in TERMINAL:
                     unresolved = owned_open(a, value)
                     if unresolved:
@@ -609,12 +623,26 @@ class Upgrades:
             prior = await self.promotion_receipt(value)
             if prior is not None:
                 return await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
-            if value["state"] in {"rolling_back"}:
-                self.launch(provider)  # a repeat cancel recovers a stalled rollback
-                return value
-            value = await self.transition(value, "rolling_back", reason="cancel", cancel_requested=True)
-            self.launch(provider)
-            return value
+            operation_id = value["operation_id"]
+            try:
+                for _ in range(5):
+                    if value["state"] in {"rolling_back"}:
+                        return value  # a repeat cancel; the wake below recovers a stalled rollback
+                    try:
+                        return await self.transition(value, "rolling_back", reason="cancel", cancel_requested=True)
+                    except Step as exc:
+                        # The driver won the write: retry this command against the same operation only.
+                        if exc.code != "upgrade_record_changed":
+                            raise
+                        value = await self.load(provider)
+                        if not is_open(value) or value["operation_id"] != operation_id:
+                            raise Step("provider_upgrade_not_open") from None
+                        prior = await self.promotion_receipt(value)
+                        if prior is not None:
+                            return await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
+                raise Step("upgrade_record_changed")
+            finally:
+                self.launch(provider)  # also when this request is cancelled after its write committed
 
     async def abandon(self, provider, ack, auth):
         if provider not in PROVIDERS:
@@ -650,10 +678,22 @@ class Upgrades:
     # -- the driver ------------------------------------------------------------
 
     def launch(self, provider):
-        task = self.tasks.get(provider)
-        if self.stopping or (task is not None and not task.done()):
+        """Make sure one driver will look at the current record: start one, or wake the running one."""
+        if self.stopping:
             return
-        self.tasks[provider] = asyncio.create_task(self.drive(provider))
+        task = self.tasks.get(provider)
+        if task is not None and not task.done():
+            self.wakes.add(provider)
+            return
+        self.tasks[provider] = asyncio.create_task(self.worker(provider))
+
+    async def worker(self, provider):
+        while True:
+            self.wakes.discard(provider)
+            await self.drive(provider)
+            # Checked and retired with no await in between, so a wake during the pass is never lost.
+            if self.stopping or provider not in self.wakes:
+                return
 
     async def resume(self):
         for provider in PROVIDERS:
@@ -673,12 +713,14 @@ class Upgrades:
 
     async def drive(self, provider):
         try:
+            pass_identity = None
             await self.service_debt(provider)
             retry_since, changed = None, 0
             while not self.stopping:
                 value = await self.load(provider)
                 if not is_open(value) or value["state"] == "parked":
                     return
+                pass_identity = (value["operation_id"], value["state"])
                 try:
                     if value["state"] == "staging":
                         await self.staging(value)
@@ -711,8 +753,17 @@ class Upgrades:
         except Exception as exc:  # noqa: BLE001 - an operation never dies silently
             log.exception("subsystem=provider_cli_upgrade action=driver_failed provider=%s", provider)
             value = await self.load(provider)
-            if is_open(value):
+            if not is_open(value) or value["state"] == "parked":
+                return
+            if pass_identity is not None and (value["operation_id"], value["state"]) != pass_identity:
+                self.wakes.add(provider)  # the failure belongs to a phase that is over: redispatch, never park
+                return
+            try:
                 await self.park(value, _code(exc), **(exc.detail if isinstance(exc, Step) else {}))
+            except Step as again:
+                if again.code != "upgrade_record_changed":
+                    raise
+                self.wakes.add(provider)
 
     async def service_debt(self, provider):
         """Restart services a crash left stopped outside a rolling cell's own recovery, before any other work."""
@@ -783,10 +834,19 @@ class Upgrades:
         if not await self.entry_unchanged(value):
             await self.park(value, "provider_entry_changed")
             return False
-        if value["mode"].get("canary_only") and value.get("rehearsal_complete"):
-            return False  # A rehearsal stops after its first cell; cancel reverses it.
+        if value["mode"].get("canary_only"):
+            # A rehearsal stops after its first rolled cell, also when a restart cut the stop write.
+            if any(c["state"] == "rolled" for c in value["cells"].values()):
+                if not value.get("rehearsal_complete"):
+                    await self.write({**value, "rehearsal_complete": True, "next_action": "provider cancel"},
+                                     {"rehearsal_complete": True})
+                return False
         pending = [k for k in value["order"] if value["cells"][k]["state"] in {"pending", "waiting_for_drain", "rolling"}]
         if not pending:
+            if value["mode"].get("canary_only"):
+                await self.transition(value, "failed_before_mutation", reason="rehearsal_no_eligible_cell",
+                                      next_action="no cell can be rehearsed; check eligibility, then rerun")
+                return False
             if value["mode"].get("catch_up"):
                 await self.transition(value, "done", next_action=None)
             else:
@@ -890,14 +950,16 @@ class Upgrades:
                     if (await self.load(value["provider"]))["state"] != "rolling":
                         return "reverted"
                 except Step as exc:
-                    if exc.code == UNRESOLVED or classify(exc.code) == "park":
-                        await self.park(await self.load(value["provider"]), exc.code, **{"cell": key, **exc.detail})
-                        return "parked"
-                    if classify(exc.code) != "retry":
+                    if exc.code not in (UNRESOLVED, CONFLICT) and classify(exc.code) not in ("park", "retry"):
                         raise
-                    await self.set_cell(await self.load(value["provider"]), key, last_outcome={"code": exc.code})
+                    value = await self.set_cell(await self.load(value["provider"]), key, last_outcome={"code": exc.code})
+                    if value["state"] != "rolling":
+                        return "stopped"  # a cancel won meanwhile: rollback decides, not this failure
+                    if exc.code in (UNRESOLVED, CONFLICT) or classify(exc.code) == "park":
+                        await self.park(value, exc.code, **{"cell": key, **exc.detail})
+                        return "parked"
                     if self.clock() - started >= RETRY_WINDOW and not exc.detail.get("other_operation"):
-                        await self.park(await self.load(value["provider"]), exc.code, cell=key)
+                        await self.park(value, exc.code, cell=key)
                         return "parked"
                     await self.sleep(RETRY_EVERY)
                 continue
@@ -905,16 +967,21 @@ class Upgrades:
                 await self.roll_once(value, key)
                 return "rolled"
             except Step as exc:
+                if exc.code == SUPERSEDED:
+                    return "stopped"
                 value = await self.load(value["provider"])
                 kind = classify(exc.code)
                 if exc.code == "provider_timeout":
                     timeouts += 1
                     kind = "retry" if timeouts <= 1 else "park"
-                await self.set_cell(value, key, last_outcome={"code": exc.code, **exc.detail})
-                value = await self.load(value["provider"])
+                value = await self.set_cell(value, key, last_outcome={"code": exc.code, **exc.detail})
+                if value["state"] != "rolling":
+                    return "stopped"  # a cancel won meanwhile: this forward failure takes no policy decision
                 if not await self.entry_unchanged(value):
                     # A manual pin-set governs at once; the operation parks instead of classifying the cell.
                     value = await self.set_cell(value, key, pending_failure=None)
+                    if value["state"] != "rolling":
+                        return "stopped"
                     await self.park(value, "provider_entry_changed", cell=key)
                     return "parked"
                 if kind == "hard":
@@ -923,6 +990,8 @@ class Upgrades:
                     return "reverted"
                 if kind == "park":
                     value = await self.set_cell(value, key, pending_failure=None)
+                    if value["state"] != "rolling":
+                        return "stopped"
                     await self.park(value, exc.code, **{"cell": key, **exc.detail})
                     return "parked"
                 if exc.detail.get("other_operation"):
@@ -930,8 +999,16 @@ class Upgrades:
                 elif self.clock() - started >= RETRY_WINDOW:
                     seats = await self.effects.seats(value["cells"][key]["host"], value["provider"],
                                                      value["cells"][key]["account"])
+                    value = await self.load(value["provider"])
+                    if value["state"] != "rolling":
+                        return "stopped"
                     if seats:
-                        await self.set_cell(value, key, state="waiting_for_drain", seats=seats)
+                        cell = value["cells"][key]
+                        if outstanding(cell) or cell["state"] == "rolling":
+                            # A cell with a journal stays rolling, so recovery or rollback still sees its work.
+                            await self.set_cell(value, key, seats=seats)
+                        else:
+                            await self.set_cell(value, key, state="waiting_for_drain", seats=seats)
                         return "waiting_for_drain"
                     detail = dict(exc.detail)
                     if exc.code == "account_repin_home_busy":
@@ -1131,6 +1208,7 @@ class Upgrades:
             await self.drained_launches(host, provider)
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
+            await self.forward_ok(provider, value["operation_id"])
             value = await self.set_cell(await self.load(provider), key, intent="services_down", services_down=True)
             stopped = True
             await self.effects.services(host, provider, value["operation_id"] + "-" + host, stop=True)
@@ -1139,6 +1217,7 @@ class Upgrades:
                 raise Step("upgrade_hold_lost")
             # The select's journal id is recorded before dispatch; every restore uses that same id.
             select_op = self.select_id(value, key)
+            await self.forward_ok(provider, value["operation_id"])
             value = await self.set_cell(await self.load(provider), key, intent="selected",
                                         release_select={"op": select_op, "confirmed": False})
             await self.effects.select(host, provider, cell["account"], select_op, release=release)
@@ -1147,10 +1226,11 @@ class Upgrades:
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
             pin = await self.target_pin(value)
+            value = await self.forward_ok(provider, value["operation_id"])
             await self.repin_to(value, key, pin, "provider upgrade " + value["operation_id"])
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
-            await self.run_canary(await self.load(provider), key, hold)
+            await self.run_canary(await self.forward_ok(provider, value["operation_id"]), key, hold)
             value = await self.set_cell(await self.load(provider), key, state="rolled", intent=None, seats=[],
                                         pending_failure=None)
         except Step as exc:
@@ -1159,19 +1239,27 @@ class Upgrades:
                 # Reread the hold: a canary failing after its hold was replaced is a retry.
                 if exc.code.startswith("upgrade_canary") and not await self.hold_is(host, hold):
                     failure = Step("upgrade_canary_hold_lost")
-            if exc.code not in (UNRESOLVED, CONFLICT):
+            if exc.code not in (UNRESOLVED, CONFLICT, SUPERSEDED):
                 await self.revert_or_defer(provider, key, hold)
         except Exception as exc:  # noqa: BLE001
             failure = Step(str(exc) or type(exc).__name__)
             await self.revert_or_defer(provider, key, hold)
         finally:
-            value = await self.load(provider)
-            if stopped:
-                await self.start_services(value, host)
-                await self.set_cell(await self.load(provider), key, services_down=None)
-            await self.drop_hold(await self.load(provider), host)
+            try:
+                if stopped:
+                    await self.start_services(await self.load(provider), host)
+                    await self.set_cell(await self.load(provider), key, services_down=None)
+            finally:
+                await self.drop_hold(await self.load(provider), host)  # also when the restart failed
         if failure is not None:
             raise failure
+
+    async def forward_ok(self, provider, operation_id):
+        """New forward work starts only while this same operation is still rolling."""
+        value = await self.load(provider)
+        if not is_open(value) or value["operation_id"] != operation_id or value["state"] != "rolling":
+            raise Step(SUPERSEDED)
+        return value
 
     def select_id(self, value, key):
         return value["operation_id"] + "-select-" + key.replace(":", "-") + "-" + str(
@@ -1310,14 +1398,20 @@ class Upgrades:
             target = active
         else:
             target = None
+        provider = value["provider"]
+        await self.service_debt(provider)
+        value = await self.load(provider)
         unresolved = {k for k, _, _ in await self.runtime.run(lambda a: owned_open(a, value))}
-        rolled = [k for k in reversed(value["order"]) if value["cells"][k]["state"] in {"rolled", "rolling"}
-                  or value["cells"][k].get("candidate_generations") or value["cells"][k].get("repin_intent")
-                  or k in unresolved]
+        rolled = [k for k in reversed(value["order"]) if outstanding(value["cells"][k]) or k in unresolved]
         waiting = False
         for key in rolled:
             value = await self.load(value["provider"])
             cell = value["cells"][key]
+            canary = value.get("canary")
+            if canary and canary.get("cell") == key:
+                # This operation's own canary seat is closed first; it is not an occupant to wait for.
+                await self.effects.close_canary(provider, canary)
+                value = await self.patch(value, lambda v: {**v, "canary": None})
             seats = await self.effects.seats(cell["host"], value["provider"], cell["account"])
             if seats:
                 await self.set_cell(value, key, seats=seats, rollback_waiting=True)
@@ -1325,17 +1419,34 @@ class Upgrades:
                 continue
             try:
                 await self.unroll(value, key, target)
+                self.rollback_retry.pop(provider, None)
             except Step as exc:
                 if classify(exc.code) == "retry" and exc.code not in (UNRESOLVED, CONFLICT):
                     waiting = True
+                    if exc.code != "upgrade_home_busy" and not exc.detail.get("other_operation"):
+                        # A persistent non-seat obstacle is bounded like a forward retry, then parks with its reason.
+                        since = self.rollback_retry.setdefault(provider, self.clock())
+                        if self.clock() - since >= RETRY_WINDOW:
+                            self.rollback_retry.pop(provider, None)
+                            await self.park(await self.load(provider), exc.code, **{**exc.detail, "cell": key})
+                            return False
                     continue
                 await self.park(await self.load(value["provider"]), exc.code, **{**exc.detail, "cell": key})
                 return False
         if waiting:
             await self.sleep(RETRY_EVERY)
             return True
-        value = await self.load(value["provider"])
-        cells = {k: ({**c, "state": "rolled_back"} if k in rolled else c) for k, c in value["cells"].items()}
+        value = await self.load(provider)
+        for host in list(value.get("holds") or {}):
+            await self.drop_hold(value, host)  # a hold recorded before its cell started rolling
+            value = await self.load(provider)
+        left = [k for k, c in value["cells"].items() if outstanding({**c, "state": None})]
+        if left or value.get("holds") or value.get("canary"):
+            await self.sleep(RETRY_EVERY)
+            return True  # durable work remains: never claim a rollback that has not happened
+        cells = {k: ({**c, "state": "rolled_back"} if k in rolled else
+                     {**c, "state": "pending"} if c["state"] in ("rolling", "waiting_for_drain") else c)
+                 for k, c in value["cells"].items()}
         await self.transition({**value, "cells": cells}, "rolled_back", candidate=None,
                               next_action="rerun the same command to try again")
         return False
@@ -1364,12 +1475,15 @@ class Upgrades:
                 pin = target or await self.runtime.run(current)
                 await self.repin_to(value, key, pin, "provider upgrade rollback " + value["operation_id"])
             value = await self.load(value["provider"])
-            await self.set_cell(value, key, state="rolled_back", candidate_generations=[], seats=[], rollback_waiting=False)
+            await self.set_cell(value, key, state="rolled_back", candidate_generations=[], seats=[], rollback_waiting=False,
+                                intent=None)
         finally:
-            if stopped:
-                await self.start_services(await self.load(value["provider"]), host)
-                await self.set_cell(await self.load(value["provider"]), key, services_down=None)
-            await self.drop_hold(await self.load(value["provider"]), host)
+            try:
+                if stopped:
+                    await self.start_services(await self.load(value["provider"]), host)
+                    await self.set_cell(await self.load(value["provider"]), key, services_down=None)
+            finally:
+                await self.drop_hold(await self.load(value["provider"]), host)
 
     async def promotion_receipt(self, value):
         """This operation's committed promotion receipt, or None. A receipt under its id that does not

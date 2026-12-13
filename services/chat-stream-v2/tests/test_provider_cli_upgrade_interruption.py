@@ -233,10 +233,11 @@ def test_g1_cancel_before_promotion_takes_ownership_rolls_back_on_revision_3(tmp
                 evidence(request, rows)
                 inconclusive("the barrier fired outside an unowned promotion")
             cancel = await concurrent_cancel(j)
+            # Promotion has not taken ownership, so the cancel must complete before the writer resumes.
+            await asyncio.wait([cancel], timeout=30)
             rows["cancel_while_paused"] = ack_of(cancel)
             gate["release"].set()
             rows["driver_end"] = repr(await j.idle())
-            await asyncio.wait([cancel], timeout=30)
             rows["cancel_ack"] = ack = ack_of(cancel)
             rows["final"] = final = await observe(j, "final")
             evidence(request, rows)
@@ -483,6 +484,12 @@ def test_g2_change_during_rollback_settlement_before_restore(tmp_path, monkeypat
             j.effects.hook = None
             j.cycles = 0
             rows["driver_end_cleared"] = repr(await j.reopen())
+            if (await j.record())["state"] == "parked":
+                # r18 (audit item 6): a persistent foreign hold is waited on for RETRY_WINDOW, then parks with its
+                # reason; once it clears, a repeat cancel resumes the rollback.
+                rows["parked_before_clear"] = (await j.record()).get("park_reason")
+                await j.upgrades.cancel(j.provider, AUTH)
+                rows["driver_end_recancel"] = repr(await j.idle())
             rows["converged"] = done = await observe(j, "after_clear")
             evidence(request, rows)
             assert done["state"] == "rolled_back" == done["terminal_receipt"] and done["active_pin_revision"] == 3, (done["state"], done["park_reason"])
