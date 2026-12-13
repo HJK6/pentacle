@@ -148,7 +148,9 @@ A ruling is recorded as one `v2_qa_adjudications` row carrying `ruling_id`, even
 when the verdict is unchanged; the commission row then stays as it was. A replay
 with the same report and ruling id inserts nothing and returns the stored row,
 and a different verdict under that ruling id is refused `qa_ruling_conflict`.
-Any other caller with `--ruling` is refused `qa_unauthorized`. `spec-issue show`
+Outside any seat, the CLI sends a `--ruling` adjudication on the configured
+operator credential; every other `spec-issue` mutation still needs a seat. Any
+other caller with `--ruling` is refused `qa_unauthorized`. `spec-issue show`
 lists the surface's adjudication rows, `ruling_id` included, under `adjudications`.
 
 The first adjudication permanently selects one representative report per

@@ -39,6 +39,7 @@ from .wsclient import (
     await_report_once,
     close_once,
     coordination_once,
+    operator_coordination_once,
     capacity_retry_once,
     screen_lease_once,
     external_work_once,
@@ -2260,16 +2261,19 @@ def unpark(args: argparse.Namespace) -> int:
     return _park_rpc(args, command="unpark")
 
 
-def _coordination_request(args: argparse.Namespace, payload: dict[str, object], *, needs_actor: bool = True) -> int:
+def _coordination_request(args: argparse.Namespace, payload: dict[str, object], *, needs_actor: bool = True,
+                          operator_ok: bool = False) -> int:
     config = load_config()
     actor = getattr(args, "from_stream_id", None) or discover_leader_stream_id_short(config)
-    if needs_actor and not actor:
+    if needs_actor and not actor and not operator_ok:
         print("agent-orch coordination: validation failed: stream_id_unknown", file=sys.stderr)
         return 2
     if actor:
         payload["from_stream_id"] = actor
+    # A seatless caller that may act as the operator goes out on the operator credential.
+    send = operator_coordination_once if operator_ok and not actor else coordination_once
     try:
-        response = asyncio.run(coordination_once(config, payload, timeout=float(getattr(args, "timeout", 30.0) or 30.0)))
+        response = asyncio.run(send(config, payload, timeout=float(getattr(args, "timeout", 30.0) or 30.0)))
     except TimeoutError:
         guidance = _receipt_recovery_guidance(_receipt_recovery_for_payload(payload))
         print(
@@ -2394,7 +2398,9 @@ def spec_issue(args: argparse.Namespace) -> int:
                       "diagnosis_id", "diagnosis", "pivot"):
             if getattr(args, field, None) is not None:
                 payload[field] = getattr(args, field)
-        return _coordination_request(args, payload, needs_actor=command != "show")
+        # A `--ruling` adjudication may come from the operator outside any seat.
+        return _coordination_request(args, payload, needs_actor=command != "show",
+                                     operator_ok=command == "adjudicate" and payload.get("ruling_id") is not None)
     if command == "list":
         return _coordination_request(
             args,
