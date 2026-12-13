@@ -26,8 +26,6 @@ from test_operator_wait_blocked_idle import (  # noqa: F401
     notices, tracking_clock, write_fixture,
 )
 
-SEAT = "hosta:v2-test"
-
 
 async def restart_notify(notify, comms, sessions, store, queue, tmp_path):
     await notify.stop()
