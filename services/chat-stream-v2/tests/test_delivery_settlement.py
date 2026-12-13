@@ -968,3 +968,59 @@ def test_ledger_get_keeps_explicit_zero_submission_attempts(clock):
             "WHERE tell_id='t-prepared'"), conn.commit()))
         assert (await _public_tell(store, "t-prepared"))["submission_attempts"] == 0
     _run(body)
+
+
+def test_replayed_put_keeps_the_settled_row(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        digest = await _pending_tell(store, "t-replay", age_s=PAST)
+        assert await queue.settle_expired_receipts() == ["t-replay"]
+        pending = {"tell_id": "t-replay", "delivery_status": "committed_pending_proof",
+                   "confirmation_status": "pending", "confirmation_pending": True}
+        await store.put_tell_delivery("t-replay", {"payload_digest": digest, "reply": dict(pending),
+                                                   "delivery": dict(pending)})
+        _assert_settled_readback(await _public_tell(store, "t-replay"))
+        assert await queue.settle_expired_receipts() == []
+    _run(body)
+
+
+def test_no_input_mark_keeps_the_settled_preparation(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        digest = await _pending_tell(store, "t-no-input", age_s=PAST)
+        await store.submit(lambda conn: (conn.execute(
+            "UPDATE v2_tell_deliveries SET reply=json_set(reply,'$.delivery.delivery_status','proof_unavailable',"
+            "'$.delivery.submission_attempts',0,'$.delivery.front_desk_attachment',json('{\"batch_ids\":[]}')) "
+            "WHERE tell_id='t-no-input'"), conn.commit()))
+        assert await queue.settle_expired_receipts() == ["t-no-input"]
+        assert await store.promote_tell_delivery("t-no-input", digest, transport_not_started=True)
+        saved = await store.get_tell_delivery("t-no-input")
+        assert saved["delivery"]["front_desk_no_input"] is True and saved["reply"]["settled_unproved_at"]
+        _assert_settled_readback(await _public_tell(store, "t-no-input"))
+    _run(body)
+
+
+@pytest.mark.parametrize("stored,verified,expected", [
+    ("unproved_after_deadline", False, "unproved_after_deadline"),
+    ("unproved_after_deadline", True, "late_proof"),
+    ("late_proof", False, "late_proof"),
+    ("late_proof", True, "late_proof"),
+])
+def test_settled_row_rule_for_every_write(stored, verified, expected):
+    from store import _tell_settlement, _write_tell_envelope
+    prior = {"reply": {"confirmation_status": stored, "settled_unproved_at": "2026-12-13T00:00:00Z"},
+             "delivery": {"confirmation_status": stored}}
+    written = {"reply": {"confirmation_status": "pending", "confirmation_pending": True},
+               "delivery": {"confirmation_status": "confirmed", "confirmation_pending": False}}
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE v2_tell_deliveries (tell_id TEXT, reply TEXT)")
+    conn.execute("CREATE TABLE v2_outbound_notices (tell_id TEXT, terminal_reason TEXT, delivered_at TEXT, "
+                 "metadata TEXT)")
+    conn.execute("INSERT INTO v2_tell_deliveries VALUES ('t', '{}')")
+    _write_tell_envelope(conn, "t", written, _tell_settlement(prior), verified=verified)
+    saved = json.loads(conn.execute("SELECT reply FROM v2_tell_deliveries").fetchone()[0])
+    for part in ("reply", "delivery"):
+        assert (saved[part]["confirmation_status"], saved[part]["confirmation_pending"],
+                saved[part]["do_not_resubmit"]) == (expected, False, True)
+        assert saved[part].get("late_proof", False) is (expected == "late_proof")
+    assert saved["reply"]["settled_unproved_at"] == "2026-12-13T00:00:00Z"
