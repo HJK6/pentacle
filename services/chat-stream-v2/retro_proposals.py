@@ -350,6 +350,9 @@ def claim_one(conn, report_id, ordinal, now, out):
         prior = one(conn, 'SELECT state,attempt FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
         if prior and prior['state'] != 'not_sent':
             out['uncertain' if prior['state'] == 'claimed' else 'skipped'].append(ordinal)
+            if prior['state'] == 'claimed':
+                out.setdefault('uncertain_claims', []).append({'ordinal': ordinal, 'proposal_id': row['proposal_id'],
+                                                               'version': version, 'attempt': prior['attempt']})
             return None
         attempt = prior['attempt'] + 1 if prior else 1
         if prior:
@@ -370,7 +373,7 @@ def claim_approved(conn, report_id, now):
 
     The caller then settles each claim with the attempt it was given: done once it was handed on, not_sent if
     it was not."""
-    out = {'claimed': [], 'uncertain': [], 'skipped': []}
+    out = {'claimed': [], 'uncertain': [], 'uncertain_claims': [], 'skipped': []}
     with txn(conn):
         for ordinal in ordinals_of(conn, report_id):
             record = claim_one(conn, report_id, ordinal, now, out)
@@ -439,13 +442,17 @@ def snapshot(conn, report_id):
         raise ValueError('retro_report_not_found')
     groups = {'approved': [], 'pending': [], 'discussing': [], 'rejected': [], 'withdrawn': [], 'suppressed': []}
     for row in many(conn, 'SELECT * FROM v2_retro_proposal WHERE report_id=? ORDER BY ordinal', (report_id,)):
-        dispatch = one(conn, 'SELECT state,ref FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], row['current_version']))
+        dispatch = one(conn, 'SELECT state,ref,attempt FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], row['current_version']))
         groups[row['state']].append({'ordinal': row['ordinal'], 'proposal_id': row['proposal_id'], 'version': row['current_version'],
                                      'change': version_of(conn, row['proposal_id'], row['current_version'])['change'],
-                                     'dispatch': dispatch and dispatch['state'],
+                                     'dispatch': dispatch and dispatch['state'], 'attempt': dispatch and dispatch['attempt'],
                                      **({'reason': row['suppressed_reason']} if row['state'] == 'suppressed' else {})})
+    # Every claim still waiting for its settlement, whatever version it was made for: a revision or a withdrawal
+    # never hides it, and it carries the attempt a settlement must name.
+    open_claims = many(conn, "SELECT p.ordinal,d.proposal_id,d.version,d.attempt FROM v2_retro_dispatch d JOIN v2_retro_proposal p "
+                             "USING(proposal_id) WHERE p.report_id=? AND d.state='claimed' ORDER BY p.ordinal,d.version", (report_id,))
     return {'report_id': report_id, 'report_message_id': report['report_message_id'], 'state': report['state'],
-            'proposals': sum(len(v) for v in groups.values()), **groups}
+            'proposals': sum(len(v) for v in groups.values()), 'claims': open_claims, **groups}
 
 
 def record_feedback(conn, report_id, ordinal, kind, note, source_message_id, now):

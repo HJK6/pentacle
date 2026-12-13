@@ -66,7 +66,8 @@ computed from the time of the pass. Evidence is appended only when it changes, s
   minutes. The third failure in a row in `on` mode raises one persistent `fleet_check_fault` notice to the
   desk; observe mode records the failures without a notice. A successful pass clears the failure count and
   ends the fault episode, so a later run of three failures raises a new fault.
-- Scans are bounded: at most 500 lanes per pass, keyed observation reads for their items, and at most 500
+- Scans are bounded: at most 500 lanes per pass (more is reported as `lanes_unscanned` in the evidence and the
+  outstanding reason, and an open lane that was not reached keeps its episode), keyed observation reads for their items, and at most 500
   evidence rows kept per check. The full scan runs on a reader. The writer only rechecks the few lanes about
   to be notified, with keyed reads of their items and of the seats that may claim them. A keyed recheck judges
   at most 200 items. Items past that are never inferred unowned: they are not notified, they stay pending,
@@ -119,7 +120,10 @@ Private deployment config is one owner-only JSON file named by `PENTACLE_GUIDANC
 pass: `repo`, `packet_dir` and `scopes` (every scope the deployment wants read, passed to the selector's
 `Config` unchanged; there is no default, and a missing, unreadable or invalid file is a counted failure with its
 own code, never a silent pass). Optional, type-checked: `ref`, `exclude`, `max_commits`, `max_part_bytes`,
-`initial_since`, `initial_from`, `fallback_since`. The daily time is the `guidance` anchor in
+`initial_since`, `initial_from`, `fallback_since`. `max_commits` and `max_part_bytes` must be at least 1,
+`exclude` entries must be strings, a scope names a file or a directory with or without a trailing slash, and an
+`initial_from` that does not resolve is a counted failure (`guidance_initial_from_missing`), never a read of the
+whole history. The daily time is the `guidance` anchor in
 `PENTACLE_FLEET_CHECKS_CONFIG` (see above), kept in local time across both daylight transitions.
 
 A pass is two halves. On a reader, `collect` plans the pass: every git read, the batch and the staged packet file.
@@ -156,5 +160,7 @@ for review before the fleet has 500 active lanes, and re-measure with goal obser
 ## Rollback
 
 Set the check's mode to `off`, or run `agent-orch heartbeat check-remove <key>`. The tables
-`v2_fleet_check_state`, `v2_fleet_check_evidence` and `v2_fleet_gap` are additive and may stay in an older
-daemon's database. An older daemon ignores the settings and the `fleet_gap` and `fleet_check_fault` notices.
+`v2_fleet_check_state`, `v2_fleet_check_evidence` and `v2_fleet_gap` (and, for guidance, `v2_guidance_cursor`,
+`v2_guidance_batch` and `v2_guidance_gap`) are additive and may stay in an older daemon's database. An older
+daemon ignores the settings and the `fleet_gap`, `fleet_check_fault` and `guidance_batch` notices. Set the checks
+`off` first so no such notice is queued when the older daemon starts.

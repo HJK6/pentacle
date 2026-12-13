@@ -40,12 +40,12 @@ FAULT_AFTER = 3
 LIST_LIMIT = 50
 LANE_LIMIT = 500
 KEYED_LIMIT = 200
+SCAN_LIMIT = 5000
 EVIDENCE_KEEP = 500
 GAP_NOTICE, FAULT_NOTICE = tags.CHECK_NOTICE_KINDS
 GUARD_RELEASED = "fleet_gap_released"
 TRANSFER_DONE = ("committed", "complete", "cancelled", "failed", "expired")
 LEAD_ROLES = {"lead", "nexus"}
-ERRORS = (TimeoutError, sqlite3.Error, OSError, ValueError)
 CONFIG_ENV = "PENTACLE_FLEET_CHECKS_CONFIG"
 CLOCK_TIME = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 
@@ -138,15 +138,17 @@ def seat_facts(rows, desk, now):
     return owners, uncertain, seats, waits
 
 
-def classify(conn, now, desk, *, only=None, items=None):
+def classify(conn, now, desk, *, only=None, items=None, notes=None):
     """Verdict per open working lane: gap, covered, healthy, excluded, idle or unknown. Reads only.
 
     Membership is always the effective membership now. With no `only` this is the full, bounded scan and it belongs
     on a reader: it raises ValueError when the work index is unavailable, so the caller's backoff and fault path
     takes over. With `only` (lanes) and optionally `items` (lane to the items asked about) it is a keyed recheck,
     small enough for the writer. A keyed recheck judges at most KEYED_LIMIT items; the rest come back under the
-    lane's `unchecked`, never judged and never assumed unowned.
+    lane's `unchecked`, never judged and never assumed unowned. A scan that reaches one of its read limits says so
+    in `notes` (a list the caller may pass) instead of silently looking at less.
     """
+    notes = [] if notes is None else notes
     keyed = only is not None
     query = "SELECT lane_id,title,bound_stream_id,bound_generation FROM v2_assistant_composite_lanes WHERE work_state='active'"
     if keyed:
@@ -154,7 +156,10 @@ def classify(conn, now, desk, *, only=None, items=None):
         lanes = [dict(row) for row in conn.execute(
             query + f" AND lane_id IN ({','.join('?' * len(wanted))}) ORDER BY lane_id", wanted)] if wanted else []
     else:
-        lanes = [dict(row) for row in conn.execute(query + " ORDER BY lane_id LIMIT ?", (LANE_LIMIT,))]
+        lanes = [dict(row) for row in conn.execute(query + " ORDER BY lane_id LIMIT ?", (LANE_LIMIT + 1,))]
+        if len(lanes) > LANE_LIMIT:
+            lanes = lanes[:LANE_LIMIT]
+            notes.append("lanes_unscanned")
     verdicts = {}
     if not lanes:
         return verdicts
@@ -179,14 +184,19 @@ def classify(conn, now, desk, *, only=None, items=None):
     observations = _decode_observations(conn, specs, state) if state["available"] else {}
     owners, uncertain, seats, waits = seat_facts(attendance_rows_conn(conn, specs) if keyed else attendance_rows_conn(conn), desk, now)
     marks = ",".join("?" * len(specs))
-    deferred = {spec for spec, until in conn.execute(
-        "SELECT spec_id,until_at FROM v2_work_item_deferrals" + (f" WHERE spec_id IN ({marks})" if keyed else " LIMIT 5000"),
-        specs if keyed else ()) if (_epoch(until) or 0) > now}
+    rows = conn.execute("SELECT spec_id,until_at FROM v2_work_item_deferrals" + (f" WHERE spec_id IN ({marks})" if keyed else f" LIMIT {SCAN_LIMIT + 1}"),
+                        specs if keyed else ()).fetchall()
+    if not keyed and len(rows) > SCAN_LIMIT:
+        notes.append("deferrals_capped")
+    deferred = {spec for spec, until in rows[:SCAN_LIMIT] if (_epoch(until) or 0) > now}
     try:
-        moving = {row[0] for row in conn.execute(
+        rows = conn.execute(
             f"""SELECT s.source FROM v2_host_transfer_seats s JOIN v2_host_transfers t USING(command_id)
-                WHERE t.state NOT IN ({",".join("?" * len(TRANSFER_DONE))}) AND t.expires_at>? LIMIT 5000""",
-            (*TRANSFER_DONE, now))}
+                WHERE t.state NOT IN ({",".join("?" * len(TRANSFER_DONE))}) AND t.expires_at>? LIMIT {SCAN_LIMIT + 1}""",
+            (*TRANSFER_DONE, now)).fetchall()
+        if len(rows) > SCAN_LIMIT:
+            notes.append("transfers_capped")
+        moving = {row[0] for row in rows[:SCAN_LIMIT]}
     except sqlite3.OperationalError:
         moving = set()
 
@@ -262,11 +272,14 @@ class FleetHandler:
 
     def collect(self, conn, now, ctx):
         desk = ctx.desk_pair(conn)
-        return {"desk": list(desk) if desk else None, "lanes": classify(conn, now, desk)}
+        notes = []
+        lanes = classify(conn, now, desk, notes=notes)
+        return {"desk": list(desk) if desk else None, "lanes": lanes, "notes": sorted(set(notes))}
 
     def apply(self, conn, now, mode, collected, ctx):
         lanes = collected["lanes"]
-        episodes = self.track(conn, now, lanes)
+        limits = collected.get("notes", [])
+        episodes = self.track(conn, now, lanes, limited="lanes_unscanned" in limits)
         due = [(e, ripe) for e in episodes
                if (ripe := [s for s in sorted(e["seen"]) if s not in e["handled"] and now - e["seen"][s] >= GAP_AGE_S])]
         sends, associated, held, unchecked = [], {}, [], []
@@ -316,6 +329,9 @@ class FleetHandler:
                     "held": _cap(held)}
         if unchecked:
             evidence["unchecked"] = _cap(unchecked)
+        if limits:
+            # A scan that hit one of its read limits says so; it never reads as a clean pass.
+            evidence["limits"] = limits
         evidence["would_send" if mode == "observe" else "sent"] = _cap(
             [{"lane_id": e["lane_id"], "occurrence": e["occurrence"], "specs": specs[:LIST_LIMIT]}
              for e, _, specs in sends])
@@ -324,6 +340,8 @@ class FleetHandler:
         outstanding = self.outstanding(conn)
         if unchecked:
             outstanding = ", ".join(filter(None, [outstanding, f"{sum(len(u['specs']) for u in unchecked)} unchecked"]))
+        if limits:
+            outstanding = ", ".join(filter(None, [outstanding, "scan limited: " + " ".join(limits)]))
         return {"evidence": evidence, "outstanding": outstanding}
 
     @staticmethod
@@ -361,11 +379,17 @@ class FleetHandler:
             else:
                 entry["state"] = "unconfirmed"
 
-    def track(self, conn, now, lanes):
-        """Open, refresh and close gap episodes from the scanned verdicts. Bookkeeping only; nothing is sent."""
+    def track(self, conn, now, lanes, limited=False):
+        """Open, refresh and close gap episodes from the scanned verdicts. Bookkeeping only; nothing is sent.
+
+        When the scan stopped at its lane limit, an open lane that was simply not reached keeps its episode as it was:
+        not scanned is not resolved."""
         episodes = {e["lane_id"]: e for e in self.load(conn)}
         for lane_id, episode in episodes.items():
             verdict = lanes.get(lane_id)
+            if verdict is None and limited and conn.execute(
+                    "SELECT 1 FROM v2_assistant_composite_lanes WHERE lane_id=? AND work_state='active'", (lane_id,)).fetchone():
+                continue
             if verdict is not None and verdict["verdict"] == "gap":
                 specs = set(verdict["specs"])
                 episode["seen"] = {spec: episode["seen"].get(spec, now) for spec in sorted(specs)}
@@ -646,7 +670,7 @@ class FleetChecks:
         now = self.clock()
         try:
             collected = await self.store.read_feature(lambda conn: handler.collect(conn, now, ctx), slow=True)
-        except ERRORS as exc:
+        except Exception as exc:  # noqa: BLE001 - any failed read backs off; none may escape the heartbeat's wake
             return await self.write(lambda conn: self.failed(conn, key, self.clock(), exc))
         try:
             return await self.write(lambda conn: self.commit(conn, key, handler, collected, ctx))

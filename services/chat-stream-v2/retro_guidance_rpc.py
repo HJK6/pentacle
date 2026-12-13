@@ -58,8 +58,22 @@ def published_at(conn, stream, message_id):
     return row[0]
 
 
+def own_report(conn, stream, report_id=None, proposal_id=None):
+    """A report is reachable only from the conversation that opened it; any other caller sees it as absent."""
+    if report_id is None:
+        row = conn.execute('SELECT report_id FROM v2_retro_proposal WHERE proposal_id=?', (proposal_id,)).fetchone()
+        report_id = row and row[0]
+    found = conn.execute('SELECT conversation_id FROM v2_retro_report WHERE report_id=?', (report_id,)).fetchone()
+    if found is None or found[0] != stream:
+        raise ValueError('retro_report_not_found')
+
+
 def run(conn, stream, family, action, args, now):
     key = f'{family}.{action}'
+    if family == 'retro' and action not in ('open', 'decide', 'settle') and args.get('report_id') not in (None, ''):
+        own_report(conn, stream, report_id=args['report_id'])
+    if key == 'retro.settle' and args.get('proposal_id') not in (None, ''):
+        own_report(conn, stream, proposal_id=args['proposal_id'])
     if key == 'guidance.read':
         need(args, 'batch_id')
         packet = guidance_cursor.load_packet(conn, args['batch_id'])
