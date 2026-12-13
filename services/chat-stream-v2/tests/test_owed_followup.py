@@ -822,3 +822,88 @@ def test_snooze_restores_the_interval_anchor_across_a_restart(tmp_path):
         clock.at('2027-01-06T13:01:00Z'); await fresh.tick(); assert len(await nudges(h)) == 3
         assert (await fu(h, oid))['next_at'] == '2027-01-07T13:00:00.000000Z'
     run(tmp_path, body)
+
+
+# ---- evidence reuse and the idle probe ----
+
+def test_reused_evidence_for_a_different_change_is_refused(tmp_path):
+    async def body(h):
+        clock = setup(h); item = await remind(h, at='+1h', interval='1d', extra='unlimited'); oid = item['owed_id']
+        clock.advance(4000); await tick(h)
+        await h.route('s-1'); await owed(h, 'snooze', by_message='s-1', owed_id=oid, until='+3d')
+        before = await fu(h, oid)
+        for action, extra in (('snooze', {'until': '+5d'}), ('pause', {}), ('done', {}), ('cancel', {})):
+            with pytest.raises(ValueError, match='assistant_owed_evidence_invalid'):
+                await owed(h, action, by_message='s-1', owed_id=oid, **extra)
+        assert await fu(h, oid) == before
+        assert (await owed(h, 'show', owed_id=oid))['item']['state'] == 'open'
+        await owed(h, 'snooze', by_message='s-1', owed_id=oid, until='+3d')  # the exact replay stays a no-op
+        assert await fu(h, oid) == before
+    run(tmp_path, body)
+
+
+def writer_ticks(h, monkeypatch):
+    """Count the tick passes that take the writer (BEGIN IMMEDIATE)."""
+    calls, submit = [], h.store.submit
+    async def counted(fn, *a, **k):
+        if 'tick' in getattr(fn, '__qualname__', ''): calls.append(fn.__qualname__)
+        return await submit(fn, *a, **k)
+    monkeypatch.setattr(h.store, 'submit', counted)
+    return calls
+
+
+def test_a_promise_waiting_for_its_due_notice_never_takes_the_writer(tmp_path, monkeypatch):
+    async def body(h):
+        clock = setup(h); await h.route('a')
+        await owed(h, 'open', label='result', message_id='a', due='+1d', followup_interval='30m', followup_extra=1)
+        calls = writer_ticks(h, monkeypatch)
+        for _ in range(5): clock.advance(5); await tick(h)
+        assert calls == []
+    run(tmp_path, body)
+
+
+@pytest.mark.parametrize('how', ['done', 'cancel'])
+def test_a_closed_reminder_past_its_time_never_takes_the_writer(tmp_path, monkeypatch, how):
+    async def body(h):
+        clock = setup(h); item = await remind(h, at='+1h', interval='1d', extra='unlimited')
+        await h.route('stop'); await owed(h, how, by_message='stop', owed_id=item['owed_id'])
+        clock.advance(2 * 86400)
+        calls = writer_ticks(h, monkeypatch)
+        for _ in range(5): clock.advance(5); await tick(h)
+        assert calls == []
+    run(tmp_path, body)
+
+
+def test_a_promise_with_no_extra_left_never_takes_the_writer(tmp_path, monkeypatch):
+    async def body(h):
+        clock = setup(h); await h.route('a')
+        item = (await owed(h, 'open', label='result', message_id='a', due='+1m', followup_interval='30m', followup_extra=1))['item']
+        await h.route('m-1'); await owed(h, 'edit', owed_id=item['owed_id'], by_message='m-1', followup_interval='30m', followup_extra=0)
+        await mature_promise(h, item['owed_id']); await tick(h); await deliver_notices(h); await tick(h)
+        calls = writer_ticks(h, monkeypatch)
+        for _ in range(5): clock.advance(5); await tick(h)
+        assert calls == []
+    run(tmp_path, body)
+
+
+def test_a_null_extra_is_the_default_never_unlimited(tmp_path):
+    async def body(h):
+        setup(h)
+        item = await remind(h, at='+1h', interval='1d', extra=None)
+        assert (await fu(h, item['owed_id']))['max_extra'] == 0
+        await h.route('a')
+        p = (await owed(h, 'open', label='result', message_id='a', due='+1h', followup_interval='30m', followup_extra=None))['item']
+        assert (await fu(h, p['owed_id']))['max_extra'] == 1
+        await h.route('m-1'); await owed(h, 'edit', owed_id=p['owed_id'], by_message='m-1', followup_interval='1h', followup_extra=None)
+        assert (await fu(h, p['owed_id']))['max_extra'] == 1
+    run(tmp_path, body)
+
+
+def test_a_promise_opened_without_a_followup_says_so_on_edit(tmp_path):
+    async def body(h):
+        setup(h); await h.route('a')
+        p = (await owed(h, 'open', label='result', message_id='a', due='+1h'))['item']
+        await h.route('m-1')
+        with pytest.raises(ValueError, match='assistant_owed_followup_absent'):
+            await owed(h, 'edit', owed_id=p['owed_id'], by_message='m-1', followup_interval='1h')
+    run(tmp_path, body)

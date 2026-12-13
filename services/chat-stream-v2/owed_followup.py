@@ -6,6 +6,7 @@ tables so v2_assistant_owed keeps its shape. Delivery stays in assistant_owed.Ow
 """
 from __future__ import annotations
 import hashlib
+import json
 import re
 import os
 from datetime import date, datetime, time as clock_time, timedelta, timezone
@@ -28,7 +29,7 @@ DDL = ('''CREATE TABLE IF NOT EXISTS v2_assistant_owed_followup (
  body TEXT NOT NULL DEFAULT '', request_key TEXT NOT NULL DEFAULT '', interval_s INTEGER, local_time TEXT, tz TEXT, anchor TEXT,
  max_extra INTEGER, revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'active',
  next_at TEXT, next_occ TEXT, last_occ TEXT, cadence_at TEXT, snooze_until TEXT, sent INTEGER NOT NULL DEFAULT 0,
- last_sent_at TEXT, last_ref TEXT, last_evidence_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)''',
+ last_sent_at TEXT, last_ref TEXT, last_evidence_at TEXT, last_change TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)''',
        'CREATE INDEX IF NOT EXISTS idx_assistant_owed_followup_due ON v2_assistant_owed_followup(stream_id,state,next_at)',
        '''CREATE TABLE IF NOT EXISTS v2_assistant_owed_receipt (
  notice_key TEXT PRIMARY KEY, owed_id TEXT NOT NULL, revision INTEGER NOT NULL, occurrence TEXT NOT NULL,
@@ -122,7 +123,7 @@ def schedule(args):
         local_time(at); zone(tzname)
         if every is None: every = DAY
         if every % DAY: raise invalid()
-    count = extra(args.get('extra', 0))
+    count = extra(args['extra'] if args.get('extra') is not None else 0)
     if count != 0 and every is None: raise invalid()
     return {'interval_s': every, 'local_time': at, 'tz': tzname, 'max_extra': count}
 
@@ -172,7 +173,7 @@ def promise_setting(args):
     if args.get('followup_interval') is not None or args.get('followup_extra') is not None:
         if args.get('followup_interval') is None: raise invalid()
         return {'interval_s': interval(args['followup_interval']), 'local_time': None, 'tz': None,
-                'max_extra': extra(args.get('followup_extra', 1))}
+                'max_extra': extra(args['followup_extra'] if args.get('followup_extra') is not None else 1)}
     if os.environ.get(PROMISE_SWITCH, '').lower() in {'1', 'true', 'yes', 'on'}:
         return {'interval_s': PROMISE_DEFAULT['interval_s'], 'local_time': None, 'tz': None,
                 'max_extra': PROMISE_DEFAULT['max_extra']}
@@ -254,6 +255,15 @@ def reschedule(fu, now, *, min_date=None, base=None):
     return iso(now + timedelta(seconds=fu['interval_s'])), None
 
 
+CHANGE_KEYS = ('until', 'text', 'interval', 'local_time', 'tz', 'extra', 'at', 'followup_interval', 'followup_extra')
+
+
+def change_of(action, args):
+    """The change one operator message asked for, so a reused message is told from an exact replay."""
+    asked = {k: args[k] for k in CHANGE_KEYS if args.get(k) is not None}
+    return hashlib.sha256(json.dumps([action, asked], sort_keys=True, default=str).encode()).hexdigest()
+
+
 def act(conn, stream, action, args, now, nowdt):
     """Operator-evidenced change to one task reminder. Every action cites the operator message that asked for it."""
     mid = args.get('by_message')
@@ -262,12 +272,17 @@ def act(conn, stream, action, args, now, nowdt):
     oid = resolve_message(conn, stream, evidence, args.get('owed_id'))
     if args.get('owed_id') and args['owed_id'] != oid: raise ValueError('assistant_owed_reminder_mismatch')
     item = owed_items.get(conn, stream, oid); fu = row(conn, oid)
+    if not fu and action == 'edit' and item['state'] == 'open':
+        raise ValueError('assistant_owed_followup_absent: a follow-up is set when the promise is opened')
     if not fu or (fu['kind'] != 'task' and action != 'edit'): raise ValueError('assistant_owed_not_found')
     if item['state'] != 'open':
         if item['closed_ref'] == mid and item['closed_kind'] == {'done': 'done', 'cancel': 'cancelled'}.get(action): return item
         raise ValueError('assistant_owed_not_open: reminder already closed')
     if owed_items.instant(evidence['created_at']) <= owed_items.instant(item['source_at']): raise ValueError('assistant_owed_evidence_invalid')
-    if fu['last_ref'] == mid: return item
+    change = change_of(action, args)
+    if fu['last_ref'] == mid:
+        if fu['last_change'] == change: return item
+        raise ValueError('assistant_owed_evidence_invalid: that message already made a different change')
     if fu['last_evidence_at'] and evidence['created_at'] <= fu['last_evidence_at']: raise ValueError('assistant_owed_evidence_invalid')
     if action in ('done', 'cancel'):
         return owed_items.close_item(conn, stream, oid, 'done' if action == 'done' else 'cancelled', mid, None, now)
@@ -275,7 +290,7 @@ def act(conn, stream, action, args, now, nowdt):
     if fu['kind'] == 'promise':
         if args.get('followup_interval') is None: raise invalid()
         keep = 'unlimited' if fu['max_extra'] is None else fu['max_extra']
-        setting = promise_setting(dict(args, followup_extra=args.get('followup_extra', keep))); every, count = setting['interval_s'], setting['max_extra']
+        setting = promise_setting(dict(args, followup_extra=args['followup_extra'] if args.get('followup_extra') is not None else keep)); every, count = setting['interval_s'], setting['max_extra']
         armed = item['due_notice_at'] and iso(owed_items.instant(fu['last_sent_at'] or item['due_notice_at']) + timedelta(seconds=every))
         fields.update(interval_s=every, max_extra=count, next_at=armed if armed and remaining(dict(fu, max_extra=count)) else None)
     elif action == 'snooze':
@@ -308,6 +323,6 @@ def act(conn, stream, action, args, now, nowdt):
     else: raise ValueError('assistant_owed_action_invalid')
     if action in ('resume', 'edit') and fu['kind'] == 'task' and 'next_at' in fields: fields['cadence_at'] = fields['next_at']  # a snooze alone never moves the cadence
     sets = ','.join(k + '=?' for k in fields)
-    conn.execute(f'UPDATE v2_assistant_owed_followup SET {sets},revision=revision+1,last_ref=?,last_evidence_at=?,updated_at=? WHERE owed_id=?',
-                 (*fields.values(), mid, evidence['created_at'], iso(nowdt), oid))
+    conn.execute(f'UPDATE v2_assistant_owed_followup SET {sets},revision=revision+1,last_ref=?,last_evidence_at=?,last_change=?,updated_at=? WHERE owed_id=?',
+                 (*fields.values(), mid, evidence['created_at'], change, iso(nowdt), oid))
     return attach(conn, owed_items.get(conn, stream, oid))

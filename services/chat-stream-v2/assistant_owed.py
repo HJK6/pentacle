@@ -394,7 +394,9 @@ class OwedItems:
             binding=self.binding(conn)
             return bool(conn.execute('SELECT 1 FROM v2_assistant_owed AS o,'+UNMARKED+' LIMIT 1',(stream,)).fetchone()
                 or binding.get('stream_id') and binding.get('generation') and conn.execute(DUE,(stream,stamped)).fetchone()
-                or conn.execute("SELECT 1 FROM v2_assistant_owed_followup f WHERE f.stream_id=? AND f.state='active' AND (f.next_at<=? OR (f.kind='promise' AND f.next_at IS NULL AND f.sent=0)) LIMIT 1",(stream,stamped)).fetchone()
+                # Only what followups() would act on: an open item, and a promise to arm only once its due notice is delivered.
+                or conn.execute("SELECT 1 FROM v2_assistant_owed_followup f JOIN v2_assistant_owed o ON o.owed_id=f.owed_id WHERE f.stream_id=? AND f.state='active' AND o.state='open' "
+                    "AND (f.next_at<=? OR (f.kind='promise' AND f.next_at IS NULL AND f.sent=0 AND o.due_notice_at IS NOT NULL AND (f.max_extra IS NULL OR f.max_extra>0))) LIMIT 1",(stream,stamped)).fetchone()
                 or conn.execute("SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND delivered_at IS NOT NULL AND json_extract(metadata,'$.followup')=1 "
                     "AND NOT EXISTS (SELECT 1 FROM v2_assistant_owed_receipt r WHERE r.notice_key=json_extract(metadata,'$.owed_id')||':'||json_extract(metadata,'$.revision')||':'||json_extract(metadata,'$.occurrence')) LIMIT 1",(stream,)).fetchone())
         try:
