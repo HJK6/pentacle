@@ -20,6 +20,7 @@ import time
 from typing import Any, Callable
 
 from message_envelopes import build_notice_body
+from submission_events import RULING_NOT_PENDING
 
 log = logging.getLogger(__name__)
 
@@ -331,7 +332,7 @@ ADVERSE_TERMINAL_REASONS = (
 # Feature-owned supersessions: the notice's subject was answered or replaced,
 # so nothing needed is lost. comms raises the ruling case as unknown_session.
 SUPERSESSION_TRANSPORT_CODES = frozenset({"assistant_ruling_overdue_stale", "pool_notice_stale"})
-SUPERSESSION_REASONS = ("ruling request no longer pending",)
+SUPERSESSION_REASONS = (RULING_NOT_PENDING,)
 # outbound_notices._TERMINAL_CODES minus account_pool_control.POOL_ERRORS and
 # the supersession codes (pinned by test).
 ADVERSE_TRANSPORT_CODES = frozenset({

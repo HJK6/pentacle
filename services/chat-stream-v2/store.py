@@ -996,10 +996,12 @@ def _send_receipt_row(
 
 
 def _pending_tell_payload(payload):
-    """The tell envelope is committed and still awaits proof."""
+    """The tell envelope still awaits proof: committed (status ``pending``) or
+    prepared before its paste (``confirmation_pending`` with no status yet)."""
     reply, delivery = payload.get("reply"), payload.get("delivery")
     return (isinstance(reply, dict) and isinstance(delivery, dict)
-            and reply.get("confirmation_status") == "pending"
+            and (reply.get("confirmation_status") == "pending"
+                 or ("confirmation_status" not in reply and reply.get("confirmation_pending") is True))
             and reply.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
             and delivery.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES)
 
@@ -1041,7 +1043,9 @@ def expired_tell_candidates(conn, cutoff, limit, after_rowid=0):
         "SELECT rowid, tell_id, json_extract(reply,'$.payload_digest') FROM v2_tell_deliveries "
         "WHERE rowid>? AND created_at<? AND json_valid(reply) "
         "AND json_type(reply,'$.payload_digest')='text' "
-        "AND json_extract(reply,'$.reply.confirmation_status')='pending' "
+        "AND (json_extract(reply,'$.reply.confirmation_status')='pending' "
+        "OR (json_type(reply,'$.reply.confirmation_status') IS NULL "
+        "AND json_type(reply,'$.reply.confirmation_pending')='true')) "
         f"AND json_extract(reply,'$.reply.delivery_status') IN ({marks}) "
         f"AND json_extract(reply,'$.delivery.delivery_status') IN ({marks}) "
         "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id) "

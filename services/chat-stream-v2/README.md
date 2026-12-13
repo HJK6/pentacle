@@ -307,11 +307,14 @@ input keeps its original IDs and is never resent.
   state stays as it was. The tell row the notice owns settles in the same
   transaction, so `agent-orch ledger get` shows the same outcome.
 - A managed desk copy settles in the same step that applies its attempt
-  bound, with `settlement_basis` `settle_deadline_passed`.
+  bound, with `settlement_basis` `settle_deadline_passed`. Its prepared tell
+  row settles in the same transaction; the row still records no committed
+  input.
 - A standalone `tell` that no outbox notice owns settles in the queue's
   periodic pass, at most 32 rows each 5 s tick, through the tell promotion
   writer. `agent-orch ledger get <tell_id>` then shows `confirmation_status`
-  `unproved_after_deadline` with `do_not_resubmit` kept. Proof that commits
+  `unproved_after_deadline`, `confirmation_pending` false and
+  `do_not_resubmit` kept; after a late proof it shows `late_proof`. Proof that commits
   first wins. Proof promoted afterwards is recorded on the same row as
   `late_proof`.
 - A standalone `send` settles in the same pass. Tells and sends each get at

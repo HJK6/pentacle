@@ -1296,6 +1296,12 @@ def _tell_audit_record(record: dict[str, Any]) -> dict[str, Any]:
     submission_confirmed = delivery.get("submission_confirmed")
     if submission_confirmed is None:
         submission_confirmed = reply.get("submission_confirmed")
+    # Confirmation evidence (pending, settled unproved or late proof), when recorded.
+    confirmation = {
+        key: reply[key] if key in reply else delivery[key]
+        for key in ("confirmation_status", "confirmation_pending", "do_not_resubmit", "late_proof")
+        if key in reply or key in delivery
+    }
     return {
         "ledger_row_id": int(row_id) if isinstance(row_id, int) and not isinstance(row_id, bool) else row_id,
         "tell_id": tell_id,
@@ -1329,6 +1335,7 @@ def _tell_audit_record(record: dict[str, Any]) -> dict[str, Any]:
             delivery.get("request_payload_hash") or record.get("payload_digest") or ""
         ),
         "recorded_at": record.get("created_at"),
+        **confirmation,
     }
 
 

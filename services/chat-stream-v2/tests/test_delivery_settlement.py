@@ -182,7 +182,7 @@ def test_transport_terminal_enqueues_one_outcome(clock):
 
 
 @pytest.mark.parametrize("code,message", [
-    ("unknown_session", "ruling request no longer pending"),
+    ("unknown_session", store_routing.RULING_NOT_PENDING),
     ("assistant_ruling_overdue_stale", "overdue ruling notice is no longer current"),
     ("pool_notice_stale", "pool_notice_stale"),
 ])
@@ -309,7 +309,7 @@ def test_adverse_transport_codes_track_terminal_codes_minus_pool_refusals():
 
 # Managed desk copies -----------------------------------------------------
 
-def _managed(tmp_path, notice_age, attempt_age, claims):
+def _managed(tmp_path, notice_age, attempt_age, claims, linked=None):
     from notification_answer_fixture import fixture
     from store_lifecycle_authority import front_desk_spec
     from test_front_desk_digest import HOST, _desk, _iso
@@ -359,12 +359,22 @@ def _managed(tmp_path, notice_age, attempt_age, claims):
             outcomes = await _outcomes(store)
             # Only the outcome notice may be pasted; the original is never resent.
             assert all(p.startswith("[pentacle-notice:outcome:") for p in provider.pastes)
+            if linked is not None:
+                linked.update(stored=await store.get_tell_delivery(notice_id),
+                              public=await _public_tell(store, notice_id))
             return saved, outcomes
     return asyncio.run(run())
 
 
 def test_managed_copy_settles_after_deadline(tmp_path):
-    saved, outcomes = _managed(tmp_path, notice_age=PAST, attempt_age=39, claims=1)
+    linked = {}
+    saved, outcomes = _managed(tmp_path, notice_age=PAST, attempt_age=39, claims=1, linked=linked)
+    # The prepared receipt settles with its notice and claims no input.
+    reply, delivery = linked["stored"]["reply"], linked["stored"]["delivery"]
+    assert (reply["confirmation_status"], reply["confirmation_pending"]) == ("unproved_after_deadline", False)
+    assert (reply["action_committed"], delivery["delivery_status"], delivery["submission_attempts"]) == (
+        False, "proof_unavailable", 0)
+    _assert_settled_readback(linked["public"])
     assert saved["terminal_reason"] == "unproved_after_deadline" and not saved["delivered_at"]
     assert json.loads(saved["metadata"])["attempted_delivery_failure"]["settlement_basis"] == "settle_deadline_passed"
     assert [o["dedupe_key"] for o in outcomes] == [f"outcome:{saved['notice_id']}"]
@@ -377,8 +387,11 @@ def test_managed_copy_before_deadline_keeps_rearm(tmp_path):
 
 
 def test_managed_attempt_bound_terminal_enqueues_one_outcome(tmp_path):
-    saved, outcomes = _managed(tmp_path, notice_age=40, attempt_age=39, claims=9)
+    linked = {}
+    saved, outcomes = _managed(tmp_path, notice_age=40, attempt_age=39, claims=9, linked=linked)
     assert saved["terminal_reason"] == "submission_proof_unavailable"
+    # Not a deadline settlement: the prepared receipt is left as it was.
+    assert linked["stored"]["reply"]["confirmation_pending"] is True
     assert [o["dedupe_key"] for o in outcomes] == [f"outcome:{saved['notice_id']}"]
 
 
@@ -521,7 +534,36 @@ def test_outbox_settlement_settles_its_linked_tell_row(clock):
             assert saved[part]["confirmation_status"] == "unproved_after_deadline"
             assert saved[part]["confirmation_pending"] is False
             assert saved[part]["do_not_resubmit"] is True
+        _assert_settled_readback(await _public_tell(store, "n-linked-row"))
         assert await queue.settle_expired_receipts() == []
+    _run(body)
+
+
+async def _public_tell(store, tell_id):
+    """The public readback: the ledger_get RPC behind `agent-orch ledger get`."""
+    from ledger import Ledger
+    result = await Ledger(store).ledger_get({"tell_id": tell_id})
+    assert result["type"] == "ledger_get.ok"
+    return result["tell"]
+
+
+def _assert_settled_readback(tell):
+    assert tell["confirmation_status"] == "unproved_after_deadline"
+    assert tell["confirmation_pending"] is False and tell["do_not_resubmit"] is True
+
+
+def test_ledger_get_shows_settled_standalone_tell_and_late_proof(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        digest = await _pending_tell(store, "t-public", age_s=PAST)
+        assert (await _public_tell(store, "t-public"))["confirmation_status"] == "pending"
+        assert await queue.settle_expired_receipts() == ["t-public"]
+        _assert_settled_readback(await _public_tell(store, "t-public"))
+        proof = {"proof_state": "proven", "proof_event_id": 11, "proof_event_at": "2026-12-13T00:00:00Z"}
+        assert await store.promote_tell_delivery("t-public", digest, proof=proof) is not None
+        late = await _public_tell(store, "t-public")
+        assert (late["confirmation_status"], late["late_proof"], late["do_not_resubmit"]) == (
+            "late_proof", True, True)
     _run(body)
 
 
@@ -590,6 +632,9 @@ def test_outbox_proof_after_settlement_recorded_as_late_proof_no_resend(clock):
         assert (row["terminal_at"], row["terminal_reason"], row["delivered_at"]) == (
             settled["terminal_at"], settled["terminal_reason"], None)
         assert json.loads(row["metadata"])["late_proof"]["proof_event_id"] == 9
+        tell = await _public_tell(store, "n-late-proof")
+        assert (tell["confirmation_status"], tell["late_proof"], tell["do_not_resubmit"]) == (
+            "late_proof", True, True)
         assert await queue.deliver_now("n-late-proof") is False
         assert comms.calls == 1 and len(await _outcomes(store)) == 1
         assert notice["notice_id"] == "n-late-proof"

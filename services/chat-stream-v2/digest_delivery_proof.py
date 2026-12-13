@@ -345,6 +345,9 @@ def _settle_managed(conn, claim, owner, receipt, max_attempts, retry_at, positiv
             "lease_owner=NULL,lease_until=NULL WHERE notice_id=?",
             (iso_now(), reason, reason, next_action, json.dumps(meta, sort_keys=True), row["notice_id"]),
         )
+        if reason == "unproved_after_deadline":
+            from store import settle_linked_tell_conn
+            settle_linked_tell_conn(conn, row["tell_id"])
         enqueue_delivery_outcome_conn(conn, {**row, "next_action": next_action}, reason)
         return {"state": "terminal"}
 
