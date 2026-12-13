@@ -203,7 +203,7 @@ def test_the_daemon_registers_exactly_the_desk_verbs():
     root = Path(rpc.__file__).parent
     assert 'retro_guidance' not in (root / 'server.py').read_text() and 'retro_guidance' not in (root / 'store.py').read_text()
     wiring = (root / 'main.py').read_text()
-    assert 'RetroGuidance(server)' in wiring and 'retro_guidance.wire_handlers()' in wiring and 'retro_guidance.attach(outbound)' in wiring
+    assert 'RetroGuidance(server)' in wiring and 'retro_guidance.wire_handlers()' in wiring and 'retro_guidance.attach(outbound, enabled=' in wiring
     assert sorted(rpc.VERBS) == sorted([
         'assistant.guidance.read', 'assistant.guidance.review', 'assistant.retro.open', 'assistant.retro.show', 'assistant.retro.decide',
         'assistant.retro.revise', 'assistant.retro.withdraw', 'assistant.retro.dispatch', 'assistant.retro.settle',
