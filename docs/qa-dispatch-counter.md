@@ -133,6 +133,26 @@ Shared spec tags alone grant no planner assignment or commission ownership. The
 reviewer cannot adjudicate its own report. These permissions grant no product
 implementation authority.
 
+Two paths reach a commission outside the coordinator lineage, so every phase has
+an adjudicator. The bound lead of a live lane whose membership names the spec may
+adjudicate any commission on that spec; it still needs the spec binding, and the
+phase checks are unchanged. The bound front desk, or a credential-authenticated
+operator, may adjudicate any commission with `--ruling <id>`:
+
+```sh
+agent-orch spec-issue adjudicate REPORT_ID --spec-id spec_pentacle__example \
+  --surface final --cycle 1 --valid --reason 'Front-desk ruling' --ruling e4428cad
+```
+
+A ruling is recorded as one `v2_qa_adjudications` row carrying `ruling_id`, even
+when the verdict is unchanged; the commission row then stays as it was. A replay
+with the same report and ruling id inserts nothing and returns the stored row,
+and a different verdict under that ruling id is refused `qa_ruling_conflict`.
+Outside any seat, the CLI sends a `--ruling` adjudication on the configured
+operator credential; every other `spec-issue` mutation still needs a seat. Any
+other caller with `--ruling` is refused `qa_unauthorized`. `spec-issue show`
+lists the surface's adjudication rows, `ruling_id` included, under `adjudications`.
+
 The first adjudication permanently selects one representative report per
 commission. Repeated adjudication is idempotent; a new report id for the same
 commission returns `qa_commission_report_conflict` with the representative id,

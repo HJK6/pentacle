@@ -4405,8 +4405,20 @@ class Server:
                if getattr(getattr(self, "guidelines", None), "enabled", False) else {}),
         }
 
-    async def _on_rename(self, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _authorize_seat_mutation(self, msg: dict[str, Any]) -> tuple[str, str]:
+        """Resolve the target and apply the one seat-mutation authority rule."""
         host, name = await self.sessions.resolve(msg)
+        auth = msg.get("_auth_context")
+        if isinstance(auth, dict):
+            target = await self.store.fetch_session(host, name)
+            code = await self.sessions.may_mutate_seat(
+                auth, {**target, "stream_id": f"{host}:{name}"} if target else None)
+            if code:
+                raise VerbError(code, "only the seat itself, its parent, the front desk or the operator may change it")
+        return host, name
+
+    async def _on_rename(self, msg: dict[str, Any]) -> dict[str, Any]:
+        host, name = await self._authorize_seat_mutation(msg)
         session = await self.sessions.rename(
             host, name,
             str(msg.get("display_name") or ""),
@@ -4415,13 +4427,13 @@ class Server:
         return {"type": "rename.ok", "session": session}
 
     async def _on_set_visibility(self, msg: dict[str, Any]) -> dict[str, Any]:
-        host, name = await self.sessions.resolve(msg)
+        host, name = await self._authorize_seat_mutation(msg)
         requested = str(msg.get("visibility") or "").strip()
         session = await self.sessions.set_visibility(host, name, requested)
         return {"type": "set_visibility.ok", "session": session}
 
     async def _on_status_card(self, msg: dict[str, Any]) -> dict[str, Any]:
-        host, name = await self.sessions.resolve(msg)
+        host, name = await self._authorize_seat_mutation(msg)
         fields = {k: msg[k] for k in ("goal", "plan", "step_done", "update", "handoff_planned", "eta") if k in msg}
         session = await self.sessions.set_status_card(host, name, fields)
         return {"type": "status_card.ok", "session": session}
@@ -4438,6 +4450,7 @@ class Server:
                 if runtime is None: raise AccountError("account_feature_off")
                 await runtime.authorize_choice(msg)
         except AccountError as exc: raise VerbError(str(exc), str(exc), **exc.context) from None
+        await self._authorize_spawn_parent(msg)
         # Hold a spawn until boot reconciliation has settled the reservation
         # table (QA #18). Only spawn waits; the gate is open outside the boot
         # window, so this is a no-op for every steady-state spawn.
@@ -4450,6 +4463,28 @@ class Server:
             if pending is not None:
                 return pending
         return await self.spawnctl.spawn(msg, self.local_host)
+
+    async def _authorize_spawn_parent(self, msg: dict[str, Any]) -> None:
+        """A supplied parent, in any launch mode, must be one the caller may act
+        for. Only ordinary child creation defaults a missing parent to the
+        verified caller; `top_level`, `handoff`, resume and in-process service
+        launches (the scheduler) keep their own lineage rules."""
+        auth = msg.get("_auth_context")
+        if not isinstance(auth, dict) or auth.get("service_authenticated"):
+            return
+        parent = str(msg.get("parent_stream_id") or "").strip()
+        if not parent:
+            if (auth.get("token_verified") and auth.get("stream_id") and msg.get("top_level") is not True
+                    and not msg.get("handoff") and msg.get("resume_session_id") is None):
+                msg["parent_stream_id"] = str(auth["stream_id"])
+            return
+        host, name = self.sessions.split(parent)
+        row = await self.store.fetch_session(host, name)
+        if row is None or row.get("status") != "open":
+            return  # SpawnCtl refuses a missing or closed parent as spawn_parent_closed.
+        code = await self.sessions.may_mutate_seat(auth, {**row, "stream_id": parent})
+        if code:
+            raise VerbError(code, "spawn may name only a parent the caller may act for")
 
     async def _on_await_spawn(self, msg: dict[str, Any]) -> dict[str, Any]:
         # A client reconnecting after a restart must read outcomes only after

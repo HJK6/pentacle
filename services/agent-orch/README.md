@@ -1171,6 +1171,26 @@ the leader still gets a structured `existing_report`, but that is not a
 substitute for a real report. The bare universal self-close is for top-level or
 non-awaited sessions.
 
+## Seat mutation authority
+
+A caller may change another seat only as one of four principals: the seat
+itself (a verified token for its current generation), its direct parent
+(verified), the bound front desk, or a credential-authenticated operator. The
+daemon's in-process service principals pass as the operator. Anyone else is
+refused `seat_mutation_unauthorized`; a tokenless loopback frame proves no seat.
+
+| Verb | Rule |
+|---|---|
+| `rename` (`title`) | The four principals, on the target seat. |
+| `set_visibility` | The four principals, on the target seat. |
+| `status_card` (`status`) | The four principals, on the target seat. |
+| `role set <seat> lead` | The four principals; `nexus` and protected roles keep their stricter gates. |
+| `spawn` (ordinary) | A missing parent defaults to the verified caller; a named parent needs the four principals on that parent. `--top-level` (sent as `top_level:true`), `--handoff`, `--resume` and scheduled launches keep their own lineage rules. |
+| `report` | Only the server-verified caller, filing as itself; the operator may file for a named seat. A claim that differs, or a tokenless claim, is refused `report_unauthorized`. |
+| `spec-issue adjudicate` | Lead, Nexus or planner under the QA lineage rules, the bound lane lead of the spec, or the front desk or operator with `--ruling` ([QA dispatch counter](../../docs/qa-dispatch-counter.md)). |
+
+`close`, `reparent` and `compact` keep their existing, stricter checks.
+
 ## Close caller identity
 
 `agent-orch close` accepts `--caller-stream-id <stream_id>`, sent on the

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -19,7 +20,7 @@ from server import Server  # noqa: E402
 from main import assemble_server
 from sessions import Sessions, VerbError  # noqa: E402
 from main import assemble_sessions
-from store import Store  # noqa: E402
+from store import STREAM_TOKEN_HASH_VERSION, Store  # noqa: E402
 from tools.run_gate import _process_group_popen_kwargs, terminate_process_group  # noqa: E402
 
 
@@ -545,6 +546,11 @@ def test_isolated_daemon_bootstrap_attestation_is_resolver_hermetic(
                     spec_id=spec_ids[0],
                     spec_ids=spec_ids,
                 )
+                # A report is accepted only from its own verified seat.
+                await store.grant_stream_token(
+                    "alpha", name, hashlib.sha256(f"bootstrap-{name}".encode()).hexdigest(),
+                    STREAM_TOKEN_HASH_VERSION,
+                )
         finally:
             store.stop()
 
@@ -610,16 +616,19 @@ def test_isolated_daemon_bootstrap_attestation_is_resolver_hermetic(
             "qa_report_id": "bootstrap-qa-accept",
         }
         with connect(f"ws://127.0.0.1:{port}", open_timeout=5.0) as observer, \
-                connect(f"ws://127.0.0.1:{port}", open_timeout=5.0) as reporter:
+                connect(f"ws://127.0.0.1:{port}", open_timeout=5.0) as reporter, \
+                connect(f"ws://127.0.0.1:{port}", open_timeout=5.0) as qa_reporter:
             _request(observer, {"type": "hello", "request_id": "bootstrap-observer"}, "hello")
-            _request(reporter, {
-                "type": "hello",
-                "request_id": "bootstrap-reporter",
-                "subscribe": {"include_subagents": True},
-            }, "hello")
+            for ws, request_id in ((reporter, "bootstrap-reporter"), (qa_reporter, "bootstrap-qa-reporter")):
+                _request(ws, {
+                    "type": "hello",
+                    "request_id": request_id,
+                    "subscribe": {"include_subagents": True},
+                }, "hello")
             qa = _request(
-                reporter,
-                {"type": "report", "request_id": "bootstrap-qa", **_report("bootstrap-qa-accept", QA, qa_verdict="accept")},
+                qa_reporter,
+                {"type": "report", "request_id": "bootstrap-qa", "stream_token": "bootstrap-qa",
+                 **_report("bootstrap-qa-accept", QA, qa_verdict="accept")},
                 "report.ok",
             )
             assert qa["report_id"] == "bootstrap-qa-accept"
@@ -628,6 +637,7 @@ def test_isolated_daemon_bootstrap_attestation_is_resolver_hermetic(
                 {
                     "type": "report",
                     "request_id": "bootstrap-ready",
+                    "stream_token": "bootstrap-ready",
                     **_report(
                         "bootstrap-ready",
                         READY,
