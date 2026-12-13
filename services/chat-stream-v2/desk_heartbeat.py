@@ -24,12 +24,17 @@ SILENCE_S = 900
 RUN_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 STREAM = re.compile(r"[A-Za-z0-9_.-]{1,80}:[A-Za-z0-9_.-]{1,100}")
 OUTCOMES = {
-    "not_due": {"off", "cooldown", "busy", "active_or_unknown", "previous_input_unknown"},
+    "not_due": {"off", "cooldown", "busy", "active_or_unknown", "previous_input_unknown",
+                "healthy", "coverage_unknown", "mode_unconfirmed", "incident"},
     "refused": {"target_invalid", "binding_expired", "dependency_changed"},
     "confirmed": {"landed"},
     "uncertain": {"readback_unknown"},
 }
+# Outside incidents a timer can report; the outage and dispatch ones come only from passive-capable timers.
+INCIDENTS = OUTCOMES["refused"] | {"daemon_unreachable", "dispatch_unanswered"}
 MAIL_STATES = {"intent", "sent", "failed", "unknown", "mail_unavailable"}
+TIMER_MODES = {"on", "off", "passive"}
+GENUINE_ACTIVITY = ("ASSIST_TEXT", "TOOL_USE", "TOOL_RESULT")
 
 
 def valid_timestamp(value):
@@ -58,7 +63,7 @@ def validate_run(run):
                 or not valid_id(failure["id"]) or not valid_timestamp(failure["first_at"])
                 or failure["first_at"] > stamp
                 or not valid_stream(failure["stream"])
-                or not isinstance(failure["reason"], str) or failure["reason"] not in OUTCOMES["refused"]
+                or not isinstance(failure["reason"], str) or failure["reason"] not in INCIDENTS
                 or type(failure["version"]) is not int or not 0 < failure["version"] < 2**31
                 or not isinstance(failure["mail"], str) or failure["mail"] not in MAIL_STATES):
             raise ValueError("heartbeat_failure_invalid")
@@ -73,6 +78,25 @@ def validate_outage(outage):
     ):
         raise ValueError("heartbeat_outage_invalid")
     return outage
+
+
+def validate_timer(timer):
+    if timer is not None and (
+        not isinstance(timer, dict) or set(timer) != {"version", "modes"}
+        or type(timer["version"]) is not int or not 0 < timer["version"] < 1000
+        or not isinstance(timer["modes"], list) or not timer["modes"]
+        or not all(isinstance(mode, str) and mode in TIMER_MODES for mode in timer["modes"])
+    ):
+        raise ValueError("heartbeat_timer_invalid")
+    return timer
+
+
+def epoch(stamp):
+    try:
+        parsed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
 
 
 class DeskHeartbeat:
@@ -104,7 +128,8 @@ class DeskHeartbeat:
                     "scoped_principal", "dot_principal", "service_authenticated",
                 )):
                     raise ValueError("heartbeat_native_loopback_required")
-                result = await self.ping(msg.get("current"), msg.get("pending"), msg.get("outage"))
+                result = await self.ping(msg.get("current"), msg.get("pending"), msg.get("outage"),
+                                         msg.get("timer"))
         except ValueError as exc:
             code = str(exc)
             if not code.startswith("heartbeat_"):
@@ -143,6 +168,54 @@ class DeskHeartbeat:
         result["observer_binding"] = {key: observer[key] for key in ("generation", "pane_pid", "pane_started_at")}
         return result
 
+    def coverage(self, row):
+        """Say what the local timer can supervise; it never judges a remote desk."""
+        if row is None:
+            return "none"
+        if row["host"] != self.server.local_host:
+            return "remote"
+        return "local" if self.timer_desk(row) else "unverified"
+
+    def pending_dispatch(self, conn, row):
+        """Oldest landed operator dispatch to this desk generation with no publication and no desk work since."""
+        if row is None:
+            return None
+        composite = self.server.assistant_composite
+        candidates = []
+        for route in conn.execute(
+            """SELECT dispatch_id,route_json FROM v2_assistant_composite_routes r
+               WHERE stream_id=? AND routing_state='resolved' AND delivery_state='landed'
+                 AND dispatch_id IS NOT NULL AND actor_stream_id LIKE 'operator:%'
+                 AND route_target=? AND route_target_generation=?
+                 AND NOT EXISTS (SELECT 1 FROM v2_assistant_composite_publications p
+                                 WHERE p.stream_id=r.stream_id AND p.dispatch_id=r.dispatch_id)
+               ORDER BY created_at,route_id""",
+            (composite.config.stream_id, row["stream_id"], row["session_generation"])):
+            try:
+                meta = json.loads(route["route_json"] or "{}")
+            except ValueError:
+                continue
+            landed = epoch((meta.get("timings") or {}).get("landed_at"))
+            if not meta.get("desk_dispatch") and landed is not None:
+                candidates.append((route["dispatch_id"], landed))
+        if not candidates:
+            return None
+        # Walk back only to the latest desk work, or to the oldest candidate if there is none since.
+        oldest, latest = min(landed for _, landed in candidates), None
+        for event in conn.execute(
+            """SELECT recorded_at,json_extract(event_json,'$.kind') AS kind FROM session_event_tail
+               WHERE stream_id=? AND session_created_at=? ORDER BY event_id DESC""",
+            (row["stream_id"], row["created_at"])):
+            if event["recorded_at"] <= oldest:
+                break
+            if event["kind"] in GENUINE_ACTIVITY:
+                latest = event["recorded_at"]
+                break
+        for dispatch_id, landed in candidates:
+            if latest is None or landed >= latest:
+                return {"id": dispatch_id, "delivered_at": landed}
+        return None
+
     async def status(self, auth):
         def read(conn):
             role, _, _ = _actor_role(conn, self.server.assistant_composite, self.server, auth)
@@ -154,6 +227,8 @@ class DeskHeartbeat:
                                       ORDER BY received_at DESC,rowid DESC LIMIT 20""").fetchall()
             return tags.heartbeat_settings(conn) | {
                 "desk": {key: desk[key] for key in ("stream_id", "session_generation")} if desk else None,
+                "coverage": self.coverage(desk),
+                "timer": tags.heartbeat_timer(conn),
                 "last_ping": {"id": last["id"], "received_at": last["live_at"],
                               "outage": json.loads(last["outage_json"])} if last else None,
                 "recent": [json.loads(row["payload_json"]) | {"received_at": row["received_at"],
@@ -164,7 +239,7 @@ class DeskHeartbeat:
             }
         return await self.store.read_feature(read)
 
-    async def ping(self, current, pending, outage):
+    async def ping(self, current, pending, outage, timer=None):
         current = validate_run(current)
         if not isinstance(pending, list) or len(pending) > 24:
             raise ValueError("heartbeat_pending_invalid")
@@ -173,6 +248,7 @@ class DeskHeartbeat:
         if current["id"] in ids or len(ids) != len(pending):
             raise ValueError("heartbeat_pending_invalid")
         outage = validate_outage(outage)
+        timer = validate_timer(timer)
 
         def accept(conn):
             with conn:
@@ -181,16 +257,20 @@ class DeskHeartbeat:
                 for row in pending:
                     tags.record_heartbeat_run(conn, row, now, live=False)
                 tags.record_heartbeat_run(conn, current, now, live=True, outage=outage)
+                tags.record_heartbeat_timer(conn, timer, now)
+                desk = self.desk(conn)
                 return tags.heartbeat_settings(conn) | {
                     "accepted": [*(row["id"] for row in pending), current["id"]],
-                    "desk": self.timer_desk(self.desk(conn)),
+                    "desk": self.timer_desk(desk),
+                    "coverage": self.coverage(desk),
+                    "dispatch": self.pending_dispatch(conn, desk),
                 }
         reply = await self.write(accept)
         self.wake.wake()
         return reply
 
     def silence_notice(self, conn):
-        if tags.setting(conn, tags.HEARTBEAT_MODE) != "on":
+        if tags.setting(conn, tags.HEARTBEAT_MODE) not in {"on", "passive"}:
             return None
         last = tags.heartbeat_last_ping(conn)
         base = max(self.boot_at, last["live_at"]) if last else self.boot_at

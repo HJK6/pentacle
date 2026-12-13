@@ -38,6 +38,22 @@ agent-orch heartbeat status
 An off reply stops timer actions. Setting off also prevents new daemon
 silence notices. During an outage unload the LaunchAgent to stop the timer.
 
+### Passive cutover and rollback
+
+1. Release the daemon with passive support. Leave `heartbeat.mode` on.
+2. Install the timer from the same release under `on`. Then
+   `agent-orch heartbeat status` must show `timer.version` 2 with `passive`
+   in `timer.modes` from a ping in the last 15 minutes. The daemon refuses
+   `passive` until it does.
+3. `agent-orch thread-ledger setting set heartbeat.mode passive`. The timer
+   applies passive from its next reply and never pastes from a cached `on`.
+
+To roll back, set `heartbeat.mode` to `on` or `off` first, then reinstall the
+previous timer with `--rollback`. Wait for one accepted tick so the daemon
+takes the receipts that use the new reasons, then reinstall the previous daemon. An older daemon
+reads a stored `passive` as `off`. An older timer treats a `passive` reply
+as off, so it stops pasting and sends no binding mail.
+
 The daemon's heartbeat run and failure tables are source records. The
 thread-ledger rebuild derives the delivery and heartbeat failure entries
 from those tables, including if an entry was lost. The timer keeps
