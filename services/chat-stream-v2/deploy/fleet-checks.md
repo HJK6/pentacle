@@ -68,7 +68,10 @@ computed from the time of the pass. Evidence is appended only when it changes, s
   ends the fault episode, so a later run of three failures raises a new fault.
 - Scans are bounded: at most 500 lanes per pass, keyed observation reads for their items, and at most 500
   evidence rows kept per check. The full scan runs on a reader. The writer only rechecks the few lanes about
-  to be notified, with keyed reads of their items and of the seats that may claim them.
+  to be notified, with keyed reads of their items and of the seats that may claim them. A keyed recheck judges
+  at most 200 items. Items past that are never inferred unowned: they are not notified, they stay pending,
+  the pass records them as `unchecked` in its evidence and in the outstanding reason, and the next pass takes
+  them.
 - A fault in a check is logged and never stops the heartbeat's ping and silence handling.
 
 ## The fleet check
@@ -98,7 +101,9 @@ recurs. A desk handoff moves an unsent notice to the successor through the exist
 The daemon registers a guard for `fleet_gap` and `fleet_check_fault` with the outbound queue. At delivery, a
 notice is refused unless it is still true: the check is `on`, the recipient is the current desk at its recorded
 generation, and, for a gap, each item is still a gap of its original occurrence with no unattended
-item-tracking notice. A notice that fails is withdrawn unsent as `fleet_check_off` or `fleet_gap_released`,
+item-tracking notice. Lane membership, the owner and the lane's lead are recomputed at that moment, not read
+from the notice, so an item that moved to another lane, became ambiguous between two lanes or gained an owner
+is withdrawn, and an item the guard cannot fully recheck is released, never delivered. A notice that fails is withdrawn unsent as `fleet_check_off` or `fleet_gap_released`,
 and its still-valid items go out in a fresh notice on the next wake; stale items are dropped. A fault notice
 is refused once its check recovers. A notice with a recorded delivery attempt is never withdrawn: the queue's
 own receipt recovery keeps it.

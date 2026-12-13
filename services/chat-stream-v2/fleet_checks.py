@@ -137,12 +137,14 @@ def seat_facts(rows, desk, now):
     return owners, uncertain, seats, waits
 
 
-def classify(conn, now, desk, *, only=None, members=None):
+def classify(conn, now, desk, *, only=None, items=None):
     """Verdict per open working lane: gap, covered, healthy, excluded, idle or unknown. Reads only.
 
-    With no `only` this is the full, bounded scan and it belongs on a reader: it raises ValueError when the work
-    index is unavailable, so the caller's backoff and fault path takes over. With `only` and `members` (lane to
-    items) it is a keyed recheck of those lanes and their items, small enough for the writer.
+    Membership is always the effective membership now. With no `only` this is the full, bounded scan and it belongs
+    on a reader: it raises ValueError when the work index is unavailable, so the caller's backoff and fault path
+    takes over. With `only` (lanes) and optionally `items` (lane to the items asked about) it is a keyed recheck,
+    small enough for the writer. A keyed recheck judges at most KEYED_LIMIT items; the rest come back under the
+    lane's `unchecked`, never judged and never assumed unowned.
     """
     keyed = only is not None
     query = "SELECT lane_id,title,bound_stream_id,bound_generation FROM v2_assistant_composite_lanes WHERE work_state='active'"
@@ -158,19 +160,27 @@ def classify(conn, now, desk, *, only=None, members=None):
     state = _state_conn(conn)
     if not state["available"] and not keyed:
         raise ValueError("work_index_unavailable")
-    membership = members if keyed else effective_membership_ids_conn(conn)["membership"]
+    membership = effective_membership_ids_conn(conn)["membership"]
+    candidate = {lane["lane_id"]: [spec for spec in membership.get(lane["lane_id"], ())
+                                   if items is None or spec in items.get(lane["lane_id"], ())] for lane in lanes}
+    ordered = sorted({spec for specs in candidate.values() for spec in specs})
+    checked = set(ordered[:KEYED_LIMIT] if keyed else ordered)
+    active = [lane["lane_id"] for lane in lanes]
+    if keyed:
+        active = [row[0] for row in conn.execute(query.replace("lane_id,title,bound_stream_id,bound_generation", "lane_id")
+                                                 + " ORDER BY lane_id LIMIT ?", (LANE_LIMIT,))]
     owned = {}
-    for lane in lanes:
-        for spec in membership.get(lane["lane_id"], ()):
-            owned.setdefault(spec, set()).add(lane["lane_id"])
-    specs = sorted(owned)
+    for lane_id in active:
+        for spec in membership.get(lane_id, ()):
+            if spec in checked:
+                owned.setdefault(spec, set()).add(lane_id)
+    specs = sorted(checked)
     observations = _decode_observations(conn, specs, state) if state["available"] else {}
-    owners, uncertain, seats, waits = seat_facts(
-        attendance_rows_conn(conn, specs[:KEYED_LIMIT]) if keyed else attendance_rows_conn(conn), desk, now)
-    marks = ",".join("?" * len(specs[:KEYED_LIMIT]))
+    owners, uncertain, seats, waits = seat_facts(attendance_rows_conn(conn, specs) if keyed else attendance_rows_conn(conn), desk, now)
+    marks = ",".join("?" * len(specs))
     deferred = {spec for spec, until in conn.execute(
         "SELECT spec_id,until_at FROM v2_work_item_deferrals" + (f" WHERE spec_id IN ({marks})" if keyed else " LIMIT 5000"),
-        specs[:KEYED_LIMIT] if keyed else ()) if (_epoch(until) or 0) > now}
+        specs if keyed else ()) if (_epoch(until) or 0) > now}
     try:
         moving = {row[0] for row in conn.execute(
             f"""SELECT s.source FROM v2_host_transfer_seats s JOIN v2_host_transfers t USING(command_id)
@@ -178,16 +188,14 @@ def classify(conn, now, desk, *, only=None, members=None):
             (*TRANSFER_DONE, now))}
     except sqlite3.OperationalError:
         moving = set()
-    for lane in lanes:
+
+    def judge(lane, items):
         lane_id, bound = lane["lane_id"], lane["bound_stream_id"]
         base = {"title": lane["title"], "bound": [bound, lane["bound_generation"]] if bound else None, "specs": []}
-        items = membership.get(lane_id, ())
         if not items:
-            verdicts[lane_id] = base | {"verdict": "idle", "reason": "no_items"}
-            continue
+            return base | {"verdict": "idle", "reason": "no_items"}
         if not state["available"]:
-            verdicts[lane_id] = base | {"verdict": "unknown", "reason": "index_unavailable"}
-            continue
+            return base | {"verdict": "unknown", "reason": "index_unavailable"}
         working, unseen = [], []
         for spec in items:
             member = (observations.get(spec) or {}).get("member") or {}
@@ -196,39 +204,41 @@ def classify(conn, now, desk, *, only=None, members=None):
             elif member.get("status") in WORKING_STATUSES:
                 working.append(spec)
         if not working:
-            verdicts[lane_id] = base | ({"verdict": "unknown", "reason": "observation_not_fresh"} if unseen
-                                        else {"verdict": "idle", "reason": "no_working_items"})
-            continue
+            return base | ({"verdict": "unknown", "reason": "observation_not_fresh"} if unseen
+                           else {"verdict": "idle", "reason": "no_working_items"})
         if desk is None:
-            verdicts[lane_id] = base | {"verdict": "unknown", "reason": "desk_unknown", "specs": working}
-            continue
+            return base | {"verdict": "unknown", "reason": "desk_unknown", "specs": working}
         _, led = resolver.lane_owner(conn, lane_id, desk)
         if led:
-            verdicts[lane_id] = base | {"verdict": "healthy", "reason": "lane_lead", "specs": working}
-            continue
-        if not keyed and any(len(owned.get(spec, ())) > 1 for spec in working):
-            verdicts[lane_id] = base | {"verdict": "unknown", "reason": "conflicting_ownership", "specs": working}
-            continue
+            return base | {"verdict": "healthy", "reason": "lane_lead", "specs": working}
+        if any(len(owned.get(spec, ())) > 1 for spec in working):
+            return base | {"verdict": "unknown", "reason": "conflicting_ownership", "specs": working}
         bound_row = _session_conn(conn, bound) if bound else None
         if bound and bound_row is None:
-            verdicts[lane_id] = base | {"verdict": "unknown", "reason": "bound_seat_unrecorded", "specs": working}
-            continue
+            return base | {"verdict": "unknown", "reason": "bound_seat_unrecorded", "specs": working}
         uncovered = [spec for spec in working if not owners.get(spec)]
         if not uncovered:
-            verdicts[lane_id] = base | {"verdict": "covered", "reason": "item_lead", "specs": working}
-            continue
+            return base | {"verdict": "covered", "reason": "item_lead", "specs": working}
         unsure = [spec for spec in uncovered if uncertain.get(spec)]
         pending = [spec for spec in uncovered if spec not in unsure]
         held = [spec for spec in pending if spec in deferred or spec in waits
                 or bound in moving or any(stream in moving for stream in seats.get(spec, ()))]
         remaining = [spec for spec in pending if spec not in held]
         if remaining:
-            reason = "no_owner" if not bound else "lead_not_eligible"
-            verdicts[lane_id] = base | {"verdict": "gap", "reason": reason, "specs": remaining}
-        elif unsure:
-            verdicts[lane_id] = base | {"verdict": "unknown", "reason": "seat_liveness_unverified", "specs": unsure}
-        else:
-            verdicts[lane_id] = base | {"verdict": "excluded", "reason": "valid_wait_or_handoff", "specs": held}
+            return base | {"verdict": "gap", "reason": "no_owner" if not bound else "lead_not_eligible", "specs": remaining}
+        if unsure:
+            return base | {"verdict": "unknown", "reason": "seat_liveness_unverified", "specs": unsure}
+        return base | {"verdict": "excluded", "reason": "valid_wait_or_handoff", "specs": held}
+
+    for lane in lanes:
+        lane_id = lane["lane_id"]
+        verdict = judge(lane, [spec for spec in candidate[lane_id] if spec in checked])
+        extra = [spec for spec in candidate[lane_id] if spec not in checked]
+        if extra:
+            verdict["unchecked"] = extra
+            if verdict["verdict"] not in ("gap", "healthy"):
+                verdict |= {"verdict": "unknown", "reason": "overflow_unchecked"}
+        verdicts[lane_id] = verdict
     return verdicts
 
 
@@ -258,19 +268,27 @@ class FleetHandler:
         episodes = self.track(conn, now, lanes)
         due = [(e, ripe) for e in episodes
                if (ripe := [s for s in sorted(e["seen"]) if s not in e["handled"] and now - e["seen"][s] >= GAP_AGE_S])]
-        sends, associated, held = [], {}, []
+        sends, associated, held, unchecked = [], {}, [], []
         desk = ctx.desk_pair(conn)
         if due:
-            # Dispatch recheck: the lane, its owner and its items as they are now, never as first scanned.
-            fresh = classify(conn, now, desk, only={e["lane_id"] for e, _ in due},
-                             members={e["lane_id"]: sorted(e["seen"]) for e, _ in due}) if desk else {}
+            # Dispatch recheck: the lane, its owner and its items as they are now, never as first scanned. It judges
+            # a bounded number of items per pass; the rest stay pending, are said to be unchecked, and go next pass.
+            budget, asked = KEYED_LIMIT, {}
+            for episode, ripe in due:
+                asked[episode["lane_id"]] = ripe[:budget]
+                unchecked += [{"lane_id": episode["lane_id"], "specs": ripe[budget:][:LIST_LIMIT]}] if ripe[budget:] else []
+                budget = max(budget - len(ripe), 0)
+            due = [(e, ripe) for e, ripe in due if asked[e["lane_id"]]]
+            fresh = classify(conn, now, desk, only=set(asked), items=asked) if desk and asked else {}
             for episode, ripe in due:
                 verdict = fresh.get(episode["lane_id"])
+                if verdict and verdict.get("unchecked"):
+                    unchecked.append({"lane_id": episode["lane_id"], "specs": verdict["unchecked"][:LIST_LIMIT]})
                 if not verdict or verdict["verdict"] != "gap":
                     held.append({"lane_id": episode["lane_id"], "reason": (verdict or {}).get("reason", "no_longer_open")
                                  if desk else "desk_unknown"})
                     continue
-                still = [spec for spec in ripe if spec in verdict["specs"]]
+                still = [spec for spec in asked[episode["lane_id"]] if spec in verdict["specs"]]
                 known = associated_notices(conn, still)
                 if known:
                     associated[episode["lane_id"]] = known
@@ -295,12 +313,17 @@ class FleetHandler:
                     "associated": _cap([{"lane_id": lane_id, "notices": sorted(set(found.values()))}
                                         for lane_id, found in sorted(associated.items())]),
                     "held": _cap(held)}
+        if unchecked:
+            evidence["unchecked"] = _cap(unchecked)
         evidence["would_send" if mode == "observe" else "sent"] = _cap(
             [{"lane_id": e["lane_id"], "occurrence": e["occurrence"], "specs": specs[:LIST_LIMIT]}
              for e, _, specs in sends])
         if notice_id:
             evidence["notice_id"] = notice_id
-        return {"evidence": evidence, "outstanding": self.outstanding(conn)}
+        outstanding = self.outstanding(conn)
+        if unchecked:
+            outstanding = ", ".join(filter(None, [outstanding, f"{sum(len(u['specs']) for u in unchecked)} unchecked"]))
+        return {"evidence": evidence, "outstanding": outstanding}
 
     @staticmethod
     def summary(episode):
@@ -478,14 +501,15 @@ class FleetChecks:
             if mode != "on" or desk is None or desk != (row["recipient_stream_id"], meta.get("recipient_generation")):
                 return facts
             lanes = {g["lane_id"] for g in gaps}
-            verdicts = classify(conn, now, desk, only=lanes, members={g["lane_id"]: g["specs"] for g in gaps})
+            verdicts = classify(conn, now, desk, only=lanes, items={g["lane_id"]: g["specs"] for g in gaps})
             open_now = {(r[0], r[1]) for r in conn.execute(
                 f"SELECT lane_id,occurrence FROM v2_fleet_gap WHERE closed_at IS NULL AND lane_id IN ({','.join('?' * len(lanes))})",
                 sorted(lanes))}
             absorbed = associated_notices(conn, [spec for g in gaps for spec in g["specs"]])
             facts["valid"] = [
                 bool((g["lane_id"], g["occurrence"]) in open_now and verdicts.get(g["lane_id"], {}).get("verdict") == "gap"
-                     and spec in verdicts[g["lane_id"]]["specs"] and spec not in absorbed)
+                     and spec in verdicts[g["lane_id"]]["specs"] and spec not in absorbed
+                     and spec not in verdicts[g["lane_id"]].get("unchecked", ()))
                 for g in gaps for spec in g["specs"]]
             return facts
         facts = await self.store.read_feature(view)

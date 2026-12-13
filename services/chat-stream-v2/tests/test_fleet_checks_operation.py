@@ -492,8 +492,9 @@ def test_every_scan_is_bounded_and_the_writer_runs_only_keyed_attendance(tmp_pat
         await passes(feature, clock, 4)
         assert len(await notices(h)) == 1
         in_writer = [entry for entry in seen if entry[1]]
-        assert in_writer and all(not full for _, _, full in in_writer), in_writer
-        assert all(name == "attendance" for name, _, _ in in_writer)
+        # Membership is the id-only form made for the writer; attendance is never read in full there.
+        assert in_writer and all(not full for name, _, full in in_writer if name == "attendance"), in_writer
+        assert any(name == "membership" for name, _, _ in in_writer) and any(name == "attendance" for name, _, _ in in_writer)
         assert any(full for _, writes, full in seen if not writes)
     run(tmp_path, body)
 
