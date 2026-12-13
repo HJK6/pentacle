@@ -846,17 +846,23 @@ class OutboundNoticeQueue:
 
     async def settle_expired_receipts(self) -> list[str]:
         """One bounded pass over standalone receipts past the settle deadline."""
-        from store import expired_tell_candidates
+        from store import expired_send_candidates, expired_tell_candidates
 
         cutoff = time.time() - PROOF_SETTLE_S
-        candidates = await self.store.read_feature(
-            lambda conn: expired_tell_candidates(conn, cutoff, NOTICE_MAX_PER_PASS))
+        tells, sends = await self.store.read_feature(lambda conn: (
+            expired_tell_candidates(conn, cutoff, NOTICE_MAX_PER_PASS),
+            expired_send_candidates(conn, _iso_from_epoch(cutoff), NOTICE_MAX_PER_PASS)))
         settled = []
-        for tell_id, digest in candidates:
-            # The writer re-checks eligibility; a proof that committed first wins.
+        # Each writer re-checks eligibility; a proof that committed first wins.
+        for tell_id, digest in tells:
             if await self.store.promote_tell_delivery(tell_id, digest, settle_unproved_before=cutoff):
                 settled.append(tell_id)
                 log.warning("standalone tell receipt settled unproved_after_deadline tell=%s", tell_id)
+        for target, request in sends[:max(0, NOTICE_MAX_PER_PASS - len(tells))]:
+            if await self.store.reconcile_send_receipt(target, request, settle_unproved_before=cutoff):
+                settled.append(f"send:{target}:{request}")
+                log.warning("standalone send receipt settled unproved_after_deadline to=%s request=%s",
+                            target, request)
         return settled
 
     async def run_forever(self) -> None:

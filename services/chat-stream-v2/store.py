@@ -980,6 +980,9 @@ def _send_receipt_row(
         result["reason"] = str(row["reason"])
     if row["attempts"] is not None:
         result["attempts"] = int(row["attempts"])
+    if result["delivery"] == SEND_UNPROVED_DELIVERY:
+        result.update(confirmation_status=SEND_UNPROVED_DELIVERY, confirmation_pending=False,
+                      do_not_resubmit=True)
     if include_attachments:
         result["attachments"] = [dict(item) for item in attachments if isinstance(item, dict)]
     # Only the existing USER event projection needs the already-safe display
@@ -1012,6 +1015,55 @@ def expired_tell_candidates(conn, cutoff, limit):
         "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id) "
         "ORDER BY created_at LIMIT ?",
         (float(cutoff), *sorted(COMMITTED_PENDING_PROOF_STATUSES), max(1, int(limit))))]
+
+
+SEND_UNPROVED_DELIVERY = "unproved_after_deadline"
+
+
+def expired_send_candidates(conn, cutoff, limit):
+    """Read-only: (target, request) whose newest hot row is a pending text send
+    older than ``cutoff`` (ISO). The writer rechecks the effective attempt."""
+    from receipt_proof import PENDING_DELIVERIES
+    marks = ",".join("?" for _ in PENDING_DELIVERIES)
+    return [(str(row[0]), str(row[1])) for row in conn.execute(
+        "SELECT r.to_stream_id, r.request_id FROM v2_send_receipts r "
+        f"WHERE r.state='accepted' AND r.delivery IN ({marks}) AND r.created_at<? "
+        "AND r.content_kind='text' AND r.attachments_json='[]' AND r.wire_digest!='' AND r.display_text!='' "
+        "AND COALESCE(r.reason,'') NOT LIKE 'coalesced_replay:%' AND COALESCE(r.reason,'')!='front_desk_held' "
+        "AND r.rowid=(SELECT MAX(x.rowid) FROM v2_send_receipts x "
+        "WHERE x.to_stream_id=r.to_stream_id AND x.request_id=r.request_id) "
+        "ORDER BY r.rowid LIMIT ?",
+        (*sorted(PENDING_DELIVERIES), str(cutoff), max(1, int(limit))))]
+
+
+def _settle_unproved_send_conn(conn, target, request, cutoff):
+    """Append one unproved_after_deadline row for the effective pending attempt.
+
+    Archive-aware: the effective row and its claim come from paired history.
+    Aliases, held rows and proved or superseded attempts are left alone.
+    """
+    import receipt_proof as proof
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
+        if current is None or _send_is_alias(current) or not proof.pending(current):
+            return None
+        claim = _send_receipt_history(conn, target, request, receipt_id=current["receipt_id"],
+                                      receipt_stream=target)[0]
+        claimed_at = proof.epoch(claim["created_at"])
+        if claimed_at is None or claimed_at >= float(cutoff):
+            return None
+        return _insert_send_receipt_row(
+            conn, to_stream_id=target, request_id=request, receipt_id=current["receipt_id"],
+            state="accepted", optimistic_id=current["optimistic_id"], wire_digest=current["wire_digest"],
+            display_text=current["display_text"], content_kind=current["content_kind"],
+            attachments_json=current["attachments_json"], delivery=SEND_UNPROVED_DELIVERY,
+            submission_confirmed=False, reason=current["reason"], attempts=current["attempts"],
+            created_at=iso_now(), from_stream_id=current["from_stream_id"],
+            actor_stream_id=current["actor_stream_id"], actor_trusted=bool(current["actor_trusted"]),
+            meta_json=current["meta_json"], commit=False,
+        )
 
 
 def _unconfirmed_send_projection(result):
@@ -8705,15 +8757,24 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         return await self.submit(_op)
 
     async def reconcile_send_receipt(
-        self, to_stream_id: str, request_id: str, *, original_generation: str, allow_bound_tell: bool = False,
+        self, to_stream_id: str, request_id: str, *, original_generation: str | None = None,
+        allow_bound_tell: bool = False, settle_unproved_before: float | None = None,
     ) -> dict[str, Any] | None:
-        """Append evidence-only landed proof; never perform another delivery."""
+        """Append evidence-only landed proof; never perform another delivery.
+
+        With ``settle_unproved_before`` it instead appends one
+        ``unproved_after_deadline`` row for a pending attempt claimed before
+        that time, in one writer transaction with the same effective-row check.
+        """
         import asyncio
         import receipt_proof as proof
         from pathlib import Path
         from retention import default_archive_path
 
         target, request = str(to_stream_id or "").strip(), str(request_id or "").strip()
+        if settle_unproved_before is not None:
+            return await self.submit(
+                lambda conn: _settle_unproved_send_conn(conn, target, request, settle_unproved_before))
         if not target or not request or self.path == ":memory:":
             return await self.get_send_receipt(target, request)
 

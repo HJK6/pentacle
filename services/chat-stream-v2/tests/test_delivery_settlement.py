@@ -568,3 +568,64 @@ def test_closed_recipient_negative_keeps_retry_budget_terminal(clock):
         await queue.deliver_now("n-neg")
         assert (await _row(store, "n-neg"))["terminal_reason"].startswith("retry_budget_exhausted:")
     _run(body)
+
+
+# Standalone sends ---------------------------------------------------------
+
+def _send_run(body):
+    async def run():
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(f"{tmp}/sessions.db")
+            store.start()
+            try:
+                return await body(store)
+            finally:
+                store.stop()
+    return asyncio.run(run())
+
+
+async def _pending_send(store, request, *, age_s):
+    import time
+    await store.append_send_receipt(
+        to_stream_id="hosta:parent", request_id=request, receipt_id=f"r-{request}", state="accepted",
+        wire_text="send body", display_text="send body", attachments=[], delivery="committed_pending_proof",
+        submission_confirmed=False, reason="submit_unconfirmed", attempts=1,
+        created_at=notices_module._iso_from_epoch(time.time() - age_s))
+
+
+async def _send_rows(store, request):
+    return await store.submit(lambda conn: conn.execute(
+        "SELECT COUNT(*) FROM v2_send_receipts WHERE request_id=?", (request,)).fetchone()[0])
+
+
+def test_standalone_send_receipt_settles_after_deadline():
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await _pending_send(store, "s-old", age_s=PAST)
+        await _pending_send(store, "s-new", age_s=60.0)
+        assert await queue.settle_expired_receipts() == ["send:hosta:parent:s-old"]
+        receipt = await store.get_send_receipt("hosta:parent", "s-old")
+        assert (receipt["state"], receipt["delivery"], receipt["receipt_id"], receipt["attempts"]) == (
+            "accepted", "unproved_after_deadline", "r-s-old", 1)
+        assert receipt["confirmation_status"] == "unproved_after_deadline"
+        assert receipt["confirmation_pending"] is False and receipt["do_not_resubmit"] is True
+        assert receipt["submission_confirmed"] is False
+        assert (await store.get_send_receipt("hosta:parent", "s-new"))["delivery"] == "committed_pending_proof"
+        rows = await _send_rows(store, "s-old")
+        assert await queue.settle_expired_receipts() == []
+        assert await _send_rows(store, "s-old") == rows == 2
+    _send_run(body)
+
+
+def test_send_proof_before_settlement_wins():
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await _pending_send(store, "s-proved", age_s=PAST)
+        await store.append_send_receipt(
+            to_stream_id="hosta:parent", request_id="s-proved", receipt_id="r-s-proved", state="landed",
+            wire_text="send body", display_text="send body", attachments=[], delivery="landed",
+            submission_confirmed=True, attempts=1)
+        assert await queue.settle_expired_receipts() == []
+        assert (await store.get_send_receipt("hosta:parent", "s-proved"))["delivery"] == "landed"
+    _send_run(body)
