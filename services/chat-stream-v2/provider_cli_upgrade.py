@@ -84,6 +84,17 @@ def sealed_choice(conn, message, alias):
     return False
 
 
+def canary_request(provider, host, account, model, effort, token):
+    """The canary's spawn request and the reply marker it asks for."""
+    marker = "PENTACLE_UPGRADE_CANARY_" + token
+    return ({"objective": "Provider CLI upgrade canary", "host": host,
+             "session_name": ("upgrade-canary-" + provider + "-" + token)[:60],
+             "provider": provider, "visibility": "hidden", "schema": "SpawnRequestV2",
+             "spawn_profile": "desktop_manual", "model": model, "effort": effort,
+             "resolution_source": "explicit_override", "idempotency_key": token * 2,
+             "account": account, "initial_prompt": f"Reply exactly {marker} and do nothing else."}, marker)
+
+
 def canary_auth():
     return {"service_authenticated": True, "service_actor": SERVICE_ACTOR}
 
@@ -260,7 +271,10 @@ class Effects:
         host, name = request["host"], request["session_name"]
         marker = request["_marker"]
         message = {k: v for k, v in request.items() if k != "_marker"}
-        message.update({"type": "spawn", CANARY_MARKER: record["operation_id"], "_auth_context": canary_auth()})
+        # Exactly the sealed wire fields: any added wire field (even "type") fails the seal at every check.
+        from _shared.spawn_profiles import CATALOG_VERSION
+        message.update({"catalog_version": CATALOG_VERSION, CANARY_MARKER: record["operation_id"],
+                        "_auth_context": canary_auth()})
         reply = await self.runtime.spawnctl.spawn(message, host)
         stream = reply["stream_id"]
         try:
@@ -881,10 +895,14 @@ class Upgrades:
             if await self.effects.seats(host, provider, cell["account"]):
                 raise Step("upgrade_home_busy")
             await self.drained_launches(host, provider)
+            if not await self.hold_is(host, hold):
+                raise Step("upgrade_hold_lost")
             value = await self.set_cell(await self.load(provider), key, intent="services_down")
             stopped = True
             await self.effects.services(host, provider, value["operation_id"] + "-" + host, stop=True)
             release = self.release_for(value, host)
+            if not await self.hold_is(host, hold):
+                raise Step("upgrade_hold_lost")
             # The select's journal id is recorded before dispatch; every restore uses that same id.
             select_op = self.select_id(value, key)
             value = await self.set_cell(await self.load(provider), key, intent="selected",
@@ -985,14 +1003,9 @@ class Upgrades:
         model, effort = test_prompt_tuple(value["provider"], resolve_test_profile())
         model = value["mode"].get("canary_model") or model
         binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
-        token = secrets.token_hex(8)
-        marker = "PENTACLE_UPGRADE_CANARY_" + token
-        name = ("upgrade-canary-" + value["provider"] + "-" + token)[:60]
-        request = {"objective": "Provider CLI upgrade canary", "host": cell["host"], "session_name": name,
-                   "provider": value["provider"], "visibility": "hidden", "schema": "SpawnRequestV2",
-                   "spawn_profile": "desktop_manual", "model": model, "effort": effort,
-                   "resolution_source": "explicit_override", "idempotency_key": token * 2,
-                   "account": cell["account"], "initial_prompt": f"Reply exactly {marker} and do nothing else."}
+        request, marker = canary_request(value["provider"], cell["host"], cell["account"], model, effort,
+                                         secrets.token_hex(8))
+        name = request["session_name"]
         canary = {"host": cell["host"], "session_name": name, "request": request, "hold": hold,
                   "account": cell["account"], "generation": binding.generation, "cell": key}
         value = await self.write({**value, "canary": canary}, {"canary": key})
@@ -1058,6 +1071,8 @@ class Upgrades:
         stopped = False
         try:
             await self.drained_launches(host, value["provider"])
+            if not await self.hold_is(host, hold):
+                raise Step("upgrade_hold_lost")
             stopped = True
             await self.effects.services(host, value["provider"], value["operation_id"] + "-" + host, stop=True)
             await self.restore_select(value, key)

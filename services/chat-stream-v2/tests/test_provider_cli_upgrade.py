@@ -827,6 +827,90 @@ def test_a_hold_cleared_from_outside_mid_roll_is_lost_then_retried():
     asyncio.run(run())
 
 
+def test_a_hold_lost_during_services_stop_stops_before_any_host_config_change():
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            cleared = []
+            async def hook(name, detail):
+                if name == "services-stop" and not cleared:
+                    cleared.append(detail["host"])
+                    await store.submit(lambda c: (c.execute("DELETE FROM v2_spawn_admission_hold WHERE host=?",
+                                                            (detail["host"],)), c.commit()))
+            effects.hook = hook
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "done"
+            names = [n for n, _ in effects.calls]
+            first_stop = names.index("services-stop")
+            # The next mutation after the lost hold is restarting services, never a select.
+            assert names[first_stop + 1] == "services-start" and "restore" not in names
+            assert [c["last_outcome"]["code"] for c in value["cells"].values() if c.get("last_outcome")] == ["upgrade_hold_lost"]
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
+class Executor:
+    """A synthetic host executor: records each host action the real Effects sends."""
+
+    def __init__(self):
+        from types import SimpleNamespace
+        self.calls = []
+        self.hosts = SimpleNamespace(is_online=lambda host: host == "host-b")
+
+    async def release(self, host, provider, action, op, **fields):
+        self.calls.append((action, host, provider, op, fields))
+        return {"outcome": "ok", "restored": True}
+
+    async def launcher_descriptors(self, host, provider):
+        return [{"label": "fixture." + provider}]
+
+    async def execute(self, binding, action, op, **fields):
+        self.calls.append((action, binding.key, op, fields))
+        return {"unmanaged": [{"pid": 7, "path": "/opt/fixture/codex"}, "not-a-record"]}
+
+
+def test_real_effects_send_each_host_action_and_read_seats_from_the_store():
+    async def run():
+        from provider_cli_upgrade import Effects
+        store, runtime = await setup()
+        try:
+            executor = Executor()
+            runtime.executor = executor
+            runtime.policy = {**runtime.policy, "executors": {"host-a": {"platform": "darwin-arm64"}, "host-b": {}}}
+            effects = Effects(runtime)
+            assert effects.hosts() == {"host-a": True, "host-b": True} and effects.platform("host-a") == "darwin-arm64"
+            await effects.stage("host-a", "codex", "0.161.0", "darwin-arm64", "op-stage")
+            await effects.select("host-a", "codex", "primary", "op-select", release={"version": "0.161.0"})
+            assert (await effects.select("host-a", "codex", "primary", "op-select", restore=True))["restored"]
+            await effects.services("host-a", "codex", "op-svc", stop=True)
+            await effects.services("host-a", "codex", "op-svc", stop=False)
+            unmanaged = await effects.unmanaged("host-a", "codex", "primary")
+            assert unmanaged == [{"pid": 7, "path": "/opt/fixture/codex"}]
+            assert [c[0] for c in executor.calls] == ["release-stage", "release-select", "release-select", "services-stop",
+                                                       "services-start", "launcher-status"]
+            assert executor.calls[1][4] == {"alias": "primary", "release": {"version": "0.161.0"}, "restore": False}
+            assert executor.calls[2][3] == "op-select" and executor.calls[2][4]["restore"] is True
+            assert executor.calls[3][4] == {"reconcile": {"managed_launchers": [{"label": "fixture.codex"}]}}
+            assert executor.calls[5][2] == "upgrade-unmanaged:" + executor.calls[5][1]
+            assert executor.calls[5][3]["reconcile"] == {"managed_launchers": [{"label": "fixture.codex"}],
+                                                          "name_unmanaged": True}
+            # Seats come from open sessions bound to that home; close_canary closes only its own binding.
+            bound = await runtime.run(lambda a: a._available(a._cell("host-a", "codex", "primary")))
+            await store.open_session("host-a", "canary-seat", session_generation="g1", provider="codex",
+                                     account_binding=bound.public())
+            assert await effects.seats("host-a", "codex", "primary") == ["host-a:canary-seat"]
+            mine = {"host": "host-a", "session_name": "canary-seat", "generation": bound.generation}
+            assert not await effects.close_canary("codex", {**mine, "generation": "another-login"})
+            assert await effects.seats("host-a", "codex", "primary") == ["host-a:canary-seat"]
+            assert await effects.close_canary("codex", mine)
+            assert await effects.seats("host-a", "codex", "primary") == []
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
 def test_cancel_waits_for_a_seat_on_a_rolled_cell_then_finishes():
     async def run():
         store, runtime, upgrades, effects = await fleet()

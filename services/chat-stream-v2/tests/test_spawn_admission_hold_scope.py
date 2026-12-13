@@ -162,3 +162,26 @@ def test_store_admission_decides_a_canary_only_through_the_wired_hook(daemon, ke
 
     assert asyncio.run(run()) is (hook == "admits")
     assert calls == ([] if hook == "absent" else [("op-1", HOST, "hook-canary")])
+
+
+def test_real_effects_canary_request_is_admitted_at_every_admission_point(daemon, tmp_path, monkeypatch):  # noqa: F811
+    """The exact request run_canary builds, sent by the real Effects.canary through real spawn control:
+    admitted by the precheck, the claim transaction and admit_launch under its own scoped hold."""
+    async def run():
+        async with account_daemon(daemon, tmp_path) as (runtime, native):
+            from _shared.spawn_profiles import resolve_test_profile, test_prompt_tuple
+            from provider_cli_upgrade import Effects, canary_request
+            await write(daemon.store, lambda c: scoped_hold(c, "codex"))
+            account = await runtime.run(lambda a: a.select(host=HOST, provider="codex", alias="primary"))
+            model, effort = test_prompt_tuple("codex", resolve_test_profile())
+            request, marker = canary_request("codex", HOST, "primary", model, effort, "ab" * 8)
+            await write(daemon.store, lambda c: seal_canary(c, "codex", request, generation=account.generation))
+            async def tail(stream, limit=200):
+                return [{"kind": "ASSIST_TEXT", "text": marker}]
+            monkeypatch.setattr(daemon.store, "fetch_session_event_tail", tail)
+            result = await Effects(runtime).canary({"operation_id": "op-1"}, {**request, "_marker": marker})
+            assert native.created == 1
+            assert result["binding"]["generation"] == account.generation and result["admission"] is not None
+            row = await daemon.store.fetch_session(HOST, request["session_name"])
+            assert row["status"] == "closed"  # the canary closes its own seat
+    asyncio.run(run())
