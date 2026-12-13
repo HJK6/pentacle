@@ -18,22 +18,26 @@ POOL_NOTICES=(WARNING,PROBLEM,RECOVERED)
 
 
 def follow_pending_notice_conn(conn,notice,metadata,source,target):
-    """Handoff custody: the pool's pending entry for exactly this notice follows it.
+    """Handoff custody: whether the notice may follow, moving the pool's pending entry for exactly it.
 
-    Caller's transaction. A missing entry is never created and a different one never overwritten."""
+    Caller's transaction. A missing or different-id entry is left alone (the guard ends the notice);
+    the same id naming any recipient other than S/G or T/H keeps the notice where it is."""
     key=f"account.cap-pool:{metadata.get('provider')}:{metadata.get('pool_id')}"
     row=conn.execute("SELECT v FROM kv WHERE k=?",(key,)).fetchone()
     state=json.loads(row[0]) if row else {}
     item=state.get('pending',{}).get(notice['kind']) or {}
+    if item.get('tell_id')!=notice['tell_id']:
+        return True
     meta=item.get('metadata') or {}
-    if (state.get('revision')!=metadata.get('control_revision') or item.get('tell_id')!=notice['tell_id']
+    if (state.get('revision')!=metadata.get('control_revision')
             or (meta.get('provider'),meta.get('pool_id'),meta.get('control_revision'))
-               !=(metadata.get('provider'),metadata.get('pool_id'),metadata.get('control_revision'))
-            or (item.get('recipient_stream_id'),meta.get('recipient_generation'))!=source):
+               !=(metadata.get('provider'),metadata.get('pool_id'),metadata.get('control_revision'))):
         return False
-    item['recipient_stream_id'],meta['recipient_generation']=target
-    conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",(key,canonical(state)))
-    return True
+    pair=(item.get('recipient_stream_id'),meta.get('recipient_generation'))
+    if pair==source:
+        item['recipient_stream_id'],meta['recipient_generation']=target
+        conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",(key,canonical(state)))
+    return pair in (source,target)
 
 
 class CapMonitor:

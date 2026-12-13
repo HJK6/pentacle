@@ -1191,3 +1191,33 @@ def test_pool_same_id_conflict_stays_and_pastes_once(tmp_path):
         finally:
             store.stop()
     asyncio.run(run())
+
+
+def test_pool_same_id_already_at_successor_moves_without_rewrite(tmp_path):
+    from account_pool_control import read, write
+    from account_store import transaction
+    from test_usage_caps_daemon import ceiling, reading, rig
+
+    async def run():
+        store, runtime, clock, _ = await rig(tmp_path)
+        try:
+            runtime.cap_monitor.attach(OutboundNoticeQueue(store, None, config=OutboundNoticeConfig(), owner='pool'))
+            await ceiling(runtime)
+            await reading(runtime, clock, 19)
+            await runtime.cap_monitor.tick()
+            key, kind = 'account.cap-pool:codex:pool-primary', 'account_pool_cap_warning'
+            target = ('host-a:successor', 'successor-generation')
+            state = await runtime.run(lambda a: read(a, key))
+            state['pending'][kind]['recipient_stream_id'] = target[0]
+            state['pending'][kind]['metadata']['recipient_generation'] = target[1]
+
+            def save(a):
+                with transaction(a.conn):
+                    write(a, key, state)
+            await runtime.run(save)
+            source, generation = await runtime.primary_pair()
+            moved = await store.handoff_custody_move(source, generation, *target)
+            assert moved['notices_moved'] == 1 and await runtime.run(lambda a: read(a, key)) == state
+        finally:
+            store.stop()
+    asyncio.run(run())
