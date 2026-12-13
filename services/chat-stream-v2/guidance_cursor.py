@@ -87,6 +87,8 @@ def plan(conn, cfg, now, name=NAME):
     head = sel.resolve(cfg.repo, cfg.ref)
     if head is None:
         return {'status': 'error', 'reason': 'ref_missing', 'ref': cfg.ref}
+    if cfg.initial_from and sel.resolve(cfg.repo, cfg.initial_from) is None:
+        return {'status': 'error', 'reason': 'initial_from_missing', 'ref': cfg.initial_from}
     gaps, base = [], cur['read_sha']
     if base and (sel.resolve(cfg.repo, base) is None or not sel.is_ancestor(cfg.repo, base, head)):
         gaps.append({'kind': 'missing_range', 'ref': base, 'reason': 'read cursor not found in accepted history; bounded fallback window read'})
@@ -98,7 +100,9 @@ def plan(conn, cfg, now, name=NAME):
     groups, whole, broken = [], [], []
     for g in carried:
         want = set(json.loads(g['rev_ids']))
-        found = sel.select(cfg, g['from_sha'], g['to_sha'], carry=want)[0]
+        # A span that cannot be resolved any more (rewritten or collected history) is an incomplete carry, not a fault.
+        found = (sel.select(cfg, g['from_sha'], g['to_sha'], carry=want)[0]
+                 if sel.resolve(cfg.repo, g['from_sha']) and sel.resolve(cfg.repo, g['to_sha']) else [])
         if {r['rev_id'] for c in found for r in c['revisions']} == want:
             groups.append(found)
             whole.append(g)
@@ -312,18 +316,19 @@ def load_packet(conn, batch_id):
 
 def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, findings=0, context_gaps=0, name=NAME):
     """Record what the reviewer actually covered. Uncovered parts stay pending as deferred gaps."""
-    batch = one(conn, 'SELECT * FROM v2_guidance_batch WHERE batch_id=?', (batch_id,))
-    if batch is None:
-        raise ValueError('guidance_batch_not_found')
     if status not in ('reviewed', 'failed'):
         raise ValueError('guidance_review_status_invalid')
-    packet = json.loads(batch['packet'])
-    covered = sorted({int(i) for i in covered_parts})
-    if any(not 1 <= i <= batch['parts'] for i in covered):
-        raise ValueError('guidance_review_part_invalid')
     stamped = stamp(now)
     conn.execute('BEGIN IMMEDIATE')
     try:
+        # Read under the lock: a review that landed first is seen, never overwritten from a stale read.
+        batch = one(conn, 'SELECT * FROM v2_guidance_batch WHERE batch_id=?', (batch_id,))
+        if batch is None:
+            raise ValueError('guidance_batch_not_found')
+        packet = json.loads(batch['packet'])
+        covered = sorted({int(i) for i in covered_parts})
+        if any(not 1 <= i <= batch['parts'] for i in covered):
+            raise ValueError('guidance_review_part_invalid')
         if batch['state'] in ('reviewed',):
             conn.rollback()
             return {'status': 'already_reviewed', 'batch_id': batch_id}

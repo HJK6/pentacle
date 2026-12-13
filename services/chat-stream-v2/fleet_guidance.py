@@ -52,6 +52,7 @@ def load_config(path=None):
             if not isinstance(raw[field], kind) or isinstance(raw[field], bool):
                 raise GuidanceFault("guidance_config_invalid")
             config[field] = raw[field]
+    selector_config(config)
     return config
 
 
@@ -60,7 +61,10 @@ def selector_config(config):
     options = {field: config[field] for field in OPTIONS if field in config}
     if "exclude" in options:
         options["exclude"] = tuple(options["exclude"])
-    return sel.Config(repo=config["repo"], scopes=tuple(config["scopes"]), **options)
+    try:
+        return sel.Config(repo=config["repo"], scopes=tuple(config["scopes"]), **options)
+    except ValueError as exc:
+        raise GuidanceFault("guidance_config_invalid") from exc
 
 
 class GuidanceHandler:

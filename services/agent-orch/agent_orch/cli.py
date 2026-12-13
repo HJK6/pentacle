@@ -2109,7 +2109,7 @@ def assistant_retro(args):
                 return 2
     if action == "withdraw" and args.ordinal is not None: payload["ordinal"] = args.ordinal
     if action == "settle":
-        payload.update(proposal_id=args.proposal_id, version=args.version, outcome=args.outcome)
+        payload.update(proposal_id=args.proposal_id, version=args.version, outcome=args.outcome, attempt=args.attempt)
         if args.ref is not None: payload["ref"] = args.ref
     return _assistant_call(args, payload)
 
@@ -6626,6 +6626,7 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "settle":
             p.add_argument("proposal_id"); p.add_argument("version", type=int)
             p.add_argument("--outcome", choices=("done", "not_sent"), required=True); p.add_argument("--ref")
+            p.add_argument("--attempt", type=int, required=True, help="The attempt number the dispatch claim returned; a settlement for any other attempt is refused")
         for flag, needed, what in (("proposals", action == "open", "open"), ("decisions", action == "decide", "decide"), ("proposal", action == "revise", "revise")):
             if action == what:
                 group = p.add_mutually_exclusive_group()
