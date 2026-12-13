@@ -44,6 +44,16 @@ class Config:
     initial_from: str | None = None
     fallback_since: str = '7 days ago'
 
+    def __post_init__(self):
+        for name in ('scopes', 'exclude'):
+            value = getattr(self, name)
+            if not isinstance(value, tuple) or any(not isinstance(item, str) or not item for item in value):
+                raise ValueError('guidance_config_invalid:' + name)
+        for name in ('max_commits', 'max_part_bytes'):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError('guidance_config_invalid:' + name)
+
 
 def git(repo, *args, check=True):
     out = subprocess.run(['git', '-C', repo, '-c', 'core.quotepath=off', '--no-optional-locks', *args],
@@ -71,7 +81,8 @@ def commit_count(repo, base, head):
 
 
 def in_scope(path, scopes):
-    return any(path == s or (s.endswith('/') and path.startswith(s)) for s in scopes)
+    # A scope names a file or a directory; git's own pathspec reads `docs/config` and `docs/config/` alike.
+    return any(path == s or path.startswith(s.rstrip('/') + '/') for s in scopes)
 
 
 def excluded(path, patterns):
@@ -144,9 +155,17 @@ class Blobs:
         header = self.proc.stdout.readline().split()
         if len(header) != 3 or header[1] != b'blob':
             return None, 'blob_missing'
-        raw = self.proc.stdout.read(int(header[2]) + 1)[:-1]
-        if len(raw) > MAX_BLOB:
+        size = int(header[2])
+        if size > MAX_BLOB:
+            # Drain the reply in small pieces so an oversized blob never sits in memory.
+            left = size + 1
+            while left:
+                chunk = self.proc.stdout.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
             return None, 'blob_too_large'
+        raw = self.proc.stdout.read(size + 1)[:-1]
         try:
             return raw.decode('utf-8'), None
         except UnicodeDecodeError:

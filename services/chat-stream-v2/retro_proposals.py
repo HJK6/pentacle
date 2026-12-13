@@ -43,7 +43,7 @@ DDL = (
  UNIQUE(proposal_id, version, verb, source_message_id))''',
     '''CREATE TABLE IF NOT EXISTS v2_retro_dispatch (
  proposal_id TEXT NOT NULL, version INTEGER NOT NULL, state TEXT NOT NULL, ref TEXT,
- claimed_at TEXT NOT NULL, settled_at TEXT, PRIMARY KEY(proposal_id, version))''',
+ claimed_at TEXT NOT NULL, settled_at TEXT, attempt INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(proposal_id, version))''',
     '''CREATE TABLE IF NOT EXISTS v2_retro_message (
  message_id TEXT PRIMARY KEY, report_id TEXT NOT NULL, ordinal INTEGER, created_at TEXT NOT NULL)''',
     '''CREATE TABLE IF NOT EXISTS v2_retro_feedback (
@@ -57,6 +57,8 @@ def initialize(conn):
     for ddl in DDL:
         conn.execute(ddl)
     conn.execute('CREATE INDEX IF NOT EXISTS idx_retro_decision_proposal ON v2_retro_decision(proposal_id,version)')
+    if 'attempt' not in {row[1] for row in conn.execute('PRAGMA table_info(v2_retro_dispatch)')}:
+        conn.execute('ALTER TABLE v2_retro_dispatch ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1')
 
 
 def stamp(now):
@@ -330,36 +332,53 @@ def withdraw(conn, report_id, now, ordinal=None):
             conn.execute("UPDATE v2_retro_report SET state='withdrawn',withdrawn_at=? WHERE report_id=?", (stamp(now), report_id))
 
 
-def claims(conn, report_id, now, out):
-    """Claim each explicitly approved current version, committing every claim; yields its version record."""
-    if conn.in_transaction:
-        raise ValueError('retro_dispatch_in_transaction')
-    for row in many(conn, "SELECT p.*, r.state AS report_state FROM v2_retro_proposal p JOIN v2_retro_report r USING(report_id) "
-                          "WHERE p.report_id=? ORDER BY p.ordinal", (report_id,)):
-        if row['state'] != 'approved' or row['report_state'] != 'open':
-            out['skipped'].append(row['ordinal'])
-            continue
+def claim_one(conn, report_id, ordinal, now, out):
+    """Claim one approved current version. Every fact it depends on is read inside its own transaction.
+
+    Returns the version record, with the claim's `attempt`, or None after noting why in `out`. A claim after a
+    `not_sent` settlement is a new attempt, so the old settlement can never resolve it."""
+    with txn(conn):
+        row = one(conn, "SELECT p.*, r.state AS report_state FROM v2_retro_proposal p JOIN v2_retro_report r USING(report_id) "
+                        "WHERE p.report_id=? AND p.ordinal=?", (report_id, ordinal))
+        if row is None or row['state'] != 'approved' or row['report_state'] != 'open':
+            out['skipped'].append(ordinal)
+            return None
         version = row['current_version']
         if not one(conn, "SELECT 1 AS x FROM v2_retro_decision WHERE proposal_id=? AND version=? AND verb='approve'", (row['proposal_id'], version)):
-            out['skipped'].append(row['ordinal'])
-            continue
-        prior = one(conn, 'SELECT state FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
+            out['skipped'].append(ordinal)
+            return None
+        prior = one(conn, 'SELECT state,attempt FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
         if prior and prior['state'] != 'not_sent':
-            out['uncertain' if prior['state'] == 'claimed' else 'skipped'].append(row['ordinal'])
-            continue
-        conn.execute("INSERT INTO v2_retro_dispatch(proposal_id,version,state,claimed_at) VALUES(?,?,'claimed',?) "
-                     "ON CONFLICT(proposal_id,version) DO UPDATE SET state='claimed',claimed_at=excluded.claimed_at,settled_at=NULL",
-                     (row['proposal_id'], version, stamp(now)))
-        conn.commit()
-        yield dict(version_of(conn, row['proposal_id'], version), report_id=report_id, ordinal=row['ordinal'])
+            out['uncertain' if prior['state'] == 'claimed' else 'skipped'].append(ordinal)
+            if prior['state'] == 'claimed':
+                out.setdefault('uncertain_claims', []).append({'ordinal': ordinal, 'proposal_id': row['proposal_id'],
+                                                               'version': version, 'attempt': prior['attempt']})
+            return None
+        attempt = prior['attempt'] + 1 if prior else 1
+        if prior:
+            conn.execute("UPDATE v2_retro_dispatch SET state='claimed',claimed_at=?,settled_at=NULL,ref=NULL,attempt=? "
+                         "WHERE proposal_id=? AND version=? AND state='not_sent'", (stamp(now), attempt, row['proposal_id'], version))
+        else:
+            conn.execute("INSERT INTO v2_retro_dispatch(proposal_id,version,state,claimed_at,attempt) VALUES (?,?,'claimed',?,1)",
+                         (row['proposal_id'], version, stamp(now)))
+        return dict(version_of(conn, row['proposal_id'], version), report_id=report_id, ordinal=ordinal, attempt=attempt)
+
+
+def ordinals_of(conn, report_id):
+    return [r[0] for r in conn.execute('SELECT ordinal FROM v2_retro_proposal WHERE report_id=? ORDER BY ordinal', (report_id,))]
 
 
 def claim_approved(conn, report_id, now):
-    """Claim every approved current version for a caller that performs the work itself.
+    """Claim every approved current version for a caller that performs the work itself, all or none.
 
-    The caller then settles each claim: done once it was handed on, not_sent if it was not."""
-    out = {'claimed': [], 'uncertain': [], 'skipped': []}
-    out['claimed'] = list(claims(conn, report_id, now, out))
+    The caller then settles each claim with the attempt it was given: done once it was handed on, not_sent if
+    it was not."""
+    out = {'claimed': [], 'uncertain': [], 'uncertain_claims': [], 'skipped': []}
+    with txn(conn):
+        for ordinal in ordinals_of(conn, report_id):
+            record = claim_one(conn, report_id, ordinal, now, out)
+            if record is not None:
+                out['claimed'].append(record)
     return out
 
 
@@ -367,23 +386,45 @@ def dispatch_approved(conn, report_id, dispatcher, now):
     """Hand each explicitly approved current version to its owner path exactly once.
 
     The claim commits before the callback, so a crash in between leaves a claim that a rerun
-    reports as uncertain instead of sending twice; settle() resolves it. It commits its own
-    claims, so it refuses to run inside a caller's transaction."""
+    reports as uncertain instead of sending twice; settle() resolves it. Each claim re-reads its
+    proposal when it is made, so work withdrawn or revised during an earlier callback is not
+    sent. It commits its own claims, so it refuses to run inside a caller's transaction."""
+    if conn.in_transaction:
+        raise ValueError('retro_dispatch_in_transaction')
     out = {'dispatched': [], 'uncertain': [], 'skipped': []}
-    for record in claims(conn, report_id, now, out):
+    for ordinal in ordinals_of(conn, report_id):
+        record = claim_one(conn, report_id, ordinal, now, out)
+        if record is None:
+            continue
         ref = dispatcher(record)
-        settle(conn, record['proposal_id'], record['version'], 'done', ref, now)
-        out['dispatched'].append({'ordinal': record['ordinal'], 'version': record['version']})
+        settle(conn, record['proposal_id'], record['version'], 'done', ref, now, attempt=record['attempt'])
+        out['dispatched'].append({'ordinal': ordinal, 'version': record['version']})
     return out
 
 
-def settle(conn, proposal_id, version, outcome, ref, now):
-    """Resolve a claim: done (it was sent) or not_sent (it was not, so a later dispatch may retry)."""
+def settle(conn, proposal_id, version, outcome, ref, now, *, attempt):
+    """Resolve one claim: done (it was sent) or not_sent (it was not, so a later dispatch may retry).
+
+    The settlement names the claim attempt it answers. Only the current, still-claimed attempt can be settled:
+    done is terminal, an old attempt's receipt is refused, and a conflicting settlement changes nothing. The
+    same settlement repeated is a no-op."""
     if outcome not in ('done', 'not_sent'):
         raise ValueError('retro_dispatch_outcome_invalid')
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        raise ValueError('retro_settle_attempt_invalid')
     with txn(conn):
-        conn.execute('UPDATE v2_retro_dispatch SET state=?,ref=?,settled_at=? WHERE proposal_id=? AND version=?',
-                     (outcome, None if ref is None else str(ref), stamp(now), proposal_id, version))
+        row = one(conn, 'SELECT state,attempt FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (proposal_id, version))
+        if row is None:
+            raise ValueError('retro_settle_unknown_claim')
+        if row['attempt'] != attempt:
+            raise ValueError('retro_settle_stale_attempt')
+        if row['state'] == outcome:
+            return 'unchanged'
+        if row['state'] != 'claimed':
+            raise ValueError('retro_settle_conflict')
+        conn.execute("UPDATE v2_retro_dispatch SET state=?,ref=?,settled_at=? WHERE proposal_id=? AND version=? AND attempt=? AND state='claimed'",
+                     (outcome, None if ref is None else str(ref), stamp(now), proposal_id, version, attempt))
+    return 'settled'
 
 
 def version_of(conn, proposal_id, version):
@@ -401,13 +442,17 @@ def snapshot(conn, report_id):
         raise ValueError('retro_report_not_found')
     groups = {'approved': [], 'pending': [], 'discussing': [], 'rejected': [], 'withdrawn': [], 'suppressed': []}
     for row in many(conn, 'SELECT * FROM v2_retro_proposal WHERE report_id=? ORDER BY ordinal', (report_id,)):
-        dispatch = one(conn, 'SELECT state,ref FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], row['current_version']))
+        dispatch = one(conn, 'SELECT state,ref,attempt FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], row['current_version']))
         groups[row['state']].append({'ordinal': row['ordinal'], 'proposal_id': row['proposal_id'], 'version': row['current_version'],
                                      'change': version_of(conn, row['proposal_id'], row['current_version'])['change'],
-                                     'dispatch': dispatch and dispatch['state'],
+                                     'dispatch': dispatch and dispatch['state'], 'attempt': dispatch and dispatch['attempt'],
                                      **({'reason': row['suppressed_reason']} if row['state'] == 'suppressed' else {})})
+    # Every claim still waiting for its settlement, whatever version it was made for: a revision or a withdrawal
+    # never hides it, and it carries the attempt a settlement must name.
+    open_claims = many(conn, "SELECT p.ordinal,d.proposal_id,d.version,d.attempt FROM v2_retro_dispatch d JOIN v2_retro_proposal p "
+                             "USING(proposal_id) WHERE p.report_id=? AND d.state='claimed' ORDER BY p.ordinal,d.version", (report_id,))
     return {'report_id': report_id, 'report_message_id': report['report_message_id'], 'state': report['state'],
-            'proposals': sum(len(v) for v in groups.values()), **groups}
+            'proposals': sum(len(v) for v in groups.values()), 'claims': open_claims, **groups}
 
 
 def record_feedback(conn, report_id, ordinal, kind, note, source_message_id, now):

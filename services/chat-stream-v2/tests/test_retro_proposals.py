@@ -263,7 +263,7 @@ def test_a_crash_between_claim_and_send_is_uncertain_and_never_sent_twice(db):
     owner = Owner()
     out = rp.dispatch_approved(reopen(db), report_id, owner, NOW + 3)
     assert out['uncertain'] == [1] and out['dispatched'] == [] and owner.calls == []
-    rp.settle(db, f'{report_id}.1', 1, 'not_sent', None, NOW + 4)
+    rp.settle(db, f'{report_id}.1', 1, 'not_sent', None, NOW + 4, attempt=1)
     assert rp.dispatch_approved(db, report_id, owner, NOW + 5)['dispatched'] == [{'ordinal': 1, 'version': 1}]
 
 
@@ -387,7 +387,8 @@ def test_helpers_join_a_callers_open_transaction_and_never_commit_it(db):
     assert db.execute('SELECT count(*) FROM v2_retro_feedback').fetchone()[0] == 0
     decide(db, [v(1, 'approve')])
     db.execute('BEGIN')
-    rp.settle(db, f'{report_id}.1', 1, 'not_sent', None, NOW)  # no claim row yet: updates nothing, commits nothing
+    with pytest.raises(ValueError, match='retro_settle_unknown_claim'):  # no claim row yet: refused, changes nothing
+        rp.settle(db, f'{report_id}.1', 1, 'not_sent', None, NOW, attempt=1)
     assert db.in_transaction
     db.execute('ROLLBACK')
 
