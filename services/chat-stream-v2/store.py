@@ -6888,6 +6888,15 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     "UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
                     (json.dumps(payload, separators=(",", ":")), tell_id),
                 )
+                # A notice already settled unproved keeps its terminal state;
+                # the late proof is recorded on it and nothing is resent.
+                conn.execute(
+                    "UPDATE v2_outbound_notices SET metadata=json_set(metadata,'$.late_proof',json(?)) "
+                    "WHERE tell_id=? AND terminal_reason LIKE 'unproved_after_deadline%' AND delivered_at IS NULL",
+                    (json.dumps({"at": acknowledged_at,
+                                 "proof_event_id": (resolved_proof or {}).get("proof_event_id")
+                                 if isinstance(resolved_proof, dict) else None}), tell_id),
+                )
                 conn.commit()
                 updated = conn.execute(
                     "SELECT rowid AS ledger_row_id, reply, created_at "

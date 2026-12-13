@@ -490,3 +490,25 @@ def test_proof_order_against_settlement(clock, order):
             assert saved["reply"]["confirmation_status"] == "late_proof"
             assert saved["reply"]["do_not_resubmit"] is True
     _run(body)
+
+
+def test_outbox_proof_after_settlement_recorded_as_late_proof_no_resend(clock):
+    async def body(store):
+        comms = _ReplyComms({"type": "tell.ok", "delivery_status": "proof_pending",
+                             "submission_confirmed": False, "proof_state": "pending"})
+        queue = OutboundNoticeQueue(store, comms, config=_config())
+        notice = await _enqueue(queue, "n-late-proof", age_s=PAST)
+        digest = await _pending_tell(store, "n-late-proof", age_s=PAST)
+        await queue.deliver_now("n-late-proof")
+        settled = await _row(store, "n-late-proof")
+        assert settled["terminal_reason"].startswith("unproved_after_deadline")
+        proof = {"proof_state": "proven", "proof_event_id": 9, "proof_event_at": "2026-12-13T00:00:00Z"}
+        assert await store.promote_tell_delivery("n-late-proof", digest, proof=proof) is not None
+        row = await _row(store, "n-late-proof")
+        assert (row["terminal_at"], row["terminal_reason"], row["delivered_at"]) == (
+            settled["terminal_at"], settled["terminal_reason"], None)
+        assert json.loads(row["metadata"])["late_proof"]["proof_event_id"] == 9
+        assert await queue.deliver_now("n-late-proof") is False
+        assert comms.calls == 1 and len(await _outcomes(store)) == 1
+        assert notice["notice_id"] == "n-late-proof"
+    _run(body)
