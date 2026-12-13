@@ -79,7 +79,7 @@ def test_the_retro_journey_runs_through_the_desk_verbs(tmp_path):
         again = await call(h, 'assistant.retro.dispatch', {'report_id': report_id})
         assert again['claimed'] == [] and again['uncertain'] == [1]
         pid = claimed['claimed'][0]['proposal_id']
-        await call(h, 'assistant.retro.settle', {'proposal_id': pid, 'version': 1, 'outcome': 'done', 'ref': 'spec-a'})
+        await call(h, 'assistant.retro.settle', {'proposal_id': pid, 'version': 1, 'outcome': 'done', 'ref': 'spec-a', 'attempt': claimed['claimed'][0]['attempt']})
         assert (await call(h, 'assistant.retro.dispatch', {'report_id': report_id}))['uncertain'] == []
         gone = await call(h, 'assistant.retro.withdraw', {'report_id': report_id})
         assert gone['report']['state'] == 'withdrawn'

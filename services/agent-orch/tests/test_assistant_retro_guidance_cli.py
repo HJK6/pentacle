@@ -33,8 +33,8 @@ CASES = [
      'assistant.retro.context', {'report_id': 'retro-0123456789ab', 'input_identity': 'input-c'}),
     (['retro', 'note', 'retro-0123456789ab', '--message-id', 'publication:shows-2', '--ordinal', '2', '--version', '2'],
      'assistant.retro.note', {'report_id': 'retro-0123456789ab', 'message_id': 'publication:shows-2', 'ordinal': 2, 'version': 2}),
-    (['retro', 'settle', 'retro-0123456789ab.1', '1', '--outcome', 'done', '--ref', 'spec-a'],
-     'assistant.retro.settle', {'proposal_id': 'retro-0123456789ab.1', 'version': 1, 'outcome': 'done', 'ref': 'spec-a'}),
+    (['retro', 'settle', 'retro-0123456789ab.1', '1', '--outcome', 'done', '--ref', 'spec-a', '--attempt', '2'],
+     'assistant.retro.settle', {'proposal_id': 'retro-0123456789ab.1', 'version': 1, 'outcome': 'done', 'ref': 'spec-a', 'attempt': 2}),
 ]
 
 
@@ -76,7 +76,7 @@ def test_non_integer_ordinals_are_refused_before_any_call(monkeypatch, capsys):
 
 
 def test_bad_enums_are_refused_by_the_parser():
-    for argv in (['retro', 'feedback', 'r', '1', '--kind', 'meh', '--note', 'n', '--input-identity', 'i'], ['guidance', 'review', BATCH, '--status', 'maybe'], ['retro', 'settle', 'p', '1', '--outcome', 'sent']):
+    for argv in (['retro', 'feedback', 'r', '1', '--kind', 'meh', '--note', 'n', '--input-identity', 'i'], ['guidance', 'review', BATCH, '--status', 'maybe'], ['retro', 'settle', 'p', '1', '--outcome', 'sent', '--attempt', '1'], ['retro', 'settle', 'p', '1', '--outcome', 'done']):
         with pytest.raises(SystemExit):
             cli.build_parser().parse_args(['assistant', *argv])
 

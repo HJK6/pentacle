@@ -26,7 +26,7 @@ ALLOWED = {
     'retro.revise': {'report_id', 'ordinal', 'proposal', 'shown_message_id'},
     'retro.withdraw': {'report_id', 'ordinal'},
     'retro.dispatch': {'report_id'},
-    'retro.settle': {'proposal_id', 'version', 'outcome', 'ref'},
+    'retro.settle': {'proposal_id', 'version', 'outcome', 'ref', 'attempt'},
     'retro.note': {'report_id', 'message_id', 'ordinal', 'version'},
     'retro.feedback': {'report_id', 'ordinal', 'kind', 'note', 'input_identity'},
     'retro.context': {'report_id', 'input_identity', 'desk_note', 'ordinals'},
@@ -102,9 +102,11 @@ def run(conn, stream, family, action, args, now):
         need(args, 'report_id')
         return retro_proposals.claim_approved(conn, args['report_id'], now)
     if key == 'retro.settle':
-        need(args, 'proposal_id', 'version', 'outcome')
-        retro_proposals.settle(conn, args['proposal_id'], args['version'], args['outcome'], args.get('ref'), now)
-        return {'settled': {'proposal_id': args['proposal_id'], 'version': args['version'], 'outcome': args['outcome']}}
+        need(args, 'proposal_id', 'version', 'outcome', 'attempt')
+        result = retro_proposals.settle(conn, args['proposal_id'], args['version'], args['outcome'], args.get('ref'), now,
+                                        attempt=args['attempt'])
+        return {'settled': {'proposal_id': args['proposal_id'], 'version': args['version'], 'outcome': args['outcome'],
+                            'attempt': args['attempt'], 'result': result}}
     if key == 'retro.note':
         need(args, 'report_id', 'message_id')
         retro_proposals.snapshot(conn, args['report_id'])

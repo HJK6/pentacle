@@ -126,10 +126,14 @@ each with the observed problem, the exact change, benefit, downside and test.
   any earlier approval. `withdraw` stops undispatched work for a proposal or
   the report; work already dispatched is not recalled.
 - `claim_approved` (the desk verb) claims each approved current version and returns it; the desk
-  does the work and `settle`s it. `dispatch_approved` does the same with a callback.
+  does the work and `settle`s it with the `attempt` the claim returned. `dispatch_approved` does the same with a
+  callback. Claiming is all or none in one writer operation and every proposal is read inside its own claim.
 - `dispatch_approved` hands each approved current version to a callback once.
   The claim commits before the callback; after a crash the claim shows as
-  `uncertain` until `settle` marks it `done` or `not_sent`.
+  `uncertain` until `settle` marks it `done` or `not_sent`. A claim after `not_sent` is a new attempt. A settlement
+  must name the current attempt: `done` is terminal, an old attempt's receipt is refused as
+  `retro_settle_stale_attempt`, a conflicting one as `retro_settle_conflict`, and an unknown claim as
+  `retro_settle_unknown_claim`; a refused settlement changes nothing, and the same settlement repeated is a no-op.
 - `snapshot` returns approved, pending, discussing, rejected and withdrawn from
   the tables alone, for desk or advisor handoff. `context_packet` returns only
   the report message id, the reply, its exact feedback, the discussed
@@ -161,7 +165,7 @@ reads also admit the ready advisor binding):
 | `assistant.retro.revise` | `retro revise REPORT ORDINAL --shown-message-id ID --proposal JSON` | `revise`, bound to the message that shows the new version |
 | `assistant.retro.withdraw` | `retro withdraw REPORT [--ordinal N]` | `withdraw` |
 | `assistant.retro.dispatch` | `retro dispatch REPORT` | `claim_approved` |
-| `assistant.retro.settle` | `retro settle PROPOSAL VERSION --outcome done\|not_sent` | `settle` |
+| `assistant.retro.settle` | `retro settle PROPOSAL VERSION --outcome done\|not_sent --attempt N` | `settle` |
 | `assistant.retro.note` | `retro note REPORT --message-id ID [--ordinal N] [--version V]` | `note_message`: records a discussion message so a later reply to it returns to that proposal; with `--version` it is also that version's showing |
 | `assistant.retro.feedback` | `retro feedback REPORT ORDINAL --kind useless\|duplicate\|wrong\|other --note TEXT --input-identity ID` | `record_feedback`; the input must be a real operator reply to this report; changes no proposal state |
 | `assistant.retro.context` | `retro context REPORT --input-identity ID [--desk-note TEXT] [--ordinals 1,2]` | Read-only `context_packet` for the retro advisor; the feedback is the bound input's own body |
