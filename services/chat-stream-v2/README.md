@@ -330,8 +330,10 @@ terminal transaction, with dedupe key `outcome:<notice id>`, and writes one
 `unproved_after_deadline`, `submission_proof_unavailable`,
 `retry_budget_exhausted`, `tell_row_missing`, `unconfirmed_after_bound` and
 the transport terminal codes other than account pool refusals. The notice
-goes to the sender. A report notice's outcome goes to its parent, and a
-notice with no recorded sender reports to its own recipient. Pool refusals,
+goes to the sender: the row's source stream, or for a ledger request or tell
+carrier the stream named in its thread subject. A report notice's outcome
+goes to its parent, and a notice with no recorded sender reports to its own
+recipient, which follows the current front desk at claim. Pool refusals,
 suppression, hold and drop dispositions and feature supersessions enqueue
 nothing, and an outcome notice never produces another.
 
