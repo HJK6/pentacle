@@ -127,7 +127,9 @@ class Fleet:
     async def unmanaged(self, host, provider, alias):
         return [{"pid": 4242, "path": "/opt/unknown/codex"}]
 
-    async def canary(self, value, request):
+    async def canary(self, value, request, on_seat=None):
+        if on_seat is not None:
+            await on_seat("seat-" + request["session_name"])
         await self.step("canary", host=request["host"], account=request["account"], session_name=request["session_name"])
         from provider_cli_pin import check
         from provider_cli_upgrade import canary_admits, wire_fields
@@ -145,7 +147,7 @@ class Fleet:
         """Close the named seat only if it is still the canary's own binding."""
         key = (canary["host"], provider, canary["account"])
         name = canary["session_name"]
-        if name not in self.seat_map.get(key, []) or self.seat_generation.get(name) != canary["generation"]:
+        if name not in self.seat_map.get(key, []) or self.seat_generation.get(name) != canary.get("seat_generation"):
             return False
         self.seat_map[key] = [s for s in self.seat_map[key] if s != name]
         self.closed.append(name)
@@ -677,8 +679,8 @@ def test_restart_mid_canary_closes_only_its_own_canary_and_proves_the_home_empty
                     home = (detail["host"], "codex", detail["account"])
                     seat = detail["session_name"]
                     effects.seat_map[home] = [seat]
-                    # The canary seat binds the cell's current generation; a reused name binds another.
-                    effects.seat_generation[seat] = record["generation"] if other != "reused-name" else "someone-else"
+                    # The canary's own seat generation, or a same-login seat that reused its name.
+                    effects.seat_generation[seat] = record["seat_generation"] if other != "reused-name" else "reused-seat"
                     if other == "unrelated-seat":
                         effects.seat_map[home].append("operator-seat")
                     effects.home = home
@@ -1007,8 +1009,9 @@ def test_real_effects_send_each_host_action_and_read_seats_from_the_store():
             await store.open_session("host-a", "canary-seat", session_generation="g1", provider="codex",
                                      account_binding=bound.public())
             assert await effects.seats("host-a", "codex", "primary") == ["host-a:canary-seat"]
-            mine = {"host": "host-a", "session_name": "canary-seat", "generation": bound.generation}
+            mine = {"host": "host-a", "session_name": "canary-seat", "generation": bound.generation, "seat_generation": "g1"}
             assert not await effects.close_canary("codex", {**mine, "generation": "another-login"})
+            assert not await effects.close_canary("codex", {**mine, "seat_generation": "another-seat"})
             assert await effects.seats("host-a", "codex", "primary") == ["host-a:canary-seat"]
             assert await effects.close_canary("codex", mine)
             assert await effects.seats("host-a", "codex", "primary") == []

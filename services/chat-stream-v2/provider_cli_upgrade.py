@@ -267,7 +267,9 @@ class Effects:
         except Exception:  # noqa: BLE001 - diagnostic only
             return []
 
-    async def canary(self, record, request):
+    async def canary(self, record, request, on_seat=None):
+        """Spawn the sealed canary, record its exact seat generation through `on_seat` before waiting,
+        and close only that seat generation."""
         host, name = request["host"], request["session_name"]
         marker = request["_marker"]
         message = {k: v for k, v in request.items() if k != "_marker"}
@@ -277,7 +279,13 @@ class Effects:
                         "_auth_context": canary_auth()})
         reply = await self.runtime.spawnctl.spawn(message, host)
         stream = reply["stream_id"]
+        spawned = await self.runtime.store.fetch_session(host, name)
+        seat = (spawned or {}).get("session_generation")
         try:
+            if not seat:
+                raise Step("upgrade_canary_failed", reason="seat_unknown")
+            if on_seat is not None:
+                await on_seat(seat)
             deadline = time.monotonic() + CANARY_TIMEOUT
             while time.monotonic() < deadline:
                 events = await self.runtime.store.fetch_session_event_tail(stream, limit=200)
@@ -287,25 +295,39 @@ class Effects:
             else:
                 raise Step("upgrade_canary_timeout")
             row = await self.runtime.store.fetch_session(host, name)
+            if not row or row.get("session_generation") != seat:
+                raise Step("upgrade_canary_failed", reason="seat_replaced")
             admitted = await self.runtime.run(lambda a: a.conn.execute(
-                "SELECT v FROM kv WHERE k=?", ("provider_cli.admission:" + stream + ":" + str(row.get("session_generation")),)
+                "SELECT v FROM kv WHERE k=?", ("provider_cli.admission:" + stream + ":" + str(seat),)
             ).fetchone())
             return {"stream_id": stream, "binding": row.get("account_binding"),
                     "admission": json.loads(admitted[0]) if admitted else None}
         finally:
-            await self.runtime.sessions.close(host, name, "provider upgrade canary", close_kind="session_close")
+            if seat:
+                await self.close_seat(host, name, seat)
+
+    async def close_seat(self, host, name, seat):
+        """Close exactly seat generation `seat` of `host:name`; a seat that replaced it stays open."""
+        try:
+            await self.runtime.sessions.close(host, name, "provider upgrade canary", close_kind="session_close",
+                                              expected_generation=seat)
+        except Exception:  # noqa: BLE001 - a fenced or failed close is read back below
+            log.warning("subsystem=provider_cli_upgrade action=canary_close_failed stream=%s:%s", host, name)
+        row = await self.runtime.store.fetch_session(host, name)
+        return bool(row and row.get("session_generation") == seat and row.get("status") == "closed")
 
     async def close_canary(self, provider, canary):
-        """Close the operation's own canary seat after a restart. A seat under that name bound to
-        any other login generation, or already closed, is left alone."""
+        """Close the operation's own canary seat after a restart: only the exact seat generation the
+        canary recorded, still bound to the canary's login. Any other seat under that name is left alone."""
+        seat = canary.get("seat_generation")
+        if not seat:
+            return False
         row = await self.runtime.store.fetch_session(canary["host"], canary["session_name"])
-        if not row or row.get("status") == "closed":
+        if (not row or row.get("status") == "closed" or row.get("session_generation") != seat
+                or row.get("provider") != provider
+                or (row.get("account_binding") or {}).get("generation") != canary["generation"]):
             return False
-        if row.get("provider") != provider or (row.get("account_binding") or {}).get("generation") != canary["generation"]:
-            return False
-        await self.runtime.sessions.close(canary["host"], canary["session_name"], "provider upgrade canary",
-                                          close_kind="session_close")
-        return True
+        return await self.close_seat(canary["host"], canary["session_name"], seat)
 
     async def notify(self, stream_id, text, *, key):
         """One durable outbound notice per transition `key` to the commissioning seat. The queue owns
@@ -1045,7 +1067,10 @@ class Upgrades:
                   "account": cell["account"], "generation": binding.generation, "cell": key}
         value = await self.write({**value, "canary": canary}, {"canary": key})
         try:
-            result = await self.effects.canary(value, {**request, "_marker": marker})
+            async def on_seat(seat):
+                current = await self.load(value["provider"])
+                await self.write({**current, "canary": {**current["canary"], "seat_generation": seat}})
+            result = await self.effects.canary(value, {**request, "_marker": marker}, on_seat=on_seat)
         except Step:
             raise
         except Exception as exc:  # noqa: BLE001

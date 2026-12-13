@@ -185,3 +185,79 @@ def test_real_effects_canary_request_is_admitted_at_every_admission_point(daemon
             row = await daemon.store.fetch_session(HOST, request["session_name"])
             assert row["status"] == "closed"  # the canary closes its own seat
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["owned", "same-login-reused-name", "replaced-between-lookup-and-close"])
+def test_close_canary_closes_only_the_exact_seat_generation_it_spawned(daemon, tmp_path, case):  # noqa: F811
+    async def run():
+        async with account_daemon(daemon, tmp_path) as (runtime, native):
+            from provider_cli_upgrade import Effects
+            account = await runtime.run(lambda a: a.select(host=HOST, provider="codex", alias="primary"))
+            binding = account.public()
+            name = "upgrade-canary-codex-fixture"
+            owned = (await daemon.store.open_session(HOST, name, session_generation="seat-one", provider="codex",
+                                                     account_binding=binding))["session_generation"]
+            await daemon.store.open_session(HOST, "operator-seat", session_generation="other", provider="codex",
+                                            account_binding=binding)
+            canary = {"host": HOST, "session_name": name, "account": "primary", "generation": account.generation,
+                      "seat_generation": owned}
+            if case == "same-login-reused-name":
+                # The canary seat closed and an ordinary seat reused its name on the same login.
+                await daemon.sessions.close(HOST, name, "fixture", expected_generation=owned)
+                await daemon.store.open_session(HOST, name, session_generation="seat-two", provider="codex",
+                                                account_binding=binding)
+            if case == "replaced-between-lookup-and-close":
+                real_fetch = daemon.store.fetch_session
+                replaced = []
+                async def fetch_then_replace(host, session_name):
+                    row = await real_fetch(host, session_name)
+                    if session_name == name and not replaced:
+                        replaced.append(True)
+                        await daemon.sessions.close(HOST, name, "fixture", expected_generation=owned)
+                        await daemon.store.open_session(HOST, name, session_generation="seat-two", provider="codex",
+                                                        account_binding=binding)
+                    return row
+                daemon.store.fetch_session = fetch_then_replace
+            closed = await Effects(runtime).close_canary("codex", canary)
+            daemon.store.fetch_session = real_fetch if case == "replaced-between-lookup-and-close" else daemon.store.fetch_session
+            row = await daemon.store.fetch_session(HOST, name)
+            other = await daemon.store.fetch_session(HOST, "operator-seat")
+            assert other["status"] != "closed"  # an unrelated seat is never touched
+            if case == "owned":
+                assert closed and row["status"] == "closed" and row["session_generation"] == owned
+            else:
+                assert not closed and row["session_generation"] == "seat-two" and row["status"] != "closed"
+    asyncio.run(run())
+
+
+def test_the_ordinary_canary_close_never_closes_a_seat_that_replaced_it(daemon, tmp_path, monkeypatch):  # noqa: F811
+    async def run():
+        async with account_daemon(daemon, tmp_path) as (runtime, native):
+            from _shared.spawn_profiles import resolve_test_profile, test_prompt_tuple
+            from provider_cli_upgrade import Effects, canary_request
+            await write(daemon.store, lambda c: scoped_hold(c, "codex"))
+            account = await runtime.run(lambda a: a.select(host=HOST, provider="codex", alias="primary"))
+            model, effort = test_prompt_tuple("codex", resolve_test_profile())
+            request, marker = canary_request("codex", HOST, "primary", model, effort, "cd" * 8)
+            await write(daemon.store, lambda c: seal_canary(c, "codex", request, generation=account.generation))
+            seats = []
+            async def on_seat(generation):
+                seats.append(generation)
+            async def tail(stream, limit=200):
+                # The canary seat is replaced under the same name before the canary closes it.
+                name = request["session_name"]
+                row = await daemon.store.fetch_session(HOST, name)
+                if row["session_generation"] != "replacement":
+                    await daemon.sessions.close(HOST, name, "fixture", expected_generation=row["session_generation"])
+                    await daemon.store.open_session(HOST, name, session_generation="replacement", provider="codex",
+                                                    account_binding=account.public())
+                return [{"kind": "ASSIST_TEXT", "text": marker}]
+            monkeypatch.setattr(daemon.store, "fetch_session_event_tail", tail)
+            try:
+                await Effects(runtime).canary({"operation_id": "op-1"}, {**request, "_marker": marker}, on_seat=on_seat)
+            except Exception:  # noqa: BLE001 - the result check may refuse the replaced seat
+                pass
+            row = await daemon.store.fetch_session(HOST, request["session_name"])
+            assert seats and seats[0] != "replacement"  # the spawned seat's own generation was recorded first
+            assert row["session_generation"] == "replacement" and row["status"] != "closed"
+    asyncio.run(run())
