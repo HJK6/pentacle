@@ -6670,6 +6670,46 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         row_id = await self.submit(prepare_guarded if tracking_target is not None or subscription else _op)
         return row_id
 
+    async def settle_expired_tell_receipts(self, *, cutoff: float, limit: int = 32) -> list[str]:
+        """Settle standalone committed-pending tells created before ``cutoff``.
+
+        Outbox-linked tells settle with their notice. Writes nothing when no
+        row is eligible; ``do_not_resubmit`` is kept and nothing is resent.
+        """
+        marks = ",".join("?" for _ in COMMITTED_PENDING_PROOF_STATUSES)
+        statuses = sorted(COMMITTED_PENDING_PROOF_STATUSES)
+
+        def _op(conn: sqlite3.Connection) -> list[str]:
+            eligible = (
+                "created_at<? AND json_extract(reply,'$.reply.confirmation_status')='pending' "
+                f"AND json_extract(reply,'$.reply.delivery_status') IN ({marks}) "
+                "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id)"
+            )
+            rows = conn.execute(
+                f"SELECT tell_id FROM v2_tell_deliveries WHERE {eligible} ORDER BY created_at LIMIT ?",
+                (float(cutoff), *statuses, max(1, int(limit))),
+            ).fetchall()
+            if not rows:
+                return []
+            settled = []
+            stamp = iso_now()
+            with conn:
+                for (tell_id,) in rows:
+                    cur = conn.execute(
+                        "UPDATE v2_tell_deliveries SET reply=json_set(reply,"
+                        "'$.reply.confirmation_status','unproved_after_deadline',"
+                        "'$.reply.confirmation_pending',json('false'),'$.reply.settled_unproved_at',?,"
+                        "'$.delivery.confirmation_status','unproved_after_deadline',"
+                        "'$.delivery.confirmation_pending',json('false')) "
+                        f"WHERE tell_id=? AND {eligible}",
+                        (stamp, tell_id, float(cutoff), *statuses),
+                    )
+                    if cur.rowcount == 1:
+                        settled.append(str(tell_id))
+            return settled
+
+        return await self.submit(_op)
+
     async def promote_tell_delivery(
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
         reconcile: bool = False,
@@ -6812,6 +6852,8 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         return None
 
                 acknowledged_at = iso_now()
+                # Proof after deadline settlement is recorded on the same row; nothing is resent.
+                late = reply.get("confirmation_status") == "unproved_after_deadline"
                 reply["delivery_status"] = "delivered"
                 reply["submission_confirmed"] = True
                 reply["delivery_ack_at"] = acknowledged_at
@@ -6833,6 +6875,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 delivery["delivery_status"] = "delivered"
                 delivery["submission_confirmed"] = True
                 delivery["delivered_at"] = acknowledged_at
+                if late:
+                    for part in (reply, delivery):
+                        part.update(late_proof=True, confirmation_status="late_proof", confirmation_pending=False)
                 delivery["delivery_ack_at"] = acknowledged_at
                 if isinstance(resolved_proof, dict):
                     reply.update(resolved_proof)

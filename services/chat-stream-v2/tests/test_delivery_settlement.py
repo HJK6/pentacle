@@ -414,3 +414,79 @@ def test_audit_outbox_lists_terminal_and_overdue_rows(tmp_path):
         assert "overdue n-audit-old test to" in result["text"]
 
     _harness_run(tmp_path, journey)
+
+
+# Standalone tells ---------------------------------------------------------
+
+async def _pending_tell(store, tell_id, *, age_s):
+    from comms import payload_digest
+    target, body = "hosta:parent", f"standalone {tell_id}"
+    reply = {"type": "tell.ok", "tell_id": tell_id, "to_stream_id": target,
+             "delivery_status": "committed_pending_proof", "submission_confirmed": False,
+             "submission_attempts": 1, "do_not_resubmit": True, "proof_state": "pending",
+             "action_status": "committed", "action_committed": True,
+             "confirmation_pending": True, "confirmation_status": "pending"}
+    digest = payload_digest(target, body)
+    await store.put_tell_delivery(tell_id, {"payload_digest": digest, "reply": reply,
+                                            "delivery": {**reply, "text": body}})
+    await store.submit(lambda conn: (conn.execute(
+        "UPDATE v2_tell_deliveries SET created_at=? WHERE tell_id=?", (NOW - age_s, tell_id)), conn.commit()))
+    return digest
+
+
+def test_standalone_tell_receipt_settles_after_deadline(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await _pending_tell(store, "t-old", age_s=PAST)
+        await _pending_tell(store, "t-new", age_s=60.0)
+        assert await queue.settle_expired_receipts() == ["t-old"]
+        saved = await store.get_tell_delivery("t-old")
+        for part in ("reply", "delivery"):
+            assert saved[part]["confirmation_status"] == "unproved_after_deadline"
+            assert saved[part]["do_not_resubmit"] is True
+            assert saved[part]["confirmation_pending"] is False
+        assert (await store.get_tell_delivery("t-new"))["reply"]["confirmation_status"] == "pending"
+        assert await queue.settle_expired_receipts() == []
+    _run(body)
+
+
+def test_outbox_linked_tell_excluded_from_receipt_pass(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await _pending_tell(store, "t-linked", age_s=PAST)
+        await _enqueue(queue, "t-linked", age_s=60.0)
+        assert await queue.settle_expired_receipts() == []
+        assert (await store.get_tell_delivery("t-linked"))["reply"]["confirmation_status"] == "pending"
+    _run(body)
+
+
+def test_receipt_pass_with_no_eligible_row_writes_nothing(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await _pending_tell(store, "t-fresh", age_s=60.0)
+        before = await store.submit(lambda conn: conn.total_changes)
+        assert await queue.settle_expired_receipts() == []
+        assert await store.submit(lambda conn: conn.total_changes) == before
+    _run(body)
+
+
+@pytest.mark.parametrize("order", ["proof_first", "settle_first"])
+def test_proof_order_against_settlement(clock, order):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        digest = await _pending_tell(store, "t-race", age_s=PAST)
+        proof = {"proof_state": "proven", "proof_event_id": 7, "proof_event_at": "2026-12-13T00:00:00Z"}
+        if order == "proof_first":
+            assert await store.promote_tell_delivery("t-race", digest, proof=proof) is not None
+            assert await queue.settle_expired_receipts() == []
+            saved = await store.get_tell_delivery("t-race")
+            assert saved["reply"]["delivery_status"] == "delivered"
+            assert "late_proof" not in saved["reply"]
+        else:
+            assert await queue.settle_expired_receipts() == ["t-race"]
+            assert await store.promote_tell_delivery("t-race", digest, proof=proof) is not None
+            saved = await store.get_tell_delivery("t-race")
+            assert saved["reply"]["late_proof"] is True
+            assert saved["reply"]["confirmation_status"] == "late_proof"
+            assert saved["reply"]["do_not_resubmit"] is True
+    _run(body)

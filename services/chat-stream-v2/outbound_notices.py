@@ -834,6 +834,16 @@ class OutboundNoticeQueue:
             except Exception:  # noqa: BLE001 - terminal state is already durable
                 log.exception("outbound notice terminal callback failed notice=%s", row.get("notice_id"))
 
+    async def settle_expired_receipts(self) -> list[str]:
+        """One bounded pass over standalone receipts past the settle deadline."""
+        settle = getattr(self.store, "settle_expired_tell_receipts", None)
+        if not callable(settle):
+            return []
+        settled = await settle(cutoff=time.time() - PROOF_SETTLE_S, limit=NOTICE_MAX_PER_PASS)
+        for tell_id in settled:
+            log.warning("standalone tell receipt settled unproved_after_deadline tell=%s", tell_id)
+        return settled
+
     async def run_forever(self) -> None:
         """Restart sweep plus bounded periodic retry loop."""
         failures = 0
@@ -846,6 +856,7 @@ class OutboundNoticeQueue:
                     else:
                         await asyncio.sleep(delay)
                 await self.drain_once()
+                await self.settle_expired_receipts()
                 failures = 0
                 delay = NOTICE_INTERVAL_S
             except asyncio.CancelledError:
