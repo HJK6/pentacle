@@ -106,6 +106,8 @@ async function typedQuestions(ctx) {
     }
     await session.send('Emulation.setDeviceMetricsOverride', { width: 440, height: 956, deviceScaleFactor: 1, mobile: false });
     await wait('window.innerWidth === 440', 'phone width');
+    // The layout settles after the resize; the check is about where it settles.
+    await session.waitFor('document.documentElement.scrollWidth <= document.documentElement.clientWidth', { timeoutMs: 3000 }).catch(() => {});
     const overflow = await session.eval(`(() => { const width = document.documentElement.clientWidth; return { width, scroll: document.documentElement.scrollWidth,
       wide: [...document.querySelectorAll('body *')].filter(node => node.getBoundingClientRect().right > width + 1).slice(0, 6).map(node => node.className || node.tagName) }; })()`);
     report.ok('the list fits at 440 wide', overflow.scroll <= overflow.width, overflow);
@@ -122,9 +124,13 @@ async function typedQuestions(ctx) {
     await wait("!document.querySelector('.design-card').hidden && document.querySelector('.lanes-card').hidden", 'Design replaces the card under 600 px');
     await shot('next-typed-review-design-440.png');
     await session.click('.design-card [aria-label="Close"]');
-    await wait("document.querySelector('.design-card').hidden && !document.querySelector('.lanes-card').hidden && !!document.querySelector('.nq-shot')", 'closing Design returns to the card');
+    await wait("document.querySelector('.design-card').hidden", 'Design closes');
+    await session.eval('new Promise(resolve => setTimeout(resolve, 400))');
+    const back = await session.eval(`(() => ({ lanesHidden: document.querySelector('.lanes-card').hidden, faceHidden: document.querySelector('.questions-face').hidden,
+      page: document.querySelector('.nq-page')?.dataset.questionId || null, title: document.querySelector('.nq-card-title')?.textContent || null,
+      shot: !!document.querySelector('.nq-shot'), where: document.querySelector('.nq-nav-where')?.textContent || null }))()`);
     report.ok('closing Design returns to the same review question on the same screen',
-      await session.eval(`document.querySelector('.nq-page').dataset.questionId === 'typed-review-again' && document.querySelector('.nq-nav-where').textContent === ${JSON.stringify(where)}`), { where });
+      !back.lanesHidden && !back.faceHidden && back.page === 'typed-review-again' && back.shot && back.where === where, { where, back });
   } finally { await session.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: capture.identifier }); }
 }
 
