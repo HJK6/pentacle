@@ -136,17 +136,76 @@ def run(conn, stream, family, action, args, now):
     raise ValueError('assistant_retro_verb_invalid')
 
 
-async def request(composite, family, action, args, auth):
-    """Authorize against the desk binding, then run one operation on the store's writer."""
-    key = f'{family}.{action}'
-    if key not in ALLOWED:
-        raise ValueError('assistant_retro_verb_invalid')
-    extra = set(args) - ALLOWED[key] - COMMON
-    if extra:
-        raise ValueError('assistant_retro_argument_unknown:' + ','.join(sorted(extra)))
-    stream = composite.config.stream_id
+class RetroGuidance:
+    """The desk verbs' feature object: tables, verbs and the guidance delivery guard, wired by `assemble_server`.
 
-    def op(conn):
-        composite.owed.authorize(conn, auth, action in WRITES)
-        return run(conn, stream, family, action, args, time.time())
-    return await composite.store.submit(op)
+    `write` is the one writer caller; every write the verbs make is submitted through it. Reads run on the
+    feature reader and, on a reader error or timeout, return nothing. Until `initialize` has created the
+    tables the verbs and the guard fail closed.
+    """
+
+    def __init__(self, server):
+        self.server = server
+        self.store = server.store
+        self.ready = False
+
+    async def write(self, fn):
+        return await self.store.submit(fn)
+
+    async def read(self, fn):
+        return await self.store.read_feature(fn)
+
+    async def initialize(self):
+        """Create the feature's tables through its writer. Run in the boot pass before the verbs or the outbound queue are served."""
+        def create(conn):
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                guidance_cursor.initialize(conn)
+                retro_proposals.initialize(conn)
+        await self.write(create)
+        self.ready = True
+
+    def attach(self, outbound):
+        guidance_cursor.attach(outbound, self)
+
+    def wire_handlers(self):
+        return {verb: self.handle for verb in VERBS}
+
+    async def handle(self, msg):
+        from sessions import VerbError
+        server = self.server
+        composite = server._composite_for_message(msg)
+        if composite is None or (msg.get('composite_stream_id') and not composite.is_stream(msg['composite_stream_id'])):
+            raise VerbError('assistant_owed_unauthorized', 'assistant composite unavailable')
+        composite.owed.server = server
+        try:
+            _, family, action = msg['type'].split('.', 2)
+            result = await self.request(composite, family, action, msg, msg.get('_auth_context') or {})
+            return {'type': msg['type'] + '.ok', **result}
+        except ValueError as exc:
+            raise VerbError(str(exc).split(':', 1)[0], str(exc)) from exc
+
+    async def request(self, composite, family, action, args, auth):
+        """Authorize against the desk binding, then run one operation: a read on the feature reader, a write on the writer."""
+        key = f'{family}.{action}'
+        if key not in ALLOWED:
+            raise ValueError('assistant_retro_verb_invalid')
+        extra = set(args) - ALLOWED[key] - COMMON
+        if extra:
+            raise ValueError('assistant_retro_argument_unknown:' + ','.join(sorted(extra)))
+        if not self.ready:
+            raise ValueError('assistant_retro_unavailable')
+        stream = composite.config.stream_id
+        write = action in WRITES
+
+        def op(conn):
+            composite.owed.authorize(conn, auth, write)
+            return run(conn, stream, family, action, args, time.time())
+        if write:
+            return await self.write(op)
+        try:
+            return await self.read(op)
+        except ValueError:
+            raise
+        except Exception as exc:  # a reader error or timeout delivers nothing
+            raise ValueError('assistant_retro_unavailable') from exc

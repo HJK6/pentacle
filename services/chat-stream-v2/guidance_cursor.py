@@ -314,17 +314,27 @@ def snapshot(conn, name=NAME):
             'gaps': many(conn, "SELECT kind,ref,state,reason FROM v2_guidance_gap WHERE name=? AND state!='closed' ORDER BY created_at,kind,ref", (name,))}
 
 
-def attach(outbound):
-    """Refuse a queued guidance notice once its batch is reviewed. Called by the wiring, not here."""
+def attach(outbound, feature):
+    """Refuse a queued guidance notice once its batch is reviewed. Called by the wiring, not here.
+
+    The check reads on the feature's reader. Until the feature's tables exist, and on a reader error or
+    timeout, the notice is deferred: not delivered and not decided.
+    """
     from outbound_notices import NoticeDecision
 
     async def guard(row):
+        if not feature.ready:
+            return NoticeDecision.defer('guidance_unavailable', 'guidance tables not initialised')
         meta = row['metadata']
         meta = json.loads(meta) if isinstance(meta, str) else meta
         def check(c):
             r = one(c, 'SELECT state,attempt FROM v2_guidance_batch WHERE batch_id=?', (meta['batch_id'],))
             return bool(r and r['state'] == 'prepared' and r['attempt'] == meta['attempt'])
-        if not await outbound.store.submit(check):
+        try:
+            current = await feature.read(check)
+        except Exception:  # noqa: BLE001 - a reader error decides nothing
+            return NoticeDecision.defer('guidance_unavailable', 'guidance batch could not be read')
+        if not current:
             return NoticeDecision.terminal('guidance_batch_stale', 'batch reviewed or superseded')
         return None
     outbound.register_kind(NOTICE_KIND, guard=guard)

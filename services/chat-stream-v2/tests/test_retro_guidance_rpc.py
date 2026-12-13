@@ -3,6 +3,7 @@ import asyncio
 import inspect
 import subprocess
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,7 +33,10 @@ def run(tmp_path, body):
                 return {'delivery': 'landed'}
             composite = AssistantComposite(store, config=replace(_config(seat['session_generation']), strict_publication_default=True), dispatch=dispatch)
             await composite.ensure_projection()
-            await body(store, Harness(store, composite, seat['session_generation']))
+            h = Harness(store, composite, seat['session_generation'])
+            h.retro = rpc.RetroGuidance(SimpleNamespace(store=store))
+            await h.retro.initialize()
+            await body(store, h)
         finally:
             if composite:
                 await composite.stop()
@@ -50,7 +54,7 @@ def item(n):
 
 async def call(h, verb, args=None, who=None):
     _, family, action = verb.split('.', 2)
-    return await rpc.request(h.composite, family, action, dict(args or {}, type=verb), who or auth(h))
+    return await h.retro.request(h.composite, family, action, dict(args or {}, type=verb), who or auth(h))
 
 
 def test_the_retro_journey_runs_through_the_desk_verbs(tmp_path):
@@ -158,7 +162,7 @@ def test_only_the_desk_binding_or_an_operator_may_use_the_verbs_and_unknown_fiel
         with pytest.raises(ValueError, match='assistant_retro_argument_unknown:surprise'):
             await call(h, 'assistant.retro.show', {'report_id': 'r', 'surprise': 1})
         with pytest.raises(ValueError, match='assistant_retro_verb_invalid'):
-            await rpc.request(h.composite, 'retro', 'delete', {}, auth(h))
+            await h.retro.request(h.composite, 'retro', 'delete', {}, auth(h))
         operator = {'operator_authenticated': True, 'operator_principal': 'operator:fixture'}
         assert (await call(h, 'assistant.retro.open', {'report_message_id': 'publication:y', 'proposals': []}, who=operator)) == {'report': None}
     run(tmp_path, body)
@@ -196,9 +200,11 @@ def test_the_guidance_verbs_read_the_stored_packet_and_record_the_review(tmp_pat
 
 
 def test_the_daemon_registers_exactly_the_desk_verbs():
-    import server
-    source = inspect.getsource(server)
-    assert 'retro_guidance_rpc.VERBS' in source and '_on_assistant_retro_guidance' in source
+    from pathlib import Path
+    root = Path(rpc.__file__).parent
+    assert 'retro_guidance' not in (root / 'server.py').read_text() and 'retro_guidance' not in (root / 'store.py').read_text()
+    wiring = (root / 'main.py').read_text()
+    assert 'RetroGuidance(server)' in wiring and 'retro_guidance.wire_handlers()' in wiring and 'retro_guidance.attach(outbound)' in wiring
     assert sorted(rpc.VERBS) == sorted([
         'assistant.guidance.read', 'assistant.guidance.review', 'assistant.retro.open', 'assistant.retro.show', 'assistant.retro.decide',
         'assistant.retro.revise', 'assistant.retro.withdraw', 'assistant.retro.dispatch', 'assistant.retro.settle',

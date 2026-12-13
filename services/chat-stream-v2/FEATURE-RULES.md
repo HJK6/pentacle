@@ -97,3 +97,6 @@ outside an existing writer transaction, and the same reviewed change names the c
 adds its group to `FEATURE_GROUPS`, as for `thread_ledger:ThreadLedger.write`.
 
 The heartbeat owns `desk_heartbeat:DeskHeartbeat.write` for native timer receipts and the silence notice.
+
+The retro and guidance desk verbs own `retro_guidance_rpc:RetroGuidance.write`. Its reads run on the feature reader and
+its tables are created through that caller at boot, before the verbs or the guidance notice guard are served.

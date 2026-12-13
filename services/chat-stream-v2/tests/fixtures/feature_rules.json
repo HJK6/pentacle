@@ -98,6 +98,7 @@
   "restart_notice:RestartNotice._rows": "feature_write",
   "restart_notice:RestartNotice.capture": "feature_write",
   "retention:RetentionJob._submit": "core",
+  "retro_guidance_rpc:RetroGuidance.write": "feature_write",
   "routing_integrity:RoutingIntegrity._advance_locked": "feature_read_pending",
   "server:Server._composite_tell_durably_held": "core",
   "server:Server._on_assistant_brief": "core",

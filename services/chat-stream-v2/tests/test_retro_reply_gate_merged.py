@@ -1,7 +1,9 @@
 """The explicit reply gate admits a reminder nudge and a retro report, and still refuses any other proactive note."""
 import pytest
+from types import SimpleNamespace
 
 import retro_proposals as rp
+from retro_guidance_rpc import RetroGuidance
 from test_assistant_owed import run, auth, note, ROOT, ASSISTANT
 from test_owed_followup import Clock, setup, remind, run_days, nudges, CHI
 
@@ -15,6 +17,7 @@ async def reply(h, identity, reply_to):
 
 def test_a_nudge_and_a_retro_report_are_admitted_and_any_other_proactive_note_is_refused(tmp_path):
     async def body(h):
+        await RetroGuidance(SimpleNamespace(store=h.store)).initialize()
         clock = Clock(); clock.at('2027-01-04T12:00:00Z'); setup(h, clock)
         await remind(h, local_time='09:00', tz=CHI, extra='unlimited')
         await run_days(h, clock, 1)
