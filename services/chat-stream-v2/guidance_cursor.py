@@ -200,8 +200,12 @@ def recompute_reviewed(conn, name, now):
     conn.execute('UPDATE v2_guidance_cursor SET reviewed_sha=?,updated_at=? WHERE name=?', (reviewed, stamp(now), name))
 
 
-def run_check(conn, now, mode, *, cfg, desk=None, packet_dir=None, name=NAME):
-    """The entry point the heartbeat's due-check calls. Returns a plain dict for its evidence."""
+def prepare(conn, now, mode, *, cfg, name=NAME):
+    """The read half of a check: plan, retry list and the observe result. Git reads and database reads only.
+
+    Returns the final result for off, observe and a plan that is not ok; otherwise {'status': 'ready', ...} for
+    apply(). A caller that must keep git out of its writer runs this on a reader connection.
+    """
     if mode == 'off':
         return {'status': 'off'}
     if mode not in ('observe', 'on'):
@@ -214,45 +218,87 @@ def run_check(conn, now, mode, *, cfg, desk=None, packet_dir=None, name=NAME):
         return {'status': 'observe', 'would': {'batch': p['batch'] and {k: p['batch'][k] for k in ('batch_id', 'parts', 'packet_sha')},
                                                 'advance_read_to': p['to'], 'retry_failed': [r['batch_id'] for r in retry],
                                                 'gaps': p['gaps'], 'unpublished': p['unpublished']}}
+    return {'status': 'ready', 'plan': p, 'retry': retry, 'path': None}
+
+
+def stage(prepared, packet_dir):
+    """Write the batch's packet file, outside any transaction. Idempotent by batch id."""
+    batch = prepared['plan']['batch']
+    if packet_dir and batch:
+        prepared['path'] = write_packet_file(packet_dir, batch)
+    return prepared
+
+
+def apply(conn, now, prepared, target, *, name=NAME):
+    """The write half: one set of writes in the caller's transaction, none of it git.
+
+    The caller owns BEGIN and COMMIT. A moved read cursor returns {'status': 'raced'} before any write.
+    """
+    p, retry, path = prepared['plan'], prepared['retry'], prepared['path']
+    if cursor(conn)['read_sha'] != p['read_was']:
+        return {'status': 'raced'}
+    stamped = stamp(now)
+    conn.execute('INSERT INTO v2_guidance_cursor(name,read_sha,reviewed_sha,updated_at) VALUES(?,?,?,?) '
+                 'ON CONFLICT(name) DO UPDATE SET read_sha=excluded.read_sha,updated_at=excluded.updated_at',
+                 (name, p['to'], p['from'], stamped))
+    for gap in p['gaps']:
+        conn.execute('INSERT OR IGNORE INTO v2_guidance_gap(gap_id,name,kind,ref,reason,source_batch,from_sha,to_sha,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                     (gid(name, gap['kind'], gap['ref']), name, gap['kind'], gap['ref'], gap['reason'], gap.get('source_batch'), p['from'], p['to'], stamped))
+    if not p['truncated']:
+        conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE name=? AND kind='truncated' AND state='open'", (stamped, name))
+    reconcile_unpublished(conn, name, p['unpublished'], now)
+    notices = []
+    batch = p['batch']
+    if batch:
+        seq = (one(conn, 'SELECT COALESCE(MAX(seq),0)+1 AS n FROM v2_guidance_batch WHERE name=?', (name,)))['n']
+        conn.execute('INSERT OR IGNORE INTO v2_guidance_batch(batch_id,seq,name,from_sha,to_sha,parts,packet_sha,packet,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                     (batch['batch_id'], seq, name, p['from'], p['to'], batch['parts'], batch['packet_sha'], sel.canonical(batch['packet']), stamped))
+        for gap_id in p['carried']:
+            conn.execute("UPDATE v2_guidance_gap SET state='carried',carried_by=? WHERE gap_id=? AND state='open'", (batch['batch_id'], gap_id))
+        notices.append(enqueue(conn, batch, 1, target, now, path))
+    for r in retry:
+        attempt = r['attempt'] + 1
+        conn.execute("UPDATE v2_guidance_batch SET state='prepared',attempt=? WHERE batch_id=? AND state='failed'", (attempt, r['batch_id']))
+        row = one(conn, 'SELECT packet FROM v2_guidance_batch WHERE batch_id=?', (r['batch_id'],))
+        notices.append(enqueue(conn, {'batch_id': r['batch_id'], 'parts': r['parts'], 'packet': json.loads(row['packet'])}, attempt, target, now, None))
+    recompute_reviewed(conn, name, now)
+    return {'status': 'prepared' if batch else 'advanced', 'batch_id': batch and batch['batch_id'], 'notices': notices, 'read_sha': p['to']}
+
+
+def withdraw_queued(conn, reason, now, name=NAME):
+    """Stop guidance notices nobody has been sent. The batch goes back to failed so a later check re-queues it."""
+    held = []
+    for row in many(conn, """SELECT notice_id,metadata FROM v2_outbound_notices WHERE kind=? AND delivered_at IS NULL
+                             AND terminal_at IS NULL AND (lease_until IS NULL OR lease_until <= unixepoch('now'))""", (NOTICE_KIND,)):
+        meta = json.loads(row['metadata'])
+        conn.execute('UPDATE v2_outbound_notices SET terminal_at=?,terminal_reason=? WHERE notice_id=?', (stamp(now), reason, row['notice_id']))
+        conn.execute("UPDATE v2_guidance_batch SET state='failed' WHERE batch_id=? AND name=? AND state='prepared' AND attempt=?",
+                     (meta['batch_id'], name, meta['attempt']))
+        held.append(row['notice_id'])
+    return held
+
+
+def run_check(conn, now, mode, *, cfg, desk=None, packet_dir=None, name=NAME):
+    """The entry point the heartbeat's due-check calls. Returns a plain dict for its evidence."""
+    prepared = prepare(conn, now, mode, cfg=cfg, name=name)
+    if prepared['status'] != 'ready':
+        return prepared
+    p, retry = prepared['plan'], prepared['retry']
     target = desk_of(desk, conn) if (p['batch'] or retry) else None
     if (p['batch'] or retry) and target is None:
         return {'status': 'held_no_desk', 'batch_id': p['batch'] and p['batch']['batch_id']}
-    path = write_packet_file(packet_dir, p['batch']) if (packet_dir and p['batch']) else None
+    stage(prepared, packet_dir)
     conn.execute('BEGIN IMMEDIATE')
     try:
-        if cursor(conn)['read_sha'] != p['read_was']:
+        out = apply(conn, now, prepared, target, name=name)
+        if out['status'] == 'raced':
             conn.rollback()
-            return {'status': 'raced'}
-        stamped = stamp(now)
-        conn.execute('INSERT INTO v2_guidance_cursor(name,read_sha,reviewed_sha,updated_at) VALUES(?,?,?,?) '
-                     'ON CONFLICT(name) DO UPDATE SET read_sha=excluded.read_sha,updated_at=excluded.updated_at',
-                     (name, p['to'], p['from'], stamped))
-        for gap in p['gaps']:
-            conn.execute('INSERT OR IGNORE INTO v2_guidance_gap(gap_id,name,kind,ref,reason,source_batch,from_sha,to_sha,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                         (gid(name, gap['kind'], gap['ref']), name, gap['kind'], gap['ref'], gap['reason'], gap.get('source_batch'), p['from'], p['to'], stamped))
-        if not p['truncated']:
-            conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE name=? AND kind='truncated' AND state='open'", (stamped, name))
-        reconcile_unpublished(conn, name, p['unpublished'], now)
-        notices = []
-        batch = p['batch']
-        if batch:
-            seq = (one(conn, 'SELECT COALESCE(MAX(seq),0)+1 AS n FROM v2_guidance_batch WHERE name=?', (name,)))['n']
-            conn.execute('INSERT OR IGNORE INTO v2_guidance_batch(batch_id,seq,name,from_sha,to_sha,parts,packet_sha,packet,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                         (batch['batch_id'], seq, name, p['from'], p['to'], batch['parts'], batch['packet_sha'], sel.canonical(batch['packet']), stamped))
-            for gap_id in p['carried']:
-                conn.execute("UPDATE v2_guidance_gap SET state='carried',carried_by=? WHERE gap_id=? AND state='open'", (batch['batch_id'], gap_id))
-            notices.append(enqueue(conn, batch, 1, target, now, path))
-        for r in retry:
-            attempt = r['attempt'] + 1
-            conn.execute("UPDATE v2_guidance_batch SET state='prepared',attempt=? WHERE batch_id=? AND state='failed'", (attempt, r['batch_id']))
-            row = one(conn, 'SELECT packet FROM v2_guidance_batch WHERE batch_id=?', (r['batch_id'],))
-            notices.append(enqueue(conn, {'batch_id': r['batch_id'], 'parts': r['parts'], 'packet': json.loads(row['packet'])}, attempt, target, now, None))
-        recompute_reviewed(conn, name, now)
-        conn.commit()
+        else:
+            conn.commit()
     except BaseException:
         conn.rollback()
         raise
-    return {'status': 'prepared' if batch else 'advanced', 'batch_id': batch and batch['batch_id'], 'notices': notices, 'read_sha': p['to']}
+    return out
 
 
 def load_packet(conn, batch_id):
