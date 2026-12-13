@@ -57,8 +57,10 @@ print(argv[argv.index("--db") + 1])
     refuse "the launchd plist names no absolute --db ending in sessions.db"
 fi
 
-[[ -z "$OVERRIDE_WINDOWS" || -n "${PENTACLE_RELEASE_RECORD_DIR:-}" ]] ||
-  refuse "--override-windows needs PENTACLE_RELEASE_RECORD_DIR so the override is recorded"
+if [[ -n "$OVERRIDE_WINDOWS" ]]; then
+  [[ -n "${PENTACLE_RELEASE_RECORD_DIR:-}" && -d "$PENTACLE_RELEASE_RECORD_DIR" && -w "$PENTACLE_RELEASE_RECORD_DIR" ]] ||
+    refuse "--override-windows needs PENTACLE_RELEASE_RECORD_DIR, an existing writable directory, so the override is recorded"
+fi
 
 pid_of() { launchctl print "$LABEL" 2>/dev/null | awk '$1=="pid" && $3 ~ /^[1-9][0-9]*$/ {print $3; exit}'; }
 serving() { "$PY" "$PROBE" "$DAEMON_URL" 2>/dev/null; }
@@ -287,10 +289,7 @@ except (OSError, ValueError, AttributeError, KeyError): pass
 ' "$NEW_PID")
   fi
   [[ -n "$STOP_TIME" && -z "$NEW_PID" ]] && NEW_PID=$(pid_of)
-  if [[ "$WINDOWS_OUTCOME" == overridden && -n "$STOP_TIME" ]]; then
-    "$PY" "$SCRIPT_DIR/restart_windows.py" fact "$TARGET" "$PREFLIGHT" "$(windows_record)" ||
-      say "WARNING: restart_overrode_windows fact could not be sent"
-  fi
+  local record_ok=
   if [[ -n "${PENTACLE_RELEASE_RECORD_DIR:-}" ]]; then
     local -a preimage=()
     # A signal during the clone exits before PREIMAGE_OUT is read; the log still holds the result.
@@ -315,9 +314,27 @@ if len(sys.argv) > 15:
 with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
     json.dump(record, f, indent=2); f.write("\n")
 os.replace(f.name, path)
-' "$PENTACLE_RELEASE_RECORD_DIR" "$TARGET" "$PRIOR" "$outcome" "$code" "$PREFLIGHT" "$STOP_TIME" "$SERVING_TIME" "$OLD_PID" "$NEW_PID" "$BOOT_ID" "$PROBE_VERDICT" "$PROBE_FILE" "$PROBE_WAIT_S" "${preimage[@]}" || say "WARNING: release record could not be written"
+' "$PENTACLE_RELEASE_RECORD_DIR" "$TARGET" "$PRIOR" "$outcome" "$code" "$PREFLIGHT" "$STOP_TIME" "$SERVING_TIME" "$OLD_PID" "$NEW_PID" "$BOOT_ID" "$PROBE_VERDICT" "$PROBE_FILE" "$PROBE_WAIT_S" "${preimage[@]}" &&
+      record_ok=1 || say "WARNING: release record could not be written"
   else
     say "WARNING: PENTACLE_RELEASE_RECORD_DIR unset; no release record"
+  fi
+  # An override that restarted: record first, then the daemon's fact. Missing
+  # evidence never reruns the restart; it turns an otherwise clean release into
+  # 7 and is reported beside any other outcome, which keeps its own code.
+  if [[ "$WINDOWS_OUTCOME" == overridden && -n "$STOP_TIME" ]]; then
+    local missing=() fact_status=recorded
+    [[ -n "$record_ok" ]] || missing+=("release record not written")
+    if ! "$PY" "$SCRIPT_DIR/restart_windows.py" fact "$TARGET" "$PREFLIGHT" "$OVERRIDE_WINDOWS"; then
+      fact_status=failed missing+=("restart_overrode_windows fact not recorded by the serving daemon")
+    fi
+    (( code == 0 && ${#missing} )) && code=7
+    if [[ -n "$record_ok" ]] && ! "$PY" "$SCRIPT_DIR/restart_windows.py" mark \
+        "$PENTACLE_RELEASE_RECORD_DIR/$PREFLIGHT-${TARGET[1,12]}.json" "$fact_status" "$code"; then
+      missing+=("release record not updated with the fact result")
+      (( code == 0 )) && code=7
+    fi
+    (( ${#missing} )) && say "WARNING: override evidence incomplete (exit $code): ${(j:; :)missing}"
   fi
   exit "$code"
 }

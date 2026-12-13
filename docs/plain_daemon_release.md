@@ -43,12 +43,20 @@ is used otherwise.
 - Any other reply (for example an authentication failure) refuses.
 
 `--override-windows "<reason>"` proceeds over live windows. It requires
-`PENTACLE_RELEASE_RECORD_DIR`. The real run writes the reason, the window list
-and the deployer (`AGENT_ORCH_STREAM_ID`, else `user@host`) into the release
-record's `restart_windows` entry and, after the restart, sends one warning card
-from producer `restart_preflight`, which the daemon turns into one
-`restart_overrode_windows` error fact. A dry run with the override records
-nothing. Rollback to the prior checkout is unaffected.
+`PENTACLE_RELEASE_RECORD_DIR` to name an existing writable directory. After the
+restart, the real run first writes the release record, whose `restart_windows`
+entry holds the reason, the window list and the deployer (`AGENT_ORCH_STREAM_ID`,
+else `user@host`). It then asks the serving daemon, with the daemon user's
+local-admin file proof over loopback
+(`agent-orch restart-windows --record-override`), to raise one
+`restart_overrode_windows` error fact under the daemon's own principal, and
+records that result as `override_fact`. If the record or the fact fails, the
+restart is never repeated: an otherwise clean release exits 7, and any other
+outcome (refusal, rollback, failure, interrupt, probe failure) keeps its own
+code with the missing evidence reported beside it. A restored prior may lack
+the verb, so a rollback usually reports the fact as missing. A dry run with the
+override records nothing. Only live windows that were actually overridden are
+recorded.
 
 The read is a point-in-time snapshot. A claim taken after it and before the
 restart is an accepted race; every release record carries the read's `read_at`
@@ -117,6 +125,7 @@ Never export `PENTACLE_RELEASE_PUTBACK_WORK` in a shell.
 | 4 | Forward release failed; the prior is restored and serving. |
 | 5 | Needs an operator. Preserve state; inspect checkout, PID, welcome and policy. |
 | 6 | Released and serving, but the delivery probe failed. |
+| 7 | Released and serving, but the `--override-windows` record or fact is incomplete. |
 
 Use `helper_release.py` in the same deploy directory when account helper code
 or its proof identity must move with the daemon. Run it with runtime Python:

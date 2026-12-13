@@ -1756,7 +1756,10 @@ for the full syntax, lease behavior and exit codes.
 (gate leases included) and unexpired screen leases from the daemon's
 `restart.windows` read. It exits 0 when none is live and 3 when any is; 4 when
 the daemon predates the verb, 75 when the store read timed out and 69 when the
-daemon is unreachable. The release preflight uses it; see the
+daemon is unreachable. `--record-override --target SHA --preflight STAMP --reason TEXT` is
+the release's own call after an `--override-windows` restart: it sends the local-admin
+file proof over loopback and the daemon raises `restart_overrode_windows` itself.
+The release preflight uses it; see the
 [plain daemon release](../../docs/plain_daemon_release.md#restart-windows).
 
 ### Obligation expiry and the spec-issue flag

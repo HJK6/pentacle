@@ -3998,8 +3998,36 @@ RESTART_WINDOWS_UNREACHABLE = 69
 RESTART_WINDOWS_BUSY = 75
 
 
+def _restart_override_fact(args: argparse.Namespace) -> int:
+    # The release's own record of an override; the daemon accepts only the
+    # local-admin file proof from its host, never a seat identity.
+    missing = [flag for flag in ("target", "preflight", "reason") if not getattr(args, flag, None)]
+    if missing:
+        print("agent-orch restart-windows: --record-override requires "
+              + ", ".join("--" + flag for flag in missing), file=sys.stderr)
+        return 2
+    config = load_config()
+    try:
+        response = asyncio.run(consent_once(config, "restart.override_fact", {
+            "target": args.target, "preflight": args.preflight, "reason": args.reason,
+            "local_admin_token": _local_admin_token(config)}, timeout=float(args.timeout), local_admin=True))
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        response, exit_code, message = _direct_rpc_transport_error("restart.override_fact", None, exc)
+        _print_response(response)
+        print(f"agent-orch restart-windows: {message}", file=sys.stderr)
+        return exit_code
+    _print_response(response)
+    if response.get("type") == "restart.override_fact.ok":
+        return 0
+    return RESTART_WINDOWS_UNSUPPORTED if response.get("error_code") == "unsupported_in_v2" else 1
+
+
 def restart_windows(args: argparse.Namespace) -> int:
     """Print live spawn freezes, holds and screen leases; exit 3 when any is live."""
+    if getattr(args, "record_override", False):
+        return _restart_override_fact(args)
     try:
         response = asyncio.run(restart_windows_once(load_config(), timeout=float(args.timeout)))
     except ServiceCredentialUnavailable:
@@ -7056,6 +7084,12 @@ def build_parser() -> argparse.ArgumentParser:
         "restart-windows", help="list live spawn freezes, holds and screen leases; exit 3 when any is live")
     restart_windows_parser.add_argument("--json", action="store_true")
     restart_windows_parser.add_argument("--timeout", type=float, default=10.0)
+    restart_windows_parser.add_argument(
+        "--record-override", action="store_true",
+        help="release use: raise the restart_overrode_windows fact (local-admin proof on the daemon host)")
+    restart_windows_parser.add_argument("--target")
+    restart_windows_parser.add_argument("--preflight")
+    restart_windows_parser.add_argument("--reason")
     restart_windows_parser.set_defaults(func=restart_windows)
     reconcile_parser = subparsers.add_parser("reconcile")
     reconcile_sub = reconcile_parser.add_subparsers(dest="reconcile_command", required=True)

@@ -6,12 +6,13 @@ stderr, prints the reply on stdout and exits with the CLI's code (0 none, 3 live
 """
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 READ_SECONDS = 15
-FACT_PRODUCER = "restart_preflight"
 
 
 def agent_orch():
@@ -65,23 +66,39 @@ def record(outcome, reply, reason, deployer):
              "windows": listing(data) if data.get("type") == "restart.windows.ok" else [],
              "deployer": deployer}
     if outcome == "overridden":
-        entry["override_reason"] = reason
+        entry.update(override_reason=reason, override_fact="pending")
     print(json.dumps(entry, separators=(",", ":")))
     return 0
 
 
-def fact(target, preflight, entry):
-    data = json.loads(entry)
-    body = "\n".join([f"Reason: {data.get('override_reason')}", f"Deployer: {data.get('deployer')}",
-                      f"Read at: {data.get('read_at')}", "Windows:", *("  " + w for w in data.get("windows") or [])])
-    done = subprocess.run([
-        agent_orch(), "notify", "--producer", FACT_PRODUCER, "--severity", "warning",
-        "--title", f"Restart of {target[:12]} overrode live windows",
-        "--message", body, "--dedup-key", f"restart_overrode_windows|{target[:12]}|{preflight}",
-    ], capture_output=True, text=True, timeout=60)
+def fact(target, preflight, reason):
+    """Ask the serving daemon to raise restart_overrode_windows under its own principal."""
+    try:
+        done = subprocess.run([agent_orch(), "restart-windows", "--record-override", "--target", target,
+                               "--preflight", preflight, "--reason", reason, "--timeout", "30"],
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"restart windows: override fact not sent: {type(exc).__name__}", file=sys.stderr)
+        return 1
     if done.returncode:
-        print(f"restart windows: notify exit {done.returncode}: {done.stderr.strip()[-300:]}", file=sys.stderr)
+        detail = (done.stdout.strip().splitlines() or [""])[-1][-300:]
+        print(f"restart windows: override fact exit {done.returncode}: {detail}", file=sys.stderr)
     return done.returncode
+
+
+def mark(path, fact_status, exit_code):
+    """Record the fact's result and the final exit code in the written release record."""
+    target = Path(path)
+    record = json.loads(target.read_text())
+    record["restart_windows"]["override_fact"] = fact_status
+    record["exit_code"] = int(exit_code)
+    with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as out:
+        json.dump(record, out, indent=2)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, target)
+    return 0
 
 
 def main(argv):
@@ -91,7 +108,10 @@ def main(argv):
         return record(*argv[1:])
     if argv[:1] == ["fact"] and len(argv) == 4:
         return fact(*argv[1:])
-    print("usage: restart_windows.py read | record OUTCOME REPLY REASON DEPLOYER | fact TARGET PREFLIGHT RECORD",
+    if argv[:1] == ["mark"] and len(argv) == 4:
+        return mark(*argv[1:])
+    print("usage: restart_windows.py read | record OUTCOME REPLY REASON DEPLOYER | fact TARGET PREFLIGHT REASON"
+          " | mark RECORD FACT_STATUS EXIT_CODE",
           file=sys.stderr)
     return 2
 

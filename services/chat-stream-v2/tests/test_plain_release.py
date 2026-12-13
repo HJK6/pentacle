@@ -36,8 +36,17 @@ def executable(path, body):
 AGENT_ORCH = '''
 data.setdefault('orch', []).append(sys.argv[1:])
 state.write_text(json.dumps(data))
-if sys.argv[1] == 'notify':
-    sys.exit(0)
+if '--record-override' in sys.argv:
+    records = os.environ.get('PENTACLE_RELEASE_RECORD_DIR')
+    data['record_before_fact'] = bool(records) and any(pathlib.Path(records).glob('*.json'))
+    state.write_text(json.dumps(data))
+    fact = data.get('fact', 'ok')
+    if fact == 'ok':
+        print(json.dumps({'type': 'restart.override_fact.ok', 'notification_id': 'nid-1'}))
+        sys.exit(0)
+    print(json.dumps({'type': 'restart.override_fact.error', 'error_code': {
+        'sink': 'restart_override_sink_unavailable', 'unsupported': 'unsupported_in_v2'}[fact]}))
+    sys.exit({'sink': 1, 'unsupported': 4}[fact])
 assert sys.argv[1:] == ['restart-windows', '--json', '--timeout', '10'], sys.argv
 mode = data.get('windows', 'clear')
 reads = sum(call[0] == 'restart-windows' for call in data['orch'])
@@ -132,6 +141,8 @@ if sys.argv[1] == 'print':
         print('  environment = {', *['    ' + line for line in env.splitlines()], '  }', sep='\\n')
     sys.exit(0)
 data.setdefault('calls', []).append(sys.argv[1:])
+if 'FIXTURE_LOCK_RECORDS' in os.environ:
+    os.chmod(os.environ['FIXTURE_LOCK_RECORDS'], 0o500)
 if sys.argv[1] == 'bootout':
     assert sys.argv[2:] == [label] and data.get('loaded', True)
     # linger: the old process outlives bootout; stays_loaded: bootout fails and the job stays loaded.
@@ -1120,6 +1131,19 @@ def test_preflight_unreadable_reply_refuses(rig):
     clean_prior(rt, state, shas["prior"])
 
 
+def override_rig(rig, tmp_path, **state_changes):
+    env, rt, state, shas = rig
+    records = tmp_path / "records"
+    records.mkdir()
+    env[PREFIX + "RECORD_DIR"] = str(records)
+    change(state, windows="live", **state_changes)
+    return env, rt, state, shas, records
+
+
+def fact_calls(state):
+    return [c for c in orch_calls(state) if "--record-override" in c]
+
+
 def test_override_logs_exactly_one_record_and_fact(rig, tmp_path):
     env, rt, state, shas = rig
     change(state, windows="live")
@@ -1135,33 +1159,78 @@ def test_override_logs_exactly_one_record_and_fact(rig, tmp_path):
     clean_prior(rt, state, shas["prior"])
     result = invoke(env, shas["target"], "--override-windows", "urgent fix")
     assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    assert "override evidence incomplete" not in result.stdout
     record = only_record(records)
-    assert record["restart_windows"] == {
+    assert record["exit_code"] == 0 and record["restart_windows"] == {
         "outcome": "overridden", "read_at": 1.5, "counts": {"admission": 0, "holds": 1, "screen": 0},
         "windows": ["hold readback:restart owner fixture:desk expires 2099-01-01T00:00:00Z: preflight readback"],
-        "deployer": "fixture:deployer", "override_reason": "urgent fix"}
-    notes = [c for c in orch_calls(state) if c[0] == "notify"]
-    assert len(notes) == 1
-    note = dict(zip(notes[0][1::2], notes[0][2::2]))
-    assert note["--producer"] == "restart_preflight" and note["--severity"] == "warning"
-    assert note["--dedup-key"] == f"restart_overrode_windows|{shas['target'][:12]}|{record['preflight']}"
-    assert "Reason: urgent fix" in note["--message"] and "readback:restart" in note["--message"]
-    assert "Deployer: fixture:deployer" in note["--message"]
+        "deployer": "fixture:deployer", "override_reason": "urgent fix", "override_fact": "recorded"}
+    assert fact_calls(state) == [["restart-windows", "--record-override", "--target", shas["target"],
+                                  "--preflight", record["preflight"], "--reason", "urgent fix", "--timeout", "30"]]
+    observed = json.loads(state.read_text())
+    assert observed["record_before_fact"] is True and observed["restarts"] == [shas["target"]]
+
+
+@pytest.mark.parametrize("case", ["missing", "unwritable"])
+def test_override_requires_an_existing_writable_record_dir(rig, tmp_path, case):
+    env, rt, state, shas = rig
+    records = tmp_path / "records"
+    if case == "unwritable":
+        records.mkdir(mode=0o500)
+    env[PREFIX + "RECORD_DIR"] = str(records)
+    change(state, windows="live")
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 2 and "an existing writable directory" in result.stdout, result
+    clean_prior(rt, state, shas["prior"])
+    assert orch_calls(state) == []
+
+
+def test_override_fact_failure_exits_7_without_another_restart(rig, tmp_path):
+    env, rt, state, shas, records = override_rig(rig, tmp_path, fact="sink")
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 7, result
+    assert "RELEASED" in result.stdout and "override evidence incomplete (exit 7)" in result.stdout
+    assert "fact not recorded by the serving daemon" in result.stdout
+    record = only_record(records)
+    assert record["outcome"] == "released" and record["exit_code"] == 7
+    assert record["restart_windows"]["override_fact"] == "failed"
+    assert json.loads(state.read_text())["restarts"] == [shas["target"]] and len(fact_calls(state)) == 1
+
+
+def test_override_record_failure_exits_7_and_still_sends_the_fact(rig, tmp_path):
+    env, rt, state, shas, records = override_rig(rig, tmp_path)
+    env["FIXTURE_LOCK_RECORDS"] = str(records)
+    try:
+        result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    finally:
+        records.chmod(0o700)
+    assert result.returncode == 7, result
+    assert "release record could not be written" in result.stdout
+    assert "override evidence incomplete (exit 7): release record not written" in result.stdout
+    assert not list(records.glob("*.json")) and len(fact_calls(state)) == 1
     assert json.loads(state.read_text())["restarts"] == [shas["target"]]
 
 
 def test_override_rollback_unaffected(rig, tmp_path):
-    env, rt, state, shas = rig
-    records = tmp_path / "records"
-    records.mkdir()
-    env[PREFIX + "RECORD_DIR"] = str(records)
-    change(state, windows="live", mode="putback")
+    # The restored prior may lack the verb: the rollback keeps 4, never 7 or released.
+    env, rt, state, shas, records = override_rig(rig, tmp_path, mode="putback", fact="unsupported")
     result = invoke(env, shas["target"], "--override-windows", "urgent fix")
     assert result.returncode == 4 and "PRIOR RESTORED" in result.stdout, result
+    assert "override evidence incomplete (exit 4)" in result.stdout
     assert git(rt, "rev-parse", "HEAD") == shas["prior"]
     record = only_record(records)
-    assert record["outcome"] == "put_back" and record["restart_windows"]["outcome"] == "overridden"
-    assert len([c for c in orch_calls(state) if c[0] == "notify"]) == 1
+    assert record["outcome"] == "put_back" and record["exit_code"] == 4
+    assert record["restart_windows"]["outcome"] == "overridden"
+    assert record["restart_windows"]["override_fact"] == "failed" and len(fact_calls(state)) == 1
+
+
+def test_override_probe_failure_keeps_6(rig, tmp_path):
+    env, rt, state, shas, records = override_rig(rig, tmp_path, fact="sink")
+    env.update({PREFIX + "PROBE_TARGET": "fixture:probe", "FIXTURE_PROBE_FAIL": "1"})
+    result = invoke(env, shas["target"], "--override-windows", "urgent fix")
+    assert result.returncode == 6, result
+    assert "override evidence incomplete (exit 6)" in result.stdout
+    assert only_record(records)["exit_code"] == 6
 
 
 def test_bootstrap_paths_check_before_mutation(rig, tmp_path):
@@ -1188,6 +1257,7 @@ def test_preflight_sets_no_spawn_freeze(rig, tmp_path):
     result = invoke(env, shas["target"])
     assert result.returncode == 0, result
     assert orch_calls(state) == [["restart-windows", "--json", "--timeout", "10"]]
+    assert "--override-windows" not in result.stdout and "override evidence" not in result.stdout
     for script in ("plain_release.sh", "helper_release.py", "restart_windows.py"):
         text = (DEPLOY / script).read_text()
         assert "spawn-freeze" not in text and "spawn_freeze" not in text and "v2_spawn_admission_hold" not in text

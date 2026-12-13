@@ -594,7 +594,7 @@ def assemble_server(**kwargs) -> Server:
     if server.store is not None:
         server.lane_rulings = AssistantLaneRulings(server)
         server.handlers.update(deferral_handlers(server.store))
-        server.handlers.update(restart_notice.wire_handlers(server.store))
+        server.handlers.update(restart_notice.wire_handlers(server.store, lambda: server.error_alerts))
     server.host_transfer = HostTransfer(server)
     if server.sessions is not None:
         server.sessions.actor_effect_lock = server.host_transfer.actor_lock

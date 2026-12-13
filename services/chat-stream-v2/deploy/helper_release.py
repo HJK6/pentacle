@@ -289,10 +289,13 @@ def release(args):
     # The put-back subprocess may have updated the state file.
     state = read(work / "state.json")
     state["plain_release_exit"] = code
-    if code in (0, 6):
+    # 7: the target serves but the override record or fact is incomplete.
+    if code in (0, 6, 7):
         state["phase"] = "released"
     save(work, state)
-    if code in (0, 6):
+    if code == 7:
+        say("WARNING: released, but the --override-windows record or fact is incomplete; see the release record")
+    if code in (0, 6, 7):
         say("RELEASED with new helpers. Verify the target welcome and single listener PID; "
             "confirm current pin proofs with code identity", state["identity"],
             "on released hosts; verify one local and one satellite account-bound spawn "

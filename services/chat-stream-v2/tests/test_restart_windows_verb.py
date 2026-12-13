@@ -170,12 +170,47 @@ def test_cli_parser_registers_restart_windows():
     assert args.func is orch_cli.restart_windows and args.json
 
 
-@pytest.mark.parametrize("dedup,expected", [
-    ("restart_overrode_windows|0123456789ab|2026-12-13T05:00:00Z", True),
-    ("restart_overrode_windows|0123456789ab|yesterday", False),
-    ("pipeline|unit|2026-12-13", False),
-])
-def test_override_card_maps_to_one_restart_overrode_windows_fact(tmp_path, dedup, expected):
+def test_counts_and_rows_come_from_one_snapshot(tmp_path):
+    # A hold committed between two reads must never yield rows without a count
+    # (or a count without rows): every kind is read in one statement.
+    class Racing:
+        def __init__(self, store):
+            self.store, self.calls = store, 0
+
+        async def read_feature(self, fn):
+            result = await self.store.read_feature(fn)
+            self.calls += 1
+
+            def insert(conn):
+                now = time.time()
+                conn.execute("INSERT INTO holds VALUES(?,?,'hostx:v2-a','race',?,?,NULL,NULL)",
+                             (f"race-{self.calls}", f"hostx:race-{self.calls}", _stamp(now), _stamp(now + 600)))
+                conn.commit()
+            await self.store.submit(insert)
+            return result
+
+    async def body(store):
+        from restart_notice import RestartNotice
+        racing = Racing(store)
+        reply = await _verb(racing)
+        reader = RestartNotice(store=store, composite=None, deliver=None, probe=None, instance_id="t")
+
+        async def rows(sql, args=()):
+            return await racing.read_feature(lambda conn: [dict(r) for r in conn.execute(sql, args)])
+        reader._rows = rows
+        return reply, await reader._windows(time.time(), limit=1)
+
+    reply, capped = _with_store(tmp_path, _expired_rows, body)
+    for name in ("admission", "holds", "screen"):
+        assert reply["counts"][name] == len(reply[name])
+    assert reply["live"] == sum(reply["counts"].values()) == sum(len(reply[k]) for k in ("admission", "holds", "screen"))
+    # The cap never changes the count, which still matches one snapshot.
+    assert len(capped["holds"]) == 1 and capped["counts"]["holds"] > reply["counts"]["holds"] >= 1
+
+
+@pytest.mark.parametrize("dedup", [
+    "restart_overrode_windows|0123456789ab|2026-12-13T05:00:00Z", "restart_overrode_windows|0123456789ab|bad"])
+def test_preflight_labelled_card_is_an_ordinary_warning_never_a_deploy_fact(tmp_path, dedup):
     from notify import Notify
 
     facts = []
@@ -198,13 +233,80 @@ def test_override_card_maps_to_one_restart_overrode_windows_fact(tmp_path, dedup
             await notify.stop()
 
     asyncio.run(run())
-    if expected:
-        assert len(facts) == 1
-        fact, kwargs = facts[0]
-        assert (fact.family, fact.code) == ("system_deploy", "restart_overrode_windows")
-        assert kwargs["principal"] == "system:restart_preflight"
-    else:
-        assert facts == []
+    assert [(f.family, f.code) for f, _ in facts] == [("operator_notification.v1", "warning")]
+
+
+class _Sink:
+    def __init__(self, nid="nid-1"):
+        self.nid, self.facts = nid, []
+
+    async def emit(self, fact, **kwargs):
+        self.facts.append((fact, kwargs))
+        return self.nid
+
+
+OVERRIDE = {"type": "restart.override_fact", "target": "a" * 40, "preflight": "2026-12-13T05:00:00Z",
+            "reason": "urgent fix"}
+
+
+@pytest.mark.parametrize("auth", [{}, {"peer_loopback": True}, {"local_admin_verified": True},
+                                  {"token_verified": True, "stream_id": "hostx:v2-a"},
+                                  {"operator_authenticated": True}])
+def test_override_fact_requires_local_admin_proof_over_loopback(auth):
+    sink = _Sink()
+    handler = wire_handlers(None, lambda: sink)["restart.override_fact"]
+    with pytest.raises(VerbError) as caught:
+        asyncio.run(handler({**OVERRIDE, "_auth_context": auth}))
+    assert caught.value.code == "restart_override_unauthorized" and sink.facts == []
+
+
+def test_override_fact_raised_under_the_daemon_principal_once_per_release():
+    sink = _Sink()
+    handler = wire_handlers(None, lambda: sink)["restart.override_fact"]
+    auth = {"peer_loopback": True, "local_admin_verified": True}
+    first = asyncio.run(handler({**OVERRIDE, "_auth_context": auth}))
+    again = asyncio.run(handler({**OVERRIDE, "_auth_context": auth}))
+    assert first["type"] == "restart.override_fact.ok" and first["notification_id"] == "nid-1"
+    (fact, kwargs), (fact2, _) = sink.facts
+    assert (fact.family, fact.code) == ("system_deploy", "restart_overrode_windows")
+    assert kwargs == {} and fact.episode_id == fact2.episode_id == first["episode_id"] == again["episode_id"]
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"target": "abc"}, "restart_override_invalid"), ({"preflight": "yesterday"}, "restart_override_invalid"),
+    ({"reason": " "}, "restart_override_invalid"), ({}, "restart_override_sink_unavailable"),
+])
+def test_override_fact_refusals_and_hidden_sink_failure(change, code):
+    handler = wire_handlers(None, lambda: _Sink(nid=None))["restart.override_fact"]
+    with pytest.raises(VerbError) as caught:
+        asyncio.run(handler({**OVERRIDE, **change, "_auth_context": {"peer_loopback": True, "local_admin_verified": True}}))
+    assert caught.value.code == code
+    assert wire_handlers(None)["restart.override_fact"] is not None
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ({"type": "restart.override_fact.ok", "notification_id": "n"}, 0),
+    ({"type": "restart.override_fact.error", "error_code": "unsupported_in_v2"}, 4),
+    ({"type": "restart.override_fact.error", "error_code": "restart_override_sink_unavailable"}, 1),
+])
+def test_cli_record_override_uses_the_local_admin_transport(monkeypatch, reply, expected):
+    sent = []
+
+    async def consent(config, verb, fields, *, timeout, local_admin=False):
+        sent.append((verb, fields, local_admin))
+        return reply
+
+    monkeypatch.setattr(orch_cli, "consent_once", consent)
+    monkeypatch.setattr(orch_cli, "load_config", lambda: None)
+    monkeypatch.setattr(orch_cli, "_local_admin_token", lambda config: "L" * 64)
+    args = orch_cli.build_parser().parse_args([
+        "restart-windows", "--record-override", "--target", "a" * 40, "--preflight", "2026-12-13T05:00:00Z",
+        "--reason", "urgent fix"])
+    assert orch_cli.restart_windows(args) == expected
+    assert sent == [("restart.override_fact", {"target": "a" * 40, "preflight": "2026-12-13T05:00:00Z",
+                                               "reason": "urgent fix", "local_admin_token": "L" * 64}, True)]
+    bad = orch_cli.build_parser().parse_args(["restart-windows", "--record-override", "--target", "a" * 40])
+    assert orch_cli.restart_windows(bad) == 2
 
 
 def test_assembled_daemon_registers_restart_windows(tmp_path):

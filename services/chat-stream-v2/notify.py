@@ -1796,10 +1796,6 @@ class Notify:
             WMI_BACKUP_PRODUCER_STREAM_ID: "system_backup_failed",
             "bot-messaging-desk": "bot_messaging_failed",
         }.get(actor)
-        principal = f"system:{actor}"
-        if kind is None and record.get("producer") == "restart_preflight":
-            # plain_release.sh --override-windows; any other card from this producer maps to nothing.
-            kind, principal = "restart_overrode_windows", "system:restart_preflight"
         fact = None
         if kind is not None:
             fields = {"severity": msg.get("severity"), "dedup_key": msg.get("dedup_key")}
@@ -1809,7 +1805,7 @@ class Notify:
             fact = adapt(kind, fields)
             if fact is not None:
                 try:
-                    nid = None if self.alerts is None else await self.alerts.error(fact, principal=principal)
+                    nid = None if self.alerts is None else await self.alerts.error(fact, principal=f"system:{actor}")
                     if nid is None:
                         log.warning("subsystem=error_adapters actor=%s action=sink_unavailable", actor)
                 except Exception:
