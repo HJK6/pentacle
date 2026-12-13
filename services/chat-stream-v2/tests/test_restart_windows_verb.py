@@ -21,6 +21,9 @@ from agent_orch import cli as orch_cli  # noqa: E402
 HOLDS_DDL = ("CREATE TABLE IF NOT EXISTS holds (id TEXT PRIMARY KEY, resource TEXT NOT NULL, "
              "owner_stream TEXT NOT NULL, reason TEXT NOT NULL, acquired_at TEXT NOT NULL, "
              "expires_at TEXT, released_at TEXT, release_cause TEXT)")
+# Named columns: the live table also has owner_generation.
+HOLD_INSERT = ("INSERT INTO holds(id, resource, owner_stream, reason, acquired_at, expires_at, "
+               "released_at, release_cause) VALUES")
 LATER = "2099-01-01T00:00:00Z"
 EARLIER = "2000-01-01T00:00:00Z"
 
@@ -52,8 +55,8 @@ async def _verb(store):
 def _expired_rows(conn, now):
     conn.execute("INSERT INTO v2_spawn_admission_hold(host, held_until, reason, set_at) VALUES(?,?,?,?)",
                  ("old", now - 60, "expired freeze", now - 900))
-    conn.execute("INSERT INTO holds VALUES('h-old','hostx:old','hostx:v2-a','old',?,?,NULL,NULL)", (EARLIER, EARLIER))
-    conn.execute("INSERT INTO holds VALUES('h-rel','hostx:rel','hostx:v2-a','released',?,?,?,'released')",
+    conn.execute(HOLD_INSERT + "('h-old','hostx:old','hostx:v2-a','old',?,?,NULL,NULL)", (EARLIER, EARLIER))
+    conn.execute(HOLD_INSERT + "('h-rel','hostx:rel','hostx:v2-a','released',?,?,?,'released')",
                  (EARLIER, LATER, EARLIER))
     conn.execute("INSERT INTO v2_screen_leases(lease_id, host, holder_stream_id, holder_label, reason, "
                  "acquired_at, expires_at) VALUES('l-old','hostx','hostx:v2-a','lead','old walk',?,?)",
@@ -78,7 +81,7 @@ def test_each_window_kind_listed_exit_3(tmp_path, kind):
                          ("hostx", now + 600, "manual freeze", now))
         elif kind in {"holds", "gate_lease"}:
             resource = "hostx:gate" if kind == "gate_lease" else "readback:restart"
-            conn.execute("INSERT INTO holds VALUES('h1',?,'hostx:v2-fd','preflight readback',?,?,NULL,NULL)",
+            conn.execute(HOLD_INSERT + "('h1',?,'hostx:v2-fd','preflight readback',?,?,NULL,NULL)",
                          (resource, _stamp(now), _stamp(now + 600)))
         else:
             conn.execute("INSERT INTO v2_screen_leases(lease_id, host, holder_stream_id, holder_label, reason, "
@@ -126,7 +129,7 @@ def test_newly_acquired_claim_after_read_not_in_snapshot_documented(tmp_path):
 
         def late(conn):
             now = time.time()
-            conn.execute("INSERT INTO holds VALUES('late','hostx:gate','hostx:v2-a','late gate',?,?,NULL,NULL)",
+            conn.execute(HOLD_INSERT + "('late','hostx:gate','hostx:v2-a','late gate',?,?,NULL,NULL)",
                          (_stamp(now), _stamp(now + 600)))
             conn.commit()
         await store.submit(late)
@@ -193,7 +196,7 @@ def test_counts_and_rows_come_from_one_snapshot(tmp_path):
             def insert(conn):
                 now = time.time()
                 for part in "ab":
-                    conn.execute("INSERT INTO holds VALUES(?,?,'hostx:v2-a','race',?,?,NULL,NULL)",
+                    conn.execute(HOLD_INSERT + "(?,?,'hostx:v2-a','race',?,?,NULL,NULL)",
                                  (f"race-{self.calls}{part}", f"hostx:race-{self.calls}{part}",
                                   _stamp(now), _stamp(now + 600)))
                 conn.commit()
