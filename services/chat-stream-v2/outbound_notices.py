@@ -106,6 +106,29 @@ def ensure_notice_marker(tell_id: str, body: str) -> str:
     return build_notice_body(tell_id, body)
 
 
+def recipient_generation_key(kind: str) -> str | None:
+    """The metadata key whose generation delivery fences against the recipient's open session.
+
+    Mirrors the `_notification_answer_generation` and authority-generation
+    mapping in `OutboundNoticeQueue._deliver_claimed`; None when unfenced.
+    """
+    if kind in ACCOUNT_NOTICE_KINDS or kind == HEARTBEAT_SILENCE:
+        return "recipient_generation"
+    if kind in {"work_item_tracking", "operator_close_children", "spec_completion_subscription",
+                "thread_delivery", "error_alert"}:
+        return "root_generation"
+    if kind == "spawn_delivery_failed":
+        return "parent_generation"
+    if kind == "owed_due":
+        return "generation"
+    if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
+        return "producer_session_generation"
+    if kind in {NOTICE_KIND_ASSISTANT_AUTHORITY_REQUEST, NOTICE_KIND_ASSISTANT_LANE_RULING,
+                NOTICE_KIND_ASSISTANT_LANE_RULING_RESULT, "gate_queue", "screen_lease_contended"}:
+        return "authority_generation"
+    return None
+
+
 @dataclass(frozen=True)
 class OutboundNoticeConfig:
     lease_s: float = NOTICE_LEASE_S

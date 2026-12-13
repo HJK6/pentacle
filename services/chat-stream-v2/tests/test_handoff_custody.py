@@ -31,8 +31,8 @@ class FencedComms:
         return {'delivery_status': 'delivered'}
 
 
-async def enqueue(store, notice_id, generation, *, kind='owed_due', **metadata):
-    meta = {'generation': generation, **metadata} if kind == 'owed_due' else metadata
+async def enqueue(store, notice_id, owed_generation, *, kind='owed_due', **metadata):
+    meta = {'generation': owed_generation, **metadata} if kind == 'owed_due' else metadata
     await store.enqueue_outbound_notice(notice_id=notice_id, kind=kind, dedupe_key=notice_id,
                                         recipient_stream_id=SOURCE, tell_id=notice_id,
                                         body='queued ' + notice_id, metadata=meta)
@@ -60,22 +60,23 @@ def test_unclaimed_request_carrier_moves_to_successor_and_delivers_once():
     async def run():
         async with environment() as (store, sessions, ctl, server, tmux, opened):
             gen, sgen = await seats(store, opened)
-            await enqueue(store, 'owed-1', gen)
+            # The queued request carrier and an owed item, both waiting for the first claim.
             await enqueue(store, 'carrier-1', None, kind='thread_delivery', root_generation=gen,
                           producer_stream_id=SOURCE, producer_session_generation=gen)
+            await enqueue(store, 'owed-1', gen)
             result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
             assert result['state'] == 'complete' and result['notices_moved'] == 2
             carrier = await notice(store, 'carrier-1')
-            assert carrier['recipient_stream_id'] == SUCCESSOR
-            assert carrier['metadata']['root_generation'] == sgen
+            assert carrier['recipient_stream_id'] == SUCCESSOR and carrier['metadata']['root_generation'] == sgen
             assert (carrier['metadata']['producer_stream_id'], carrier['metadata']['producer_session_generation']) == (SUCCESSOR, sgen)
             comms = FencedComms(store)
             queue = OutboundNoticeQueue(store, comms, config=OutboundNoticeConfig(), owner='test-drain')
-            await queue.drain_once(kinds={'owed_due'}, force=True)
-            await queue.drain_once(kinds={'owed_due'}, force=True)
-            assert comms.pasted == [('owed-1', SUCCESSOR, sgen)]
-            row = await notice(store, 'owed-1')
-            assert row['delivered_at'] and row['terminal_at'] is None and row['attempts'] == 1
+            for _ in range(2):
+                await queue.drain_once(kinds={'thread_delivery', 'owed_due'}, force=True)
+            assert sorted(comms.pasted) == [('carrier-1', SUCCESSOR, sgen), ('owed-1', SUCCESSOR, sgen)]
+            for ident in ('carrier-1', 'owed-1'):
+                row = await notice(store, ident)
+                assert row['delivered_at'] and row['terminal_at'] is None and row['attempts'] == 1
     asyncio.run(run())
 
 
@@ -108,14 +109,43 @@ def test_row_with_conflicting_generation_not_moved():
     async def run():
         async with environment() as (store, sessions, ctl, server, tmux, opened):
             gen, _ = await seats(store, opened)
-            await enqueue(store, 'other-owed', 'older-generation')
-            await enqueue(store, 'other-owner', None, kind='report', owner_generation='older-generation')
+            stale = 'older-generation'
+            # Each kind's delivery-fenced recipient generation decides; any stale one stays.
+            await enqueue(store, 'other-owed', stale)
+            await enqueue(store, 'other-owner', None, kind='report', owner_generation=stale)
+            await enqueue(store, 'other-carrier', None, kind='thread_delivery', root_generation=stale)
+            await enqueue(store, 'other-gate', None, kind='gate_queue', authority_generation=stale)
+            await enqueue(store, 'other-answer', None, kind='notification_answer',
+                          producer_stream_id=SOURCE, producer_session_generation=stale)
             await enqueue(store, 'current', gen)
+            await enqueue(store, 'current-gate', None, kind='gate_queue', authority_generation=gen)
             result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
-            assert result['notices_moved'] == 1
-            assert (await notice(store, 'current'))['recipient_stream_id'] == SUCCESSOR
-            for ident in ('other-owed', 'other-owner'):
-                assert (await notice(store, ident))['recipient_stream_id'] == SOURCE
+            assert result['notices_moved'] == 2
+            for ident in ('current', 'current-gate'):
+                assert (await notice(store, ident))['recipient_stream_id'] == SUCCESSOR
+            for ident in ('other-owed', 'other-owner', 'other-carrier', 'other-gate', 'other-answer'):
+                row = await notice(store, ident)
+                assert row['recipient_stream_id'] == SOURCE, ident
+    asyncio.run(run())
+
+
+def test_account_cap_seat_generation_is_not_rewritten():
+    async def run():
+        async with environment() as (store, sessions, ctl, server, tmux, opened):
+            gen, sgen = await seats(store, opened)
+            worker = await opened('worker')
+            # Account-cap `stream`/`generation` name the capped seat, not the recipient.
+            cases = (('account_cap_reminder', 'cap-self', SOURCE, gen),
+                     ('account_cap_blocker', 'cap-worker', HOST + ':worker', worker['session_generation']))
+            for kind, ident, capped, capped_gen in cases:
+                await enqueue(store, ident, None, kind=kind, stream=capped, generation=capped_gen,
+                              recipient_generation=gen)
+            result = await ctl._finish_handoff({'handoff_from_stream_id': SOURCE}, SUCCESSOR)
+            assert result['notices_moved'] == 2
+            for kind, ident, capped, capped_gen in cases:
+                row = await notice(store, ident)
+                assert row['recipient_stream_id'] == SUCCESSOR
+                assert (row['metadata']['stream'], row['metadata']['generation']) == (capped, capped_gen)
     asyncio.run(run())
 
 
@@ -155,10 +185,13 @@ def test_custody_move_is_one_writer_transaction(monkeypatch):
     asyncio.run(run())
 
 
-def test_host_transfer_refusal_and_loop_unchanged():
+def test_host_transfer_refusal_and_loop_unchanged(monkeypatch):
+    # Route carry needs a full transfer record; this test owns the notice loop.
+    monkeypatch.setattr(store_host_transfer, '_carry_routes', lambda *a: None)
+
     async def run():
         async with environment() as (store, sessions, ctl, server, tmux, opened):
-            gen, sgen = await seats(store, opened)
+            gen, tgen = await seats(store, opened)
             await enqueue(store, 'attempted', gen)
             assert await store.claim_outbound_notice('attempted', owner='drain', lease_s=60, force=True)
 
@@ -166,6 +199,27 @@ def test_host_transfer_refusal_and_loop_unchanged():
                 with pytest.raises(store_host_transfer.TransferError, match='transfer_uncertain_notice'):
                     store_host_transfer._pending_effects(conn, [SOURCE])
             await store.submit(refused)
+            await store.submit(lambda c: (c.execute("UPDATE v2_outbound_notices SET terminal_at='x' "
+                                                    "WHERE notice_id='attempted'"), c.commit()))
+
+            # Positive: the original loop moves matching rows and keeps its own filter and rewrites.
+            await enqueue(store, 'report', None, kind='report', owner_generation=gen, authority_generation=gen,
+                          producer_stream_id=SOURCE, producer_session_generation=gen)
+            await enqueue(store, 'report-conflict', None, kind='report', owner_generation='older-generation')
+            await enqueue(store, 'owed', gen)
+
+            def move(conn):
+                with conn:
+                    store_host_transfer._move_custody(conn, 'transfer-test', SOURCE, gen, SUCCESSOR, tgen)
+            await store.submit(move)
+            report = await notice(store, 'report')
+            assert report['recipient_stream_id'] == SUCCESSOR
+            assert (report['metadata']['owner_generation'], report['metadata']['authority_generation']) == (tgen, tgen)
+            assert (report['metadata']['producer_stream_id'], report['metadata']['producer_session_generation']) == (SUCCESSOR, tgen)
+            assert (await notice(store, 'report-conflict'))['recipient_stream_id'] == SOURCE
+            # Handoff-only rewrites stay out of host transfer: `generation` is untouched.
+            owed = await notice(store, 'owed')
+            assert owed['recipient_stream_id'] == SUCCESSOR and owed['metadata']['generation'] == gen
     asyncio.run(run())
 
 

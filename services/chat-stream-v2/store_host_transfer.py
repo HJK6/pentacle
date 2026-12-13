@@ -509,23 +509,29 @@ def _move_custody(conn,cid,sid,gen,target,tgen):
     _carry_routes(conn,cid,sid,gen,target,tgen)
 
 
-# Keys the delivery queue fences against the recipient's live generation.
-_RECIPIENT_GENERATION_KEYS=('generation','recipient_generation','parent_generation')
+def repoint_unclaimed_notices(conn,sid,gen,target,tgen,*,handoff=False):
+    """Readdress undelivered notices of `sid`@`gen` to `target`@`tgen`; returns moved ids.
 
-
-def repoint_unclaimed_notices(conn,sid,gen,target,tgen):
-    """Readdress never-claimed undelivered notices of `sid`@`gen` to `target`@`tgen`.
-
-    Attempted or leased rows may already have reached the source and stay to
-    end by the existing rules. Returns the moved notice ids.
+    Host transfer (refusing attempted rows first) keeps its original loop. A
+    handoff moves only never-claimed rows whose delivery-fenced recipient
+    generation is unset or `gen`, and rewrites that generation to `tgen`. Other
+    kinds' keys keep their own meaning (an account-cap `generation` names the
+    capped seat) and are left alone.
     """
+    from outbound_notices import recipient_generation_key
+    sql='SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=? AND delivered_at IS NULL AND terminal_at IS NULL'
+    if handoff:
+        sql+=' AND attempts=0 AND lease_owner IS NULL'
     moved=[]
-    for notice in conn.execute("""SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=?
-            AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0 AND lease_owner IS NULL""",(sid,)).fetchall():
+    for notice in conn.execute(sql,(sid,)).fetchall():
         metadata=json.loads(notice['metadata'] or '{}')
         if metadata.get('owner_generation') not in (None,gen): continue
-        if any(metadata.get(key) not in (None,gen) for key in _RECIPIENT_GENERATION_KEYS): continue
-        for key in ('owner_generation','authority_generation','root_generation')+_RECIPIENT_GENERATION_KEYS:
+        rewrite=('owner_generation','authority_generation','root_generation')
+        if handoff:
+            fenced=recipient_generation_key(notice['kind'])
+            if fenced and metadata.get(fenced) not in (None,gen): continue
+            rewrite+=(fenced,) if fenced else ()
+        for key in rewrite:
             if metadata.get(key)==gen: metadata[key]=tgen
         if (metadata.get('producer_stream_id'),metadata.get('producer_session_generation')) == (sid,gen):
             metadata.update(producer_stream_id=target,producer_session_generation=tgen)
@@ -543,7 +549,7 @@ def handoff_custody_move_conn(conn,sid,gen,target,tgen):
     """One writer transaction: unclaimed notices and live advisory holds follow a handoff."""
     from coordination_holds import reassign_owner_holds_conn
     with conn:
-        notices=repoint_unclaimed_notices(conn,sid,gen,target,tgen)
+        notices=repoint_unclaimed_notices(conn,sid,gen,target,tgen,handoff=True)
         holds=reassign_owner_holds_conn(conn,sid,gen,target,tgen)
     return {'notices_moved':len(notices),'holds_moved':len(holds),'notice_ids':notices,'hold_ids':holds}
 
