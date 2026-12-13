@@ -245,16 +245,19 @@ pictureClose.onclick = () => {
   }
 };
 const lanesCard = node('section', 'card lanes-card', stage); lanesCard.hidden = true; lanesCard.dataset.pane = 'lanes';
+// One seat with two faces: Lanes or Questions. Each face keeps its own place while the other shows.
+const lanesFace = node('div', 'seat-face lanes-face', lanesCard);
+const questionsFace = node('div', 'seat-face questions-face', lanesCard); questionsFace.hidden = true;
+let seatFace = 'lanes';
 const brand = button('Assistant', '<span class="logo"></span>', 'rail-button brand on'); const group = node('div', 'rail-group', rail); const lanesButton = button('Lanes', icons.lanes, 'rail-button'); const dashboardsButton = button('Dashboards', icons.dashboards, 'rail-button'); const chatsButton = button('Chats', icons.chats, 'rail-button'); const questionsButton = button('Questions', icons.questions, 'rail-button'); group.append(lanesButton, dashboardsButton, chatsButton, questionsButton); rail.prepend(brand); node('div', 'rail-spacer', rail); const limitsButton = button('Limits and machines', icons.limits, 'rail-button'); const settingsButton = button('Settings', icons.settings, 'rail-button'); rail.append(limitsButton, settingsButton);
 const popover = node('div', 'popover', root.querySelector('.next-app')); popover.hidden = true; popover.id = 'next-workspace-popover';
 chatsButton.classList.add('chats-button');
 chatsButton.setAttribute('aria-expanded', 'false');
 chatsButton.setAttribute('aria-controls', popover.id);
 let assistantComposerControl = null; let assistantComposerStream = null; let limitsControl = null;
-let unmountQuestionList = null;
 function mountAssistantComposer(id) { if (!id || id === assistantComposerStream) return; assistantComposerControl?.dispose(); assistantComposerStream = id; assistantComposerControl = mountComposer({ host: assistantComposer, transcript: assistantVoice, streamId: id, drafts, cc, chatStore: store, env: window, recorderOptions: microphone.recorderOptions }); }
 function closePopover() {
-  if (shellBridge && (state.popover === 'chats' || state.popover === 'questions')) {
+  if (shellBridge && state.popover === 'chats') {
     queueMicrotask(paintChatStatus);
   }
   settingsFields?.destroy(); settingsFields = null;
@@ -262,8 +265,8 @@ function closePopover() {
   if (switchSeat) cards[switchSeat].title.setAttribute('aria-expanded', 'false');
   switchSeat = null;
   chatsButton.setAttribute('aria-expanded', 'false');
-  unmountQuestionList?.(); unmountQuestionList = null; limitsControl?.destroy(); limitsControl = null; state.popover = null; popover.hidden = true; dashboardsButton.classList.remove('open'); dashboardsButton.setAttribute('aria-expanded', 'false'); chatsButton.classList.remove('open'); questionsButton.classList.remove('open'); limitsButton.classList.remove('open'); settingsButton.classList.remove('open'); }
-function showPopover(name) { if (state.popover === name) return; closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, chats: chatsButton, questions: questionsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('questions-popover', name === 'questions'); popover.classList.toggle('limits-popover', name === 'limits'); renderPopover(); anchorPopover(); }
+  limitsControl?.destroy(); limitsControl = null; state.popover = null; popover.hidden = true; dashboardsButton.classList.remove('open'); dashboardsButton.setAttribute('aria-expanded', 'false'); chatsButton.classList.remove('open'); limitsButton.classList.remove('open'); settingsButton.classList.remove('open'); }
+function showPopover(name) { if (state.popover === name) return; closePopover(); state.popover = name; popover.hidden = false; popover.classList.remove('chat-switch'); ({ dashboards: dashboardsButton, chats: chatsButton, limits: limitsButton, settings: settingsButton })[name].classList.add('open'); popover.classList.toggle('bottom', name === 'limits' || name === 'settings'); popover.classList.toggle('limits-popover', name === 'limits'); renderPopover(); anchorPopover(); }
 function togglePopover(name) {
   if (state.popover === name) closePopover();
   else showPopover(name);
@@ -402,7 +405,7 @@ function openChatSwitch(seat) {
   state.popover = 'switch';
   cards[seat].title.setAttribute('aria-expanded', 'true');
   popover.hidden = false;
-  popover.classList.remove('bottom', 'limits-popover', 'questions-popover');
+  popover.classList.remove('bottom', 'limits-popover');
   popover.classList.add('chat-switch');
   renderPopover();
   anchorPopover();
@@ -427,6 +430,7 @@ function laneNameTargets() {
 function openLaneTarget(laneId, goalId) {
   if (!lanesControl || !laneId) return;
   if (goalId) lanesControl.openGoal(laneId, goalId); else lanesControl.openLane(laneId);
+  setSeatFace('lanes');
   state.layout = layout.show(state.layout, 'lanes', true, innerWidth); syncLayout();
 }
 function paneFor(element) {
@@ -819,8 +823,6 @@ function renderPopover() {
       }
       popover.append(row);
     }
-  } else if (state.popover === 'questions') {
-    unmountQuestionList = questionsControl?.mountList(popover) || null;
   } else if (state.popover === 'settings') {
     const heading = node('div', 'theme-heading', popover);
     heading.textContent = 'Theme';
@@ -897,7 +899,7 @@ function render() {
   for (const card of Object.values(cards)) card.render();
   paintChatStatus();
   const meters = document.createElement('span'); meters.className = 'rail-meters'; meters.setAttribute('aria-hidden', 'true'); for (const limit of store.getLimits()) { const bar = document.createElement('i'); bar.style.height = `${Math.max(3, Math.round((limit.pct || 0) * 0.13) + 3)}px`; meters.append(bar); } limitsButton.replaceChildren(meters);
-  if (state.popover && state.popover !== 'questions') renderPopover();
+  if (state.popover) renderPopover();
 }
 function syncLayout(admitted = null) {
   document.documentElement.dataset.rail = state.layout.rail;
@@ -961,7 +963,7 @@ function syncLayout(admitted = null) {
   chatsButton.classList.toggle('on', visible.cards.some(key => key === 'chat' || key === 'chat2'));
   dashboardsButton.classList.toggle('on', dashboardVisible);
   dashboardsButton.setAttribute('aria-pressed', String(dashboardVisible));
-  lanesButton.classList.toggle('on', !lanesCard.hidden);
+  paintSeatFace();
   if (currentPicture && state.layout.dash !== currentPicture.id) {
     currentPicture = null;
     pictureViewer.close();
@@ -1056,7 +1058,7 @@ function anchorPopover() {
     popover.style.setProperty('--switch-y', Math.min(low + 6, innerHeight - 70) + 'px');
     return;
   }
-  const anchor = ({ dashboards: dashboardsButton, chats: chatsButton, questions: questionsButton,
+  const anchor = ({ dashboards: dashboardsButton, chats: chatsButton,
     limits: limitsButton, settings: settingsButton })[state.popover].getBoundingClientRect();
   const top = rail.getBoundingClientRect().bottom;
   const maxLeft = innerWidth - popover.offsetWidth - 8;
@@ -1107,12 +1109,36 @@ keepButton.onclick = () => {
   if (!assistant.hidden) assistantComposerControl?.focus();
 };
 function lanesVisible() { return layout.fits(state.layout, innerWidth).cards.includes('lanes'); }
-function setLanesVisible(visible) {
+function paintSeatFace() {
+  lanesFace.hidden = seatFace !== 'lanes';
+  questionsFace.hidden = seatFace !== 'questions';
+  const open = !lanesCard.hidden;
+  lanesButton.classList.toggle('on', open && seatFace === 'lanes');
+  questionsButton.classList.toggle('on', open && seatFace === 'questions');
+  lanesButton.setAttribute('aria-pressed', String(open && seatFace === 'lanes'));
+  questionsButton.setAttribute('aria-pressed', String(open && seatFace === 'questions'));
+}
+// The face shown in the seat. Questions keeps its place when Lanes takes the seat; leaving it lets go of a design opened for it.
+function setSeatFace(face) {
+  if (seatFace === face) return;
+  if (seatFace === 'questions') questionsControl?.leaveCard();
+  seatFace = face;
+  if (face === 'questions') questionsControl?.openCard(); else lanesControl?.render();
+  paintSeatFace();
+}
+function setLanesVisible(visible, face = 'lanes') {
   closePopover();
+  if (visible) setSeatFace(face);
+  else if (seatFace === 'questions') questionsControl?.leaveCard();
   state.layout = visible ? layout.show(state.layout, 'lanes', true, innerWidth) : layout.shut(state.layout, 'lanes', innerWidth);
   syncLayout();
 }
-lanesButton.onclick = () => setLanesVisible(!lanesVisible());
+// A rail button opens its face, swaps to it, or closes the seat when its face is already showing.
+function seatButton(face) {
+  if (lanesVisible() && seatFace === face) setLanesVisible(false);
+  else setLanesVisible(true, face);
+}
+lanesButton.onclick = () => seatButton('lanes');
 dashboardsButton.onclick = () => {
   togglePopover('dashboards');
   if (state.popover === 'dashboards') void hostedDashboards.read();
@@ -1124,8 +1150,9 @@ function showShellView(destination) {
       showAssistant();
       break;
     case 'lanes':
-      if (lanesVisible()) closePopover();
-      else setLanesVisible(true);
+    case 'questions':
+      if (lanesVisible() && seatFace === destination) closePopover();
+      else setLanesVisible(true, destination);
       break;
     case 'dashboards':
       if (innerWidth < layout.PHONE_WIDTH) {
@@ -1138,13 +1165,12 @@ function showShellView(destination) {
       }
       break;
     case 'chats':
-    case 'questions':
       showPopover(destination);
       break;
   }
 }
 chatsButton.onclick = () => togglePopover('chats');
-questionsButton.onclick = () => togglePopover('questions');
+questionsButton.onclick = () => seatButton('questions');
 limitsButton.onclick = () => togglePopover('limits');
 settingsButton.onclick = () => togglePopover('settings');
 // A newer build on the host adds one control above Limits that reloads into it.
@@ -1200,7 +1226,17 @@ function laterMessageState(id) {
   return { status: row?.status, error: row?.failure_reason };
 }
 
-questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage,
+// The Design beside a review card: the card opens it, steps it and closes it through these.
+const questionDesign = {
+  open: target => openDesign(target),
+  showing() {
+    const slot = state.layout.dash;
+    if (designCard.hidden || typeof slot !== 'string' || !slot.startsWith('design:')) return null;
+    return parseDesignRoute(slot.slice('design:'.length))?.target || null;
+  },
+  close: () => closeDashboard(),
+};
+questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, storage, design: questionDesign, recorderOptions: microphone.recorderOptions,
   sendLaterMessage: message => { const assistant = assistantSession(); return assistant ? store.sendTurn(assistant.stream_id, message) : ''; },
   retryLaterMessage: id => store.retryOptimisticSend(id), laterMessageState,
  getInventory: () => laneInventory, getNotifications: () => questionNotifications.values(), getSessions: sessions, retryQuestionIdentity: () => questionNotifications.refreshIdentities(), questionReadFailed: () => questionNotifications.readFailed(),
@@ -1208,8 +1244,9 @@ questionsControl = createQuestions({ document, cc, laneReads, renderLaneIcon, st
   onOpenChat: streamId => { closePopover(); openChat(streamId); } });
 let laneRenderPending = false;
 questionsControl.subscribe(snapshot => { shellBridge?.publish({ questions: snapshot.openCount }); questionsButton.dataset.count = String(snapshot.openCount); questionsButton.setAttribute('aria-label', snapshot.openCount ? `Questions (${snapshot.openCount})` : 'Questions'); if (lanesControl && !laneRenderPending) { laneRenderPending = true; queueMicrotask(() => { laneRenderPending = false; lanesControl?.render(); }); } });
-lanesControl = mountLanesCard(lanesCard, { getState: () => ({ inventory: laneInventory, current: laneInventoryCurrent }), reads: laneReads, questions: questionsControl,
+lanesControl = mountLanesCard(lanesFace, { getState: () => ({ inventory: laneInventory, current: laneInventoryCurrent }), reads: laneReads, questions: questionsControl,
   navigation: { onClose: () => { state.layout = layout.shut(state.layout, 'lanes', innerWidth); syncLayout(); } } });
+questionsControl.mountCard(questionsFace, { onClose: () => setLanesVisible(false) });
 store.subscribe(() => { questionsControl.update({ sessions: sessions() }); render(); });
 laneListeners.add(() => { questionsControl.update({ inventory: laneInventory }); lanesControl?.render(); render(); });
 laneReads.subscribe(() => render());
