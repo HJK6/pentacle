@@ -117,3 +117,19 @@ def test_create_timeout_names_the_receipt_recovery(monkeypatch, tmp_path, capsys
     response = json.loads(captured.out)
     assert response["recovery"]["measured_receipt_phases"] == ["row_committed"]
     assert "row_committed" in captured.err
+
+
+def test_front_desk_override_sends_reason_with_set_and_pause_only(calls, capsys):
+    request_id = "22222222-2222-4222-8222-222222222222"
+    assert run(["set", RULE["recurring_id"], "--account", "second", "--reason", "Move the slot to the second account",
+                "--request-id", request_id]) == 0
+    payload = calls[-1]
+    assert (payload["account"], payload["reason"], payload["request_id"]) == ("second", "Move the slot to the second account", request_id)
+    assert not {"name", "every", "at_time", "tz", "model", "effort"} & set(payload)
+    assert run(["pause", RULE["recurring_id"], "--reason", "Redundant copy"]) == 0
+    assert calls[-1]["type"] == "schedule.recurring.pause" and calls[-1]["reason"] == "Redundant copy"
+    assert run(["pause", RULE["recurring_id"]]) == 0 and "reason" not in calls[-1]
+    for verb in ("resume", "run", "rm"):
+        with pytest.raises(SystemExit):
+            run([verb, RULE["recurring_id"], "--reason", "not offered"])
+    capsys.readouterr()

@@ -85,7 +85,7 @@ class RetirementHarness:
 
 
 @asynccontextmanager
-async def retirement_harness(tmp_path):
+async def retirement_harness(tmp_path, **env):
     h = RetirementHarness()
     h.store = Store(str(tmp_path / "retirement.db"))
     h.store.start()
@@ -99,6 +99,7 @@ async def retirement_harness(tmp_path):
             "PENTACLE_ASSISTANT_COMPOSITE_STREAM_ID": "fixture-node:assistant",
             "PENTACLE_ASSISTANT_DIRECT_PRIMARY_STREAM_ID": A,
             "PENTACLE_ASSISTANT_DIRECT_PRIMARY_GENERATION": h.rows[A]["session_generation"],
+            **env,
         })
         h.composite = AssistantComposite(h.store, config=config)
         h.sessions.assistant.front_desk = h.composite
@@ -149,12 +150,14 @@ def test_history_spans_generations_and_open_predecessors_without_changing_templa
             own = await h.create(C)
             foreign = await h.create(OTHER, parent="assistant")
             listed = await h.rpc("list", C)
+            # The bound primary FD lists every rule; only its own and alias rules keep the full prompt.
             assert {r["recurring_id"] for r in listed["recurring"]} == {
-                r["recurring_id"] for r in (first, second, third, own)}
-            assert foreign["recurring_id"] not in {r["recurring_id"] for r in listed["recurring"]}
+                r["recurring_id"] for r in (first, second, third, own, foreign)}
+            assert "initial_prompt_b64" not in (await h.rpc("get", C, recurring_id=foreign["recurring_id"]))["recurring"]
             for rule in (first, second, third):
                 got = await h.rpc("get", C, recurring_id=rule["recurring_id"])
                 assert got["recurring"]["created_by_stream_id"] == rule["created_by_stream_id"]
+                assert "initial_prompt_b64" in got["recurring"]
                 assert (await h.rpc("pause", C, recurring_id=rule["recurring_id"]))["recurring"]["state"] == "paused"
             after = await h.row(first["recurring_id"])
             for field in original.keys() - {"state", "generation", "updated_at"}:
@@ -170,7 +173,8 @@ def test_successor_cannot_rearm_or_edit_predecessor(tmp_path, verb):
             await h.bind(A, B)
             before = await h.row(rid)
             reply = await h.rpc(verb, recurring_id=rid, name="Changed")
-            assert reply["error_code"] == "not_found"
+            # An alias set takes the FD override path, which refuses any key but provider, account and model.
+            assert reply["error_code"] == ("not_authorized" if verb == "update" else "not_found")
             assert await h.row(rid) == before
             assert h.spawn.calls == []
     asyncio.run(go())
@@ -261,6 +265,19 @@ def test_missing_proof_denies_exception_and_keeps_creator_access(tmp_path, monke
             if case == "foreign_creator":
                 await h.store.recover_assistant_binding(name="secondary", target_stream_id=A)
             msg = {"from_stream_id": B, "_auth_context": auth, "recurring_id": rid}
+            if case in {"history_failure", "unknown_history", "foreign_creator", "blank_creator", "legacy_history"}:
+                # B is still the bound primary FD, so a rule outside the alias history is a
+                # foreign rule: readable without its prompt, paused only with a reason, never deleted.
+                assert "initial_prompt_b64" not in (await h.surface.recurring_get(msg))["recurring"]
+                for verb, code in (("pause", "not_authorized"), ("delete", "not_found")):
+                    with pytest.raises(VerbError) as exc:
+                        await h.surface.wire_handlers()["schedule.recurring." + verb](
+                            {**msg, "request_id": str(uuid.uuid4())})
+                    assert exc.value.code == code
+                listed = await h.surface.recurring_list(msg)
+                assert {r["recurring_id"] for r in listed["recurring"]} == {rid, own}
+                assert (await h.surface.recurring_get({**msg, "recurring_id": own}))["recurring"]["recurring_id"] == own
+                return
             for verb in ("get", "pause", "delete"):
                 with pytest.raises(VerbError) as exc:
                     await h.surface.wire_handlers()["schedule.recurring." + verb](msg)

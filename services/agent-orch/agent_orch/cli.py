@@ -1002,7 +1002,7 @@ def schedule_recurring_set(args: argparse.Namespace) -> int:
         ("provider", "provider"), ("model", "model"), ("effort", "effort"), ("host", "target_host"),
         ("role", "role"), ("phase", "phase"), ("visibility", "visibility"), ("parent", "parent"),
         ("objective", "objective"),
-        ("account", "account"),
+        ("account", "account"), ("reason", "reason"),
     ):
         value = getattr(args, attr, None)
         if value is not None:
@@ -1020,10 +1020,10 @@ def schedule_recurring_set(args: argparse.Namespace) -> int:
 
 def _schedule_recurring_simple(verb: str, label: str):
     def command(args: argparse.Namespace) -> int:
-        return _recurring_call(
-            args, {"type": f"schedule.recurring.{verb}", "recurring_id": args.recurring_id}, label,
-            mutation=True,
-        )
+        payload: dict[str, object] = {"type": f"schedule.recurring.{verb}", "recurring_id": args.recurring_id}
+        if getattr(args, "reason", None) is not None:
+            payload["reason"] = args.reason
+        return _recurring_call(args, payload, label, mutation=True)
     return command
 
 
@@ -6219,7 +6219,9 @@ def build_parser() -> argparse.ArgumentParser:
         parser.add_argument("--days", help="weekly only: comma list, e.g. mon,wed")
         parser.add_argument("--provider", required=creating)
         parser.add_argument("--account", help="named provider account retained until fire")
-        parser.add_argument("--model")
+        parser.add_argument("--model", help=None if creating else (
+            "on another creator's rule (bound front desk only): accepted only when the new "
+            "provider or account cannot run the stored model"))
         parser.add_argument("--effort")
         parser.add_argument("--host")
         parser.add_argument("--role")
@@ -6241,6 +6243,9 @@ def build_parser() -> argparse.ArgumentParser:
     recurring_set = recurring_sub.add_parser("set")
     recurring_set.add_argument("recurring_id")
     _recurring_common(recurring_set, creating=False)
+    recurring_set.add_argument("--reason", help=(
+        "required when the bound front desk switches another creator's rule; such a switch "
+        "takes only --provider, --account and --model and keeps the rule paused or active"))
     recurring_set.set_defaults(func=schedule_recurring_set)
     recurring_list = recurring_sub.add_parser("list")
     recurring_list.add_argument("--json", action="store_true")
@@ -6259,6 +6264,8 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         simple = recurring_sub.add_parser(name)
         simple.add_argument("recurring_id")
+        if name == "pause":
+            simple.add_argument("--reason", help="required when the bound front desk pauses another creator's rule")
         simple.add_argument("--request-id")
         simple.add_argument("--from", dest="from_stream_id")
         simple.add_argument("--timeout", type=float, default=30.0)

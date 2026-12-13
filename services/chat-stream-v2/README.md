@@ -384,6 +384,52 @@ delete after a lost successful response returns the usual `not_found`. Retiremen
 prevents future materialisation across recovery; it does not cancel an occurrence
 that was already materialised.
 
+The same bound primary FD may also switch and pause any other creator's rule,
+including rules from closed seats, services and the operator (the override path).
+The proof is the retirement proof above with no legacy-grant fallback, read at
+lookup and again inside the `BEGIN IMMEDIATE` write under the FD fence; losing it
+at either point returns `not_found` and writes nothing.
+
+- `list` returns every rule to that FD. `get` of a foreign rule omits
+  `initial_prompt_b64` and keeps `prompt_preview`. Own and alias rules keep the
+  full projection. Resume, delete and run on a foreign rule stay `not_found`.
+- `update` on a foreign or alias rule takes only `provider`, `account`, `model`,
+  `reason` (1–500 characters after scrubbing) and the request id; any other key,
+  or a missing reason, is `not_authorized`. It must change the resolved provider
+  or the account (`override_no_change`). Admission re-runs on the destination
+  with the stored spec ids, resolved model and effort, as a non-seat, so the FD
+  need not hold those specs. A new model is accepted only when the destination
+  refuses the stored one (`spawn_model_unsupported`/`spawn_model_retired`);
+  otherwise `model_change_not_required`, or `model_required` when none is given.
+  Only `account`, `account_owner_json`, the provider and model columns,
+  `generation` and `updated_at` change: a paused rule stays paused and the
+  schedule is not re-armed. Materialised occurrences are untouched.
+- A named account switched this way records the owner
+  `{"kind":"front_desk","binding","set_by","set_generation","request_id"}`. At
+  fire time it is current while a configured, enabled, open and unretired
+  primary FD exists, whichever stream or generation now holds the binding;
+  otherwise the occurrence fails `stale_owner_generation` with no spawn.
+- `pause` on a foreign rule needs a reason. Pausing an already-paused rule with a
+  new request id records an audited no-op and leaves the row unchanged. Alias
+  rules keep the retirement path above, with no reason and no override receipt.
+- Each override always compares and sets against the generation it read and
+  writes one `schedule.recurring.fd_override` `row_committed` receipt in the same
+  transaction: actor, binding, actor generation, creator, scrubbed reason,
+  action, outcome, provider/account/model/state before and after, and the
+  generations. Owner fields are never projected. Replaying a request id returns
+  the stored result; a changed payload is `request_phase_conflict`.
+  `agent-orch schedule receipt <request_id> --phase row_committed` shows it to
+  the operator, a nexus and the current bound primary FD only.
+- Recovery provenance survives a switch. Each switch records the proof it
+  replaced (`prior_proof_request_id`, `prior_template_sha256`) and the new
+  digest and subset. `_recurring_recovery_subset_tx` follows these links to
+  strictly earlier retained receipts, read in batches of 32 with no cap on the
+  walk, until it reaches the create or update root. That root is checked
+  privately against the first switch's prior digest, with the usual creator,
+  generation, target and retention checks. The subset only narrows. A broken,
+  expired, missing or non-descending link proves nothing. Pause and no-op
+  receipts are never links, and a creator update starts a new chain.
+
 Frames reach authenticated operator clients only, like every `schedule.*` frame:
 
 - The hello snapshot carries `recurring: [rule, ...]` beside `schedules`.
