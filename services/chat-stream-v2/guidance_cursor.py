@@ -307,7 +307,9 @@ def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, f
 
 def snapshot(conn, name=NAME):
     open_kinds = {g['kind'] for g in many(conn, "SELECT kind FROM v2_guidance_gap WHERE name=? AND state IN ('open','carried')", (name,))}
-    return {'cursor': cursor(conn), 'coverage_complete': not open_kinds & {'missing_range', 'carry_incomplete', 'deferred'},
+    unreviewed = one(conn, "SELECT 1 AS x FROM v2_guidance_batch WHERE name=? AND state IN ('prepared','failed')", (name,))
+    complete = unreviewed is None and not open_kinds & {'missing_range', 'carry_incomplete', 'deferred', 'truncated'}
+    return {'cursor': cursor(conn), 'coverage_complete': complete,
             'batches': many(conn, 'SELECT batch_id,state,attempt,parts,from_sha,to_sha FROM v2_guidance_batch WHERE name=? ORDER BY seq', (name,)),
             'gaps': many(conn, "SELECT kind,ref,state,reason FROM v2_guidance_gap WHERE name=? AND state!='closed' ORDER BY created_at,kind,ref", (name,))}
 

@@ -609,3 +609,47 @@ def test_the_brief_stays_within_the_part_budget_when_every_revision_is_rendered(
     assert len(packet['parts']) > 1
     for i in range(1, len(packet['parts']) + 1):
         assert len(sel.render_commission(packet, i)) <= 40000
+
+
+def test_coverage_is_incomplete_while_a_batch_is_prepared_or_failed_and_complete_once_reviewed(repo, conn):
+    repo.commit({'AGENTS.md': doc(('Rule A', 'changed'), ('Rule B', 'keep b'))})
+    out = check(conn, repo)
+    assert gc.snapshot(conn)['coverage_complete'] is False  # prepared: pending review
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[], now=NOW)  # stored as failed
+    assert gc.snapshot(conn)['batches'][-1]['state'] == 'failed' and gc.snapshot(conn)['coverage_complete'] is False
+    gc.record_review(conn, out['batch_id'], status='failed', covered_parts=[], now=NOW)
+    assert gc.snapshot(conn)['coverage_complete'] is False
+    check(conn, repo)  # reissues the same batch as the next attempt
+    snap = gc.snapshot(conn)
+    assert (snap['batches'][-1]['batch_id'], snap['batches'][-1]['state'], snap['coverage_complete']) == (out['batch_id'], 'prepared', False)
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    snap = gc.snapshot(conn)
+    assert snap['batches'][-1]['state'] == 'reviewed' and snap['gaps'] == [] and snap['coverage_complete'] is True
+
+
+def test_coverage_is_incomplete_while_a_deferred_or_carry_incomplete_gap_is_open(repo, conn):
+    repo.commit({'docs/config/critical.md': '## Gate\n\nnew gate\n'})
+    repo.commit({'agents/a.md': '## One\n\nalpha\n'})
+    out, _ = packet_of(conn, repo, max_part_bytes=1)
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    snap = gc.snapshot(conn)
+    assert snap['batches'][-1]['state'] == 'reviewed' and [g['kind'] for g in snap['gaps']] == ['deferred']
+    assert snap['coverage_complete'] is False
+    conn.execute("UPDATE v2_guidance_gap SET rev_ids=json_insert(rev_ids,'$[#]','not-a-real-revision') WHERE kind='deferred'")
+    repo.commit({'agents/b.md': '## Two\n\nbeta\n'})
+    nxt = check(conn, repo, max_part_bytes=1)
+    gc.record_review(conn, nxt['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    snap = gc.snapshot(conn)
+    assert ('carry_incomplete', 'open') in {(g['kind'], g['state']) for g in snap['gaps']} and snap['coverage_complete'] is False
+
+
+def test_coverage_is_incomplete_while_a_truncated_range_is_still_unread(repo, conn):
+    for i in range(3):
+        repo.commit({'agents/a.md': f'# A\n\n## One\n\nv{i}\n'})
+    first = check(conn, repo, max_commits=2)
+    gc.record_review(conn, first['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    snap = gc.snapshot(conn)
+    assert [g['kind'] for g in snap['gaps']] == ['truncated'] and snap['coverage_complete'] is False
+    second = check(conn, repo, max_commits=2)
+    gc.record_review(conn, second['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    assert gc.snapshot(conn)['coverage_complete'] is True

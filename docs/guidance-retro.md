@@ -75,6 +75,8 @@ Rules the tests pin:
   the reviewed cursor where it is until someone resolves it explicitly; nothing closes it
   automatically, and this change adds no resolve API. A `truncated` note (a read cut at
   `max_commits`) is informational, is never carried, and clears when a check reads to the head.
+- `snapshot()['coverage_complete']` is true only when no batch is `prepared` or `failed`, no `deferred`,
+  `carry_incomplete`, `missing_range` or `truncated` gap is open, and so every read range has been reviewed.
 - No desk binding holds the whole check (`held_no_desk`) without moving a cursor.
 
 `max_commits` bounds one read (oldest first, contiguous); the synthetic 5,467-commit sample drains in
