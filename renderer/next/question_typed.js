@@ -110,7 +110,7 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
   const chipsHost = plainAction ? make(doc, 'div', 'nq-chips nq-answer-chips', form) : null;
 
   // ---- footer
-  const actions = make(doc, 'div', 'next-question-actions nq-footer', form);
+  const actions = make(doc, 'div', `next-question-actions nq-footer${routine || kind === 'review' ? ' nq-two' : ''}`, form);
   const footerHost = make(doc, 'div', 'nq-footer-main', actions);
   const laterHost = make(doc, 'div', 'nq-footer-later', actions);
   if (!plainAction) api.later.mount(form, laterHost, item, !!opts.isLater);
@@ -213,9 +213,10 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     button.setAttribute('aria-checked', 'false');
     make(doc, 'span', 'next-question-mark', button).setAttribute('aria-hidden', 'true');
     const words = make(doc, 'span', 'nq-option-words', button);
-    const label = make(doc, 'span', 'next-question-option-label', words, option.label);
-    mark(label.parentNode, option);
-    if (option.description) make(doc, 'span', 'next-question-option-description', button, option.description);
+    const titleRow = make(doc, 'span', 'nq-option-title', words);
+    make(doc, 'span', 'next-question-option-label', titleRow, option.label);
+    mark(titleRow, option);
+    if (option.description) make(doc, 'span', 'next-question-option-description', words, option.description);
     button.addEventListener('click', () => select(option.value));
     painters.push(() => setSelected(button, draft.values.map(String).includes(String(option.value))));
   }
@@ -227,8 +228,9 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     box.setAttribute('aria-checked', 'false');
     make(doc, 'span', 'next-question-mark', box).setAttribute('aria-hidden', 'true');
     const words = make(doc, 'span', 'nq-option-words', box);
-    const title = make(doc, 'span', 'next-question-option-label', words, row.group);
-    for (const option of row.options) mark(title.parentNode, option);
+    const titleRow = make(doc, 'span', 'nq-option-title', words);
+    make(doc, 'span', 'next-question-option-label', titleRow, row.group);
+    for (const option of row.options) mark(titleRow, option);
     const chips = make(doc, 'div', 'nq-chips', words);
     make(doc, 'span', 'nq-label', chips, 'Applies to');
     const chipFor = new Map();
@@ -262,8 +264,9 @@ function mountTypedForm(api, parent, mount, item, card, opts = {}) {
     box.setAttribute('aria-checked', 'false');
     make(doc, 'span', 'next-question-mark', box).setAttribute('aria-hidden', 'true');
     const words = make(doc, 'span', 'nq-option-words', box);
-    const label = make(doc, 'span', 'next-question-option-label', words, option.label);
-    mark(label.parentNode, option);
+    const titleRow = make(doc, 'span', 'nq-option-title', words);
+    make(doc, 'span', 'next-question-option-label', titleRow, option.label);
+    mark(titleRow, option);
     if (option.description) make(doc, 'span', 'next-question-option-description', words, option.description);
     const stepper = make(doc, 'span', 'nq-stepper', box);
     const step = by => {
