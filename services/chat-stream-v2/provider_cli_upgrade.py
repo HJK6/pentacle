@@ -158,6 +158,10 @@ HARD = frozenset({"provider_identity_changed", "account_repin_identity_invalid",
                   "upgrade_canary_failed", "upgrade_canary_timeout", "release_tree_changed", "release_version_mismatch"})
 
 
+# A repin outcome the daemon cannot know: kept as a candidate generation with its intent for reconciliation.
+UNCERTAIN_REPIN = frozenset({"provider_timeout", "account_host_unreachable"})
+
+
 def _now():
     return time.time()
 
@@ -848,6 +852,14 @@ class Upgrades:
             result = await self.effects.repin({**intent, "_auth_context": {}},
                                               self.repin_authority(value["provider"], value["operation_id"]))
         except AccountError as exc:
+            if str(exc) not in UNCERTAIN_REPIN:
+                # A definite refusal: if the binding did not move, this generation never committed, so
+                # it is not a rolled cell. Its id stays burned in used_generations.
+                bound = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
+                if bound.generation != generation:
+                    value = await self.load(value["provider"])
+                    kept = [g for g in value["cells"][key].get("candidate_generations") or [] if g != generation]
+                    await self.set_cell(value, key, candidate_generations=kept, repin_intent=None)
             raise Step(str(exc), **receipt_detail(await self.runtime.run(lambda a: a.conn.execute(
                 "SELECT data FROM v2_account_recovery WHERE binding_key=?",
                 ("repin:" + ":".join(intent[k] for k in ("host", "provider", "account", "operation_id")),)).fetchone()))) from None

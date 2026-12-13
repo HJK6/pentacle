@@ -459,6 +459,40 @@ def test_parked_and_terminal_states_durably_notify_the_commissioner_once(queue):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("outcome", ["refused", "uncertain"])
+def test_a_candidate_repin_that_never_committed_is_not_rolled_back_but_an_uncertain_one_is_kept(outcome):
+    async def run():
+        store, runtime, upgrades, effects = await fleet()
+        try:
+            cause = "account_repin_lineage_invalid" if outcome == "refused" else "provider_timeout"
+            effects.fail["repin"] = lambda d: cause if d["host"] == "host-a" and d["account"] == "primary" else None
+            await upgrades.start({"provider": "codex", "version": NEW["codex"]}, AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "parked", value.get("park_reason")
+            cell = next(c for c in value["cells"].values() if (c["host"], c["account"]) == ("host-a", "primary"))
+            used = cell["used_generations"]
+            assert len(set(used)) == len(used)  # a burned id is never dispatched twice
+            bound = (await generations(runtime))[("host-a", "primary")].generation
+            assert bound not in used  # nothing committed
+            if outcome == "refused":
+                assert cell["candidate_generations"] == [] and not cell.get("repin_intent")
+            else:
+                assert set(cell["candidate_generations"]) == set(used)  # kept for reconciliation
+            effects.fail.clear()
+            before = len(effects.calls)
+            await upgrades.cancel("codex", AUTH)
+            value = await settle(upgrades)
+            assert value["state"] == "rolled_back"
+            touched = [(n, d) for n, d in effects.calls[before:] if d.get("host") == "host-a" and d.get("account") == "primary"]
+            if outcome == "refused":
+                assert touched == []  # no hold, services stop or repin for a cell that never changed
+            else:
+                assert any(n == "repin" for n, _ in touched)
+        finally:
+            store.stop()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("cause", ["maintenance_service_busy", "account_repin_lineage_invalid"])
 def test_park_then_resume_cancel_or_abandon(cause):
     async def run():
