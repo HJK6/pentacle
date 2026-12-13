@@ -125,7 +125,9 @@ def test_c2_session_lifecycle(chat):
     assert _pane_census(chat.namespace) == baseline, "C2 close did not restore the keepalive pane census"
 
     parent = chat.spawn(a, unique("parent"))
-    child = chat.spawn(a, unique("child"), parent_stream_id=parent.stream_id)
+    # A named parent must be one the caller may act for: the parent spawns its child.
+    child = chat.spawn(a, unique("child"), parent_stream_id=parent.stream_id,
+                       from_stream_id=parent.stream_id, stream_token=chat.token(parent))
     assert chat.inspect(a, child.stream_id, event_tail=0)["session"]["parent_stream_id"] == parent.stream_id
     before = _pane_census(chat.namespace)
     child_panes = before - baseline
