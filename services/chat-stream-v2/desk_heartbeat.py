@@ -224,7 +224,15 @@ class DeskHeartbeat:
         return await self.write(enqueue)
 
     async def run_forever(self):
-        if not await self.initialize():
+        while True:
+            try:
+                ready = await self.initialize()
+                break
+            except ValueError:
+                # A slow ledger start is transient; keep waiting rather than end the loop.
+                LOG.exception("heartbeat readiness wait failed")
+                await self.wake.wait(30)
+        if not ready:
             return
         while True:
             await self.wake.wait(30)

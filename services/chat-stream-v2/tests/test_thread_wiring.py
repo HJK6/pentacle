@@ -24,6 +24,7 @@ import thread_tags as tags
 from test_thread_brief import OPERATOR
 from test_thread_filing import LANDING, add_event, initialize_start, insert_lane_event, insert_receipt
 from test_thread_publish_tags import prepare_ledger, run
+from test_error_alerts import subject  # noqa: F401  (shared fixture)
 
 SEAT = "fixture-host:v2-test"
 COMPOSITE = "fixture-host:assistant"
@@ -519,3 +520,67 @@ def test_instruction_suffix_commits_in_writer_order_and_survives_failed_set(tmp_
         assert (await h.ledger.request("setting.get", {"name": tags.REQUIRED}, OPERATOR))["value"] == "on"
 
     run(tmp_path, body)
+
+
+async def _ledger_boot(s, monkeypatch, *, fail):
+    from alerts import Alerts
+
+    alerts = Alerts()
+    alerts.sink = s.service
+    ledger = thread_ledger.ThreadLedger(s.store, s.server.assistant_composite)
+    if fail:
+        def broken(conn):
+            raise RuntimeError("fixture ledger startup failed")
+        with monkeypatch.context() as patch:
+            patch.setattr(tags, "initialize", broken)
+            await ledger.initialize()
+    else:
+        await ledger.initialize()
+    return ledger, alerts
+
+
+async def _ledger_facts(s):
+    return [row["error_context"] for row in await s.notify._db.call("error_rows")
+            if row["error_context"]["family"] == "daemon_feature"]
+
+
+@pytest.mark.asyncio
+async def test_ledger_initialize_failure_emits_one_fact_after_sink_setup(subject, monkeypatch):
+    s = subject
+    ledger, alerts = await _ledger_boot(s, monkeypatch, fail=True)
+    assert ledger.available is False and ledger.init_error.startswith("RuntimeError")
+    assert await _ledger_facts(s) == []  # nothing before the sink is announced
+    await ledger.announce_initialize(alerts, boot_id="fixture:1:first")
+    [fact] = await _ledger_facts(s)
+    assert (fact["code"], fact["condition"], fact["episode_id"]) == (
+        "thread_ledger_initialize_failed", "active", "thread_ledger_init:fixture:1:first")
+    assert await s.store.get(thread_ledger.INIT_EPISODE_KEY) == fact["episode_id"]
+    origin = await s.store.fetch_session("fixture", "v2-test")
+    assert await s.store.append_session_event(
+        "fixture:v2-test", {"kind": "USER", "text": "still chatting", "ts": "2026-12-13T05:00:00Z"},
+        identity="ledger-down-append", limit=100) is not None
+    assert origin is not None
+
+
+@pytest.mark.asyncio
+async def test_next_successful_boot_emits_recovered_with_original_episode(subject, monkeypatch):
+    s = subject
+    failed, alerts = await _ledger_boot(s, monkeypatch, fail=True)
+    await failed.announce_initialize(alerts, boot_id="fixture:1:first")
+    ledger, alerts = await _ledger_boot(s, monkeypatch, fail=False)
+    assert ledger.available is True
+    await ledger.announce_initialize(alerts, boot_id="fixture:2:second")
+    [fact] = await _ledger_facts(s)
+    assert (fact["condition"], fact["episode_id"]) == ("recovered", "thread_ledger_init:fixture:1:first")
+    assert await s.store.get(thread_ledger.INIT_EPISODE_KEY) is None
+    await ledger.announce_initialize(alerts, boot_id="fixture:3:third")
+    assert len(await _ledger_facts(s)) == 1
+
+
+@pytest.mark.asyncio
+async def test_clean_boot_emits_nothing(subject, monkeypatch):
+    s = subject
+    ledger, alerts = await _ledger_boot(s, monkeypatch, fail=False)
+    await ledger.announce_initialize(alerts, boot_id="fixture:1:clean")
+    assert await _ledger_facts(s) == []
+    assert await s.store.get(thread_ledger.INIT_EPISODE_KEY) is None

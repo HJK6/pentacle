@@ -1,12 +1,25 @@
 """Argument registration for the thread ledger commands."""
 
+import argparse
+import json
+
 VERBS = frozenset("thread_ledger." + name for name in (
     "tag.add", "tag.remove", "tags", "timeline", "audit", "rebuild", "brief", "setting.get", "setting.set",
     "subscription.get", "subscription.list", "subscription.set", "subscription.remove",
     "request", "rows.list", "rows.set", "rows.remove",
 ))
-FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "since",
-          "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words", "blocked")
+FIELDS = ("subject", "stream", "tag", "none_reason", "goal", "lane", "kind", "before", "after_key",
+          "since", "limit", "name", "value", "timing", "event_id", "detail", "all_led_lanes", "words", "blocked")
+
+
+def _after_key(value):
+    try:
+        key = json.loads(value)
+    except ValueError:
+        key = None
+    if not isinstance(key, list):
+        raise argparse.ArgumentTypeError("expected the JSON next_key list from a --json timeline page")
+    return key
 
 
 def register(subparsers, handler):
@@ -38,7 +51,9 @@ def register(subparsers, handler):
         selection.add_argument("--" + name)
     timeline.add_argument("--kind")
     timeline.add_argument("--limit", type=int)
-    timeline.add_argument("--before")
+    timeline.add_argument("--before", help="Strictly earlier than this time; skips entries tied with it")
+    timeline.add_argument("--after-key", type=_after_key,
+                          help="Continue after this next_key from a --json page, with no gap at tied times")
     verb(actions, "audit", "Count gaps and list open tagged instructions").add_argument("--since")
     verb(actions, "rebuild", "Reconstruct the timeline from its source records")
     brief = verb(actions, "brief", "Read a goal or lane briefing").add_mutually_exclusive_group(required=True)

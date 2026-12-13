@@ -540,3 +540,39 @@ def test_desk_and_operator_rows_cutoffs_and_default_removal(tmp_path):
             assert str(refused.value).startswith("thread_ledger_unauthorized")
 
     _run(tmp_path, body, front_desk=True)
+
+
+def test_timeline_pointer_matches_admission_sent_silent_unavailable_before_and_after_rebuild(tmp_path, monkeypatch):
+    import thread_delivery_resolver
+
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _bind_lane_lead(h, SEAT_B)
+        await _switch_on(ledger)
+        results = {"ptr-sent": await ledger.request("request", {"words": "Sent need", "request_id": "ptr-sent"},
+                                                    h.peer())}
+        with monkeypatch.context() as patch:
+            # Every row resolves to nothing while the desk stays bound: the silent case.
+            patch.setattr(thread_delivery_resolver, "resolve", lambda *args, **kwargs: iter(()))
+            results["ptr-silent"] = await ledger.request("request", {"words": "Quiet need",
+                                                                     "request_id": "ptr-silent"}, h.peer())
+        monkeypatch.setattr(thread_delivery_resolver, "desk_binding", lambda conn, composite: None)
+        await _unassign(h, SENDER)
+        results["ptr-alone"] = await ledger.request("request", {"words": "Nobody", "request_id": "ptr-alone"},
+                                                    h.peer())
+        assert results["ptr-sent"]["deliveries"]
+        assert (results["ptr-silent"]["deliveries"], results["ptr-silent"]["reason"]) == ([], "rows_silenced")
+        assert (results["ptr-alone"]["deliveries"], results["ptr-alone"]["reason"]) == ([], "desk_unavailable")
+
+        async def pointers():
+            return {identity: (await _entry(ledger, h, identity))["pointer"]["decisions"] for identity in results}
+
+        expected = {identity: {"deliveries": result["deliveries"], "reason": result["reason"]}
+                    for identity, result in results.items()}
+        assert await pointers() == expected
+        page = await ledger.request("timeline", {"stream": SENDER, "kind": "request"}, OPERATOR)
+        assert {row["subject_id"]: row["pointer"]["decisions"] for row in page["entries"]} == expected
+        await ledger.request("rebuild", {}, OPERATOR)
+        assert await pointers() == expected
+
+    _run(tmp_path, body, front_desk=True)
