@@ -6,10 +6,11 @@ an instruction.
 
 ## Guidance batches (`guidance_selector.py`, `guidance_cursor.py`)
 
-`guidance_cursor.run_check(conn, now, mode, cfg=..., desk=..., packet_dir=...)`
-is the pass the heartbeat's `guidance` check runs: its collect step reads on the
-feature reader and its write runs inside the heartbeat writer's transaction. The
-check ships `off`. Its settings, the private scope config and activation are in
+The heartbeat's `guidance` check (`fleet_guidance.py`) calls the cursor in steps:
+`guidance_cursor.prepare` and `guidance_cursor.stage` in its collect step on the
+feature reader, then `guidance_cursor.apply` inside the heartbeat writer's
+transaction. `guidance_cursor.run_check(conn, now, mode, cfg=..., desk=..., packet_dir=...)`
+is the standalone equivalent, with its own `BEGIN IMMEDIATE`. The check ships `off`. Its settings, the private scope config and activation are in
 [the fleet checks deployment guide](../services/chat-stream-v2/deploy/fleet-checks.md#the-guidance-check).
 
 | Mode | Effect |
