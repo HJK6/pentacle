@@ -325,7 +325,7 @@ def test_missing_window_table_is_unreadable_not_clear(tmp_path, missing):
     # the verb refuses, so the CLI exits 1 and the release refuses.
     def seed(conn, now):
         conn.execute("INSERT INTO v2_spawn_admission_hold(host, held_until, reason, set_at) VALUES(?,?,?,?)",
-                     ("thoth", now + 600, "live freeze", now))
+                     ("hostx", now + 600, "live freeze", now))
         conn.execute(f"DROP TABLE {missing}")
 
     async def body(store):
