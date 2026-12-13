@@ -5,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from account_cap_monitor import CapMonitor,REMINDER,FLAG
-from test_account_pool_control import seed,OPERATOR
+from account_cap_monitor import CapMonitor,REMINDER,FLAG,WARNING
+from account_pool_control import eligibility
+from test_account_pool_control import seed,control,OPERATOR
 from test_account_runtime import setup
 from test_account_rotation import NOW,binding,observation
 
@@ -185,5 +186,97 @@ def test_proved_no_input_tell_receipt_does_not_suppress_cap_notice():
                 a.conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id='operator-one'",(json.dumps(value),));a.conn.commit()
             await runtime.run(prove)
             assert not await runtime.cap_monitor.suppressed(runtime.sessions.get(worker['stream_id']))
+        finally: store.stop()
+    asyncio.run(run())
+
+
+def limit_rows(runtime):
+    return runtime.run(lambda a:a.conn.execute(
+        "SELECT body FROM v2_outbound_notices WHERE kind='account_control_limit_reached' ORDER BY created_at,notice_id").fetchall())
+
+
+async def pool_tick(runtime,clock,*,reset_at,reset_id,pct=21,step=80):
+    """Record one collection of the capped pool and run the real monitor tick."""
+    clock[0]+=step
+    obs=observation(binding());obs['observed_at']=clock[0]
+    obs['windows']['weekly'].update(pct=pct,reset_at=reset_at,reset_id=reset_id)
+    await runtime.record_observation(binding(),obs)
+    await runtime.tick()
+
+
+def test_limit_notice_is_written_once_while_provider_resets_at_jitters():
+    async def run():
+        store,runtime,clock,worker,notices,sample,_=await fixture()
+        try:
+            reset=NOW+7*86400
+            for tick,jitter in enumerate((0.34,0.415,0.872,0.063,0.281)):
+                await pool_tick(runtime,clock,reset_at=reset+jitter,
+                                reset_id=datetime.fromtimestamp(reset+jitter,timezone.utc).isoformat())
+                assert len(await limit_rows(runtime))==1,f'tick {tick}'
+        finally: store.stop()
+    asyncio.run(run())
+
+
+WEEK=7*86400
+
+
+def test_limit_notice_repeats_for_a_new_control_revision_or_reset_window():
+    async def run():
+        store,runtime,clock,worker,notices,sample,_=await fixture()
+        try:
+            reset=NOW+WEEK
+            await pool_tick(runtime,clock,reset_at=reset+.3,reset_id='first');assert len(await limit_rows(runtime))==1
+            await pool_tick(runtime,clock,reset_at=reset+.6,reset_id='second');assert len(await limit_rows(runtime))==1
+            await seed(runtime,control(revision=2));await pool_tick(runtime,clock,reset_at=reset+.4,reset_id='third')
+            assert len(await limit_rows(runtime))==2  # (a) a control revision bump re-arms the notice
+            await pool_tick(runtime,clock,reset_at=reset+WEEK+.4,reset_id='next-week')
+            assert len(await limit_rows(runtime))==3  # (b) a new reset window re-arms it too
+            await pool_tick(runtime,clock,reset_at=reset+WEEK+.9,reset_id='next-week-jitter')
+            assert len(await limit_rows(runtime))==3
+        finally: store.stop()
+    asyncio.run(run())
+
+
+def test_warning_once_then_limit_once_and_warning_rearms_below_the_margin():
+    async def run():
+        store,runtime,clock,worker,_,sample,_=await fixture()
+        try:
+            seen=Notices();runtime.cap_monitor.attach(seen)
+            reset=NOW+WEEK
+            def kinds(): return [n['kind'] for n in seen.notices.values()]
+            async def step(pct,jitter=0): await pool_tick(runtime,clock,pct=pct,reset_at=reset+jitter,reset_id=str(jitter))
+            await step(18)  # below stop_pct-margin: silent
+            assert WARNING not in kinds() and await limit_rows(runtime)==[]
+            await step(19,.1);await step(20,.2)  # inside the margin band: one WARNING
+            assert kinds().count(WARNING)==1 and await limit_rows(runtime)==[]
+            await step(21,.3);await step(21,.4)  # at the cap: one LIMIT, and the pending WARNING is retired
+            assert kinds().count(WARNING)==1 and len(await limit_rows(runtime))==1
+            await step(18,.5);await step(19,.6)  # below the band re-arms warned, so the next climb warns again
+            assert kinds().count(WARNING)==2
+        finally: store.stop()
+    asyncio.run(run())
+
+
+def test_pool_under_the_cap_writes_no_limit_notice():
+    async def run():
+        store,runtime,clock,worker,notices,sample,_=await fixture()
+        try:
+            await pool_tick(runtime,clock,pct=20,reset_at=NOW+WEEK,reset_id='week')
+            assert await limit_rows(runtime)==[]  # (d)
+        finally: store.stop()
+    asyncio.run(run())
+
+
+def test_cap_enforcement_is_independent_of_limit_notice_state():
+    async def run():
+        store,runtime,clock,worker,notices,sample,_=await fixture()
+        try:
+            def code(a): return eligibility(a,'codex','pool-primary',now=runtime.clock())['code']
+            assert await runtime.run(code)=='account_pool_cap_reached'
+            for jitter in (.2,.7):
+                await pool_tick(runtime,clock,reset_at=NOW+WEEK+jitter,reset_id=str(jitter))
+                assert await runtime.run(code)=='account_pool_cap_reached' and len(await limit_rows(runtime))==1
+            await pool_tick(runtime,clock,pct=20,reset_at=NOW+WEEK,reset_id='week')
+            assert await runtime.run(code) is None  # (e) enforcement follows pct and stop_pct only
         finally: store.stop()
     asyncio.run(run())
