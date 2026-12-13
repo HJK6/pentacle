@@ -489,3 +489,33 @@ def test_a_missing_range_closes_only_when_a_batch_that_showed_it_is_reviewed(rep
     assert [g['kind'] for g in gc.snapshot(conn)['gaps']] == ['missing_range']
     gc.record_review(conn, second['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
     assert gc.snapshot(conn)['gaps'] == []
+
+
+def test_a_lost_cursor_over_an_empty_window_is_still_recorded_and_the_next_packet_shows_it(repo, conn):
+    repo.commit({'work/items/x.md': 'routine\n'})
+    conn.execute('INSERT INTO v2_guidance_cursor(name,read_sha,reviewed_sha,updated_at) VALUES(?,?,?,?)', ('guidance', 'f' * 40, 'f' * 40, 'then'))
+    assert check(conn, repo)['status'] == 'advanced'
+    assert [(g['kind'], g['state']) for g in gc.snapshot(conn)['gaps']] == [('missing_range', 'open')]
+    repo.commit({'AGENTS.md': doc(('Rule A', 'later edit'), ('Rule B', 'keep b'))})
+    out, packet = packet_of(conn, repo)
+    assert [g['kind'] for g in packet['gaps']] == ['missing_range'] and 'GAP missing_range' in sel.render_commission(packet)
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    assert gc.snapshot(conn)['gaps'] == []
+    repo.commit({'AGENTS.md': doc(('Rule A', 'again'), ('Rule B', 'keep b'))})
+    assert gc.load_packet(conn, check(conn, repo)['batch_id'])['gaps'] == []
+
+
+def test_open_carry_incomplete_gaps_are_shown_in_every_later_packet_and_pin_the_reviewed_cursor(repo, conn):
+    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nnew gate\n'})
+    repo.commit({'agents/a.md': '# A\n\n## One\n\nalpha\n'})
+    out, _ = packet_of(conn, repo, max_part_bytes=1)
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+    conn.execute("UPDATE v2_guidance_gap SET rev_ids=json_insert(rev_ids,'$[#]','not-a-real-revision') WHERE kind='deferred'")
+    for n in range(2):
+        repo.commit({'agents/b.md': f'# B\n\n## Two\n\nbeta{n}\n'})
+        nxt = check(conn, repo, max_part_bytes=1)
+        packet = gc.load_packet(conn, nxt['batch_id'])
+        assert [g['kind'] for g in packet['gaps']] == ['carry_incomplete'] and 'GAP carry_incomplete' in sel.render_commission(packet)
+        gc.record_review(conn, nxt['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+        assert gc.snapshot(conn)['cursor']['reviewed_sha'] == repo.base
+        assert ('carry_incomplete', 'open') in {(g['kind'], g['state']) for g in gc.snapshot(conn)['gaps']}

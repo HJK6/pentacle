@@ -105,10 +105,17 @@ def plan(conn, cfg, now, name=NAME):
         else:
             # Never carry or close a remainder that cannot be found again in full: flag it and keep it open.
             broken.append(g['gap_id'])
-            gaps.append({'kind': 'carry_incomplete', 'ref': g['gap_id'], 'reason': 'deferred revisions not all found in their recorded span'})
+            gaps.append({'kind': 'carry_incomplete', 'ref': g['gap_id'], 'source_batch': g['source_batch'],
+                         'reason': 'deferred revisions not all found in their recorded span'})
     carried = whole
     cases = merge([*groups, fresh])
     ranges = [{'from': g['from_sha'], 'to': g['to_sha']} for g in carried] + [{'from': base, 'to': to}]
+    # Every still-open lost-range or incomplete-carry gap is shown, not only ones found this run.
+    shown = {(g['kind'], g['ref']) for g in gaps}
+    for g in many(conn, "SELECT kind,ref,reason,source_batch FROM v2_guidance_gap WHERE name=? AND state='open' "
+                        "AND kind IN ('missing_range','carry_incomplete') ORDER BY created_at,kind,ref", (name,)):
+        if (g['kind'], g['ref']) not in shown:
+            gaps.append(g)
     dirty = sel.unpublished(cfg)
     if truncated:
         gaps.append({'kind': 'truncated', 'ref': to, 'reason': f'range truncated at {cfg.max_commits} commits; remainder read next check'})
@@ -183,7 +190,7 @@ def recompute_reviewed(conn, name, now):
     """Reviewed means every batch before it is covered and no deferred remainder is open or carried."""
     cur = cursor(conn)
     first = one(conn, """SELECT from_sha FROM v2_guidance_batch b WHERE name=? AND (state IN ('prepared','failed') OR EXISTS
-        (SELECT 1 FROM v2_guidance_gap g WHERE g.source_batch=b.batch_id AND g.kind='deferred' AND g.state IN ('open','carried')))
+        (SELECT 1 FROM v2_guidance_gap g WHERE g.source_batch=b.batch_id AND g.kind IN ('deferred','carry_incomplete') AND g.state IN ('open','carried')))
         ORDER BY seq LIMIT 1""", (name,))
     reviewed = first['from_sha'] if first else cur['read_sha']
     conn.execute('UPDATE v2_guidance_cursor SET reviewed_sha=?,updated_at=? WHERE name=?', (reviewed, stamp(now), name))
@@ -217,10 +224,8 @@ def run_check(conn, now, mode, *, cfg, desk=None, packet_dir=None, name=NAME):
                      'ON CONFLICT(name) DO UPDATE SET read_sha=excluded.read_sha,updated_at=excluded.updated_at',
                      (name, p['to'], p['from'], stamped))
         for gap in p['gaps']:
-            if gap['kind'] == 'missing_range' and not p['batch']:
-                continue  # nothing was shown to a reviewer, so there is nothing to close later
-            conn.execute('INSERT OR IGNORE INTO v2_guidance_gap(gap_id,name,kind,ref,reason,from_sha,to_sha,created_at) VALUES(?,?,?,?,?,?,?,?)',
-                         (gid(name, gap['kind'], gap['ref']), name, gap['kind'], gap['ref'], gap['reason'], p['from'], p['to'], stamped))
+            conn.execute('INSERT OR IGNORE INTO v2_guidance_gap(gap_id,name,kind,ref,reason,source_batch,from_sha,to_sha,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                         (gid(name, gap['kind'], gap['ref']), name, gap['kind'], gap['ref'], gap['reason'], gap.get('source_batch'), p['from'], p['to'], stamped))
         if not p['truncated']:
             conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE name=? AND kind='truncated' AND state='open'", (stamped, name))
         reconcile_unpublished(conn, name, p['unpublished'], now)

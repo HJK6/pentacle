@@ -58,9 +58,13 @@ Rules the tests pin:
 - Working-tree changes to guidance paths are `unpublished` gaps. They never
   enter a batch until the publisher commits them, then they are selected once.
 - A cursor sha missing from history records a `missing_range` gap and reads a
-  bounded fallback window. The gap closes only when a batch whose packet showed it is reviewed.
+  bounded fallback window. The gap is always recorded, even when the fallback window holds no guidance edits, and every
+  later packet shows every still-open `missing_range` and `carry_incomplete` gap. It closes only when
+  a batch whose packet showed it is reviewed.
 - A carried gap whose re-selection returns fewer revisions than it recorded is never carried or
-  closed: it stays open and a `carry_incomplete` gap flags it. A `truncated` note (a read cut at
+  closed: it stays open and a `carry_incomplete` gap flags it. An open `carry_incomplete` gap keeps
+  the reviewed cursor where it is until someone resolves it explicitly; nothing closes it
+  automatically, and this change adds no resolve API. A `truncated` note (a read cut at
   `max_commits`) is informational, is never carried, and clears when a check reads to the head.
 - No desk binding holds the whole check (`held_no_desk`) without moving a cursor.
 
