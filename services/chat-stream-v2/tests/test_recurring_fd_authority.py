@@ -170,6 +170,9 @@ def test_fd_provider_only_switch_on_null_account_rule(tmp_path):
     ({"account": "second", "reason": "   "}, "not_authorized"),
     ({"account": "second", "reason": "x" * 501}, "not_authorized"),
     *[({key: FORBIDDEN_VALUES[key]}, "not_authorized") for key in FORBIDDEN],
+    *[({"account": "second", key: value}, "not_authorized") for key, value in (
+        ("requested_effort", "high"), ("requested_model", "gpt-6.2-sol"), ("requested_provider", "claude"),
+        ("description", "Changed"), ("resolved_model", "gpt-6.2-sol"), ("created_by_stream_id", B))],
     *[({"account": "second", key: FORBIDDEN_VALUES[key]}, "not_authorized") for key in FORBIDDEN],
 ])
 def test_fd_switch_refusals_write_nothing(tmp_path, values, code):
@@ -464,7 +467,8 @@ def test_provenance_survives_aba_and_33_switch_chain_through_dispatch(tmp_path, 
     asyncio.run(go())
 
 
-def test_inherited_tags_are_never_promoted_by_override(tmp_path):
+@pytest.mark.parametrize("switches", [2, 33])
+def test_inherited_tags_are_never_promoted_by_override(tmp_path, switches):
     async def go():
         async with fd_harness(tmp_path) as h:
             created = await h.rpc(
@@ -474,8 +478,10 @@ def test_inherited_tags_are_never_promoted_by_override(tmp_path):
             rid = created["recurring"]["recurring_id"]
             assert json.loads((await h.row(rid))["owner_spec_ids_json"]) == [SPEC]
             assert await subset(h, rid) == []
-            await switch_chain(h, rid, 2)
+            await switch_chain(h, rid, switches)
             assert await subset(h, rid) == []
+            materialised, spawned = await fire_once(h, rid)
+            assert materialised == [] and spawned["_auth_context"]["configured_recovery_explicit_spec_ids"] == []
     asyncio.run(go())
 
 
@@ -527,6 +533,52 @@ def test_broken_provenance_chain_proves_nothing(tmp_path, damage):
             assert await subset(h, rid) == []
             materialised, spawned = await fire_once(h, rid)
             assert materialised == [] and spawned["_auth_context"]["configured_recovery_explicit_spec_ids"] == []
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("prior", ["", None, "not-a-digest", "0" * 63])
+def test_round_trip_with_invalid_prior_digest_proves_nothing(tmp_path, prior):
+    """A null-account Codex -> Claude -> Codex round trip restores the original template digest,
+    so a link's prior digest must itself be valid rather than fall back to the current one."""
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await foreign(h)
+            for provider, model in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.1-sol")):
+                reply = await h.rpc("update", recurring_id=rid, provider=provider, model=model, reason=REASON)
+                assert reply["type"] == "schedule.recurring.update.ok", reply
+            assert await subset(h, rid) == [SPEC]  # the intact round trip keeps its proof
+            first = (await overrides(h, rid))[0]
+            measured = json.loads(first["measured_state_json"])
+            measured["prior_template_sha256"] = prior
+            await h.write_fixture("UPDATE v2_operation_receipts SET measured_state_json=? WHERE receipt_id=?",
+                                  (json.dumps(measured), first["receipt_id"]))
+            assert await subset(h, rid) == []
+            materialised, spawned = await fire_once(h, rid)
+            assert materialised == [] and spawned["_auth_context"]["configured_recovery_explicit_spec_ids"] == []
+    asyncio.run(go())
+
+
+def test_authority_decisions_read_inside_one_transaction(tmp_path, monkeypatch):
+    import store_lifecycle_authority as authority
+    seen = []
+    principal = authority.front_desk_principal
+    def recording(conn, front_desk):
+        seen.append(conn.in_transaction)
+        return principal(conn, front_desk)
+    monkeypatch.setattr(authority, "front_desk_principal", recording)
+    async def go():
+        async with fd_harness(tmp_path) as h:
+            rid = await foreign(h, account="first")
+            request_id = str(uuid.uuid4())
+            seen.clear()
+            assert (await h.rpc("update", recurring_id=rid, account="second", reason=REASON,
+                                request_id=request_id))["type"].endswith("update.ok")
+            assert (await h.rpc("list"))["type"].endswith("list.ok")
+            assert (await h.rpc("get", recurring_id=rid))["type"].endswith("get.ok")
+            read = await h.rpc("schedule.receipt", operation_request_id=request_id, phase="row_committed")
+            assert read["type"] == "schedule.receipt.ok", read
+            await fire_once(h, rid)
+            assert len(seen) >= 6 and all(seen), seen
     asyncio.run(go())
 
 

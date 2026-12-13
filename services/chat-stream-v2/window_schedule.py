@@ -46,17 +46,17 @@ RECURRING_SCHEDULE_KEYS = ("every", "at_time", "days", "tz")
 RECURRING_PROOF_VERBS = frozenset({"schedule.recurring.create", "schedule.recurring.update"})
 # The bound primary FD's audited override of a rule it did not create.
 FD_OVERRIDE_VERB = "schedule.recurring.fd_override"
-FD_OVERRIDE_KEYS = ("provider", "account", "model")
-FD_OVERRIDE_FORBIDDEN = frozenset({
-    "name", "timezone", "state", *RECURRING_SCHEDULE_KEYS, *RECURRING_TEMPLATE_KEYS,
-    "agent_orch_attestation", "initial_prompt_blob_sha", "handoff", "handoff_from_stream_id",
-    "resume", "resume_session_id", "confirm_model_change", "idempotency_key",
-}) - set(FD_OVERRIDE_KEYS)
+# A switch accepts exactly these keys; internal ``_`` context is the daemon's own.
+FD_OVERRIDE_SET_KEYS = frozenset({
+    "provider", "account", "model", "reason", "recurring_id", "expected_generation",
+    "type", "request_id", "from_stream_id", "stream_token", "token", "identity_token",
+})
 FD_OVERRIDE_REASON_MAX = 500
 # Admission codes meaning the destination cannot run the stored model.
 FD_OVERRIDE_MODEL_INCOMPATIBLE = frozenset({"spawn_model_unsupported", "spawn_model_retired"})
 # Receipts are read newest first in batches; this bounds one read, never the walk.
 RECOVERY_LINK_BATCH = 32
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 log = logging.getLogger("chat_streamd_v2.window_schedule")
 
 
@@ -506,8 +506,13 @@ class WindowSchedule:
             raise VerbError("not_found", "receipt not found")
         if stored.get("verb") == FD_OVERRIDE_VERB:
             # Readable by the operator, a nexus and whoever is the bound primary FD now.
-            visible = kind in {"operator", "nexus"} or (kind == "seat" and await self.store.submit(
-                lambda conn: self._bound_primary_fd_tx(conn, msg, actor) is not None))
+            def current_fd(conn: sqlite3.Connection) -> bool:
+                conn.execute("BEGIN")
+                try:
+                    return self._bound_primary_fd_tx(conn, msg, actor) is not None
+                finally:
+                    conn.rollback()
+            visible = kind in {"operator", "nexus"} or (kind == "seat" and await self.store.submit(current_fd))
         else:
             target_id = str(stored.get("target_id") or "")
             target = await self._schedule_target(target_id)
@@ -558,7 +563,7 @@ class WindowSchedule:
             return []
         measured = _decode(receipt.get("measured_state_json"), {})
         if not isinstance(measured, dict) or measured.get("configured_recovery_template_sha256") != (
-                digest or _recovery_template_digest(row)):
+                _recovery_template_digest(row) if digest is None else digest):
             return []
         subset = measured.get("configured_recovery_explicit_spec_ids")
         if (not isinstance(subset, list) or not all(isinstance(s, str) for s in subset)
@@ -642,7 +647,8 @@ class WindowSchedule:
             if (link["request_id"] in seen or str(link.get("retain_until") or "") <= _now()
                     or measured.get("configured_recovery_template_sha256") != digest
                     or not isinstance(recorded, list) or not all(isinstance(s, str) for s in recorded)
-                    or not isinstance(measured.get("prior_template_sha256"), str)):
+                    or not SHA256_RE.match(str(measured.get("prior_template_sha256") or ""))
+                    or not isinstance(measured.get("prior_proof_request_id"), str)):
                 return []
             seen.add(link["request_id"])
             subset = set(recorded) if subset is None else subset & set(recorded)
@@ -1623,7 +1629,11 @@ class WindowSchedule:
 
     @staticmethod
     def _front_desk_owner_current_tx(conn: sqlite3.Connection) -> bool:
-        """An FD-set account fires while an enabled, open, unretired bound primary exists."""
+        """An FD-set account fires while an enabled, open, unretired bound primary exists.
+
+        Policy and principal are read in one transaction.
+        """
+        conn.execute("BEGIN")
         try:
             import store_lifecycle_authority as authority
             front_desk = authority.configured(conn)
@@ -1631,6 +1641,8 @@ class WindowSchedule:
                         and authority.front_desk_principal(conn, front_desk))
         except Exception:
             return False
+        finally:
+            conn.rollback()
 
     async def _account_owner_current(self, schedule):
         owner = _decode(schedule.get("account_owner_json"), {})
@@ -2029,7 +2041,7 @@ class WindowSchedule:
         replay = await self._override_replay(msg, actor)
         if replay is not None:
             return replay
-        forbidden = sorted(FD_OVERRIDE_FORBIDDEN & set(msg))
+        forbidden = sorted(key for key in msg if not str(key).startswith("_") and key not in FD_OVERRIDE_SET_KEYS)
         if forbidden:
             raise VerbError("not_authorized",
                             "an override changes only provider, account and model; refused: " + ",".join(forbidden))

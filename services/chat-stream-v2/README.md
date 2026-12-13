@@ -394,8 +394,9 @@ at either point returns `not_found` and writes nothing.
   `initial_prompt_b64` and keeps `prompt_preview`. Own and alias rules keep the
   full projection. Resume, delete and run on a foreign rule stay `not_found`.
 - `update` on a foreign or alias rule takes only `provider`, `account`, `model`,
-  `reason` (1–500 characters after scrubbing) and the request id; any other key,
-  or a missing reason, is `not_authorized`. It must change the resolved provider
+  `reason` (1–500 characters after scrubbing), `expected_generation` and the
+  transport identity, token and request id; any other key, or a missing reason,
+  is `not_authorized`. It must change the resolved provider
   or the account (`override_no_change`). Admission re-runs on the destination
   with the stored spec ids, resolved model and effort, as a non-seat, so the FD
   need not hold those specs. A new model is accepted only when the destination
@@ -425,7 +426,8 @@ at either point returns `not_found` and writes nothing.
   digest and subset. `_recurring_recovery_subset_tx` follows these links to
   strictly earlier retained receipts, read in batches of 32 with no cap on the
   walk, until it reaches the create or update root. That root is checked
-  privately against the first switch's prior digest, with the usual creator,
+  privately against the first switch's prior digest (every prior digest must be
+  a full SHA-256; none falls back to the current one), with the usual creator,
   generation, target and retention checks. The subset only narrows. A broken,
   expired, missing or non-descending link proves nothing. Pause and no-op
   receipts are never links, and a creator update starts a new chain.
