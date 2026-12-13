@@ -901,6 +901,128 @@
     "not_applicable": null
   },
   {
+    "command": "assistant guidance read",
+    "argv": [
+      "assistant",
+      "guidance",
+      "read",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_guidance",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant guidance review",
+    "argv": [
+      "assistant",
+      "guidance",
+      "review",
+      "fixture",
+      "--status",
+      "reviewed"
+    ],
+    "handler": "agent_orch.cli.assistant_guidance",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro open",
+    "argv": [
+      "assistant",
+      "retro",
+      "open",
+      "--report-message-id",
+      "fixture",
+      "--proposals",
+      "[]"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro show",
+    "argv": [
+      "assistant",
+      "retro",
+      "show",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro decide",
+    "argv": [
+      "assistant",
+      "retro",
+      "decide",
+      "--input-identity",
+      "fixture",
+      "--decisions",
+      "[]"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro revise",
+    "argv": [
+      "assistant",
+      "retro",
+      "revise",
+      "fixture",
+      "1",
+      "--proposal",
+      "{}"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro withdraw",
+    "argv": [
+      "assistant",
+      "retro",
+      "withdraw",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro dispatch",
+    "argv": [
+      "assistant",
+      "retro",
+      "dispatch",
+      "fixture"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
+    "command": "assistant retro settle",
+    "argv": [
+      "assistant",
+      "retro",
+      "settle",
+      "fixture",
+      "1",
+      "--outcome",
+      "done"
+    ],
+    "handler": "agent_orch.cli.assistant_retro",
+    "network_entry": "assistant_once",
+    "not_applicable": null
+  },
+  {
     "command": "account",
     "argv": [
       "account",

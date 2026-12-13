@@ -265,15 +265,15 @@ def test_reviewer_failure_keeps_coverage_pending_and_reissues_the_same_batch(rep
 
 
 def test_missed_critical_case_stays_pending_and_returns_with_original_context(repo, conn):
-    repo.commit({'agents/a.md': '# A\n\n## One\n\nalpha\n'})
-    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nold gate\n'})
-    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nnew gate\n'}, 'Fix gate\n\nOperator instruction 31')
+    repo.commit({'agents/a.md': '## One\n\nalpha\n'})
+    repo.commit({'docs/config/critical.md': '## Gate\n\nold gate\n'})
+    repo.commit({'docs/config/critical.md': '## Gate\n\nnew gate\n'}, 'Fix gate\n\nOperator instruction 31')
     out, packet = packet_of(conn, repo, max_part_bytes=1)
     assert [{c['path'] for c in part} for part in packet['parts']] == [{'agents/a.md'}, {'docs/config/critical.md'}]
     gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
     snap = gc.snapshot(conn)
     assert [g['kind'] for g in snap['gaps']] == ['deferred'] and snap['cursor']['reviewed_sha'] == repo.base
-    repo.commit({'agents/b.md': '# B\n\n## Two\n\nbeta\n'})
+    repo.commit({'agents/b.md': '## Two\n\nbeta\n'})
     nxt = check(conn, repo, max_part_bytes=1)
     carried = gc.load_packet(conn, nxt['batch_id'])
     paths = {c['path']: c for c in cases(carried)}
@@ -357,6 +357,7 @@ def synthetic(path, total=5467, guidance=47, touches=65, npaths=13):
         stream.append(commit(f'c{i}', files, T0 + i * 110))
     subprocess.run(['git', '-C', str(path), 'init', '-q', '-b', 'main'], check=True)
     subprocess.run(['git', '-C', str(path), 'fast-import', '--quiet'], input=''.join(stream).encode(), check=True)
+    run(path, 'reset', '-q', '--hard', 'main')  # a published checkout: nothing in the working tree is unpublished
     return run(path, 'rev-list', '--first-parent', '--max-parents=0', 'main')
 
 
@@ -430,19 +431,19 @@ def test_the_delivery_guard_refuses_a_notice_once_its_batch_is_reviewed_or_super
 
 
 def test_a_case_deferred_twice_still_returns(repo, conn):
-    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nnew gate\n'}, 'gate')
-    repo.commit({'agents/a.md': '# A\n\n## One\n\nalpha\n'})
+    repo.commit({'docs/config/critical.md': '## Gate\n\nnew gate\n'}, 'gate')
+    repo.commit({'agents/a.md': '## One\n\nalpha\n'})
     out, packet = packet_of(conn, repo, max_part_bytes=1)
     parts = [{c['path'] for c in p} for p in packet['parts']]
     gate = parts.index({'docs/config/critical.md'}) + 1
     gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[i for i in (1, 2) if i != gate], now=NOW)
-    repo.commit({'agents/b.md': '# B\n\n## Two\n\nbeta\n'})
+    repo.commit({'agents/b.md': '## Two\n\nbeta\n'})
     nxt = check(conn, repo, max_part_bytes=1)
     second = gc.load_packet(conn, nxt['batch_id'])
     parts = [{c['path'] for c in p} for p in second['parts']]
     gate = parts.index({'docs/config/critical.md'}) + 1
     gc.record_review(conn, nxt['batch_id'], status='reviewed', covered_parts=[i for i in range(1, len(parts) + 1) if i != gate], now=NOW)
-    repo.commit({'agents/c.md': '# C\n\n## Three\n\ngamma\n'})
+    repo.commit({'agents/c.md': '## Three\n\ngamma\n'})
     third = check(conn, repo, max_part_bytes=1)
     got = cases(gc.load_packet(conn, third['batch_id']))
     assert 'docs/config/critical.md' in {c['path'] for c in got}, gc.snapshot(conn)
@@ -451,12 +452,12 @@ def test_a_case_deferred_twice_still_returns(repo, conn):
 
 
 def test_a_carry_that_cannot_find_its_revisions_stays_open_and_is_flagged_never_closed(repo, conn):
-    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nnew gate\n'})
-    repo.commit({'agents/a.md': '# A\n\n## One\n\nalpha\n'})
+    repo.commit({'docs/config/critical.md': '## Gate\n\nnew gate\n'})
+    repo.commit({'agents/a.md': '## One\n\nalpha\n'})
     out, packet = packet_of(conn, repo, max_part_bytes=1)
     gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
     conn.execute("UPDATE v2_guidance_gap SET rev_ids=json_insert(rev_ids,'$[#]','not-a-real-revision') WHERE kind='deferred'")
-    repo.commit({'agents/b.md': '# B\n\n## Two\n\nbeta\n'})
+    repo.commit({'agents/b.md': '## Two\n\nbeta\n'})
     nxt = check(conn, repo, max_part_bytes=1)
     assert nxt['status'] == 'prepared'
     snap = gc.snapshot(conn)
@@ -506,16 +507,68 @@ def test_a_lost_cursor_over_an_empty_window_is_still_recorded_and_the_next_packe
 
 
 def test_open_carry_incomplete_gaps_are_shown_in_every_later_packet_and_pin_the_reviewed_cursor(repo, conn):
-    repo.commit({'docs/config/critical.md': '# C\n\n## Gate\n\nnew gate\n'})
-    repo.commit({'agents/a.md': '# A\n\n## One\n\nalpha\n'})
+    repo.commit({'docs/config/critical.md': '## Gate\n\nnew gate\n'})
+    repo.commit({'agents/a.md': '## One\n\nalpha\n'})
     out, _ = packet_of(conn, repo, max_part_bytes=1)
     gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
     conn.execute("UPDATE v2_guidance_gap SET rev_ids=json_insert(rev_ids,'$[#]','not-a-real-revision') WHERE kind='deferred'")
     for n in range(2):
-        repo.commit({'agents/b.md': f'# B\n\n## Two\n\nbeta{n}\n'})
+        repo.commit({'agents/b.md': f'## Two\n\nbeta{n}\n'})
         nxt = check(conn, repo, max_part_bytes=1)
         packet = gc.load_packet(conn, nxt['batch_id'])
         assert [g['kind'] for g in packet['gaps']] == ['carry_incomplete'] and 'GAP carry_incomplete' in sel.render_commission(packet)
         gc.record_review(conn, nxt['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
         assert gc.snapshot(conn)['cursor']['reviewed_sha'] == repo.base
         assert ('carry_incomplete', 'open') in {(g['kind'], g['state']) for g in gc.snapshot(conn)['gaps']}
+
+
+def long_doc(n, size):
+    return ''.join(f'## Section {i}\n\n' + ('x' * size) + f' {i}\n\n' for i in range(n))
+
+
+def test_an_oversize_path_splits_at_section_boundaries_keeping_every_case_in_order(repo, conn):
+    repo.commit({'agents/long.md': long_doc(6, 4000)})
+    out, packet = packet_of(conn, repo, max_part_bytes=12000)
+    flat = [c['section'] for part in packet['parts'] for c in part]
+    assert flat == [f'Section {i}' for i in range(6)] and len(packet['parts']) > 1
+    assert all(sum(sel.size(c) for c in part) <= 12000 for part in packet['parts'])
+    assert all('oversize_case' not in c['flags'] for c in cases(packet))
+    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=range(1, len(packet['parts']) + 1), now=NOW)
+    assert gc.snapshot(conn)['cursor']['reviewed_sha'] == run(repo.path, 'rev-parse', 'HEAD')
+
+
+def test_a_single_case_over_budget_is_flagged_never_dropped_or_truncated(repo, conn):
+    repo.commit({'agents/long.md': '## Small\n\nshort\n\n## Huge\n\n' + 'y' * 30000 + '\n\n## Tail\n\nshort\n'})
+    _, packet = packet_of(conn, repo, max_part_bytes=12000)
+    by = {c['section']: c for c in cases(packet)}
+    assert list(by) == ['Small', 'Huge', 'Tail'] and 'oversize_case' in by['Huge']['flags']
+    assert by['Huge']['after'].count('y') == 30000 and 'oversize_case' not in by['Small']['flags']
+    assert [[c['section'] for c in p] for p in packet['parts']] == [['Small'], ['Huge'], ['Tail']]
+
+
+def test_the_cursor_drains_the_full_synthetic_sample_in_three_reads_with_nothing_skipped_or_repeated(tmp_path):
+    path = tmp_path / 'synthetic'
+    path.mkdir()
+    base = synthetic(path)
+    head = run(path, 'rev-parse', 'main')
+    cfg = sel.Config(repo=str(path), initial_from=base, max_commits=2000)
+    db = sqlite3.connect(tmp_path / 'drain.db', isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute(OUTBOUND_NOTICE_DDL)
+    gc.initialize(db)
+    reads, seen, last = [], [], base
+    for n in range(3):
+        out = gc.run_check(db, NOW + n, 'on', cfg=cfg, desk=DESK)
+        assert out['status'] == 'prepared'
+        reads.append(sel.commit_count(cfg.repo, last, out['read_sha']))
+        last = out['read_sha']
+        packet = gc.load_packet(db, out['batch_id'])
+        seen += [r['rev_id'] for part in packet['parts'] for c in part for r in c['revisions']]
+        gc.record_review(db, out['batch_id'], status='reviewed', covered_parts=range(1, len(packet['parts']) + 1), now=NOW + n)
+    assert reads == [2000, 2000, 1467] and last == head
+    assert gc.run_check(db, NOW + 9, 'on', cfg=cfg, desk=DESK)['status'] == 'advanced'
+    snap = gc.snapshot(db)
+    assert snap['cursor']['read_sha'] == head == snap['cursor']['reviewed_sha'] and snap['gaps'] == []
+    assert [b['state'] for b in snap['batches']] == ['reviewed'] * 3
+    whole = {r['rev_id'] for c in sel.select(cfg, base, head)[0] for r in c['revisions']}
+    assert len(seen) == len(set(seen)) and set(seen) == whole

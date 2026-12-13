@@ -301,23 +301,39 @@ def size(case):
 
 
 def split_parts(cases, budget):
-    """Pack cases into parts at natural topic boundaries (scope bucket, then path); never inside a path."""
+    """Pack cases into parts at natural topic boundaries: scope bucket, then path, then section.
+
+    A path that fits stays whole. One that does not splits between its cases (sections), in order,
+    never inside a case. A single case still over budget stays whole in a part of its own and is
+    flagged oversize_case, never dropped or truncated."""
     groups = {}
     for case in cases:
+        if size(case) > budget and 'oversize_case' not in case['flags']:
+            case['flags'] = sorted([*case['flags'], 'oversize_case'])
         groups.setdefault((bucket(case['path']), case['path']), []).append(case)
     parts, cur, used = [], [], 0
-    last_bucket = None
-    for (b, _), items in sorted(groups.items()):
+    for _, items in sorted(groups.items()):
         weight = sum(size(c) for c in items)
-        if cur and used + weight > budget:
+        if weight <= budget:
+            if cur and used + weight > budget:
+                parts.append(cur)
+                cur, used = [], 0
+            cur.extend(items)
+            used += weight
+            continue
+        if cur:
             parts.append(cur)
             cur, used = [], 0
-        cur.extend(items)
-        used += weight
-        last_bucket = b
+        for case in items:
+            w = size(case)
+            if cur and used + w > budget:
+                parts.append(cur)
+                cur, used = [], 0
+            cur.append(case)
+            used += w
     if cur:
         parts.append(cur)
-    return parts or []
+    return parts
 
 
 def canonical(value):

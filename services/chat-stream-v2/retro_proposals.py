@@ -35,7 +35,7 @@ DDL = (
  digest TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(proposal_id, version))''',
     '''CREATE TABLE IF NOT EXISTS v2_retro_decision (
  decision_id INTEGER PRIMARY KEY AUTOINCREMENT, proposal_id TEXT NOT NULL, version INTEGER NOT NULL,
- verb TEXT NOT NULL, source_message_id TEXT NOT NULL, created_at TEXT NOT NULL,
+ verb TEXT NOT NULL, source_message_id TEXT NOT NULL, created_at TEXT NOT NULL, input_at TEXT NOT NULL DEFAULT '',
  UNIQUE(proposal_id, version, verb, source_message_id))''',
     '''CREATE TABLE IF NOT EXISTS v2_retro_dispatch (
  proposal_id TEXT NOT NULL, version INTEGER NOT NULL, state TEXT NOT NULL, ref TEXT,
@@ -90,6 +90,15 @@ def txn(conn):
         conn.rollback()
         raise
     conn.commit()
+
+
+def moment(value):
+    """An ISO instant as a datetime, or None when it cannot be read exactly."""
+    try:
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
 
 
 def message_key(value):
@@ -182,7 +191,7 @@ def route_reply(conn, stream, input_identity):
     if report is None:
         return {'status': 'unrelated'}
     return {'status': 'withdrawn' if report['state'] == 'withdrawn' else 'bound', 'report_id': report['report_id'],
-            'ordinal': report['ordinal'], 'source_message_id': input_identity, 'body': route['body']}
+            'ordinal': report['ordinal'], 'source_message_id': input_identity, 'input_at': route['created_at'], 'body': route['body']}
 
 
 def note_message(conn, report_id, message_id, ordinal, now):
@@ -212,22 +221,39 @@ def decide(conn, *, stream, input_identity, decisions, now):
     if not decisions:
         return {'status': 'clarify', 'report_id': report_id, 'results': []}
     results = []
+    at = moment(bound['input_at'])
     with txn(conn):
         for d in decisions:
             ordinal = d.get('ordinal', bound['ordinal']) if isinstance(d, dict) else None
             version, verb = (d.get('version'), d.get('verb')) if isinstance(d, dict) else (None, None)
             row = proposal(conn, report_id, ordinal) if isinstance(ordinal, int) else None
-            if row is None or not isinstance(version, int) or verb not in VERBS:
+            if row is None or not isinstance(version, int) or verb not in VERBS or at is None:
                 results.append({'ordinal': ordinal, 'result': 'clarify'})
-            elif row['state'] == 'withdrawn':
+                continue
+            bound_before = one(conn, 'SELECT version,verb FROM v2_retro_decision WHERE proposal_id=? AND source_message_id=?',
+                               (row['proposal_id'], input_identity))
+            if bound_before:
+                # Each operator input binds once; a replay reports what it recorded and changes nothing.
+                results.append({'ordinal': ordinal, 'result': STATE_OF[bound_before['verb']], 'version': bound_before['version'],
+                                'replayed': True, 'state': row['state']})
+                continue
+            latest = one(conn, 'SELECT input_at FROM v2_retro_decision WHERE proposal_id=? ORDER BY input_at DESC, decision_id DESC LIMIT 1',
+                         (row['proposal_id'],))
+            shown = one(conn, 'SELECT created_at FROM v2_retro_version WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
+            if row['state'] == 'withdrawn':
                 results.append({'ordinal': ordinal, 'result': 'withdrawn'})
             elif version != row['current_version']:
                 results.append({'ordinal': ordinal, 'result': 'stale_version', 'current_version': row['current_version']})
+            elif shown is None or (moment(shown['created_at']) or at) > at:
+                # A reply can never authorize a version created after it was sent.
+                results.append({'ordinal': ordinal, 'result': 'version_after_input', 'version': version})
+            elif latest and (moment(latest['input_at']) or at) >= at:
+                results.append({'ordinal': ordinal, 'result': 'out_of_order'})
             elif one(conn, "SELECT 1 AS x FROM v2_retro_dispatch WHERE proposal_id=? AND version=? AND state!='not_sent'", (row['proposal_id'], version)):
                 results.append({'ordinal': ordinal, 'result': 'already_dispatched'})
             else:
-                conn.execute('INSERT OR IGNORE INTO v2_retro_decision(proposal_id,version,verb,source_message_id,created_at) VALUES(?,?,?,?,?)',
-                             (row['proposal_id'], version, verb, input_identity, stamp(now)))
+                conn.execute('INSERT INTO v2_retro_decision(proposal_id,version,verb,source_message_id,created_at,input_at) VALUES(?,?,?,?,?,?)',
+                             (row['proposal_id'], version, verb, input_identity, stamp(now), bound['input_at']))
                 conn.execute('UPDATE v2_retro_proposal SET state=? WHERE proposal_id=?', (STATE_OF[verb], row['proposal_id']))
                 results.append({'ordinal': ordinal, 'result': STATE_OF[verb], 'version': version})
     ok = [r for r in results if r['result'] in STATE_OF.values()]
@@ -259,15 +285,10 @@ def withdraw(conn, report_id, now, ordinal=None):
             conn.execute("UPDATE v2_retro_report SET state='withdrawn',withdrawn_at=? WHERE report_id=?", (stamp(now), report_id))
 
 
-def dispatch_approved(conn, report_id, dispatcher, now):
-    """Hand each explicitly approved current version to its owner path exactly once.
-
-    The claim commits before the callback, so a crash in between leaves a claim
-    that a rerun reports as uncertain instead of sending twice; settle() resolves it. It commits
-    its own claims, so it refuses to run inside a caller's transaction."""
+def claims(conn, report_id, now, out):
+    """Claim each explicitly approved current version, committing every claim; yields its version record."""
     if conn.in_transaction:
         raise ValueError('retro_dispatch_in_transaction')
-    out = {'dispatched': [], 'uncertain': [], 'skipped': []}
     for row in many(conn, "SELECT p.*, r.state AS report_state FROM v2_retro_proposal p JOIN v2_retro_report r USING(report_id) "
                           "WHERE p.report_id=? ORDER BY p.ordinal", (report_id,)):
         if row['state'] != 'approved' or row['report_state'] != 'open':
@@ -285,9 +306,29 @@ def dispatch_approved(conn, report_id, dispatcher, now):
                      "ON CONFLICT(proposal_id,version) DO UPDATE SET state='claimed',claimed_at=excluded.claimed_at,settled_at=NULL",
                      (row['proposal_id'], version, stamp(now)))
         conn.commit()
-        ref = dispatcher(dict(version_of(conn, row['proposal_id'], version), report_id=report_id, ordinal=row['ordinal']))
-        settle(conn, row['proposal_id'], version, 'done', ref, now)
-        out['dispatched'].append({'ordinal': row['ordinal'], 'version': version})
+        yield dict(version_of(conn, row['proposal_id'], version), report_id=report_id, ordinal=row['ordinal'])
+
+
+def claim_approved(conn, report_id, now):
+    """Claim every approved current version for a caller that performs the work itself.
+
+    The caller then settles each claim: done once it was handed on, not_sent if it was not."""
+    out = {'claimed': [], 'uncertain': [], 'skipped': []}
+    out['claimed'] = list(claims(conn, report_id, now, out))
+    return out
+
+
+def dispatch_approved(conn, report_id, dispatcher, now):
+    """Hand each explicitly approved current version to its owner path exactly once.
+
+    The claim commits before the callback, so a crash in between leaves a claim that a rerun
+    reports as uncertain instead of sending twice; settle() resolves it. It commits its own
+    claims, so it refuses to run inside a caller's transaction."""
+    out = {'dispatched': [], 'uncertain': [], 'skipped': []}
+    for record in claims(conn, report_id, now, out):
+        ref = dispatcher(record)
+        settle(conn, record['proposal_id'], record['version'], 'done', ref, now)
+        out['dispatched'].append({'ordinal': record['ordinal'], 'version': record['version']})
     return out
 
 

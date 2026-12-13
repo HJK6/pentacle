@@ -28,8 +28,10 @@ one case. Missing context is flagged on the case rather than filled in:
 `operator_source_missing`, `section_ambiguous` (no heading to anchor a rule),
 `file_added`, `file_deleted`, `blob_too_large`, `not_text`, `blob_missing`.
 
-A packet is canonical JSON split into parts at natural boundaries (scope, then
-path; never inside a path). `render_commission(packet, part)` builds the
+A packet is canonical JSON split into parts at natural boundaries: scope, then path, then
+section. A path that fits a part stays whole; one that does not splits between its cases in order. A
+single case still over `max_part_bytes` stays whole in a part of its own and is flagged
+`oversize_case`; nothing is dropped or truncated. `render_commission(packet, part)` builds the
 reviewer brief from the stored packet alone, so the desk needs neither the
 repository nor the notice text. The notice carries the batch id, part count and
 an optional packet file path (`packet_dir`), never the packet text.
@@ -68,7 +70,8 @@ Rules the tests pin:
   `max_commits`) is informational, is never carried, and clears when a check reads to the head.
 - No desk binding holds the whole check (`held_no_desk`) without moving a cursor.
 
-`max_commits` bounds one read (oldest first, contiguous). The 47/65/13 baseline
+`max_commits` bounds one read (oldest first, contiguous); the synthetic 5,467-commit sample drains in
+three reads (2,000, 2,000, 1,467) with every part reviewed and `reviewed_sha` at the head. The 47/65/13 baseline
 is reproduced by a synthetic 5,467-commit history in the test suite and, when
 `GUIDANCE_LIVE_RANGE=<repo>:<from>..<to>` is set, on a pinned live range.
 
@@ -88,11 +91,16 @@ each with the observed problem, the exact change, benefit, downside and test.
   `{ordinal, version, verb}` items where verb is `approve`, `reject` or `discuss`. The desk supplies
   them from the operator's words; the daemon never infers assent. It binds through `route_reply`
   itself, so a desk dispatch, a non-operator or unknown input, another conversation, or a reply to
-  something else records nothing. A missing ordinal, version or verb is
+  something else records nothing. Each operator input binds once per proposal: a replay returns what
+  was recorded and changes nothing, an input older than the proposal's latest applied decision is
+  `out_of_order`, and a version created after the input was sent is `version_after_input`, so an old
+  approval can neither overwrite a later rejection nor authorize a revision it never saw. A missing ordinal, version or verb is
   `clarify`; a version other than the current one is `stale_version`.
 - `revise` creates version N+1 and returns the proposal to `pending`, voiding
   any earlier approval. `withdraw` stops undispatched work for a proposal or
   the report; work already dispatched is not recalled.
+- `claim_approved` (the desk verb) claims each approved current version and returns it; the desk
+  does the work and `settle`s it. `dispatch_approved` does the same with a callback.
 - `dispatch_approved` hands each approved current version to a callback once.
   The claim commits before the callback; after a crash the claim shows as
   `uncertain` until `settle` marks it `done` or `not_sent`.
@@ -109,6 +117,29 @@ each with the observed problem, the exact change, benefit, downside and test.
 Every writer runs in `txn()`: it owns a transaction when the connection has none, or joins the
 caller's as a savepoint and leaves the commit to the caller. `dispatch_approved` commits its claim
 before the callback, so it refuses to run inside a caller's transaction.
+
+## Desk verbs
+
+`retro_guidance_rpc.py` serves nine daemon verbs with matching `agent-orch assistant` commands, under
+the authorization `assistant.owed` uses (the current desk binding or an authenticated operator;
+reads also admit the ready advisor binding):
+
+| Verb | Command | Does |
+| --- | --- | --- |
+| `assistant.guidance.read` | `guidance read BATCH [--part N] [--packet]` | The commission brief (and packet) from the stored batch |
+| `assistant.guidance.review` | `guidance review BATCH --status reviewed\|failed [--covered-parts 1,2]` | `record_review` |
+| `assistant.retro.open` | `retro open --report-message-id ID --proposals JSON` | `open_report` |
+| `assistant.retro.show` | `retro show REPORT` | `snapshot` |
+| `assistant.retro.decide` | `retro decide --input-identity ID --decisions JSON` | `decide` |
+| `assistant.retro.revise` | `retro revise REPORT ORDINAL --proposal JSON` | `revise` |
+| `assistant.retro.withdraw` | `retro withdraw REPORT [--ordinal N]` | `withdraw` |
+| `assistant.retro.dispatch` | `retro dispatch REPORT` | `claim_approved` |
+| `assistant.retro.settle` | `retro settle PROPOSAL VERSION --outcome done\|not_sent` | `settle` |
+
+A real operator reply to a proactive retro report is admitted by
+`AssistantComposite._explicit_reply_target` only when its `reply_to_message_id` is a recorded retro
+report (or discussion message) of that composite stream; any other reply to a publication with no
+source route still raises `assistant_explicit_reply_unresolved`.
 
 ## Delivery
 

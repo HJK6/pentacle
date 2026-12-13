@@ -2030,6 +2030,66 @@ def assistant_owed(args):
     return _assistant_call(args,payload)
 
 
+def _json_flag(args, name, kind):
+    """A JSON object or list given inline or as a file; None when absent, ValueError when malformed."""
+    raw = getattr(args, name, None)
+    path = getattr(args, name + "_file", None)
+    if raw is None and path is None:
+        return None
+    try:
+        value = json.loads(raw if raw is not None else Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"--{name.replace('_', '-')} must be valid JSON ({exc})") from exc
+    if not isinstance(value, kind):
+        raise ValueError(f"--{name.replace('_', '-')} must be a JSON {'list' if kind is list else 'object'}")
+    return value
+
+
+def assistant_guidance(args):
+    payload = {"type": "assistant.guidance." + args.guidance_action}
+    if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
+    payload["batch_id"] = args.batch_id
+    if args.guidance_action == "read":
+        if args.part is not None: payload["part"] = args.part
+        if args.packet: payload["packet"] = True
+    else:
+        payload["status"] = args.status
+        if args.covered_parts is not None:
+            try:
+                payload["covered_parts"] = [int(x) for x in args.covered_parts.split(",") if x.strip()]
+            except ValueError:
+                print("agent-orch assistant guidance review: --covered-parts must be comma-separated integers", file=sys.stderr)
+                return 2
+        for key in ("cost", "findings", "context_gaps"):
+            if getattr(args, key) is not None: payload[key] = getattr(args, key)
+    return _assistant_call(args, payload)
+
+
+def assistant_retro(args):
+    action = args.retro_action
+    payload = {"type": "assistant.retro." + action}
+    if args.composite_stream_id: payload["composite_stream_id"] = args.composite_stream_id
+    try:
+        if action == "open":
+            payload["report_message_id"] = args.report_message_id
+            payload["proposals"] = _json_flag(args, "proposals", list) or []
+        elif action == "decide":
+            payload["input_identity"] = args.input_identity
+            payload["decisions"] = _json_flag(args, "decisions", list) or []
+        elif action == "revise":
+            payload.update(report_id=args.report_id, ordinal=args.ordinal)
+            payload["proposal"] = _json_flag(args, "proposal", dict) or {}
+    except ValueError as exc:
+        print(f"agent-orch assistant retro {action}: {exc}", file=sys.stderr)
+        return 2
+    if action in {"show", "withdraw", "dispatch"}: payload["report_id"] = args.report_id
+    if action == "withdraw" and args.ordinal is not None: payload["ordinal"] = args.ordinal
+    if action == "settle":
+        payload.update(proposal_id=args.proposal_id, version=args.version, outcome=args.outcome)
+        if args.ref is not None: payload["ref"] = args.ref
+    return _assistant_call(args, payload)
+
+
 def assistant_operation(args: argparse.Namespace) -> int:
     try:
         payload_value = json.loads(args.payload)
@@ -6491,6 +6551,41 @@ def build_parser() -> argparse.ArgumentParser:
             source.add_argument("--source"); source.add_argument("--done", action="store_true")
         if action == "owner": p.add_argument("--owner", required=True)
         if action == "list": p.add_argument("--revision", type=int); p.add_argument("--json", action="store_true")
+    guidance_parser = assistant_sub.add_parser("guidance", help="read guidance review batches and record their review")
+    guidance_sub = guidance_parser.add_subparsers(dest="guidance_action", required=True)
+    for action in ("read", "review"):
+        p = guidance_sub.add_parser(action)
+        p.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+        p.add_argument("--timeout", type=float, default=30)
+        p.set_defaults(func=assistant_guidance)
+        p.add_argument("batch_id")
+        if action == "read":
+            p.add_argument("--part", type=int, help="One part of the batch; default is every part")
+            p.add_argument("--packet", action="store_true", help="Also return the stored packet")
+        else:
+            p.add_argument("--status", choices=("reviewed", "failed"), required=True)
+            p.add_argument("--covered-parts", help="Comma-separated part numbers the reviewer covered")
+            p.add_argument("--cost", type=int); p.add_argument("--findings", type=int); p.add_argument("--context-gaps", type=int)
+    retro_parser = assistant_sub.add_parser("retro", help="record and decide retro proposals")
+    retro_sub = retro_parser.add_subparsers(dest="retro_action", required=True)
+    for action in ("open", "show", "decide", "revise", "withdraw", "dispatch", "settle"):
+        p = retro_sub.add_parser(action)
+        p.add_argument("--composite-stream-id", help="Defaults to the primary assistant")
+        p.add_argument("--timeout", type=float, default=30)
+        p.set_defaults(func=assistant_retro)
+        if action in {"show", "revise", "withdraw", "dispatch"}: p.add_argument("report_id")
+        if action == "revise": p.add_argument("ordinal", type=int)
+        if action == "withdraw": p.add_argument("--ordinal", type=int)
+        if action == "settle":
+            p.add_argument("proposal_id"); p.add_argument("version", type=int)
+            p.add_argument("--outcome", choices=("done", "not_sent"), required=True); p.add_argument("--ref")
+        for flag, needed, what in (("proposals", action == "open", "open"), ("decisions", action == "decide", "decide"), ("proposal", action == "revise", "revise")):
+            if action == what:
+                group = p.add_mutually_exclusive_group()
+                group.add_argument("--" + flag, help="JSON, inline")
+                group.add_argument("--" + flag + "-file", help="JSON file")
+        if action == "open": p.add_argument("--report-message-id", required=True)
+        if action == "decide": p.add_argument("--input-identity", required=True)
     owed_parser = assistant_sub.add_parser("owed", help="read and manage follow-up items")
     owed_sub = owed_parser.add_subparsers(dest="owed_action", required=True)
     for action in ("open", "close", "list", "show"):

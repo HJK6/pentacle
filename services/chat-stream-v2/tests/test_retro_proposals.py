@@ -53,19 +53,24 @@ def four(db):
 
 
 INPUTS = itertools.count(1)
+TICKS = itertools.count(NOW + 100)
 
 
-def route(db, input_id, reply_to, conv=CONV, actor='operator:fixture', desk=False):
+def route(db, input_id, reply_to, conv=CONV, actor='operator:fixture', desk=False, at=None):
     """A composite input row as admission records it."""
     db.execute('INSERT OR IGNORE INTO v2_assistant_composite_routes(route_id,stream_id,input_identity,payload_digest,input_request_id,body,'
                'reply_to_message_id,actor_stream_id,routing_state,route_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                ('route-' + input_id, conv, input_id, 'd', 'r-' + input_id, 'approve 1', reply_to, actor, 'resolved',
-                json.dumps({'desk_dispatch': True} if desk else {}), 'now', 'now'))
+                json.dumps({'desk_dispatch': True} if desk else {}), rp.stamp(at or next(TICKS)), 'now'))
 
 
 def decide(db, decisions, source=None, reply_to=REPORT, conv=CONV, **kw):
     source = source or f'in-{next(INPUTS)}'
     route(db, source, reply_to, conv, **kw)
+    return replay(db, decisions, source, conv)
+
+
+def replay(db, decisions, source, conv=CONV):
     return rp.decide(db, stream=conv, input_identity=source, decisions=decisions, now=NOW + 1)
 
 
@@ -377,3 +382,84 @@ def test_dispatch_refuses_a_callers_open_transaction_because_its_claim_must_comm
     with pytest.raises(ValueError, match='retro_dispatch_in_transaction'):
         rp.dispatch_approved(db, report_id, Owner(), NOW)
     db.execute('ROLLBACK')
+
+
+def test_a_replayed_old_approval_cannot_overwrite_a_later_rejection(db):
+    report_id = four(db)['report_id']
+    assert decide(db, [v(1, 'approve')], source='in-approve')['results'][0]['result'] == 'approved'
+    assert decide(db, [v(1, 'reject')], source='in-reject')['results'][0]['result'] == 'rejected'
+    again = replay(db, [v(1, 'approve')], 'in-approve')
+    assert again['results'] == [{'ordinal': 1, 'result': 'approved', 'version': 1, 'replayed': True, 'state': 'rejected'}]
+    assert [p['ordinal'] for p in rp.snapshot(db, report_id)['rejected']] == [1]
+    owner = Owner()
+    assert rp.dispatch_approved(db, report_id, owner, NOW + 5)['dispatched'] == [] and owner.calls == []
+    assert db.execute('SELECT count(*) FROM v2_retro_decision').fetchone()[0] == 2
+
+
+def test_an_input_is_bound_once_and_a_replay_with_a_different_verb_changes_nothing(db):
+    report_id = four(db)['report_id']
+    decide(db, [v(2, 'discuss')], source='in-one')
+    out = replay(db, [v(2, 'approve')], 'in-one')
+    assert out['results'][0]['replayed'] is True and out['results'][0]['result'] == 'discussing'
+    assert [p['ordinal'] for p in rp.snapshot(db, report_id)['discussing']] == [2]
+
+
+def test_an_older_input_arriving_late_is_refused(db):
+    report_id = four(db)['report_id']
+    route(db, 'in-late', REPORT, at=NOW + 50)
+    decide(db, [v(1, 'reject')], source='in-new', at=NOW + 60)
+    out = replay(db, [v(1, 'approve')], 'in-late')
+    assert out['status'] == 'rejected' and out['results'] == [{'ordinal': 1, 'result': 'out_of_order'}]
+    assert [p['ordinal'] for p in rp.snapshot(db, report_id)['rejected']] == [1]
+
+
+def test_an_early_reply_naming_a_later_version_cannot_authorize_a_revision_it_never_saw(db):
+    report_id = four(db)['report_id']
+    rp.revise(db, report_id, 4, dict(item(4), change='second try'), NOW + 70)
+    out = decide(db, [v(4, 'approve', version=2)], source='in-early', at=NOW + 40)
+    assert out['results'] == [{'ordinal': 4, 'result': 'version_after_input', 'version': 2}]
+    assert [p['ordinal'] for p in rp.snapshot(db, report_id)['approved']] == []
+    assert decide(db, [v(4, 'approve', version=2)], source='in-after', at=NOW + 80)['results'][0]['result'] == 'approved'
+    owner = Owner()
+    assert rp.dispatch_approved(db, report_id, owner, NOW + 90)['dispatched'] == [{'ordinal': 4, 'version': 2}]
+
+
+def test_a_real_operator_reply_to_a_proactive_retro_report_is_admitted_only_for_recorded_reports(tmp_path):
+    from test_assistant_owed import note
+
+    async def body(store, generation, make):
+        h = await make(generation)
+        await h.route('request-a')
+        await h.composite.publish(note(h, 'retro-report-1', ref='message:request-a'), actor_stream_id=ROOT)
+        await h.composite.publish(note(h, 'plain-note-1', ref='message:request-a'), actor_stream_id=ROOT)
+        report_message = 'publication:retro-report-1'
+        opened = await store.submit(lambda c: rp.open_report(c, conversation_id=ASSISTANT, report_message_id=report_message,
+                                                             proposals=[item(i) for i in range(1, 5)], now=NOW))
+        await store.submit(lambda c: rp.note_message(c, opened['report_id'], 'publication:retro-discuss-4', 4, NOW))
+
+        async def reply(identity, reply_to):
+            return await h.composite.accept_input({'message': 'approve', 'msg_id': identity, 'request_id': identity,
+                                                   'reply_to_message_id': reply_to}, operator_principal='operator:fixture')
+        # The proactive publication has no source route, so only a recorded report may be replied to.
+        with pytest.raises(ValueError, match='assistant_explicit_reply_unresolved'):
+            await reply('reply-plain', 'publication:plain-note-1')
+        with pytest.raises(ValueError, match='assistant_explicit_reply_unresolved'):
+            await reply('reply-unknown', 'publication:never-published')
+        await reply('reply-report', report_message)
+        bound = await store.submit(lambda c: rp.route_reply(c, ASSISTANT, 'reply-report'))
+        assert bound['status'] == 'bound' and bound['report_id'] == opened['report_id']
+        out = await store.submit(lambda c: rp.decide(c, stream=ASSISTANT, input_identity='reply-report',
+                                                     decisions=[v(1, 'approve')], now=rp_now()))
+        assert out['results'][0]['result'] == 'approved'
+        await reply('reply-discuss', 'publication:retro-discuss-4')
+        resumed = await store.submit(lambda c: rp.route_reply(c, ASSISTANT, 'reply-discuss'))
+        assert resumed['status'] == 'bound' and resumed['ordinal'] == 4
+        later = await store.submit(lambda c: rp.decide(c, stream=ASSISTANT, input_identity='reply-discuss',
+                                                       decisions=[{'version': 1, 'verb': 'discuss'}], now=rp_now()))
+        assert later['results'][0]['result'] == 'discussing'
+    run_composite(tmp_path, body)
+
+
+def rp_now():
+    import time
+    return time.time()
