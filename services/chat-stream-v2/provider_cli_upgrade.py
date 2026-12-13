@@ -235,6 +235,17 @@ def outstanding(cell):
                 or cell.get("services_down"))
 
 
+def committed_off_active(accounts, value):
+    """Cells whose live binding is one of this operation's candidate generations, whatever their state."""
+    out = []
+    for key, cell in value["cells"].items():
+        if cell.get("candidate_generations"):
+            binding = accounts._available(accounts._cell(cell["host"], value["provider"], cell["account"]))
+            if binding.generation in cell["candidate_generations"]:
+                out.append(key)
+    return out
+
+
 def unresolved_step(found):
     key, attempt, status = found[0]
     return Step(CONFLICT if status == "conflict" else UNRESOLVED, cell=key, attempt=attempt)
@@ -663,7 +674,7 @@ class Upgrades:
             unresolved = await self.runtime.run(lambda a: owned_open(a, value))
             if unresolved:
                 raise unresolved_step(unresolved)
-            off = [k for k, c in value["cells"].items() if c.get("candidate_generations") and c["state"] == "rolled"]
+            off = await self.runtime.run(lambda a: committed_off_active(a, value))
             return await self.transition(value, "abandoned", reason=ack.strip()[:200], left_off_active_pin=off,
                                          next_action="run provider upgrade with the active version to catch up" if off else None)
 
@@ -1304,6 +1315,18 @@ class Upgrades:
             raise Step("release_restore_unproven", cell=key)
         await self.set_cell(await self.load(value["provider"]), key, release_select=None)
 
+    async def select_active(self, value, key):
+        """Leave the cell's host config on the candidate release the active entry now names. A select never
+        confirmed is dispatched again under its own id, so the config is proven rather than assumed."""
+        cell = value["cells"][key]
+        record = cell.get("release_select")
+        if not (record and record.get("confirmed")):
+            op = (record or {}).get("op") or self.select_id(value, key)
+            value = await self.set_cell(value, key, release_select={"op": op, "confirmed": False})
+            await self.effects.select(cell["host"], value["provider"], cell["account"], op,
+                                      release=self.release_for(value, cell["host"]))
+        await self.set_cell(await self.load(value["provider"]), key, release_select=None)
+
     async def revert_or_defer(self, provider, key, hold):
         """Revert now under this roll's own hold, or leave the cell `rolling` with its journal for
         recovery to settle once it owns a hold again."""
@@ -1467,11 +1490,17 @@ class Upgrades:
             await self.ready_to_mutate(host, value["provider"], cell["account"], hold)
             await self.settle_cell(value["provider"], key)
             await self.ready_to_mutate(host, value["provider"], cell["account"], hold)
-            await self.restore_select(await self.load(value["provider"]), key)
+            # An active entry that moved to this candidate keeps the candidate config: the preimage would be wrong.
+            keep = target is not None and target["providers"][value["provider"]] == value.get("candidate")
+            if keep:
+                await self.select_active(await self.load(value["provider"]), key)
+            else:
+                await self.restore_select(await self.load(value["provider"]), key)
             await self.ready_to_mutate(host, value["provider"], cell["account"], hold)
             value = await self.load(value["provider"])
             binding = await self.runtime.run(lambda a: a._available(a._cell(host, value["provider"], cell["account"])))
-            if target is not None or binding.generation in (value["cells"][key].get("candidate_generations") or []):
+            on_candidate = binding.generation in (value["cells"][key].get("candidate_generations") or [])
+            if (target is not None and not (keep and on_candidate)) or (target is None and on_candidate):
                 pin = target or await self.runtime.run(current)
                 await self.repin_to(value, key, pin, "provider upgrade rollback " + value["operation_id"])
             value = await self.load(value["provider"])

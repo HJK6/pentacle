@@ -9,6 +9,7 @@ import asyncio
 
 import pytest
 
+import provider_cli_upgrade as p
 from provider_accounts import AccountError
 from test_account_runtime import AUTH
 from test_provider_cli_upgrade_interruption import evidence, g1_oracle, inconclusive, observe
@@ -386,6 +387,85 @@ def test_f_persistent_launch_contention_during_rollback_parks_with_its_reason(tm
             assert "Crash" not in d["driver_end"], ("rollback retried without bound", d["driver_end"])
             assert final["state"] == "parked" and final["park_reason"] == "upgrade_launch_in_flight" and final["next_action"], (
                 final["state"], final["park_reason"])
+        finally:
+            j.close()
+    run(go())
+
+
+def test_g_a_manual_pin_already_on_the_candidate_keeps_its_config_and_binding(tmp_path, monkeypatch, request):
+    """Audit item 7 (r16 branch 1404): an operator pin moves the active entry to the rolled candidate while
+    promotion waits; a cancel then queued behind the lock must keep the matching config and binding."""
+    from test_account_repin_state_machine import move_pin
+    from test_provider_cli_upgrade_settlement import active_pin
+
+    async def go():
+        j = await open_j(tmp_path, monkeypatch)
+        u = j.upgrades
+        d = {}
+        command = None
+        try:
+            promote = u.promote
+
+            async def manual(v):
+                if "moved" not in d:
+                    pin = await active_pin(j)
+                    pin["providers"][j.provider] = j.entry
+                    await move_pin(j.runtime, pin, 4)
+                    d["moved"] = True
+                return await promote(v)
+            u.promote = manual
+            notify = j.effects.notify
+
+            async def during(*a, **kw):
+                nonlocal command
+                if "moved" in d and "fired" not in d:
+                    d["fired"] = u.locks[j.provider].locked()
+                    command = asyncio.create_task(operator_cancel(j, d))
+                    for _ in range(5):
+                        await asyncio.sleep(0)
+                return await notify(*a, **kw)
+            j.effects.notify = during
+            await begin(j, "normal")
+            await settle_driver(j, d)
+            if command is None:
+                inconclusive(d, request, "the promotion park notice never ran")
+            await command
+            await settle_driver(j, d)
+            final = await finish(j, d, request)
+            assert d["fired"] and d["ack"]["state"] == "rolling_back", d
+            assert final["state"] == "rolled_back" and final["active_pin_revision"] == 4 and not final["pin_receipts"]
+            assert final["cells"]["repin"]["config_version"] == j.entry["version"], final
+            assert not {"restore", "repin"} & set(d["calls_after_ack"]), d["calls_after_ack"]
+        finally:
+            j.close()
+    run(go())
+
+
+def test_h_abandon_lists_an_interrupted_cell_whose_candidate_binding_committed(tmp_path, monkeypatch, request):
+    """Audit item 7 (r16 policy abandon-committed): a failed restore leaves the candidate binding on a cell
+    that never reached `rolled`; abandonment must still report it off the active pin."""
+    async def go():
+        j = await open_j(tmp_path, monkeypatch)
+        u = j.upgrades
+        d = {}
+        try:
+            async def fault(name, info):
+                if name == "canary":
+                    raise p.Step("upgrade_canary_failed")
+                if name == "restore":
+                    raise AccountError("release_restore_unproven")
+            j.effects.hook = fault
+            await begin(j, "normal")
+            await settle_driver(j, d)
+            parked = await j.record()
+            assert parked["state"] == "parked", parked["state"]
+            d["abandon"] = (await u.abandon(j.provider, "fixture", AUTH))["state"]
+            value = await j.record()
+            final = await finish(j, d, request)
+            d["left_off_active_pin"] = value.get("left_off_active_pin")
+            assert d["abandon"] == "abandoned"
+            assert final["cells"]["repin"]["central"] in final["cells"]["repin"]["candidate_generations"], final
+            assert "host-a:repin" in value["left_off_active_pin"], value.get("left_off_active_pin")
         finally:
             j.close()
     run(go())
