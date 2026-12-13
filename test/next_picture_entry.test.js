@@ -61,7 +61,7 @@ function start({ decode = async () => {} } = {}) {
     '../sidebar_filter': { filterSidebarSessions: rows => rows },
     '../workspace_layout': { uniqueAssistantComposite: rows => rows[0] },
     './lane_reads': { createLaneReads: () => ({ subscribe: noop }) },
-    './questions': { createQuestions: () => ({ subscribe: noop, update: noop }) },
+    './questions': { createQuestions: () => ({ subscribe: noop, update: noop, mountCard: noop, leaveCard: noop, openCard: noop, showQuestion: noop }) },
     './question_notifications': { createQuestionNotifications: () => ({ frame: noop, refreshIdentities: async () => {} }) },
     './lanes': { mountLanesCard: () => ({ render: noop }) },
     './design_viewer': {
