@@ -653,6 +653,83 @@ After initialization, a missing or corrupt pin parks managed admission,
 independently of account-policy OFF. Partial marker/history states never become
 pristine. Minimum-only installer manifests never attest exact managed admission.
 
+### Upgrade a provider's CLI release
+
+After initialization, move one provider to a new release with one command, run
+by the bound front desk or an operator-authenticated connection:
+
+```sh
+agent-orch provider upgrade codex 0.161.0 [--allow-waiting] [--canary-only] [--canary-model ID]
+agent-orch provider status [--json]
+agent-orch provider cancel codex
+agent-orch provider abandon codex --ack "why the split is accepted"
+```
+
+The daemon owns one durable operation per provider (`provider_cli.upgrade:<provider>`,
+terminal receipt `provider-cli-upgrade:<operation id>`). It survives a daemon
+restart or a closed caller, and generates every id; rerunning the same command
+attaches to it or resumes a parked one. A Codex and a Claude operation may be
+open together. Without `--allow-waiting`, an open seat on any eligible cell
+returns `drain_required` with the seats and changes nothing. A blocked or capped
+pool refuses at preflight; no override is granted.
+
+1. **Staging.** Each online host's helper (`release-stage`) downloads every
+   pinned platform from the official source, verifies the publisher signature
+   (npm registry ECDSA key for Codex, the Anthropic release GPG key for Claude,
+   both pinned in `provider_cli_release_host.py`), the archive hashes and, on
+   macOS, the team identifier, then installs it read-only under
+   `<release_root>/<provider>/<version>/<platform>`. Hosts must agree on every
+   hash, or the operation ends `failed_before_mutation`. A missing verifier
+   refuses `release_verifier_unavailable`; an unpinned signing key refuses
+   `release_verifier_key_unknown`. A publisher key rotation therefore needs a
+   reviewed code change to the pinned key before the next upgrade.
+2. **Candidate rule.** The pin does not move until promotion. While the
+   operation is open and the provider's active entry still equals its base, a
+   cell the operation repinned is admitted on the *effective pin*: the active
+   pin with that provider's entry replaced by the candidate and revision + 1.
+   Every other cell stays on the active pin. `account pin-status` reports such
+   cells with reason `upgrade_candidate` and lists open operations under
+   `upgrade_operations`.
+3. **Cell roll.** One cell at a time, empty homes first, a non-default account
+   as the canary. Under a provider-scoped admission hold on that host (TTL 900
+   seconds): wait out in-flight launches, `services-stop`, `release-select`,
+   repin with a generated generation, then a sealed hidden canary spawn at the
+   lowest test tier that must reply with its marker. In every outcome services
+   restart and the operation compare-deletes only its own hold.
+4. **Outcomes.** Retry outcomes (a held host, launch in flight, hold lost, home
+   busy, one timeout) retry for 10 minutes, then wait for a drain or park.
+   A hard failure (identity, artifact, canary) reverts the cell under the same
+   hold and rolls back every rolled cell; the operation ends `rolled_back` with
+   the pin unchanged. A park (`maintenance_service_busy`, a revert that fails,
+   `provider_entry_changed` after a manual `pin-set`) names one next action and
+   notifies the commissioning seat.
+5. **Promotion.** When every eligible cell is rolled, the daemon sets the pin in
+   one step (`<operation id>-promote`) and ends `done`. Offline, unhealthy or
+   parked cells are skipped; a later `provider upgrade <provider> <active version>`
+   catches them up with the same roll and no promotion.
+
+`--canary-only` rolls one cell and stops in `rolling` with next action
+`provider cancel`; cancel reverses it. `abandon` ends a parked operation without
+touching cells and lists cells left off the active pin. Exit status is non-zero
+for `rolled_back`, `failed_before_mutation`, `drain_required`, `parked` and
+`abandoned`.
+
+**Provider-scoped hold.** `v2_spawn_admission_hold.provider` is NULL for every
+writer except the upgrade operation. A scoped hold refuses only spawns resolving
+to that provider; a deploy or operator freeze over it rewrites it host-wide.
+Unscoped hold digests are unchanged.
+
+**Host configuration.** The private helper config adds `release_root` (absolute,
+private) and `maintenance_services`, a list of
+`{"name", "providers", "stop", "start", "verify"?, "process_roots"}` entries
+naming services that hold a provider home open (for example the Codex app
+server or the usage-state collector). Stop runs the stop commands, then sends
+SIGTERM only to remaining unmanaged same-user processes executed from a
+declared root, and refuses `maintenance_service_busy` with each pid and path
+after 30 seconds; it never sends SIGKILL. The helper refuses the whole list
+(`maintenance_services_invalid`) if a root overlaps `release_root`, a cell's
+resource roots, or a binding's executable or observer directory.
+
 ### Prepare serving homes before first enforcement
 
 Pristine installations keep ordinary managed launch and input available under
@@ -730,6 +807,10 @@ capacity-loss decision before sending this file.
 
 ### Home-scoped maintenance input fence
 
+Provider upgrades do not use this fence; see
+[Upgrade a provider's CLI release](#upgrade-a-providers-cli-release). Use it for
+hand maintenance of one occupied home.
+
 The existing privileged spawn freeze can also fence physical input to one
 server-derived home. Supply all five scope fields together:
 
@@ -793,7 +874,10 @@ agent-orch spawn-unfreeze --host host-a --maintenance-id slot-one \
   --expected-hold-digest EXACT_CURRENT_HOLD_SHA256
 ```
 
-The current hold digest is an optional additional comparison. Clear proves
+The current hold digest is an optional additional comparison. With no input
+slot on the host, `spawn-unfreeze --host HOST --expected-hold-digest DIGEST`
+deletes a plain hold only when its digest still matches and otherwise refuses
+`provider_cli_maintenance_hold_stale`. Clear proves
 current host/central agreement in the same home, native identity and no pending
 host/coordinator mutation or creation, outside locks. It then compares origin,
 slot and hold under the short home writer/store transaction. This works after

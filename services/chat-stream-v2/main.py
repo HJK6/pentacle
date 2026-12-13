@@ -554,6 +554,7 @@ def attach_spawnctl_reactions(spawnctl: SpawnCtl) -> None:
     attach the account runtime and notify after construction."""
     from account_runtime import signal_spawn_refusal
     from outbound_notices import native_delivery_failure_notice
+    from provider_cli_upgrade import canary_admits
     from spawnctl import SpawnCtlHooks
 
     async def authority_carried(moved: dict, successor_stream_id: str, scheduled: bool) -> None:
@@ -571,6 +572,7 @@ def attach_spawnctl_reactions(spawnctl: SpawnCtl) -> None:
         on_native_delivery_failed=lambda *failure: native_delivery_failure_notice(
             spawnctl.store, spawnctl.sessions, *failure),
         on_authority_carried=authority_carried,
+        upgrade_canary_admits=canary_admits,
     )
 
 
