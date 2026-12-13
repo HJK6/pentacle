@@ -527,10 +527,12 @@ without passive support reads a stored `passive` as `off`.
 
 The ping reply carries `coverage` (`local`, `remote`, `unverified` or `none`)
 and `dispatch`, which is the oldest landed operator dispatch to the current desk
-from the last 24 hours. It has no publication yet and the desk has produced no assistant
-text or tool event since it landed. It carries only the dispatch ID and
-delivery time. Existing `dispatch_no_reply` and unanswered handling are
-unchanged.
+generation that has no publication yet and no assistant text or tool event
+from the desk since it landed. There is no age or row limit. Desk work after a
+dispatch removes it from the marker, so an older dispatch never hides a newer
+silent one. A dispatch is reported only while the desk has been silent since
+it landed. The marker carries only the dispatch ID and delivery time. Existing
+`dispatch_no_reply` and unanswered handling are unchanged.
 
 In `on` or `passive` the timer sends one outside email in each case:
 

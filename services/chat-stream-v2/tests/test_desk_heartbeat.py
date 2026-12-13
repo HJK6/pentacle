@@ -389,3 +389,40 @@ def test_a_legacy_or_wrong_version_ping_withdraws_the_passive_proof(tmp_path):
         await feature.ping(sample(feature.clock()), [], None, TIMER)
         assert (await passive())["value"] == "passive"
     run(tmp_path, body)
+
+
+def test_an_aged_dispatch_is_judged_by_desk_work_not_by_age(tmp_path):
+    async def body(h):
+        from datetime import datetime, timedelta, timezone
+
+        from desk_heartbeat import DeskHeartbeat
+
+        server = SimpleNamespace(store=h.store, thread_ledger=h.ledger, assistant_composite=h.composite,
+                                 local_host="fixture")
+        feature = DeskHeartbeat(server)
+        await feature.initialize()
+        aged = await h.route("aged")
+        landed = datetime.now(timezone.utc) - timedelta(hours=25)
+
+        def age(conn):
+            route = json.loads(conn.execute("SELECT route_json FROM v2_assistant_composite_routes "
+                                            "WHERE dispatch_id=?", (aged["dispatch_id"],)).fetchone()[0])
+            route["timings"]["landed_at"] = landed.isoformat().replace("+00:00", "Z")
+            with conn:
+                conn.execute("UPDATE v2_assistant_composite_routes SET route_json=? WHERE dispatch_id=?",
+                             (json.dumps(route), aged["dispatch_id"]))
+        await h.store.submit(age)
+        newer = await h.route("newer")
+
+        async def marker():
+            return (await feature.ping(sample(feature.clock()), [], None, TIMER))["dispatch"]
+
+        # A desk silent since the aged dispatch is one silent period; its oldest message stands for it.
+        assert (await marker())["id"] == aged["dispatch_id"]
+        assert abs((await marker())["delivered_at"] - landed.timestamp()) < 1
+        # Desk work after both clears them, however old; a later silent message is then reported.
+        await h.ingest("ASSIST_TEXT", "Working", "assistant-aged")
+        assert await marker() is None
+        latest = await h.route("latest")
+        assert (await marker())["id"] == latest["dispatch_id"] != newer["dispatch_id"]
+    run(tmp_path, body)
