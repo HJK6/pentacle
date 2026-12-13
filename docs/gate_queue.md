@@ -39,14 +39,23 @@ seconds and can be at most 14400 seconds. Each launcher checks its request every
 its process group and SIGKILL if the group remains after 60 seconds. The lease
 expires independently at the bound plus 120 seconds.
 
+When a queue read times out, the daemon returns `gate_store_busy` with
+`retryable: true` and `action_committed: false`. Only that combination lets
+the launcher retry a booking or poll up to three times, two seconds apart.
+A lost booking reply still fails because the booking may have succeeded.
+Each new poll gets its own retry budget. If the store stays busy, the launcher
+reports the failed phase and exits 69. During a command it stops the process
+group first and reports 69 when releasing the lease.
+
 The launcher reports the child's exit code to the daemon and exits with that
 code, using `128 + signal` for a child terminated by a signal. It retries
-release for up to 120 seconds if the daemon is unavailable.
+release for up to 120 seconds if the daemon is unavailable. If release remains
+unconfirmed, the launcher warns and keeps the completed command’s exit code.
 
 | Launcher exit | Meaning |
 | --- | --- |
 | 2 | CLI usage error |
-| 69 | Booking refused or queue unsupported |
+| 69 | Booking refused, queue unsupported or store retries exhausted |
 | 124 | Command reached the runtime bound |
 | 125 | Request was cancelled or the launcher was interrupted |
 | 126 or 127 | Command could not be started or was missing, respectively |

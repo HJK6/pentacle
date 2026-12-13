@@ -15,7 +15,7 @@ function parse(argv) {
 }
 async function run(argv, hooks = {}) {
   const { command, options: o } = parse(argv);
-  if (!o.library && ['publish', 'record', 'verify', 'rollback', 'link-preview', 'export', 'prune'].includes(command)) o.library = process.env.PENTACLE_DESIGN_LIBRARY_ROOT || path.join(os.homedir(), 'agent-workspace', 'design-library');
+  if (!o.library && ['publish', 'record', 'verify', 'rollback', 'link-preview', 'board-screens', 'export', 'prune'].includes(command)) o.library = process.env.PENTACLE_DESIGN_LIBRARY_ROOT || path.join(os.homedir(), 'agent-workspace', 'design-library');
   const need = key => { if (!o[key]) throw new Error(`--${key} is required`); return path.resolve(o[key]); };
   if (command === 'import') {
     const result = library.importDrop({ drop: need('drop'), staging: need('staging'), dependencies: o.dependencies ? library.readJson(need('dependencies')) : {}, library: o.library ? need('library') : null });
@@ -67,6 +67,23 @@ async function run(argv, hooks = {}) {
         subtitle: design.title,
         revision_id: record.manifest.revision_id,
       },
+    };
+  }
+  if (command === 'board-screens') {
+    // The screens of one board from one read of the verified current revision, for a review card.
+    if (!o.project || !o.design) throw new Error('Design project and board IDs are required');
+    const views = o.views ? o.views.split(',') : undefined;
+    for (const id of [o.project, o.design, ...(views ?? [])]) library.assertId(id);
+    const record = library.createLibraryReader(need('library')).selected(o.project);
+    if (record.sync !== 'verified') throw new Error('No verified current revision for this Design project on this host');
+    const { design, total, screens } = library.designBoardScreens(record, o.design, views);
+    if (screens.some(({ file }) => file.size > 25 * 1024 * 1024)) throw new Error('Recorded PNG exceeds the attachment limit');
+    return {
+      project_id: o.project, design_id: o.design, revision_id: record.manifest.revision_id, total,
+      screens: screens.map(({ node, file }) => ({
+        view_id: node.view, title: node.title, w: node.w, h: node.h,
+        path: library.contained(record.dir, file.path), sha256: file.sha256,
+      })),
     };
   }
   if (command === 'verify') {

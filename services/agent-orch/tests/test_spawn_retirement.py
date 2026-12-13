@@ -32,12 +32,12 @@ def test_generic_default_stays_frozen_with_explicit_lead_override(host, profile)
     assert profiles.resolve_fresh_spawn(provider="codex", model="terra")["model"] == "gpt-6.1-terra"
 
 
-@pytest.mark.parametrize("family", ("sol", "astra"))
+@pytest.mark.parametrize("family,version", (("sol", "6.2"), ("astra", "6.3")))
 @pytest.mark.parametrize("effort", ("low", "medium", "high", "xhigh", "max"))
-def test_current_model_aliases_accept_every_supported_effort(family, effort):
-    for alias in (family, family + "-6.2", "gpt-6.2-" + family):
+def test_current_model_aliases_accept_every_supported_effort(family, version, effort):
+    for alias in (family, family + "-" + version, "gpt-" + version + "-" + family):
         value = profiles.resolve_fresh_spawn(provider="codex", model=alias, effort=effort)
-        assert (value["model"], value["effort"]) == ("gpt-6.2-" + family, effort)
+        assert (value["model"], value["effort"]) == ("gpt-" + version + "-" + family, effort)
 
 
 def test_retired_handoff_inherits_only_its_own_model():

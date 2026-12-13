@@ -63,9 +63,10 @@ test('no personal dashboard file is in public source', () => {
 const escape = word => word.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const pattern = new RegExp(IDENTIFIERS.map(word => `(?<![\\w-])${escape(word)}(?![\\w-])`).join('|'));
 // Generic text that shares a word with a retired id: the public scraper-bot
-// project, the cosmic visual baseline directory and a sample spawn brief.
+// project, the cosmic visual baseline directory, a sample spawn brief and the
+// title of a sample "send" question card in the typed-card fixture.
 const GENERIC_MENTIONS = ['[scraper-bot](https://github.com/HJK6/scraper-bot-public)', '.ui-review/',
-  'flaky FL foreclosure scraper'];
+  'flaky FL foreclosure scraper', 'Send foreclosure batch to Christian?'];
 const findIdentifier = text => pattern.exec(GENERIC_MENTIONS.reduce((rest, mention) => rest.split(mention).join(''), text));
 
 // The unambiguous retired classic board ids ("business", "specs", "demo",

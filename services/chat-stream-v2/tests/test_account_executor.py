@@ -625,3 +625,60 @@ def test_relogin_identity_disagreement_keeps_identity_conflict_record(tmp_path):
             assert 'identity-disagreement' not in recovery.get('receipts',{})
         finally:store.stop()
     asyncio.run(run())
+
+
+def test_routine_collection_queues_one_observation_per_host_so_spawn_verification_waits_for_at_most_one(tmp_path):
+    async def run():
+        store=Store(str(tmp_path/'state.db'));store.start()
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        accounts=[binding(alias) for alias in ('primary','spare','third')]+[binding('remote',host='host-b')]
+        trace=[];release={account.key:asyncio.Event() for account in accounts}
+        async def execute(selected,action,operation_id,generation=None,**_):
+            trace.append(selected.alias)
+            await release[selected.key].wait()
+            return {'outcome':'ok','binding_key':selected.key,'observation':observation(selected)}
+        executor=RealAccountExecutor(runtime,None,execute=execute);runtime.executor=executor
+        try:
+            for account in accounts:await runtime.run(lambda ledger,account=account:ledger.register(account))
+            collection=asyncio.create_task(executor.collect_all())
+            while len(trace)<2:await asyncio.sleep(0)
+            # Hosts still collect in parallel; one host's observations are serialized.
+            assert sorted(trace)==['primary','remote']
+            async def spawn_verification():
+                # admit_launch and before_input verify under this same host lock.
+                async with executor._host_locks.setdefault('host-a',asyncio.Lock()):
+                    trace.append('spawn')
+            spawn=asyncio.create_task(spawn_verification())
+            for _ in range(20):await asyncio.sleep(0)
+            assert 'spawn' not in trace
+            release[accounts[0].key].set()
+            await asyncio.wait_for(spawn,1)
+            for event in release.values():event.set()
+            await asyncio.wait_for(collection,1)
+            # The spawn ran after the in-flight observation, ahead of the rest.
+            assert [step for step in trace if step!='remote']==['primary','spawn','spare','third']
+        finally:store.stop()
+    asyncio.run(run())
+
+
+def test_routine_collection_keeps_observing_a_host_after_one_observation_raises(tmp_path):
+    async def run():
+        store=Store(str(tmp_path/'state.db'));store.start()
+        runtime=AccountRuntime(store,assemble_sessions(store,local_host='host-a'),policy=policy(),clock=lambda:NOW)
+        accounts=[binding(alias) for alias in ('primary','spare')]
+        seen=[]
+        async def execute(selected,action,operation_id,generation=None,**_):
+            seen.append(selected.alias)
+            return {'outcome':'ok','binding_key':selected.key,'observation':observation(selected)}
+        executor=RealAccountExecutor(runtime,None,execute=execute);runtime.executor=executor
+        observe=executor.observe
+        async def failing(account):
+            if account.alias=='primary':raise RuntimeError('fixture')
+            return await observe(account)
+        executor.observe=failing
+        try:
+            for account in accounts:await runtime.run(lambda ledger,account=account:ledger.register(account))
+            with pytest.raises(RuntimeError,match='fixture'):await executor.collect_all()
+            assert seen==['spare']
+        finally:store.stop()
+    asyncio.run(run())

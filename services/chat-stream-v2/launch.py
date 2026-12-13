@@ -36,6 +36,7 @@ import shlex
 import shutil
 import uuid
 import hashlib
+import inspect
 import json
 import logging
 import sys
@@ -54,6 +55,23 @@ CLAUDE_DISALLOWED_TOOLS = "AskUserQuestion"
 CODEX_REQUIRED_FLAGS = ("--dangerously-bypass-approvals-and-sandbox", "--no-alt-screen")
 CODEX_STARTUP_CONFIG = ("check_for_update_on_startup=false",)
 CODEX_DISABLED_FEATURES = ("plugins",)
+
+#: Where WSL keeps its per-session Windows-interop sockets.
+WSL_INTEROP_ROOT = "/run/WSL"
+
+
+def _wsl_interop_export() -> str:
+    """Shell that exports a live WSL_INTEROP, then execs the seat in its place.
+
+    A tmux pane inherits the server's environment, which has no live socket, so
+    each Windows call from the seat (Claude Code's startup registry probe
+    included) would stall. The check runs on the seat's host at launch."""
+    from provider_accounts import live_wsl_interop
+    program = (inspect.getsource(live_wsl_interop) + "import os\n"
+               f"print(live_wsl_interop(os.environ.get('WSL_INTEROP'), {WSL_INTEROP_ROOT!r}) or '')\n")
+    return (f"interop=$(python3 -c {shlex.quote(program)} 2>/dev/null) && "
+            '[ -n "$interop" ] && export WSL_INTEROP="$interop"; exec ')
+
 
 #: Managed Claude seats only: refuse searches rooted at / or home, which have
 #: stalled the daemon. A hook error or a timeout lets the command run.
@@ -696,6 +714,8 @@ def build_launch(
         # Shared memory is the only store: a Claude seat keeps no notes of its own.
         wrapper += " CLAUDE_CODE_DISABLE_AUTO_MEMORY=1" if provider == "claude" else ""
         clean = f"env -i {passthrough} {home_key}={shlex.quote(account_binding.home)}{wrapper} /bin/sh -c {shlex.quote(plan.command)}"
+        if getattr(account_binding, "platform", None) == "wsl":
+            clean = _wsl_interop_export() + clean
         return replace(plan, command=clean)
     stream_token = mint_stream_token()
     stream_token_file = stream_token_file_for(machine, tmux_session)

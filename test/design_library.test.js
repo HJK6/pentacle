@@ -328,6 +328,34 @@ test('Design send preview resolves the current verified board or a named screen'
   await assert.rejects(resolve('orders'), /No verified current revision/);
 });
 
+test('Design board screens resolve in board order from one verified revision', async t => {
+  const root = scratch(t), library = path.join(root, 'library');
+  const record = await fixture.revision(root, { configure(descriptor) {
+    descriptor.views.push({ ...descriptor.views[0], id: 'phone', title: 'Phone', viewport: { width: 390, height: 844 } },
+      { ...descriptor.views[0], id: 'flow', title: 'Flow', variant: 'prototype' });
+    descriptor.designs = [{
+      id: 'orders', title: 'Orders',
+      nodes: [{ type: 'screen', view: 'phone' }, { type: 'screen', view: 'flow' }, { type: 'screen', view: 'home', title: 'Start' }],
+    }];
+  } });
+  L.publishRevision({ dir: record.dir, library });
+  const resolve = (...flags) => require('../scripts/design-library.cjs').run(
+    ['board-screens', '--library', library, '--project', 'example', '--design', ...flags]);
+  const board = await resolve('orders');
+  assert.equal(board.revision_id, record.manifest.revision_id);
+  assert.deepEqual(board.screens.map(screen => screen.view_id), ['phone', 'home']);
+  assert.equal(board.total, 2);
+  assert.deepEqual(board.screens.map(screen => [screen.title, screen.w, screen.h]), [['Phone', 390, 844], ['Start', 800, 600]]);
+  assert.equal(board.screens[0].sha256, L.sha256(fixture.PNG));
+  assert.equal(path.basename(board.screens[0].path), 'phone.png');
+  const named = await resolve('orders', '--views', 'home,flow');
+  assert.deepEqual(named.screens.map(screen => screen.view_id), ['home', 'flow']);
+  await assert.rejects(resolve('unknown'), /Design board was not found/);
+  await assert.rejects(resolve('orders', '--views', 'home,unavailable'), /Design screen was not found/);
+  fs.writeFileSync(board.screens[0].path, 'changed fixture');
+  await assert.rejects(resolve('orders'), /No verified current revision/);
+});
+
 // Incremental publish: `publish` runs for real with the browser work faked, and
 // PENTACLE_CHROME names nothing so an unexpected browser launch fails the test.
 const R = require('../lib/design_record.cjs');

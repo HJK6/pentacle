@@ -2542,7 +2542,7 @@ async def _exercise_standby_spawn(
 
         async def capture(self, name):
             history = "".join(f"› {text}\n• Acknowledged.\n" for text in self.panes[name])
-            return f"OpenAI Codex (v0.160.0)\nmodel: gpt-6.2-astra high\n{history}› \n  ? for shortcuts"
+            return f"OpenAI Codex (v0.160.0)\nmodel: gpt-6.3-astra high\n{history}› \n  ? for shortcuts"
 
         async def paste(self, name, text):
             self.panes[name].append(text)
@@ -2669,7 +2669,7 @@ async def _exercise_standby_spawn(
             assert inspected["stream_id"] == stream_id
             assert (session["status"], session["bootstrap_state"], session["visibility"]) == ("open", "ready", "default")
             assert (session["provider"], session["effective_model"], session["effective_effort"]) == (
-                "codex", "gpt-6.2-astra", "high")
+                "codex", "gpt-6.3-astra", "high")
             assert session["account_binding"]["alias"] == "example"
             expected_parent = fd[0] if mode == "parented" else None
             assert session.get("parent_stream_id") == expected_parent

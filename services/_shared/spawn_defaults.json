@@ -286,8 +286,7 @@
       "gpt-6.2-astra": {
         "aliases": [
           "gpt-6.2-astra",
-          "astra-6.2",
-          "astra"
+          "astra-6.2"
         ],
         "efforts": [
           "low",
@@ -300,7 +299,8 @@
       "gpt-6.3-astra": {
         "aliases": [
           "gpt-6.3-astra",
-          "astra-6.3"
+          "astra-6.3",
+          "astra"
         ],
         "efforts": [
           "low",

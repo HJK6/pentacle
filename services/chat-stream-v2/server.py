@@ -78,7 +78,7 @@ from seat_token_telemetry import (
 )
 from sessions import VerbError, _finish_despite_cancel, with_bootstrap_state
 from design_links import validate_design_link
-from store import SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
+from store import FeatureReadTimeout, SELF_CLOSE_INTENT_PREFIX, STREAM_TOKEN_HASH_VERSION, StoreReadBusy, role_source_for
 from daemon_identity import (
     MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION,
 )
@@ -5380,6 +5380,10 @@ class Server:
                 front_desk=(lambda conn: owed.binding(conn).get("stream_id")) if owed else None,
                 outbound=owed.outbound if owed else None,
             )
+        except FeatureReadTimeout as exc:
+            # Gate feature reads only route a request before its transaction or read status.
+            raise VerbError("gate_store_busy", "Gate store read timed out",
+                            retryable=True, action_committed=False) from exc
         except ValueError as exc:
             raise VerbError(str(exc).split(":", 1)[0], str(exc)) from exc
         return {"type": msg["type"] + ".ok", **result}

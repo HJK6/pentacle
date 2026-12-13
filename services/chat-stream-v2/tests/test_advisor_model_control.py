@@ -28,7 +28,7 @@ def test_canonical_model_update_preserves_fields_and_bound_identity(monkeypatch)
             bound_before = await h.r.binding()
             authority_before = await h.store.get("assistant.authority.shape")
             result = await change(h)
-            assert result["session_shape"] == {**before, "model": "gpt-6.2-astra"}
+            assert result["session_shape"] == {**before, "model": "gpt-6.3-astra"}
             assert await h.r.binding() == bound_before
             assert await h.store.get("assistant.authority.shape") == authority_before
             assert json.loads(await h.store.get(KINDS_KEY)) == ["advice"]
@@ -93,7 +93,7 @@ def test_final_transaction_recomputes_shape_and_rechecks_cas(monkeypatch, field,
                 assert json.loads(await h.store.get(SHAPE_KEY))["model"] == value
             else:
                 result = await change(h)
-                assert result["session_shape"]["model"] == "gpt-6.2-astra"
+                assert result["session_shape"]["model"] == "gpt-6.3-astra"
                 assert result["session_shape"]["account"] == value
     asyncio.run(run())
 

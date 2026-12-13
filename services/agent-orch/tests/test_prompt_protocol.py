@@ -157,3 +157,70 @@ def test_inline_fallback_block_contains_retry_command_and_warning():
     assert "AGENT_QUESTION_V1" in block
     assert "durability: inline fallback only" in block
     assert "agent-orch prompt ask" in block
+
+
+# -- typed question cards -------------------------------------------------------------
+
+import copy as _copy
+import json as _json
+from pathlib import Path as _Path
+
+from _shared.tests.test_question_card import REFUSALS as _REFUSALS
+
+_FIXTURE = _Path(__file__).parent / "fixtures" / "typed_cards_v1.json"
+
+
+def _typed_cases():
+    return {c["id"]: _copy.deepcopy(c) for c in _json.loads(_FIXTURE.read_text())["cards"]}
+
+
+def _options(case):
+    return [prompt_protocol.parse_option_json(_json.dumps(option)) for option in case["options"]]
+
+
+@pytest.mark.parametrize("name", list(_typed_cases()))
+def test_every_fixture_card_builds_an_envelope(name):
+    case = _typed_cases()[name]
+    envelope = prompt_protocol.build_envelope(
+        title=case["title"], body=case["body"], response_mode=case["response_mode"],
+        raw_options=_options(case), card=case["card"], question_id=f"q-{name}")
+    assert envelope["card"] == case["card"]
+    assert envelope["options"] == case["options"]
+    assert envelope["schema_version"] == 1
+
+
+def test_an_envelope_without_a_card_has_no_card_key():
+    envelope = prompt_protocol.build_envelope(
+        title="t", body="b", response_mode="single_choice", raw_options=["Yes=yes"])
+    assert "card" not in envelope
+
+
+@pytest.mark.parametrize("label", list(_REFUSALS))
+def test_the_command_refuses_what_the_contract_refuses(label):
+    build, rule = _REFUSALS[label]
+    case = build()
+    with pytest.raises(prompt_protocol.PromptValidationError) as raised:
+        prompt_protocol.build_envelope(
+            title=case["title"], body=case["body"], response_mode=case["response_mode"],
+            raw_options=_options(case), card=case["card"], question_id="q-refused")
+    assert f"rule={rule}" in str(raised.value) or label in {
+        "input kind with options", "input kind not free_text", "free_text on a decision"}
+
+
+def test_option_extras_without_a_card_are_refused():
+    option = prompt_protocol.parse_option_json(_json.dumps(
+        {"label": "A", "value": "a", "group": "G", "chip": "c"}))
+    with pytest.raises(prompt_protocol.PromptValidationError, match="card"):
+        prompt_protocol.build_envelope(
+            title="t", body="b", response_mode="single_choice", raw_options=[option])
+
+
+def test_the_inline_fallback_leaves_the_card_and_option_extras_out():
+    case = _typed_cases()["permission"]
+    envelope = prompt_protocol.build_envelope(
+        title=case["title"], body=case["body"], response_mode=case["response_mode"],
+        raw_options=_options(case), card=case["card"], question_id="q-fallback")
+    inline = prompt_protocol.inline_prompt_block(envelope)
+    retry = prompt_protocol.retry_command(envelope)
+    for text in (inline, retry):
+        assert "chip" not in text and "group" not in text and '"card"' not in text

@@ -1,0 +1,662 @@
+{
+ "schema": "typed-question-cards-fixture.v1",
+ "note": "Twelve approved phone cards in the card contract. Blob shas are placeholders a harness replaces.",
+ "cards": [
+  {
+   "id": "spend",
+   "source": "q-16659743",
+   "design_view": "qtypes-spend",
+   "title": "Buy pentacle.bot on Porkbun?",
+   "body": "First year $14.93, then $52.01 a year, from Porkbun on Bart’s card. Before paying, Bart confirms the name is still available at that price and checks .bot’s registration and privacy rules. If anything differs, Bart comes back to you.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Approve $14.93",
+     "value": "approve"
+    },
+    {
+     "label": "Don’t buy",
+     "value": "decline"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "approval",
+    "subkind": "spend",
+    "recommended": "approve",
+    "blocks": [
+     {
+      "type": "amount",
+      "value": "$14.93",
+      "caption": "today, for the first year"
+     },
+     {
+      "type": "facts",
+      "rows": [
+       {
+        "label": "Renews at",
+        "value": "$52.01 a year"
+       },
+       {
+        "label": "Seller",
+        "value": "Porkbun"
+       },
+       {
+        "label": "Paid with",
+        "value": "Bart’s card"
+       }
+      ]
+     },
+     {
+      "type": "text",
+      "text": "Before paying, Bart confirms the name is still available at that price and checks .bot’s registration and privacy rules. If anything differs, Bart comes back to you."
+     }
+    ]
+   }
+  },
+  {
+   "id": "send",
+   "source": "q-ec6e1199",
+   "design_view": "qtypes-send",
+   "title": "Send foreclosure batch to Christian?",
+   "body": "The December list, a CSV of 2,893 rows, would go to Christian by email as a reply on the 345-row thread. 138 rows were in his two earlier files and are marked as previously sent.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Send the full file",
+     "value": "full",
+     "description": "The exact version that passed the final check."
+    },
+    {
+     "label": "Send only the 2,755 new rows",
+     "value": "new_only",
+     "description": "A new file that has not been checked."
+    },
+    {
+     "label": "Don’t send it",
+     "value": "decline"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "approval",
+    "subkind": "send",
+    "recommended": "full",
+    "blocks": [
+     {
+      "type": "facts",
+      "rows": [
+       {
+        "label": "To",
+        "value": "Christian"
+       },
+       {
+        "label": "How",
+        "value": "Email, as a reply on the 345-row thread"
+       },
+       {
+        "label": "File",
+        "value": "December list · CSV · 2,893 rows"
+       }
+      ]
+     },
+     {
+      "type": "link",
+      "label": "Preview the file",
+      "url": "https://pentacle.example/assets/december-list.csv"
+     },
+     {
+      "type": "flag",
+      "text": "138 rows were in his two earlier files. They are marked as previously sent."
+     }
+    ]
+   }
+  },
+  {
+   "id": "limit",
+   "source": "q-9709e882",
+   "design_view": "qtypes-limit",
+   "title": "Our Claude is at 79% of its 80% cap",
+   "body": "Our Claude account has used 79% of this week against an 80% cap; it resets Wednesday morning. At 80%, front-desk work slows to the minimum. All coding and reviews have moved to Codex already.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Raise to 90% until Wednesday",
+     "value": "raise_90",
+     "description": "Front desk keeps working. No new Claude seats."
+    },
+    {
+     "label": "Keep 80%",
+     "value": "keep_80",
+     "description": "Replies and urgent issues only, until the reset."
+    },
+    {
+     "label": "Set another cap",
+     "value": "other_cap",
+     "description": "Give the percentage, for example 85%.",
+     "entry": {
+      "type": "number",
+      "unit": "%",
+      "min": 80,
+      "max": 100,
+      "step": 5,
+      "initial": 85
+     }
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "approval",
+    "subkind": "limit",
+    "recommended": "raise_90",
+    "blocks": [
+     {
+      "type": "meter",
+      "value": 79,
+      "cap": 80,
+      "proposed": 90,
+      "caption": "of this week used · resets Wednesday morning"
+     },
+     {
+      "type": "text",
+      "text": "At 80%, front-desk work slows to the minimum. All coding and reviews have moved to Codex already."
+     }
+    ]
+   }
+  },
+  {
+   "id": "permission",
+   "source": "q-e087304d",
+   "design_view": "qtypes-permission",
+   "title": "Estes janitorial bid: may Bart read a solicitation marked For Official Use Only?",
+   "body": "The main solicitation file is posted on SAM and marked For Official Use Only. Our rule is that marked files are not read or used. It is published to every bidder for quoting, and it does pass through our AI providers, as every solicitation does.\n\nIf read, it is kept only in the private packet folder. Matt’s job times out about 6:18 PM.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Read and use it, this bid only",
+     "value": "read_once",
+     "group": "Read and use it",
+     "chip": "This bid only"
+    },
+    {
+     "label": "Read it for every openly posted bid",
+     "value": "read_always",
+     "group": "Read and use it",
+     "chip": "Every openly posted bid"
+    },
+    {
+     "label": "Do not read; hold this proposal",
+     "value": "hold",
+     "description": "The job times out and Matt is told why."
+    },
+    {
+     "label": "Ask Matt first",
+     "value": "ask_matt"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "approval",
+    "subkind": "permission",
+    "recommended": "read_once",
+    "deadline": "Matt’s job times out about 6:18 PM",
+    "blocks": [
+     {
+      "type": "facts",
+      "rows": [
+       {
+        "label": "File",
+        "value": "Main solicitation file, posted on SAM"
+       },
+       {
+        "label": "Our rule",
+        "value": "Marked files are not read or used"
+       },
+       {
+        "label": "If read",
+        "value": "Kept only in the private packet folder"
+       }
+      ]
+     },
+     {
+      "type": "text",
+      "text": "It is published to every bidder for quoting. It does pass through our AI providers, as every solicitation does."
+     }
+    ]
+   }
+  },
+  {
+   "id": "routine",
+   "source": "q-7c205f4d",
+   "design_view": "qtypes-routine",
+   "title": "Start this P2S print?",
+   "body": "light_test_both_one_plate: 47 min 43 s, 22.3 g of white PETG from slot 1. Start only if you are home, the bed is clear, and the filament and slot match. Start print approves only this file and these settings, for 30 minutes. Don’t start refuses this job for good.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Start print",
+     "value": "start"
+    },
+    {
+     "label": "Don’t start",
+     "value": "refuse"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "approval",
+    "subkind": "routine",
+    "blocks": [
+     {
+      "type": "image",
+      "blob": {
+       "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+       "mime": "image/png",
+       "bytes": 1
+      },
+      "alt": "The print plate with two parts",
+      "title": "light_test_both_one_plate",
+      "lines": [
+       "47 min 43 s",
+       "PETG, white · 22.3 g",
+       "Slot 1"
+      ]
+     },
+     {
+      "type": "list",
+      "style": "check",
+      "label": "Start only if",
+      "items": [
+       "You are home",
+       "The bed is clear",
+       "The filament and slot match"
+      ]
+     },
+     {
+      "type": "text",
+      "text": "Start print approves only this file and these settings, for 30 minutes. Don’t start refuses this job for good."
+     }
+    ]
+   }
+  },
+  {
+   "id": "decision",
+   "source": "q-lane-reopen-20261114",
+   "design_view": "qtypes-decision",
+   "title": "Lanes: how should a finished lane come back?",
+   "body": "When every goal in a lane is done, the lane is marked completed by itself and leaves the lanes screens. One choice is left: what happens when a goal is later added to a completed lane. A is recommended because the lane then always follows its goals.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "A · Reopen by itself",
+     "value": "auto",
+     "description": "Returns in Paused as soon as new work exists, so nothing added stays hidden."
+    },
+    {
+     "label": "B · Reopen by hand",
+     "value": "manual",
+     "description": "Stays hidden until the front desk reopens it; a goal added without that is not seen."
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "decision",
+    "recommended": "auto",
+    "blocks": [
+     {
+      "type": "text",
+      "text": "When every goal in a lane is done, the lane is marked completed by itself and leaves the lanes screens. One choice is left: what happens when a goal is later added to a completed lane."
+     }
+    ],
+    "blocks_after": [
+     {
+      "type": "text",
+      "text": "The lane then always follows its goals, both when it finishes and when it gets new work.",
+      "label": "Why A"
+     }
+    ]
+   }
+  },
+  {
+   "id": "decision-pictures",
+   "source": "q-cf19bb64",
+   "design_view": "qtypes-decision-pictures",
+   "title": "Which lane list layout?",
+   "body": "Your mocks draw four list layouts. I am building the first one as the default. Pick another if you prefer; everything else follows the mocks exactly.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Current steps",
+     "value": "steps",
+     "description": "1st · building",
+     "image": {
+      "blob": {
+       "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+       "mime": "image/png",
+       "bytes": 1
+      },
+      "alt": "Each lane with its current steps listed"
+     }
+    },
+    {
+     "label": "Steps + mini bars",
+     "value": "steps_bars",
+     "description": "2nd",
+     "image": {
+      "blob": {
+       "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+       "mime": "image/png",
+       "bytes": 1
+      },
+      "alt": "Current steps with small progress bars"
+     }
+    },
+    {
+     "label": "Compact one bar",
+     "value": "compact",
+     "description": "3rd / 4th",
+     "image": {
+      "blob": {
+       "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+       "mime": "image/png",
+       "bytes": 1
+      },
+      "alt": "One progress bar per lane"
+     }
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "decision",
+    "recommended": "steps",
+    "blocks": [
+     {
+      "type": "text",
+      "text": "Your mocks draw four list layouts. I am building the first one as the default. Pick another if you prefer; everything else follows the mocks exactly."
+     }
+    ]
+   }
+  },
+  {
+   "id": "action",
+   "source": "q-10d3cd85",
+   "design_view": "qtypes-action",
+   "title": "Unlock your iPhone for the app update",
+   "body": "The new signed Pentacle build with the voice-text fix is ready. The install found your iPhone locked at 4:30 PM, so nothing was installed. Unlock your iPhone, keep it unlocked for a few minutes, then tap Unlocked. The current build stays available for rollback.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Unlocked",
+     "value": "done"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "action",
+    "blocks": [
+     {
+      "type": "text",
+      "text": "The new signed Pentacle build with the voice-text fix is ready. The install found your iPhone locked at 4:30 PM, so nothing was installed."
+     },
+     {
+      "type": "steps",
+      "items": [
+       "Unlock your iPhone",
+       "Keep it unlocked for a few minutes",
+       "Tap Unlocked"
+      ]
+     }
+    ],
+    "blocks_after": [
+     {
+      "type": "text",
+      "text": "The current build stays available for rollback."
+     }
+    ]
+   }
+  },
+  {
+   "id": "action-code",
+   "source": "q-57a3d1b3",
+   "design_view": "qtypes-action-code",
+   "title": "Claude sign-in code (second host)",
+   "body": "Open the Claude sign-in page and sign in. If the page shows a code, paste it here. If it shows none, say so.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "It showed no code",
+     "value": "no_code"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "action",
+    "subkind": "code",
+    "input": {
+     "type": "code",
+     "placeholder": "Paste the code"
+    },
+    "blocks": [
+     {
+      "type": "steps",
+      "items": [
+       "Open the sign-in page and sign in",
+       "If the page shows a code, paste it here"
+      ]
+     },
+     {
+      "type": "link",
+      "label": "Open the sign-in page",
+      "url": "https://claude.ai/login"
+     }
+    ]
+   }
+  },
+  {
+   "id": "input",
+   "source": "q-aeae8ae1",
+   "design_view": "qtypes-input",
+   "title": "Size of the hole the nut fits into",
+   "body": "The inside diameter of the hole the coupling nut slides into. No calipers? Give the marked size of the largest drill bit whose smooth end slips in by hand to the depth the nut needs to reach.",
+   "response_mode": "free_text",
+   "options": [],
+   "card": {
+    "v": 1,
+    "kind": "input",
+    "input": {
+     "type": "number",
+     "units": [
+      "mm",
+      "in"
+     ]
+    },
+    "blocks": [
+     {
+      "type": "text",
+      "text": "The inside diameter of the hole the coupling nut slides into."
+     }
+    ],
+    "blocks_after": [
+     {
+      "type": "text",
+      "text": "Give the marked size of the largest drill bit whose smooth end slips in by hand to the depth the nut needs to reach.",
+      "label": "No calipers?"
+     }
+    ]
+   }
+  },
+  {
+   "id": "check",
+   "source": "q-f4a25f19",
+   "design_view": "qtypes-check",
+   "title": "Did the daemon-health test push reach your phone?",
+   "body": "A test alert titled “TEST — Daemon health” was sent at 12:47 AM. Pentacle is actually up; this was only a test. Only your phone can show whether an alert arrives outside Pentacle.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Yes, it arrived",
+     "value": "yes"
+    },
+    {
+     "label": "No, nothing arrived",
+     "value": "no"
+    },
+    {
+     "label": "Not sure",
+     "value": "unsure"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "check",
+    "blocks": [
+     {
+      "type": "preview",
+      "label": "Look for this, sent 12:47 AM",
+      "title": "TEST — Daemon health",
+      "body": "Daemon active: unavailable. Incident ca9cd5ae962164cd.",
+      "meta": "12:47 AM"
+     },
+     {
+      "type": "text",
+      "text": "Pentacle is actually up; this was only a test."
+     },
+     {
+      "type": "text",
+      "text": "Only your phone can show whether an alert arrives outside Pentacle.",
+      "label": "Why you"
+     }
+    ]
+   }
+  },
+  {
+   "id": "review",
+   "source": "q-b25891e0",
+   "design_view": "qtypes-review",
+   "title": "Review South Park baseline",
+   "body": "The filled-state reference now starts at Leads and includes all six South Park tabs and the review desk. Approve these eight screens for the live pixel comparison, or identify the screen and change you want first.",
+   "response_mode": "single_choice",
+   "options": [
+    {
+     "label": "Approve all 8 screens",
+     "value": "approve"
+    }
+   ],
+   "card": {
+    "v": 1,
+    "kind": "review",
+    "blocks": [
+     {
+      "type": "list",
+      "style": "bullet",
+      "label": "Changed since revision 2",
+      "items": [
+       "Now starts at Leads",
+       "Eight screens, up from seven"
+      ]
+     },
+     {
+      "type": "text",
+      "text": "Approve these eight screens for the live pixel comparison, or identify the screen and change you want first."
+     }
+    ],
+    "design": {
+     "project_id": "altum",
+     "design_id": "govcon",
+     "revision_id": "1d639cff841ab274774006460ad60f9a6f727363c2dc485dda0eba08c3791080",
+     "label": "revision 3",
+     "screens": [
+      {
+       "view_id": "south-park-leads",
+       "title": "Leads",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      },
+      {
+       "view_id": "overview",
+       "title": "Overview",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      },
+      {
+       "view_id": "requirements",
+       "title": "Requirements",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      },
+      {
+       "view_id": "documents",
+       "title": "Documents",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      },
+      {
+       "view_id": "price",
+       "title": "Price and incumbent",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      },
+      {
+       "view_id": "history",
+       "title": "History",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      },
+      {
+       "view_id": "proposal-review-lead",
+       "title": "Proposal",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      },
+      {
+       "view_id": "proposal-review",
+       "title": "Review desk",
+       "blob": {
+        "sha": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mime": "image/png",
+        "bytes": 1
+       },
+       "w": 1440,
+       "h": 900
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

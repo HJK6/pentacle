@@ -203,13 +203,53 @@ ENV_ALLOWLIST = frozenset({
     "PENTACLE_STREAM_ID", "AGENT_ORCH_STREAM_ID", "AGENT_ORCH_STREAM_TOKEN_FILE",
     "PENTACLE_HOST_ID", "AGENT_ORCH_HOST_ID", "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN",
     "PENTACLE_AUTH_SSM_PARAMETER", "PENTACLE_AUTH_LOGIN_KEYCHAIN", "PENTACLE_AUTH_CLAUDE_BIN",
+    "WSL_INTEROP",
 })
 AUTH_HOME_KEYS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+
+
+def live_wsl_interop(current=None, root="/run/WSL"):
+    """A WSL Windows-interop socket that accepts a connection now, or None.
+
+    Windows executables reach the host through the socket named by WSL_INTEROP,
+    or the boot session's socket when it is unset. A dead socket accepts nothing,
+    so each Windows call (Claude Code's startup registry probe included) stalls
+    until it times out. Self-contained: WSL seat launches run its source.
+    """
+    import os, socket
+
+    def live(path):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.setblocking(False)
+        try:
+            probe.connect(path)
+            return True
+        except OSError:
+            return False
+        finally:
+            probe.close()
+
+    if current and live(current):
+        return current
+    try:
+        names = sorted((name for name in os.listdir(root) if name.endswith("_interop")),
+                       key=lambda name: (len(name), name))
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(root, name)
+        if not os.path.islink(path) and live(path):
+            return path
+    return None
 
 
 def environment(binding: Binding, base: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {key: value for key, value in (os.environ if base is None else base).items()
            if key in ENV_ALLOWLIST}
+    if binding.platform == "wsl":
+        interop = live_wsl_interop(env.get("WSL_INTEROP"))
+        if interop:
+            env["WSL_INTEROP"] = interop
     env["CODEX_HOME" if binding.provider == "codex" else "CLAUDE_CONFIG_DIR"] = binding.home
     env.pop("PENTACLE_AUTH_CLAUDE_BIN", None)
     if binding.provider == "claude" and binding.observer_executable:

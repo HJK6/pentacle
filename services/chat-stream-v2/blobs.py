@@ -553,6 +553,27 @@ class BlobStore:
             return {"type": "fetch_blob.error", "request_id": rid, "error_code": "blob_unknown"}
         return self._stream_fetch(rid, sha, path, size)
 
+    async def check_blob(self, blob: dict) -> str | None:
+        """How a card's claimed `{sha, mime, bytes}` stands against the stored blob: None when it
+        is there for `fetch_blob` (same checks) and its size and picture type match the claim,
+        "missing" when it is not, "mismatch" when the claim is wrong."""
+        await self._await_ready()
+        normalized = str(blob.get("sha") or "").lower()
+        if not _SHA_RE.fullmatch(normalized):
+            return "missing"
+        path = self._path_for(normalized)
+        size = await self._run(self._size_if_present, path)
+        if size is None or not (self.attachment_store is None
+                                or await self.attachment_store.attachment_blob_ready(normalized)):
+            return "missing"
+        try:
+            head = await self._run(self._read_slice, path, 0, 8)
+        except OSError:  # removed between the size check and the read
+            return "missing"
+        mime = "image/png" if head.startswith(b"\x89PNG\r\n\x1a\n") else (
+            "image/jpeg" if head.startswith(b"\xff\xd8\xff") else None)
+        return None if size == blob.get("bytes") and mime == blob.get("mime") else "mismatch"
+
     async def read_prompt(self, sha: str) -> str:
         """Dereference a completed prompt upload for the spawn path.
 
