@@ -911,6 +911,52 @@
     "not_applicable": null
   },
   {
+    "command": "provider upgrade",
+    "argv": [
+      "provider",
+      "upgrade",
+      "codex",
+      "0.161.0"
+    ],
+    "handler": "agent_orch.provider_cli.execute",
+    "network_entry": "account_once",
+    "not_applicable": null
+  },
+  {
+    "command": "provider status",
+    "argv": [
+      "provider",
+      "status"
+    ],
+    "handler": "agent_orch.provider_cli.execute",
+    "network_entry": "account_once",
+    "not_applicable": null
+  },
+  {
+    "command": "provider cancel",
+    "argv": [
+      "provider",
+      "cancel",
+      "codex"
+    ],
+    "handler": "agent_orch.provider_cli.execute",
+    "network_entry": "account_once",
+    "not_applicable": null
+  },
+  {
+    "command": "provider abandon",
+    "argv": [
+      "provider",
+      "abandon",
+      "codex",
+      "--ack",
+      "fixture"
+    ],
+    "handler": "agent_orch.provider_cli.execute",
+    "network_entry": "account_once",
+    "not_applicable": null
+  },
+  {
     "command": "capacity-retry",
     "argv": [
       "capacity-retry",

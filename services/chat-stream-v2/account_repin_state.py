@@ -119,8 +119,11 @@ def origin(a,value):
 
 
 def hold(a,value,now):
-    row=a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?",(value["host"],)).fetchone()
-    if not row or row["held_until"]<=now:raise AccountError("account_upgrade_hold_required")
+    from store import hold_view
+    row=hold_view(a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?",(value["host"],)).fetchone())
+    # An unscoped hold, or one scoped to this cell's provider, covers the mutation.
+    if (not row or row["held_until"]<=now
+            or row.get("provider") not in {None,value["provider"]}):raise AccountError("account_upgrade_hold_required")
     from provider_cli_maintenance import require_mutation
     selected=a._cell(value["host"],value["provider"],value["account"])
     if selected is not None:require_mutation(a,Binding(**json.loads(selected["data"])),now)
@@ -291,8 +294,8 @@ def public_status(a,value,remote,now):
     origins=origin(a,value)
     try:pin=current(a)
     except AccountError:pin=None
-    held=a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?",(value["host"],)).fetchone()
-    held=dict(held) if held else None
+    from store import hold_view
+    held=hold_view(a.conn.execute("SELECT * FROM v2_spawn_admission_hold WHERE host=?",(value["host"],)).fetchone())
     attempts=_states(a,value);hatches=rows(a,HATCH,value)
     disposition_records=disposition_snapshot(a,(*attempts,*hatches))
     dispositions={}
@@ -422,10 +425,11 @@ def _settle(a,state,proof,origins,held,now,links):
             "host_seal":seal,"origin":origins,"hold":held,"lineage":links},immutable=True)
 
 
-async def recover_links(executor,states,auth):
+async def recover_links(executor,states,auth,*,authority=None):
     """Fold only actual successful binding effects, traversing every zero-link node."""
     from account_repin import _key,_successor,_host_id,_link,_save_host
     runtime=executor.runtime;links=[]
+    authorize=authority or runtime._front_desk
     if not states:return links
     root=Binding(**states[0]["snapshot"]["binding"])
     base=root
@@ -437,7 +441,7 @@ async def recover_links(executor,states,auth):
         context={"arguments":value,"pin":state["snapshot"]["pin"],"base":asdict(base),"root":asdict(root),
             "links":links,"consumer_code_identity":state["snapshot"]["consumer_code_identity"]}
         inspected=await executor.execute(root,"repin-inspect","repin:"+value["operation_id"],value["new_generation"],reconcile=context)
-        await runtime._front_desk(auth)
+        await authorize(auth)
         if not isinstance(inspected,dict) or inspected.get("outcome")!="ok":raise AccountError("account_repin_execution_unresolved")
         receipt=inspected.get("receipt") or {}
         if inspected.get("effect")=="conflict":raise AccountError("account_repin_lineage_invalid")
@@ -461,7 +465,7 @@ async def recover_links(executor,states,auth):
         if inspected.get("effect")!="zero":raise AccountError("account_repin_execution_unresolved")
         origins,held=await runtime.run(lambda a:(origin(a,value),hold(a,value,runtime.clock())))
         sealed=await executor.execute(root,"repin-settle","repin:"+value["operation_id"],value["new_generation"],reconcile=context)
-        await runtime._front_desk(auth)
+        await authorize(auth)
         await runtime.run(lambda a:_settle(a,state,sealed,origins,held,runtime.clock(),links),settle_on_cancel=True)
     return links
 
@@ -517,12 +521,14 @@ def _commit(a,state,receipt,links,proof,now):
         return result
 
 
-async def repin(executor,message,auth):
+async def repin(executor,message,auth,*,authority=None):
+    """`authority` replaces the FD check; an upgrade operation passes its own record check."""
     from account_repin import _payload,_read,_states,_resolved,_save_host,_link
     runtime=executor.runtime
-    await runtime._front_desk(auth);value=_payload(message)
+    authorize=authority or runtime._front_desk
+    await authorize(auth);value=_payload(message)
     async with executor._host_locks.setdefault(value["host"],asyncio.Lock()):
-        await runtime._front_desk(auth)
+        await authorize(auth)
         known=await runtime.run(lambda a:_read(a,value))
         if known and known["status"]=="done":return known["result"]
         if known and await runtime.run(lambda a:_resolved(a,__import__('account_repin')._key(value))):
@@ -548,9 +554,9 @@ async def repin(executor,message,auth):
                 if s.get("status")!="done" and not _resolved(a,k)])
             if any(s.get("_untrusted") for s in previous):raise AccountError("account_repin_lineage_invalid")
             if previous:
-                try:await recover_links(executor,previous,auth)
+                try:await recover_links(executor,previous,auth,authority=authority)
                 except AccountError:pass
-        await runtime._front_desk(auth)
+        await authorize(auth)
         state,created=await runtime.run(lambda a:_begin(a,value,runtime.clock(),auth),settle_on_cancel=True)
         if state["status"]=="done":return state["result"]
         if not created:
@@ -570,8 +576,8 @@ async def repin(executor,message,auth):
         try:
             states=await runtime.run(lambda a:ancestry(a,value))
             if not created:states=states+[state]
-            links=await recover_links(executor,states,auth)
-            await runtime._front_desk(auth)
+            links=await recover_links(executor,states,auth,authority=authority)
+            await authorize(auth)
             if not created:
                 disposition=await runtime.run(lambda a:get(a,EFFECT+__import__('account_repin')._key(value)))
                 if disposition:return {"outcome":"settled","operation_id":value["operation_id"],"historical":True}
@@ -589,7 +595,7 @@ async def repin(executor,message,auth):
                 action="repin-reconcile" if links else "repin"
                 context={"root":asdict(old),"links":links} if links else {}
                 clearance=await permit(executor,old,action,"repin:"+value["operation_id"],value["new_generation"],remote,state)
-                await runtime._front_desk(auth)
+                await authorize(auth)
                 await runtime.run(lambda a:_pre_dispatch(a,state,runtime.clock()))
                 receipt=await executor.execute(old,action,"repin:"+value["operation_id"],value["new_generation"],
                     pin=state["snapshot"]["pin"],reconcile={**context,"_clearance":clearance})
@@ -606,16 +612,16 @@ async def repin(executor,message,auth):
             proof=await executor.verify_artifact(final,state["snapshot"]["pin"])
             remote=await mutation_status(executor,old)
             if remote["binding"]!=final.public():raise AccountError("account_repin_state_changed")
-            await runtime._front_desk(auth)
+            await authorize(auth)
             async with runtime.pin_lock:
                 return await runtime.run(lambda a:_commit(a,state,receipt,links,proof,runtime.clock()),settle_on_cancel=True)
         except (AccountError,asyncio.CancelledError) as exc:
             parked=await runtime.run(lambda a:_save_host(a,value,receipt if isinstance(receipt,dict) else None,str(exc) or "cancelled"),settle_on_cancel=True)
             if not isinstance(exc,asyncio.CancelledError):
                 try:
-                    await runtime._front_desk(auth)
+                    await authorize(auth)
                     ancestors=await runtime.run(lambda a:ancestry(a,value))
-                    await recover_links(executor,ancestors+[parked],auth)
+                    await recover_links(executor,ancestors+[parked],auth,authority=authority)
                 except AccountError:pass
             raise
 

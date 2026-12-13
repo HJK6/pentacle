@@ -483,15 +483,44 @@ def _spawn_reservation(conn: sqlite3.Connection, host: str, name: str,
     return None if _spawn_cancelled(conn, host, name, request_id) else row
 
 
-def _admission_held(conn: sqlite3.Connection, host: str, now: float) -> bool:
-    """Is a spawn admission freeze active for `host` right now? Read inside the
-    admitting store txn (QA cycle-3 astra-[3]) so the hold check and the claim
-    are ONE serialized operation -- a freeze set between a separate pre-check
-    and the claim can no longer let a new admission slip through."""
+def hold_view(row: Any) -> dict[str, Any] | None:
+    """A hold row as callers compare and digest it. A NULL provider scope is
+    omitted, so every unscoped hold digest is byte-identical to the
+    pre-scope schema."""
+    if row is None:
+        return None
+    value = dict(row)
+    if value.get("provider") is None:
+        value.pop("provider", None)
+    return value
+
+
+def hold_applies(row: Any, provider: str | None) -> bool:
+    """A NULL scope holds every provider. A scoped hold refuses only spawns
+    whose resolved provider equals it; an unresolved provider counts as a match."""
+    scope = dict(row).get("provider") if row is not None else None
+    return scope is None or not provider or scope == provider
+
+
+def _canary_admitted(conn: sqlite3.Connection, admits: Callable[..., Any] | None,
+                     canary: dict[str, Any] | None, now: float, host: str, session_name: str) -> Any:
+    """The wired upgrade hook's verdict on a held canary; with no hook or no canary, None (refused)."""
+    if admits is None or canary is None:
+        return None
+    return admits(conn, canary, now, host=host, session_name=session_name)
+
+
+def _admission_held(conn: sqlite3.Connection, host: str, now: float,
+                    provider: str | None = None) -> bool:
+    """Is a spawn admission freeze active for `host` and `provider` right now?
+    Read inside the admitting store txn (QA cycle-3 astra-[3]) so the hold
+    check and the claim are ONE serialized operation -- a freeze set between a
+    separate pre-check and the claim can no longer let a new admission slip
+    through."""
     row = conn.execute(
-        "SELECT held_until FROM v2_spawn_admission_hold WHERE host=?", (host,)
+        "SELECT held_until, provider FROM v2_spawn_admission_hold WHERE host=?", (host,)
     ).fetchone()
-    return row is not None and float(row["held_until"]) >= now
+    return row is not None and float(row["held_until"]) >= now and hold_applies(row, provider)
 
 
 def _initial_admission_paused(conn: sqlite3.Connection) -> bool:
@@ -2611,7 +2640,8 @@ CREATE TABLE IF NOT EXISTS v2_spawn_admission_hold (
     host TEXT PRIMARY KEY,
     held_until REAL NOT NULL,
     reason TEXT,
-    set_at REAL NOT NULL
+    set_at REAL NOT NULL,
+    provider TEXT
 )
 """
 # readiness_timed_out (spawn_outcomes coverage/semantics spec, Defect 2): 1 when
@@ -3199,6 +3229,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 "WHERE state='cancelled'"
             )
             conn.execute(SPAWN_ADMISSION_HOLD_DDL)
+            # NULL keeps the all-provider meaning; only an upgrade operation scopes a hold.
+            if "provider" not in {r[1] for r in conn.execute("PRAGMA table_info(v2_spawn_admission_hold)")}:
+                conn.execute("ALTER TABLE v2_spawn_admission_hold ADD COLUMN provider TEXT")
             from maintenance_delegation import DDL as MAINTENANCE_DELEGATIONS_DDL
             conn.execute(MAINTENANCE_DELEGATIONS_DDL)
             conn.execute(SPAWN_OUTCOME_REQUEST_INDEX_DDL)
@@ -5888,6 +5921,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         idempotency_key: str = "", request_payload_hash: str = "",
         refuse_if_held: bool = False,
         commissioner_check: SpawnCommissionerCheck | None = None,
+        admission_provider: str | None = None,
+        upgrade_canary: dict[str, Any] | None = None,
+        upgrade_canary_admits: Callable[..., Any] | None = None,
     ) -> bool:
         """Atomically claim `host:session_name`. False if a live session holds
         it, an unexpired reservation exists, OR (with `refuse_if_held`, the
@@ -5910,9 +5946,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return False
             # The keyless path is always a NEW admission (no replay), so a live
             # hold refuses it in this same serialized txn.
-            if refuse_if_held and _admission_held(conn, host, now):
-                conn.commit()
-                return False
+            if refuse_if_held and _admission_held(conn, host, now, admission_provider):
+                if _canary_admitted(conn, upgrade_canary_admits, upgrade_canary, now, host, session_name) is None:
+                    conn.commit()
+                    return False
             # INV-6 (intent-aware expiry): sweep only reservations that are BOTH
             # pane-less (`tmux_created = 0`) AND intent-less (`payload IS NULL`).
             # A payload is a persisted spawn intent — a recovery handle for a
@@ -7084,10 +7121,10 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
     ) -> None:
         def _op(conn: sqlite3.Connection) -> None:
             conn.execute(
-                "INSERT INTO v2_spawn_admission_hold (host, held_until, reason, set_at)"
-                " VALUES (?,?,?,?)"
+                "INSERT INTO v2_spawn_admission_hold (host, held_until, reason, set_at, provider)"
+                " VALUES (?,?,?,?,NULL)"
                 " ON CONFLICT(host) DO UPDATE SET held_until=excluded.held_until,"
-                " reason=excluded.reason, set_at=excluded.set_at",
+                " reason=excluded.reason, set_at=excluded.set_at, provider=NULL",
                 (host, float(held_until), reason or None, time.time()),
             )
             conn.commit()
@@ -7105,7 +7142,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         """Active hold for `host`, or None. An expired hold is swept so a
         forgotten freeze never wedges admission."""
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = _row(conn.execute(
+            row = hold_view(conn.execute(
                 "SELECT * FROM v2_spawn_admission_hold WHERE host=?", (host,)
             ).fetchone())
             if row is None:
@@ -7145,6 +7182,9 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         nonce: str = "", owner_instance_id: str = "", refuse_if_held: bool = False,
         qualification_message: dict[str, Any] | None = None,
         commissioner_check: SpawnCommissionerCheck | None = None,
+        admission_provider: str | None = None,
+        upgrade_canary: dict[str, Any] | None = None,
+        upgrade_canary_admits: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Atomically resolve a keyed spawn in ONE single-writer op — closing the
         lookup-then-reserve race that let concurrent / re-fired same-key spawns
@@ -7207,8 +7247,11 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                         or qualification_message["session_name"] != session_name):
                     conn.commit()
                     return {"status": "frozen"}
-            if _initial_admission_paused(conn) or (refuse_if_held and _admission_held(conn, host, now)
-                                                   and qualification is None):
+            canary = None
+            if refuse_if_held and qualification is None and _admission_held(conn, host, now, admission_provider):
+                canary = _canary_admitted(conn, upgrade_canary_admits, upgrade_canary, now, host, session_name)
+            if _initial_admission_paused(conn) or (refuse_if_held and _admission_held(conn, host, now, admission_provider)
+                                                   and qualification is None and canary is None):
                 conn.commit()
                 return {"status": "frozen"}
             # No prior claim for this key (or keyless): reserve exactly as

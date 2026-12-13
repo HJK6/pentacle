@@ -93,6 +93,15 @@ def test_each_window_kind_listed_exit_3(tmp_path, kind):
         assert reply["holds"][0]["owner_stream"] == "hostx:v2-fd"
 
 
+def test_provider_scoped_freeze_keeps_its_provider(tmp_path):
+    def seed(conn, now):
+        conn.execute("INSERT INTO v2_spawn_admission_hold(host, held_until, reason, set_at, provider) "
+                     "VALUES(?,?,?,?,?)", ("hostx", now + 600, "cli upgrade", now, "codex"))
+
+    reply = _with_store(tmp_path, seed, _verb)
+    assert reply["admission"][0]["provider"] == "codex"
+
+
 def test_expired_screen_lease_excluded(tmp_path):
     def seed(conn, now):
         _expired_rows(conn, now)

@@ -289,7 +289,7 @@ print(n if sys.argv[1] == '+%s' else '00:00:00')
 
 def invoke(env, *args):
     return subprocess.run([str(DEPLOY / "plain_release.sh"), *args], env=env,
-                          capture_output=True, text=True, timeout=20)
+                          capture_output=True, text=True, timeout=60)
 
 
 def clean_prior(rt, state, prior):

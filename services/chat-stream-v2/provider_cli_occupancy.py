@@ -343,6 +343,14 @@ def status(host, binding, launchers, *, mutation_state=True,pin=None):
         "code_identity":code_identity(),"pin_digest":pin_digest}
 
 
+def named(result):
+    """The launcher-status view: each unmanaged row names its executed path, None once it has exited."""
+    def path(pid):
+        try:return _native_executable(pid)
+        except AccountError:return None
+    return {**result,"unmanaged":[{**row,"path":path(row["pid"])} for row in result["unmanaged"]]}
+
+
 def assert_drained(host, binding, launchers):
     # B5 must be able to supersede untrusted old journals. Occupancy proves
     # only processes; the mutation protocol separately owns causes and seals.
