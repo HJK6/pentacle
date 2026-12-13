@@ -328,15 +328,20 @@ ADVERSE_TERMINAL_REASONS = (
     "unproved_after_deadline", "submission_proof_unavailable", "retry_budget_exhausted",
     "tell_row_missing", "unconfirmed_after_bound",
 )
-# outbound_notices._TERMINAL_CODES minus account_pool_control.POOL_ERRORS (pinned by test).
+# Feature-owned supersessions: the notice's subject was answered or replaced,
+# so nothing needed is lost. comms raises the ruling case as unknown_session.
+SUPERSESSION_TRANSPORT_CODES = frozenset({"assistant_ruling_overdue_stale", "pool_notice_stale"})
+SUPERSESSION_REASONS = ("ruling request no longer pending",)
+# outbound_notices._TERMINAL_CODES minus account_pool_control.POOL_ERRORS and
+# the supersession codes (pinned by test).
 ADVERSE_TRANSPORT_CODES = frozenset({
-    "assistant_ruling_overdue_stale", "pool_notice_stale", "bad_request", "from_stream_id_forbidden",
+    "bad_request", "from_stream_id_forbidden",
     "seat_closed_by_account_control", "tell_id_conflict", "unsupported_host", "unknown_session",
 })
 
 
 def adverse_terminal(kind: str, reason: str, transport_code: str | None) -> bool:
-    if kind == DELIVERY_OUTCOME_KIND:
+    if kind == DELIVERY_OUTCOME_KIND or reason.startswith(SUPERSESSION_REASONS):
         return False
     return reason.startswith(ADVERSE_TERMINAL_REASONS) or transport_code in ADVERSE_TRANSPORT_CODES
 
@@ -3263,6 +3268,9 @@ class _RoutingStoreMixin:
                     return False
                 row = dict(conn.execute(
                     "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)).fetchone())
+                if reason.startswith("unproved_after_deadline") and row["tell_id"]:
+                    from store import settle_linked_tell_conn
+                    settle_linked_tell_conn(conn, row["tell_id"])
                 if adverse_terminal(row["kind"], reason, terminal_transport_code):
                     enqueue_delivery_outcome_conn(conn, row, reason[:400])
                 return True

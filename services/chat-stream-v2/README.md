@@ -304,7 +304,8 @@ input keeps its original IDs and is never resent.
   and a closed recipient's `retry_budget_exhausted`. Proof that is still
   unknown then settles as unproved, never as absence. Proof that arrives
   later is recorded as `late_proof` in the notice metadata, and the terminal
-  state stays as it was.
+  state stays as it was. The tell row the notice owns settles in the same
+  transaction, so `agent-orch ledger get` shows the same outcome.
 - A managed desk copy settles in the same step that applies its attempt
   bound, with `settlement_basis` `settle_deadline_passed`.
 - A standalone `tell` that no outbox notice owns settles in the queue's
@@ -313,7 +314,10 @@ input keeps its original IDs and is never resent.
   `unproved_after_deadline` with `do_not_resubmit` kept. Proof that commits
   first wins. Proof promoted afterwards is recorded on the same row as
   `late_proof`.
-- A standalone `send` settles in the same pass. The pass appends one
+- A standalone `send` settles in the same pass. Tells and sends each get at
+  least 16 of the 32 rows when both are waiting, and each family resumes
+  after the last row it read, so rows the writer refuses cannot starve later
+  ones. The pass appends one
   `accepted` receipt row with delivery `unproved_after_deadline` for the
   effective pending attempt, read from the paired archive history, and keeps
   the receipt ID, attempts and identity. `agent-orch send-receipt` then shows
@@ -335,7 +339,9 @@ carrier the stream named in its thread subject. A report notice's outcome
 goes to its parent, and a notice with no recorded sender reports to its own
 recipient, which follows the current front desk at claim. Pool refusals,
 suppression, hold and drop dispositions and feature supersessions enqueue
-nothing, and an outcome notice never produces another.
+nothing, and an outcome notice never produces another. The supersessions are
+`assistant_ruling_overdue_stale`, `pool_notice_stale` and a lane ruling
+request that ends `unknown_session` because the ruling is no longer pending.
 
 While a pane step is in flight the delivering drain renews its claim lease,
 so a periodic reclaim cannot start a second attempt. Delivered callbacks run

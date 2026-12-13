@@ -38,17 +38,17 @@ class _ReplyComms:
 
 
 class _CodedError(Exception):
-    def __init__(self, code: str) -> None:
-        super().__init__(f"{code}: recipient gone")
+    def __init__(self, code: str, message: str | None = None) -> None:
+        super().__init__(message or f"{code}: recipient gone")
         self.code = code
 
 
 class _RaisingComms:
-    def __init__(self, code: str) -> None:
-        self.code = code
+    def __init__(self, code: str, message: str | None = None) -> None:
+        self.code, self.message = code, message
 
     async def deliver_outbound_notice(self, message: dict, *, check_existing: bool = False) -> dict:
-        raise _CodedError(self.code)
+        raise _CodedError(self.code, self.message)
 
 
 @pytest.fixture
@@ -62,17 +62,17 @@ def _run(body):
         store = Store(":memory:")
         store.start()
         try:
-            sessions = assemble_sessions(store, local_host="hosta")
-            await sessions.open("hosta", "parent", provider="codex")
-            await sessions.open("hosta", "child", provider="codex")
+            sessions = assemble_sessions(store, local_host="fixture-host")
+            await sessions.open("fixture-host", "parent", provider="codex")
+            await sessions.open("fixture-host", "child", provider="codex")
             return await body(store)
         finally:
             store.stop()
     return asyncio.run(run())
 
 
-async def _enqueue(queue, notice_id, *, kind="test", age_s=60.0, source="hosta:child",
-                   recipient="hosta:parent"):
+async def _enqueue(queue, notice_id, *, kind="test", age_s=60.0, source="fixture-host:child",
+                   recipient="fixture-host:parent"):
     return await queue.enqueue(
         kind=kind, dedupe_key=f"{kind}:{notice_id}", recipient_stream_id=recipient,
         tell_id=notice_id, body="durable body", source_stream_id=source,
@@ -154,10 +154,10 @@ def test_adverse_terminal_enqueues_one_outcome_in_same_transaction(clock, monkey
         outcomes = {o["dedupe_key"]: o for o in await _outcomes(store)}
         assert set(outcomes) == {"outcome:n-out", "outcome:n-rep-out"}
         # Sender for an ordinary tell; the parent (recipient) for a report notice.
-        assert outcomes["outcome:n-out"]["recipient_stream_id"] == "hosta:child"
-        assert outcomes["outcome:n-rep-out"]["recipient_stream_id"] == "hosta:parent"
+        assert outcomes["outcome:n-out"]["recipient_stream_id"] == "fixture-host:child"
+        assert outcomes["outcome:n-rep-out"]["recipient_stream_id"] == "fixture-host:parent"
         text = outcomes["outcome:n-out"]["body"]
-        for part in ("n-out", "test", "hosta:parent", "unproved_after_deadline", "next_action"):
+        for part in ("n-out", "test", "fixture-host:parent", "unproved_after_deadline", "next_action"):
             assert part in text
 
         # Atomicity: a failing outcome insert rolls the terminal write back.
@@ -181,12 +181,29 @@ def test_transport_terminal_enqueues_one_outcome(clock):
     _run(body)
 
 
+@pytest.mark.parametrize("code,message", [
+    ("unknown_session", "ruling request no longer pending"),
+    ("assistant_ruling_overdue_stale", "overdue ruling notice is no longer current"),
+    ("pool_notice_stale", "pool_notice_stale"),
+])
+def test_supersession_terminal_enqueues_nothing(clock, code, message):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _RaisingComms(code, message), config=_config())
+        await _enqueue(queue, "n-superseded", age_s=1.0)
+        await queue.deliver_now("n-superseded")
+        assert (await _row(store, "n-superseded"))["terminal_at"]
+        assert await _outcomes(store) == []
+    _run(body)
+
+
 def test_pool_refusal_enqueues_nothing(clock):
     _excluded_terminal_enqueues_nothing({"error_code": "pool_at_cap"})
 
 
-def test_persisted_suppressed_enqueues_nothing(clock):
-    _excluded_terminal_enqueues_nothing({"assistant_backend_ingress": "persisted_suppressed"})
+@pytest.mark.parametrize("disposition", [None, "hold", "drop"])
+def test_persisted_suppressed_enqueues_nothing(clock, disposition):
+    _excluded_terminal_enqueues_nothing({"assistant_backend_ingress": "persisted_suppressed",
+                                         "front_desk_disposition": disposition})
 
 
 def _excluded_terminal_enqueues_nothing(reply):
@@ -286,7 +303,8 @@ def test_reclaim_after_lease_expiry_fires_no_second_callback(clock):
 
 def test_adverse_transport_codes_track_terminal_codes_minus_pool_refusals():
     from account_pool_control import POOL_ERRORS
-    assert store_routing.ADVERSE_TRANSPORT_CODES == notices_module._TERMINAL_CODES - POOL_ERRORS
+    assert store_routing.ADVERSE_TRANSPORT_CODES == (
+        notices_module._TERMINAL_CODES - POOL_ERRORS - store_routing.SUPERSESSION_TRANSPORT_CODES)
 
 
 # Managed desk copies -----------------------------------------------------
@@ -424,7 +442,7 @@ def test_audit_outbox_lists_terminal_and_overdue_rows(tmp_path):
 
 async def _pending_tell(store, tell_id, *, age_s):
     from comms import payload_digest
-    target, body = "hosta:parent", f"standalone {tell_id}"
+    target, body = "fixture-host:parent", f"standalone {tell_id}"
     reply = {"type": "tell.ok", "tell_id": tell_id, "to_stream_id": target,
              "delivery_status": "committed_pending_proof", "submission_confirmed": False,
              "submission_attempts": 1, "do_not_resubmit": True, "proof_state": "pending",
@@ -450,6 +468,59 @@ def test_standalone_tell_receipt_settles_after_deadline(clock):
             assert saved[part]["do_not_resubmit"] is True
             assert saved[part]["confirmation_pending"] is False
         assert (await store.get_tell_delivery("t-new"))["reply"]["confirmation_status"] == "pending"
+        assert await queue.settle_expired_receipts() == []
+    _run(body)
+
+
+async def _poison_tell(store, tell_id):
+    """Pending on the reply but not on the delivery: the writer refuses it."""
+    await _pending_tell(store, tell_id, age_s=PAST + 60.0)
+    await store.submit(lambda conn: (conn.execute(
+        "UPDATE v2_tell_deliveries SET reply=json_set(reply,'$.delivery.delivery_status','delivered') "
+        "WHERE tell_id=?", (tell_id,)), conn.commit()))
+
+
+def test_writer_refused_tells_do_not_starve_later_receipts(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        for index in range(notices_module.NOTICE_MAX_PER_PASS):
+            await _poison_tell(store, f"t-poison-{index:02d}")
+        await _pending_tell(store, "t-later", age_s=PAST)
+        await _pending_send(store, "s-later", age_s=PAST)
+        settled = []
+        for _ in range(3):
+            settled += await queue.settle_expired_receipts()
+        assert sorted(settled) == ["send:fixture-host:parent:s-later", "t-later"]
+        assert (await store.get_tell_delivery("t-poison-00"))["reply"]["confirmation_status"] == "pending"
+    _run(body)
+
+
+def test_tells_at_the_cap_leave_room_for_sends(clock):
+    async def body(store):
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        for index in range(notices_module.NOTICE_MAX_PER_PASS + 1):
+            await _pending_tell(store, f"t-cap-{index:02d}", age_s=PAST)
+        await _pending_send(store, "s-cap", age_s=PAST)
+        first = await queue.settle_expired_receipts()
+        assert len(first) == notices_module.NOTICE_MAX_PER_PASS
+        assert "send:fixture-host:parent:s-cap" in first
+    _run(body)
+
+
+def test_outbox_settlement_settles_its_linked_tell_row(clock):
+    async def body(store):
+        comms = _ReplyComms({"type": "tell.ok", "delivery_status": "proof_pending",
+                             "submission_confirmed": False, "proof_state": "pending"})
+        queue = OutboundNoticeQueue(store, comms, config=_config())
+        await _enqueue(queue, "n-linked-row", age_s=PAST)
+        await _pending_tell(store, "n-linked-row", age_s=PAST)
+        await queue.deliver_now("n-linked-row")
+        assert (await _row(store, "n-linked-row"))["terminal_reason"].startswith("unproved_after_deadline")
+        saved = await store.get_tell_delivery("n-linked-row")
+        for part in ("reply", "delivery"):
+            assert saved[part]["confirmation_status"] == "unproved_after_deadline"
+            assert saved[part]["confirmation_pending"] is False
+            assert saved[part]["do_not_resubmit"] is True
         assert await queue.settle_expired_receipts() == []
     _run(body)
 
@@ -546,13 +617,13 @@ def test_replaced_recipient_routes_to_current_seat(tmp_path):
 
 def test_outcome_to_closed_sender_is_dropped_with_log_line(clock, caplog):
     async def body(store):
-        await store.mark_closed("hosta", "child", closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
+        await store.mark_closed("fixture-host", "child", closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
                                 expected_generation=None)
         queue = OutboundNoticeQueue(store, _RaisingComms("unknown_session"), config=_config())
         await _enqueue(queue, "n-closed", age_s=1.0)
         await queue.deliver_now("n-closed")
         [outcome] = await _outcomes(store)
-        assert outcome["recipient_stream_id"] == "hosta:child"
+        assert outcome["recipient_stream_id"] == "fixture-host:child"
         with caplog.at_level("WARNING"):
             await queue.deliver_now(outcome["notice_id"])
         assert (await _row(store, outcome["notice_id"]))["terminal_at"]
@@ -572,7 +643,7 @@ def test_notification_answer_keeps_its_bound_before_the_deadline(clock):
 
 def test_closed_recipient_negative_keeps_retry_budget_terminal(clock):
     async def body(store):
-        await store.mark_closed("hosta", "parent", closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
+        await store.mark_closed("fixture-host", "parent", closed_at="2026-12-13T00:00:00Z", pane_status="pane_dead",
                                 expected_generation=None)
         queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
         await _enqueue(queue, "n-neg", age_s=PAST)
@@ -599,7 +670,7 @@ def _send_run(body):
 async def _pending_send(store, request, *, age_s):
     import time
     await store.append_send_receipt(
-        to_stream_id="hosta:parent", request_id=request, receipt_id=f"r-{request}", state="accepted",
+        to_stream_id="fixture-host:parent", request_id=request, receipt_id=f"r-{request}", state="accepted",
         wire_text="send body", display_text="send body", attachments=[], delivery="committed_pending_proof",
         submission_confirmed=False, reason="submit_unconfirmed", attempts=1,
         created_at=notices_module._iso_from_epoch(time.time() - age_s))
@@ -615,14 +686,14 @@ def test_standalone_send_receipt_settles_after_deadline():
         queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
         await _pending_send(store, "s-old", age_s=PAST)
         await _pending_send(store, "s-new", age_s=60.0)
-        assert await queue.settle_expired_receipts() == ["send:hosta:parent:s-old"]
-        receipt = await store.get_send_receipt("hosta:parent", "s-old")
+        assert await queue.settle_expired_receipts() == ["send:fixture-host:parent:s-old"]
+        receipt = await store.get_send_receipt("fixture-host:parent", "s-old")
         assert (receipt["state"], receipt["delivery"], receipt["receipt_id"], receipt["attempts"]) == (
             "accepted", "unproved_after_deadline", "r-s-old", 1)
         assert receipt["confirmation_status"] == "unproved_after_deadline"
         assert receipt["confirmation_pending"] is False and receipt["do_not_resubmit"] is True
         assert receipt["submission_confirmed"] is False
-        assert (await store.get_send_receipt("hosta:parent", "s-new"))["delivery"] == "committed_pending_proof"
+        assert (await store.get_send_receipt("fixture-host:parent", "s-new"))["delivery"] == "committed_pending_proof"
         rows = await _send_rows(store, "s-old")
         assert await queue.settle_expired_receipts() == []
         assert await _send_rows(store, "s-old") == rows == 2
@@ -634,11 +705,11 @@ def test_send_proof_before_settlement_wins():
         queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
         await _pending_send(store, "s-proved", age_s=PAST)
         await store.append_send_receipt(
-            to_stream_id="hosta:parent", request_id="s-proved", receipt_id="r-s-proved", state="landed",
+            to_stream_id="fixture-host:parent", request_id="s-proved", receipt_id="r-s-proved", state="landed",
             wire_text="send body", display_text="send body", attachments=[], delivery="landed",
             submission_confirmed=True, attempts=1)
         assert await queue.settle_expired_receipts() == []
-        assert (await store.get_send_receipt("hosta:parent", "s-proved"))["delivery"] == "landed"
+        assert (await store.get_send_receipt("fixture-host:parent", "s-proved"))["delivery"] == "landed"
     _send_run(body)
 
 
@@ -651,19 +722,19 @@ def test_report_notice_open_generation_settles_with_and_without_awaiter(awaiter)
         store = Store(":memory:")
         store.start()
         try:
-            sessions = assemble_sessions(store, local_host="hosta")
-            await sessions.open("hosta", "parent", provider="shell")
-            await sessions.open("hosta", "child", provider="shell", parent_stream_id="hosta:parent")
+            sessions = assemble_sessions(store, local_host="fixture-host")
+            await sessions.open("fixture-host", "parent", provider="shell")
+            await sessions.open("fixture-host", "child", provider="shell", parent_stream_id="fixture-host:parent")
             comms = _PendingComms()
             queue = OutboundNoticeQueue(store, comms, config=_config())
             ledger = Ledger(store, sessions=sessions, comms=comms, outbound=queue)
             if awaiter:
-                assert (await store.register_awaiter("hosta:child", 7))["outcome"] == "pending"
+                assert (await store.register_awaiter("fixture-host:child", 7))["outcome"] == "pending"
             row = await store.put_report({
-                "report_id": "report-settle", "from_stream_id": "hosta:child", "to_stream_id": "hosta:parent",
+                "report_id": "report-settle", "from_stream_id": "fixture-host:child", "to_stream_id": "fixture-host:parent",
                 "msg_id": 7, "status": "done", "summary": "finished", "findings": [], "no_findings": True,
                 "next_action": "none", "ingested_at": "2026-12-13T00:00:00Z",
-            }, routing_snapshot=await ledger._report_routing_snapshot("hosta:child"))
+            }, routing_snapshot=await ledger._report_routing_snapshot("fixture-host:child"))
             await ledger._announce_child_report_ready(row)
             notice_id = child_report_ready_tell_id("report-settle")
             await store.submit(lambda conn: (conn.execute(
@@ -674,7 +745,7 @@ def test_report_notice_open_generation_settles_with_and_without_awaiter(awaiter)
             assert settled["terminal_reason"].startswith("unproved_after_deadline")
             assert settled["tell_id"] == notice_id
             [outcome] = await _outcomes(store)
-            assert outcome["recipient_stream_id"] == "hosta:parent"
+            assert outcome["recipient_stream_id"] == "fixture-host:parent"
         finally:
             store.stop()
 
@@ -715,7 +786,7 @@ def test_existing_outcome_with_other_payload_keeps_the_terminal(clock):
     async def body(store):
         queue = OutboundNoticeQueue(store, _RaisingComms("unknown_session"), config=_config())
         await _enqueue(queue, "n-dupe", age_s=1.0)
-        await queue.enqueue(kind="delivery_outcome", dedupe_key="outcome:n-dupe", recipient_stream_id="hosta:child",
+        await queue.enqueue(kind="delivery_outcome", dedupe_key="outcome:n-dupe", recipient_stream_id="fixture-host:child",
                             tell_id="outcome:n-dupe", body="earlier outcome")
         await queue.deliver_now("n-dupe")
         assert (await _row(store, "n-dupe"))["terminal_at"]
@@ -754,13 +825,13 @@ def test_standalone_non_text_send_settles_after_deadline(kind):
         queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
         attachments = [{"name": "a.png", "media_type": "image/png", "bytes": 3}]
         await store.append_send_receipt(
-            to_stream_id="hosta:parent", request_id="s-img", receipt_id="r-s-img", state="accepted",
+            to_stream_id="fixture-host:parent", request_id="s-img", receipt_id="r-s-img", state="accepted",
             wire_text="see attached", display_text="see attached" if kind == "attachment" else "",
             attachments=attachments, delivery="committed_pending_proof", submission_confirmed=False,
             reason="submit_unconfirmed", attempts=1, content_kind=kind if kind == "image" else None,
             created_at=notices_module._iso_from_epoch(time.time() - PAST))
-        assert await queue.settle_expired_receipts() == ["send:hosta:parent:s-img"]
-        receipt = await store.get_send_receipt("hosta:parent", "s-img")
+        assert await queue.settle_expired_receipts() == ["send:fixture-host:parent:s-img"]
+        receipt = await store.get_send_receipt("fixture-host:parent", "s-img")
         assert receipt["delivery"] == "unproved_after_deadline" and receipt["do_not_resubmit"] is True
         assert await queue.settle_expired_receipts() == []
     _send_run(body)
@@ -771,12 +842,12 @@ def test_bare_send_admission_does_not_settle():
         import time
         queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
         await store.append_send_receipt(
-            to_stream_id="hosta:parent", request_id="s-admit", receipt_id="r-s-admit", state="accepted",
+            to_stream_id="fixture-host:parent", request_id="s-admit", receipt_id="r-s-admit", state="accepted",
             wire_text="claimed", display_text="claimed", attachments=[], delivery="accepted",
             submission_confirmed=False, attempts=0,
             created_at=notices_module._iso_from_epoch(time.time() - PAST))
         assert await queue.settle_expired_receipts() == []
-        assert (await store.get_send_receipt("hosta:parent", "s-admit"))["delivery"] != "unproved_after_deadline"
+        assert (await store.get_send_receipt("fixture-host:parent", "s-admit"))["delivery"] != "unproved_after_deadline"
     _send_run(body)
 
 
@@ -787,7 +858,7 @@ def test_linked_tell_proved_just_before_expiry_keeps_delivered_path(clock):
                 from comms import payload_digest
                 reply = {"tell_id": message["tell_id"], "delivery_status": "delivered", "submission_confirmed": True}
                 await store.put_tell_delivery(message["tell_id"], {
-                    "payload_digest": payload_digest("hosta:parent", "x"), "reply": reply, "delivery": reply})
+                    "payload_digest": payload_digest("fixture-host:parent", "x"), "reply": reply, "delivery": reply})
                 return {"type": "tell.ok", "delivery_status": "proof_pending", "submission_confirmed": False,
                         "proof_state": "pending"}
 

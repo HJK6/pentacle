@@ -995,28 +995,58 @@ def _send_receipt_row(
     return result
 
 
+def _pending_tell_payload(payload):
+    """The tell envelope is committed and still awaits proof."""
+    reply, delivery = payload.get("reply"), payload.get("delivery")
+    return (isinstance(reply, dict) and isinstance(delivery, dict)
+            and reply.get("confirmation_status") == "pending"
+            and reply.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
+            and delivery.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES)
+
+
+def _mark_tell_unproved(payload):
+    for part in (payload["reply"], payload["delivery"]):
+        part.update(confirmation_status="unproved_after_deadline", confirmation_pending=False)
+    payload["reply"]["settled_unproved_at"] = iso_now()
+
+
 def _expired_standalone_tell(conn, tell_id, created_at, payload, cutoff):
     """A committed tell still pending proof, created before ``cutoff``, that no
     outbox notice owns (those settle with their notice)."""
-    reply, delivery = payload.get("reply") or {}, payload.get("delivery") or {}
-    return (float(created_at) < float(cutoff)
-            and reply.get("confirmation_status") == "pending"
-            and reply.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
-            and delivery.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
+    return (float(created_at) < float(cutoff) and _pending_tell_payload(payload)
             and conn.execute("SELECT 1 FROM v2_outbound_notices WHERE tell_id=?", (tell_id,)).fetchone() is None)
 
 
-def expired_tell_candidates(conn, cutoff, limit):
-    """Read-only: standalone pending tells past ``cutoff``, oldest first."""
+def settle_linked_tell_conn(conn, tell_id):
+    """Settle the pending tell row an outbox notice owns, in the notice's
+    unproved terminal transaction; any other state is left alone."""
+    row = conn.execute("SELECT reply FROM v2_tell_deliveries WHERE tell_id=?", (tell_id,)).fetchone()
+    try:
+        payload = json.loads(row["reply"]) if row is not None else None
+    except (TypeError, ValueError):
+        return
+    if isinstance(payload, dict) and _pending_tell_payload(payload):
+        _mark_tell_unproved(payload)
+        conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                     (json.dumps(payload, separators=(",", ":")), tell_id))
+
+
+def expired_tell_candidates(conn, cutoff, limit, after_rowid=0):
+    """Read-only: (rowid, tell_id, digest) of standalone pending tells past
+    ``cutoff`` after ``after_rowid``, oldest first. Mirrors the writer's
+    predicate; the caller's cursor keeps a refused row from starving later ones."""
     marks = ",".join("?" for _ in COMMITTED_PENDING_PROOF_STATUSES)
-    return [(str(row[0]), str(row[1])) for row in conn.execute(
-        "SELECT tell_id, json_extract(reply,'$.payload_digest') FROM v2_tell_deliveries "
-        "WHERE created_at<? AND json_valid(reply) "
+    statuses = sorted(COMMITTED_PENDING_PROOF_STATUSES)
+    return [(int(row[0]), str(row[1]), str(row[2])) for row in conn.execute(
+        "SELECT rowid, tell_id, json_extract(reply,'$.payload_digest') FROM v2_tell_deliveries "
+        "WHERE rowid>? AND created_at<? AND json_valid(reply) "
+        "AND json_type(reply,'$.payload_digest')='text' "
         "AND json_extract(reply,'$.reply.confirmation_status')='pending' "
         f"AND json_extract(reply,'$.reply.delivery_status') IN ({marks}) "
+        f"AND json_extract(reply,'$.delivery.delivery_status') IN ({marks}) "
         "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id) "
-        "ORDER BY created_at LIMIT ?",
-        (float(cutoff), *sorted(COMMITTED_PENDING_PROOF_STATUSES), max(1, int(limit))))]
+        "ORDER BY rowid LIMIT ?",
+        (int(after_rowid), float(cutoff), *statuses, *statuses, max(1, int(limit))))]
 
 
 SEND_UNPROVED_DELIVERY = "unproved_after_deadline"
@@ -1026,19 +1056,20 @@ def _send_late_proof(row):
     return row["delivery"] == SEND_UNPROVED_DELIVERY and (row["reason"] or "").startswith("late_proof:")
 
 
-def expired_send_candidates(conn, cutoff, limit):
-    """Read-only: (target, request) whose newest hot row is a pending text send
-    older than ``cutoff`` (ISO). The writer rechecks the effective attempt."""
+def expired_send_candidates(conn, cutoff, limit, after_rowid=0):
+    """Read-only: (rowid, target, request) whose newest hot row is a pending
+    send older than ``cutoff`` (ISO), after ``after_rowid``. The writer
+    rechecks the effective attempt; the caller's cursor moves past refusals."""
     from receipt_proof import PENDING_DELIVERIES
     marks = ",".join("?" for _ in PENDING_DELIVERIES)
-    return [(str(row[0]), str(row[1])) for row in conn.execute(
-        "SELECT r.to_stream_id, r.request_id FROM v2_send_receipts r "
-        f"WHERE r.state='accepted' AND r.delivery IN ({marks}) AND r.delivery!='accepted' AND r.created_at<? "
+    return [(int(row[0]), str(row[1]), str(row[2])) for row in conn.execute(
+        "SELECT r.rowid, r.to_stream_id, r.request_id FROM v2_send_receipts r "
+        f"WHERE r.rowid>? AND r.state='accepted' AND r.delivery IN ({marks}) AND r.delivery!='accepted' AND r.created_at<? "
         "AND COALESCE(r.reason,'') NOT LIKE 'coalesced_replay:%' AND COALESCE(r.reason,'')!='front_desk_held' "
         "AND r.rowid=(SELECT MAX(x.rowid) FROM v2_send_receipts x "
         "WHERE x.to_stream_id=r.to_stream_id AND x.request_id=r.request_id) "
         "ORDER BY r.rowid LIMIT ?",
-        (*sorted(PENDING_DELIVERIES), str(cutoff), max(1, int(limit))))]
+        (int(after_rowid), *sorted(PENDING_DELIVERIES), str(cutoff), max(1, int(limit))))]
 
 
 def _settle_unproved_send_conn(conn, target, request, cutoff):
@@ -6805,10 +6836,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                                                     settle_unproved_before):
                         conn.rollback()
                         return None
-                    settled_at = iso_now()
-                    for part in (reply, delivery):
-                        part.update(confirmation_status="unproved_after_deadline", confirmation_pending=False)
-                    reply["settled_unproved_at"] = settled_at
+                    _mark_tell_unproved(payload)
                     conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
                                  (json.dumps(payload, separators=(",", ":")), tell_id))
                     conn.commit()
