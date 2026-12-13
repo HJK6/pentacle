@@ -1107,7 +1107,8 @@ class Server:
             **{"coordination.hold." + action: self._on_coordination_hold for action in ("acquire", "release", "list")},
             **{f"coordination.queue.{action}": self._on_gate_queue for action in GATE_VERBS},
             "assistant.publish": self._on_assistant_publish,
-            **{"assistant.owed." + action: self._on_assistant_owed for action in ("open", "close", "list", "show")},
+            **{"assistant.owed." + action: self._on_assistant_owed
+               for action in ("open", "close", "list", "show", "remind", "edit", "done", "cancel", "snooze", "pause", "resume")},
             **{verb: self._on_assistant_retro_guidance for verb in retro_guidance_rpc.VERBS},
             **{"assistant.priorities." + action: self._on_assistant_priorities for action in ("list", "add", "move", "remove", "owner")},
             "assistant.operation": self._on_assistant_operation,

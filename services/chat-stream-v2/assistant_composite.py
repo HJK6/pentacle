@@ -243,7 +243,7 @@ def direct_dispatch_envelope(
     config: AssistantCompositeConfig, route: dict[str, Any], *, dispatch_id: str,
     target: str, generation: str, voice_answers: dict[str, Any] | None = None,
     batch: dict[str, Any] | None = None, strict_publication: bool | None = None,
-    publication_suffix: str = "",
+    publication_suffix: str = "", reminder_ref: str | None = None,
 ) -> dict[str, Any]:
     """Freeze the trusted root instruction with its durable route intent."""
     if strict_publication is None:
@@ -272,7 +272,9 @@ def direct_dispatch_envelope(
         f"dispatch_id: {dispatch_id}\n"
         f"reply_to_message_id: {input_id}\n"
         f"reply_to_question_id: {question_id or 'none'}\n"
-        f"target_stream_id: {target}\n"
+        + (f"reminder_ref: {reminder_ref} (reply to that reminder's nudge; for done, snooze, cancel, pause or resume run "
+           f"agent-orch assistant owed <verb> --by-message {input_id})\n" if reminder_ref else "")
+        + f"target_stream_id: {target}\n"
         f"target_generation: {generation}\n"
         "Answer the operator's original input below. For this exact dispatch, compose "
         "your final user-facing answer, then publish it to the originating assistant composite "
@@ -1067,6 +1069,9 @@ class AssistantComposite:
                             stream_id=self.config.stream_id,
                             input_identity=str(publication["reply_to_message_id"]),
                         )
+                        # A reminder nudge is a proactive note with no source route; its receipt row is the correlation.
+                        if prior is None and await self.owed.nudge_receipt(reply_id[len("publication:"):]):
+                            prior = publication
                 if prior is None:
                     raise ValueError("assistant_explicit_reply_unresolved")
             # Correlation is validated above (stale question / unresolved reply
@@ -1298,6 +1303,7 @@ class AssistantComposite:
                     batchable = voice_answers is None and not route.get("reply_to_question_id")
 
                     strict_publication = (await self.store.strict_publication_state(self.config.stream_id))["enabled"]
+                    reminder_ref = await self.owed.reminder_for(str(route.get("input_identity") or ""))
 
                     def _direct_payload(open_dispatches: list[dict[str, Any]]):
                         batch = _dispatch_batch(open_dispatches, dispatch_id, str(route.get("input_identity") or "")) if batchable else None
@@ -1305,6 +1311,7 @@ class AssistantComposite:
                             self.config, route, dispatch_id=dispatch_id,
                             target=self.config.direct_primary_stream_id, generation=generation,
                             voice_answers=voice_answers, batch=batch, strict_publication=strict_publication,
+                            reminder_ref=reminder_ref,
                             publication_suffix=(self.store.no_reply_final_suffix
                                                 if self.config.name == primary_assistant_name() else ""),
                         )

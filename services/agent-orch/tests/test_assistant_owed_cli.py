@@ -33,3 +33,55 @@ def test_send_file_returns_only_validated_owed_receipts(wire,monkeypatch,capsys,
     result=json.loads(capsys.readouterr().out)
     if valid:assert result['owed_id']=='owed-012345abcdef' and result['closed_owed_ids']==['owed-fedcba543210']
     else:assert 'owed_id' not in result and 'closed_owed_ids' not in result
+
+
+def call(monkeypatch, *argv):
+    seen = []; monkeypatch.setattr(cli, '_assistant_call', lambda a, p: seen.append(p) or 0)
+    args = cli.build_parser().parse_args(['assistant', 'owed', *argv, '--composite-stream-id', 'local:assistant'])
+    assert args.func(args) == 0
+    return seen[0]
+
+
+def test_remind_carries_the_whole_setting(monkeypatch):
+    p = call(monkeypatch, 'remind', '--message-id', 'input-a', '--text', 'Replace the filter', '--local-time', '09:00',
+             '--tz', 'America/Chicago', '--extra', 'unlimited')
+    assert p == {'type': 'assistant.owed.remind', 'composite_stream_id': 'local:assistant', 'message_id': 'input-a',
+                 'text': 'Replace the filter', 'local_time': '09:00', 'tz': 'America/Chicago', 'extra': 'unlimited'}
+    p = call(monkeypatch, 'remind', '--message-id', 'input-a', '--text', 'Call', '--at', '+2h', '--every', '1d', '--extra', '2')
+    assert (p['at'], p['interval'], p['extra']) == ('+2h', '1d', '2')
+
+
+@pytest.mark.parametrize('verb,tail,key', [('done', [], None), ('cancel', [], None), ('pause', [], None), ('resume', [], None),
+                                             ('snooze', ['--until', '2027-01-08T15:00:00Z'], 'until')])
+def test_reminder_verbs_name_the_users_message(monkeypatch, verb, tail, key):
+    p = call(monkeypatch, verb, '--by-message', 'input-b', *tail)
+    assert p['type'] == 'assistant.owed.' + verb and p['by_message'] == 'input-b' and 'owed_id' not in p
+    if key: assert p[key] == '2027-01-08T15:00:00Z'
+    named = call(monkeypatch, verb, 'owed-012345abcdef', '--by-message', 'input-b', *tail)
+    assert named['owed_id'] == 'owed-012345abcdef'
+
+
+@pytest.mark.parametrize('verb', ['done', 'cancel', 'snooze', 'pause', 'resume', 'edit'])
+def test_reminder_verbs_require_the_users_message(verb):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(['assistant', 'owed', verb])
+
+
+def test_remind_requires_text_and_source():
+    for argv in (['--message-id', 'a'], ['--text', 'x']):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args(['assistant', 'owed', 'remind', *argv])
+
+
+def test_edit_and_open_followup_flags(monkeypatch):
+    p = call(monkeypatch, 'edit', 'owed-012345abcdef', '--by-message', 'input-c', '--followup-interval', '1h', '--followup-extra', '2')
+    assert (p['followup_interval'], p['followup_extra']) == ('1h', '2')
+    p = call(monkeypatch, 'open', '--label', 'result', '--message-id', 'input-a', '--followup-interval', '30m')
+    assert p['followup_interval'] == '30m' and 'followup_extra' not in p
+    p = call(monkeypatch, 'edit', '--by-message', 'input-c', '--text', 'New text', '--local-time', '10:30', '--tz', 'America/Chicago')
+    assert (p['text'], p['local_time']) == ('New text', '10:30')
+
+
+def test_legacy_verbs_are_unchanged(monkeypatch):
+    p = call(monkeypatch, 'open', '--label', 'result', '--message-id', 'input-a', '--due', '+2h')
+    assert p == {'type': 'assistant.owed.open', 'composite_stream_id': 'local:assistant', 'label': 'result', 'message_id': 'input-a', 'due': '+2h'}

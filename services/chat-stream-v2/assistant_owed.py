@@ -1,6 +1,7 @@
 """Composite-owned follow-up records, separate from immutable publications."""
 from __future__ import annotations
 import json
+import logging
 import os
 import re
 import time
@@ -9,6 +10,10 @@ import unicodedata
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 from retention import history_query
+
+log=logging.getLogger('chat_streamd_v2.assistant_owed')
+# The only refusals that mean the desk cannot publish right now; a reminder waits on these and nothing else.
+DESK_UNAVAILABLE=frozenset({'assistant_publish_provenance_unverified','assistant_composite_projection_unavailable'})
 
 FIELDS = ('owes', 'owes_due', 'owes_spec', 'owes_lane', 'closes')
 DDL = '''CREATE TABLE IF NOT EXISTS v2_assistant_owed (
@@ -28,7 +33,13 @@ UNMARKED=""" (
     GROUP BY source_stream_id, episode_id
 ) AS d
 WHERE o.owed_id=d.episode_id AND o.stream_id=d.source_stream_id AND o.due_notice_at IS NULL"""
-DUE="SELECT * FROM v2_assistant_owed WHERE stream_id=? AND state='open' AND due_at<=? AND due_notice_at IS NULL ORDER BY due_at LIMIT 100"
+# A private task reminder never goes to the desk as a due notice; its text is private.
+DUE="SELECT * FROM v2_assistant_owed WHERE stream_id=? AND state='open' AND due_at<=? AND due_notice_at IS NULL AND owed_id NOT IN (SELECT owed_id FROM v2_assistant_owed_followup WHERE kind='task') ORDER BY due_at LIMIT 100"
+PENDING_OCCURRENCE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
+ AND json_extract(metadata,'$.followup')=1 AND json_extract(metadata,'$.revision')=? AND json_extract(metadata,'$.occurrence')=?
+ AND delivered_at IS NULL AND terminal_at IS NULL
+ AND ((recipient_stream_id=? AND json_extract(metadata,'$.generation')=?)
+  OR attempts>0 OR lease_owner IS NOT NULL OR COALESCE(last_error,'')='submission_proof_pending' OR proof_binding IS NOT NULL) LIMIT 1"""
 PENDING_DUE="""SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND episode_id=?
  AND recipient_stream_id=? AND json_extract(metadata,'$.generation')=? AND delivered_at IS NULL AND terminal_at IS NULL LIMIT 1"""
 
@@ -37,6 +48,8 @@ def initialize(conn):
     conn.execute(DDL)
     conn.execute('CREATE INDEX IF NOT EXISTS idx_assistant_owed_open ON v2_assistant_owed(stream_id,state,due_at)')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_assistant_owed_publication ON v2_assistant_owed(opened_by,closed_ref)')
+    import owed_followup
+    owed_followup.initialize(conn)
 
 
 def stamp(now=None):
@@ -100,7 +113,7 @@ def source(conn,stream,kind,key):
     raise ValueError('assistant_owed_source_invalid')
 
 
-def open_item(conn,stream,args,actor,generation,now,*,opened_by='',source_ids=None):
+def open_item(conn,stream,args,actor,generation,now,*,opened_by='',source_ids=None,followup=True):
     label=text(args.get('label'))
     if bool(args.get('message_id'))==bool(args.get('publication_key')):raise ValueError('assistant_owed_source_invalid')
     kind='message' if args.get('message_id') else 'publication';key=args.get('message_id') or args.get('publication_key')
@@ -115,17 +128,24 @@ def open_item(conn,stream,args,actor,generation,now,*,opened_by='',source_ids=No
     oid='owed-'+uuid.uuid4().hex[:12]
     conn.execute('INSERT INTO v2_assistant_owed(owed_id,stream_id,label,source_kind,source_id,source_ids,opened_by,due_at,spec_id,lane_id,actor_stream_id,actor_generation,created_at,source_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (oid,stream,label,kind,key,json.dumps(source_ids or ([key] if kind=='message' else [])),opened_by,deadline,spec,lane,actor or '',generation or '',now,src['created_at']))
+    if followup:
+        import owed_followup
+        owed_followup.open_promise(conn,stream,oid,args,instant(now))
     return get(conn,stream,oid)
 
 
 def close_item(conn,stream,oid,kind,ref,reason,now):
     item=get(conn,stream,oid)
     if item['state']!='open':raise ValueError('assistant_owed_not_open')
+    import owed_followup
+    task=owed_followup.kind_of(conn,oid)=='task'
+    # A task reminder closes only on the user's own done or cancel; delivery, a desk void or reading a nudge never completes it.
+    if task!=(kind in {'done','cancelled'}):raise ValueError('assistant_owed_task_close_invalid')
     if kind=='void':reason=text(reason,20,300);ref=''
     elif kind=='delivered':
         evidence=publication(conn,stream,ref)
         if instant(evidence['created_at'])<=instant(item['source_at']):raise ValueError('assistant_owed_evidence_invalid')
-    elif kind in {'withdrawn','superseded'}:
+    elif kind in {'withdrawn','superseded','done','cancelled'}:
         evidence=source(conn,stream,'message',ref)
         if instant(evidence['created_at'])<=instant(item['source_at']):raise ValueError('assistant_owed_evidence_invalid')
     else:raise ValueError('assistant_owed_evidence_invalid')
@@ -179,7 +199,7 @@ def publication_effects(conn,stream,key,payload,flags,actor,generation,*,duplica
 
 
 class OwedItems:
-    def __init__(self,composite):self.composite=composite;self.store=composite.store;self.server=None;self.outbound=None
+    def __init__(self,composite):self.composite=composite;self.store=composite.store;self.server=None;self.outbound=None;self.clock=time.time;self.faults={}
     def binding(self,conn):
         from store_assistant_binding import _binding_conn
         return _binding_conn(conn,self.composite._env_binding(),name=self.composite.config.name,include_target=False)
@@ -201,18 +221,21 @@ class OwedItems:
         def op(conn):
             conn.execute('BEGIN IMMEDIATE')
             try:
-                self.authorize(conn,auth,action in {'open','close'})
-                now=stamp()
+                import owed_followup
+                self.authorize(conn,auth,action in {'open','close'}|set(owed_followup.ACTIONS))
+                now=self.stamp();nowdt=instant(now)
                 if action=='open':result={'item':open_item(conn,stream,args,auth.get('stream_id'),auth.get('session_generation'),now)}
                 elif action=='close':
                     options=[(k,args[k]) for k in ('delivered_by','withdrawn_by','superseded_by','void') if args.get(k)]
                     if len(options)!=1:raise ValueError('assistant_owed_evidence_invalid')
                     k,ref=options[0];kind={'delivered_by':'delivered','withdrawn_by':'withdrawn','superseded_by':'superseded','void':'void'}[k]
                     result={'item':close_item(conn,stream,args.get('owed_id'),kind,ref,args.get('reason'),now)}
+                elif action=='remind':result={'item':owed_followup.attach(conn,owed_followup.remind(conn,stream,args,auth.get('stream_id'),auth.get('session_generation'),now,nowdt))}
+                elif action in owed_followup.ACTIONS:result={'item':owed_followup.attach(conn,owed_followup.act(conn,stream,action,args,now,nowdt))}
                 elif action=='show':
                     item=get(conn,stream,args.get('owed_id'));src=source(conn,stream,item['source_kind'],item['source_id'])
                     body=src.get('body') if item['source_kind']=='message' else json.loads(src['canonical_payload_json']).get('message','')
-                    result={'item':item,'source_text':body}
+                    result={'item':owed_followup.attach(conn,item),'source_text':body}
                 elif action=='list':
                     where="state='open'";params=[stream]
                     if args.get('void'):where="closed_kind='void'"
@@ -220,7 +243,7 @@ class OwedItems:
                     if args.get('since'):
                         cutoff=due(args['since'],now,past=True);where+=' AND closed_at>=?';params.append(cutoff)
                     rows=conn.execute('SELECT * FROM v2_assistant_owed WHERE stream_id=? AND '+where+' ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END,due_at,created_at,owed_id',params)
-                    result={'items':[rowdict(r) for r in rows]}
+                    result={'items':[owed_followup.attach(conn,rowdict(r)) for r in rows]}
                 else:raise ValueError('assistant_owed_action_invalid')
                 conn.commit();return result
             except BaseException:conn.rollback();raise
@@ -243,10 +266,110 @@ class OwedItems:
     @asynccontextmanager
     async def delivery_locks(self,row):
         async with self.store.routing_integrity_lifecycle_lock(row['recipient_stream_id']):yield
+    def stamp(self):return stamp() if self.clock is time.time else stamp(self.clock())
+    def followup_notice(self,conn,row,target,generation,occurrence,revision,label):
+        """Queue one internal follow-up for the current desk. Identity: reminder, schedule revision, occurrence, recipient."""
+        from store_routing import _insert_outbound_notice_conn
+        from outbound_notices import ensure_notice_marker
+        stream=self.composite.config.stream_id
+        nid=f"owed_due:{row['owed_id']}:r{revision}:o{occurrence}:{target}:{generation}"
+        # One occurrence has one live notice: a handoff carries the pending one under its original id, and an
+        # attempted one stays until the queue reconciles it. Neither is answered with a second notice.
+        if conn.execute(PENDING_OCCURRENCE,(stream,row['owed_id'],revision,str(occurrence),target,generation)).fetchone():return
+        body=f"Owed item follow-up {occurrence}: {row['owed_id']}\n{row['label']}\nDue: {row['due_at']}\nSource: {row['source_id']}"
+        _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,recipient_stream_id=target,tell_id=nid,
+            body=ensure_notice_marker(nid,body),source_stream_id=stream,episode_id=row['owed_id'],
+            metadata={'owed_id':row['owed_id'],'generation':generation,'followup':1,'revision':revision,'occurrence':str(occurrence)})
+    def settle(self,conn,notice,delivered_at):
+        """Record one delivered follow-up. Only the current schedule revision advances; any other lands as a stale receipt."""
+        import owed_followup as fup
+        meta=notice['metadata'];meta=json.loads(meta) if isinstance(meta,str) else meta
+        oid,rev,occ=meta['owed_id'],int(meta['revision']),str(meta['occurrence']);key=f'{oid}:{rev}:{occ}'
+        if conn.execute('SELECT 1 FROM v2_assistant_owed_receipt WHERE notice_key=?',(key,)).fetchone():return
+        f=fup.row(conn,oid);item=conn.execute("SELECT state FROM v2_assistant_owed WHERE owed_id=?",(oid,)).fetchone()
+        current=bool(f and item and item['state']=='open' and f['revision']==rev and f['state']=='active' and f['sent']+1==int(occ))
+        conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,state,due_at,delivered_at) VALUES(?,?,?,?,?,?,?,?,?)',
+            (key,oid,rev,occ,notice['recipient_stream_id'],'promise','delivered' if current else 'stale',f['next_at'] if f else None,delivered_at))
+        if current:
+            after=dict(f,sent=f['sent']+1)
+            nxt=fup.iso(instant(delivered_at)+timedelta(seconds=f['interval_s'])) if fup.remaining(after) else None
+            conn.execute('UPDATE v2_assistant_owed_followup SET sent=?,last_sent_at=?,next_at=?,updated_at=? WHERE owed_id=?',(after['sent'],delivered_at,nxt,delivered_at,oid))
+    def fault(self,f,exc):
+        """Report a reminder that cannot be processed, once per schedule revision; the others carry on."""
+        key=(f['owed_id'],f['revision'])
+        if key not in self.faults:
+            self.faults[key]=str(exc).split(':',1)[0]
+            log.error('subsystem=assistant_owed action=followup_failed owed_id=%s revision %s error=%s',f['owed_id'],f['revision'],self.faults[key])
+    def followups(self,conn,stream,now,nowdt,target,generation):
+        """Reconcile, arm and send follow-ups inside the writer. Returns task events for fanout after commit."""
+        import owed_followup as fup
+        # An outbox completion is durable before its callback; recover that crash gap before any retry.
+        for n in conn.execute("SELECT * FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND delivered_at IS NOT NULL AND json_extract(metadata,'$.followup')=1 "
+                "AND NOT EXISTS (SELECT 1 FROM v2_assistant_owed_receipt r WHERE r.notice_key=json_extract(metadata,'$.owed_id')||':'||json_extract(metadata,'$.revision')||':'||json_extract(metadata,'$.occurrence'))",(stream,)).fetchall():
+            self.settle(conn,dict(n),n['delivered_at'])
+        for f in conn.execute("SELECT f.*,o.due_notice_at FROM v2_assistant_owed_followup f JOIN v2_assistant_owed o ON o.owed_id=f.owed_id "
+                "WHERE f.stream_id=? AND f.kind='promise' AND f.state='active' AND f.next_at IS NULL AND f.sent=0 AND o.state='open' AND o.due_notice_at IS NOT NULL",(stream,)).fetchall():
+            if fup.remaining(dict(f)):
+                conn.execute('UPDATE v2_assistant_owed_followup SET next_at=? WHERE owed_id=?',(fup.iso(instant(f['due_notice_at'])+timedelta(seconds=f['interval_s'])),f['owed_id']))
+        if not (target and generation):return []
+        for f in conn.execute("SELECT f.*,o.label,o.due_at,o.source_id,o.owed_id AS oid FROM v2_assistant_owed_followup f JOIN v2_assistant_owed o ON o.owed_id=f.owed_id "
+                "WHERE f.stream_id=? AND f.kind='promise' AND f.state='active' AND f.next_at<=? AND o.state='open' ORDER BY f.next_at LIMIT 100",(stream,fup.iso(nowdt))).fetchall():
+            try:
+                if fup.remaining(dict(f)):self.followup_notice(conn,dict(f,owed_id=f['oid']),target,generation,f['sent']+1,f['revision'],f['label'])
+            except Exception as exc:self.fault(dict(f,owed_id=f['oid']),exc)
+        events=[]
+        for f in conn.execute("SELECT f.* FROM v2_assistant_owed_followup f JOIN v2_assistant_owed o ON o.owed_id=f.owed_id WHERE f.stream_id=? AND f.kind='task' "
+                "AND f.state='active' AND f.next_at<=? AND o.state='open' ORDER BY f.next_at LIMIT 50",(stream,fup.iso(nowdt))).fetchall():
+            try:events.extend(self.nudge(conn,dict(f),now,nowdt,target,generation))
+            except Exception as exc:self.fault(f,exc)
+        return events
+    def nudge(self,conn,f,now,nowdt,target,generation):
+        """One private task nudge: guard, receipt, chat publication and next time commit together or not at all."""
+        import owed_followup as fup
+        from store_routing import _record_publication_conn
+        snoozed=f['snooze_until'] is not None
+        dated=bool(f['local_time'] and f['next_occ'] and not snoozed);skipped=0
+        if snoozed:occ=f"s{f['revision']}"
+        elif dated:occ,skipped=fup.current_slot(f,nowdt)
+        else:occ=str(f['sent']+1)
+        oid,rev=f['owed_id'],f['revision'];key=f'{oid}:{rev}:{occ}';pub=f'reminder:{oid}:r{rev}:o{occ}'
+        stream=self.composite.config.stream_id
+        after=dict(f,sent=f['sent']+1);stamped=stamp(now)
+        last=occ if dated else f['last_occ']
+        nxt,nocc=fup.reschedule(after,nowdt,min_date=fup.date.fromisoformat(last) if last else None,base=f['cadence_at'] or (None if snoozed else f['next_at']))
+        event={'stream_id':stream,'provider':'composite','kind':'ASSIST_TEXT','text':f['body'],'message_id':'publication:'+pub,
+            'reply_to_message_id':None,'reply_to_question_id':None,'publish_kind':'prose','attachments':[],'timestamp':stamped,
+            'note_type':'reminder','ref':'owed:'+oid,'origin':'daemon_reminder',
+            'raw':{'assistant_composite':True,'publish_kind':'prose','dispatch_id':'','reply_to_message_id':None,'reply_to_question_id':None,
+                'actor_stream_id':target,'attachment_ids':[],'evidence_refs':[],'response_state':'final',
+                # Authorized by the bound desk but never the desk's own turn: no actor_generation, so the turn mirror cannot claim it.
+                'origin':'daemon_reminder','published_by':{'stream_id':target,'generation':generation},'note_type':'reminder','ref':'owed:'+oid}}
+        payload={'composite_stream_id':stream,'dispatch_id':'','reply_to_message_id':None,'reply_to_question_id':None,'publish_kind':'prose',
+            'message':f['body'],'attachment_ids':[],'evidence_refs':[],'response_state':'final','note_type':'reminder','ref':'owed:'+oid}
+        conn.execute('SAVEPOINT nudge')
+        try:
+            if conn.execute('SELECT 1 FROM v2_assistant_owed_receipt WHERE notice_key=?',(key,)).fetchone():stored=None
+            else:
+                try:
+                    stored=_record_publication_conn(conn,stream_id=stream,publication_key=pub,dispatch_id='',reply_to_message_id=None,reply_to_question_id=None,
+                        publish_kind='prose',attachment_ids=[],evidence_refs=[],canonical_payload=payload,event=event,actor_stream_id=target,
+                        actor_generation=generation,proactive_binding_name=self.composite.config.name,proactive_env_binding=self.composite._env_binding())
+                except ValueError as exc:
+                    if str(exc).split(':',1)[0] not in DESK_UNAVAILABLE:raise
+                    # The bound desk cannot publish now; keep the reminder due and retry on a later pass.
+                    conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');return []
+                conn.execute('INSERT INTO v2_assistant_owed_receipt(notice_key,owed_id,revision,occurrence,recipient,kind,publication_key,collapsed,due_at,delivered_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                    (key,oid,rev,occ,target,'task',pub,skipped,f['next_at'],stamped))
+            conn.execute('UPDATE v2_assistant_owed_followup SET sent=sent+?,last_sent_at=?,next_at=?,next_occ=?,last_occ=?,cadence_at=?,snooze_until=NULL,updated_at=? WHERE owed_id=? AND revision=?',
+                (1 if stored else 0,stamped if stored else f['last_sent_at'],nxt,nocc,last,None if f['local_time'] else nxt,stamped,oid,rev))
+            conn.execute('RELEASE nudge')
+        except BaseException:
+            conn.execute('ROLLBACK TO nudge');conn.execute('RELEASE nudge');raise
+        return [stored['event']] if stored else []
     async def tick(self):
         from store_routing import _insert_outbound_notice_conn
         from outbound_notices import ensure_notice_marker
-        stream=self.composite.config.stream_id;now=stamp()
+        stream=self.composite.config.stream_id;stamped=self.stamp();nowdt=instant(stamped);now=nowdt.timestamp()
         def op(conn):
             conn.execute('BEGIN IMMEDIATE')
             try:
@@ -254,7 +377,7 @@ class OwedItems:
                 conn.execute('UPDATE v2_assistant_owed AS o SET due_notice_at=d.first_delivery FROM'+UNMARKED,(stream,))
                 binding=self.binding(conn);target=binding.get('stream_id');generation=binding.get('generation')
                 if target and generation:
-                    rows=conn.execute(DUE,(stream,stamp())).fetchall()
+                    rows=conn.execute(DUE,(stream,stamped)).fetchall()
                     for row in rows:
                         nid=f"owed_due:{row['owed_id']}:{target}:{generation}"
                         # A handoff carries the pending notice under its original id; it is this pair's reference.
@@ -263,20 +386,36 @@ class OwedItems:
                         _insert_outbound_notice_conn(conn,notice_id=nid,kind='owed_due',dedupe_key=nid,
                             recipient_stream_id=target,tell_id=nid,body=ensure_notice_marker(nid,body),source_stream_id=stream,
                             episode_id=row['owed_id'],metadata={'owed_id':row['owed_id'],'generation':generation})
-                conn.commit()
+                events=self.followups(conn,stream,now,nowdt,target,generation)
+                conn.commit();return events
             except BaseException:conn.rollback();raise
         # The writer runs unless the reader finds neither a marker to repair nor a due row.
         def probe(conn):
             binding=self.binding(conn)
             return bool(conn.execute('SELECT 1 FROM v2_assistant_owed AS o,'+UNMARKED+' LIMIT 1',(stream,)).fetchone()
-                or binding.get('stream_id') and binding.get('generation') and conn.execute(DUE,(stream,now)).fetchone())
+                or binding.get('stream_id') and binding.get('generation') and conn.execute(DUE,(stream,stamped)).fetchone()
+                or conn.execute("SELECT 1 FROM v2_assistant_owed_followup f WHERE f.stream_id=? AND f.state='active' AND (f.next_at<=? OR (f.kind='promise' AND f.next_at IS NULL AND f.sent=0)) LIMIT 1",(stream,stamped)).fetchone()
+                or conn.execute("SELECT 1 FROM v2_outbound_notices WHERE kind='owed_due' AND source_stream_id=? AND delivered_at IS NOT NULL AND json_extract(metadata,'$.followup')=1 "
+                    "AND NOT EXISTS (SELECT 1 FROM v2_assistant_owed_receipt r WHERE r.notice_key=json_extract(metadata,'$.owed_id')||':'||json_extract(metadata,'$.revision')||':'||json_extract(metadata,'$.occurrence')) LIMIT 1",(stream,)).fetchone())
         try:
             if not await self.store.read_feature(probe):return
         except Exception:pass  # unknown: the writer decides
-        await self.store.submit(op)
+        events=await self.store.submit(op)
+        await self.fanout(events)
+    async def fanout(self,events):
+        """Best-effort live delivery after commit; the durable event already holds the nudge for any reader."""
+        composite=self.composite
+        for event in events or []:
+            try:
+                if composite.broadcast is not None:await composite.broadcast({'type':'chat.event','event':event})
+                await composite.refresh_activity()
+                composite._advance_summary(event)
+                if composite.reply_push is not None:await composite.reply_push(stream_id=composite.config.stream_id,message_id=event['message_id'],text=event['text'])
+            except Exception:logging.getLogger('chat_streamd_v2.assistant_owed').exception('reminder fanout failed')
     async def guard(self,row):
         from outbound_notices import NoticeDecision
         def check(conn):
+            import owed_followup as fup
             binding=self.binding(conn)
             try:item=get(conn,self.composite.config.stream_id,row['episode_id'])
             except ValueError:return False
@@ -284,11 +423,28 @@ class OwedItems:
             from store_routing import _assistant_actor_conn
             try:_assistant_actor_conn(conn,row['recipient_stream_id'],meta['generation'])
             except ValueError:return False
-            return (item['state']=='open' and item['due_notice_at'] is None
+            if meta.get('followup'):
+                f=fup.row(conn,item['owed_id'])
+                if not (f and f['state']=='active' and f['revision']==meta['revision'] and f['sent']+1==int(meta['occurrence']) and item['due_notice_at'] is not None):return False
+            elif item['due_notice_at'] is not None:return False
+            return (item['state']=='open'
                 and binding.get('stream_id')==row['recipient_stream_id'] and binding.get('generation')==meta['generation'])
         if not await self.store.submit(check):return NoticeDecision.terminal('assistant_owed_stale','item closed or binding changed')
         return None
     async def delivered(self,row):
         def op(conn):
-            conn.execute('UPDATE v2_assistant_owed SET due_notice_at=COALESCE(due_notice_at,?) WHERE owed_id=? AND stream_id=?',(stamp(),row['episode_id'],self.composite.config.stream_id));conn.commit()
+            meta=row['metadata'];meta=json.loads(meta) if isinstance(meta,str) else meta
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                if meta.get('followup'):self.settle(conn,row,self.stamp())
+                else:conn.execute('UPDATE v2_assistant_owed SET due_notice_at=COALESCE(due_notice_at,?) WHERE owed_id=? AND stream_id=?',(self.stamp(),row['episode_id'],self.composite.config.stream_id))
+                conn.commit()
+            except BaseException:conn.rollback();raise
         await self.store.submit(op)
+    async def reminder_for(self,input_identity):
+        """The reminder a nudge reply names by its reply target, for the dispatch envelope."""
+        import owed_followup as fup
+        return await self.store.submit(lambda conn:fup.reply_reminder(conn,self.composite.config.stream_id,input_identity))
+    async def nudge_receipt(self,publication_key):
+        import owed_followup as fup
+        return bool(await self.store.submit(lambda conn:fup.nudge_owner(conn,self.composite.config.stream_id,'publication:'+publication_key)))
