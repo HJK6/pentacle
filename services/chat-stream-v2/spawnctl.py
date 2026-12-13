@@ -386,6 +386,9 @@ class SpawnCtlHooks:
     on_token_staged: Callable[..., None] = _ignore  # (stream_id=, operation=)
     on_native_delivery_failed: Callable[..., Awaitable[None]] = _ignore_async
     on_authority_carried: Callable[..., Awaitable[None]] = _ignore_async  # (moved, successor, scheduled)
+    #: (conn, message, now, *, host, session_name) -> the admitted canary or None, run inside the
+    #: admitting store txn. Unwired, no upgrade canary is admitted under a hold.
+    upgrade_canary_admits: Callable[..., Any] | None = None
 
 
 class SpawnCtl:
@@ -2448,6 +2451,17 @@ class SpawnCtl:
         # hold self-expires, so an abandoned freeze never wedges admission.
         hold = await self.store.get_spawn_admission_hold(host)
         qualification = None
+        upgrade_canary = None
+        provider_hint = str(msg.get("provider") or "").strip() or None
+        if hold is not None and hold.get("provider") is not None and hold["provider"] != provider_hint:
+            # A provider-scoped hold is decided in the claim txn on the resolved provider.
+            hold = None
+        canary_admits = self.hooks.upgrade_canary_admits
+        if hold is not None and msg.get("_provider_cli_upgrade_canary") and canary_admits is not None:
+            if await self.store.submit(lambda conn: canary_admits(
+                    conn, msg, time.time(), host=host, session_name=str(msg.get("session_name") or ""))) is not None:
+                upgrade_canary = msg
+                hold = None
         if hold is not None:
             import qualification_admission
             if idempotency_key and str(hold.get("reason")).startswith(qualification_admission.HOLD_PREFIX):
@@ -2548,6 +2562,10 @@ class SpawnCtl:
             command, resolution, open_overrides = await self._resolve_launch(launch_msg, host, name)
         finally:
             tmux_transport._ACTIVE_LAUNCH_TMUX.reset(launch_context)
+        admission_provider = str(open_overrides.get("provider")
+                                 or (resolution.get("resolved_launch_tuple") or {}).get("provider") or "") or None
+        if msg.get("_provider_cli_upgrade_canary"):
+            upgrade_canary = msg
         deferred_launch_plan = resolution.pop("_deferred_launch_plan", None)
         if resume_source:
             resolution["_account_resume_source"] = resume_source
@@ -2626,6 +2644,8 @@ class SpawnCtl:
                     request_id=request_id, nonce=nonce, owner_instance_id=self.instance_id,
                     refuse_if_held=True,
                     **({"qualification_message": qualification} if qualification is not None else {}),
+                    admission_provider=admission_provider, upgrade_canary=upgrade_canary,
+                    upgrade_canary_admits=canary_admits,
                     **commissioner_options,
                 )
                 status = claim["status"]
@@ -2648,11 +2668,15 @@ class SpawnCtl:
             elif not await self.store.reserve_stream_id(
                 host, name, ttl_s=RESERVATION_TTL_S, request_id=request_id,
                 nonce=nonce, owner_instance_id=self.instance_id, refuse_if_held=True,
+                admission_provider=admission_provider, upgrade_canary=upgrade_canary,
+                upgrade_canary_admits=canary_admits,
                 **commissioner_options,
             ):
                 # Keyless NEW admission: the reservation is refused in-txn if held; a
                 # sticky hold re-read only picks the error (spawn_frozen vs unavailable).
-                if await self.store.get_spawn_admission_hold(host) is not None:
+                from store import hold_applies
+                held_now = await self.store.get_spawn_admission_hold(host)
+                if held_now is not None and hold_applies(held_now, admission_provider):
                     raise VerbError("spawn_frozen", self._frozen_reason(host, None))
                 raise VerbError("stream_id_unavailable", f"{host}:{name} is live or already reserved")
         except BaseException as exc:
@@ -5964,7 +5988,8 @@ class SpawnCtl:
             "outcomes": outcomes,
             "reservations": reservations,
             "hold": (
-                {"reason": hold.get("reason"), "held_until": hold.get("held_until")}
+                {"reason": hold.get("reason"), "held_until": hold.get("held_until"),
+                 **({"provider": hold["provider"]} if hold.get("provider") else {})}
                 if hold else None
             ),
         }

@@ -59,9 +59,14 @@ def target_pin(ledger,value):
         if not pristine(ledger): raise AccountError("provider_cli_pin_stale")
         return value["target_pin"]
     pin=current(ledger)
-    if (pin["revision"],digest(pin))!=(value["expected_pin_revision"],value["expected_pin_digest"]):
+    if (pin["revision"],digest(pin))==(value["expected_pin_revision"],value["expected_pin_digest"]):
+        return pin
+    # A roll by an open upgrade operation targets the effective pin until promotion.
+    from provider_cli_upgrade import effective
+    candidate=effective(ledger.conn,value["provider"],pin)
+    if candidate is None or (candidate["revision"],digest(candidate))!=(value["expected_pin_revision"],value["expected_pin_digest"]):
         raise AccountError("provider_cli_pin_stale")
-    return pin
+    return candidate
 
 
 def target_matches(value,pin):

@@ -97,7 +97,7 @@ def test_snapshot_still_refuses_one_live_operation(history, live):
             value["scope"] = "invalid"
         ledger.conn.execute("INSERT INTO kv VALUES (?,?)", (PREFIX + account.host, json.dumps(value)))
     else:
-        ledger.conn.execute("INSERT INTO v2_spawn_admission_hold VALUES (?,?,?,?)", ("host-a", time.time() + 600, "live", time.time()))
+        ledger.conn.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at) VALUES (?,?,?,?)", ("host-a", time.time() + 600, "live", time.time()))
     ledger.conn.commit()
     before = list(ledger.conn.iterdump())
     with pytest.raises(Invalid, match="account|maintenance"):
@@ -107,7 +107,7 @@ def test_snapshot_still_refuses_one_live_operation(history, live):
 
 def test_snapshot_allows_expired_hold(history):
     runtime, ledger, database, _, _ = history
-    ledger.conn.execute("INSERT INTO v2_spawn_admission_hold VALUES (?,?,?,?)", ("host-a", time.time() - 1, "expired", 1))
+    ledger.conn.execute("INSERT INTO v2_spawn_admission_hold(host,held_until,reason,set_at) VALUES (?,?,?,?)", ("host-a", time.time() - 1, "expired", 1))
     ledger.conn.commit()
     assert runtime.account_snapshot(ledger.policy, database)["pin"] == release_pair()
 
@@ -123,7 +123,7 @@ def test_snapshot_only_accepts_an_owned_rollback_hold_outside_scope(history, pha
     hold = {"host": host, "held_until": qualification_admission.HOLD_UNTIL,
             "reason": qualification_admission.HOLD_PREFIX + seal, "set_at": 1}
     with ledger.conn:
-        ledger.conn.execute("INSERT INTO v2_spawn_admission_hold VALUES (?, ?, ?, ?)", tuple(hold.values()))
+        ledger.conn.execute("INSERT INTO v2_spawn_admission_hold(host, held_until, reason, set_at) VALUES (?, ?, ?, ?)", tuple(hold.values()))
         ledger.conn.execute("INSERT INTO kv VALUES (?, ?)", (qualification_admission.RECORD,
                             json.dumps({"hold": hold, "seal": seal, "phase": phase})))
     scope = {"included_hosts": [host if included else "host-b"]}
@@ -188,3 +188,29 @@ def test_helper_releases_its_ledger_handle_before_stopped_clone(rig, history, tm
     finally:
         for connection in connections:
             connection.close()
+
+
+@pytest.mark.parametrize("cell_state", ["rolled", "rolling"])
+def test_snapshot_proves_a_rolled_candidate_on_its_effective_pin_and_refuses_an_in_flight_roll(history, cell_state):
+    from dataclasses import replace
+    from provider_cli_upgrade import save
+    runtime, ledger, database, _, _ = history
+    pin = release_pair()
+    candidate = {"version": "0.161.0", "artifacts": {p: {"provenance": "https://releases.example.test/codex/0.161.0",
+                 "native_sha256": "c" * 64, "resource_sha256": "d" * 64} for p in ("darwin-arm64", "linux-x64")}}
+    rolled = replace(binding("primary", "host-b", "codex"), generation="rolled-one", version="0.161.0",
+                     executable_sha256="c" * 64, home="/private-fixture/host-b/codex/primary/rolled-one")
+    ledger.register(rolled)
+    save(ledger.conn, {"operation_id": "op", "provider": "codex", "state": "rolling", "base": pin["providers"]["codex"],
+                       "candidate": candidate, "cells": {"host-b:primary": {"state": cell_state,
+                       "candidate_generations": ["rolled-one"]}}})
+    ledger.conn.commit()
+    if cell_state == "rolling":
+        with pytest.raises(Invalid, match="rolling"):
+            runtime.account_snapshot(ledger.policy, database)
+        return
+    snapshot = runtime.account_snapshot(ledger.policy, database)
+    assert snapshot["pin"] == pin  # the canonical manifest keeps the active pair
+    proved = snapshot["binding_pins"][rolled.key]
+    assert proved["revision"] == 2 and proved["providers"]["codex"] == candidate
+    assert set(snapshot["binding_pins"]) == {rolled.key}

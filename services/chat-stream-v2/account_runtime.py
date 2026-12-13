@@ -187,6 +187,9 @@ def _enrolled_conn(conn,host,provider=None):
         (host,provider) if provider else (host,)).fetchone() is not None
 
 
+UPGRADE_ACTIONS=frozenset({"provider-upgrade","provider-status","provider-cancel","provider-abandon"})
+
+
 class AccountRuntime:
     def __init__(self,store,sessions,*,policy=None,clock=time.time,monotonic=time.monotonic,executor=None):
         self.store,self.sessions=store,sessions
@@ -256,6 +259,13 @@ class AccountRuntime:
         server.handlers["account"]=self.operation
         self.store.account_control_closed = close_effects
 
+    @property
+    def upgrades(self):
+        if getattr(self,"_upgrades",None) is None:
+            from provider_cli_upgrade import Upgrades
+            self._upgrades=Upgrades(self)
+        return self._upgrades
+
     async def run(self,function,*,settle_on_cancel=False):
         function=self._tracking_registrations(function)
         work=lambda conn:function(AccountStore(conn,self.policy,initialize=False))
@@ -313,6 +323,8 @@ class AccountRuntime:
             await self.run(lambda ledger:interrupt_pending(ledger,self._health_epoch,now=self.clock()))
             self._health_started=True
         if self.policy.get("enabled") is not True: return
+        # An open upgrade operation continues from its record after a restart.
+        await self.upgrades.resume()
         # Private verified enrollment receipts only. Never login on startup.
         for entry in self.policy.get("bindings",[]):
             binding=Binding.from_public(entry)
@@ -333,6 +345,8 @@ class AccountRuntime:
 
     async def stop(self):
         self._stopping=True
+        if getattr(self,"_upgrades",None) is not None:
+            await self._upgrades.stop()
         if self._collector_task:
             self._collector_task.cancel()
             await asyncio.gather(self._collector_task,return_exceptions=True)
@@ -379,6 +393,10 @@ class AccountRuntime:
                 row=await self.store.fetch_session(*self.sessions.split(source))
                 return bool(row and row.get("session_generation")==auth.get("session_generation")
                     and (row.get("account_binding") or {}).get("alias")==alias)
+        elif actor==__import__("provider_cli_upgrade").SERVICE_ACTOR:
+            # Only the open operation's sealed canary, for its own cell's account.
+            import provider_cli_upgrade
+            return await self.store.submit(lambda c:provider_cli_upgrade.sealed_choice(c,message,alias))
         elif actor=="daemon:host-transfer":
             from store_host_transfer import load
             target=f"{message.get('host')}:{message.get('session_name')}"
@@ -594,13 +612,17 @@ class AccountRuntime:
                 from account_store import transaction
                 with transaction(a.conn):
                     current=check(a,binding)
-                    hold=a.conn.execute("SELECT held_until FROM v2_spawn_admission_hold WHERE host=?",(binding.host,)).fetchone()
-                    if hold and hold[0]>self.clock():
+                    from store import hold_applies
+                    hold=a.conn.execute("SELECT held_until,provider FROM v2_spawn_admission_hold WHERE host=?",(binding.host,)).fetchone()
+                    if hold and hold[0]>self.clock() and hold_applies(hold,binding.provider):
                         import qualification_admission
-                        if (qualification_admission.active_cell(a.conn, message or {}, self.clock(),
-                                    claimed=True, binding=binding.public()) is None
-                                or message["host"] != binding.host
-                                or row["stream_id"] != f"{binding.host}:{message['session_name']}"):
+                        import provider_cli_upgrade
+                        same_seat=(message.get("host")==binding.host
+                                   and row["stream_id"]==f"{binding.host}:{message.get('session_name')}")
+                        canary=provider_cli_upgrade.canary_admits(a.conn,message,self.clock(),host=binding.host,
+                            session_name=message.get("session_name"),binding=binding.public())
+                        if not same_seat or (canary is None and qualification_admission.active_cell(
+                                a.conn, message or {}, self.clock(), claimed=True, binding=binding.public()) is None):
                             raise AccountError("provider_cli_pin_unavailable",reason="admission_hold")
                     consumer_current(a,binding.host,getattr(self.sessions,"local_host",None),self.clock())
                     if current!=pin: raise AccountError("provider_cli_pin_mismatch",reason="pin_changed_during_verification")
@@ -975,6 +997,10 @@ class AccountRuntime:
                 raise AccountError("account_control_unauthorized")
         elif action=="report-failure":
             if auth.get("token_verified") is not True: raise AccountError("account_control_unauthorized")
+        elif action in UPGRADE_ACTIONS:
+            # Start, cancel and abandon authorize inside the operation: FD seat or operator.
+            if action=="provider-status" and auth.get("token_verified") is not True and auth.get("operator_authenticated") is not True:
+                raise AccountError("account_control_unauthorized")
         else: raise AccountError("account_action_invalid")
         allowed={"type","action","request_id","operation_id","provider","account","host","login_generation",
             "reason","kind","from_stream_id","stream_token","protocol"}
@@ -987,6 +1013,7 @@ class AccountRuntime:
             allowed.update({"local_admin_token","pin","expected_revision","recover_receipt","expected_raw_digest","expected_high_water_revision",
                             "initial_parked_cells","expected_readiness_digest"})
         if action=="observation": allowed.add("observation")
+        if action in UPGRADE_ACTIONS: allowed.update({"version","allow_waiting","canary_only","canary_model","ack","local_admin_token"})
         if action=="revalidate-health": allowed.add("expected_revision")
         if action=="pool-control-set":
             allowed.update({"pool_id","expected_revision","blocked","stop_pct","window","authority_ref","supersedes_authority_ref"})
@@ -998,6 +1025,8 @@ class AccountRuntime:
         if action == "close-seats":
             from account_close import close_seats
             return await close_seats(self, message, actor)
+        if action in UPGRADE_ACTIONS:
+            return await self._upgrade_operation(action,message,auth)
         if action in {"pool-control-set","seat-override-set"}:
             from account_pool_control import mutate
             result=await self.run(lambda a:mutate(a,message,actor,now=self.clock(),authorize=self._control_authorizer(auth),
@@ -1108,6 +1137,23 @@ class AccountRuntime:
         else: await self.record_failure(account,message.get("kind"))
         return {"type":"account.ok","accepted":True,"host":host,"provider":provider,"account":alias}
 
+    async def _upgrade_operation(self,action,message,auth):
+        from provider_cli_upgrade import public
+        provider=message.get("provider")
+        if action=="provider-status":
+            return {"type":"account.ok","operations":await self.upgrades.status()}
+        if action=="provider-upgrade":
+            model=message.get("canary_model")
+            if model is not None and (not isinstance(model,str) or not 1<=len(model)<=80):
+                raise AccountError("provider_upgrade_request_invalid")
+            result=await self.upgrades.start({k:message.get(k) for k in
+                ("provider","version","allow_waiting","canary_only","canary_model")},auth)
+        elif action=="provider-cancel":
+            result=await self.upgrades.cancel(provider,auth)
+        else:
+            result=await self.upgrades.abandon(provider,message.get("ack"),auth)
+        return {"type":"account.ok","operation":public(result) if "operation_id" in result else result}
+
     async def pin_status(self):
         from provider_cli_pin import status,version,consumer_current,initial_parked
         from provider_cli_artifact import code_identity
@@ -1151,8 +1197,22 @@ class AccountRuntime:
             cell_key=tuple(candidate[k] for k in ("host","provider","alias"))
             if cell_key not in population or candidate.get("active"):
                 population[cell_key]=candidate
+        def candidate(a,row):
+            if not pin or not row.get("active"): return None
+            from provider_cli_upgrade import candidate_pin
+            try: return candidate_pin(a.conn,a.bound(self.key(row)),pin)
+            except AccountError: return None
+        def operations(a):
+            from provider_cli_upgrade import PROVIDERS,record,is_open,public
+            out=[]
+            for provider in PROVIDERS:
+                try: value=record(a.conn,provider)
+                except AccountError: out.append({"provider":provider,"state":"corrupt"}); continue
+                if is_open(value): out.append(public(value))
+            return out
         for row in population.values():
-            expected=pin["providers"][row["provider"]] if pin else None
+            effective=await self.run(lambda a,row=row:candidate(a,row))
+            expected=(effective or pin)["providers"][row["provider"]] if pin else None
             try: observed=version(row["provider"],row.get("version"))
             except (ValueError,KeyError): observed=row.get("version")
             online=(row["host"]==getattr(self.sessions,"local_host",None) or bool(hosts and hosts.is_online(row["host"])))
@@ -1178,6 +1238,7 @@ class AccountRuntime:
                     "satellite_not_current" if not source_current else
                     row["health"] if row["health"]!="healthy" else "pre_enforcement" if result["mode"]=="pre_enforcement" else
                     "pin_absent_or_corrupt" if not pin else
+                    "upgrade_candidate" if matches and effective else
                     "ready" if matches and proof_current else "artifact_verification_pending" if matches else "pin_mismatch")
             old_seats=[]
             for seat in seats:
@@ -1208,7 +1269,9 @@ class AccountRuntime:
                 "verified_at":verified.get("verified_at"),"proof_current":proof_current,
                 "pending_operations":[p["arguments"]["operation_id"] for p in pending if all(
                     p["arguments"].get(k)==row.get(rk) for k,rk in (("host","host"),("provider","provider"),("account","alias")))]})
-        return {**result,"cells":cells,"fleet_complete":bool(cells) and all(c["state"]=="ready" and not c["pending_operations"] for c in cells)}
+        upgrades=await self.run(operations)
+        return {**result,"cells":cells,"upgrade_operations":upgrades,
+                "fleet_complete":bool(cells) and not upgrades and all(c["state"]=="ready" and not c["pending_operations"] for c in cells)}
 
     async def tick(self):
         # Collection never selects, re-logins or migrates an agent.

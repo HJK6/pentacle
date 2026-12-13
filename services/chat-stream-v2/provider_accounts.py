@@ -35,6 +35,14 @@ class AccountError(ValueError):
             fields={"pool_id","control_revision","current_revision","authority_ref","observed_at","reset_at","reset_id",
                     "window","submission_confirmed","delivery","retryable","nonretryable","do_not_retry","queued_for_redelivery"}
             self.context.update({k:v for k,v in context.items() if k in fields and (v is None or type(v) in {str,int,float,bool})})
+        # Upgrade host refusals name a verifier, a service or busy processes by pid and executed path.
+        if type(context.get("verifier")) is str: self.context["verifier"]=context["verifier"]
+        if type(context.get("service")) is str: self.context["service"]=context["service"]
+        if isinstance(context.get("unexpected_keys"),list):
+            self.context["unexpected_keys"]=sorted(str(k)[:64] for k in context["unexpected_keys"])[:16]
+        if isinstance(context.get("processes"),list):
+            self.context["processes"]=[{"pid":int(p["pid"]),"path":str(p["path"])} for p in context["processes"]
+                                       if isinstance(p,dict) and type(p.get("pid")) is int][:32]
 
 
 def _serialized(method):

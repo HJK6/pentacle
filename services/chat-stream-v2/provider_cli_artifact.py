@@ -48,7 +48,7 @@ def resource_digest(root):
 
 def code_identity():
     root=Path(__file__).parent
-    files=("account_repin.py","provider_cli_artifact.py","provider_account_host.py","provider_account_native.py","provider_accounts.py","provider_account_mutation.py","account_repin_state.py","account_repin_hatch.py","provider_cli_occupancy.py","provider_cli_maintenance.py","prockill.py")
+    files=("account_repin.py","provider_cli_artifact.py","provider_account_host.py","provider_account_native.py","provider_accounts.py","provider_account_mutation.py","account_repin_state.py","account_repin_hatch.py","provider_cli_occupancy.py","provider_cli_maintenance.py","prockill.py","provider_cli_release_host.py")
     inputs={name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in files}
     inputs["provider_cli_release.py"]=hashlib.sha256((root.parent/"_shared/provider_cli_release.py").read_bytes()).hexdigest()
     return digest(inputs)
