@@ -689,8 +689,10 @@ async function openQuestionList(ctx) {
     return { open, list: open && !face.querySelector('.nq-back') };
   })()`);
   if (!state.open) await ctx.session.click('[aria-label^="Questions"]');
-  else if (!state.list) await ctx.session.click('.questions-face .nq-back');
   await ctx.session.waitFor(`!!document.querySelector('.questions-face:not([hidden]) .nq-card-head')`, { timeoutMs: ctx.timeoutMs });
+  // The card keeps its place while Lanes shows, so it may come back on a question.
+  if (await ctx.session.eval(`!!document.querySelector('.questions-face .nq-back')`)) await ctx.session.click('.questions-face .nq-back');
+  await ctx.session.waitFor(`!document.querySelector('.questions-face:not([hidden]) .nq-back')`, { timeoutMs: ctx.timeoutMs });
 }
 
 // Shows one question in the Questions card: its typed or plain form, receipt and source line.
