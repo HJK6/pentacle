@@ -193,6 +193,10 @@ def recompute_reviewed(conn, name, now):
         (SELECT 1 FROM v2_guidance_gap g WHERE g.source_batch=b.batch_id AND g.kind IN ('deferred','carry_incomplete') AND g.state IN ('open','carried')))
         ORDER BY seq LIMIT 1""", (name,))
     reviewed = first['from_sha'] if first else cur['read_sha']
+    lost = one(conn, "SELECT ref FROM v2_guidance_gap WHERE name=? AND kind='missing_range' AND state='open' ORDER BY created_at,ref LIMIT 1", (name,))
+    if lost:
+        # History nobody read is not covered: the reviewed cursor stays where the lost one pointed.
+        reviewed = lost['ref']
     conn.execute('UPDATE v2_guidance_cursor SET reviewed_sha=?,updated_at=? WHERE name=?', (reviewed, stamp(now), name))
 
 
@@ -277,8 +281,10 @@ def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, f
         if batch['state'] in ('reviewed',):
             conn.rollback()
             return {'status': 'already_reviewed', 'batch_id': batch_id}
+        if status == 'reviewed' and not covered:
+            status = 'failed'  # a review that covered no part is recorded, and reported, as failed
         review = {'status': status, 'cost': cost, 'findings': findings, 'context_gaps': context_gaps}
-        if status == 'failed' or not covered:
+        if status == 'failed':
             conn.execute("UPDATE v2_guidance_batch SET state='failed',review=? WHERE batch_id=?", (json.dumps(review), batch_id))
         else:
             missing = [i for i in range(1, batch['parts'] + 1) if i not in covered]
@@ -291,10 +297,6 @@ def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, f
             conn.execute("UPDATE v2_guidance_batch SET state='reviewed',covered_parts=?,review=?,reviewed_at=? WHERE batch_id=?",
                          (json.dumps(covered), json.dumps(review), stamped, batch_id))
             conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE carried_by=? AND state='carried'", (stamped, batch_id))
-            for gap in packet.get('gaps', []):
-                if gap['kind'] == 'missing_range':
-                    conn.execute("UPDATE v2_guidance_gap SET state='closed',closed_at=? WHERE gap_id=? AND state='open'",
-                                 (stamped, gid(name, 'missing_range', gap['ref'])))
         recompute_reviewed(conn, name, now)
         conn.commit()
     except BaseException:
@@ -304,7 +306,8 @@ def record_review(conn, batch_id, *, status, now, covered_parts=(), cost=None, f
 
 
 def snapshot(conn, name=NAME):
-    return {'cursor': cursor(conn),
+    open_kinds = {g['kind'] for g in many(conn, "SELECT kind FROM v2_guidance_gap WHERE name=? AND state IN ('open','carried')", (name,))}
+    return {'cursor': cursor(conn), 'coverage_complete': not open_kinds & {'missing_range', 'carry_incomplete', 'deferred'},
             'batches': many(conn, 'SELECT batch_id,state,attempt,parts,from_sha,to_sha FROM v2_guidance_batch WHERE name=? ORDER BY seq', (name,)),
             'gaps': many(conn, "SELECT kind,ref,state,reason FROM v2_guidance_gap WHERE name=? AND state!='closed' ORDER BY created_at,kind,ref", (name,))}
 

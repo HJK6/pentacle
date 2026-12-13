@@ -233,7 +233,7 @@ def test_crash_before_the_cursor_change_leaves_nothing_and_a_rerun_covers_once(r
     monkeypatch.setattr(store_routing, '_insert_outbound_notice_conn', boom)
     with pytest.raises(RuntimeError):
         check(conn, repo)
-    assert gc.snapshot(conn) == {'cursor': {'read_sha': None, 'reviewed_sha': None}, 'batches': [], 'gaps': []}
+    assert gc.snapshot(conn) == {'cursor': {'read_sha': None, 'reviewed_sha': None}, 'coverage_complete': True, 'batches': [], 'gaps': []}
     assert notices(conn) == []
     monkeypatch.setattr(store_routing, '_insert_outbound_notice_conn', real)
     out = check(conn, repo)
@@ -376,11 +376,13 @@ def test_advisor_baseline_counts_reproduce_on_a_pinned_synthetic_range(tmp_path)
     assert counts(cfg, base, head) == (5467, 47, 65, 13)
 
 
-@pytest.mark.skipif(not os.environ.get('GUIDANCE_LIVE_RANGE'), reason='opt-in: GUIDANCE_LIVE_RANGE=<repo>:<from>..<to>')
+@pytest.mark.skipif(not (os.environ.get('GUIDANCE_LIVE_RANGE') and os.environ.get('GUIDANCE_LIVE_SCOPES')),
+                    reason='opt-in: GUIDANCE_LIVE_RANGE=<repo>:<from>..<to> and GUIDANCE_LIVE_SCOPES=<comma-separated scope list>')
 def test_advisor_baseline_counts_reproduce_on_the_pinned_live_range():
     repo, _, rng = os.environ['GUIDANCE_LIVE_RANGE'].partition(':')
     base, _, head = rng.partition('..')
-    assert counts(sel.Config(repo=repo), base, head) == (5467, 47, 65, 13)
+    scopes = tuple(os.environ['GUIDANCE_LIVE_SCOPES'].split(','))
+    assert counts(sel.Config(repo=repo, scopes=scopes), base, head) == (5467, 47, 65, 13)
 
 
 def test_the_real_store_creates_the_tables_and_fences_the_notice_to_the_desk_generation(repo, tmp_path):
@@ -479,31 +481,47 @@ def test_a_truncated_read_leaves_a_note_that_is_never_carried_and_clears_when_ca
     assert [len(p) for p in gc.load_packet(conn, second['batch_id'])['parts']] == [1]
 
 
-def test_a_missing_range_closes_only_when_a_batch_that_showed_it_is_reviewed(repo, conn):
+def test_a_missing_range_never_clears_on_review_and_the_reviewed_cursor_never_claims_it(repo, conn):
     repo.commit({'AGENTS.md': doc(('Rule A', 'one'), ('Rule B', 'keep b'))})
     first = check(conn, repo)
     conn.execute("UPDATE v2_guidance_cursor SET read_sha=?", ('f' * 40,))
     repo.commit({'AGENTS.md': doc(('Rule A', 'two'), ('Rule B', 'keep b'))})
     second = check(conn, repo)
     assert [g['kind'] for g in gc.snapshot(conn)['gaps']] == ['missing_range']
-    gc.record_review(conn, first['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
-    assert [g['kind'] for g in gc.snapshot(conn)['gaps']] == ['missing_range']
-    gc.record_review(conn, second['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
-    assert gc.snapshot(conn)['gaps'] == []
+    for batch in (first, second):
+        gc.record_review(conn, batch['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+        snap = gc.snapshot(conn)
+        assert [(g['kind'], g['state']) for g in snap['gaps']] == [('missing_range', 'open')]
+        assert snap['coverage_complete'] is False and snap['cursor']['reviewed_sha'] == 'f' * 40
+    assert snap['batches'][-1]['state'] == 'reviewed'
 
 
-def test_a_lost_cursor_over_an_empty_window_is_still_recorded_and_the_next_packet_shows_it(repo, conn):
+def test_a_lost_cursor_over_an_empty_window_is_still_recorded_and_stays_visible_after_review(repo, conn):
     repo.commit({'work/items/x.md': 'routine\n'})
     conn.execute('INSERT INTO v2_guidance_cursor(name,read_sha,reviewed_sha,updated_at) VALUES(?,?,?,?)', ('guidance', 'f' * 40, 'f' * 40, 'then'))
     assert check(conn, repo)['status'] == 'advanced'
     assert [(g['kind'], g['state']) for g in gc.snapshot(conn)['gaps']] == [('missing_range', 'open')]
-    repo.commit({'AGENTS.md': doc(('Rule A', 'later edit'), ('Rule B', 'keep b'))})
-    out, packet = packet_of(conn, repo)
-    assert [g['kind'] for g in packet['gaps']] == ['missing_range'] and 'GAP missing_range' in sel.render_commission(packet)
-    gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
-    assert gc.snapshot(conn)['gaps'] == []
-    repo.commit({'AGENTS.md': doc(('Rule A', 'again'), ('Rule B', 'keep b'))})
-    assert gc.load_packet(conn, check(conn, repo)['batch_id'])['gaps'] == []
+    assert gc.snapshot(conn)['cursor']['reviewed_sha'] == 'f' * 40
+    for n in range(2):
+        repo.commit({'AGENTS.md': doc(('Rule A', f'edit {n}'), ('Rule B', 'keep b'))})
+        out, packet = packet_of(conn, repo)
+        assert [g['kind'] for g in packet['gaps']] == ['missing_range'] and 'GAP missing_range' in sel.render_commission(packet)
+        assert [c['section'] for c in cases(packet)] == ['Rule A']  # independent later edits are still batched
+        gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)
+        snap = gc.snapshot(conn)
+        assert [(g['kind'], g['state']) for g in snap['gaps']] == [('missing_range', 'open')]
+        assert snap['coverage_complete'] is False and snap['cursor']['reviewed_sha'] == 'f' * 40
+    assert snap['cursor']['read_sha'] == run(repo.path, 'rev-parse', 'HEAD')
+
+
+def test_a_review_that_covers_no_part_is_stored_and_returned_as_failed(repo, conn):
+    repo.commit({'AGENTS.md': doc(('Rule A', 'changed'), ('Rule B', 'keep b'))})
+    out = check(conn, repo)
+    result = gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[], now=NOW)
+    assert result['status'] == 'failed'
+    assert gc.snapshot(conn)['batches'][0]['state'] == 'failed' and json.loads(conn.execute('SELECT review FROM v2_guidance_batch').fetchone()[0])['status'] == 'failed'
+    assert gc.snapshot(conn)['cursor']['reviewed_sha'] == repo.base
+    assert gc.record_review(conn, out['batch_id'], status='reviewed', covered_parts=[1], now=NOW)['status'] == 'reviewed'
 
 
 def test_open_carry_incomplete_gaps_are_shown_in_every_later_packet_and_pin_the_reviewed_cursor(repo, conn):
@@ -572,3 +590,22 @@ def test_the_cursor_drains_the_full_synthetic_sample_in_three_reads_with_nothing
     assert [b['state'] for b in snap['batches']] == ['reviewed'] * 3
     whole = {r['rev_id'] for c in sel.select(cfg, base, head)[0] for r in c['revisions']}
     assert len(seen) == len(set(seen)) and set(seen) == whole
+
+
+def test_every_distinct_revision_reaches_the_brief_including_a_reverted_intermediate_one(repo, conn):
+    repo.commit({'AGENTS.md': doc(('Rule A', 'INTERMEDIATE STATE B'), ('Rule B', 'keep b'))})
+    repo.commit({'AGENTS.md': doc(('Rule A', 'keep a'), ('Rule B', 'keep b'))})  # back to the original
+    out, packet = packet_of(conn, repo)
+    [case] = cases(packet)
+    assert case['before'] == case['after'] or case['before'].endswith('keep a')
+    brief = sel.render_commission(packet)
+    assert 'INTERMEDIATE STATE B' in brief and 'revision 1/2' in brief and 'revision 2/2' in brief and 'DELTA:' in brief
+
+
+def test_the_brief_stays_within_the_part_budget_when_every_revision_is_rendered(repo, conn):
+    for n in range(4):
+        repo.commit({'agents/long.md': long_doc(5, 3000).replace('Section 0', f'Section 0 rev {n}')})
+    _, packet = packet_of(conn, repo, max_part_bytes=40000)
+    assert len(packet['parts']) > 1
+    for i in range(1, len(packet['parts']) + 1):
+        assert len(sel.render_commission(packet, i)) <= 40000

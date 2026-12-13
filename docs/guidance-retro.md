@@ -18,7 +18,7 @@ is the single entry point a due-check calls. It is shipped unregistered.
 Selection reads accepted first-parent history of `cfg.ref` with read-only Git
 (`--no-optional-locks`; it never fetches, pulls, writes the index or a ref). It
 keeps commits touching `AGENTS.md`, `work/README.md`, `agents/`, `docs/agents/`,
-`docs/config/` and `docs/reference/assistant_bart_context.md`, and drops
+`docs/config/` by default (the real list is supplied through `Config.scopes`), and drops
 catalog, personal-record and log paths. Per changed section it keeps the
 original revisions (sha, time, subject), before and after text, the neighbouring
 sections, and the operator source (an `operator instruction <id>` mention or an
@@ -32,7 +32,8 @@ A packet is canonical JSON split into parts at natural boundaries: scope, then p
 section. A path that fits a part stays whole; one that does not splits between its cases in order. A
 single case still over `max_part_bytes` stays whole in a part of its own and is flagged
 `oversize_case`; nothing is dropped or truncated. `render_commission(packet, part)` builds the
-reviewer brief from the stored packet alone, so the desk needs neither the
+reviewer brief from the stored packet alone. A case with more than one revision renders each
+revision's own delta, so an intermediate state that a later edit reverted still reaches the reviewer; so the desk needs neither the
 repository nor the notice text. The notice carries the batch id, part count and
 an optional packet file path (`packet_dir`), never the packet text.
 
@@ -54,6 +55,8 @@ Rules the tests pin:
   range once.
 - The reviewed cursor moves only in `record_review`. It stops at the first batch
   that is unreviewed, failed or has a deferred remainder.
+- `record_review` returns the status it stored: a `reviewed` call that covers no part is stored and
+  returned as `failed`.
 - A reviewer failure keeps coverage pending; the next `on` check reissues the
   same batch as attempt N+1. Parts the reviewer did not cover become `deferred`
   gaps and return in the next batch with their original context.
@@ -61,8 +64,12 @@ Rules the tests pin:
   enter a batch until the publisher commits them, then they are selected once.
 - A cursor sha missing from history records a `missing_range` gap and reads a
   bounded fallback window. The gap is always recorded, even when the fallback window holds no guidance edits, and every
-  later packet shows every still-open `missing_range` and `carry_incomplete` gap. It closes only when
-  a batch whose packet showed it is reviewed.
+  later packet shows every still-open `missing_range` and `carry_incomplete` gap. A `missing_range`
+  never clears on review: reviewing a batch that printed it claims nothing about history nobody read.
+  It stays open, `snapshot()['coverage_complete']` is false, and the reviewed cursor stays at the lost
+  position until the range is recovered (its history read and reviewed) or someone resolves it
+  explicitly; nothing closes it automatically and this change adds no resolve API. Independent later
+  edits are still selected, batched and reviewed normally.
 - A carried gap whose re-selection returns fewer revisions than it recorded is never carried or
   closed: it stays open and a `carry_incomplete` gap flags it. An open `carry_incomplete` gap keeps
   the reviewed cursor where it is until someone resolves it explicitly; nothing closes it
@@ -73,16 +80,24 @@ Rules the tests pin:
 `max_commits` bounds one read (oldest first, contiguous); the synthetic 5,467-commit sample drains in
 three reads (2,000, 2,000, 1,467) with every part reviewed and `reviewed_sha` at the head. The 47/65/13 baseline
 is reproduced by a synthetic 5,467-commit history in the test suite and, when
-`GUIDANCE_LIVE_RANGE=<repo>:<from>..<to>` is set, on a pinned live range.
+`GUIDANCE_LIVE_RANGE=<repo>:<from>..<to>` and `GUIDANCE_LIVE_SCOPES=<comma-separated scopes>` are set, on a pinned
+live range.
 
 ## Retro proposals (`retro_proposals.py`)
 
-One numbered report in the private Bart conversation holds versioned proposals,
+One numbered report in the private assistant conversation holds versioned proposals,
 each with the observed problem, the exact change, benefit, downside and test.
 
 - `open_report` records a report keyed by the report publication's message id
-  (`publication:<key>`). No proposals writes nothing. Duplicate changes merge, a
-  change an earlier report rejected is suppressed unless it brings new evidence.
+  (`publication:<key>`) and binds version 1 of every item to that message. No proposals writes
+  nothing. Ordinals are the positions the report showed: a duplicate, or a change an earlier report
+  rejected without new evidence, keeps its number as a `suppressed` proposal that cannot be decided,
+  so "approve 2" always means the second item shown. A report whose items are all suppressed is quiet.
+- Every version is bound to the published message that showed it. `revise` requires
+  `shown_message_id` (a real publication newer than the previous showing; the daemon dates the
+  version by it), and `retro.note --version` records a later showing. `decide` returns `not_shown` for
+  a current version no message showed and `version_after_input` when it was only shown after the reply
+  was sent, so a reply can never authorize a version it did not see.
 - `route_reply(conn, stream, input_identity)` binds a real operator composite
   input to a report through its `reply_to_message_id`. A reply to a recorded
   discussion message (`note_message`) returns to that proposal. Anything else is
@@ -108,7 +123,8 @@ each with the observed problem, the exact change, benefit, downside and test.
   the tables alone, for desk or advisor handoff. `context_packet` returns only
   the report message id, the reply, its exact feedback, the discussed
   proposals' current versions and evidence, their prior decisions and the
-  recorded usefulness feedback; other proposals appear only as ordinal, state
+  recorded usefulness feedback; the `feedback` field is the operator's own words from the bound
+  input, and the desk's remark travels separately as `desk_note`; other proposals appear only as ordinal, state
   and version.
 - `record_feedback` stores "this was useless" against a version. It changes no
   state and appears in later `context_packet` and `selection_feedback` output.
@@ -131,13 +147,13 @@ reads also admit the ready advisor binding):
 | `assistant.retro.open` | `retro open --report-message-id ID --proposals JSON` | `open_report` |
 | `assistant.retro.show` | `retro show REPORT` | `snapshot` |
 | `assistant.retro.decide` | `retro decide --input-identity ID --decisions JSON` | `decide` |
-| `assistant.retro.revise` | `retro revise REPORT ORDINAL --proposal JSON` | `revise` |
+| `assistant.retro.revise` | `retro revise REPORT ORDINAL --shown-message-id ID --proposal JSON` | `revise`, bound to the message that shows the new version |
 | `assistant.retro.withdraw` | `retro withdraw REPORT [--ordinal N]` | `withdraw` |
 | `assistant.retro.dispatch` | `retro dispatch REPORT` | `claim_approved` |
 | `assistant.retro.settle` | `retro settle PROPOSAL VERSION --outcome done\|not_sent` | `settle` |
-| `assistant.retro.note` | `retro note REPORT --message-id ID [--ordinal N]` | `note_message`: records a discussion message so a later reply to it returns to that proposal |
+| `assistant.retro.note` | `retro note REPORT --message-id ID [--ordinal N] [--version V]` | `note_message`: records a discussion message so a later reply to it returns to that proposal; with `--version` it is also that version's showing |
 | `assistant.retro.feedback` | `retro feedback REPORT ORDINAL --kind useless\|duplicate\|wrong\|other --note TEXT --input-identity ID` | `record_feedback`; the input must be a real operator reply to this report; changes no proposal state |
-| `assistant.retro.context` | `retro context REPORT --input-identity ID --feedback TEXT [--ordinals 1,2]` | Read-only `context_packet` for the retro advisor |
+| `assistant.retro.context` | `retro context REPORT --input-identity ID [--desk-note TEXT] [--ordinals 1,2]` | Read-only `context_packet` for the retro advisor; the feedback is the bound input's own body |
 
 A real operator reply to a proactive retro report is admitted by
 `AssistantComposite._explicit_reply_target` only when its `reply_to_message_id` is a recorded retro

@@ -7,6 +7,7 @@ outbound notice live in guidance_cursor.py.
 """
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -15,8 +16,8 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 
-SCOPES = ('AGENTS.md', 'work/README.md', 'agents/', 'docs/agents/', 'docs/config/',
-          'docs/reference/assistant_bart_context.md')
+# Generic defaults only. The real scope list is deployment configuration supplied through Config.
+SCOPES = ('AGENTS.md', 'work/README.md', 'agents/', 'docs/agents/', 'docs/config/')
 # Catalogs, personal records and routine logs never carry guidance.
 EXCLUDE = ('*catalog*', 'docs/personal/*', 'docs/contacts/*', '*/log.md', '*.log', '*.jsonl')
 MAX_BLOB = 200_000
@@ -340,6 +341,13 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
+def delta(rev):
+    """A concise unified delta of one revision of a section, with its context lines trimmed."""
+    lines = difflib.unified_diff((rev['before'] or '').splitlines(), (rev['after'] or '').splitlines(), lineterm='', n=1)
+    body = [line for line in lines if not line.startswith(('---', '+++'))]
+    return '\n'.join(body) if body else '(no textual change)'
+
+
 def render_commission(packet, index=None):
     """The reviewer brief for one part, built from the stored packet alone."""
     parts = packet['parts']
@@ -356,11 +364,15 @@ def render_commission(packet, index=None):
         lines.append(f'== part {i}/{len(parts)} ==')
         for case in part:
             lines.append(f"-- case {case['case_id']} {case['path']} :: {case['section']} flags={','.join(case['flags']) or 'none'}")
-            for rev in case['revisions']:
+            many = len(case['revisions']) > 1
+            for n, rev in enumerate(case['revisions'], 1):
                 src = rev['operator_source']
-                lines.append(f"revision {rev['sha']} {rev['at']} {rev['subject']} operator_source={canonical(src) if src else 'missing'}")
-            lines.append('BEFORE:\n' + (case['before'] if case['before'] is not None else '(absent)'))
-            lines.append('AFTER:\n' + (case['after'] if case['after'] is not None else '(absent)'))
+                lines.append(f"revision {n}/{len(case['revisions'])} {rev['sha']} {rev['at']} {rev['subject']} operator_source={canonical(src) if src else 'missing'}")
+                if many:
+                    # Every intermediate state reaches the reviewer, including one a later edit reverted.
+                    lines.append('DELTA:\n' + delta(rev))
+            lines.append('BEFORE (first revision):\n' + (case['before'] if case['before'] is not None else '(absent)'))
+            lines.append('AFTER (final):\n' + (case['after'] if case['after'] is not None else '(absent)'))
             for adj in case['adjacent']:
                 lines.append(f"ADJACENT ({adj['where']}) {adj['section']}:\n{adj['text']}")
     return '\n'.join(lines)

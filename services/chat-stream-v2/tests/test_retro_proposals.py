@@ -1,4 +1,4 @@
-"""Retro proposals through the private Bart conversation (plan section E)."""
+"""Retro proposals through the private assistant conversation (plan section E)."""
 import asyncio
 import itertools
 import json
@@ -101,12 +101,28 @@ def test_every_proposal_carries_problem_change_benefit_downside_and_test(db):
     assert db.execute('SELECT count(*) FROM v2_retro_report').fetchone()[0] == 0
 
 
-def test_duplicate_symptoms_merge_into_one_numbered_proposal(db):
+def test_a_filtered_item_keeps_its_published_number_as_a_non_decidable_proposal(db):
     dup = item(2)
     dup['change'] = item(1)['change'].upper() + '  '
     out = rp.open_report(db, conversation_id=CONV, report_message_id=REPORT, proposals=[item(1), dup, item(3)], now=NOW)
-    assert out['merged'] == 1 and [p['ordinal'] for p in out['pending']] == [1, 2]
-    assert [p['change'] for p in out['pending']] == ['exact change 1', 'exact change 3']
+    assert [p['ordinal'] for p in out['pending']] == [1, 3] and [p['ordinal'] for p in out['suppressed']] == [2]
+    assert out['suppressed'][0]['reason'] == 'duplicate of 1' and out['proposals'] == 3
+    # "approve 2" always means the second item shown, and the second item was never offered.
+    res = decide(db, [v(2, 'approve'), v(3, 'approve')])
+    assert [r['result'] for r in res['results']] == ['suppressed', 'approved'] and res['results'][1]['ordinal'] == 3
+    owner = Owner()
+    rp.dispatch_approved(db, out['report_id'], owner, NOW + 3)
+    assert owner.calls == [(3, 1, 'exact change 3')]
+
+
+def test_a_repeat_of_a_rejection_keeps_its_number_too_and_a_fully_filtered_report_is_quiet(db):
+    first = four(db)
+    decide(db, [v(3, 'reject')])
+    again = rp.open_report(db, conversation_id=CONV, report_message_id='publication:publish:dispatch-2',
+                           proposals=[dict(item(1), evidence=['fresh']), item(3)], now=NOW + 9)
+    assert [p['ordinal'] for p in again['suppressed']] == [2] and again['suppressed'][0]['reason'] == 'rejected before, no new evidence'
+    assert rp.open_report(db, conversation_id=CONV, report_message_id='publication:publish:dispatch-3', proposals=[item(3)], now=NOW + 10) is None
+    assert first['report_id'] != again['report_id']
 
 
 def test_a_high_value_deletion_is_surfaced_whole_and_in_priority_order(db):
@@ -129,7 +145,7 @@ def test_four_proposals_approve_two_reject_one_discuss_one_then_handoff_revise_a
     # A desk and advisor handoff: nothing is held in memory, a fresh connection recovers all of it.
     cold = reopen(db)
     assert rp.snapshot(cold, report_id) == snap
-    revised = rp.revise(cold, report_id, 4, dict(item(4), change='exact change 4, narrowed'), NOW + 2)
+    revised = rp.revise(cold, report_id, 4, dict(item(4), change='exact change 4, narrowed'), NOW + 2, shown_message_id='publication:revise-4')
     assert revised['version'] == 2
     assert [p['ordinal'] for p in rp.snapshot(cold, report_id)['pending']] == [4]
 
@@ -146,7 +162,7 @@ def test_four_proposals_approve_two_reject_one_discuss_one_then_handoff_revise_a
 def test_a_revised_proposal_needs_fresh_approval_and_then_goes_once(db):
     report_id = four(db)['report_id']
     decide(db, [v(4, 'approve')])
-    rp.revise(db, report_id, 4, dict(item(4), change='changed after approval'), NOW + 2)
+    rp.revise(db, report_id, 4, dict(item(4), change='changed after approval'), NOW + 2, shown_message_id='publication:revise-4')
     owner = Owner()
     assert rp.dispatch_approved(db, report_id, owner, NOW + 3)['dispatched'] == [] and owner.calls == []
     assert decide(db, [v(4, 'approve', version=2)], source='reply-3')['results'][0]['result'] == 'approved'
@@ -254,7 +270,7 @@ def test_the_advisor_context_packet_holds_only_the_relevant_report_history(db):
     decide(db, [v(1, 'approve'), v(3, 'reject')])
     rp.record_feedback(db, report_id, 4, 'useless', 'not helpful', 'reply-6', NOW)
     packet = rp.context_packet(db, report_id, source_message_id='reply-7', feedback='what about 4 with a narrower scope?', ordinals=[4])
-    assert set(packet) == {'report_message_id', 'reply_message_id', 'feedback', 'proposals', 'prior_decisions', 'other_proposals', 'selection_feedback'}
+    assert set(packet) == {'report_message_id', 'reply_message_id', 'feedback', 'desk_note', 'proposals', 'prior_decisions', 'other_proposals', 'selection_feedback'}
     assert packet['report_message_id'] == REPORT and packet['feedback'] == 'what about 4 with a narrower scope?'
     assert [p['ordinal'] for p in packet['proposals']] == [4] and set(packet['proposals'][0]) >= {*rp.FIELDS, 'evidence', 'version'}
     assert packet['prior_decisions'] == []
@@ -270,7 +286,7 @@ def test_zero_unapproved_mutation_across_the_whole_journey(db):
     for source, decisions in (('r1', [v(4, 'discuss')]), ('r2', ['go ahead']), ('r3', [v(3, 'reject')]), ('r4', [])):
         decide(db, decisions, source=source)
     rp.record_feedback(db, report_id, 1, 'useless', 'meh', 'r5', NOW)
-    rp.revise(db, report_id, 4, dict(item(4), change='second try'), NOW + 1)
+    rp.revise(db, report_id, 4, dict(item(4), change='second try'), NOW + 1, shown_message_id='publication:revise-4')
     rp.dispatch_approved(db, report_id, owner, NOW + 2)
     assert owner.calls == [] and db.execute('SELECT count(*) FROM v2_retro_dispatch').fetchone()[0] == 0
 
@@ -415,7 +431,7 @@ def test_an_older_input_arriving_late_is_refused(db):
 
 def test_an_early_reply_naming_a_later_version_cannot_authorize_a_revision_it_never_saw(db):
     report_id = four(db)['report_id']
-    rp.revise(db, report_id, 4, dict(item(4), change='second try'), NOW + 70)
+    rp.revise(db, report_id, 4, dict(item(4), change='second try'), NOW + 70, shown_message_id='publication:revise-4')
     out = decide(db, [v(4, 'approve', version=2)], source='in-early', at=NOW + 40)
     assert out['results'] == [{'ordinal': 4, 'result': 'version_after_input', 'version': 2}]
     assert [p['ordinal'] for p in rp.snapshot(db, report_id)['approved']] == []
@@ -463,3 +479,45 @@ def test_a_real_operator_reply_to_a_proactive_retro_report_is_admitted_only_for_
 def rp_now():
     import time
     return time.time()
+
+
+def test_a_version_no_message_showed_cannot_be_decided_and_dispatch_never_returns_it(db):
+    report_id = four(db)['report_id']
+    # The desk stores a replacement but the operator was only ever shown version 1.
+    db.execute("UPDATE v2_retro_proposal SET current_version=2 WHERE proposal_id=?", (f'{report_id}.1',))
+    db.execute("INSERT INTO v2_retro_version(proposal_id,version,problem,change,benefit,downside,test,evidence,digest,created_at) "
+               "SELECT proposal_id,2,problem,'replacement NEVER SHOWN',benefit,downside,test,evidence,'x',created_at FROM v2_retro_version WHERE proposal_id=? AND version=1",
+               (f'{report_id}.1',))
+    out = decide(db, [v(1, 'approve', version=2)])
+    assert out['results'] == [{'ordinal': 1, 'result': 'not_shown', 'version': 2}]
+    assert decide(db, [v(1, 'approve', version=1)])['results'][0]['result'] == 'stale_version'
+    owner = Owner()
+    assert rp.dispatch_approved(db, report_id, owner, NOW + 9)['dispatched'] == [] and owner.calls == []
+
+
+def test_revise_binds_the_new_version_to_the_message_that_showed_it(db):
+    report_id = four(db)['report_id']
+    with pytest.raises(TypeError):
+        rp.revise(db, report_id, 4, dict(item(4), change='x'), NOW + 5)
+    with pytest.raises(ValueError, match='retro_version_not_shown'):
+        rp.revise(db, report_id, 4, dict(item(4), change='x'), NOW + 5, shown_message_id='')
+    with pytest.raises(ValueError, match='retro_version_show_not_newer'):
+        rp.revise(db, report_id, 4, dict(item(4), change='x'), NOW + 5, shown_message_id=REPORT, shown_at=rp.stamp(NOW))
+    assert rp.snapshot(db, report_id)['pending'][3]['version'] == 1
+    rp.revise(db, report_id, 4, dict(item(4), change='shown properly'), NOW + 5, shown_message_id='publication:revise-4', shown_at=rp.stamp(NOW + 5))
+    assert decide(db, [v(4, 'approve', version=2)], at=NOW + 6)['results'][0]['result'] == 'approved'
+    # A reply to the discussion message that showed it resumes the same proposal.
+    assert rp.report_for(db, CONV, 'publication:revise-4')['ordinal'] == 4
+
+
+def test_a_later_showing_can_be_recorded_with_note_and_is_then_decidable(db):
+    report_id = four(db)['report_id']
+    db.execute("UPDATE v2_retro_proposal SET current_version=2 WHERE proposal_id=?", (f'{report_id}.2',))
+    db.execute("INSERT INTO v2_retro_version(proposal_id,version,problem,change,benefit,downside,test,evidence,digest,created_at) "
+               "SELECT proposal_id,2,problem,'second',benefit,downside,test,evidence,'y',created_at FROM v2_retro_version WHERE proposal_id=? AND version=1",
+               (f'{report_id}.2',))
+    assert decide(db, [v(2, 'approve', version=2)])['results'][0]['result'] == 'not_shown'
+    rp.note_message(db, report_id, 'publication:shows-2', 2, NOW + 4, version=2, shown_at=rp.stamp(NOW + 4))
+    assert decide(db, [v(2, 'approve', version=2)])['results'][0]['result'] == 'approved'
+    with pytest.raises(ValueError, match='retro_version_not_found'):
+        rp.note_message(db, report_id, 'publication:shows-9', 2, NOW + 9, version=9, shown_at=rp.stamp(NOW + 9))

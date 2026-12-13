@@ -2078,7 +2078,7 @@ def assistant_retro(args):
             payload["input_identity"] = args.input_identity
             payload["decisions"] = _json_flag(args, "decisions", list) or []
         elif action == "revise":
-            payload.update(report_id=args.report_id, ordinal=args.ordinal)
+            payload.update(report_id=args.report_id, ordinal=args.ordinal, shown_message_id=args.shown_message_id)
             payload["proposal"] = _json_flag(args, "proposal", dict) or {}
     except ValueError as exc:
         print(f"agent-orch assistant retro {action}: {exc}", file=sys.stderr)
@@ -2087,10 +2087,12 @@ def assistant_retro(args):
     if action == "note":
         payload["message_id"] = args.message_id
         if args.ordinal is not None: payload["ordinal"] = args.ordinal
+        if args.version is not None: payload["version"] = args.version
     if action == "feedback":
         payload.update(ordinal=args.ordinal, kind=args.kind, note=args.note, input_identity=args.input_identity)
     if action == "context":
-        payload.update(input_identity=args.input_identity, feedback=args.feedback)
+        payload["input_identity"] = args.input_identity
+        if args.desk_note is not None: payload["desk_note"] = args.desk_note
         if args.ordinals is not None:
             try:
                 payload["ordinals"] = [int(x) for x in args.ordinals.split(",") if x.strip()]
@@ -6590,12 +6592,16 @@ def build_parser() -> argparse.ArgumentParser:
         if action in {"show", "revise", "withdraw", "dispatch", "note", "feedback", "context"}: p.add_argument("report_id")
         if action in {"revise", "feedback"}: p.add_argument("ordinal", type=int)
         if action in {"withdraw", "note"}: p.add_argument("--ordinal", type=int)
-        if action == "note": p.add_argument("--message-id", required=True)
+        if action == "note":
+            p.add_argument("--message-id", required=True)
+            p.add_argument("--version", type=int, help="Also record this message as the showing of that version of --ordinal")
+        if action == "revise": p.add_argument("--shown-message-id", required=True, help="The published message that shows the new version")
         if action == "feedback":
             p.add_argument("--kind", choices=("useless", "duplicate", "wrong", "other"), required=True)
             p.add_argument("--note", required=True); p.add_argument("--input-identity", required=True)
         if action == "context":
-            p.add_argument("--input-identity", required=True); p.add_argument("--feedback", required=True)
+            p.add_argument("--input-identity", required=True)
+            p.add_argument("--desk-note", help="The desk's own remark, carried in a separate labelled field; the operator's words come from the input")
             p.add_argument("--ordinals", help="Comma-separated proposal numbers under discussion")
         if action == "settle":
             p.add_argument("proposal_id"); p.add_argument("version", type=int)

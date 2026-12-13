@@ -18,8 +18,8 @@ CASES = [
     (['retro', 'show', 'retro-0123456789ab'], 'assistant.retro.show', {'report_id': 'retro-0123456789ab'}),
     (['retro', 'decide', '--input-identity', 'input-a', '--decisions', '[{"ordinal":1,"version":1,"verb":"approve"}]'],
      'assistant.retro.decide', {'input_identity': 'input-a', 'decisions': [{'ordinal': 1, 'version': 1, 'verb': 'approve'}]}),
-    (['retro', 'revise', 'retro-0123456789ab', '4', '--proposal', '{"change":"c"}'],
-     'assistant.retro.revise', {'report_id': 'retro-0123456789ab', 'ordinal': 4, 'proposal': {'change': 'c'}}),
+    (['retro', 'revise', 'retro-0123456789ab', '4', '--shown-message-id', 'publication:revise-4', '--proposal', '{"change":"c"}'],
+     'assistant.retro.revise', {'report_id': 'retro-0123456789ab', 'ordinal': 4, 'shown_message_id': 'publication:revise-4', 'proposal': {'change': 'c'}}),
     (['retro', 'withdraw', 'retro-0123456789ab', '--ordinal', '3'], 'assistant.retro.withdraw', {'report_id': 'retro-0123456789ab', 'ordinal': 3}),
     (['retro', 'withdraw', 'retro-0123456789ab'], 'assistant.retro.withdraw', {'report_id': 'retro-0123456789ab'}),
     (['retro', 'dispatch', 'retro-0123456789ab'], 'assistant.retro.dispatch', {'report_id': 'retro-0123456789ab'}),
@@ -27,8 +27,12 @@ CASES = [
      'assistant.retro.note', {'report_id': 'retro-0123456789ab', 'message_id': 'publication:discuss-4', 'ordinal': 4}),
     (['retro', 'feedback', 'retro-0123456789ab', '2', '--kind', 'useless', '--note', 'repeats a rule', '--input-identity', 'input-b'],
      'assistant.retro.feedback', {'report_id': 'retro-0123456789ab', 'ordinal': 2, 'kind': 'useless', 'note': 'repeats a rule', 'input_identity': 'input-b'}),
-    (['retro', 'context', 'retro-0123456789ab', '--input-identity', 'input-c', '--feedback', 'narrower?', '--ordinals', '4,2'],
-     'assistant.retro.context', {'report_id': 'retro-0123456789ab', 'input_identity': 'input-c', 'feedback': 'narrower?', 'ordinals': [4, 2]}),
+    (['retro', 'context', 'retro-0123456789ab', '--input-identity', 'input-c', '--desk-note', 'narrower?', '--ordinals', '4,2'],
+     'assistant.retro.context', {'report_id': 'retro-0123456789ab', 'input_identity': 'input-c', 'desk_note': 'narrower?', 'ordinals': [4, 2]}),
+    (['retro', 'context', 'retro-0123456789ab', '--input-identity', 'input-c'],
+     'assistant.retro.context', {'report_id': 'retro-0123456789ab', 'input_identity': 'input-c'}),
+    (['retro', 'note', 'retro-0123456789ab', '--message-id', 'publication:shows-2', '--ordinal', '2', '--version', '2'],
+     'assistant.retro.note', {'report_id': 'retro-0123456789ab', 'message_id': 'publication:shows-2', 'ordinal': 2, 'version': 2}),
     (['retro', 'settle', 'retro-0123456789ab.1', '1', '--outcome', 'done', '--ref', 'spec-a'],
      'assistant.retro.settle', {'proposal_id': 'retro-0123456789ab.1', 'version': 1, 'outcome': 'done', 'ref': 'spec-a'}),
 ]
@@ -55,7 +59,7 @@ def test_json_arguments_may_come_from_a_file(monkeypatch, tmp_path):
 @pytest.mark.parametrize('argv', [
     ['retro', 'open', '--report-message-id', 'publication:n', '--proposals', '{"not":"a list"}'],
     ['retro', 'decide', '--input-identity', 'i', '--decisions', 'not json'],
-    ['retro', 'revise', 'r', '1', '--proposal', '[1]'],
+    ['retro', 'revise', 'r', '1', '--shown-message-id', 'publication:m', '--proposal', '[1]'],
 ])
 def test_malformed_json_is_refused_before_any_call(monkeypatch, capsys, argv):
     seen = []
@@ -67,7 +71,7 @@ def test_malformed_json_is_refused_before_any_call(monkeypatch, capsys, argv):
 def test_non_integer_ordinals_are_refused_before_any_call(monkeypatch, capsys):
     seen = []
     monkeypatch.setattr(cli, '_assistant_call', lambda a, p: seen.append(p) or 0)
-    args = cli.build_parser().parse_args(['assistant', 'retro', 'context', 'r', '--input-identity', 'i', '--feedback', 'f', '--ordinals', '1,x'])
+    args = cli.build_parser().parse_args(['assistant', 'retro', 'context', 'r', '--input-identity', 'i', '--ordinals', '1,x'])
     assert args.func(args) == 2 and seen == [] and 'comma-separated integers' in capsys.readouterr().err
 
 

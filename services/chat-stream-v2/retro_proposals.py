@@ -1,4 +1,4 @@
-"""Retro proposals discussed in the private Bart conversation.
+"""Retro proposals discussed in the private assistant conversation.
 
 One numbered report holds versioned proposals. A decision binds to the version
 that was shown and is one of three explicit verbs. Discussion, silence, vague
@@ -29,7 +29,10 @@ DDL = (
     '''CREATE TABLE IF NOT EXISTS v2_retro_proposal (
  proposal_id TEXT PRIMARY KEY, report_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
  state TEXT NOT NULL DEFAULT 'pending', current_version INTEGER NOT NULL DEFAULT 1,
- UNIQUE(report_id, ordinal))''',
+ suppressed_reason TEXT NOT NULL DEFAULT '', UNIQUE(report_id, ordinal))''',
+    '''CREATE TABLE IF NOT EXISTS v2_retro_shown (
+ message_id TEXT NOT NULL, proposal_id TEXT NOT NULL, version INTEGER NOT NULL, shown_at TEXT NOT NULL,
+ PRIMARY KEY(message_id, proposal_id, version))''',
     '''CREATE TABLE IF NOT EXISTS v2_retro_version (
  proposal_id TEXT NOT NULL, version INTEGER NOT NULL, problem TEXT NOT NULL, change TEXT NOT NULL,
  benefit TEXT NOT NULL, downside TEXT NOT NULL, test TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '[]',
@@ -134,37 +137,45 @@ def recycled(conn, digest, evidence):
     return False
 
 
-def open_report(conn, *, conversation_id, report_message_id, proposals, now):
-    """Record one numbered report. A quiet retro (nothing worth saying) writes nothing and returns None."""
+def open_report(conn, *, conversation_id, report_message_id, proposals, now, shown_at=None):
+    """Record one numbered report. A quiet retro (nothing worth saying) writes nothing and returns None.
+
+    Ordinals are the positions the report showed. An item that is a duplicate or a repeat of an earlier
+    rejection keeps its number as a suppressed, non-decidable proposal, so "approve 2" always means
+    the second item shown. Version 1 of every live item is bound to the report message that showed it."""
     key = message_key(report_message_id)
     existing = one(conn, 'SELECT report_id FROM v2_retro_report WHERE report_message_id=?', (key,))
     if existing:
         return snapshot(conn, existing['report_id'])
-    kept, seen, suppressed, merged = [], set(), [], 0
-    for fields in proposals:
+    rows, seen = [], {}
+    for position, fields in enumerate(proposals, 1):
         item = clean(fields)
         digest = digest_of(item['change'])
         if digest in seen:
-            merged += 1
+            rows.append((item, digest, f'duplicate of {seen[digest]}'))
         elif recycled(conn, digest, item['evidence']):
-            suppressed.append(item['change'])
+            rows.append((item, digest, 'rejected before, no new evidence'))
         else:
-            seen.add(digest)
-            kept.append((item, digest))
-    if not kept:
+            seen[digest] = position
+            rows.append((item, digest, ''))
+    if not any(not why for _, _, why in rows):
         return None
     stamped = stamp(now)
+    shown = shown_at or stamped
     report_id = 'retro-' + hashlib.sha256(f'{conversation_id}\0{key}'.encode()).hexdigest()[:12]
     with txn(conn):
         conn.execute('INSERT INTO v2_retro_report(report_id,report_message_id,conversation_id,created_at) VALUES(?,?,?,?)',
                      (report_id, key, conversation_id, stamped))
-        for ordinal, (item, digest) in enumerate(kept, 1):
+        for ordinal, (item, digest, why) in enumerate(rows, 1):
             pid = f'{report_id}.{ordinal}'
-            conn.execute('INSERT INTO v2_retro_proposal(proposal_id,report_id,ordinal) VALUES(?,?,?)', (pid, report_id, ordinal))
+            conn.execute('INSERT INTO v2_retro_proposal(proposal_id,report_id,ordinal,state,suppressed_reason) VALUES(?,?,?,?,?)',
+                         (pid, report_id, ordinal, 'suppressed' if why else 'pending', why))
             conn.execute('INSERT INTO v2_retro_version(proposal_id,version,problem,change,benefit,downside,test,evidence,digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                          (pid, 1, item['problem'], item['change'], item['benefit'], item['downside'], item['test'],
                           json.dumps(item['evidence']), digest, stamped))
-    return dict(snapshot(conn, report_id), suppressed=suppressed, merged=merged)
+            if not why:
+                conn.execute('INSERT INTO v2_retro_shown(message_id,proposal_id,version,shown_at) VALUES(?,?,?,?)', (key, pid, 1, shown))
+    return snapshot(conn, report_id)
 
 
 def report_for(conn, conversation_id, reply_to):
@@ -195,11 +206,29 @@ def route_reply(conn, stream, input_identity):
             'ordinal': report['ordinal'], 'source_message_id': input_identity, 'input_at': route['created_at'], 'body': route['body']}
 
 
-def note_message(conn, report_id, message_id, ordinal, now):
-    """Remember a discussion message so a later reply to it returns to the same proposal."""
+def show_version(conn, row, version, message_id, shown_at):
+    """Bind a version to the published message that showed it; each showing must be newer than the last."""
+    if one(conn, 'SELECT 1 AS x FROM v2_retro_version WHERE proposal_id=? AND version=?', (row['proposal_id'], version)) is None:
+        raise ValueError('retro_version_not_found')
+    latest = one(conn, 'SELECT shown_at FROM v2_retro_shown WHERE proposal_id=? ORDER BY shown_at DESC LIMIT 1', (row['proposal_id'],))
+    if latest and not (moment(shown_at) or moment(latest['shown_at'])) > moment(latest['shown_at']):
+        raise ValueError('retro_version_show_not_newer')
+    conn.execute('INSERT OR IGNORE INTO v2_retro_shown(message_id,proposal_id,version,shown_at) VALUES(?,?,?,?)',
+                 (message_key(message_id), row['proposal_id'], version, shown_at))
+
+
+def note_message(conn, report_id, message_id, ordinal, now, version=None, shown_at=None):
+    """Remember a discussion message so a later reply to it returns to the same proposal.
+
+    With a version, the message also becomes the showing of that version of that proposal."""
     with txn(conn):
         conn.execute('INSERT OR IGNORE INTO v2_retro_message(message_id,report_id,ordinal,created_at) VALUES(?,?,?,?)',
                      (message_key(message_id), report_id, ordinal, stamp(now)))
+        if version is not None:
+            row = proposal(conn, report_id, ordinal) if isinstance(ordinal, int) else None
+            if row is None:
+                raise ValueError('retro_proposal_unavailable')
+            show_version(conn, row, version, message_id, shown_at or stamp(now))
 
 
 def proposal(conn, report_id, ordinal):
@@ -240,13 +269,18 @@ def decide(conn, *, stream, input_identity, decisions, now):
                 continue
             latest = one(conn, 'SELECT input_at FROM v2_retro_decision WHERE proposal_id=? ORDER BY input_at DESC, decision_id DESC LIMIT 1',
                          (row['proposal_id'],))
-            shown = one(conn, 'SELECT created_at FROM v2_retro_version WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
+            shown = many(conn, 'SELECT shown_at FROM v2_retro_shown WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
             if row['state'] == 'withdrawn':
                 results.append({'ordinal': ordinal, 'result': 'withdrawn'})
+            elif row['state'] == 'suppressed':
+                results.append({'ordinal': ordinal, 'result': 'suppressed', 'reason': row['suppressed_reason']})
             elif version != row['current_version']:
                 results.append({'ordinal': ordinal, 'result': 'stale_version', 'current_version': row['current_version']})
-            elif shown is None or (moment(shown['created_at']) or at) > at:
-                # A reply can never authorize a version created after it was sent.
+            elif not shown:
+                # A version no published message showed cannot be decided, whatever the reply said.
+                results.append({'ordinal': ordinal, 'result': 'not_shown', 'version': version})
+            elif min(moment(x['shown_at']) or at for x in shown) > at:
+                # A reply can never authorize a version shown after it was sent.
                 results.append({'ordinal': ordinal, 'result': 'version_after_input', 'version': version})
             elif latest and (moment(latest['input_at']) or at) >= at:
                 results.append({'ordinal': ordinal, 'result': 'out_of_order'})
@@ -261,11 +295,13 @@ def decide(conn, *, stream, input_identity, decisions, now):
     return {'status': 'applied' if ok else 'rejected', 'report_id': report_id, 'results': results}
 
 
-def revise(conn, report_id, ordinal, fields, now):
-    """A new version. Any earlier approval is void; it needs a fresh one."""
+def revise(conn, report_id, ordinal, fields, now, *, shown_message_id, shown_at=None):
+    """A new version, bound to the published message that shows it. Any earlier approval is void."""
     row = proposal(conn, report_id, ordinal)
-    if row is None or row['state'] == 'withdrawn':
+    if row is None or row['state'] in ('withdrawn', 'suppressed'):
         raise ValueError('retro_proposal_unavailable')
+    if not message_key(shown_message_id):
+        raise ValueError('retro_version_not_shown')
     item = clean(fields)
     version = row['current_version'] + 1
     with txn(conn):
@@ -273,6 +309,9 @@ def revise(conn, report_id, ordinal, fields, now):
                      (row['proposal_id'], version, item['problem'], item['change'], item['benefit'], item['downside'], item['test'],
                       json.dumps(item['evidence']), digest_of(item['change']), stamp(now)))
         conn.execute("UPDATE v2_retro_proposal SET current_version=?,state='pending' WHERE proposal_id=?", (version, row['proposal_id']))
+        show_version(conn, row, version, shown_message_id, shown_at or stamp(now))
+        conn.execute('INSERT OR IGNORE INTO v2_retro_message(message_id,report_id,ordinal,created_at) VALUES(?,?,?,?)',
+                     (message_key(shown_message_id), report_id, ordinal, stamp(now)))
     return {'proposal_id': row['proposal_id'], 'version': version}
 
 
@@ -355,12 +394,13 @@ def snapshot(conn, report_id):
     report = one(conn, 'SELECT * FROM v2_retro_report WHERE report_id=?', (report_id,))
     if report is None:
         raise ValueError('retro_report_not_found')
-    groups = {'approved': [], 'pending': [], 'discussing': [], 'rejected': [], 'withdrawn': []}
+    groups = {'approved': [], 'pending': [], 'discussing': [], 'rejected': [], 'withdrawn': [], 'suppressed': []}
     for row in many(conn, 'SELECT * FROM v2_retro_proposal WHERE report_id=? ORDER BY ordinal', (report_id,)):
         dispatch = one(conn, 'SELECT state,ref FROM v2_retro_dispatch WHERE proposal_id=? AND version=?', (row['proposal_id'], row['current_version']))
         groups[row['state']].append({'ordinal': row['ordinal'], 'proposal_id': row['proposal_id'], 'version': row['current_version'],
                                      'change': version_of(conn, row['proposal_id'], row['current_version'])['change'],
-                                     'dispatch': dispatch and dispatch['state']})
+                                     'dispatch': dispatch and dispatch['state'],
+                                     **({'reason': row['suppressed_reason']} if row['state'] == 'suppressed' else {})})
     return {'report_id': report_id, 'report_message_id': report['report_message_id'], 'state': report['state'],
             'proposals': sum(len(v) for v in groups.values()), **groups}
 
@@ -380,14 +420,17 @@ def selection_feedback(conn):
         JOIN v2_retro_version v ON v.proposal_id=f.proposal_id AND v.version=f.version ORDER BY f.feedback_id""")
 
 
-def context_packet(conn, report_id, *, source_message_id, feedback, ordinals=None):
+def context_packet(conn, report_id, *, source_message_id, feedback, ordinals=None, desk_note=None):
     """What the retro advisor receives for one reply: the report message, the exact feedback, evidence,
-    the current versions of the proposals discussed and their prior decisions. Nothing else."""
+    the current versions of the proposals discussed and their prior decisions. Nothing else.
+
+    feedback is the operator's own words, taken by the caller from the bound input; desk_note is the
+    desk's separately labelled remark, never a substitute for them."""
     report = one(conn, 'SELECT * FROM v2_retro_report WHERE report_id=?', (report_id,))
     rows = many(conn, 'SELECT * FROM v2_retro_proposal WHERE report_id=? ORDER BY ordinal', (report_id,))
     chosen = [r for r in rows if ordinals is None or r['ordinal'] in ordinals]
     out = {'report_message_id': report['report_message_id'], 'reply_message_id': source_message_id, 'feedback': feedback,
-           'proposals': [], 'prior_decisions': [], 'other_proposals': []}
+           'desk_note': desk_note, 'proposals': [], 'prior_decisions': [], 'other_proposals': []}
     for r in rows:
         if r not in chosen:
             out['other_proposals'].append({'ordinal': r['ordinal'], 'state': r['state'], 'version': r['current_version']})
