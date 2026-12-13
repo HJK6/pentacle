@@ -658,3 +658,33 @@ def test_two_claude_aliases_can_share_target_with_distinct_pane_proofs(tmp_path,
             assert rows['other']['binding']['generation']!=rows['third']['binding']['generation']
         finally:s.store.stop()
     asyncio.run(run())
+
+
+def test_launcher_status_view_names_each_unmanaged_executed_path(monkeypatch):
+    import provider_cli_occupancy as occupancy
+    paths={52:"/opt/unknown/codex"}
+    def executable(pid):
+        if pid not in paths:raise occupancy.AccountError("account_repin_occupancy_unavailable")
+        return paths[pid]
+    monkeypatch.setattr(occupancy,"_native_executable",executable)
+    result={"outcome":"ok","managed":[],"unmanaged":[{"pid":52},{"pid":53}]}
+    assert occupancy.named(result)["unmanaged"]==[{"pid":52,"path":"/opt/unknown/codex"},{"pid":53,"path":None}]
+    assert result["unmanaged"]==[{"pid":52},{"pid":53}]
+
+
+def test_launcher_status_names_unmanaged_paths_only_when_the_upgrade_asks(tmp_path,monkeypatch):
+    import provider_cli_occupancy as occupancy
+    async def run():
+        s=await occupancy_journey(tmp_path,monkeypatch,platform='wsl',launch_type='js')
+        try:
+            from pathlib import Path
+            Path(s.paths[52]).write_text('wrong native bytes')
+            launchers=await occupancy.descriptors(s.runtime,s.selected.host,s.selected.provider)
+            plain=fixture_status(s,launchers,s.pin)
+            assert {'pid':52} in plain['unmanaged'] and all(set(r)=={'pid'} for r in plain['unmanaged'])
+            named=s.host.handle('launcher-status',provider=s.selected.provider,alias=s.selected.alias,
+                expected_generation=s.selected.generation,operation_id='fixture-proof',pin=s.pin,
+                reconcile={'managed_launchers':launchers,'name_unmanaged':True})
+            assert {'pid':52,'path':s.paths[52]} in named['unmanaged']
+        finally:s.store.stop()
+    asyncio.run(run())

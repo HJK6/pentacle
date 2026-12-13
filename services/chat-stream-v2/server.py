@@ -4531,8 +4531,13 @@ class Server:
             from provider_cli_maintenance import slot,unfreeze,legacy
             from provider_accounts import AccountError
             try:
-                scoped=any(k in msg for k in ("maintenance_id","expected_maintenance_digest","expected_hold_digest")) or await runtime.run(lambda a:slot(a,host)) is not None
-                receipt=await unfreeze(runtime,msg,host) if scoped else await legacy(runtime,host,clear=True)
+                present=await runtime.run(lambda a:slot(a,host)) is not None
+                scoped=any(k in msg for k in ("maintenance_id","expected_maintenance_digest")) or present
+                if not scoped and "expected_hold_digest" in msg:
+                    # A plain hold has no input slot: compare its digest and clear only that hold.
+                    receipt=await legacy(runtime,host,clear=True,expected_hold_digest=msg.get("expected_hold_digest"))
+                else:
+                    receipt=await unfreeze(runtime,msg,host) if scoped else await legacy(runtime,host,clear=True)
             except AccountError as exc:raise VerbError(str(exc),str(exc),**exc.context) from None
         else:
             if any(k in msg for k in ("maintenance_id","expected_maintenance_digest","expected_hold_digest","recover_expired_maintenance")):

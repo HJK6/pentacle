@@ -73,8 +73,9 @@ class OperatorBrowser:
 
 
 class NativeHost:
-    def __init__(self, config, *, run=subprocess.run, login=native_login, observation=None, operator_browser=None):
+    def __init__(self, config, *, run=subprocess.run, login=native_login, observation=None, operator_browser=None, config_path=None):
         self.config, self.run, self.login = config, native_run if run is subprocess.run else run, login
+        self.config_path = config_path
         self._managed_launchers=[]
         adopted = {}
         for owner, cell in config.get("cells", {}).items():
@@ -223,7 +224,8 @@ class NativeHost:
             self.registry.repin(active,target)
             result={**state,"state":"done","outcome":"ok","binding":target.public()}
         except AccountError as exc:
-            result={**identity,"state":"done","outcome":str(exc)}
+            result={**identity,"state":"done","outcome":str(exc),
+                    **({"unexpected_keys":exc.context["unexpected_keys"]} if exc.context.get("unexpected_keys") else {})}
         result["finished_at_ns"]=__import__("time").time_ns()
         self._save_operation(operation_id,result)
         return result
@@ -336,6 +338,37 @@ class NativeHost:
         self._save_operation(operation_id,result)
         return result
 
+    def _managed_pids(self, provider, launchers):
+        """Processes the occupancy proof attests as managed seats, for every active cell of a provider."""
+        from provider_cli_occupancy import status as launcher_status
+        pids=set()
+        for binding in self.registry.bindings():
+            if binding.provider==provider and binding.host==self.config["host"]:
+                for row in launcher_status(self,binding,launchers,mutation_state=False)["managed"]:
+                    pids.add(int(row["process"]["pid"]))
+        return pids
+
+    def handle_release(self, action, *, provider, alias=None, operation_id, version=None, platform=None,
+                       release=None, restore=False, reconcile=None):
+        """Host-scoped upgrade actions; release-select alone names a cell."""
+        import provider_cli_release_host as release_host
+        _component(operation_id)
+        if provider not in {"codex", "claude"}:
+            raise AccountError("account_request_invalid")
+        with self.registry.lock():
+            if action=="release-stage":
+                return release_host.stage(self.config,provider,version,platform,run=self.run if self.run is not native_run else subprocess.run)
+            if action=="release-select":
+                _component(alias)
+                self._cell(provider,alias)
+                return release_host.select(self,provider,alias,operation_id,release,restore=restore,path=self.config_path)
+            launchers=(reconcile or {}).get("managed_launchers",[])
+            if action=="services-stop":
+                return release_host.services_stop(self,provider,operation_id,self._managed_pids(provider,launchers))
+            if action=="services-start":
+                return release_host.services_start(self,provider,operation_id)
+        raise AccountError("account_request_invalid")
+
     def handle(self, action, *, provider, alias, expected_generation, operation_id, generation=None, pin=None, reconcile=None):
         if self.operator_browser is not None and (action != "enroll" or provider != "codex"):
             raise AccountError("account_browser_fd_invalid")
@@ -356,9 +389,11 @@ class NativeHost:
             cell = self._cell(provider, alias)
             active = self.registry.active(provider, alias, self.config["host"])
             if action=="launcher-status":
-                from provider_cli_occupancy import status as launcher_status
+                from provider_cli_occupancy import named,status as launcher_status
                 if active is None:raise AccountError("account_login_generation_unknown")
-                return launcher_status(self,active,(reconcile or {}).get("managed_launchers",[]),pin=pin)
+                value=launcher_status(self,active,(reconcile or {}).get("managed_launchers",[]),pin=pin)
+                # Only an upgrade diagnostic asks for executed paths of unmanaged processes.
+                return named(value) if (reconcile or {}).get("name_unmanaged") is True else value
             if action in {"enroll","adopt","repin","repin-reconcile"}:
                 authorize(self,action,{"provider":provider,"alias":alias,
                     "expected_generation":expected_generation,"generation":generation},operation_id,clearance)
@@ -477,18 +512,31 @@ class NativeHost:
             return result
 
 
+RELEASE_ACTIONS = ("release-stage", "release-select", "services-stop", "services-start")
+RELEASE_ALARMS = {"release-stage": 840, "release-select": 90, "services-stop": 120, "services-start": 120}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("observe", "observe-bound", "observe-lineage", "enroll", "adopt", "status", "verify-artifact", "repin", "repin-status", "repin-reconcile", "repin-reconcile-status", "repin-reconcile-verify", "recovery-status", "mutation-reserve", "repin-inspect", "repin-settle", "repin-supersede", "launcher-status"))
+    parser.add_argument("action", choices=("observe", "observe-bound", "observe-lineage", "enroll", "adopt", "status", "verify-artifact", "repin", "repin-status", "repin-reconcile", "repin-reconcile-status", "repin-reconcile-verify", "recovery-status", "mutation-reserve", "repin-inspect", "repin-settle", "repin-supersede", "launcher-status", *RELEASE_ACTIONS))
     parser.add_argument("--provider", choices=("codex", "claude"), required=True)
-    parser.add_argument("--account", required=True)
-    parser.add_argument("--login-generation", required=True)
+    parser.add_argument("--account")
+    parser.add_argument("--login-generation")
+    parser.add_argument("--version")
+    parser.add_argument("--platform")
+    parser.add_argument("--release-json")
+    parser.add_argument("--restore", action="store_true")
     parser.add_argument("--operation-id", required=True)
     parser.add_argument("--new-generation")
     parser.add_argument("--operator-browser-fd", type=int)
     parser.add_argument("--pin-json")
     parser.add_argument("--reconcile-json")
     args = parser.parse_args(argv)
+    # Only the three host-scoped upgrade actions run without a cell generation.
+    if args.action not in RELEASE_ACTIONS and (args.account is None or args.login_generation is None):
+        parser.error("--account and --login-generation are required")
+    if args.action=="release-select" and args.account is None:
+        parser.error("--account is required")
     # The location is host-owned configuration, never a worker's --target.
     path = Path.home() / ".config/pentacle/provider-account-host.json"
     browser = None
@@ -500,7 +548,14 @@ def main(argv=None):
         config = json.loads(path.read_text())
         def expired(*_): raise AccountError("provider_timeout")
         signal.signal(signal.SIGALRM, expired)
-        signal.alarm(300 if args.action in {"enroll", "adopt", "repin", "repin-reconcile"} else 180 if args.action in {"observe","observe-lineage","observe-bound"} else 90)
+        signal.alarm(RELEASE_ALARMS.get(args.action) or (300 if args.action in {"enroll", "adopt", "repin", "repin-reconcile"} else 180 if args.action in {"observe","observe-lineage","observe-bound"} else 90))
+        if args.action in RELEASE_ACTIONS:
+            result = NativeHost(config, config_path=path).handle_release(args.action, provider=args.provider, alias=args.account,
+                operation_id=args.operation_id, version=args.version, platform=args.platform,
+                release=json.loads(args.release_json) if args.release_json else None, restore=args.restore,
+                reconcile=json.loads(args.reconcile_json) if args.reconcile_json else None)
+            print(json.dumps(result))
+            return 0
         result = NativeHost(config, operator_browser=browser).handle(args.action, provider=args.provider, alias=args.account,
             expected_generation=args.login_generation, operation_id=args.operation_id, generation=args.new_generation,
             pin=json.loads(args.pin_json) if args.pin_json else None,
@@ -510,6 +565,9 @@ def main(argv=None):
     except AccountError as exc:
         evidence = ({"identity_evidence": "contradiction"}
                     if args.action == "observe-bound" and getattr(exc, "identity_contradiction", False) is True else {})
+        if args.action in RELEASE_ACTIONS:
+            # Named, value-free details: a verifier name or a busy pid and its executed path.
+            evidence.update({k:v for k,v in exc.context.items() if k in {"verifier","processes","service","reason"}})
         print(json.dumps({"outcome": str(exc), **evidence})); return 1
     except Exception:
         print(json.dumps({"outcome": "account_host_failed"})); return 1

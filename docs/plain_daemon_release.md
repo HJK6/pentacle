@@ -28,6 +28,10 @@ services/chat-stream-v2/deploy/plain_release.sh "$TARGET"
 Preflight checks the current welcome and PID, refreshes origin refs, and
 requires a clean checkout, a reachable fast-forward commit, and unchanged
 daemon requirements and helper identity. Helper changes require the helper route.
+A release may run while a provider upgrade operation is open, but preflight
+refuses (`provider upgrade cell rolling blocks deployment`) while any of its
+cells is `rolling`; check `agent-orch provider status` first. Preflight proves
+each rolled cell against the same effective pin that admission uses.
 Dry-run fetches, but never checks out or restarts.
 The real run checks out the target and requires a new PID and matching welcome.
 If they do not appear, it restores the prior checkout and restarts the prior.

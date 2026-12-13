@@ -6550,6 +6550,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import account_cli
     account_cli.register(subparsers)
+    from . import provider_cli
+    provider_cli.register(subparsers)
     capacity_parser = subparsers.add_parser("capacity-retry", help="hold, explicitly resume, or inspect Codex capacity retries")
     capacity_parser.add_argument("action", choices=("hold", "resume", "status"))
     capacity_target = capacity_parser.add_mutually_exclusive_group(required=True)

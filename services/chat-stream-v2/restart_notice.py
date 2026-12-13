@@ -227,7 +227,7 @@ def compose(facts: dict) -> str:
     window_total = 0
     for kind, rows, render, overflow in (
         ("admission", facts["windows"]["admission"],
-         lambda r: f"  admission freeze {r['host']} until {_utc(r.get('held_until'))} reason \"{_clip(r.get('reason') or '-', 80)}\"",
+         lambda r: f"  admission freeze {r['host']}{' ' + r['provider'] + ' only' if r.get('provider') else ''} until {_utc(r.get('held_until'))} reason \"{_clip(r.get('reason') or '-', 80)}\"",
          "agent-orch spawn freeze --help"),
         ("hold", facts["windows"]["holds"],
          lambda r: f"  hold {_clip(r['resource'], 80)} owner {r.get('owner_stream') or '-'} until {_utc(_epoch(r.get('expires_at'))) if r.get('expires_at') else 'no expiry'}",
@@ -438,7 +438,7 @@ class RestartNotice:
         # SQLite parses ISO timestamps (including offsets); lexical ordering
         # would misclassify equivalent instants. Legacy no-expiry holds remain.
         queries = (
-            ("admission", "SELECT host, held_until, reason FROM v2_spawn_admission_hold "
+            ("admission", "SELECT host, held_until, reason, provider FROM v2_spawn_admission_hold "
              "WHERE held_until > ?", (now,), "held_until"),
             ("holds", "SELECT resource, owner_stream, reason, expires_at FROM holds "
              "WHERE released_at IS NULL AND (expires_at IS NULL OR expires_at='' "
