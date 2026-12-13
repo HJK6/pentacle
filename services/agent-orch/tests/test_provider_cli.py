@@ -48,15 +48,15 @@ def test_status_prints_cells_seats_last_outcome_unmanaged_process_and_next_actio
         "park_reason": "account_repin_home_busy", "next_action": "provider cancel",
         "park_detail": {"unmanaged": [{"pid": 4242, "path": "/opt/unknown/codex"}],
                         "unexpected_keys": ["reason"]},
-        "cells": {"thoth:ours": {"state": "waiting_for_drain", "seats": ["thoth:worker"]},
-                  "amaterasu:sai": {"state": "rolling", "last_outcome": {"code": "account_repin_home_busy"}},
-                  "merlin:ours": {"state": "skipped", "reason": "offline"}}}]}
+        "cells": {"host-a:ours": {"state": "waiting_for_drain", "seats": ["host-a:worker"]},
+                  "host-b:sai": {"state": "rolling", "last_outcome": {"code": "account_repin_home_busy"}},
+                  "host-c:ours": {"state": "skipped", "reason": "offline"}}}]}
     code, seen = run(monkeypatch, ["provider", "status"], reply)
     out = capsys.readouterr().out
     assert code == 1 and seen[0]["action"] == "provider-status" and "provider" not in seen[0]
-    assert "thoth:ours waiting_for_drain waiting on thoth:worker" in out
-    assert "amaterasu:sai rolling last host outcome account_repin_home_busy" in out
-    assert "merlin:ours skipped (offline)" in out
+    assert "host-a:ours waiting_for_drain waiting on host-a:worker" in out
+    assert "host-b:sai rolling last host outcome account_repin_home_busy" in out
+    assert "host-c:ours skipped (offline)" in out
     assert "unmanaged provider process pid 4242 at /opt/unknown/codex" in out
     assert "unexpected identity keys: reason" in out
     assert "next: provider cancel" in out
@@ -64,9 +64,9 @@ def test_status_prints_cells_seats_last_outcome_unmanaged_process_and_next_actio
 
 def test_drain_required_lists_seats_and_json_mode(monkeypatch, capsys):
     reply = {"type": "account.ok", "operation": {"state": "drain_required", "provider": "codex", "version": "0.180.0",
-                                                 "seats": {"thoth:ours": ["thoth:worker"]}, "next_action": "drain"}}
+                                                 "seats": {"host-a:ours": ["host-a:worker"]}, "next_action": "drain"}}
     code, _ = run(monkeypatch, ["provider", "upgrade", "codex", "0.180.0", "--json"], reply)
-    assert code == 1 and json.loads(capsys.readouterr().out)["operation"]["seats"] == {"thoth:ours": ["thoth:worker"]}
+    assert code == 1 and json.loads(capsys.readouterr().out)["operation"]["seats"] == {"host-a:ours": ["host-a:worker"]}
 
 
 def test_abandon_requires_ack_and_errors_are_non_zero(monkeypatch, capsys):
