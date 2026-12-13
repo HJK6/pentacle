@@ -3089,11 +3089,21 @@ class _RoutingStoreMixin:
         owner: str,
         lease_s: float,
         force: bool = False,
+        renew: bool = False,
     ) -> dict[str, Any] | None:
+        """Claim a due notice, or with ``renew`` extend this owner's live claim."""
         now = time.time()
         lease_until = now + max(0.1, float(lease_s))
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            if renew:
+                row = conn.execute(
+                    """UPDATE v2_outbound_notices SET lease_until=?
+                       WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL
+                       RETURNING *""", (lease_until, notice_id, owner),
+                ).fetchone()
+                conn.commit()
+                return None if row is None else dict(row)
             due_clause = "" if force else " AND next_attempt_at <= ?"
             params: list[Any] = [owner, lease_until, notice_id, now]
             if not force:
@@ -3126,20 +3136,6 @@ class _RoutingStoreMixin:
                 "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (notice_id,)
             ).fetchone()
             return None if row is None else dict(row)
-
-        return await self.submit(_op)
-
-    async def renew_outbound_notice_lease(self, notice_id: str, *, owner: str, lease_s: float) -> bool:
-        lease_until = time.time() + max(0.1, float(lease_s))
-
-        def _op(conn: sqlite3.Connection) -> bool:
-            cur = conn.execute(
-                """UPDATE v2_outbound_notices SET lease_until=?
-                   WHERE notice_id=? AND lease_owner=? AND delivered_at IS NULL AND terminal_at IS NULL""",
-                (lease_until, notice_id, owner),
-            )
-            conn.commit()
-            return cur.rowcount == 1
 
         return await self.submit(_op)
 

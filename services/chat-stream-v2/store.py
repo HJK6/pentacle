@@ -990,6 +990,30 @@ def _send_receipt_row(
     return result
 
 
+def _expired_standalone_tell(conn, tell_id, created_at, payload, cutoff):
+    """A committed tell still pending proof, created before ``cutoff``, that no
+    outbox notice owns (those settle with their notice)."""
+    reply, delivery = payload.get("reply") or {}, payload.get("delivery") or {}
+    return (float(created_at) < float(cutoff)
+            and reply.get("confirmation_status") == "pending"
+            and reply.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
+            and delivery.get("delivery_status") in COMMITTED_PENDING_PROOF_STATUSES
+            and conn.execute("SELECT 1 FROM v2_outbound_notices WHERE tell_id=?", (tell_id,)).fetchone() is None)
+
+
+def expired_tell_candidates(conn, cutoff, limit):
+    """Read-only: standalone pending tells past ``cutoff``, oldest first."""
+    marks = ",".join("?" for _ in COMMITTED_PENDING_PROOF_STATUSES)
+    return [(str(row[0]), str(row[1])) for row in conn.execute(
+        "SELECT tell_id, json_extract(reply,'$.payload_digest') FROM v2_tell_deliveries "
+        "WHERE created_at<? AND json_valid(reply) "
+        "AND json_extract(reply,'$.reply.confirmation_status')='pending' "
+        f"AND json_extract(reply,'$.reply.delivery_status') IN ({marks}) "
+        "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id) "
+        "ORDER BY created_at LIMIT ?",
+        (float(cutoff), *sorted(COMMITTED_PENDING_PROOF_STATUSES), max(1, int(limit))))]
+
+
 def _unconfirmed_send_projection(result):
     result.update(state="accepted", delivery=COMMITTED_PENDING_PROOF, submission_confirmed=False)
     result.pop("attempts", None)
@@ -6670,53 +6694,18 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
         row_id = await self.submit(prepare_guarded if tracking_target is not None or subscription else _op)
         return row_id
 
-    async def settle_expired_tell_receipts(self, *, cutoff: float, limit: int = 32) -> list[str]:
-        """Settle standalone committed-pending tells created before ``cutoff``.
-
-        Outbox-linked tells settle with their notice. Writes nothing when no
-        row is eligible; ``do_not_resubmit`` is kept and nothing is resent.
-        """
-        marks = ",".join("?" for _ in COMMITTED_PENDING_PROOF_STATUSES)
-        statuses = sorted(COMMITTED_PENDING_PROOF_STATUSES)
-
-        def _op(conn: sqlite3.Connection) -> list[str]:
-            eligible = (
-                "created_at<? AND json_extract(reply,'$.reply.confirmation_status')='pending' "
-                f"AND json_extract(reply,'$.reply.delivery_status') IN ({marks}) "
-                "AND NOT EXISTS (SELECT 1 FROM v2_outbound_notices n WHERE n.tell_id=v2_tell_deliveries.tell_id)"
-            )
-            rows = conn.execute(
-                f"SELECT tell_id FROM v2_tell_deliveries WHERE {eligible} ORDER BY created_at LIMIT ?",
-                (float(cutoff), *statuses, max(1, int(limit))),
-            ).fetchall()
-            if not rows:
-                return []
-            settled = []
-            stamp = iso_now()
-            with conn:
-                for (tell_id,) in rows:
-                    cur = conn.execute(
-                        "UPDATE v2_tell_deliveries SET reply=json_set(reply,"
-                        "'$.reply.confirmation_status','unproved_after_deadline',"
-                        "'$.reply.confirmation_pending',json('false'),'$.reply.settled_unproved_at',?,"
-                        "'$.delivery.confirmation_status','unproved_after_deadline',"
-                        "'$.delivery.confirmation_pending',json('false')) "
-                        f"WHERE tell_id=? AND {eligible}",
-                        (stamp, tell_id, float(cutoff), *statuses),
-                    )
-                    if cur.rowcount == 1:
-                        settled.append(str(tell_id))
-            return settled
-
-        return await self.submit(_op)
-
     async def promote_tell_delivery(
         self, tell_id: str, payload_digest: str, *, proof: dict[str, Any] | None = None,
         reconcile: bool = False,
         prepared_result: dict[str, Any] | None = None,
         transport_not_started: bool = False,
+        settle_unproved_before: float | None = None,
     ) -> dict[str, Any] | None:
         """Atomically promote one matching proof-pending tell.
+
+        With ``settle_unproved_before`` it instead settles a standalone tell
+        still pending from before that time as ``unproved_after_deadline``,
+        so settlement and promotion share one writer and the first to commit wins.
 
         This is the only later state transition for a tell row.  It is
         deliberately same-ID and same-digest constrained so an evidence-only
@@ -6749,6 +6738,19 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 if not isinstance(reply, dict) or not isinstance(delivery, dict):
                     conn.rollback()
                     return None
+                if settle_unproved_before is not None:
+                    if not _expired_standalone_tell(conn, tell_id, row["created_at"], payload,
+                                                    settle_unproved_before):
+                        conn.rollback()
+                        return None
+                    settled_at = iso_now()
+                    for part in (reply, delivery):
+                        part.update(confirmation_status="unproved_after_deadline", confirmation_pending=False)
+                    reply["settled_unproved_at"] = settled_at
+                    conn.execute("UPDATE v2_tell_deliveries SET reply=? WHERE tell_id=?",
+                                 (json.dumps(payload, separators=(",", ":")), tell_id))
+                    conn.commit()
+                    return payload
                 if transport_not_started:
                     if (not delivery.get("front_desk_attachment")
                             or delivery.get("delivery_status") != "proof_unavailable"

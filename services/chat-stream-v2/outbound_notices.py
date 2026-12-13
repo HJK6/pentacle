@@ -637,12 +637,12 @@ class OutboundNoticeQueue:
     async def _lease_renewed(self, row: dict[str, Any]):
         """Keep this owner's claim while a pane step outlives the lease."""
         lease_s = max(0.1, float(self.config.lease_s))
-        renew_lease = getattr(self.store, "renew_outbound_notice_lease", None)
 
         async def renew() -> None:
-            while callable(renew_lease):
+            while True:
                 await asyncio.sleep(lease_s / 3)
-                if not await renew_lease(str(row["notice_id"]), owner=self.owner, lease_s=lease_s):
+                if await self.store.claim_outbound_notice(
+                        str(row["notice_id"]), owner=self.owner, lease_s=lease_s, renew=True) is None:
                     return
 
         task = asyncio.create_task(renew())
@@ -836,12 +836,17 @@ class OutboundNoticeQueue:
 
     async def settle_expired_receipts(self) -> list[str]:
         """One bounded pass over standalone receipts past the settle deadline."""
-        settle = getattr(self.store, "settle_expired_tell_receipts", None)
-        if not callable(settle):
-            return []
-        settled = await settle(cutoff=time.time() - PROOF_SETTLE_S, limit=NOTICE_MAX_PER_PASS)
-        for tell_id in settled:
-            log.warning("standalone tell receipt settled unproved_after_deadline tell=%s", tell_id)
+        from store import expired_tell_candidates
+
+        cutoff = time.time() - PROOF_SETTLE_S
+        candidates = await self.store.read_feature(
+            lambda conn: expired_tell_candidates(conn, cutoff, NOTICE_MAX_PER_PASS))
+        settled = []
+        for tell_id, digest in candidates:
+            # The writer re-checks eligibility; a proof that committed first wins.
+            if await self.store.promote_tell_delivery(tell_id, digest, settle_unproved_before=cutoff):
+                settled.append(tell_id)
+                log.warning("standalone tell receipt settled unproved_after_deadline tell=%s", tell_id)
         return settled
 
     async def run_forever(self) -> None:
@@ -856,7 +861,10 @@ class OutboundNoticeQueue:
                     else:
                         await asyncio.sleep(delay)
                 await self.drain_once()
-                await self.settle_expired_receipts()
+                try:
+                    await self.settle_expired_receipts()
+                except Exception:  # noqa: BLE001 - a failed receipt pass must not slow notice retries
+                    log.exception("standalone receipt settlement pass failed")
                 failures = 0
                 delay = NOTICE_INTERVAL_S
             except asyncio.CancelledError:
