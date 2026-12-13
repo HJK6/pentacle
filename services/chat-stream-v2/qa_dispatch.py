@@ -56,6 +56,17 @@ async def actor(store, msg):
     return owner, row["session_generation"]
 
 
+async def ruling_actor(store, msg):
+    """A `--ruling` adjudication: only the operator or the bound front desk."""
+    auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+    if auth.get("operator_authenticated") and not auth.get("token_verified"):
+        return str(auth.get("operator_principal") or "operator"), "operator"
+    owner, generation = await actor(store, msg)
+    if not owner or not await store.lifecycle_authority_holder(owner, generation):
+        raise VerbError("qa_unauthorized", "a ruling requires the bound front desk or the operator")
+    return owner, generation
+
+
 async def admit(
     store,
     msg,
@@ -134,12 +145,16 @@ async def scope_warning(store, reviewer, generation):
 
 async def issue(store, msg):
     verb = str(msg["type"]).rsplit(".", 1)[-1]
-    owner, generation = await actor(store, msg) if verb != "show" else ("", "")
+    ruling = verb == "adjudicate" and msg.get("ruling_id") is not None
+    if ruling:
+        owner, generation = await ruling_actor(store, msg)
+    else:
+        owner, generation = await actor(store, msg) if verb != "show" else ("", "")
     if verb != "show" and not owner:
         raise VerbError("qa_unauthorized", "QA mutation requires a verified matching caller token")
     try:
         result = await store.qa_issue(
-            verb, msg, actor=owner, actor_generation=generation
+            verb, msg, actor=owner, actor_generation=generation, ruling_authority=ruling
         )
     except QaError as exc:
         log.info(

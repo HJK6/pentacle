@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from agent_orch import cli
 from agent_orch.config import Config
@@ -152,6 +153,85 @@ def test_spec_issue_cli_list_and_clear_payloads(monkeypatch, capsys, tmp_path):
     assert payload["spec_id"] == "repo__topic"
     assert payload["from_stream_id"] == "hosta:memory-cadence"
     capsys.readouterr()
+
+
+def test_spec_issue_adjudicate_cli_sends_ruling_id(monkeypatch, capsys, tmp_path):
+    calls: list[dict] = []
+
+    async def fake_coordination_once(config, payload, timeout):
+        calls.append(payload)
+        return {"type": "coordination.spec_issue.adjudicate.ok", "request_id": "a", "changed": False}
+
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hosta", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: "hosta:desk")
+    monkeypatch.setattr(cli, "coordination_once", fake_coordination_once)
+    base = ["spec-issue", "adjudicate", "reject-1", "--spec-id", "repo__topic", "--surface", "final",
+            "--cycle", "1", "--valid", "--reason", "desk ruling"]
+    args = cli.build_parser().parse_args([*base, "--ruling", "e4428cad"])
+    assert args.func(args) == 0
+    assert calls[0]["ruling_id"] == "e4428cad"
+    assert calls[0]["adjudicated_valid"] is True and calls[0]["report_id"] == "reject-1"
+    args = cli.build_parser().parse_args(base)
+    assert args.func(args) == 0
+    assert "ruling_id" not in calls[1]
+    capsys.readouterr()
+
+
+def test_spec_issue_seatless_operator_ruling_reaches_daemon(monkeypatch, capsys, tmp_path):
+    """A credential-authenticated operator outside any seat can rule; without a
+    ruling a seatless adjudicate still fails before any RPC."""
+    seat_calls: list[dict] = []
+    operator_calls: list[dict] = []
+
+    async def fake_coordination_once(config, payload, timeout):
+        seat_calls.append(payload)
+        return {"type": "coordination.spec_issue.adjudicate.ok", "request_id": "s"}
+
+    async def fake_operator_coordination_once(config, payload, timeout):
+        operator_calls.append(payload)
+        return {"type": "coordination.spec_issue.adjudicate.ok", "request_id": "o", "ruling_id": "e4428cad"}
+
+    monkeypatch.setattr(cli, "load_config", lambda: Config("ws://test", "tok", "hosta", tmp_path))
+    monkeypatch.setattr(cli, "discover_leader_stream_id_short", lambda _config: None)
+    monkeypatch.setattr(cli, "coordination_once", fake_coordination_once)
+    monkeypatch.setattr(cli, "operator_coordination_once", fake_operator_coordination_once, raising=False)
+    base = ["spec-issue", "adjudicate", "reject-1", "--spec-id", "repo__topic", "--surface", "final",
+            "--cycle", "1", "--valid", "--reason", "operator ruling"]
+    args = cli.build_parser().parse_args([*base, "--ruling", "e4428cad"])
+    assert args.func(args) == 0
+    assert seat_calls == [] and len(operator_calls) == 1
+    assert operator_calls[0]["ruling_id"] == "e4428cad" and "from_stream_id" not in operator_calls[0]
+    args = cli.build_parser().parse_args(base)
+    assert args.func(args) == 2
+    assert "stream_id_unknown" in capsys.readouterr().err
+    assert seat_calls == [] and len(operator_calls) == 1
+
+
+def test_operator_coordination_once_uses_operator_envelope(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from agent_orch import wsclient
+    sent: list[tuple[str, dict]] = []
+
+    async def envelope(config, payload, *, caller, prefix, timeout):
+        sent.append(("envelope", payload, caller))
+        return {"type": "coordination.spec_issue.adjudicate.ok"}
+
+    async def plain(config, payload, *, timeout=30.0):
+        sent.append(("plain", payload, None))
+        return {"type": "coordination.spec_issue.adjudicate.error"}
+
+    monkeypatch.setattr(wsclient, "_operator_envelope_rpc", envelope)
+    monkeypatch.setattr(wsclient, "coordination_once", plain)
+    monkeypatch.setattr(wsclient, "resolve_outbound_identity", lambda _caller: SimpleNamespace(kind="operator"))
+    monkeypatch.setattr(wsclient, "resolve_operator_token", lambda _config: SimpleNamespace(form="envelope"))
+    payload = {"type": "coordination.spec_issue.adjudicate", "ruling_id": "e4428cad"}
+    config = Config("ws://test", "tok", "hosta", tmp_path)
+    asyncio.run(wsclient.operator_coordination_once(config, dict(payload), timeout=1.0))
+    assert sent[-1][0] == "envelope" and sent[-1][2] is None
+    # Without an operator envelope the frame goes out plainly; the daemon refuses it.
+    monkeypatch.setattr(wsclient, "resolve_operator_token", lambda _config: SimpleNamespace(form="bearer"))
+    asyncio.run(wsclient.operator_coordination_once(config, dict(payload), timeout=1.0))
+    assert sent[-1][0] == "plain"
 
 
 def test_report_cli_sends_discharges(monkeypatch, tmp_path):

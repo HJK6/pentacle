@@ -211,6 +211,8 @@ def test_top_level_spawn_without_objective_succeeds(monkeypatch, tmp_path: Path,
     assert captured["payload"]["objective"] is None
     assert captured["payload"]["objective_supported"] is True
     assert "parent_stream_id" not in captured["payload"]
+    # The daemon defaults a missing parent to the caller unless the frame says top-level.
+    assert captured["payload"]["top_level"] is True
 
 
 def test_top_level_spawn_keeps_explicit_objective(monkeypatch, tmp_path: Path, capsys) -> None:
