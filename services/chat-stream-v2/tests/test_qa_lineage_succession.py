@@ -294,3 +294,26 @@ def test_duplicate_target_seat_is_schema_refused(monkeypatch):
             store.stop()
 
     asyncio.run(run())
+
+
+def test_lane_lead_adjudicates_final_phase_outside_coordinator_lineage(monkeypatch):
+    """The bound lead of the lane owning the spec adjudicates a final-phase
+    commission it did not coordinate; an unbound lead with the same spec is not."""
+    from test_planner_spec_qa import LANE_LEAD, LANE_TOKEN, _adjudicate, _bind_lane_lead, _commissioned_reject
+
+    async def run():
+        store, sessions, _, comms, ledger, server = await state()
+        try:
+            await _commissioned_reject(store, sessions, comms, ledger, phase='final')
+            params = dict(adjudicated_valid=True, reason='lane lead ruling')
+            refused = await _adjudicate(server, as_stream=LANE_LEAD, token=LANE_TOKEN, **params)
+            assert refused['type'].endswith('.error') and refused['error_code'] == 'qa_unauthorized', refused
+            await _bind_lane_lead(store)
+            result = await _adjudicate(server, as_stream=LANE_LEAD, token=LANE_TOKEN, **params)
+            assert result['type'].endswith('.ok'), result
+            rows = await store.submit(lambda conn: [dict(r) for r in conn.execute(
+                "SELECT actor FROM v2_qa_adjudications WHERE report_id='reject-qa1'")])
+            assert rows == [{'actor': LANE_LEAD}]
+        finally:
+            store.stop()
+    asyncio.run(run())

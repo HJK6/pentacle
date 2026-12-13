@@ -610,6 +610,8 @@ class Recovery:
         payload={"type":"spawn",**resolve_spawn(provider=target["provider"],model=target["model"],
             effort=target["effort"],host=target["host"]),"host":target["host"],"role":"lead","visibility":"default",
             "objective":"Recover the explicitly commissioned assistant front desk","objective_supported":True,
+            # Top-level: the daemon otherwise parents a seat's spawn to the caller.
+            "top_level":True,
             "initial_prompt":brief,"spec_id":self.m["spawn_spec_ids"][0],"spec_ids":self.m["spawn_spec_ids"],
             "request_id":self.identity("spawn"),"idempotency_key":self.identity("spawn")}
         if account is not None:

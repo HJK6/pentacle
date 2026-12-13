@@ -99,7 +99,67 @@ def test_store_role_source_round_trip() -> None:
     asyncio.run(run())
 
 
-# -- non-nexus role: any authenticated caller ---------------------------------
+# -- lead role: the one seat-mutation authority rule ---------------------------
+
+
+def test_lead_grant_by_stranger_refused() -> None:
+    async def run() -> None:
+        store = Store(":memory:")
+        store.start()
+        try:
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
+            await _open(store, sessions, "seat", parent_stream_id="hosta:parent")
+            with pytest.raises(VerbError) as raised:
+                await sessions.set_role(HOST, "seat", "lead", auth_context=_seat("hosta:someone"))
+            assert raised.value.code == "seat_mutation_unauthorized"
+            assert (await store.fetch_session(HOST, "seat")).get("role") != "lead"
+            assert await store.fetch_role_source(HOST, "seat") is None or (
+                (await store.fetch_role_source(HOST, "seat"))["role_source"] != "role_set")
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("principal", ["parent", "desk", "operator"])
+def test_lead_grant_by_parent_desk_operator_allowed(principal) -> None:
+    async def run() -> None:
+        store = Store(":memory:")
+        store.start()
+        try:
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
+            await _open(store, sessions, "seat", parent_stream_id="hosta:parent")
+            auth = {"parent": _seat("hosta:parent"), "desk": _seat("hosta:desk"),
+                    "operator": _operator()}[principal]
+            if principal == "desk":
+                async def holds(context):
+                    return (context or {}).get("stream_id") == "hosta:desk"
+                sessions.assistant.manager_holds = holds
+            row = await sessions.set_role(HOST, "seat", "lead", auth_context=auth)
+            assert row["role"] == "lead"
+            assert (await store.fetch_session(HOST, "seat"))["role"] == "lead"
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_nexus_gate_unchanged() -> None:
+    async def run() -> None:
+        store = Store(":memory:")
+        store.start()
+        try:
+            sessions = assemble_sessions(store, tmux=None, local_host=HOST)
+            await _open(store, sessions, "seat", parent_stream_id="hosta:parent")
+            with pytest.raises(VerbError) as raised:
+                await sessions.set_role(HOST, "seat", "nexus", auth_context=_seat("hosta:someone"))
+            assert raised.value.code == "role_authority_denied"
+            row = await sessions.set_role(HOST, "seat", "nexus", auth_context=_seat("hosta:parent"))
+            assert row["role"] == "nexus"
+        finally:
+            store.stop()
+
+    asyncio.run(run())
 
 
 def test_set_non_nexus_role_updates_row_and_records_source() -> None:
@@ -108,7 +168,7 @@ def test_set_non_nexus_role_updates_row_and_records_source() -> None:
         store.start()
         try:
             sessions = assemble_sessions(store, tmux=None, local_host=HOST)
-            await _open(store, sessions, "seat")
+            await _open(store, sessions, "seat", parent_stream_id="hosta:someone")
             row = await sessions.set_role(
                 HOST, "seat", "lead", auth_context=_seat("hosta:someone"),
             )
