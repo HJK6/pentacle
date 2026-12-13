@@ -444,7 +444,11 @@ class OwedItems:
     async def reminder_for(self,input_identity):
         """The reminder a nudge reply names by its reply target, for the dispatch envelope."""
         import owed_followup as fup
-        return await self.store.submit(lambda conn:fup.reply_reminder(conn,self.composite.config.stream_id,input_identity))
+        # A reader error leaves the dispatch without a reminder reference rather than guessing one.
+        try:return await self.store.read_feature(lambda conn:fup.reply_reminder(conn,self.composite.config.stream_id,input_identity))
+        except Exception:return None
     async def nudge_receipt(self,publication_key):
         import owed_followup as fup
-        return bool(await self.store.submit(lambda conn:fup.nudge_owner(conn,self.composite.config.stream_id,'publication:'+publication_key)))
+        # A reader error admits nothing: the reply stays unresolved, as for any unknown target.
+        try:return bool(await self.store.read_feature(lambda conn:fup.nudge_owner(conn,self.composite.config.stream_id,'publication:'+publication_key)))
+        except Exception:return False
