@@ -676,13 +676,38 @@ async function notificationFor(ctx, questionId) {
 }
 
 async function waitForQuestion(ctx, questionId) {
-  const selector = `.next-question-list-item[data-question-id="${questionId}"]`;
+  const selector = `.questions-face .nq-row[data-question-id="${questionId}"]`;
   await ctx.session.waitFor(`!!document.querySelector(${json(selector)})`, { timeoutMs: ctx.timeoutMs });
 }
 
+// Opens the Questions card on its list: the question mark opens the seat on Questions, and a shown question goes back.
 async function openQuestionList(ctx) {
-  const opened = await ctx.session.eval("document.querySelector('[aria-label^=Questions]')?.classList.contains('open')");
-  if (!opened) await ctx.session.click('[aria-label^="Questions"]');
+  const state = await ctx.session.eval(`(() => {
+    const face = document.querySelector('.questions-face');
+    const open = !!face && !face.hidden && !document.querySelector('.lanes-card')?.hidden;
+    return { open, list: open && !face.querySelector('.nq-back') };
+  })()`);
+  if (!state.open) await ctx.session.click('[aria-label^="Questions"]');
+  else if (!state.list) await ctx.session.click('.questions-face .nq-back');
+  await ctx.session.waitFor(`!!document.querySelector('.questions-face:not([hidden]) .nq-card-head')`, { timeoutMs: ctx.timeoutMs });
+}
+
+// Shows one question in the Questions card: its typed or plain form, receipt and source line.
+async function openQuestion(ctx, questionId) {
+  const page = `.questions-face:not([hidden]) .nq-page[data-question-id="${questionId}"]`;
+  const shown = () => ctx.session.eval(`!!document.querySelector(${json(page)}) && !document.querySelector('.lanes-card').hidden`);
+  if (await shown()) return;
+  const open = await ctx.session.eval(`!!document.querySelector('.questions-face:not([hidden])') && !document.querySelector('.lanes-card').hidden`);
+  if (!open) {
+    await ctx.session.click('[aria-label^="Questions"]');
+    await ctx.session.waitFor(`!!document.querySelector('.questions-face:not([hidden]) .nq-card-head')`, { timeoutMs: ctx.timeoutMs });
+    if (await shown()) return;
+  }
+  if (await ctx.session.eval("!!document.querySelector('.questions-face .nq-back')")) await ctx.session.click('.questions-face .nq-back');
+  const row = `.questions-face .nq-row[data-question-id="${questionId}"]`;
+  await ctx.session.waitFor(`!!document.querySelector(${json(row)})`, { timeoutMs: ctx.timeoutMs });
+  await ctx.session.click(row);
+  await ctx.session.waitFor(`!!document.querySelector(${json(page)})`, { timeoutMs: ctx.timeoutMs });
 }
 
 async function cleanupQuestions(ctx, ownedIds, report) {
@@ -744,6 +769,7 @@ module.exports = {
   matchesOptionalGoalId,
   notificationFor,
   openQuestionList,
+  openQuestion,
   questionFixtureToken,
   reconnectAndReplaceSubscription,
   seedQuestion,
