@@ -842,7 +842,8 @@ class OutboundNoticeQueue:
             }, "notice", row["tell_id"])
             feature.record(fact, disposition, timing="next_wake" if disposition == "hold" else "dropped")
         callback = self._terminal_callbacks.get(str(row.get("kind") or ""))
-        if callback is not None:
+        if committed and callback is not None:
+            # A losing writer (lease lost to a reclaim) fires nothing.
             try:
                 await callback(row, reason, next_action)
             except Exception:  # noqa: BLE001 - terminal state is already durable

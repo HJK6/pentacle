@@ -710,3 +710,60 @@ def test_existing_outcome_with_other_payload_keeps_the_terminal(clock):
         assert (await _row(store, "n-dupe"))["terminal_at"]
         assert [o["notice_id"] for o in await _outcomes(store)] == ["outcome:n-dupe"]
     _run(body)
+
+
+def test_losing_terminal_fires_no_terminal_callback(clock):
+    async def body(store):
+        fired = []
+
+        class _LostLease:
+            async def deliver_outbound_notice(self, message, *, check_existing=False):
+                # Another owner reclaimed and finished the row while this attempt ran.
+                await store.submit(lambda conn: (conn.execute(
+                    "UPDATE v2_outbound_notices SET lease_owner='other' WHERE notice_id=?",
+                    (message["tell_id"],)), conn.commit()))
+                raise _CodedError("unknown_session")
+
+        queue = OutboundNoticeQueue(store, _LostLease(), config=_config())
+
+        async def on_terminal(row, reason, next_action):
+            fired.append(row["notice_id"])
+        queue.register_kind("test", on_terminal=on_terminal)
+        await _enqueue(queue, "n-lost", age_s=1.0)
+        await queue.deliver_now("n-lost")
+        assert (await _row(store, "n-lost"))["terminal_at"] is None
+        assert fired == [] and await _outcomes(store) == []
+    _run(body)
+
+
+@pytest.mark.parametrize("kind", ["image", "attachment"])
+def test_standalone_non_text_send_settles_after_deadline(kind):
+    async def body(store):
+        import time
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        attachments = [{"name": "a.png", "media_type": "image/png", "bytes": 3}]
+        await store.append_send_receipt(
+            to_stream_id="hosta:parent", request_id="s-img", receipt_id="r-s-img", state="accepted",
+            wire_text="see attached", display_text="see attached" if kind == "attachment" else "",
+            attachments=attachments, delivery="committed_pending_proof", submission_confirmed=False,
+            reason="submit_unconfirmed", attempts=1, content_kind=kind if kind == "image" else None,
+            created_at=notices_module._iso_from_epoch(time.time() - PAST))
+        assert await queue.settle_expired_receipts() == ["send:hosta:parent:s-img"]
+        receipt = await store.get_send_receipt("hosta:parent", "s-img")
+        assert receipt["delivery"] == "unproved_after_deadline" and receipt["do_not_resubmit"] is True
+        assert await queue.settle_expired_receipts() == []
+    _send_run(body)
+
+
+def test_bare_send_admission_does_not_settle():
+    async def body(store):
+        import time
+        queue = OutboundNoticeQueue(store, _PendingComms(), config=_config())
+        await store.append_send_receipt(
+            to_stream_id="hosta:parent", request_id="s-admit", receipt_id="r-s-admit", state="accepted",
+            wire_text="claimed", display_text="claimed", attachments=[], delivery="accepted",
+            submission_confirmed=False, attempts=0,
+            created_at=notices_module._iso_from_epoch(time.time() - PAST))
+        assert await queue.settle_expired_receipts() == []
+        assert (await store.get_send_receipt("hosta:parent", "s-admit"))["delivery"] != "unproved_after_deadline"
+    _send_run(body)

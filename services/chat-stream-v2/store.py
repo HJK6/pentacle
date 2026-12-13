@@ -1033,8 +1033,7 @@ def expired_send_candidates(conn, cutoff, limit):
     marks = ",".join("?" for _ in PENDING_DELIVERIES)
     return [(str(row[0]), str(row[1])) for row in conn.execute(
         "SELECT r.to_stream_id, r.request_id FROM v2_send_receipts r "
-        f"WHERE r.state='accepted' AND r.delivery IN ({marks}) AND r.created_at<? "
-        "AND r.content_kind='text' AND r.attachments_json='[]' AND r.wire_digest!='' AND r.display_text!='' "
+        f"WHERE r.state='accepted' AND r.delivery IN ({marks}) AND r.delivery!='accepted' AND r.created_at<? "
         "AND COALESCE(r.reason,'') NOT LIKE 'coalesced_replay:%' AND COALESCE(r.reason,'')!='front_desk_held' "
         "AND r.rowid=(SELECT MAX(x.rowid) FROM v2_send_receipts x "
         "WHERE x.to_stream_id=r.to_stream_id AND x.request_id=r.request_id) "
@@ -1053,7 +1052,12 @@ def _settle_unproved_send_conn(conn, target, request, cutoff):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         current = _effective_send_receipt_row(conn, target, request, receipt_stream=target)
-        if current is None or _send_is_alias(current) or not proof.pending(current):
+        # Any committed-pending attempt settles, text or not; proof.pending()
+        # stays the narrower text-proof predicate.
+        if (current is None or _send_is_alias(current) or current["state"] != "accepted"
+                or current["delivery"] not in proof.PENDING_DELIVERIES or current["reason"] == "front_desk_held"
+                # An admission alone (no committed attempt yet) is not a delivery to settle.
+                or current["delivery"] == "accepted"):
             return None
         claim = _send_receipt_history(conn, target, request, receipt_id=current["receipt_id"],
                                       receipt_stream=target)[0]
