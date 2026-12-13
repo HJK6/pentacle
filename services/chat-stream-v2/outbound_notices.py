@@ -18,7 +18,7 @@ import logging
 import os
 import sqlite3
 import time
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, NamedTuple
 import uuid
 
 from account_notices import NOTICE_KINDS as ACCOUNT_NOTICE_KINDS, PRIMARY_KINDS as ACCOUNT_PRIMARY_NOTICE_KINDS
@@ -133,21 +133,27 @@ _PRODUCER = ("producer_stream_id", "producer_session_generation")
 # Kinds a handoff never readdresses: an answer belongs to its asking generation
 # (notifications store owner of record) and a cap reminder is about that seat.
 HANDOFF_STAYS = frozenset({NOTICE_KIND_NOTIFICATION_ANSWER, "account_cap_reminder"})
+# Delivery forwards these fences only when present (legacy rows lack them).
+_OPTIONAL_FENCES = frozenset({"spawn_delivery_failed", "gate_queue", "screen_lease_contended"})
 
 
-def notice_identity(kind: str) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...], str | None]:
-    """How `kind` names seats: (pairs that follow the recipient, pairs naming another subject, fence key).
+class NoticeIdentity(NamedTuple):
+    """How a kind names seats. A pair is (stream key, generation key), rewritten only as a unit."""
 
-    A pair is (stream key, generation key) and is only ever rewritten as a unit.
-    The fence key is the generation delivery checks against the recipient.
-    """
+    follow: tuple[tuple[str, str], ...]  # pairs that follow the recipient
+    fixed: tuple[tuple[str, str], ...]  # pairs naming another subject
+    fence: str | None  # the generation delivery checks against the recipient
+    required: bool  # whether a row without the fence can still be delivered
+
+
+def notice_identity(kind: str) -> NoticeIdentity:
     if kind in {NOTICE_KIND_NOTIFICATION_ANSWER, NOTICE_KIND_NOTIFICATION_SNOOZED}:
-        return (_PRODUCER,), (), _PRODUCER[1]
+        return NoticeIdentity((_PRODUCER,), (), _PRODUCER[1], True)
     if kind in {"account_cap_reminder", "account_cap_blocker"}:
         # stream/generation name the capped seat; only the blocker's recipient follows.
-        return (_PRODUCER,), (("stream", "generation"),), (
-            "recipient_generation" if kind == "account_cap_blocker" else None)
-    return (_PRODUCER,), (), recipient_generation_key(kind)
+        return NoticeIdentity((_PRODUCER,), (("stream", "generation"),),
+                              "recipient_generation" if kind == "account_cap_blocker" else None, True)
+    return NoticeIdentity((_PRODUCER,), (), recipient_generation_key(kind), kind not in _OPTIONAL_FENCES)
 
 
 @dataclass(frozen=True)

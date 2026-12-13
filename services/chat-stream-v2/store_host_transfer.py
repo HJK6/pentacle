@@ -525,33 +525,65 @@ def _readdress(conn,notice,target,metadata):
                  (target,metadata_json,projected_digest,notice['notice_id']))
 
 
+# Unclaimed and without attempt evidence: no claim, attempt, tell row (including a
+# pre-input receipt), pending managed proof or proof binding, even after a reset.
+_HANDOFF_CANDIDATES = """SELECT * FROM v2_outbound_notices n WHERE recipient_stream_id=?
+    AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0 AND lease_owner IS NULL
+    AND COALESCE(last_error,'')!='submission_proof_pending' AND proof_binding IS NULL
+    AND NOT EXISTS (SELECT 1 FROM v2_tell_deliveries t WHERE t.tell_id=n.tell_id)
+    ORDER BY created_at,notice_id"""
+# Reserved digests an attachment carried: their receipt lives outside the row's tell.
+_ATTACHMENT_EVIDENCE = """SELECT a.value FROM v2_tell_deliveries t, json_each(CASE WHEN json_valid(t.reply)
+        THEN t.reply ELSE '{}' END,'$.delivery.front_desk_attachment.batch_ids') a
+    UNION SELECT a.value FROM v2_send_receipts r, json_each(CASE WHEN json_valid(r.meta_json)
+        THEN r.meta_json ELSE '{}' END,'$._input_proof.front_desk_attachment.batch_ids') a"""
+_RECIPIENT_SCALARS = ('owner_generation','authority_generation','root_generation')
+
+
+def _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_questions,attached):
+    """Decide from the original row whether `sid`@`gen` can hand this notice to `target`@`tgen`."""
+    from outbound_notices import HANDOFF_STAYS, NOTICE_KIND_NOTIFICATION_SNOOZED, notice_identity
+    kind=notice['kind']
+    if kind in HANDOFF_STAYS: return False
+    if notice['notice_id'] in attached or metadata.get('reserved_into_notice_id') in attached: return False
+    # A linked subscription must already be exactly the successor's; zero facts are legal.
+    if any((f[0],f[1])!=(target,tgen) for f in conn.execute(
+            'SELECT owner,owner_generation FROM v2_watch_facts WHERE notice_id=?',(notice['notice_id'],))):
+        return False
+    if kind==NOTICE_KIND_NOTIFICATION_SNOOZED and metadata.get('notification_id') not in transferred_questions:
+        return False
+    identity=notice_identity(kind)
+    fence_pair=next((pair for pair in identity.follow if pair[1]==identity.fence),None)
+    if fence_pair:
+        if (metadata.get(fence_pair[0]),metadata.get(fence_pair[1]))!=(sid,gen): return False
+    elif identity.fence and metadata.get(identity.fence)!=gen:
+        if identity.required or metadata.get(identity.fence) is not None: return False
+    # Any other source-named pair or recipient generation must be current (absent legacy fields stay).
+    if any(metadata.get(g) not in (None,gen) for s,g in identity.follow if metadata.get(s)==sid): return False
+    paired={key for pair in identity.follow+identity.fixed for key in pair}
+    return all(metadata.get(key) in (None,gen) for key in _RECIPIENT_SCALARS if key not in paired)
+
+
 def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
-    """Readdress never-claimed notices of `sid`@`gen` that can belong to `target`@`tgen`.
+    """Readdress never-attempted notices of `sid`@`gen` that can belong to `target`@`tgen`.
 
     Per kind (outbound_notices.notice_identity): every check reads the original
     metadata, seat pairs naming the source move as units, then scalar recipient
-    generations. A snooze follows only when its question now belongs to the
-    successor. Returns the moved notice ids.
+    generations. Returns the moved notice ids.
     """
-    from outbound_notices import HANDOFF_STAYS, NOTICE_KIND_NOTIFICATION_SNOOZED, notice_identity
+    from outbound_notices import notice_identity
+    candidates=conn.execute(_HANDOFF_CANDIDATES,(sid,)).fetchall()
+    attached={row[0] for row in conn.execute(_ATTACHMENT_EVIDENCE)} if candidates else set()
     moved=[]
-    for notice in conn.execute("""SELECT * FROM v2_outbound_notices WHERE recipient_stream_id=?
-            AND delivered_at IS NULL AND terminal_at IS NULL AND attempts=0 AND lease_owner IS NULL""",(sid,)).fetchall():
-        kind=notice['kind']
-        if kind in HANDOFF_STAYS: continue
+    for notice in candidates:
         metadata=json.loads(notice['metadata'] or '{}')
-        if kind==NOTICE_KIND_NOTIFICATION_SNOOZED and metadata.get('notification_id') not in transferred_questions: continue
-        if metadata.get('owner_generation') not in (None,gen): continue
-        follow,fixed,fence=notice_identity(kind)
-        own=[pair for pair in follow if metadata.get(pair[0])==sid]
-        if any(metadata.get(g) not in (None,gen) for _,g in own): continue
-        fence_pair=next((pair for pair in follow if pair[1]==fence),None)
-        if fence_pair and metadata.get(fence_pair[0])!=sid: continue
-        if fence and not fence_pair and metadata.get(fence) not in (None,gen): continue
-        for skey,gkey in own:
-            if metadata.get(gkey)==gen: metadata[skey],metadata[gkey]=target,tgen
-        paired={key for pair in follow+fixed for key in pair}
-        for key in ((fence,) if fence and not fence_pair else ())+('owner_generation','authority_generation','root_generation'):
+        if not _handoff_transferable(conn,notice,metadata,sid,gen,target,tgen,transferred_questions,attached):
+            continue
+        identity=notice_identity(notice['kind'])
+        for skey,gkey in identity.follow:
+            if (metadata.get(skey),metadata.get(gkey))==(sid,gen): metadata[skey],metadata[gkey]=target,tgen
+        paired={key for pair in identity.follow+identity.fixed for key in pair}
+        for key in ((identity.fence,) if identity.fence else ())+_RECIPIENT_SCALARS:
             if key not in paired and metadata.get(key)==gen: metadata[key]=tgen
         _readdress(conn,notice,target,metadata)
         moved.append(notice['notice_id'])
@@ -559,11 +591,16 @@ def handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions=froze
 
 
 def handoff_custody_move_conn(conn,sid,gen,target,tgen,transferred_questions=frozenset()):
-    """One writer transaction: unclaimed notices and live advisory holds follow a handoff."""
+    """One writer transaction, taken before selection: unclaimed notices and live advisory holds follow a handoff."""
     from coordination_holds import reassign_owner_holds_conn
-    with conn:
+    conn.execute('BEGIN IMMEDIATE')
+    try:
         notices=handoff_repoint_notices(conn,sid,gen,target,tgen,transferred_questions)
         holds=reassign_owner_holds_conn(conn,sid,gen,target,tgen)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     return {'notices_moved':len(notices),'holds_moved':len(holds),'notice_ids':notices,'hold_ids':holds}
 
 
