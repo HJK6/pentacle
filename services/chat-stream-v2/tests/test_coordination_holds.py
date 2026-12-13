@@ -104,3 +104,19 @@ def test_acquire_serializes_and_normalizes_iso_expiry(tmp_path):
         with pytest.raises(ValueError,match='hold_expiry_invalid'):
             await holds.request('acquire',{**args,'expires_at':'2099-01-01T12:00:00'},OP)
     run(tmp_path,body)
+
+
+def test_release_a_writer_acquires_against_migrated_table(tmp_path):
+    """Release A's named-column writer survives the release B additive column."""
+    async def body(h):
+        holds=Holds(h.store,h.composite)
+        await h.store.submit(initialize)
+        def migrate(conn):
+            if 'owner_generation' not in {r[1] for r in conn.execute('PRAGMA table_info(holds)')}:
+                conn.execute('ALTER TABLE holds ADD COLUMN owner_generation TEXT')
+            conn.commit()
+        await h.store.submit(migrate)
+        row=(await holds.request('acquire',{'resource':'r','reason':'test','expires_at':expiry()},OP))['hold']
+        assert row['owner_stream']=='operator:test' and row['owner_generation'] is None
+        assert (await holds.request('release',{'hold_id':row['id']},OP))['hold']['release_cause']=='released'
+    run(tmp_path,body)
