@@ -110,7 +110,11 @@ each with the observed problem, the exact change, benefit, downside and test.
   was recorded and changes nothing, an input older than the proposal's latest applied decision is
   `out_of_order`, and a version created after the input was sent is `version_after_input`, so an old
   approval can neither overwrite a later rejection nor authorize a revision it never saw. A missing ordinal, version or verb is
-  `clarify`; a version other than the current one is `stale_version`.
+  `clarify`; a version other than the current one is `stale_version`. A reply answers one message, so
+  it can only decide a version that message itself showed (the report for v1, the revision's or
+  discussion message's own showing for a later one); any other current version is
+  `not_shown_in_reply_target`. A discussion message recorded without `--version` showed nothing and
+  carries no decision.
 - `revise` creates version N+1 and returns the proposal to `pending`, voiding
   any earlier approval. `withdraw` stops undispatched work for a proposal or
   the report; work already dispatched is not recalled.

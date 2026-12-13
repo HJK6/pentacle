@@ -203,7 +203,8 @@ def route_reply(conn, stream, input_identity):
     if report is None:
         return {'status': 'unrelated'}
     return {'status': 'withdrawn' if report['state'] == 'withdrawn' else 'bound', 'report_id': report['report_id'],
-            'ordinal': report['ordinal'], 'source_message_id': input_identity, 'input_at': route['created_at'], 'body': route['body']}
+            'ordinal': report['ordinal'], 'source_message_id': input_identity, 'input_at': route['created_at'], 'body': route['body'],
+            'reply_message_id': message_key(route['reply_to_message_id'])}
 
 
 def show_version(conn, row, version, message_id, shown_at):
@@ -269,7 +270,8 @@ def decide(conn, *, stream, input_identity, decisions, now):
                 continue
             latest = one(conn, 'SELECT input_at FROM v2_retro_decision WHERE proposal_id=? ORDER BY input_at DESC, decision_id DESC LIMIT 1',
                          (row['proposal_id'],))
-            shown = many(conn, 'SELECT shown_at FROM v2_retro_shown WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
+            shown = many(conn, 'SELECT message_id,shown_at FROM v2_retro_shown WHERE proposal_id=? AND version=?', (row['proposal_id'], version))
+            target = [x for x in shown if x['message_id'] == bound['reply_message_id']]
             if row['state'] == 'withdrawn':
                 results.append({'ordinal': ordinal, 'result': 'withdrawn'})
             elif row['state'] == 'suppressed':
@@ -279,7 +281,10 @@ def decide(conn, *, stream, input_identity, decisions, now):
             elif not shown:
                 # A version no published message showed cannot be decided, whatever the reply said.
                 results.append({'ordinal': ordinal, 'result': 'not_shown', 'version': version})
-            elif min(moment(x['shown_at']) or at for x in shown) > at:
+            elif not target:
+                # The reply answers one message; it can only decide a version that message itself showed.
+                results.append({'ordinal': ordinal, 'result': 'not_shown_in_reply_target', 'version': version})
+            elif min(moment(x['shown_at']) or at for x in target) > at:
                 # A reply can never authorize a version shown after it was sent.
                 results.append({'ordinal': ordinal, 'result': 'version_after_input', 'version': version})
             elif latest and (moment(latest['input_at']) or at) >= at:

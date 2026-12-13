@@ -165,7 +165,7 @@ def test_a_revised_proposal_needs_fresh_approval_and_then_goes_once(db):
     rp.revise(db, report_id, 4, dict(item(4), change='changed after approval'), NOW + 2, shown_message_id='publication:revise-4')
     owner = Owner()
     assert rp.dispatch_approved(db, report_id, owner, NOW + 3)['dispatched'] == [] and owner.calls == []
-    assert decide(db, [v(4, 'approve', version=2)], source='reply-3')['results'][0]['result'] == 'approved'
+    assert decide(db, [v(4, 'approve', version=2)], source='reply-3', reply_to='publication:revise-4')['results'][0]['result'] == 'approved'
     rp.dispatch_approved(db, report_id, owner, NOW + 4)
     rp.dispatch_approved(db, report_id, owner, NOW + 5)
     assert owner.calls == [(4, 2, 'changed after approval')]
@@ -199,7 +199,7 @@ def test_an_unrelated_reply_mutates_nothing(db):
 
 def test_a_reply_to_a_discussion_message_returns_to_that_proposal_and_a_mixed_batch_is_per_item(db):
     report_id = four(db)['report_id']
-    rp.note_message(db, report_id, 'publication:publish:discuss-4', 4, NOW)
+    rp.note_message(db, report_id, 'publication:publish:discuss-4', 4, NOW + 3, version=1, shown_at=rp.stamp(NOW + 3))
     out = decide(db, [{'version': 1, 'verb': 'approve'}], reply_to='publication:publish:discuss-4')
     assert out['results'] == [{'ordinal': 4, 'result': 'approved', 'version': 1}]
     mixed = decide(db, [v(1, 'approve'), v(2, 'approve', version=7), v(3, 'maybe')], source='reply-9')
@@ -432,10 +432,10 @@ def test_an_older_input_arriving_late_is_refused(db):
 def test_an_early_reply_naming_a_later_version_cannot_authorize_a_revision_it_never_saw(db):
     report_id = four(db)['report_id']
     rp.revise(db, report_id, 4, dict(item(4), change='second try'), NOW + 70, shown_message_id='publication:revise-4')
-    out = decide(db, [v(4, 'approve', version=2)], source='in-early', at=NOW + 40)
+    out = decide(db, [v(4, 'approve', version=2)], source='in-early', at=NOW + 40, reply_to='publication:revise-4')
     assert out['results'] == [{'ordinal': 4, 'result': 'version_after_input', 'version': 2}]
     assert [p['ordinal'] for p in rp.snapshot(db, report_id)['approved']] == []
-    assert decide(db, [v(4, 'approve', version=2)], source='in-after', at=NOW + 80)['results'][0]['result'] == 'approved'
+    assert decide(db, [v(4, 'approve', version=2)], source='in-after', at=NOW + 80, reply_to='publication:revise-4')['results'][0]['result'] == 'approved'
     owner = Owner()
     assert rp.dispatch_approved(db, report_id, owner, NOW + 90)['dispatched'] == [{'ordinal': 4, 'version': 2}]
 
@@ -451,7 +451,8 @@ def test_a_real_operator_reply_to_a_proactive_retro_report_is_admitted_only_for_
         report_message = 'publication:retro-report-1'
         opened = await store.submit(lambda c: rp.open_report(c, conversation_id=ASSISTANT, report_message_id=report_message,
                                                              proposals=[item(i) for i in range(1, 5)], now=NOW))
-        await store.submit(lambda c: rp.note_message(c, opened['report_id'], 'publication:retro-discuss-4', 4, NOW))
+        await store.submit(lambda c: rp.note_message(c, opened['report_id'], 'publication:retro-discuss-4', 4, NOW + 3,
+                                                     version=1, shown_at=rp.stamp(NOW + 3)))
 
         async def reply(identity, reply_to):
             return await h.composite.accept_input({'message': 'approve', 'msg_id': identity, 'request_id': identity,
@@ -505,7 +506,7 @@ def test_revise_binds_the_new_version_to_the_message_that_showed_it(db):
         rp.revise(db, report_id, 4, dict(item(4), change='x'), NOW + 5, shown_message_id=REPORT, shown_at=rp.stamp(NOW))
     assert rp.snapshot(db, report_id)['pending'][3]['version'] == 1
     rp.revise(db, report_id, 4, dict(item(4), change='shown properly'), NOW + 5, shown_message_id='publication:revise-4', shown_at=rp.stamp(NOW + 5))
-    assert decide(db, [v(4, 'approve', version=2)], at=NOW + 6)['results'][0]['result'] == 'approved'
+    assert decide(db, [v(4, 'approve', version=2)], at=NOW + 6, reply_to='publication:revise-4')['results'][0]['result'] == 'approved'
     # A reply to the discussion message that showed it resumes the same proposal.
     assert rp.report_for(db, CONV, 'publication:revise-4')['ordinal'] == 4
 
@@ -518,6 +519,44 @@ def test_a_later_showing_can_be_recorded_with_note_and_is_then_decidable(db):
                (f'{report_id}.2',))
     assert decide(db, [v(2, 'approve', version=2)])['results'][0]['result'] == 'not_shown'
     rp.note_message(db, report_id, 'publication:shows-2', 2, NOW + 4, version=2, shown_at=rp.stamp(NOW + 4))
-    assert decide(db, [v(2, 'approve', version=2)])['results'][0]['result'] == 'approved'
+    assert decide(db, [v(2, 'approve', version=2)])['results'][0]['result'] == 'not_shown_in_reply_target'
+    assert decide(db, [v(2, 'approve', version=2)], reply_to='publication:shows-2')['results'][0]['result'] == 'approved'
     with pytest.raises(ValueError, match='retro_version_not_found'):
         rp.note_message(db, report_id, 'publication:shows-9', 2, NOW + 9, version=9, shown_at=rp.stamp(NOW + 9))
+
+
+def revised_item_one(db):
+    """Item 1 shown as v1 by the report, then v2 by a later discussion message."""
+    report_id = four(db)['report_id']
+    rp.revise(db, report_id, 1, dict(item(1), change='second try'), NOW + 5, shown_message_id='publication:discuss-1', shown_at=rp.stamp(NOW + 5))
+    rp.note_message(db, report_id, 'publication:discuss-1', 1, NOW + 5)
+    return report_id
+
+
+def test_a_reply_to_the_report_cannot_approve_a_version_only_a_later_message_showed(db):
+    report_id = revised_item_one(db)
+    out = decide(db, [v(1, 'approve', version=2)], reply_to=REPORT)
+    assert out['results'] == [{'ordinal': 1, 'result': 'not_shown_in_reply_target', 'version': 2}]
+    assert decide(db, [v(1, 'approve', version=1)], reply_to=REPORT)['results'] == [{'ordinal': 1, 'result': 'stale_version', 'current_version': 2}]
+    assert rp.snapshot(db, report_id)['pending'][0]['version'] == 2 and rp.snapshot(db, report_id)['approved'] == []
+    owner = Owner()
+    assert rp.dispatch_approved(db, report_id, owner, NOW + 9)['dispatched'] == [] and owner.calls == []
+
+
+def test_a_reply_to_the_discussion_message_that_showed_the_version_can_approve_it(db):
+    report_id = revised_item_one(db)
+    out = decide(db, [v(1, 'approve', version=2)], reply_to='publication:discuss-1')
+    assert out['results'] == [{'ordinal': 1, 'result': 'approved', 'version': 2}]
+    assert [p['ordinal'] for p in rp.snapshot(db, report_id)['approved']] == [1]
+
+
+def test_a_reply_to_the_report_with_no_revision_approves_version_one(db):
+    four(db)
+    assert decide(db, [v(1, 'approve')], reply_to=REPORT)['results'] == [{'ordinal': 1, 'result': 'approved', 'version': 1}]
+
+
+def test_a_discussion_message_that_showed_no_version_cannot_carry_a_decision(db):
+    report_id = four(db)['report_id']
+    rp.note_message(db, report_id, 'publication:chat-4', 4, NOW + 3)
+    out = decide(db, [v(4, 'approve')], reply_to='publication:chat-4')
+    assert out['results'] == [{'ordinal': 4, 'result': 'not_shown_in_reply_target', 'version': 1}]

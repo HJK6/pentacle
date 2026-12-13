@@ -97,7 +97,7 @@ def test_the_desk_records_a_discussion_message_and_an_operator_reply_to_it_resum
                                                    'reply_to_message_id': reply_to}, operator_principal='operator:fixture')
         with pytest.raises(ValueError, match='assistant_explicit_reply_unresolved'):
             await reply('reply-before', 'publication:retro-discuss-4')
-        noted = await call(h, 'assistant.retro.note', {'report_id': report_id, 'message_id': 'publication:retro-discuss-4', 'ordinal': 4})
+        noted = await call(h, 'assistant.retro.note', {'report_id': report_id, 'message_id': 'publication:retro-discuss-4', 'ordinal': 4, 'version': 1})
         assert noted['noted']['ordinal'] == 4
         await reply('reply-after', 'publication:retro-discuss-4')
         out = await call(h, 'assistant.retro.decide', {'input_identity': 'reply-after', 'decisions': [{'version': 1, 'verb': 'discuss'}]})
@@ -246,7 +246,7 @@ def test_a_properly_shown_revision_is_decidable_only_by_a_reply_sent_after_it_wa
         await call(h, 'assistant.retro.revise', dict(report_id=rid, ordinal=1, proposal=dict(item(1), change='narrower'),
                                                      shown_message_id='publication:retro-revision-1'))
         early = await call(h, 'assistant.retro.decide', dict(input_identity='reply-early', decisions=[dict(ordinal=1, version=2, verb='approve')]))
-        assert early['results'][0]['result'] == 'version_after_input'
+        assert early['results'][0]['result'] == 'not_shown_in_reply_target'
         await h.composite.accept_input(dict(message='approve', msg_id='reply-late', request_id='reply-late', reply_to_message_id='publication:retro-revision-1'),
                                        operator_principal='operator:fixture')
         late = await call(h, 'assistant.retro.decide', dict(input_identity='reply-late', decisions=[dict(version=2, verb='approve')]))
