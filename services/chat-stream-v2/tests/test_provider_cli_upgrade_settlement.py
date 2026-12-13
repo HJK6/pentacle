@@ -92,7 +92,7 @@ class Synthetic:
         return {"outcome": "ok"}
 
     async def repin(self, message, authority):
-        await self.step("repin", account=message["account"], generation=message["new_generation"],
+        await self.step("repin", account=message["account"], host=message["host"], generation=message["new_generation"],
                         operation_id=message["operation_id"])
         result = await self.real.repin(message, authority)
         self.results.append((message["operation_id"], result))

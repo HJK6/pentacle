@@ -163,7 +163,8 @@ ASSISTANT_KINDS = frozenset({"ASSIST", "ASSIST_TEXT"})
 OPEN_CELL = frozenset({"pending", "waiting_for_drain", "rolling"})
 RETRY = frozenset({"spawn_frozen", "account_upgrade_hold_required", "account_repin_state_changed", "provider_cli_pin_stale",
                    "provider_timeout", "account_repin_home_busy", "upgrade_hold_lost", "upgrade_launch_in_flight",
-                   "upgrade_host_held", "upgrade_home_busy", "account_host_unreachable", "upgrade_canary_hold_lost"})
+                   "upgrade_host_held", "upgrade_home_busy", "account_host_unreachable", "upgrade_canary_hold_lost",
+                   "upgrade_record_changed"})
 HARD = frozenset({"provider_identity_changed", "account_repin_identity_invalid", "provider_cli_pin_mismatch",
                   "account_repin_execution_failed", "account_repin_observation_invalid", "account_repin_receipt_invalid",
                   "upgrade_canary_failed", "upgrade_canary_timeout", "release_tree_changed", "release_version_mismatch"})
@@ -173,21 +174,35 @@ HARD = frozenset({"provider_identity_changed", "account_repin_identity_invalid",
 UNCERTAIN_REPIN = frozenset({"provider_timeout", "account_host_unreachable"})
 # An owned repin attempt whose effect durable evidence cannot yet settle: the operation parks and keeps it.
 UNRESOLVED = "upgrade_repin_unresolved"
+# An owned attempt record whose row state, scope or arguments disagree: never interpreted or replayed.
+CONFLICT = "upgrade_repin_record_conflict"
 # A transport ambiguity: if settlement proves the attempt committed, the commit is adopted as success.
 # Every other failure keeps its class policy after settlement (a hard failure still reverts).
 TRANSPORT = UNCERTAIN_REPIN | frozenset({"account_host_response_invalid"})
 
 
-def attempt_status(a, host, provider, account, operation_id):
+def attempt_status(a, host, provider, account, operation_id, generation=None, intent=None):
     """One durable decision about one exact repin attempt, from its own record: absent (never reserved,
     so never dispatched), committed (central commit done), settled (a valid zero or reconciled
-    disposition) or open (its effect is not yet settled)."""
+    disposition), open (its effect is not yet settled) or conflict (the record disagrees with its own
+    row state, its key, the burned generation or the operation's saved intent, so it is never trusted)."""
     from account_repin_state import resolved
     key = "repin:" + ":".join((host, provider, account, operation_id))
     row = a.conn.execute("SELECT state,data FROM v2_account_recovery WHERE binding_key=?", (key,)).fetchone()
     if not row:
         return "absent", None
-    data = json.loads(row["data"])
+    try:
+        data = json.loads(row["data"])
+    except (TypeError, ValueError):
+        return "conflict", None
+    arguments = data.get("arguments") if isinstance(data, dict) else None
+    scope = {"host": host, "provider": provider, "account": account, "operation_id": operation_id}
+    saved = {k: v for k, v in (intent or {}).items() if k != "_auth_context"}
+    if (not isinstance(arguments, dict) or row["state"] != data.get("status")
+            or any(arguments.get(k) != v for k, v in scope.items())
+            or (generation is not None and arguments.get("new_generation") != generation)
+            or (saved.get("operation_id") == operation_id and saved != arguments)):
+        return "conflict", data if isinstance(data, dict) else None
     if data.get("status") == "done":
         return "committed", data
     try:
@@ -197,14 +212,22 @@ def attempt_status(a, host, provider, account, operation_id):
 
 
 def owned_open(a, value):
-    """Every open attempt the operation owns: exactly <operation_id>-<burned generation> on its own cells."""
+    """Every unresolved attempt the operation owns, open or conflicting, as (cell, attempt, status):
+    exactly <operation_id>-<burned generation> on its own cells."""
     out = []
     for key, cell in (value.get("cells") or {}).items():
         for generation in cell.get("used_generations") or []:
             attempt = value["operation_id"] + "-" + generation
-            if attempt_status(a, cell["host"], value["provider"], cell["account"], attempt)[0] == "open":
-                out.append((key, attempt))
+            status = attempt_status(a, cell["host"], value["provider"], cell["account"], attempt, generation,
+                                    cell.get("repin_intent"))[0]
+            if status in ("open", "conflict"):
+                out.append((key, attempt, status))
     return out
+
+
+def unresolved_step(found):
+    key, attempt, status = found[0]
+    return Step(CONFLICT if status == "conflict" else UNRESOLVED, cell=key, attempt=attempt)
 
 
 def _now():
@@ -396,8 +419,10 @@ class Upgrades:
         return await self.runtime.run(lambda a: record(a.conn, provider))
 
     async def write(self, value, event=None):
+        """Persist `value` only over the record revision it was read at; a stale writer is refused."""
         from account_store import transaction
-        value = {**value, "updated_at": self.clock()}
+        base = value.get("record_revision", 0)
+        value = {**value, "updated_at": self.clock(), "record_revision": base + 1}
         if event:
             history = list(value.get("history") or [])[-49:]
             history.append({"at": self.clock(), **event})
@@ -405,10 +430,14 @@ class Upgrades:
 
         def commit(a):
             with transaction(a.conn):
+                stored = record(a.conn, value["provider"])
+                if (stored is not None and stored.get("operation_id") == value["operation_id"]
+                        and stored.get("record_revision", 0) != base):
+                    raise Step("upgrade_record_changed", state=stored.get("state"))
                 if value["state"] in TERMINAL:
                     unresolved = owned_open(a, value)
                     if unresolved:
-                        raise Step(UNRESOLVED, cell=unresolved[0][0], attempt=unresolved[0][1])
+                        raise unresolved_step(unresolved)
                 save(a.conn, value)
                 if value["state"] in TERMINAL:
                     from provider_cli_pin import canonical as dump
@@ -576,6 +605,10 @@ class Upgrades:
             value = await self.load(provider)
             if not is_open(value):
                 raise Step("provider_upgrade_not_open")
+            # A promotion whose pin receipt committed is finished, never rolled back.
+            prior = await self.promotion_receipt(value)
+            if prior is not None:
+                return await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
             if value["state"] in {"rolling_back"}:
                 return value
             value = await self.transition(value, "rolling_back", reason="cancel", cancel_requested=True)
@@ -596,7 +629,7 @@ class Upgrades:
                 raise Step("provider_upgrade_not_parked", state=value["state"])
             unresolved = await self.runtime.run(lambda a: owned_open(a, value))
             if unresolved:
-                raise Step(UNRESOLVED, cell=unresolved[0][0], attempt=unresolved[0][1])
+                raise unresolved_step(unresolved)
             off = [k for k, c in value["cells"].items() if c.get("candidate_generations") and c["state"] == "rolled"]
             return await self.transition(value, "abandoned", reason=ack.strip()[:200], left_off_active_pin=off,
                                          next_action="run provider upgrade with the active version to catch up" if off else None)
@@ -677,6 +710,9 @@ class Upgrades:
                                         f"settle repin attempt {detail.get('attempt')} through account recovery, then rerun "
                                         "provider upgrade to resume; cancel rolls back once it settles; abandon is refused "
                                         "while it is open" if reason == UNRESOLVED else
+                                        f"repin record {detail.get('attempt')} disagrees with its row state, scope or the saved "
+                                        "intent; repair it through account recovery, then rerun provider upgrade; cancel and "
+                                        "abandon are refused while it is unresolved" if reason == CONFLICT else
                                         "fix the named cause, then rerun provider upgrade, or provider cancel, or provider abandon"))
 
     async def entry_unchanged(self, value):
@@ -788,7 +824,13 @@ class Upgrades:
                 await self.revert(value, key, hold)
         finally:
             await self.drop_hold(await self.load(provider), host)
-        await self.set_cell(await self.load(provider), key, state="pending", intent=None)
+        value = await self.set_cell(await self.load(provider), key, state="pending", intent=None)
+        failure = value["cells"][key].get("pending_failure")
+        if failure and failure.get("direction") == "forward" and classify(failure["code"]) == "hard":
+            # A hard failure interrupted before it was classified keeps its policy: roll everything back.
+            value = await self.set_cell(value, key, pending_failure=None, last_outcome={"code": failure["code"]})
+            if value["state"] == "rolling":
+                await self.transition(value, "rolling_back", reason=failure["code"], failed_cell=key)
 
     async def roll(self, value, key):
         """Roll one cell with retries; returns the cell's final state."""
@@ -800,6 +842,8 @@ class Upgrades:
                 # An interrupted roll, or a revert deferred for lack of an owned hold, settles first.
                 try:
                     await self.recover(value, key)
+                    if (await self.load(value["provider"]))["state"] != "rolling":
+                        return "reverted"
                 except Step as exc:
                     if exc.code == UNRESOLVED or classify(exc.code) == "park":
                         await self.park(await self.load(value["provider"]), exc.code, **{"cell": key, **exc.detail})
@@ -956,9 +1000,16 @@ class Upgrades:
             raise  # the intent stays; restart recovery settles this exact attempt
         except Exception as exc:  # noqa: BLE001 - every failure is settled from durable evidence first
             failure = _code(exc) if isinstance(exc, Step) else str(exc) or type(exc).__name__
+        if failure is not None:
+            # Durable before settlement: a restart during settlement still applies this failure's policy.
+            await self.set_cell(await self.load(value["provider"]), key, pending_failure={
+                "code": failure, "attempt": intent["operation_id"],
+                "direction": "forward" if generation in candidate else "reverse"})
         # One decision from this attempt's own record; an open attempt is replayed once through recovery.
         status, data = await self.settle(await self.load(value["provider"]), key, intent["operation_id"])
         detail = receipt_detail((json.dumps(data),)) if data else {}
+        if status == "conflict":
+            raise Step(CONFLICT, cell=key, attempt=intent["operation_id"], cause=failure or "conflict")
         if status == "open":
             # Its effect is unknown: keep the exact intent and park; nothing may revert over it.
             raise Step(UNRESOLVED, cell=key, attempt=intent["operation_id"], cause=failure or "unsettled", **detail)
@@ -979,9 +1030,11 @@ class Upgrades:
         """Settle one owned attempt: read its record; if open, replay the exact stored request once
         through the authorized repin recovery (never a fresh dispatch), then read it again."""
         cell = value["cells"][key]
+        generation = attempt[len(value["operation_id"]) + 1:]
 
         def read(a):
-            return attempt_status(a, cell["host"], value["provider"], cell["account"], attempt)
+            return attempt_status(a, cell["host"], value["provider"], cell["account"], attempt, generation,
+                                  cell.get("repin_intent"))
         status, data = await self.runtime.run(read)
         if status == "open":
             try:
@@ -1001,6 +1054,9 @@ class Upgrades:
         for generation in value["cells"][key].get("used_generations") or []:
             attempt = value["operation_id"] + "-" + generation
             status, data = await self.settle(await self.load(provider), key, attempt)
+            if status == "conflict":
+                # The saved intent is kept as it is; the record is never interpreted.
+                raise Step(CONFLICT, cell=key, attempt=attempt)
             if status == "open":
                 await self.set_cell(await self.load(provider), key, repin_intent=data["arguments"])
                 raise Step(UNRESOLVED, cell=key, attempt=attempt, cause=data.get("park_reason") or "unsettled")
@@ -1049,14 +1105,15 @@ class Upgrades:
             if not await self.hold_is(host, hold):
                 raise Step("upgrade_hold_lost")
             await self.run_canary(await self.load(provider), key, hold)
-            value = await self.set_cell(await self.load(provider), key, state="rolled", intent=None, seats=[])
+            value = await self.set_cell(await self.load(provider), key, state="rolled", intent=None, seats=[],
+                                        pending_failure=None)
         except Step as exc:
             failure = exc
             if exc.code.startswith("upgrade_canary") or classify(exc.code) == "hard":
                 # Reread the hold: a canary failing after its hold was replaced is a retry.
                 if exc.code.startswith("upgrade_canary") and not await self.hold_is(host, hold):
                     failure = Step("upgrade_canary_hold_lost")
-            if exc.code != UNRESOLVED:
+            if exc.code not in (UNRESOLVED, CONFLICT):
                 await self.revert_or_defer(provider, key, hold)
         except Exception as exc:  # noqa: BLE001
             failure = Step(str(exc) or type(exc).__name__)
@@ -1119,7 +1176,7 @@ class Upgrades:
         value = await self.load(provider)
         cell = value["cells"][key]
         binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], provider, cell["account"])))
-        unresolved = [k for k, _ in await self.runtime.run(lambda a: owned_open(a, value)) if k == key]
+        unresolved = [k for k, _, _ in await self.runtime.run(lambda a: owned_open(a, value)) if k == key]
         if (not cell.get("release_select") and binding.generation not in (cell.get("candidate_generations") or [])
                 and not unresolved and not cell.get("repin_intent")):
             # Nothing reached the host config or the binding: no mutation to undo.
@@ -1128,7 +1185,7 @@ class Upgrades:
         try:
             await self.revert(value, key, hold)
         except Step as exc:
-            if classify(exc.code) != "retry" or exc.code == UNRESOLVED:
+            if classify(exc.code) != "retry" or exc.code in (UNRESOLVED, CONFLICT):
                 raise
 
     async def revert(self, value, key, hold):
@@ -1141,9 +1198,10 @@ class Upgrades:
             await self.settle_cell(value["provider"], key)
             value = await self.load(value["provider"])
             cell = value["cells"][key]
+            # Settlement can await a remote replay: hold, seats and launches are proved again before each mutation.
+            await self.ready_to_mutate(cell["host"], value["provider"], cell["account"], hold)
             await self.restore_select(value, key)
-            if not await self.hold_is(cell["host"], hold):
-                raise Step("upgrade_hold_lost")
+            await self.ready_to_mutate(cell["host"], value["provider"], cell["account"], hold)
             value = await self.load(value["provider"])
             binding = await self.runtime.run(lambda a: a._available(a._cell(cell["host"], value["provider"], cell["account"])))
             if binding.generation in (cell.get("candidate_generations") or []):
@@ -1154,7 +1212,7 @@ class Upgrades:
             await self.set_cell(value, key, state="reverted" if value["state"] != "rolling" else "pending",
                                 candidate_generations=generations, intent=None)
         except Step as exc:
-            if classify(exc.code) == "retry" or exc.code == UNRESOLVED:
+            if classify(exc.code) == "retry" or exc.code in (UNRESOLVED, CONFLICT):
                 raise
             raise Step("upgrade_revert_failed", cell=key, cause=exc.code) from None
         except Exception as exc:  # noqa: BLE001
@@ -1195,13 +1253,18 @@ class Upgrades:
 
     async def rolling_back(self, value):
         from provider_cli_pin import current
+        prior = await self.promotion_receipt(value)
+        if prior is not None:
+            # The pin already committed this operation's promotion: finish it, never compensate it.
+            await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
+            return False
         if value.get("park_reason") == "provider_entry_changed" or not await self.entry_unchanged(value):
             # The operation's cells follow the new active entry instead.
             active = await self.runtime.run(current)
             target = active
         else:
             target = None
-        unresolved = {k for k, _ in await self.runtime.run(lambda a: owned_open(a, value))}
+        unresolved = {k for k, _, _ in await self.runtime.run(lambda a: owned_open(a, value))}
         rolled = [k for k in reversed(value["order"]) if value["cells"][k]["state"] in {"rolled", "rolling"}
                   or value["cells"][k].get("candidate_generations") or value["cells"][k].get("repin_intent")
                   or k in unresolved]
@@ -1217,7 +1280,7 @@ class Upgrades:
             try:
                 await self.unroll(value, key, target)
             except Step as exc:
-                if classify(exc.code) == "retry" and exc.code != UNRESOLVED:
+                if classify(exc.code) == "retry" and exc.code not in (UNRESOLVED, CONFLICT):
                     waiting = True
                     continue
                 await self.park(await self.load(value["provider"]), exc.code, **{**exc.detail, "cell": key})
@@ -1246,9 +1309,9 @@ class Upgrades:
             await self.effects.services(host, value["provider"], value["operation_id"] + "-" + host, stop=True)
             await self.ready_to_mutate(host, value["provider"], cell["account"], hold)
             await self.settle_cell(value["provider"], key)
+            await self.ready_to_mutate(host, value["provider"], cell["account"], hold)
             await self.restore_select(await self.load(value["provider"]), key)
-            if not await self.hold_is(host, hold):
-                raise Step("upgrade_hold_lost")
+            await self.ready_to_mutate(host, value["provider"], cell["account"], hold)
             value = await self.load(value["provider"])
             binding = await self.runtime.run(lambda a: a._available(a._cell(host, value["provider"], cell["account"])))
             if target is not None or binding.generation in (value["cells"][key].get("candidate_generations") or []):
@@ -1262,34 +1325,64 @@ class Upgrades:
                 await self.set_cell(await self.load(value["provider"]), key, services_down=None)
             await self.drop_hold(await self.load(value["provider"]), host)
 
-    async def promote(self, value):
-        from provider_cli_initial import set_pair
-        from provider_cli_pin import current, history
-        if any(c["state"] == "rolling" for c in value["cells"].values()):
-            await self.park(value, "upgrade_cell_unresolved")
-            return
-        unresolved = await self.runtime.run(lambda a: owned_open(a, value))
-        if unresolved:
-            await self.park(value, UNRESOLVED, cell=unresolved[0][0], attempt=unresolved[0][1])
-            return
+    async def promotion_receipt(self, value):
+        """This operation's committed promotion receipt, or None. A receipt under its id that does not
+        name exactly this operation and candidate entry never authorizes success."""
+        from provider_cli_pin import history
         operation_id = value["operation_id"] + "-promote"
         prior = await self.runtime.run(lambda a: history(a).get(operation_id))
         if prior is None:
-            active = await self.runtime.run(current)
-            pin = await self.runtime.run(lambda a: effective(a.conn, value["provider"], active))
-            if pin is None:
-                await self.park(value, "provider_entry_changed")
-                return
-            message = {"pin": pin, "expected_revision": active["revision"], "operation_id": operation_id,
-                       "reason": "provider upgrade " + value["operation_id"]}
-            try:
-                prior = await set_pair(self.runtime, message, recovery_principal=False)
-            except Exception:  # noqa: BLE001 - a lost reply is read back from the receipt
-                prior = await self.runtime.run(lambda a: history(a).get(operation_id))
-                if prior is None:
-                    raise
-        await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
+            return None
+        arguments = prior.get("arguments") or {}
+        pin = prior.get("pin") or {}
+        expected = arguments.get("expected_revision")
+        if (arguments.get("reason") != "provider upgrade " + value["operation_id"] or not value.get("candidate")
+                or (pin.get("providers") or {}).get(value["provider"]) != value["candidate"]
+                or type(expected) is not int or pin.get("revision") != expected + 1):
+            raise Step("upgrade_promotion_receipt_mismatch", receipt=operation_id)
+        return prior
 
+    async def promote(self, value):
+        """The promotion decision, pin commit and terminal state are one serialized step under the provider
+        lock: a cancel either lands first (no pin write) or finds the operation done."""
+        from provider_cli_initial import set_pair
+        from provider_cli_pin import current
+        provider = value["provider"]
+        async with self.locks[provider]:
+            value = await self.load(provider)
+            if not is_open(value) or value["state"] != "promoting":
+                return
+            if any(c["state"] == "rolling" for c in value["cells"].values()):
+                await self.park(value, "upgrade_cell_unresolved")
+                return
+            unresolved = await self.runtime.run(lambda a: owned_open(a, value))
+            if unresolved:
+                step = unresolved_step(unresolved)
+                await self.park(value, step.code, **step.detail)
+                return
+            operation_id = value["operation_id"] + "-promote"
+            try:
+                prior = await self.promotion_receipt(value)
+                if prior is None:
+                    active = await self.runtime.run(current)
+                    pin = await self.runtime.run(lambda a: effective(a.conn, provider, active))
+                    if pin is None:
+                        await self.park(value, "provider_entry_changed")
+                        return
+                    message = {"pin": pin, "expected_revision": active["revision"], "operation_id": operation_id,
+                               "reason": "provider upgrade " + value["operation_id"]}
+                    try:
+                        prior = await set_pair(self.runtime, message, recovery_principal=False)
+                    except Exception:  # noqa: BLE001 - a lost reply is read back from the receipt
+                        prior = await self.promotion_receipt(value)
+                        if prior is None:
+                            raise
+            except Step as exc:
+                if exc.code != "upgrade_promotion_receipt_mismatch":
+                    raise
+                await self.park(value, exc.code, **exc.detail)
+                return
+            await self.transition(value, "done", pin_revision=prior["pin"]["revision"], next_action=None)
 
 def receipt_detail(row):
     """The failed repin's host outcome and any unexpected identity key names."""
