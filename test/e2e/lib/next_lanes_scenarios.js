@@ -605,11 +605,11 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
   check(ctx, 'orphan spec question keeps its own title without Retry after read evidence', listOrphan?.own === 'Synthetic unplaced question'
     && !listOrphan.link && !listOrphan.retry, listOrphan);
   const formStates = [];
-  for (const q of questions) formStates.push(await ctx.session.eval(`(() => {
+  for (const q of questions) { await H.openQuestion(ctx, q.question_id); formStates.push(await ctx.session.eval(`(() => {
     const row=document.querySelector('.questions-face .nq-page[data-question-id="${q.question_id}"]');
     return !!row?.querySelector('.next-question-form') && !!row?.querySelector('.next-question-send')
       && !!row.querySelector('.next-question-skip') && !row.querySelector('[aria-label*="Voice"],button[class*="voice"]');
-  })()`));
+  })()`)); }
   check(ctx, 'all seven representative questions have a live answer form and Skip and no voice control', formStates.every(Boolean),
     await ctx.session.eval(`(() => ({forms:document.querySelectorAll('.questions-face .next-question-form').length,
       controls:document.querySelectorAll('.next-question-skip,[aria-label*="Voice"],button[class*="voice"]').length}))()`));
@@ -629,6 +629,7 @@ async function nextQuestionsListRun(ctx, ownedIds, hooks) {
 
   // Every form is exercised by selecting and unselecting its first option.
   for (const question of questions) {
+    await H.openQuestion(ctx, question.question_id);
     const option = `.questions-face .nq-page[data-question-id="${question.question_id}"] .next-question-option`;
     await ctx.session.click(option);
     const enabled = await ctx.session.eval(`!document.querySelector(${sel(`.questions-face .nq-page[data-question-id="${question.question_id}"] .next-question-send`)}).disabled`);
