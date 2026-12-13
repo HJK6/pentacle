@@ -43,9 +43,15 @@ When a queue read times out, the daemon returns `gate_store_busy` with
 `retryable: true` and `action_committed: false`. Only that combination lets
 the launcher retry a booking or poll up to three times, two seconds apart.
 A lost booking reply still fails because the booking may have succeeded.
-Each new poll gets its own retry budget. If the store stays busy, the launcher
-reports the failed phase and exits 69. During a command it stops the process
-group first and reports 69 when releasing the lease.
+Each new poll gets its own retry budget. If the store stays busy while booking
+or waiting, the launcher reports the failed phase and exits 69.
+
+While a command runs, a busy store or an unreachable daemon never stops it:
+the launcher keeps polling at its interval. Only the daemon ending the run
+stops the command: an explicit cancel, a `cancelled` or `finished` state for
+the request (the lease expired, its hold went missing or the run otherwise
+ended), `gate_request_unauthorized` or `gate_host_unsupported`. The command's
+`--max-seconds` bound and Ctrl-C or SIGTERM still apply as before.
 
 The launcher reports the child's exit code to the daemon and exits with that
 code, using `128 + signal` for a child terminated by a signal. It retries
@@ -55,10 +61,16 @@ unconfirmed, the launcher warns and keeps the completed command’s exit code.
 | Launcher exit | Meaning |
 | --- | --- |
 | 2 | CLI usage error |
-| 69 | Booking refused, queue unsupported or store retries exhausted |
+| 69 | Booking refused, queue unsupported or store retries exhausted before the command started |
+| 70 | Stopping the command was denied: its exit was not confirmed within the grace, or the rest of its process group still refused after it exited; the command may still run |
 | 124 | Command reached the runtime bound |
 | 125 | Request was cancelled or the launcher was interrupted |
 | 126 or 127 | Command could not be started or was missing, respectively |
+
+After exit 70 the lease still ends, because the daemon ends a lease whose
+launcher has exited. `runner_process` keeps the next grant waiting while a
+surviving reserved gate command runs; any other surviving command is not
+detected.
 
 Terminating a waiting launcher abandons its request; a launcher that is merely
 suspended keeps its place and is passed over. When a running launcher

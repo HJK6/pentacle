@@ -1754,6 +1754,18 @@ to inspect the line. The front desk and operator can use `gate move`,
 `gate quiet add` and `gate quiet remove`. See the [gate runner guide](../../docs/gate_queue.md)
 for the full syntax, lease behavior and exit codes.
 
+### Restart windows
+
+`agent-orch restart-windows [--json]` lists the live spawn freezes, holds
+(gate leases included) and unexpired screen leases from the daemon's
+`restart.windows` read. It exits 0 when none is live and 3 when any is; 4 when
+the daemon predates the verb, 75 when the store read timed out and 69 when the
+daemon is unreachable. `--record-override --target SHA --preflight STAMP --reason TEXT` is
+the release's own call after an `--override-windows` restart: it sends the local-admin
+file proof over loopback and the daemon raises `restart_overrode_windows` itself.
+The release preflight uses it; see the
+[plain daemon release](../../docs/plain_daemon_release.md#restart-windows).
+
 ### Obligation expiry and the spec-issue flag
 
 `oblige <stream> <text> [--spec-id <id>] [--expires-in <seconds>]` attaches an optional deadline. The daemon's 30s coordination sweep stamps an open obligation once when the deadline passes: it sets a persisted **spec-issue flag** on the target session (`session_spec_issues` row, surfaced as the `spec_issues` list on session summaries; card rendering ships with the session status card lane) and tells the target with urgency. The obligation itself stays `open` — still dischargeable via `report --discharges`, still waivable; it does not gate close. Waiving an obligation auto-clears the flag its expiry set; a discharge does **not** clear it — the flag asserts "finding not yet re-validated clean", so it clears only via `spec-issue clear --stream <id> --spec-id <id>` (restricted to server-derived internal service actors and the operator surface) or a waive.

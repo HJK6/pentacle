@@ -7,10 +7,22 @@ say() { print -r -- "$(date '+%H:%M:%S') $*"; }
 refuse() { say "REFUSED: $*"; exit 2; }
 human() { say "NEEDS A HUMAN: $*"; exit 5; }
 
-(( $# == 1 || $# == 2 )) || refuse "usage: plain_release.sh TARGET [--dry-run]"
+USAGE='usage: plain_release.sh TARGET [--dry-run] [--override-windows REASON]'
+(( $# >= 1 )) || refuse "$USAGE"
 TARGET=$1
-DRY=${2:-}
-[[ $# == 1 || "$DRY" == --dry-run ]] || refuse "unknown argument: $DRY"
+shift
+DRY= OVERRIDE_WINDOWS=
+while (( $# )); do
+  case $1 in
+    --dry-run) DRY=--dry-run; shift;;
+    --override-windows)
+      (( $# >= 2 )) && [[ -n "${2//[[:space:]]/}" ]] || refuse "--override-windows needs a non-empty reason"
+      # The daemon's fact refuses longer text; refuse here, before any restart.
+      (( ${#2} <= 2000 )) || refuse "--override-windows reason is over 2000 characters"
+      OVERRIDE_WINDOWS=$2; shift 2;;
+    *) refuse "unknown argument: $1";;
+  esac
+done
 [[ "$TARGET" =~ '^[0-9a-f]{40}$' ]] || refuse "target must be a different full sha"
 
 RT=${PENTACLE_RELEASE_RUNTIME_CHECKOUT:-}
@@ -47,6 +59,11 @@ print(argv[argv.index("--db") + 1])
     refuse "the launchd plist names no absolute --db ending in sessions.db"
 fi
 
+if [[ -n "$OVERRIDE_WINDOWS" ]]; then
+  [[ -n "${PENTACLE_RELEASE_RECORD_DIR:-}" && -d "$PENTACLE_RELEASE_RECORD_DIR" && -w "$PENTACLE_RELEASE_RECORD_DIR" ]] ||
+    refuse "--override-windows needs PENTACLE_RELEASE_RECORD_DIR, an existing writable directory, so the override is recorded"
+fi
+
 pid_of() { launchctl print "$LABEL" 2>/dev/null | awk '$1=="pid" && $3 ~ /^[1-9][0-9]*$/ {print $3; exit}'; }
 serving() { "$PY" "$PROBE" "$DAEMON_URL" 2>/dev/null; }
 wait_for() {
@@ -67,6 +84,30 @@ old_pid_gone() {
   ! ps -p "$OLD_PID" >/dev/null 2>&1
 }
 release_launchd() { "$PY" "$SCRIPT_DIR/release_launchd.py" "$@"; }
+# Restart preflight: read live claims before any mutation. Point-in-time; see docs/plain_daemon_release.md.
+WINDOWS_OUTCOME= WINDOWS_JSON=
+check_windows() {
+  local attempt rc
+  for attempt in 1 2 3 4; do
+    WINDOWS_JSON=$("$PY" "$SCRIPT_DIR/restart_windows.py" read); rc=$?
+    (( rc == 75 && attempt < 4 )) || break
+    say "restart windows: store busy; retry $attempt of 3 in 2 s"
+    sleep 2
+  done
+  case $rc in
+    0) WINDOWS_OUTCOME=clear; say "restart windows: none live";;
+    3) if [[ -z "$OVERRIDE_WINDOWS" ]]; then
+         refuse "live restart windows above; wait for them or pass --override-windows REASON"
+       fi
+       WINDOWS_OUTCOME=overridden
+       say "WARNING: overriding live restart windows: $OVERRIDE_WINDOWS";;
+    4) WINDOWS_OUTCOME=unsupported
+       say "WARNING: restart windows unsupported: the serving daemon predates restart.windows; proceeding";;
+    75) WINDOWS_OUTCOME=busy; say "WARNING: restart windows store busy after 3 retries; proceeding";;
+    69) WINDOWS_OUTCOME=unreachable; say "WARNING: restart windows unreachable; proceeding";;
+    *) refuse "restart windows unreadable (rc=$rc); nothing changed. Fix the read: --override-windows covers only live windows";;
+  esac
+}
 # Preimage and no-pid put-back: check out the prior (or $1) and start it, whether or not the job is still loaded.
 start_prior() {
   local sha=${1:-$PRIOR}
@@ -99,6 +140,7 @@ PRIOR=$(git -C "$RT" rev-parse --verify HEAD) || refuse "runtime checkout unread
 [[ "$TARGET" != "$PRIOR" ]] || refuse "target must be a different full sha"
 changes=$(git -C "$RT" status --porcelain) || refuse "runtime checkout unreadable"
 [[ -z "$changes" ]] || refuse "runtime checkout is not clean"
+check_windows
 OLD_PID=$(pid_of)
 if [[ -z "$OLD_PID" && -z "$PUTBACK_WORK" ]]; then
   [[ -z "$CANDIDATE_PLIST" ]] || refuse "a candidate LaunchAgent requires a serving prior PID"
@@ -166,6 +208,11 @@ fi
 PREFLIGHT=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
 STOP_TIME= SERVING_TIME= NEW_PID= BOOT_ID= PROBE_VERDICT=skipped PROBE_PID= PROBE_FILE= PROBE_WAIT_S=
 PREIMAGE_RC= PREIMAGE_OUT= PREIMAGE_RECOVERY= BOOTED_OUT=
+DEPLOYER=${AGENT_ORCH_STREAM_ID:-$(id -un)@$(hostname -s)}
+windows_record() {
+  "$PY" "$SCRIPT_DIR/restart_windows.py" record "$WINDOWS_OUTCOME" "$WINDOWS_JSON" "$OVERRIDE_WINDOWS" "$DEPLOYER" \
+    "${STOP_TIME:+restarted}"
+}
 finish() {
   local code=$? outcome
   trap - EXIT
@@ -245,18 +292,20 @@ except (OSError, ValueError, AttributeError, KeyError): pass
 ' "$NEW_PID")
   fi
   [[ -n "$STOP_TIME" && -z "$NEW_PID" ]] && NEW_PID=$(pid_of)
+  local record_ok=
   if [[ -n "${PENTACLE_RELEASE_RECORD_DIR:-}" ]]; then
     local -a preimage=()
     # A signal during the clone exits before PREIMAGE_OUT is read; the log still holds the result.
     [[ -n "$PREIMAGE_DIR" && -z "$PREIMAGE_OUT" && -f "$PREIMAGE_DIR.log" ]] && PREIMAGE_OUT=$(<"$PREIMAGE_DIR.log")
     [[ -n "$PREIMAGE_DIR" ]] && preimage=("$PREIMAGE_DIR" "$PREIMAGE_RC" "$PREIMAGE_OUT" "$PREIMAGE_RECOVERY")
-    "$PY" -c '
+    PENTACLE_RELEASE_WINDOWS_RECORD=$(windows_record) "$PY" -c '
 import json, os, pathlib, sys, tempfile
 keys = ("target", "prior", "outcome", "exit_code", "preflight", "stop", "serving", "old_pid", "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s")
 values = [v or None for v in sys.argv[2:15]]
 for i in (3, 7, 8, 12): values[i] = int(values[i]) if values[i] is not None else None
 path = pathlib.Path(sys.argv[1]) / (values[4] + "-" + values[0][:12] + ".json")
 record = dict(zip(keys, values))
+record["restart_windows"] = json.loads(os.environ["PENTACLE_RELEASE_WINDOWS_RECORD"])
 if len(sys.argv) > 15:
     directory, rc, output, recovery = sys.argv[15:]
     try:
@@ -268,9 +317,27 @@ if len(sys.argv) > 15:
 with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
     json.dump(record, f, indent=2); f.write("\n")
 os.replace(f.name, path)
-' "$PENTACLE_RELEASE_RECORD_DIR" "$TARGET" "$PRIOR" "$outcome" "$code" "$PREFLIGHT" "$STOP_TIME" "$SERVING_TIME" "$OLD_PID" "$NEW_PID" "$BOOT_ID" "$PROBE_VERDICT" "$PROBE_FILE" "$PROBE_WAIT_S" "${preimage[@]}" || say "WARNING: release record could not be written"
+' "$PENTACLE_RELEASE_RECORD_DIR" "$TARGET" "$PRIOR" "$outcome" "$code" "$PREFLIGHT" "$STOP_TIME" "$SERVING_TIME" "$OLD_PID" "$NEW_PID" "$BOOT_ID" "$PROBE_VERDICT" "$PROBE_FILE" "$PROBE_WAIT_S" "${preimage[@]}" &&
+      record_ok=1 || say "WARNING: release record could not be written"
   else
     say "WARNING: PENTACLE_RELEASE_RECORD_DIR unset; no release record"
+  fi
+  # An override that restarted: record first, then the daemon's fact. Missing
+  # evidence never reruns the restart; it turns an otherwise clean release into
+  # 7 and is reported beside any other outcome, which keeps its own code.
+  if [[ "$WINDOWS_OUTCOME" == overridden && -n "$STOP_TIME" ]]; then
+    local missing=() fact_status=recorded
+    [[ -n "$record_ok" ]] || missing+=("release record not written")
+    if ! "$PY" "$SCRIPT_DIR/restart_windows.py" fact "$TARGET" "$PREFLIGHT" "$OVERRIDE_WINDOWS"; then
+      fact_status=failed missing+=("restart_overrode_windows fact not recorded by the serving daemon")
+    fi
+    (( code == 0 && ${#missing} )) && code=7
+    if [[ -n "$record_ok" ]] && ! "$PY" "$SCRIPT_DIR/restart_windows.py" mark \
+        "$PENTACLE_RELEASE_RECORD_DIR/$PREFLIGHT-${TARGET[1,12]}.json" "$fact_status" "$code"; then
+      missing+=("release record not updated with the fact result")
+      (( code == 0 )) && code=7
+    fi
+    (( ${#missing} )) && say "WARNING: override evidence incomplete (exit $code): ${(j:; :)missing}"
   fi
   exit "$code"
 }

@@ -2631,10 +2631,11 @@ _SPAWN_OUTCOME_COLUMNS = (
     "readiness_timed_out"
 )
 
-# Daemon-side admission freeze: one row per host. A deploy window sets a TTL'd
-# hold so new spawns are refused (`spawn_frozen`) while the daemon is being
-# cut over; the deployer clears it in its finally. `held_until` is an absolute
-# epoch so an abandoned hold self-expires instead of wedging admission forever.
+# Daemon-side admission freeze: one row per host. Only `agent-orch spawn-freeze`
+# sets it (manually, with a TTL) so new spawns are refused (`spawn_frozen`);
+# `spawn-unfreeze` clears it. Releases set no freeze: the restart preflight only
+# reads it (`restart.windows`). `held_until` is an absolute epoch so an
+# abandoned hold self-expires instead of wedging admission forever.
 SPAWN_ADMISSION_HOLD_DDL = """
 CREATE TABLE IF NOT EXISTS v2_spawn_admission_hold (
     host TEXT PRIMARY KEY,

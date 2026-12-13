@@ -11,6 +11,8 @@ backfilled. Changes that land between releases accumulate under `Unreleased`.
 
 ## Unreleased
 
+- Refuse a daemon release while a hold, gate lease, screen lease or spawn freeze is live, unless `--override-windows "<reason>"` is given; the override is recorded and raises one error fact. List the live windows with `agent-orch restart-windows`. See [plain daemon release](docs/plain_daemon_release.md#restart-windows).
+- Keep a running `agent-orch gate run` command alive however long the store stays busy; only the daemon ending the run, the command bound or an interrupt stops it. See [gate runner](docs/gate_queue.md).
 - A seat handoff now carries the retiring seat's unclaimed queued notices and live advisory holds to the successor; the spawn reply reports `notices_moved` and `holds_moved`. Closing a seat releases its advisory holds as `holder_closed`, and host transfer moves them. Gate and screen-contention notices for the front desk follow a desk rebind.
 - Alert the desk once when the thread ledger fails to start or a long-running daemon task stops before shutdown, and close the ledger alert when a later boot starts it. Request entries show their delivery decisions as soon as they are filed, and `agent-orch thread-ledger timeline --after-key` pages across entries that share a timestamp. See the [thread ledger guide](docs/thread-ledger.md).
 - Start account seats on WSL hosts without a Windows-interop stall: seats and account checks there get a live `WSL_INTEROP`, and a launch waits for at most the one account check already running on its host. See [provider accounts](docs/provider_accounts.md).
