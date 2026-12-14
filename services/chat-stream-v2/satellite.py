@@ -1308,6 +1308,33 @@ class Satellite:
         self._save_chat_checkpoint()
         return events, high_water, capped
 
+    def _skip_oversized_line(self, st: _StreamTail, size: int) -> int:
+        """A record longer than max_read_bytes can never fit one read (nor the
+        4 MiB frame), so its tail used to stall on it forever. Once its newline
+        proves the record complete, skip exactly that line and log the
+        undelivered byte range without content; the next record then drains.
+        Until the newline arrives (a partial write) the offset stays put. The
+        source file is only read. Mirrors ingest's `_drop_overlong_line`."""
+        pos = st.offset + self.config.max_read_bytes
+        try:
+            with open(st.path, "rb") as fh:
+                fh.seek(pos)
+                while pos < size:
+                    block = fh.read(min(1024 * 1024, size - pos))
+                    if not block:
+                        break
+                    nl = block.find(b"\n")
+                    if nl >= 0:
+                        end = pos + nl + 1
+                        log.error("satellite_line_dropped stream=%s:%s offset=%d end=%d bytes=%d "
+                                  "reason=over_read_cap", self.config.host, st.session_name,
+                                  st.offset, end, end - st.offset)
+                        return end
+                    pos += len(block)
+        except OSError:
+            st.path = ""
+        return st.offset
+
     def _collect_stream(self, st: _StreamTail, budget: int, out: list[dict]) -> tuple[int, bool]:
         """Read st's transcript from st.offset; append up to `budget` new events
         to `out`. Returns (advance_offset, capped): the byte offset the file may
@@ -1344,7 +1371,9 @@ class Satellite:
             return st.offset, False
         last_nl = chunk.rfind(b"\n")
         if last_nl < 0:
-            return st.offset, False   # no complete line yet
+            if len(chunk) < self.config.max_read_bytes:
+                return st.offset, False   # no complete line yet
+            return self._skip_oversized_line(st, size), False
         consumed = chunk[: last_nl + 1]
         new_offset = st.offset + len(consumed)
 
