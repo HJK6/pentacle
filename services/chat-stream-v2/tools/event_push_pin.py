@@ -2,8 +2,8 @@
 """Perform exactly one Nexus-gated v2 event.push pin-window action.
 
 This is deliberately not a deployer: it neither checks out code nor restarts a
-daemon or satellite.  Invoke it only inside an already-authorized, serialized
-deploy/rollback window, after recording the target SHA and database path.
+daemon or satellite. The plain daemon release runs it as its last step; by hand,
+invoke it only inside an authorized deploy/rollback window.
 """
 from __future__ import annotations
 
@@ -24,17 +24,17 @@ if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
 
 sys.path.insert(0, str(SERVICE_DIR.parent))
-from _shared.spawn_profiles import resolve_test_profile, validate_test_profile
+from _shared.spawn_profiles import resolve_test_profile
 
 from store import Store  # noqa: E402
 from machines import configured_host_names, load_machines  # noqa: E402
-from deploy.release_selection import helper_manifest  # noqa: E402
 
 
 SATELLITE_HOSTS = configured_host_names("PENTACLE_SATELLITE_HOSTS", remote_only=True)
 OPTIONAL_SATELLITE_HOSTS = tuple(machine.name for machine in load_machines() if machine.smoke_optional)
 SATELLITE_READBACK_INTERVAL_SECONDS = 2
 SATELLITE_READBACK_DEADLINE_SECONDS = 420
+SATELLITE_ONLINE_SECONDS = 60
 
 
 class DeployError(RuntimeError):
@@ -123,62 +123,27 @@ def _smoke_quota_note(smoke: subprocess.CompletedProcess[str]) -> list[dict]:
     raise RuntimeError(f"post-deploy spawn smoke failed: {detail}")
 
 
-def _preflight_participants(path: Path | None, candidate: str) -> list[dict]:
-    """Consume the FD's exact, fresh host/interpreter/import/compatibility receipt.
+async def _participants(store) -> list[dict]:
+    """Every configured satellite from its live runtime row, read just before the pin moves.
 
-    This operation never provisions or SSH-mutates hosts. Dependencies and the
-    installed consumer replay must be prepared before the single pin changes.
+    A required host must be pushing now; an optional (smoke_optional) host that is
+    offline stays pending/PARTIAL and catches up from the pin when it returns.
     """
-    import re
-    if path is None:
-        raise ValueError('--satellite-preflight is required for a nonempty target')
-    try:
-        payload = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        raise ValueError('satellite preflight receipt unreadable') from exc
-    profile = validate_test_profile(payload.get('test_profile'))
-    if profile != resolve_test_profile():
-        raise ValueError('satellite preflight test profile/settings drift')
-    stamp = payload.get('observed_at_epoch')
-    rows = payload.get('participants')
-    if (payload.get('candidate') != candidate or type(stamp) not in (int, float)
-            or not 0 <= time.time() - stamp <= 900
-            or not isinstance(rows, list) or not rows
-            or len({row.get('host') for row in rows if isinstance(row, dict)}) != len(rows)):
-        raise ValueError('satellite preflight candidate, freshness or participants invalid')
-    if {row['host'] for row in rows} != set(SATELLITE_HOSTS):
-        raise ValueError('every configured satellite must be explicitly required or optional')
-    for row in rows:
-        if (not isinstance(row, dict) or row.get('host') not in SATELLITE_HOSTS
-                or type(row.get('required')) is not bool or type(row.get('online')) is not bool
-                or (not row['required'] and row['host'] not in OPTIONAL_SATELLITE_HOSTS)):
-            raise ValueError('explicit configured required/optional participants are required')
-        if not row['online'] and not row['required']:
-            continue  # retained as pending/partial, never a green offline exemption
-        root = row.get('checkout')
-        if (not row['online'] or not isinstance(root, str) or not Path(root).is_absolute()
-                or row.get('script') != root + '/services/chat-stream-v2/satellite.py'
-                or row.get('interpreter') != root + '/.venv/bin/python'
-                or not isinstance(row.get('python_version'), str)
-                or row['python_version'].split('.')[:2] not in (['3', '12'], ['3', '13'])
-                or row.get('imports_passed') is not True or row.get('compatibility_passed') is not True
-                or row.get('recovery_ready') is not True
-                or not isinstance(row.get('previous_incarnation'), str) or not row['previous_incarnation']
-                or not isinstance(row.get('installed_source_sha'), str)
-                or re.fullmatch('[0-9a-f]{40}', row['installed_source_sha']) is None
-                or any(not isinstance(row.get(key), str) or re.fullmatch('[0-9a-f]{64}', row[key]) is None
-                       for key in ('configuration_sha256', 'installed_cli_sha256'))
-                or not isinstance(row.get('dependency_digest'), str)
-                or re.fullmatch('[0-9a-f]{64}', row['dependency_digest']) is None
-                or not isinstance(row.get('installed_helpers_sha256'), str)
-                or re.fullmatch('[0-9a-f]{64}', row['installed_helpers_sha256']) is None
-                or not isinstance(row.get('consumer_payload_sha256'), str)
-                or re.fullmatch('[0-9a-f]{64}', row['consumer_payload_sha256']) is None
-                or not row.get('installed_cli_version')):
-            raise ValueError('incomplete dedicated checkout/dependency/consumer preflight for ' + row['host'])
-        helper_manifest(row)
-    if not any(row['required'] for row in rows):
-        raise ValueError('at least one required participant is required')
+    rows = []
+    for host in SATELLITE_HOSTS:
+        raw = await store.get(f'event_push.runtime.{host}')
+        try:
+            row = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            row = {}
+        stamp = row.get('observed_at_epoch') if isinstance(row, dict) else None
+        online = type(stamp) in (int, float) and time.time() - SATELLITE_ONLINE_SECONDS <= stamp <= time.time() + 5
+        required = host not in OPTIONAL_SATELLITE_HOSTS
+        if required and not online:
+            raise ValueError(f'required satellite {host} has no runtime observation in the last '
+                             f'{SATELLITE_ONLINE_SECONDS} s')
+        rows.append({'host': host, 'required': required, 'online': online,
+                     'previous_incarnation': row.get('incarnation') if online else None})
     return rows
 
 
@@ -217,8 +182,7 @@ async def _observe(store, participants, target, since, deadline, *, useful):
 
 async def _run(
     db: str, *, stage: str | None, rollback: bool, gate_evidence: Path | None = None,
-    satellite_preflight: Path | None = None, url: str = 'ws://127.0.0.1:7791',
-    accounts: list[str] | None = None,
+    url: str = 'ws://127.0.0.1:7791', accounts: list[str] | None = None,
 ) -> dict[str, object]:
     if not rollback and not SATELLITE_HOSTS:
         raise ValueError('no satellite hosts configured; refusing to change the target pin')
@@ -230,8 +194,8 @@ async def _run(
         target = await store.get('event_push.target_sha.previous') if rollback else stage
         if target:
             _require_gate_evidence(gate_evidence, target)
-            participants = _preflight_participants(satellite_preflight, target)
-            profile = validate_test_profile(json.loads(satellite_preflight.read_text())['test_profile'])
+            participants = await _participants(store)
+            profile = resolve_test_profile()
             profile_path.write_text(json.dumps(profile))
             profile_path.chmod(0o600)
             from tools.spawn_fleet_smoke import account_map
@@ -239,10 +203,6 @@ async def _run(
         elif not rollback:
             raise ValueError('a nonempty exact target is required')
         since = time.time()
-        if target:
-            for participant in participants:
-                if participant['online']:
-                    helper_manifest(participant)  # recheck retained bytes at the existing pin-writer boundary
         if rollback:
             restored = await store.rollback_event_push_target_sha()
             if not target:
@@ -297,8 +257,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", required=True, help="path to the deployed v2 sessions.db")
     parser.add_argument("--gate-evidence", type=Path,
                         help="canonical local merge evidence for the exact stage or rollback SHA")
-    parser.add_argument('--satellite-preflight', type=Path,
-                        help='fresh exact candidate host/dependency/consumer receipt')
     parser.add_argument('--url', default='ws://127.0.0.1:7791', help='affected Codex canary endpoint')
     parser.add_argument('--account', action='append', default=[], help='PROVIDER=ALIAS or HOST/PROVIDER=ALIAS')
     action = parser.add_mutually_exclusive_group(required=True)
@@ -307,8 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         result = asyncio.run(_run(args.db, stage=args.stage, rollback=args.rollback,
-                                  gate_evidence=args.gate_evidence,
-                                  satellite_preflight=args.satellite_preflight, url=args.url, accounts=args.account))
+                                  gate_evidence=args.gate_evidence, url=args.url, accounts=args.account))
     except (DeployError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, sort_keys=True))

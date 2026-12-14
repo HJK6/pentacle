@@ -17,6 +17,8 @@ Set all four required variables before either route (there are no defaults):
 - `PENTACLE_RELEASE_CANDIDATE_PLIST` (optional): absolute path to a staged
   LaunchAgent with only environment changes. Requires the stopped-store route.
   Keep the prior LaunchAgent installed when invoking either release entry point.
+- `PENTACLE_RELEASE_GATE_EVIDENCE` (required when peers follow): canonical merge
+  gate evidence for the exact commit the run ends on. See [Peers follow the release](#peers-follow-the-release).
 
 From the tooling worktree:
 
@@ -81,6 +83,26 @@ Dry-run fetches, but never checks out or restarts.
 The real run checks out the target and requires a new PID and matching welcome.
 If they do not appear, it restores the prior checkout and restarts the prior.
 
+### Peers follow the release
+
+When the installed LaunchAgent's machines configuration (`PENTACLE_MACHINES_FILE`,
+`PENTACLE_MACHINES_JSON` or `PENTACLE_SATELLITE_HOSTS` in its environment) names
+remote satellites, moving their pin is the release's last step. Preflight, dry
+run included, requires `PENTACLE_RELEASE_GATE_EVIDENCE` to be passing merge
+evidence for the exact target and refuses before any change otherwise. After the
+new daemon is proven, the run calls `tools/event_push_pin.py --stage TARGET` with
+the daemon's `--db` and machines configuration, and records its JSON as `pin` in
+the release record. PASS and PARTIAL (an offline optional host, which catches up
+from the pin when it returns) keep exit 0. A failed pin leaves the daemon serving,
+exits 8 and may leave the pin staged; inspect it before any retry. A release whose
+probe failed (exit 6) does not move the pin.
+
+The no-PID put-back rolls the pin back one release when the pin is at the commit
+being left and its captured previous pin is the put-back commit. It then needs
+evidence for the put-back commit, and runs `event_push_pin.py --rollback` once the
+put-back daemon serves. Any other pin state is left for the release owner. See
+`services/chat-stream-v2/deploy/satellite/README.md` for the pin itself.
+
 ### Stopped-store and mode-changing releases
 
 Pause known polling readers through the stopped clone. The release waits for
@@ -135,6 +157,7 @@ Never export `PENTACLE_RELEASE_PUTBACK_WORK` in a shell.
 | 5 | Needs an operator. Preserve state; inspect checkout, PID, welcome and policy. |
 | 6 | Released and serving, but the delivery probe failed. |
 | 7 | Released and serving, but the `--override-windows` record or fact is incomplete. |
+| 8 | Released or put back and serving, but moving the peers' pin failed. |
 
 Use `helper_release.py` in the same deploy directory when account helper code
 or its proof identity must move with the daemon. Run it with runtime Python:

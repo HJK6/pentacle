@@ -276,6 +276,41 @@ if pathlib.Path(sys.argv[1]).name == 'release_launchd.py':
     sys.argv = sys.argv[1:]
     release_launchd.main()
     sys.exit(0)
+if pathlib.Path(sys.argv[1]).name == 'event_push_pin.py':
+    # The real pin tool on the isolated store; each peer follows the staged pin, and only the canary is faked.
+    data.setdefault('pin_calls', []).append({'argv': sys.argv[2:], 'serving': data['serving'],
+                                             'machines': os.environ.get('PENTACLE_MACHINES_FILE')})
+    state.write_text(json.dumps(data))
+    if 'FIXTURE_PIN_INTERRUPT' in os.environ:  # Ctrl-C reaches the release script and the pin tool together
+        import signal
+        os.kill(os.getppid(), signal.SIGINT)
+        sys.exit(130)
+    service = pathlib.Path(sys.argv[1]).resolve().parents[1]
+    sys.path[:0] = [str(service), str(service.parent)]
+    import importlib.util, time
+    spec = importlib.util.spec_from_file_location('event_push_pin', sys.argv[1])
+    pin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pin)
+    pin.SATELLITE_READBACK_DEADLINE_SECONDS = float(os.environ.get('FIXTURE_PIN_DEADLINE', '5'))
+    pin.SATELLITE_READBACK_INTERVAL_SECONDS = 0.05
+    def follow(write):
+        async def written(store, *args):
+            result = await write(store, *args)
+            sha = await store.get('event_push.target_sha')
+            for host in os.environ.get('FIXTURE_PIN_FOLLOWERS', '').split(','):
+                if host:
+                    now = time.time()
+                    await store.put('event_push.runtime.' + host, json.dumps({
+                        'sha': sha, 'incarnation': 'boot-' + sha[:7], 'admitted': True, 'observed_at': 'fixture',
+                        'observed_at_epoch': now, 'useful_events': 1, 'useful_observed_at_epoch': now,
+                        'recovery_pending': 0, 'recovery_gaps': []}))
+            return result
+        return written
+    pin.Store.stage_event_push_target_sha = follow(pin.Store.stage_event_push_target_sha)
+    pin.Store.rollback_event_push_target_sha = follow(pin.Store.rollback_event_push_target_sha)
+    pin.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(command, 0, json.dumps(
+        {'ok': True, 'status': 'PASS', 'failures': [], 'untested': []}), '')
+    sys.exit(pin.main(sys.argv[2:]))
 assert pathlib.Path(sys.argv[1]).name == 'welcome_probe.py'
 assert sys.argv[2] == 'ws://127.0.0.1:12345'
 print(data['serving'])
@@ -672,7 +707,7 @@ def test_unstage_reports_restore_instruction(tmp_path, monkeypatch, capsys):
 
 
 RECORD_KEYS = ["target", "prior", "outcome", "exit_code", "preflight", "stop", "serving", "old_pid",
-               "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s", "restart_windows"]
+               "new_pid", "boot_id", "probe_verdict", "probe_path", "probe_wait_s", "restart_windows", "pin"]
 
 
 def preimage_rig(rig, tmp_path):
@@ -1355,3 +1390,157 @@ def test_default_cli_is_the_tooling_checkouts_own(monkeypatch):
     assert env["PYTHONPATH"].split(os.pathsep)[0] == str(DEPLOY.parents[1] / "agent-orch")
     shown = subprocess.run([*command, "restart-windows", "--help"], env=env, capture_output=True, text=True, timeout=30)
     assert shown.returncode == 0 and "--record-override" in shown.stdout, shown
+
+
+# Peers follow the release: the daemon's own machines file names remote satellites, so the pin moves last.
+PIN_KEYS = ("event_push.target_sha", "event_push.target_sha.previous")
+
+
+def pin_evidence(sha):
+    return {"schema": "pentacle.v2.gate-evidence.v1", "gate": "merge", "sha": sha,
+            "source": {"sha_before": sha, "sha_after": sha, "clean_before": True, "clean_after": True},
+            "tiers": [{"tier": "unit", "passed": True}, {"tier": "smoke", "passed": True}], "passed": True}
+
+
+def store_kv(db, writes=()):
+    import asyncio
+    from store import Store
+
+    async def go():
+        store = Store(str(db))
+        store.start()
+        try:
+            for key, value in writes:
+                await store.put(key, value)
+            return {key: await store.get(key) for key in PIN_KEYS}
+        finally:
+            store.stop()
+    return asyncio.run(go())
+
+
+def pin_rig(rig, tmp_path, peers=("peer-a",), optional=()):
+    import time
+    env, rt, state, shas = rig
+    machines = tmp_path / "daemon-machines.json"
+    machines.write_text(json.dumps({"machines": [{"name": "local"}, *(
+        {"name": host, "ssh_target": host, "smoke_optional": host in optional} for host in peers)]}))
+    db = tmp_path / "state/sessions.db"
+    db.parent.mkdir()
+    online = [host for host in peers if host not in optional]
+    store_kv(db, [(PIN_KEYS[0], shas["prior"]), *((f"event_push.runtime.{host}", json.dumps({
+        "sha": shas["prior"], "incarnation": "boot-prior", "admitted": True, "observed_at": "fixture",
+        "observed_at_epoch": time.time(), "recovery_pending": 0, "recovery_gaps": []})) for host in online)])
+    plist = Path(env["HOME"]) / "Library/LaunchAgents/demo.daemon.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(plistlib.dumps({"ProgramArguments": ["daemon", "--db", str(db)], "EnvironmentVariables": {
+        "PATH": "/usr/bin", "PENTACLE_MACHINES_FILE": str(machines)}}))
+    gate = tmp_path / "gate.json"
+    gate.write_text(json.dumps(pin_evidence(shas["target"])))
+    records = tmp_path / "records"
+    records.mkdir()
+    for name in ("PENTACLE_MACHINES_FILE", "PENTACLE_MACHINES_JSON", "PENTACLE_SATELLITE_HOSTS"):
+        env.pop(name, None)
+    import site  # the fixture HOME hides the interpreter's user site; the pin tool imports the store
+    env.update({PREFIX + "GATE_EVIDENCE": str(gate), PREFIX + "RECORD_DIR": str(records),
+                "FIXTURE_PIN_FOLLOWERS": ",".join(online), "PYTHONUSERBASE": site.getuserbase()})
+    return env, rt, state, shas, db, machines, gate, records
+
+
+def test_release_moves_the_peer_pin_last(rig, tmp_path):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0 and "RELEASED" in result.stdout, result
+    assert store_kv(db) == {PIN_KEYS[0]: shas["target"], PIN_KEYS[1]: shas["prior"]}
+    [call] = json.loads(state.read_text())["pin_calls"]
+    assert call["serving"] == shas["target"] and call["machines"] == str(machines)
+    assert call["argv"][:6] == ["--db", str(db), "--stage", shas["target"], "--gate-evidence", str(gate)]
+    record = only_record(records)
+    assert record["exit_code"] == 0 and record["pin"]["status"] == "PASS"
+    assert record["pin"]["readback"] == shas["target"]
+
+
+def test_no_satellites_means_no_pin_and_no_evidence(rig, tmp_path):
+    env, rt, state, shas = rig
+    assert invoke(env, shas["target"]).returncode == 0
+    assert "pin_calls" not in json.loads(state.read_text())
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("bad", ["missing", "other_sha", "failing"])
+def test_peer_pin_evidence_refuses_before_any_change(rig, tmp_path, bad, dry):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    if bad == "missing":
+        del env[PREFIX + "GATE_EVIDENCE"]
+    else:
+        gate.write_text(json.dumps({**pin_evidence(shas["prior" if bad == "other_sha" else "target"]),
+                                    "passed": bad != "failing"}))
+    result = invoke(env, shas["target"], *(["--dry-run"] if dry else []))
+    assert result.returncode == 2 and "REFUSED" in result.stdout and "gate evidence" in result.stdout, result
+    clean_prior(rt, state, shas["prior"])
+    assert store_kv(db)[PIN_KEYS[0]] == shas["prior"]
+
+
+def test_dry_run_checks_the_pin_inputs_without_moving_the_pin(rig, tmp_path):
+    env, rt, state, shas, db, *_ = pin_rig(rig, tmp_path)
+    result = invoke(env, shas["target"], "--dry-run")
+    assert result.returncode == 0 and "peers: peer-a" in result.stdout, result
+    clean_prior(rt, state, shas["prior"])
+    assert store_kv(db) == {PIN_KEYS[0]: shas["prior"], PIN_KEYS[1]: None}
+
+
+def test_offline_optional_peer_never_holds_the_release(rig, tmp_path):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path, peers=("peer-a", "laptop"),
+                                                                optional=("laptop",))
+    result = invoke(env, shas["target"])
+    assert result.returncode == 0 and "pending: laptop" in result.stdout, result
+    assert store_kv(db)[PIN_KEYS[0]] == shas["target"]
+    pin = only_record(records)["pin"]
+    assert pin["status"] == "PARTIAL" and pin["pending"] == ["laptop"]
+
+
+def test_pin_failure_keeps_the_release_serving_and_exits_8(rig, tmp_path):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    env.update(FIXTURE_PIN_FOLLOWERS="", FIXTURE_PIN_DEADLINE="0.3")
+    result = invoke(env, shas["target"])
+    assert result.returncode == 8 and "peer pin failed" in result.stdout, result
+    observed = json.loads(state.read_text())
+    assert observed["serving"] == shas["target"] and observed["restarts"] == [shas["target"]]
+    assert git(rt, "rev-parse", "HEAD") == shas["target"]
+    record = only_record(records)
+    assert record["outcome"] == "released" and record["exit_code"] == 8 and record["pin"]["status"] == "failed"
+    assert store_kv(db)[PIN_KEYS[0]] == shas["target"]  # left staged for inspection, never restaged blindly
+
+
+def test_putback_rolls_the_peer_pin_back_with_the_release(rig, tmp_path):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    assert invoke(env, shas["target"]).returncode == 0
+    change(state, pid=None)
+    gate.write_text(json.dumps(pin_evidence(shas["prior"])))
+    result = invoke(env, shas["prior"])
+    assert result.returncode == 0 and "PUT BACK" in result.stdout, result
+    assert store_kv(db)[PIN_KEYS[0]] == shas["prior"]
+    calls = json.loads(state.read_text())["pin_calls"]
+    assert [call["argv"][2] for call in calls] == ["--stage", "--rollback"]
+    assert calls[1]["serving"] == shas["prior"]
+
+
+def test_putback_leaves_a_pin_it_did_not_move(rig, tmp_path):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    git(rt, "checkout", "-q", "--detach", shas["target"])
+    change(state, pid=None, serving=shas["target"])
+    del env[PREFIX + "GATE_EVIDENCE"]
+    result = invoke(env, shas["prior"])
+    assert result.returncode == 0 and "PUT BACK" in result.stdout, result
+    assert "pin_calls" not in json.loads(state.read_text())
+    assert store_kv(db)[PIN_KEYS[0]] == shas["prior"]
+
+
+def test_interrupt_during_the_pin_still_records_the_release(rig, tmp_path):
+    env, rt, state, shas, db, machines, gate, records = pin_rig(rig, tmp_path)
+    env["FIXTURE_PIN_INTERRUPT"] = "1"
+    result = invoke(env, shas["target"])
+    assert result.returncode == 8 and "peer pin failed" in result.stdout, result
+    assert json.loads(state.read_text())["serving"] == shas["target"]
+    record = only_record(records)
+    assert record["outcome"] == "released" and record["pin"]["status"] == "failed"
+    assert store_kv(db)[PIN_KEYS[0]] == shas["prior"]
