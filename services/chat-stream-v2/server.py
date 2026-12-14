@@ -6645,7 +6645,7 @@ class Server:
             for key, value in intents:
                 try:
                     intent_stream = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))[0]
-                except (ValueError, TypeError, IndexError, RecursionError):
+                except (ValueError, TypeError, LookupError, RecursionError):
                     continue  # the sweep settles a malformed key
                 if intent_stream == stream_id:
                     await self._retry_self_close_intent(key, value)
