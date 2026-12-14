@@ -18,6 +18,7 @@ defers; self-close and the reconciler sweep still close.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -217,6 +218,31 @@ def test_reap_idle_working_pane_still_reap_fenced_not_deferred() -> None:
             assert result["failed"] is True
             assert result.get("fenced") is True
             assert result.get("deferred") is not True
+            assert tmux.kills == 0
+        finally:
+            store.stop()
+
+    asyncio.run(go())
+
+
+def test_reap_idle_fences_claude_streaming_reply_without_spinner() -> None:
+    """A Claude seat streaming its reply shows no spinner row; the requires_idle
+    close must still fence it (two busy seats were closed this way 2026-12-14)."""
+    class StreamingTmux(_BaseTmux):
+        async def capture_checked(self, _name: str, **_: object) -> tuple[bool, str]:
+            return True, (Path(__file__).parent / "fixtures" / "working_state"
+                          / "claude_v5_streaming_reply_no_spinner.txt").read_text()
+
+    async def go() -> None:
+        tmux = StreamingTmux()
+        store = Store(":memory:")
+        store.start()
+        sessions = assemble_sessions(store, tmux=tmux, local_host=HOST)
+        try:
+            await store.open_session(HOST, "reap", visibility="hidden", provider="claude")
+            await sessions.refresh()
+            result = await sessions.reap_idle(HOST, "reap")
+            assert result.get("fenced") is True and result.get("fence_cause") == "working"
             assert tmux.kills == 0
         finally:
             store.stop()
