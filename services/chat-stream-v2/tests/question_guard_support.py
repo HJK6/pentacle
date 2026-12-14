@@ -20,7 +20,9 @@ from window_schedule import WindowSchedule
 
 from test_window_schedule_contract import SPEC, FakeComms, FakeSessions, FakeSpawn, auth, future_time
 
-OWNER = "hosta:requester"
+#: The schedule contract fixtures' local host; their seat rows live there.
+LOCAL_HOST = FakeSessions().local_host
+OWNER = f"{LOCAL_HOST}:requester"
 GENERATION = "gen-requester-1"
 CREDENTIAL = "00000000-0000-4000-8000-0000000000aa"
 OPERATOR_AUTH = {
@@ -56,7 +58,7 @@ async def stack(tmp_path, *, spawn_response: dict | None = None):
     notify = Notify(str(tmp_path / f"notifications-{uuid.uuid4().hex}.db"), notice_store=store)
     await notify.start()
     spawn = FakeSpawn(spawn_response)
-    surface = WindowSchedule(store, FakeSessions(), FakeComms(), spawn, local_host="hosta")
+    surface = WindowSchedule(store, FakeSessions(), FakeComms(), spawn, local_host=LOCAL_HOST)
     surface.mark_store_ready()
     guard = wire_guard(store, notify, surface)
 
@@ -108,8 +110,8 @@ async def seed_operator_message(store: Store, text: str, *, request_id: str | No
         state=state, wire_text=text, display_text=text, attachments=[], delivery="delivered",
         submission_confirmed=True, optimistic_id=optimistic_id,
         created_at=created_at or iso(datetime.now(timezone.utc)),
-        from_stream_id=None if operator else "hosta:peer",
-        actor_stream_id=OPERATOR_AUTH["operator_principal"] if operator else "hosta:peer",
+        from_stream_id=None if operator else f"{LOCAL_HOST}:peer",
+        actor_stream_id=OPERATOR_AUTH["operator_principal"] if operator else f"{LOCAL_HOST}:peer",
         actor_trusted=True, meta_json=json.dumps(meta, separators=(",", ":"), sort_keys=True),
     )
     return request_id
@@ -160,7 +162,7 @@ async def question_state(notify: Notify, question_id: str) -> dict:
 def schedule_message(question_id: str | None = None, *, fires_at: str | None = None,
                      objective: str = "Build the chat answer guard", **extra) -> dict:
     payload = {"objective": objective, "fires_at_utc": fires_at or future_time(),
-               "target_host": "hosta", "provider": "codex", "model": "gpt-6.2-sol",
+               "target_host": LOCAL_HOST, "provider": "codex", "model": "gpt-6.2-sol",
                "effort": "high", "spec_ids": [SPEC]}
     if question_id is not None:
         payload["question_id"] = question_id

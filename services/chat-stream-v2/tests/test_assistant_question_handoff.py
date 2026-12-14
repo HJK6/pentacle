@@ -180,7 +180,7 @@ def test_concurrent_authority_change_and_fresh_question_do_not_deadlock(tmp_path
 
 import question_guard_support as qg  # noqa: E402
 
-SUCCESSOR, SUCCESSOR_GENERATION = "hosta:successor", "gen-successor-1"
+SUCCESSOR, SUCCESSOR_GENERATION = f"{qg.LOCAL_HOST}:successor", "gen-successor-1"
 
 
 def test_handoff_moves_the_release_authority_and_revokes_the_predecessor(tmp_path):
@@ -224,7 +224,7 @@ def test_journey_5_shared_handoff_receipt():
     3. the analysis owner or return plan survives the transfer;
     4. one open question, its bound action and the promised follow-up move to the successor;
     5. a stale release from the predecessor is refused;
-    6. failed delivery after sender closure is recovered exactly once to the successor or Bart;
+    6. failed delivery after sender closure is recovered exactly once to the successor or the assistant fallback;
     7. a valid response reaches only the current owner and releases eligible work once.
     """
     import os
@@ -242,6 +242,6 @@ def test_journey_5_shared_handoff_receipt():
     assert chat["moved"]["owner"] == receipt["successor"]
     assert chat["stale_release"]["error"] == "question_unauthorized"
     recoveries = chat["delivery_recovery"]
-    assert len(recoveries) == 1 and recoveries[0]["to"] in {receipt["successor"], receipt["bart"]}
+    assert len(recoveries) == 1 and recoveries[0]["to"] in {receipt["successor"], receipt["assistant_fallback"]}
     assert chat["response"]["delivered_to"] == [receipt["successor"]]
     assert chat["release"]["starts"] == 1
