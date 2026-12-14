@@ -1026,8 +1026,11 @@ reconciliation. This accepts only the exact enabled/healthy current metadata for
 the unchanged original selected binding and proved same-account lineage. A
 successful real `revalidate-health` can clear eligible identity conflict using a
 read-only observation of the actual host tip; it records that provenance without
-selecting a generation. Outstanding auth/identity failures, disabled/unmanaged
-policy, changed immutable origin or invalid lineage still refuse. Re-anchor
+selecting a generation. An auth failure counts as cleared only by a done
+same-generation `relogin` receipt (outcome healthy, `relogin_probe` ok) written at
+the cell's current health revision; a later failure advances the revision past it.
+The failure row itself is kept. Other outstanding auth/identity failures,
+disabled/unmanaged policy, changed immutable origin or invalid lineage still refuse. Re-anchor
 rechecks FD authority, metadata, actual host selection, current pin and the exact
 hold through commit; it preserves the current default. Omission or stale digest
 never silently refreshes an old import snapshot.
