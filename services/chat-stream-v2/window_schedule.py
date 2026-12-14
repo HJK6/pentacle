@@ -731,7 +731,8 @@ class WindowSchedule:
             raise VerbError("unsupported_configuration", "use an inline prompt")
         if kind not in {"seat", "service"}:
             raise VerbError("not_authorized", "schedule owner must be a seat or service actor")
-        guarded = any(msg.get(field) not in (None, "") for field in _GUARD_FIELDS)
+        # A blank guard field is a guarded request that fails validation, never unguarded.
+        guarded = any(msg.get(field) is not None for field in _GUARD_FIELDS)
         if guarded and self.question_guard is None:
             raise VerbError("question_guard_unsupported", "this daemon cannot hold a start on a question")
         if guarded and (kind != "seat" or not msg.get("question_id")):

@@ -939,7 +939,7 @@ class SpawnCtl:
         guard = getattr(self, "question_guard", None)
         if guard is not None:
             await guard.admit_spawn(msg)
-        elif any(msg.get(field) not in (None, "") for field in
+        elif any(msg.get(field) is not None for field in
                  ("question_id", "question_permit_value", "question_confirm_token")):
             raise VerbError("question_guard_unsupported", "this daemon cannot hold a start on a question")
 
