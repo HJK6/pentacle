@@ -502,6 +502,7 @@ def test_pr5_correctly_quoted_surface_adjudicates_and_ordinary_desk_handoff_stay
 @pytest.mark.parametrize("case", [
     "mixed_origins", "absent_successor", "competing_successors", "stale_generation",
     "unassigned_planner", "planner_wrong_phase", "parent_of_commissioner",
+    "pending_transfer", "failed_transfer",
 ])
 def test_diagnose_exception_withheld(monkeypatch, case):
 
@@ -546,16 +547,27 @@ def test_diagnose_exception_withheld(monkeypatch, case):
                 await store.update_session("localhost", "desk", role="planner", assigned_spec_id=OTHER_SPEC)
             elif case == "planner_wrong_phase":
                 await store.update_session("localhost", "desk", role="planner", assigned_spec_id=SPEC)
+            elif case.endswith("_transfer"):
+                # A handoff pointer whose host transfer is unfinished does not move custody.
+                await _open_untagged(sessions, "desk2", "desk2-token", handoff_from_stream_id=DESK)
+                state_ = case.split("_")[0]
+                await _transfer(store, f"desk-{state_}", [(DESK, "localhost:desk2")], state_=state_)
+                if state_ == "failed":
+                    await store.update_session("localhost", "desk", status="closed")
+                caller, token = "localhost:desk2", "desk2-token"
             owner = (await issue(server, "show"))["diagnosis_owner"]
             expected = {
                 "competing_successors": "ambiguous",
                 "parent_of_commissioner": "resolved",
+                "pending_transfer": "resolved",
             }.get(case, "absent")
             assert owner["status"] == expected, owner
             if case == "competing_successors":
                 assert owner["candidates"] == ["localhost:succ1", "localhost:succ2"]
             if case == "parent_of_commissioner":
                 assert owner["stream_id"] == LEAD
+            if case == "pending_transfer":
+                assert owner["stream_id"] == DESK
             assert await _limit_refusal(comms) == owner
             before = await _verdicts(store)
             result = await _cli(server, monkeypatch, _diagnose_argv("withheld"), stream=caller, token=token)
@@ -688,6 +700,26 @@ def test_handoff_during_diagnosis_and_former_owner(monkeypatch):
                                 stream=DESK, token=DESK_TOKEN)
             assert former.get("error_code") == "qa_spec_mismatch", former
             assert (await issue(server, "show"))["cycle"] == 2
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_untagged_owner_cannot_adjudicate_without_ruling(monkeypatch):
+    """The carry exception is diagnose-only: adjudication by the untagged owner is unchanged."""
+
+    async def run():
+        store, _, _, comms, ledger, server = await untagged_desk()
+        try:
+            await _desk_rejects(store, comms, ledger, server, ("qa1", "qa2"))
+            assert (await issue(server, "show"))["diagnosis_owner"]["stream_id"] == DESK
+            before = await _verdicts(store)
+            result = await issue(server, "adjudicate", report_id="reject-qa1", adjudicated_valid=False,
+                                 reason="untagged owner without a ruling", from_stream_id=DESK,
+                                 stream_token=DESK_TOKEN)
+            assert result.get("error_code") == "qa_spec_mismatch", result
+            assert await _verdicts(store) == before
         finally:
             store.stop()
 

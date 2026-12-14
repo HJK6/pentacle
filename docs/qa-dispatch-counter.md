@@ -143,12 +143,14 @@ counted commission the owner candidates are:
 
 - the open commissioner at its commissioned generation, or the end of its recorded
   handoff chain (a handoff with an incomplete host transfer does not count);
-- for a closed commissioner with no such successor, the end of a verified
+- for a closed commissioner with no open eligible successor, the end of a verified
   host-transfer chain from one of its ancestors.
 
 Ordinary handoffs between ancestors do not count. A seat that has handed off is a
-former owner. Only open lead or Nexus seats qualify, and planners qualify only
-when assigned this spec with every counted reject in the `spec` phase. The owner
+former owner: without the spec, its retry of an earlier diagnosis is refused
+rather than replayed, and `spec-issue show` still lists that diagnosis. Only open
+lead or Nexus seats qualify, and planners qualify only when assigned this spec
+with every counted reject in the `spec` phase. The owner
 is the single candidate common to every counted commission. Only that seat, at
 that generation, may diagnose this surface and cycle without carrying the spec.
 The planner, phase and lineage checks above still apply, and the exception covers
