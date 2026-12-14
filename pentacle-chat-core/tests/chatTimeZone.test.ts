@@ -334,3 +334,20 @@ test('a later clock or range end after a long date phrase still belongs to that 
   assert.equal(localizeUtcInText('Monday, December 15, 2026 at 02:00 UTC, then a long pause and 03:00 UTC', early, CT), 'Monday, December 15, 2026 at 02:00 UTC, then a long pause and 03:00 UTC');
   assert.equal(localizeUtcInText('December 15, 2026 at 02:00 UTC\nthen 18:30 UTC', AT, CT), 'Dec 14, 2026, 8:00 PM CST\nthen 12:30 PM CST');
 });
+
+// Final QA round 1.
+test('a code span, URL or long earlier node does not release a later clock from the phrase before it', () => {
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC, see `a-much-longer-inline-code-span-here-xx` then 03:00 UTC', AT, CT),
+    'Dec 14, 8:00 PM CST, see `a-much-longer-inline-code-span-here-xx` then 03:00 UTC');
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC, see https://example.com/a/very/long/path/to/some/page then 03:00 UTC', AT, KO),
+    'Dec 15, 7:30 AM GMT+5:30, see https://example.com/a/very/long/path/to/some/page then 03:00 UTC');
+  assert.equal(localizeUtcInText('then 03:00 UTC', AT, CT, `Dec 15 at 02:00 UTC ${'and a long aside '.repeat(5)}`), 'then 03:00 UTC');
+  // A new line still ends the hold.
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC `x`\nthen 18:30 UTC', AT, CT), 'Dec 14, 8:00 PM CST `x`\nthen 12:30 PM CST');
+});
+
+test('ISO date-times stay case-sensitive; a weekday before them matches in any case', () => {
+  for (const text of ['2026-12-15 02:00 utc', '2026-12-15t02:00z']) assert.equal(localizeUtcInText(text, AT, CT), text, text);
+  assert.equal(localizeUtcInText('TUE 2026-12-15T02:00Z', AT, CT), 'Mon, Dec 14, 8:00 PM CST');
+  assert.equal(localizeUtcInText('tuesday 2026-12-15T02:00Z', AT, CT), 'Mon, Dec 14, 8:00 PM CST');
+});

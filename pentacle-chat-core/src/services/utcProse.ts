@@ -10,10 +10,12 @@ const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|jul
 const WEEKDAY = '(?:mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?';
 // A weekday written just before a date, as in `Tue Dec 15` or `Tuesday, 2026-12-15`.
 const WEEKDAY_PREFIX = `(?:(${WEEKDAY})\\.?,?\\s+)?`;
+// The ISO pattern stays case-sensitive (`T`, `Z`, `UTC`), so its weekday spells out both cases.
+const anyCase = (pattern: string) => pattern.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
 
 // An ISO date and time, with `T` or a space between them, ending in a UTC
 // marker. An explicit offset after the marker (`UTC+5`, `UTC +5`) is not UTC.
-const ISO_UTC = new RegExp(`(?<![\\w.:/-])${WEEKDAY_PREFIX}(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d+)?)?(?:Z|\\+00:?00|\\s?UTC)(?![\\w:+-]|\\s[+-]\\d|\\.\\d)`, 'gi');
+const ISO_UTC = new RegExp(`(?<![\\w.:/-])(?:(${anyCase(WEEKDAY)})\\.?,?\\s+)?(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d+)?)?(?:Z|\\+00:?00|\\s?UTC)(?![\\w:+-]|\\s[+-]\\d|\\.\\d)`, 'g');
 // A bare clock time with a UTC marker. Whether the text before it makes the
 // conversion unsafe is decided in `unsafeBefore`.
 const CLOCK_UTC = /(?<![\w.:-])(\d{1,2}):(\d{2})(?::[0-5]\d)?(?:\s?UTC|Z)(?![\w:+-]|\s[+-]\d|\.\d)/g;
@@ -156,7 +158,9 @@ function dayWordBefore(text: string, at: number): boolean {
 // `before` is text that sits before `text` on the same line but was split off by the
 // caller (for example an earlier inline node). It is matched as context only and never
 // rewritten: matches that start inside it are left as they are.
-function convertSegment(text: string, before: string, contextInstant: number, format: () => ZoneFormatter): string {
+// `held` is true when a written-date phrase already appeared earlier on this line, before the
+// truncated `before` (for example ahead of a code span or URL): later marked clocks stay as written.
+function convertSegment(text: string, before: string, contextInstant: number, format: () => ZoneFormatter, held = false): string {
   const boundary = before.length;
   const iso = (before + text).replace(ISO_UTC, (match, wk, y, mo, d, h, mi, s, offset: number, whole: string) => {
     if (offset < boundary || dayWordBefore(whole, offset)) return match;
@@ -167,7 +171,8 @@ function convertSegment(text: string, before: string, contextInstant: number, fo
   // A marked clock later on the line than a written-date phrase belongs to that date (or is its
   // range end), however long the phrase, so it is never converted against the message date.
   const phraseStarts = [...iso.matchAll(DATE_PHRASE_UTC)].map((match) => match.index ?? 0);
-  const afterPhrase = (offset: number) => phraseStarts.some((start) => start < offset && !iso.slice(start, offset).includes('\n'));
+  const afterPhrase = (offset: number) => (held && !iso.slice(0, offset).includes('\n'))
+    || phraseStarts.some((start) => start < offset && !iso.slice(start, offset).includes('\n'));
   // Clock times are rewritten only outside text the ISO pass already produced:
   // an ISO result contains no "UTC"/"Z" marker, so the passes cannot overlap.
   const clocks = iso.replace(CLOCK_UTC, (match, h, mi, offset: number, whole: string) => {
@@ -219,10 +224,15 @@ export function localizeUtcInText(text: string, contextTimestamp?: string, timeZ
   let out = '';
   let last = 0;
   const pieceBefore = (upTo: number) => (before + text.slice(0, upTo)).slice(-LOOKBACK * 2);
+  // Whether a date phrase sits earlier on the current line, however far back.
+  const heldBefore = (upTo: number) => {
+    const line = before + text.slice(0, upTo);
+    return line.slice(line.lastIndexOf('\n') + 1).search(DATE_PHRASE_UTC) >= 0;
+  };
   for (const match of text.matchAll(PROTECTED)) {
     const at = match.index ?? 0;
-    out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format) + match[0];
+    out += convertSegment(text.slice(last, at), pieceBefore(last), contextInstant, format, heldBefore(last)) + match[0];
     last = at + match[0].length;
   }
-  return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format);
+  return out + convertSegment(text.slice(last), pieceBefore(last), contextInstant, format, heldBefore(last));
 }
