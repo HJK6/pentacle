@@ -79,3 +79,28 @@ test('an invalid zone argument falls back to the device zone without throwing', 
     if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved;
   }
 });
+
+test('a UTC time after a written date converts as one instant, never against the message date', () => {
+  // 2026-12-15 02:00Z is Dec 14, 8:00 PM Central, the same day as the context.
+  assert.equal(localizeUtcInText('due 2026-12-15 02:00 UTC', AT, CT), 'due 8:00 PM CST');
+  assert.equal(localizeUtcInText('due 2026-12-15 02:00:00Z', AT, CT), 'due 8:00 PM CST');
+  assert.equal(localizeUtcInText('due 2026-12-16 02:00 UTC', AT, CT), 'due Dec 15, 8:00 PM CST');
+  // Other written dates are not parsed: the time is left alone rather than garbled.
+  for (const text of ['Dec 15 02:00 UTC', 'Dec 15, 2026 02:00 UTC', 'on 12/15 02:00 UTC', 'due 2026-13-15 02:00 UTC']) {
+    assert.equal(localizeUtcInText(text, AT, CT), text);
+  }
+});
+
+test('an explicit offset after UTC is left alone', () => {
+  for (const text of ['10:00 UTC+5', '10:00 UTC-05:00 window', '10:00Z+2']) {
+    assert.equal(localizeUtcInText(text, AT, CT), text);
+  }
+});
+
+test('a range with one UTC marker is left alone, a fully marked range converts both ends', () => {
+  for (const text of ['range 18:00–19:00 UTC', 'range 18:00 – 19:00 UTC', 'range 18:00—19:00 UTC', '18:00-19:00 UTC', '02:30-06:15Z']) {
+    assert.equal(localizeUtcInText(text, AT, CT), text);
+  }
+  assert.equal(localizeUtcInText('18:00 UTC–19:00 UTC', AT, CT), '12:00 PM CST–1:00 PM CST');
+  assert.equal(localizeUtcInText('Deploy - 18:30 UTC', AT, CT), 'Deploy - 12:30 PM CST');
+});

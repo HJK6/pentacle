@@ -6,8 +6,21 @@
 // Spans that are never rewritten: fenced code, inline code and URLs.
 const PROTECTED = /```[\s\S]*?```|`[^`\n]*`|https?:\/\/[^\s)<>]+/g;
 
-const ISO_UTC = /(?<![\w.:/-])(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|\+00:?00)(?![\w:])/g;
-const CLOCK_UTC = /(?<![\w.:/-])(\d{1,2}):(\d{2})(?::\d{2})?(?:\s?UTC|Z)(?![\w:]|\.\d)/g;
+// An ISO date and time, with `T` or a space between them, ending in a UTC
+// marker. An explicit offset after the marker (`UTC+5`) is not UTC: skip it.
+const ISO_UTC = /(?<![\w.:/-])(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|\+00:?00|\s?UTC)(?![\w:+-]|\.\d)/g;
+// A bare clock time with a UTC marker. Not matched: after a written date (the
+// date would stay while the time shifts), after the start of a range whose
+// first end has no marker (`18:00–19:00 UTC`), or before an explicit offset.
+const CLOCK_UTC = new RegExp([
+  '(?<![\\w.:/-])',
+  '(?<!\\d{4}-\\d{2}-\\d{2}[T ])',
+  '(?<!\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?\\s)',
+  '(?<!\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2}(?:,?\\s+\\d{4})?,?\\s+)',
+  '(?<!\\d{1,2}:\\d{2}\\s?[\\u2013\\u2014-]\\s?)',
+  '(\\d{1,2}):(\\d{2})(?::\\d{2})?(?:\\s?UTC|Z)',
+  '(?![\\w:+-]|\\.\\d)',
+].join(''), 'g');
 
 type ZoneFormatter = (instant: number, contextInstant: number) => string;
 
@@ -34,7 +47,8 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
     return parts.map((part) => part.value).join('');
   };
   return (instant, contextInstant) => {
-    const part = (type: string) => clock.formatToParts(instant).find((p) => p.type === type)?.value || '';
+    const parts = clock.formatToParts(instant);
+    const part = (type: string) => parts.find((p) => p.type === type)?.value || '';
     const time = `${part('hour')}:${part('minute')} ${part('dayPeriod').toUpperCase()} ${part('timeZoneName')}`;
     if (dayKey(instant) === dayKey(contextInstant)) return time;
     const dayParts = day.formatToParts(instant);
