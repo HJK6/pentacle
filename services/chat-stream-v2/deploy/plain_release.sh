@@ -32,6 +32,9 @@ DAEMON_URL=${PENTACLE_RELEASE_DAEMON_URL:-}
 PROBE=$SCRIPT_DIR/welcome_probe.py
 # Only the helper wrapper sets this; it is a path, never evaluated as code.
 PUTBACK_WORK=${PENTACLE_RELEASE_PUTBACK_WORK:-}
+# Held recovery only: JSON naming the one admission row that may be overridden. Any other live window,
+# and any window read that is not a clean success, refuses even with --override-windows.
+ONLY_WINDOW=${PENTACLE_RELEASE_ONLY_WINDOW:-}
 [[ -n "$RT" && -n "$UNIT" && -n "$PY" && -n "$DAEMON_URL" ]] ||
   refuse "set PENTACLE_RELEASE_RUNTIME_CHECKOUT, PENTACLE_RELEASE_LAUNCHD_LABEL, PENTACLE_RELEASE_RUNTIME_PYTHON and PENTACLE_RELEASE_DAEMON_URL"
 [[ "$UNIT" =~ '^[A-Za-z0-9_.-]+$' && "$PY" == /* && -f "$PY" && -x "$PY" ]] || refuse "invalid launchd label or interpreter"
@@ -94,9 +97,15 @@ check_windows() {
     say "restart windows: store busy; retry $attempt of 3 in 2 s"
     sleep 2
   done
+  if [[ -n "$ONLY_WINDOW" ]] && (( rc != 3 )); then
+    refuse "expected the reviewed hold as the only live restart window (rc=$rc)"
+  fi
   case $rc in
     0) WINDOWS_OUTCOME=clear; say "restart windows: none live";;
-    3) if [[ -z "$OVERRIDE_WINDOWS" ]]; then
+    3) if [[ -n "$ONLY_WINDOW" ]] && ! "$PY" "$SCRIPT_DIR/restart_windows.py" only "$ONLY_WINDOW" "$WINDOWS_JSON"; then
+         refuse "a live restart window other than the one reviewed hold; held recovery does not override it"
+       fi
+       if [[ -z "$OVERRIDE_WINDOWS" ]]; then
          refuse "live restart windows above; wait for them or pass --override-windows REASON"
        fi
        WINDOWS_OUTCOME=overridden

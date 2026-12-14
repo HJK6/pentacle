@@ -2,7 +2,8 @@
 
 `read` runs `agent-orch restart-windows --json` once, lists any live window on
 stderr, prints the reply on stdout and exits with the CLI's code (0 none, 3 live,
-4 unsupported, 69 unreachable, 75 busy; anything else is unreadable).
+4 unsupported, 69 unreachable, 75 busy; anything else is unreadable). `only` exits 0
+when a reply names exactly one reviewed admission row and no hold or screen lease.
 """
 import json
 import os
@@ -71,6 +72,23 @@ def read():
     return done.returncode
 
 
+def only(expected, reply):
+    """Exit 0 only when the live windows are exactly the one reviewed admission row and nothing else."""
+    try:
+        want, data = json.loads(expected), json.loads(reply)
+        rows = data.get("admission") or []
+        exact = (isinstance(want, dict) and set(want) == {"host", "held_until", "reason"}
+                 and data.get("type") == "restart.windows.ok" and data.get("live") == 1 and len(rows) == 1
+                 and data.get("counts") == {"admission": 1, "holds": 0, "screen": 0}
+                 and want["held_until"] - data["read_at"] >= 600
+                 and data.get("holds") == [] and data.get("screen") == []
+                 and all(rows[0].get(key) == value for key, value in want.items())
+                 and rows[0].get("provider") is None)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        exact = False
+    return 0 if exact else 1
+
+
 def record(outcome, reply, reason, deployer, restarted=""):
     try:
         data = json.loads(reply) if reply else {}
@@ -120,13 +138,15 @@ def mark(path, fact_status, exit_code):
 def main(argv):
     if argv[:1] == ["read"] and len(argv) == 1:
         return read()
+    if argv[:1] == ["only"] and len(argv) == 3:
+        return only(*argv[1:])
     if argv[:1] == ["record"] and len(argv) in (5, 6):
         return record(*argv[1:])
     if argv[:1] == ["fact"] and len(argv) == 4:
         return fact(*argv[1:])
     if argv[:1] == ["mark"] and len(argv) == 4:
         return mark(*argv[1:])
-    print("usage: restart_windows.py read | record OUTCOME REPLY REASON DEPLOYER [restarted] | fact TARGET PREFLIGHT REASON"
+    print("usage: restart_windows.py read | only EXPECTED REPLY | record OUTCOME REPLY REASON DEPLOYER [restarted] | fact TARGET PREFLIGHT REASON"
           " | mark RECORD FACT_STATUS EXIT_CODE",
           file=sys.stderr)
     return 2
