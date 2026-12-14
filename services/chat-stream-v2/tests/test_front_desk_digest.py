@@ -504,6 +504,86 @@ def test_attached_send_settles_from_the_stamped_native_input(tmp_path, monkeypat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("case", ["carrier_proven", "closed_seat", "unproven"])
+def test_attempted_digest_follows_its_carrier(tmp_path, monkeypatch, case):
+    from front_desk_digest import UNPROVED_CARRIER_GRACE_S
+    from notification_answer_fixture import fixture
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+    monkeypatch.setattr("comms.SUBMISSION_EVIDENCE_TIMEOUT_S", 0.05)
+
+    async def run():
+        async with fixture(tmp_path, host="fixture-host") as (_, _, comms, provider, sessions, store):
+            target = "fixture-host:v2-test"
+            composite = _desk(store, target, sessions.get(target)["session_generation"])
+            digest = comms.front_desk_digest = composite.front_desk_digest
+            comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+            comms.ingest = SimpleNamespace(local_host="fixture-host",
+                generation_of=lambda row: row["session_generation"], hint=lambda *_: False)
+            await comms.tell({"stream_id": target, "message": "receipt: held work", "tell_id": "held"})
+            await digest.tick()
+            batch_id, = digest.offers
+
+            async def no_native_input(_wire):
+                pass
+
+            async def paste(name, text, *, on_enter=None):
+                if on_enter is not None:
+                    on_enter(time.monotonic())
+                provider.pastes.append(text)
+
+            provider.user, provider.paste = no_native_input, paste
+            await comms.send({"stream_id": target, "text": "Check the queue.", "request_id": "send-trigger",
+                              "_auth_context": {"operator_authenticated": True}})
+            deadline = json.loads((await store.outbound_notice_for_dedupe(batch_id))["metadata"])["deadline"]
+            carrier_proof = None
+            if case == "carrier_proven":
+                carrier_proof = await store.submit(lambda conn: conn.execute(
+                    "SELECT max(event_id) FROM session_event_tail WHERE stream_id=?", (target,)).fetchone()[0] or 7)
+                attempts = FrontDeskDigest._attempts
+                monkeypatch.setattr(FrontDeskDigest, "_attempts", staticmethod(lambda conn, earliest: {
+                    nid: [dict(a, proof_state="proven", proof_event_id=carrier_proof) for a in found]
+                    for nid, found in attempts(conn, earliest).items()}))
+            if case == "closed_seat":
+                def close(conn):
+                    with conn:
+                        conn.execute("UPDATE sessions SET status='closed' "
+                                     "WHERE host='fixture-host' AND session_name='v2-test'")
+                await store.submit(close)
+            proofs = []
+            real = FrontDeskDigest._recipient_proof
+            monkeypatch.setattr(FrontDeskDigest, "_recipient_proof", staticmethod(
+                lambda conn, attempt: proofs.append(attempt) or real(conn, attempt)))
+
+            async def batch_at(now):
+                await digest.tick(now=now)
+                return await store.outbound_notice_for_dedupe(batch_id)
+
+            if case == "unproven":
+                held = await batch_at(deadline + UNPROVED_CARRIER_GRACE_S - 1)
+                assert held["terminal_at"] is None and held["delivered_at"] is None and proofs
+            batch = await batch_at(deadline + UNPROVED_CARRIER_GRACE_S)
+            member_id, = json.loads(batch["metadata"])["member_notice_ids"]
+            member = await store.submit(lambda conn: dict(conn.execute(
+                "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (member_id,)).fetchone()))
+            if case == "carrier_proven":
+                assert batch["delivered_at"] and batch["terminal_at"] is None
+                assert json.loads(batch["metadata"])["proof_event_id"] == carrier_proof
+                assert member["delivered_at"]
+            else:
+                assert batch["delivered_at"] is None
+                assert batch["terminal_reason"] == {"closed_seat": "superseded_binding",
+                                                    "unproven": "unconfirmed_after_bound"}[case]
+                assert member["terminal_reason"] == "folded_into_digest" and member["delivered_at"] is None
+            if case == "closed_seat":
+                assert not proofs  # a closed seat's tail is never scanned
+            scanned = len(proofs)
+            await batch_at(deadline + 2 * UNPROVED_CARRIER_GRACE_S)
+            assert len(proofs) == scanned
+
+    asyncio.run(run())
+
+
 def test_delivery_does_not_claim_lane_from_a_previous_membership(tmp_path):
     async def run():
         store = Store(str(tmp_path / "store.db"))
@@ -946,11 +1026,19 @@ def _canonical_composite_dispatch(tmp_path, monkeypatch, mode, settle=False):
                         real = FrontDeskDigest._recipient_proof
                         monkeypatch.setattr(FrontDeskDigest, '_recipient_proof', staticmethod(
                             lambda conn, attempt: proofs.append(attempt) or real(conn, attempt)))
-                        for later in (0, 5, 3605):
-                            await composite.front_desk_digest.tick(now=time.time() + later)
+                        await composite.front_desk_digest.tick()
                         batch = await store.outbound_notice_for_dedupe(batch_id)
                         assert batch['delivered_at'], f're-proved {len(proofs)} times, still held'
-                        assert len(proofs) == 1
+                        metadata = json.loads(batch['metadata'])
+                        assert metadata['delivery_path'] == 'genuine_wake'
+                        proof = await store.submit(lambda conn: json.loads(conn.execute(
+                            "SELECT event_json FROM session_event_tail WHERE event_id=?",
+                            (metadata['proof_event_id'],)).fetchone()[0]))
+                        assert (proof['kind'], proof['text']) == ('USER', envelope['wire_body'])
+                        settled = len(proofs)  # the read plan, then the write
+                        for later in (5, 3605):
+                            await composite.front_desk_digest.tick(now=time.time() + later)
+                        assert len(proofs) == settled
                         return
                     await composite.front_desk_digest.tick()
                 else:

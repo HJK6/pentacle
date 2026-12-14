@@ -26,7 +26,7 @@ from sessions import VerbError
 from store import physical_send_user_occurrence
 from store_routing import _insert_outbound_notice_conn, _outbound_notice_digest
 from submission_events import provider_text_digest
-from tell_proof import delivery_wire
+from tell_proof import delivery_wire, trigger_wire
 from tmux_transport import assert_injectable
 from v2_runtime import env_number, iso_now, primary_assistant_name
 
@@ -39,6 +39,10 @@ WAKE_TOKEN = object()
 # A tell from a seat the operator typed in within this window wakes the desk.
 OPERATOR_CHAT_WINDOW_S = 12 * 3600
 CONTEXT_BYTES = 16_128
+# An attempted digest whose carrier never proves ends this long after its deadline.
+# No digest has settled after its deadline (454 genuine wakes to 2026-12-14); one
+# more deadline span is the margin.
+UNPROVED_CARRIER_GRACE_S = 3600.0
 # Ingress notes a lead tell; the same tell's delivery reads it seconds later.
 LEAD_TELL_MEMO_S = 120.0
 MODE_ENV = 'PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE'
@@ -543,12 +547,16 @@ class FrontDeskDigest:
         ).fetchall()
         if len(bound) != 1 or bound[0]['generation'] != generation:
             return None
+        if attempt.get('proof_state') == 'proven' and attempt.get('proof_event_id'):
+            return attempt['proof_event_id']  # the carrier's own native-input proof
         cursor = conn.execute(
             "SELECT event_id,event_json FROM session_event_tail "
             "WHERE stream_id=? AND session_created_at=? AND event_id>? ORDER BY event_id",
             (target, birth, attempt['proof_watermark']),
         )
         wire = attempt['text']
+        # Intake projects an attached input to its trigger; trigger_wire checks its digest.
+        trigger = trigger_wire(attempt)
         send_source = (attempt.get('send_request_id'), attempt.get('send_receipt_id'))
         send_digest = (provider_text_digest(wire) if all(send_source)
                        and not attempt.get('front_desk_dispatch_id') else None)
@@ -561,7 +569,7 @@ class FrontDeskDigest:
             if (not native or raw.get('is_sidechain')
                     or raw.get('subtype') in {'queued-command', 'synthetic-user'}):
                 continue
-            exact_wire = delivery_wire(event) == wire
+            exact_wire = delivery_wire(event) in (wire, trigger or wire)
             if (send_digest is not None and event['kind'] == 'USER'
                     and (event.get('provider_text_digest') == send_digest
                          or exact_wire and (event.get('request_id') or event.get('receipt_id')))):
@@ -595,23 +603,29 @@ class FrontDeskDigest:
         ))
         attempts = self._attempts(conn, min(datetime.fromisoformat(r['created_at']).timestamp()
                                            for r in reserved) - 1) if reserved else {}
-        ready, unattempted, proved = {}, [], []
+        ready, unattempted, proved, ended = {}, [], [], []
         for row in reserved:
             nid = row['notice_id']
             if nid in inflight:
                 continue
             meta = json.loads(row['metadata'])
             if live_attempts := attempts.get(nid):
-                if len(live_attempts) == 1:
-                    attempt = live_attempts[0]
-                    if proof := self._recipient_proof(conn, attempt):
-                        proved.append((row, meta, proof, attempt))
+                host, _, name = row['recipient_stream_id'].partition(':')
+                if not conn.execute(
+                        "SELECT 1 FROM sessions s JOIN v2_session_generations g USING(host,session_name) "
+                        "WHERE s.host=? AND s.session_name=? AND s.status='open' AND g.generation=?",
+                        (host, name, meta['root_generation'])).fetchone():
+                    ended.append((row, meta, 'superseded_binding'))
+                elif len(live_attempts) == 1 and (proof := self._recipient_proof(conn, live_attempts[0])):
+                    proved.append((row, meta, proof, live_attempts[0]))
+                elif now >= meta['deadline'] + UNPROVED_CARRIER_GRACE_S:
+                    ended.append((row, meta, 'unconfirmed_after_bound'))
                 continue
             unattempted.append((row, meta))
             if (self.mode == 'on' and self.enabled() and now < meta['deadline']
                     and (row['recipient_stream_id'], meta['root_generation']) == binding):
                 ready[nid] = self._offer(row['body'], meta, binding)
-        return typed, pending, ready, unattempted, proved
+        return typed, pending, ready, unattempted, proved, ended
 
     @staticmethod
     def _offer(body, metadata, binding):
@@ -765,12 +779,12 @@ class FrontDeskDigest:
         revision = self.offer_revision
         inflight = frozenset(self.inflight)
         try:
-            typed, pending, ready, reservations, proved = await read_tick_plan(lane, binding, deadline_s, inflight)
+            typed, pending, ready, reservations, proved, ended = await read_tick_plan(lane, binding, deadline_s, inflight)
             if effective == 'observe' and lane is None:
                 self.observed = ((binding, [row['notice_id'] for row in pending], self._deadline(pending, deadline_s))
                                  if pending else None)
             changed, _, _ = self._draft_changes(pending, reservations, binding, now, deadline_s)
-            if not (proved or changed or self._due(typed, now, deadline_s)):
+            if not (proved or ended or changed or self._due(typed, now, deadline_s)):
                 if self.offer_revision == revision:
                     self._replace_offers(lane, ready)
                 return
@@ -786,10 +800,16 @@ class FrontDeskDigest:
                 current = role_binding(conn, lane) if lane else self.binding()
                 if current != binding:
                     return {}, []
-                typed, pending, ready, reservations, proved = self._tick_plan(
+                typed, pending, ready, reservations, proved, ended = self._tick_plan(
                     conn, current, now, deadline_s, inflight, lane)
                 self._fold_errors(conn, typed, *current, now, deadline_s)
                 records = []
+                for row, metadata, reason in ended:
+                    stamp = iso_now()
+                    conn.execute("UPDATE v2_outbound_notices SET terminal_at=?, terminal_reason=? WHERE notice_id=?",
+                                 (stamp, reason, row['notice_id']))
+                    self._fold_members(conn, row['notice_id'], metadata['member_notice_ids'], stamp)
+                    records.append((row['notice_id'], row['recipient_stream_id'], metadata, reason, {}))
                 for row, metadata, proof, attempt in proved:
                     self._settle_reservation(conn, row, metadata, proof, attempt)
                     target = attempt['to_stream_id']
