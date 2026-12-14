@@ -26,12 +26,15 @@ def _case(case,root):
     logging.disable(logging.CRITICAL)
     def expired(_signal,_frame):raise TimeoutError("matrix case exceeded 45 seconds")
     previous=signal.signal(signal.SIGALRM,expired);signal.setitimer(signal.ITIMER_REAL,45)
+    # The pinned-artifact check rejects group/other-writable files, so fixtures must not inherit a 002 umask.
+    previous_umask=os.umask(0o022)
     error=None
     try:
         with pytest.MonkeyPatch.context() as isolated:asyncio.run(run(case,directory,isolated))
     except BaseException:
         error=traceback.format_exc()
     finally:
+        os.umask(previous_umask)
         signal.setitimer(signal.ITIMER_REAL,0);signal.signal(signal.SIGALRM,previous)
         shutil.rmtree(directory)
         gc.collect()
@@ -68,6 +71,10 @@ def inputs():
 
 
 def execute(cases,tmp_path,*,workers):
+    if "PENTACLE_GATE_EVIDENCE_DIR" not in os.environ:
+        # Outside the gate the evidence lives beside, never inside, the fixture root that must end empty.
+        fallback=tmp_path.parent/(tmp_path.name+"-evidence");fallback.mkdir(exist_ok=True)
+        os.environ["PENTACLE_GATE_EVIDENCE_DIR"]=str(fallback)
     evidence=Path(os.environ["PENTACLE_GATE_EVIDENCE_DIR"]);started=time.monotonic()
     ids=[case.id for case in cases]
     assert len(ids)==len(set(ids)),"Each transition product needs a unique stable case ID"
