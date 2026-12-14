@@ -104,3 +104,32 @@ test('a range with one UTC marker is left alone, a fully marked range converts b
   assert.equal(localizeUtcInText('18:00 UTC–19:00 UTC', AT, CT), '12:00 PM CST–1:00 PM CST');
   assert.equal(localizeUtcInText('Deploy - 18:30 UTC', AT, CT), 'Deploy - 12:30 PM CST');
 });
+
+// Round-2 QA probes. A clock that follows a date, a relative day, or the first end of a
+// range written without a marker cannot be converted safely, so it is left exactly as written.
+const LEFT_ALONE = [
+  'Dec 15 at 02:00 UTC', '2026-12-15 at 02:00 UTC', 'on 2026-12-15, 02:00 UTC', '15 Dec 02:00 UTC',
+  '15 Dec 2026 02:00 UTC', 'Dec 15th 02:00 UTC', 'DEC 15 02:00 UTC', '15.12.2026 02:00 UTC',
+  'December 15, 2026 at 02:00 UTC', '15th of December 02:00 UTC', '2026/12/15 02:00 UTC',
+  '18:00 to 19:00 UTC', 'between 18:00 and 19:00 UTC', '18:00 -- 19:00 UTC', '18:00~19:00 UTC',
+  '18:00 until 19:00 UTC', '10:00 UTC +5', '10:00 UTC -05:00',
+  'tomorrow 02:00 UTC', 'tomorrow at 02:00 UTC', 'today 18:30 UTC', 'yesterday at 18:30 UTC', 'Tue 02:00 UTC', 'on Friday at 18:30 UTC',
+];
+
+test('probe table: forms that would pair a written date or day with a shifted time are left alone', () => {
+  for (const text of LEFT_ALONE) assert.equal(localizeUtcInText(text, AT, CT), text, text);
+});
+
+test('probe table: marked ranges and slash pairs convert both ends', () => {
+  assert.equal(localizeUtcInText('18:30 UTC/19:30 UTC', AT, CT), '12:30 PM CST/1:30 PM CST');
+  assert.equal(localizeUtcInText('18:00 UTC to 19:00 UTC', AT, CT), '12:00 PM CST to 1:00 PM CST');
+  assert.equal(localizeUtcInText('18:00Z–19:00Z', AT, CT), '12:00 PM CST–1:00 PM CST');
+});
+
+test('probe table: a date far enough back, or on another line, does not block a later clock', () => {
+  assert.equal(localizeUtcInText('Released 2026-12-01 and nothing else happened for a long while, then at 18:30 UTC we met', AT, CT),
+    'Released 2026-12-01 and nothing else happened for a long while, then at 12:30 PM CST we met');
+  assert.equal(localizeUtcInText('Due 2026-12-15\nat 18:30 UTC', AT, CT), 'Due 2026-12-15\nat 12:30 PM CST');
+  assert.equal(localizeUtcInText('we may start at 18:30 UTC', AT, CT), 'we may start at 12:30 PM CST');
+  assert.equal(localizeUtcInText('Market opens at 18:30 UTC', AT, CT), 'Market opens at 12:30 PM CST');
+});

@@ -7,20 +7,35 @@
 const PROTECTED = /```[\s\S]*?```|`[^`\n]*`|https?:\/\/[^\s)<>]+/g;
 
 // An ISO date and time, with `T` or a space between them, ending in a UTC
-// marker. An explicit offset after the marker (`UTC+5`) is not UTC: skip it.
-const ISO_UTC = /(?<![\w.:/-])(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|\+00:?00|\s?UTC)(?![\w:+-]|\.\d)/g;
-// A bare clock time with a UTC marker. Not matched: after a written date (the
-// date would stay while the time shifts), after the start of a range whose
-// first end has no marker (`18:00–19:00 UTC`), or before an explicit offset.
-const CLOCK_UTC = new RegExp([
-  '(?<![\\w.:/-])',
-  '(?<!\\d{4}-\\d{2}-\\d{2}[T ])',
-  '(?<!\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?\\s)',
-  '(?<!\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2}(?:,?\\s+\\d{4})?,?\\s+)',
-  '(?<!\\d{1,2}:\\d{2}\\s?[\\u2013\\u2014-]\\s?)',
-  '(\\d{1,2}):(\\d{2})(?::\\d{2})?(?:\\s?UTC|Z)',
-  '(?![\\w:+-]|\\.\\d)',
-].join(''), 'g');
+// marker. An explicit offset after the marker (`UTC+5`, `UTC +5`) is not UTC.
+const ISO_UTC = /(?<![\w.:/-])(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|\+00:?00|\s?UTC)(?![\w:+-]|\s[+-]\d|\.\d)/g;
+// A bare clock time with a UTC marker. Whether the text before it makes the
+// conversion unsafe is decided in `unsafeBefore`.
+const CLOCK_UTC = /(?<![\w.:-])(\d{1,2}):(\d{2})(?::\d{2})?(?:\s?UTC|Z)(?![\w:+-]|\s[+-]\d|\.\d)/g;
+
+const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const WEEKDAY = '(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?';
+// How far back on the same line the check looks.
+const LOOKBACK = 30;
+// Written dates and relative days: converting the clock alone would leave the
+// written day beside a time that may belong to another day.
+const DATE_OR_DAY = new RegExp([
+  `\\b${MONTH}\\.?\\s*\\d{1,2}(?:st|nd|rd|th)?\\b`,
+  `\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH}\\b`,
+  '\\b\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}\\b',
+  '\\b\\d{1,2}[./]\\d{1,2}(?:[./]\\d{2,4})?\\b',
+  `\\b(?:today|tonight|tomorrow|yesterday|${WEEKDAY})\\b`,
+].join('|'), 'i');
+// The first end of a range whose second end carries the marker.
+const RANGE_START = /\d{1,2}:\d{2}(?::\d{2})?\s*(?:(?:to|and|or|until|till|through|thru)\s+|-{1,2}\s*|\s*[–—~→]\s*)$/i;
+
+// True when the text before a marked clock makes converting it alone unsafe.
+function unsafeBefore(text: string, at: number): boolean {
+  const lineStart = text.lastIndexOf('\n', at - 1) + 1;
+  const before = text.slice(Math.max(lineStart, at - LOOKBACK), at);
+  if (text[at - 1] === '/' && !/(?:UTC|Z)\/$/.test(before)) return true;
+  return RANGE_START.test(before) || DATE_OR_DAY.test(before);
+}
 
 type ZoneFormatter = (instant: number, contextInstant: number) => string;
 
@@ -74,10 +89,10 @@ function convertSegment(text: string, contextInstant: number, format: () => Zone
   });
   // Clock times are rewritten only outside text the ISO pass already produced:
   // an ISO result contains no "UTC"/"Z" marker, so the passes cannot overlap.
-  return iso.replace(CLOCK_UTC, (match, h, mi) => {
+  return iso.replace(CLOCK_UTC, (match, h, mi, offset: number, whole: string) => {
     const hour = Number(h);
     const minute = Number(mi);
-    if (!inRange(hour, minute)) return match;
+    if (!inRange(hour, minute) || unsafeBefore(whole, offset)) return match;
     const context = new Date(contextInstant);
     const instant = Date.UTC(context.getUTCFullYear(), context.getUTCMonth(), context.getUTCDate(), hour, minute);
     return format()(instant, contextInstant);
