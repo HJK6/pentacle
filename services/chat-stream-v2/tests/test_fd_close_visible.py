@@ -140,6 +140,26 @@ def test_fd_cannot_force_a_working_target():
     scenario(run)
 
 
+def test_busy_target_refusal_says_working_and_idle_retry_closes():
+    async def run(env):
+        auth = await setup(env)
+        env.tmux.working.add("target")
+        result = await env.server._on_close(close(auth, operator_confirm=True))
+        assert result["type"] == "close.failed" and result["error_code"] == "close_failed"
+        assert result["fenced"] is True and result["fence_cause"] == "working"
+        assert result["working"] is True and result["retry_when"] == "idle"
+        assert result["reason"].startswith("reap_fenced:") and result["error"] == result["reason"]
+        assert "still working" in result["reason"] and "not closed" in result["reason"]
+        audit = await env.store.latest_close_audit(HOST + ":target")
+        assert audit["disposition"] == "fenced" and audit["reason"] == result["reason"]
+        assert (await env.store.fetch_session(HOST, "target"))["status"] == "open"
+        assert env.tmux.killed == []
+        env.tmux.working.clear()
+        retry = await env.server._on_close(close(auth, operator_confirm=True))
+        assert retry["type"] == "close.ok" and env.tmux.killed == ["target"]
+    scenario(run)
+
+
 @pytest.mark.parametrize("failure", ["audit", "lanes", "binding"])
 def test_unavailable_authoritative_state_never_kills(failure, monkeypatch):
     async def run(env):

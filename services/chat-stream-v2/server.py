@@ -5536,6 +5536,9 @@ class Server:
             "question_id": question_id,
             "text": body,
             "_auth_context": {**auth, "assistant_composite_question_answer_proxy": True},
+            # The operator's own authenticated reply is the answer's source.
+            "_answer_source": {"message_id": request_id, "body": body, "verified": True,
+                               "route": "assistant_composite_reply"},
         })
         return {"ok": bool(str(reply.get("type") or "").endswith(".ok")), "reply": reply}
 
@@ -6603,6 +6606,9 @@ class Server:
                 "type": "close.failed", "ok": False, "host": host, "session_name": name,
                 "error_code": "close_failed", "error": result.get("reason"),
                 "reason": result.get("reason"), "session": result.get("session"),
+                **{k: result[k] for k in (
+                    "fenced", "fence_cause", "capture_liveness", "working",
+                    "working_label", "retry_when") if k in result},
             }
         # `already_closed` is still a non-error reply: a repeated close succeeds.
         kind = "close.already_closed" if result["already_closed"] else "close.ok"

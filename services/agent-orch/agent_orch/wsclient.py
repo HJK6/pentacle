@@ -71,6 +71,8 @@ RPC_RETRY_ELIGIBLE_TYPES = frozenset(
         "inbound_audit",
         "prompt.ask",
         "prompt.answer",
+        # An identical disposition replays its recorded receipt.
+        "prompt.disposition",
         # Daemon-deduped on (recording_id, question_id): a repeat returns the stored ack.
         "voice_answer.answer",
         "prompt.cancel",
@@ -2273,6 +2275,16 @@ async def prompt_answer_once(
 ) -> dict[str, Any]:
     from_stream_id, payload = _attach_agent_identity(payload)
     payload.setdefault("request_id", f"prompt-answer-{uuid.uuid4()}")
+    return await _one_shot_rpc(
+        config, payload, prefix="prompt", timeout=timeout, from_stream_id=from_stream_id
+    )
+
+
+async def prompt_disposition_once(
+    config: Config, payload: dict[str, Any], *, timeout: float = 30.0
+) -> dict[str, Any]:
+    from_stream_id, payload = _attach_agent_identity(payload)
+    payload.setdefault("request_id", f"prompt-disposition-{uuid.uuid4()}")
     return await _one_shot_rpc(
         config, payload, prefix="prompt", timeout=timeout, from_stream_id=from_stream_id
     )

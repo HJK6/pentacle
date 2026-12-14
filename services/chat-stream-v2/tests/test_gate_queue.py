@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import subprocess
+from contextlib import closing
 from datetime import datetime, timezone
 from dataclasses import replace
 
@@ -300,6 +302,83 @@ def test_authorization_status_and_argument_fields(tmp_path):
         assert (await h.call("status", auth=h.worker))["queue"][0]["id"] == a["id"]
         assert await h.row(a) == before
         assert await h.sql("SELECT * FROM gate_poll_clock") == []
+    run(tmp_path, scenario)
+
+
+def test_exact_owner_releases_quiet_claim_after_queue_reopen(tmp_path):
+    async def scenario(h):
+        owner = h.worker["stream_id"]
+        claim = await h.control("quiet_add", daily="10:00-10:04", reason="restart", owner=owner)
+        later = await h.control("quiet_add", daily="11:00-11:05", reason="later restart", owner=owner)
+        request = await h.ask(101)
+        assert (await h.poll(request))["reason"] == "quiet_window"
+
+        h.restart()
+        assert (await h.poll(request))["reason"] == "quiet_window"
+        assert await h.call("quiet_remove", {"id": claim["id"]}, h.worker) == {
+            "id": claim["id"], "removed": True,
+        }
+        assert await h.sql("SELECT id FROM gate_quiet_windows") == [{"id": later["id"]}]
+        assert await h.sql("SELECT id FROM gate_quiet_claim_owners") == [{"id": later["id"]}]
+        assert (await h.poll(request))["state"] == "granted"
+        await h.release(request)
+    run(tmp_path, scenario)
+
+
+def test_quiet_claim_owner_cannot_release_as_another_generation_or_resource(tmp_path):
+    async def scenario(h):
+        owner = h.worker["stream_id"]
+        claim = await h.control("quiet_add", daily="10:00-10:04", reason="restart", owner=owner)
+        target = {"id": claim["id"]}
+        other = await h.store.open_session("fixture", "other", provider="claude")
+        other_auth = {**h.worker, "stream_id": "fixture:other", "session_generation": other["session_generation"]}
+        for auth in (other_auth, {**h.worker, "scoped_principal": "test-scope"},
+                     {**h.worker, "dot_principal": "test-dot"}, {**LOCAL, "service_authenticated": True}):
+            with pytest.raises(ValueError, match="^gate_unauthorized$"):
+                await h.call("quiet_remove", target, auth)
+        with pytest.raises(ValueError, match="^gate_unauthorized$"):
+            await h.call("quiet_add", {"daily": "10:00-10:05", "reason": "other", "owner": owner}, h.worker)
+        with pytest.raises(ValueError, match="^gate_quiet_owner_invalid$"):
+            await h.control("quiet_add", daily="10:00-10:05", reason="other", owner="fixture:missing")
+
+        foreign_queue = GateQueue(h.store, "peer-fixture", host_sample=lambda: {})
+        with pytest.raises(ValueError, match="^gate_unauthorized$"):
+            await foreign_queue.request("quiet_remove", target, h.worker, identity=h.holds._identity,
+                                        front_desk=None, outbound=None)
+        await h.store.mark_closed("fixture", "worker", closed_at=h.at(h.now), pane_status="pane_dead")
+        with pytest.raises(ValueError, match="^gate_unauthorized$"):
+            await h.call("quiet_remove", target, h.worker)
+        resumed = await h.store.open_session("fixture", "worker", provider="claude")
+        assert resumed["session_generation"] != h.worker["session_generation"]
+        resumed_auth = {**h.worker, "session_generation": resumed["session_generation"]}
+        with pytest.raises(ValueError, match="^gate_unauthorized$"):
+            await h.call("quiet_remove", target, resumed_auth)
+
+        assert await h.sql("SELECT id FROM gate_quiet_windows") == [target]
+        assert (await h.control("quiet_remove", claim))["removed"]
+        assert await h.sql("SELECT * FROM gate_quiet_claim_owners") == []
+    run(tmp_path, scenario)
+
+
+def test_existing_unowned_quiet_window_remains_administrative(tmp_path):
+    # Start the real Store on a DB containing a quiet window from before ownership existed.
+    with closing(sqlite3.connect(tmp_path / "sessions.db")) as conn:
+        conn.execute("""CREATE TABLE gate_quiet_windows (
+            id TEXT PRIMARY KEY, resource TEXT, daily TEXT, start_minute INTEGER,
+            end_minute INTEGER, reason TEXT)""")
+        conn.execute("INSERT INTO gate_quiet_windows VALUES (?,?,?,?,?,?)",
+                     ("quiet-legacy", RESOURCE, "10:00-10:04", 600, 604, "legacy"))
+        conn.commit()
+
+    async def scenario(h):
+        claim = {"id": "quiet-legacy"}
+        request = await h.ask(101)
+        assert (await h.poll(request))["reason"] == "quiet_window"
+        with pytest.raises(ValueError, match="^gate_unauthorized$"):
+            await h.call("quiet_remove", claim, h.worker)
+        assert (await h.control("quiet_remove", claim))["removed"]
+        assert (await h.poll(request))["state"] == "granted"
+        await h.release(request)
     run(tmp_path, scenario)
 
 

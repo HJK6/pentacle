@@ -425,6 +425,32 @@ class Sessions:
                 return False
         return True
 
+    def _fence_detail(self, stream_id: str, row: dict[str, Any] | None) -> dict[str, Any]:
+        """Name why a `requires_idle` close was fenced, by the same tests as
+        `_capture_is_idle`: capture liveness first, then the working flag."""
+        liveness = self._capture_liveness(stream_id, row) or "unknown"
+        working, label = False, ""
+        for candidate in (self._inv.get(stream_id), row):
+            if isinstance(candidate, dict) and candidate.get("working") is True:
+                working = True
+                label = str(candidate.get("working_label") or "")
+                break
+        if liveness != "idle":
+            cause, alert_reason = "capture_unproven", "capture_unproven"
+            text = (f"could not prove the seat idle (capture_liveness={liveness}); not closed. "
+                    "Retry the same close; if it repeats, check the pane and host.")
+        elif working:
+            cause, alert_reason = "working", "seat_working"
+            text = (f"seat is still working (working=true capture_liveness={liveness}); not closed. "
+                    "Retry the same close when it is idle.")
+        else:
+            cause, alert_reason = "pane_unconfirmed", "pane_unconfirmed"
+            text = f"pane state not confirmed (capture_liveness={liveness}); not closed. Retry the same close."
+        return {
+            "cause": cause, "alert_reason": alert_reason, "reason": f"reap_fenced: {text}",
+            "capture_liveness": liveness, "working": working, "working_label": label,
+        }
+
     async def _probe_capture_liveness(
         self, host: str, session_name: str, row: dict[str, Any] | None,
     ) -> str:
@@ -508,23 +534,30 @@ class Sessions:
 
     async def _reap_fenced(
         self, host: str, session_name: str, row: dict[str, Any] | None,
+        detail: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         stream_id = f"{host}:{session_name}"
-        liveness = self._capture_liveness(stream_id, row) or "unknown"
+        detail = detail or self._fence_detail(stream_id, row)
         await self._record_alert(
             "reap_fenced",
             host=host,
             session_name=session_name,
             stream_id=stream_id,
             generation=(row or {}).get("session_generation"),
-            capture_liveness=liveness,
-            reason="capture_liveness_not_idle",
+            capture_liveness=detail["capture_liveness"],
+            reason=detail["alert_reason"],
+            fence_cause=detail["cause"],
         )
         return {
             "already_closed": False,
             "failed": True,
             "fenced": True,
-            "reason": f"reap_fenced: capture_liveness={liveness}",
+            "reason": detail["reason"],
+            "fence_cause": detail["cause"],
+            "capture_liveness": detail["capture_liveness"],
+            "working": detail["working"],
+            "working_label": detail["working_label"],
+            "retry_when": "idle",
             "session": row,
         }
 
@@ -1927,13 +1960,13 @@ class Sessions:
                         host, session_name, row, close_kind=close_kind,
                         attribution=attribution, audit_deferred=audit_deferred,
                     )
+                detail = self._fence_detail(sid, row)
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
                     disposition="fenced", attribution=attribution,
-                    reason=f"reap_fenced: capture_liveness="
-                           f"{self._capture_liveness(sid, row) or 'unknown'}",
+                    reason=detail["reason"],
                 )
-                return await self._reap_fenced(host, session_name, row)
+                return await self._reap_fenced(host, session_name, row, detail)
 
         # No pane at entry is not a process-tree readback. Keep the close
         # unknown so descendants cannot be silently lost behind `reaped, []`.
@@ -2359,13 +2392,13 @@ class Sessions:
                         host, session_name, row, close_kind=close_kind,
                         attribution=attribution, audit_deferred=audit_deferred,
                     )
+                detail = self._fence_detail(sid, row)
                 await self.store.record_close_audit(
                     host=host, session_name=session_name, close_kind=close_kind,
                     disposition="fenced", attribution=attribution,
-                    reason=f"reap_fenced: capture_liveness="
-                           f"{self._capture_liveness(sid, row) or 'unknown'}",
+                    reason=detail["reason"],
                 )
-                return await self._reap_fenced(host, session_name, row)
+                return await self._reap_fenced(host, session_name, row, detail)
         # Fast path: one bounded probe fails an offline host in ~probe_timeout
         # rather than waiting out the per-call tmux timeout. `session_state`
         # below is still the correctness guard for a host that drops mid-close.

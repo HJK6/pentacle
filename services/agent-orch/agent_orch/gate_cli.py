@@ -90,6 +90,7 @@ def register(subparsers):
     add.add_argument("--daily", required=True, metavar="HH:MM-HH:MM")
     add.add_argument("--reason", required=True)
     add.add_argument("--host", help="attach the window to a configured peer runner")
+    add.add_argument("--owner", metavar="STREAM", help="verified seat allowed to remove this quiet claim (daemon host runner only)")
     add.set_defaults(func=_control_command, gate_action="quiet_add")
     remove = windows.add_parser("remove")
     remove.add_argument("id")
@@ -358,7 +359,7 @@ def _run_command(args):
 
 async def _control(config, args):
     fields = {}
-    for key in ("id", "first", "before", "reason", "until", "check", "daily", "host"):
+    for key in ("id", "first", "before", "reason", "until", "check", "daily", "host", "owner"):
         value = getattr(args, key, None)
         if value is not None and value is not False:
             fields[key] = value
