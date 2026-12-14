@@ -52,3 +52,22 @@ test('the same message shows each device zone for the divider clock and prose, k
   });
   assert.notEqual(seen[0], seen[1]);
 });
+
+test('chat-core timestamp labels follow the device zone and are rebuilt after a zone change', () => {
+  const labels: string[] = [];
+  for (const zone of ['America/Chicago', 'Asia/Kolkata']) under(zone, () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'hostc', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [{
+      host: 'hostc', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+      kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T18:30:00Z', message_id: 'message-1', text: 'Hello',
+    }] });
+    labels.push(String(controller.selectSessionDetail(streamId)?.transcriptItems.at(-1)?.timestampLabel));
+    controller.dispose();
+  });
+  assert.match(labels[0], /12:30\s?PM/);
+  assert.match(labels[1], /12:00\s?AM/);
+});
