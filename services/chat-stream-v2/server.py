@@ -1143,6 +1143,8 @@ class Server:
         self.watch_wake: Any = None
         if self.sessions is not None:
             self.sessions.retry_self_close_intent = self._retry_self_close_intent
+            self.sessions.on_turn_end = self._self_close_turn_ended
+        self._turn_end_closes: dict[str, asyncio.Task] = {}
         self.runtime_sha = ""
         self._host_stats: dict[str, dict[str, Any]] = {}
         self._host_stats_order_lock = asyncio.Lock()
@@ -6588,6 +6590,32 @@ class Server:
             "warnings": result.get("warnings", []),
             **_claim_wire_fields(claim_verified, claim_mismatch),
         }
+
+    def _self_close_turn_ended(self, stream_id: str) -> None:
+        """Run a stream's saved self-close as its turn ends; the sweep stays the backup."""
+        if stream_id in self._turn_end_closes:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self._retry_stream_self_close(stream_id))
+        except RuntimeError:  # no loop (synchronous caller): the sweep handles it
+            return
+        self._turn_end_closes[stream_id] = task
+        task.add_done_callback(lambda _task: self._turn_end_closes.pop(stream_id, None))
+
+    async def _retry_stream_self_close(self, stream_id: str) -> None:
+        try:
+            intents = await self.store.self_close_intents()
+            for key, value in intents:
+                try:
+                    intent_stream = json.loads(key.removeprefix(SELF_CLOSE_INTENT_PREFIX))[0]
+                except (ValueError, TypeError, IndexError, RecursionError):
+                    continue  # the sweep settles a malformed key
+                if intent_stream == stream_id:
+                    await self._retry_self_close_intent(key, value)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("turn-end self-close retry failed")
 
     async def _retry_self_close_intent(self, key: str, value: str) -> None:
         try:
