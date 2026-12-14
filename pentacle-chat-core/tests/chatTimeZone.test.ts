@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { localizeUtcInText } from '../src/index.ts';
+import { isDateOrRangeStartText, localizeUtcInText } from '../src/index.ts';
 
 const CT = 'America/Chicago';
 const AT = '2026-12-14T20:00:00Z';
@@ -188,4 +188,9 @@ test('text that came before the segment on the same line counts as context', () 
   // A preceding word character or colon still blocks a match that starts the segment.
   assert.equal(localizeUtcInText('18:30 UTC', AT, CT, 'v1.'), '18:30 UTC');
   assert.equal(localizeUtcInText('18:30 UTC', AT, CT), '12:30 PM CST');
+});
+
+test('isDateOrRangeStartText accepts dates, relative days and a trailing bare clock only', () => {
+  for (const text of ['Dec 15', '2026-12-15', 'Tue', 'tomorrow', '18:00', 'From 18:00']) assert.equal(isDateOrRangeStartText(text), true, text);
+  for (const text of ['Deploy payments service', '18:00 UTC', 'ok', '']) assert.equal(isDateOrRangeStartText(text), false, text);
 });
