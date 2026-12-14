@@ -19,6 +19,14 @@ path exceeds the socket limit, choose a shorter workspace. First use can
 prepare the Python environment before the timed checks. The admission receipt
 and focused logs are in the evidence directory.
 
+The same admission also runs the hosted public residue check and the approved
+fleet content guard. The first scans the clean candidate checkout with the
+hosted fixture policy. The second compares the exact candidate commit with its
+pinned merge base. A hit or an unusable checker receipt refuses admission as
+`prelease_public_residue` or `prelease_fleet_residue`. The admission evidence
+includes the checker output and names detected rules without showing the
+matched source text.
+
 The launcher warns on valid quarantine rows expiring within 24 hours, including
 those expiring before admission time plus `--expect-seconds`. It checks both the
 candidate and the authoritative main tip in the pin. It sends a warning to a

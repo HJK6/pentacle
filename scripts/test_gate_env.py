@@ -1805,7 +1805,7 @@ class QueuedAdmission(Tmp):
         self.assertEqual([entry["status"] for entry in deliveries], ["delivered", "delivered"])
         self.assertIn("front desk", tell.call_args.args[0][-1])
 
-    def test_merge_admission_books_without_runner_preflight_and_keeps_receipts(self):
+    def test_merge_admission_records_residue_before_any_booking_or_runner_probe(self):
         import gate_prelease as prelease
 
         sys.path.insert(0, str(HERE.parent / "services/chat-stream-v2/tools"))
@@ -1815,8 +1815,8 @@ class QueuedAdmission(Tmp):
         checkout = self.tmp / "source"
         checkout.mkdir()
         shutil.move(self.tmp / "scripts", checkout / "scripts")
-        evidence = self.tmp / "ev"
         sha = "a" * 40
+        pin = {"target_tip": "b" * 40, "merge_base": "c" * 40, "candidate_sha": sha}
         tool = {"path": sys.executable, "realpath": sys.executable, "version": "3.13.15", "sha256": "fixture"}
 
         def ssh_check(_python, _service_dir, _env, log_dir):
@@ -1824,24 +1824,43 @@ class QueuedAdmission(Tmp):
             log.write_text("82\n")
             return {"check": "ssh-path", "passed": True, "log": str(log), "bytes": 82}
 
-        argv = ["queue", "--profile", "pentacle", "--target", "v2-merge-capacity", "--checkout", str(checkout),
-                "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(evidence),
-                "--spec", "fixture", "--expect-seconds", "90"]
-        with mock.patch.multiple(ge, REPO_ROOT=checkout, source_identity=lambda *_: {"sha": sha, "dirty": False},
-                                 resolve_toolchain=lambda *a: ({"python": tool}, []), pick_locale=lambda *a: ("C", None),
-                                 prepared_key=lambda *a: "fixture", ensure_python_env=lambda *a: (self.tmp / "venv", {}, []),
-                                 check_dependencies=lambda *a: [], check_scratch=lambda *a: []), \
-                mock.patch.object(gate_base, "fetch_pin", return_value={"target_tip": sha}), \
-                mock.patch.multiple(prelease, check_ssh_path=ssh_check, check_selectors=lambda *a: [],
-                                    quarantine_checks=lambda *a: {"errors": {}, "warnings": []}), \
-                mock.patch.object(ge, "run_preflight_script", return_value=[]) as runner_preflight, \
-                mock.patch.object(ge.os, "chdir"), mock.patch.object(ge.os, "execvp") as book:
-            self.assertEqual(ge.main(argv), 0)
-        book.assert_called_once()
-        runner_preflight.assert_not_called()
-        [terminal] = (evidence / "attempts").glob("*/*terminal.json")
-        refs = json.loads(terminal.read_text())["evidence"]
-        self.assertEqual({Path(ref["path"]).name for ref in refs}, {"ssh-path.log", "base-pin.json"})
+        def residue_check(_python, _checkout, _env, log_dir, base_pin):
+            self.assertIs(base_pin, pin)
+            checks = []
+            for label, rule in (("public_residue", "private_home_path"), ("fleet_residue", "fleet_host")):
+                log = log_dir / f"{label}.log"
+                log.write_text(rule)
+                checks.append({"check": label, "passed": label != rejected, "log": str(log), "detail": rule})
+            return checks
+
+        for rejected in (None, "public_residue", "fleet_residue"):
+            with self.subTest(rejected=rejected):
+                evidence = self.tmp / str(rejected)
+                argv = ["queue", "--profile", "pentacle", "--target", "v2-merge-capacity", "--checkout", str(checkout),
+                        "--workspace", str(self.tmp / "ws"), "--evidence-dir", str(evidence),
+                        "--spec", "fixture", "--expect-seconds", "90"]
+                with mock.patch.multiple(ge, REPO_ROOT=checkout, source_identity=lambda *_: {"sha": sha, "dirty": False},
+                                         resolve_toolchain=lambda *a: ({"python": tool}, []), pick_locale=lambda *a: ("C", None),
+                                         prepared_key=lambda *a: "fixture", ensure_python_env=lambda *a: (self.tmp / "venv", {}, []),
+                                         check_dependencies=lambda *a: [], check_scratch=lambda *a: []), \
+                        mock.patch.object(gate_base, "fetch_pin", return_value=pin), \
+                        mock.patch.multiple(prelease, check_ssh_path=ssh_check, check_selectors=lambda *a: [],
+                                            check_residue=residue_check,
+                                            quarantine_checks=lambda *a: {"errors": {}, "warnings": []}), \
+                        mock.patch.object(ge, "run_preflight_script", return_value=[]) as runner_preflight, \
+                        mock.patch.object(ge.os, "chdir"), mock.patch.object(ge.os, "execvp") as book:
+                    self.assertEqual(ge.main(argv), 3 if rejected else 0)
+                self.assertEqual(book.call_count, 0 if rejected else 1)
+                runner_preflight.assert_not_called()
+                [terminal] = (evidence / "attempts").glob("*/*terminal.json")
+                receipt = json.loads(terminal.read_text())
+                names = {Path(ref["path"]).name for ref in receipt["evidence"]}
+                expected = {"ssh-path.log", "public_residue.log", "fleet_residue.log"}
+                if rejected:
+                    self.assertEqual(receipt["first_failure"]["code"], "prelease_" + rejected)
+                else:
+                    expected.add("base-pin.json")
+                self.assertEqual(names, expected)
 
     def test_queued_child_rechecks_source_and_date_before_preflight(self):
         self.quarantine("2000-01-01")

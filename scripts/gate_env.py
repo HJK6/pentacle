@@ -1178,7 +1178,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         env = build_env(config, profile, target, checkout=checkout, toolchain=toolchain, venv=venv, home=home, tmp=tmp, locale_name=locale_name,
                         evidence=evidence, attempt_id=attempt_id, pass_env=pass_env, ambient=dict(os.environ))
         if queuing:
-            from gate_prelease import check_selectors, check_ssh_path, notify_owners, quarantine_checks
+            from gate_prelease import check_residue, check_selectors, check_ssh_path, notify_owners, quarantine_checks
 
             log_dir = evidence / ("prelease-" + attempt_id)
             log_dir.mkdir()
@@ -1188,6 +1188,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if errors.get("main"):
                 log("main quarantine warning: " + errors["main"])
             checks = [check_ssh_path(python, checkout / profile["service_dir"], env, log_dir)]
+            checks.extend(check_residue(python, checkout, env, log_dir, queued_pin))
             # Pytest's quarantine hooks also refuse a bad candidate inventory. Keep that refusal distinct.
             if errors.get("candidate"):
                 failures.append(fail("quarantine_invalid", errors["candidate"]))
