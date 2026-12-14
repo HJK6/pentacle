@@ -26,7 +26,7 @@ from sessions import VerbError
 from store import physical_send_user_occurrence
 from store_routing import _insert_outbound_notice_conn, _outbound_notice_digest
 from submission_events import provider_text_digest
-from tell_proof import delivery_wire, trigger_wire
+from tell_proof import delivery_wire, operator_dispatch, trigger_wire
 from tmux_transport import assert_injectable
 from v2_runtime import env_number, iso_now, primary_assistant_name
 
@@ -555,8 +555,12 @@ class FrontDeskDigest:
             (target, birth, attempt['proof_watermark']),
         )
         wire = attempt['text']
-        # Intake projects an attached input to its trigger; trigger_wire checks its digest.
-        trigger = trigger_wire(attempt)
+        # Intake projects an attached dispatch to its trigger. Only the dispatch whose
+        # route owns that exact trigger wire may claim it; a bare send trigger never does.
+        dispatch_id = attempt.get('front_desk_dispatch_id')
+        trigger = trigger_wire(attempt) if dispatch_id else None
+        route = trigger and operator_dispatch(conn, target, trigger, generation)
+        trigger = trigger if route and route['dispatch_id'] == dispatch_id else None
         send_source = (attempt.get('send_request_id'), attempt.get('send_receipt_id'))
         send_digest = (provider_text_digest(wire) if all(send_source)
                        and not attempt.get('front_desk_dispatch_id') else None)
@@ -569,7 +573,7 @@ class FrontDeskDigest:
             if (not native or raw.get('is_sidechain')
                     or raw.get('subtype') in {'queued-command', 'synthetic-user'}):
                 continue
-            exact_wire = delivery_wire(event) in (wire, trigger or wire)
+            exact_wire = delivery_wire(event) == wire
             if (send_digest is not None and event['kind'] == 'USER'
                     and (event.get('provider_text_digest') == send_digest
                          or exact_wire and (event.get('request_id') or event.get('receipt_id')))):
@@ -579,7 +583,7 @@ class FrontDeskDigest:
                     conn, target, send_source, wire, scope=(birth, generation),
                 )
                 return occurrence.anchor if occurrence and row['event_id'] in occurrence.member_ids else None
-            if exact_wire:
+            if exact_wire or trigger is not None and delivery_wire(event) == trigger:
                 matches.append(row['event_id'])
                 if len(matches) > 1:
                     return None
@@ -611,13 +615,14 @@ class FrontDeskDigest:
             meta = json.loads(row['metadata'])
             if live_attempts := attempts.get(nid):
                 host, _, name = row['recipient_stream_id'].partition(':')
-                if not conn.execute(
+                # A proof in the original binding settles even after that seat closed or rotated.
+                if len(live_attempts) == 1 and (proof := self._recipient_proof(conn, live_attempts[0])):
+                    proved.append((row, meta, proof, live_attempts[0]))
+                elif not conn.execute(
                         "SELECT 1 FROM sessions s JOIN v2_session_generations g USING(host,session_name) "
                         "WHERE s.host=? AND s.session_name=? AND s.status='open' AND g.generation=?",
                         (host, name, meta['root_generation'])).fetchone():
                     ended.append((row, meta, 'superseded_binding'))
-                elif len(live_attempts) == 1 and (proof := self._recipient_proof(conn, live_attempts[0])):
-                    proved.append((row, meta, proof, live_attempts[0]))
                 elif now >= meta['deadline'] + UNPROVED_CARRIER_GRACE_S:
                     ended.append((row, meta, 'unconfirmed_after_bound'))
                 continue
