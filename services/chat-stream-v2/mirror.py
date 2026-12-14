@@ -126,7 +126,7 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def _extract_claude_background(lines: list[str]) -> list[str]:
+def _claude_footer(lines: list[str]) -> list[str]:
     composer = next(
         (index for index in range(len(lines) - 1, -1, -1) if _CLAUDE_COMPOSER_RE.match(lines[index])),
         None,
@@ -137,11 +137,13 @@ def _extract_claude_background(lines: list[str]) -> list[str]:
         (index for index in range(composer + 1, len(lines)) if _CLAUDE_RULE_RE.match(lines[index])),
         None,
     )
-    if closing is None:
-        return []
+    return [] if closing is None else lines[closing + 1:closing + 13]
+
+
+def _extract_claude_background(lines: list[str]) -> list[str]:
     shells = agents = rows = 0
     panel = False
-    for line in lines[closing + 1:closing + 13]:
+    for line in _claude_footer(lines):
         for count, kind in _CLAUDE_FOOTER_PILL_RE.findall(line):
             if kind.startswith("shell"):
                 shells += int(count)
@@ -214,6 +216,11 @@ def _extract_live_state(pane_text: str, provider: str) -> dict[str, object]:
         # real Claude v5 spinner takes precedence when present.
         if not is_working:
             is_working, working_label = _extract_codex_working_status(normalized)
+        # A streaming reply has no spinner row; the footer still offers
+        # interrupt. A background agent keeps that hint on an idle seat.
+        footer = " · ".join(_claude_footer(lines))
+        if not is_working and "esc to interrupt" in footer and "agent" not in footer:
+            is_working, working_label = True, "Responding"
         background = _extract_claude_background(lines)
     else:
         is_working, working_label = _extract_codex_working_status(normalized)

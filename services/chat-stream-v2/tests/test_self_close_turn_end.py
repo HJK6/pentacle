@@ -313,3 +313,25 @@ def test_server_close_cancels_pending_turn_end_closes():
             store.stop()
 
     asyncio.run(run())
+
+
+def test_object_intent_key_does_not_stop_the_turn_end_scan(caplog):
+    async def run():
+        tmux = ControlledTmux()
+        store, sessions, server = await _build(tmux, "target")
+        try:
+            await store.put(SELF_CLOSE_INTENT_PREFIX + json.dumps({"stream": SID}), "{}")
+            await _defer(store, server, sessions)
+            tmux.text = "ready\n"
+            _turn_ends(sessions)
+
+            async def closed():
+                return (await store.fetch_session(HOST, "target"))["status"] == "closed"
+
+            assert await _settled(closed)
+            await asyncio.sleep(0.1)
+            assert "turn-end self-close retry failed" not in caplog.text
+        finally:
+            store.stop()
+
+    asyncio.run(run())

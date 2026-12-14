@@ -21,6 +21,34 @@ def classified(msg, row):
     )
 
 
+async def warn_unclassified_verdict(store, report):
+    """Warn that a verdict came from a seat the counter cannot see; never refuse.
+
+    A seat commissioned with QA fields has a commission row and is counted.
+    """
+    try:
+        commissioned = await store.read_feature(lambda conn: conn.execute(
+            "SELECT 1 FROM v2_qa_commissions WHERE reviewer=? AND generation=? LIMIT 1",
+            (report.get("from_stream_id"), report.get("session_generation"))).fetchone())
+    except Exception:  # noqa: BLE001 - a warning never fails the ingest
+        commissioned = None
+    if commissioned:
+        return
+    log.warning(
+        "subsystem=qa_dispatch event=qa_verdict_unclassified_seat stream_id=%s report_id=%s qa_verdict=%s",
+        report.get("from_stream_id"),
+        report.get("report_id"),
+        report.get("qa_verdict"),
+        extra={
+            "subsystem": "qa_dispatch",
+            "event": "qa_verdict_unclassified_seat",
+            "stream_id": report.get("from_stream_id"),
+            "report_id": report.get("report_id"),
+            "qa_verdict": report.get("qa_verdict"),
+        },
+    )
+
+
 async def actor(store, msg):
     auth = msg.get("_auth_context")
     if isinstance(auth, dict):

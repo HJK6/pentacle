@@ -311,3 +311,9 @@ def test_parent_cycle_is_order_independent(busy_node, reverse) -> None:
     projected = _by_id(list(reversed(rows)) if reverse else rows)
     assert projected[busy_node]["busy_reasons"] == ["generating"]
     assert projected[other]["busy_reasons"] == ["child_seat"]
+
+
+def test_claude_streaming_reply_without_spinner_reads_working() -> None:
+    """While Claude streams reply text the spinner row is gone; only the footer
+    below the composer still offers `esc to interrupt` (captured on 2.1.312)."""
+    assert _parse("claude_v5_streaming_reply_no_spinner.txt", "claude")["working"] is True

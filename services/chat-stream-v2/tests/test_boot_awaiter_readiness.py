@@ -97,8 +97,9 @@ raise SystemExit(main.main(args + ['--disable-'+flag for flag in flags]))
             assert (tmp_path/'sweep-callers').read_text().split() == ['awaiter-resolution']
             if sweep == 'real':
                 # The job's first pass settles the crash waiter while later startup is held.
+                # The stub opens the file before it writes, so wait for a first line, not the file.
                 for _ in range(100):
-                    if (tmp_path/'sweep-results').exists():
+                    if (tmp_path/'sweep-results').exists() and (tmp_path/'sweep-results').read_text().strip():
                         break
                     time.sleep(0.05)
                 first = json.loads((tmp_path/'sweep-results').read_text().splitlines()[0])

@@ -396,6 +396,8 @@ class Notify:
         self._answer_recovery_after = ""
         #: QuestionGuard (question_guard.py), wired by main; None leaves answers unguarded.
         self.question_guard: Any = None
+        #: Thread ledger (thread_ledger.py), wired by main; files a parentless hidden seat's question.
+        self.thread_ledger: Any = None
         if outbound is not None:
             outbound.register_kind(NOTICE_KIND_NOTIFICATION_ANSWER, guard=self._answer_delivery_guard,
                                    lock_factory=self._answer_delivery_lock,
@@ -1062,6 +1064,20 @@ class Notify:
                 )
                 if not bound_assistant:
                     parent = _nullable_text(row.get("parent_stream_id")) or None
+                    if not parent and self.thread_ledger is not None:
+                        # No parent to ask: file it as a request, which reaches the lane lead or the front desk.
+                        words = (f"Question for the operator from hidden seat {producer}, which has no parent. "
+                                 "Ask the operator or answer it by tell.\n" + json.dumps(
+                                     {key: envelope.get(key) for key in ("question_id", "title", "body", "options")}))
+                        try:
+                            filed = await self.thread_ledger.request(
+                                "request", {"words": words[:2000], "request_id": "question:" + question_id}, auth)
+                        except ValueError:
+                            filed = {"deliveries": []}
+                        if filed["deliveries"]:
+                            return {"type": "prompt.ask.held", "request_id": request_id, "ok": True,
+                                    "question_id": question_id,
+                                    "routed_to": [item["recipient"][0] for item in filed["deliveries"]]}
                     message = (
                         "only an operator-visible seat may ask; ask your parent by a normal tell"
                         if parent else

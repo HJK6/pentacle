@@ -202,7 +202,8 @@ def test_schedule_persists_scope_and_checks_at_fire(monkeypatch, tmp_path, case)
                     conn.commit()
                 await store.submit(lose_lane)
             run_msg = message("schedule.run", schedule_id=sid)
-            if case in ("rejects", "rearm", "owner_generation", "scheduled_fire_refuses_pending"):
+            # An untagged QA joins the one locked named surface, so it is refused too.
+            if case in ("rejects", "rearm", "untagged_qa", "owner_generation", "scheduled_fire_refuses_pending"):
                 with pytest.raises(VerbError) as exc:
                     await schedule._fire_schedule(sid)
                 result = exc.value.extra.get("spawn", {})

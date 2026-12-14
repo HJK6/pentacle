@@ -185,7 +185,7 @@ def test_helper_release_runs_same_preflight(rig, tmp_path, monkeypatch, capsys):
     assert seen == [[str(helper.PLAIN), shas["helper_change"], "--dry-run", "--override-windows", "urgent fix"]]
 
 
-@pytest.mark.parametrize("code,phase", [(7, "released"), (0, "released"), (6, "released"), (4, None), (130, None)])
+@pytest.mark.parametrize("code,phase", [(7, "released"), (8, "released"), (0, "released"), (6, "released"), (4, None), (130, None)])
 def test_helper_release_propagates_incomplete_override_evidence_as_released_7(tmp_path, monkeypatch, capsys, code, phase):
     import json
     from deploy import helper_release as helper
@@ -206,6 +206,8 @@ def test_helper_release_propagates_incomplete_override_evidence_as_released_7(tm
     assert state["plain_release_exit"] == code and state.get("phase") == phase
     if code == 7:
         assert result == 7 and "override-windows record or fact is incomplete" in out and "RELEASED" in out
+    elif code == 8:
+        assert result == 8 and "peers' pin step failed" in out and "RELEASED" in out
     elif code == 4:
         assert result == 4 and "RELEASED" not in out
     elif code == 130:

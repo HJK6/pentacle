@@ -21,6 +21,7 @@ def test_pin_import_does_not_require_deploy_controller(monkeypatch):
 
 
 import json
+import subprocess
 import pytest
 from tools.event_push_pin import DeployError, _load_gate_evidence
 
@@ -119,3 +120,52 @@ def test_existing_refusals_keep_their_messages(tmp_path, field, value, message):
     payload[field] = value
     with pytest.raises(DeployError, match="^" + message + "$"):
         _load(tmp_path, payload)
+
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def merged(tmp_path, monkeypatch):
+    """A gated PR head and merge commits over it: one with the head's tree, one that differs, one not over it."""
+    from tools import event_push_pin
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", str(repo))
+    ident = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+    (repo / "f").write_text("main")
+    _git(repo, "add", "f")
+    _git(repo, *ident, "commit", "-qm", "main")
+    main = _git(repo, "rev-parse", "HEAD")
+    (repo / "f").write_text("head")
+    _git(repo, *ident, "commit", "-qam", "head")
+    head = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    other = _git(repo, "rev-parse", f"{main}^{{tree}}")
+    commit = lambda tree_id, *parents: _git(repo, *ident, "commit-tree", tree_id, "-m", "m",
+                                            *[arg for parent in parents for arg in ("-p", parent)])
+    monkeypatch.setattr(event_push_pin, "REPO_ROOT", repo)
+    return {"head": head, "tree": tree, "same": commit(tree, main, head),
+            "different": commit(other, main, head), "not_parent": commit(tree, main)}
+
+
+def _gated(tmp_path, sha):
+    payload = _evidence([_row("unit"), _row("smoke")])
+    payload.update(sha=sha, source={**payload["source"], "sha_before": sha, "sha_after": sha})
+    path = tmp_path / "gate.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_parent_gate_with_the_same_tree_carries_to_the_merge_commit(tmp_path, merged):
+    from tools.event_push_pin import _require_gate_evidence
+    assert _require_gate_evidence(_gated(tmp_path, merged["head"]), merged["same"]) == {
+        "gated_commit": merged["head"], "gated_tree": merged["tree"],
+        "release_commit": merged["same"], "release_tree": merged["tree"],
+        "same_gate": "gate kind, tiers and validator; the evidence names no profile or runner"}
+
+
+@pytest.mark.parametrize("release", ["different", "not_parent"])
+def test_a_different_tree_or_a_non_parent_gate_needs_an_exact_gate(tmp_path, merged, release):
+    with pytest.raises(DeployError, match="^gate evidence sha does not match deploy sha$"):
+        _load_gate_evidence(_gated(tmp_path, merged["head"]), merged[release])
