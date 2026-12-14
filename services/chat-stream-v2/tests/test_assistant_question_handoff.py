@@ -1,6 +1,7 @@
 """A card release and producer handoff serialize on the real lifecycle lock."""
 import asyncio
 import json
+import os
 import pytest
 
 from notify import Notify
@@ -210,9 +211,10 @@ def test_handoff_moves_the_release_authority_and_revokes_the_predecessor(tmp_pat
     asyncio.run(go())
 
 
-@pytest.mark.skip(reason=(
-    "journey 5 pending: runs once on the rehearsal build after spec_pentacle__lane_integrity_2026_12, "
-    "this spec and spec_pentacle__delivery_outcome_closed_sender_2026_12 have landed; one shared receipt"))
+@pytest.mark.skipif(not os.environ.get("PENTACLE_JOURNEY5_RECEIPT"), reason=(
+    "journey 5 pending: set PENTACLE_JOURNEY5_RECEIPT to the one shared receipt from the rehearsal build "
+    "after spec_pentacle__lane_integrity_2026_12, this spec and "
+    "spec_pentacle__delivery_outcome_closed_sender_2026_12 have landed"))
 def test_journey_5_shared_handoff_receipt():
     """Assertions for the one shared receipt (spec Plan 5, custom criterion 5).
 
