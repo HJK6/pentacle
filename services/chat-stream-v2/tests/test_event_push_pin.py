@@ -112,7 +112,7 @@ def test_stage_consumes_actual_smoke_exit_and_json_contract(tmp_path, monkeypatc
     monkeypatch.delenv("PENTACLE_SMOKE_HOSTS", raising=False)
     monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", ("workstation",))
     # This slice measures peer/smoke outcomes; the CLI suite exercises real evidence.
-    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda *_: {})
+    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
     rows = [{"provider": "codex", "prompt_mode": "promptless", **row} for row in rows]
     def complete_matrix(*args, evidence, **kwargs):
         reported = {(row["host"], row["provider"], row["prompt_mode"]) for row in rows}
@@ -153,7 +153,7 @@ def test_stage_fails_closed_with_last_runtime_state_when_a_satellite_never_follo
 ) -> None:
     monkeypatch.setattr(event_push_pin, "SATELLITE_HOSTS", ("workstation",))
     # This slice measures peer/smoke outcomes; the CLI suite exercises real evidence.
-    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda *_: {})
+    monkeypatch.setattr(event_push_pin, "_load_gate_evidence", lambda path, sha: {"sha": sha})
     async def go() -> None:
         db = str(tmp_path / "sessions.db")
         store = Store(db)
@@ -228,7 +228,7 @@ def test_optional_offline_stays_partial_and_canary_is_only_affected_codex(tmp_pa
     import subprocess
     monkeypatch.setattr(event_push_pin, 'SATELLITE_HOSTS', ('workstation', 'optional'))
     monkeypatch.setattr(event_push_pin, 'OPTIONAL_SATELLITE_HOSTS', ('optional',))
-    monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda *_: {})
+    monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda path, sha: {'sha': sha})
     commands = []
     def smoke(command, **kwargs):
         commands.append(command)
@@ -258,7 +258,7 @@ def test_optional_offline_stays_partial_and_canary_is_only_affected_codex(tmp_pa
 def test_required_satellite_not_pushing_now_refuses_before_stage(tmp_path, monkeypatch, row):
     """The live runtime row replaces the hand-built receipt: a required peer must be pushing now."""
     monkeypatch.setattr(event_push_pin, 'SATELLITE_HOSTS', ('workstation',))
-    monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda *_: {})
+    monkeypatch.setattr(event_push_pin, '_load_gate_evidence', lambda path, sha: {'sha': sha})
     async def run():
         db = str(tmp_path / 'sessions.db')
         seeded = Store(db)

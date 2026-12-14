@@ -41,6 +41,28 @@ class DeployError(RuntimeError):
     pass
 
 
+def _tree_match(gated: object, sha: str) -> dict[str, str]:
+    """Merge evidence for a parent whose tree is the release commit's tree is evidence for the release.
+
+    "Same gate" is checked as the same gate kind, tiers and validator only: canonical
+    merge evidence names no profile or runner. Tighten this if such a field is added.
+    """
+    refused = DeployError("gate evidence sha does not match deploy sha")
+    if not isinstance(gated, str) or len(gated) != 40 or set(gated) - set("0123456789abcdef"):
+        raise refused
+    def git(*args: str) -> list[str]:
+        try:
+            return subprocess.run(["git", "-C", str(REPO_ROOT), *args], capture_output=True, text=True,
+                                  timeout=10, check=True).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            raise refused from None
+    trees = git("rev-parse", f"{gated}^{{tree}}", f"{sha}^{{tree}}")
+    if gated not in git("rev-parse", f"{sha}^@") or len(trees) != 2 or trees[0] != trees[1]:
+        raise refused
+    return {"gated_commit": gated, "gated_tree": trees[0], "release_commit": sha, "release_tree": trees[1],
+            "same_gate": "gate kind, tiers and validator; the evidence names no profile or runner"}
+
+
 def _load_gate_evidence(path: Path, sha: str) -> dict[str, object]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -51,7 +73,7 @@ def _load_gate_evidence(path: Path, sha: str) -> dict[str, object]:
     if missing:
         raise DeployError(f"gate evidence missing fields: {', '.join(missing)}")
     if raw.get("sha") != sha:
-        raise DeployError("gate evidence sha does not match deploy sha")
+        sha = _tree_match(raw.get("sha"), sha)["gated_commit"]
     if raw.get("schema") != "pentacle.v2.gate-evidence.v1" or raw.get("gate") != "merge":
         raise DeployError("gate evidence is not canonical v2 merge evidence")
     if raw.get("passed") is not True:
@@ -91,10 +113,13 @@ def _load_gate_evidence(path: Path, sha: str) -> dict[str, object]:
     return raw
 
 
-def _require_gate_evidence(path: Path | None, candidate: str) -> None:
+def _require_gate_evidence(path: Path | None, candidate: str) -> dict[str, str]:
     if path is None:
         raise ValueError("--gate-evidence is required for a nonempty release target")
-    _load_gate_evidence(path, candidate)
+    gated = _load_gate_evidence(path, candidate)["sha"]
+    if gated == candidate:
+        return {"gated_commit": gated, "release_commit": candidate}
+    return _tree_match(gated, candidate)
 
 
 def _smoke_quota_note(smoke: subprocess.CompletedProcess[str]) -> list[dict]:
@@ -196,7 +221,7 @@ async def _run(
     try:
         target = await store.get('event_push.target_sha.previous') if rollback else stage
         if target:
-            _require_gate_evidence(gate_evidence, target)
+            gate = _require_gate_evidence(gate_evidence, target)
             participants = await _participants(store)
             profile = resolve_test_profile()
             profile_path.write_text(json.dumps(profile))
@@ -246,7 +271,7 @@ async def _run(
         partial = bool(quota or pending)
         if quota:
             print('pin staged; partial: Codex quota exhausted; restore quota before validation', file=sys.stderr)
-        return {'action': 'rollback' if rollback else 'stage', 'previous': previous,
+        return {'action': 'rollback' if rollback else 'stage', 'previous': previous, 'gate': gate,
                 'target_sha': target, 'readback': await store.get('event_push.target_sha'),
                 'status': 'PARTIAL' if partial else 'PASS', 'satellites': observed, 'test_profile': profile,
                 'pending': pending, 'quota_exhausted': quota, 'smoke': smoke_results}

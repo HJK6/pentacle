@@ -18,7 +18,8 @@ Set all four required variables before either route (there are no defaults):
   LaunchAgent with only environment changes. Requires the stopped-store route.
   Keep the prior LaunchAgent installed when invoking either release entry point.
 - `PENTACLE_RELEASE_GATE_EVIDENCE` (required when peers follow): canonical merge
-  gate evidence for the exact commit the run ends on. See [Peers follow the release](#peers-follow-the-release).
+  gate evidence for the commit the run ends on, or for a parent of it with the
+  identical tree. See [Peers follow the release](#peers-follow-the-release).
 
 From the tooling worktree:
 

@@ -195,9 +195,13 @@ PENTACLE_MACHINES_FILE=<the daemon's machines file> \
   --url ws://coordinator.example:7791
 ```
 
-The gate evidence must be canonical local merge evidence for the exact public
-release SHA: clean source before and after, passing unit and smoke tiers. Missing
-or invalid evidence refuses before the pin changes.
+The gate evidence must be canonical local merge evidence, with clean source before
+and after and passing unit and smoke tiers, for the exact public release SHA or for
+a parent of it with the identical Git tree (an up-to-date PR head and its merge
+commit). The output's `gate` records the gated and release commits and, for a
+parent, both tree ids and the limit: "same gate" means the same gate kind, tiers and
+validator, because canonical evidence names no profile or runner. Any other
+evidence refuses before the pin changes; run an exact gate instead.
 
 Participants come from the configuration and each host's live
 `event_push.runtime.<host>` row, read just before the pin moves. A host that is not
