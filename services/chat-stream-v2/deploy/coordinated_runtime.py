@@ -89,7 +89,9 @@ def load_installer(controller):
 
 
 class Runtime:
-    def account_snapshot(self, policy, database, *, scope=None):
+    def account_snapshot(self, policy, database, *, scope=None, hold_digest=None):
+        if hold_digest is not None and (not scope or len(scope.get("included_hosts", [])) != 1):
+            raise Invalid("a host hold requires exactly one included host")
         with closing(sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
@@ -113,6 +115,7 @@ class Runtime:
             hosts.update(row[0] for row in conn.execute("SELECT host FROM v2_spawn_admission_hold"))
             hosts.update(row[0][len(MAINTENANCE_PREFIX):] for row in conn.execute(
                 "SELECT k FROM kv WHERE substr(k,1,?)=?", (len(MAINTENANCE_PREFIX), MAINTENANCE_PREFIX)))
+            owned_hold = None
             binding_pins = {}
             try:
                 for host, provider, account in cells:
@@ -127,6 +130,8 @@ class Runtime:
                         raise Invalid("provider upgrade cell rolling blocks deployment")
                 # A rolled candidate cell is proved against the same exact effective pin admission uses.
                 for raw in selected:
+                    if hold_digest is not None and raw["host"] in scope["included_hosts"]:
+                        continue  # The held host proves CLI artifacts during repin and admission.
                     try:
                         proved = check_pin(ledger, Binding(**raw))
                     except AccountError:
@@ -137,7 +142,13 @@ class Runtime:
                     maintenance = maintenance_status(ledger, host)
                     hold = maintenance["hold"]
                     allowed_hold = False
-                    if hold and str(hold["reason"]).startswith(qualification_admission.HOLD_PREFIX):
+                    if hold_digest is not None and scope["included_hosts"] == [host]:
+                        if (not hold or hold.get("provider") is not None or maintenance["hold_digest"] != hold_digest
+                                or not 600 <= hold["held_until"] - time.time() <= 7 * 86400):
+                            raise Invalid("expected a matching full-host hold with 10 minutes to 7 days remaining")
+                        owned_hold = hold
+                        allowed_hold = True
+                    elif hold_digest is None and hold and str(hold["reason"]).startswith(qualification_admission.HOLD_PREFIX):
                         record = qualification_admission.record(conn)
                         allowed_hold = bool(
                             isinstance(record, dict) and record.get("hold") == hold
@@ -151,7 +162,10 @@ class Runtime:
                         raise Invalid("active provider maintenance blocks deployment")
             except AccountError as exc:
                 raise Invalid("account admission state invalid: " + str(exc)) from exc
+            if hold_digest is not None and not owned_hold:
+                raise Invalid("missing host hold")
             return {"pin": pin, "pin_digest": digest(pin), "bindings": bindings,
+                    **({"owned_hold": owned_hold} if owned_hold else {}),
                     "bindings_digest": digest(bindings), "defaults": defaults,
                     "selected_bindings": selected, "database": str(database),
                     **({"binding_pins": binding_pins} if binding_pins else {})}
@@ -247,17 +261,17 @@ print(json.dumps(dict(identity=provider_cli_artifact.code_identity(),python=sys.
         closure = self.remote_json(helper, [helper["python"], "-I", "-c", program, app])
         if closure.get("identity") != identity or closure.get("python") != helper["python"]:
             raise Invalid("staged helper identity/interpreter mismatch")
+        selected = [Binding(**r) for r in accounts["selected_bindings"] if r["host"] == target.name and r["enabled"]]
+        if {binding.provider for binding in selected} != {"claude", "codex"}:
+            raise Invalid("included host lacks both provider bindings")
+        if accounts.get("owned_hold", {}).get("host") == target.name:
+            return {"closure": closure, "artifacts": []}
         proofs = []
-        for raw in accounts["selected_bindings"]:
-            binding = Binding(**raw)
-            if binding.host != target.name or not binding.enabled:
-                continue
+        for binding in selected:
             pin = accounts.get("binding_pins", {}).get(binding.key, accounts["pin"])
             proof = self.remote_json(helper, [helper["python"], helper["script"], "verify-artifact",
                 "--provider", binding.provider, "--account", binding.alias, "--login-generation", binding.generation,
                 "--operation-id", digest({"sha": sha, "binding": binding.key}), "--pin-json", canonical(pin).decode()])
             validate_proof(binding, pin, proof, consumer_identity=identity)
             proofs.append(proof)
-        if {Binding(**r).provider for r in accounts["selected_bindings"] if r["host"] == target.name and r["enabled"]} != {"claude", "codex"}:
-            raise Invalid("included host lacks both provider bindings")
         return {"closure": closure, "artifacts": proofs}
