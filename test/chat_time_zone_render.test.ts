@@ -161,3 +161,28 @@ test('a table row checks every earlier date-like cell, not just the nearest 30 c
   assert.deepEqual(rowsOf('| A | B | C |\n|---|---|---|\n| Dec 15 | Deploy payments service | 02:00 UTC |\n| x | Deploy payments service | 18:30 UTC |'),
     ['Dec 15 | Deploy payments service | 02:00 UTC', 'x | Deploy payments service | 12:30 PM CST']);
 });
+
+test('a written date and UTC clock in one text piece convert together; copy text keeps the original', () => {
+  assert.equal(proseOf('Freeze Dec 15 at 02:00 UTC.'), 'Freeze Dec 14, 8:00 PM CST.');
+  assert.equal(proseOf('Freeze Dec 15 at 02:00 UTC.', 'Asia/Kolkata'), 'Freeze Dec 15, 7:30 AM GMT+5:30.');
+  assert.equal(proseOf('**Dec 15 at 02:00 UTC**'), 'Dec 14, 8:00 PM CST');
+  // A day word in an earlier node keeps the phrase as written.
+  assert.equal(proseOf('**Tue** Dec 15 at 02:00 UTC'), 'Tue Dec 15 at 02:00 UTC');
+  under('America/Chicago', () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'example', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [{
+      host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+      kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T20:00:00Z', message_id: 'message-1', text: 'Freeze Dec 15 at 02:00 UTC.',
+    }] });
+    const dom = new JSDOM(renderTranscriptTimelineHtml(controller.selectSessionDetail(streamId)));
+    try {
+      const copies = [...dom.window.document.querySelectorAll('[data-copy-text]')].map((el) => el.getAttribute('data-copy-text') || '');
+      assert.ok(copies.some((copy) => copy.includes('Dec 15 at 02:00 UTC')), JSON.stringify(copies));
+      assert.ok(copies.every((copy) => !/CST/.test(copy)));
+    } finally { dom.window.close(); controller.dispose(); }
+  });
+});
