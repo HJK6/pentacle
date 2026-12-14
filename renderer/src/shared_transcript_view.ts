@@ -37,7 +37,7 @@ import type {
   MdInline,
   ChatAttachment,
 } from 'pentacle-chat-core';
-import { buildDesignPath, formatAssistantActivity, localizeUtcInText, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
+import { buildDesignPath, formatAssistantActivity, isDateOrRangeStartText, localizeUtcInText, parseMarkdown, parsePentacleQuestionAnswerText, interpretPentacleEvent } from 'pentacle-chat-core';
 import { validVoiceMetadata } from './voice_metadata';
 
 // Chrome colors are a DESKTOP concern (legacy `chat_ui_state.js#hostChrome`),
@@ -292,9 +292,12 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[], context?: string): string {
             const align = block.align[idx];
             return align ? ` style="text-align:${align}"` : '';
           };
-          // A cell reads the earlier cells of its row as text before it, joined by an
-          // en dash so an unmarked range start in one cell is seen by the next.
-          const rowBefore = (row: MdInline[][], idx: number) => row.slice(0, idx).map((cell) => `${inlinePlainText(cell)} \u2013 `).join('').slice(-120);
+          // A cell reads the earlier cells of its row as text before it, joined by an en dash so an
+          // unmarked range start in one cell is seen by the next. Only date-like cells and cells ending
+          // in a bare clock are kept, so a long description between a date column and a time column
+          // cannot push the date out of the 30-character lookback.
+          const rowBefore = (row: MdInline[][], idx: number) => row.slice(0, idx).map(inlinePlainText)
+            .filter(isDateOrRangeStartText).map((text) => `${text} \u2013 `).join('').slice(-120);
           const header = block.header
             .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell, context, rowBefore(block.header, idx))}</th>`)
             .join('');
