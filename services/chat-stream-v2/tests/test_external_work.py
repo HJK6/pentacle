@@ -748,7 +748,7 @@ async def packets(rig):
 def test_packet_open_lifecycle_idempotency_and_canonical_identity():
     async def check(rig):
         await rig.seat()
-        await packet_index(rig, lane_state='done')
+        await packet_index(rig)
         result = await packet(rig, tag='  FiXTure  ', spec_id='alternate-fixture', state='queued')
         assert result['type'] == 'external_work.packet.ok', result
         row = result['packet']
@@ -1043,4 +1043,19 @@ def test_packet_ignore_each_state(initial):
             assert await packets(rig) == before
         else:
             assert reply['packet']['state'] == 'ignored' and reply['packet']['spec_id'] is None
+    exercise(check, packet_mode=True)
+
+
+def test_held_packet_has_no_effect():
+    async def check(rig):
+        await rig.seat()
+        for state in ('done', 'paused'):
+            await packet_index(rig, lane_state=state)
+            if state == 'paused':
+                await rig.store.submit(lambda c: (c.execute(
+                    "UPDATE v2_assistant_composite_lanes SET parked_at='now' WHERE lane_id='wl-fixture'"), c.commit()))
+            for target in ('working', 'queued'):
+                reply = await packet(rig, state=target)
+                assert reply['error_code'] == ('work_lane_closed' if state == 'done' else 'work_lane_parked')
+                assert not await packets(rig)
     exercise(check, packet_mode=True)

@@ -409,6 +409,7 @@ class WorkIndexStoreMixin:
                 lanes = [dict(row) for row in conn.execute(
                     "SELECT * FROM v2_assistant_composite_lanes WHERE work_state IS NOT NULL")]
                 previous_membership = effective_membership_ids_conn(conn)["membership"]
+                had_snapshot = bool(state.get("snapshot_at"))
                 holders: dict[str, list[dict]] = {}
                 for lane in lanes:
                     for spec_id in member_ids(lane):
@@ -449,6 +450,11 @@ class WorkIndexStoreMixin:
                         transitions.append((spec_id, transition, revision))
                         if transition["prior"]["status"] == "blocked" and transition["next"]["status"] != "blocked":
                             conn.execute("DELETE FROM v2_work_item_deferrals WHERE spec_id=?", (spec_id,))
+                state["publisher_revision"] = scan.get("publisher_revision")
+                if state["publisher_revision"] or not getattr(self, "lane_publisher_root", None):
+                    state.pop("publisher_missed_sweeps", None)
+                elif sweep:
+                    state["publisher_missed_sweeps"] = min(3, state.get("publisher_missed_sweeps", 0) + 1)
                 state.update(available=scan["available"], root_configured=scan["root_configured"],
                              error=scan.get("error"), _last_scan_at=now,
                              goal_observations=goals, goal_source_errors=scan.get("goal_errors", {}),
@@ -461,6 +467,21 @@ class WorkIndexStoreMixin:
                              "ON CONFLICT(singleton) DO UPDATE SET state_json=excluded.state_json",
                              (json.dumps(state, separators=(",", ":")),))
                 snapshot = effective_membership_ids_conn(conn)
+                # Keep a diagnostic until the arrival leaves or the desk reopens.
+                arrivals = {}
+                for lane in lanes:
+                    lid = lane["lane_id"]
+                    if lane["work_state"] != "done" or not had_snapshot:
+                        continue
+                    prior = set(state.get("closed_arrivals", {}).get(lid, ()))
+                    current_ids = set(snapshot["membership"][lid])
+                    added = current_ids - set(previous_membership[lid])
+                    if retained := (prior | added) & current_ids:
+                        arrivals[lid] = sorted(retained)
+                if arrivals != state.get("closed_arrivals", {}):
+                    state["closed_arrivals"] = arrivals
+                    conn.execute("UPDATE v2_work_index_state SET state_json=? WHERE singleton=1",
+                                 (json.dumps(state, separators=(",", ":")),))
                 # Source-derived replacement is the same completion boundary as
                 # explicit set_members, even if the replacement is all terminal.
                 for lane in lanes:

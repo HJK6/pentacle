@@ -87,9 +87,9 @@ def test_receipt_precedence_survives_lane_display_transition(tmp_path, to, archi
         if to == "done":
             from test_work_lanes import seed_lane_work
             await seed_lane_work(env.store, lane_row["lane_id"])
-        if to == "paused":
+        if to in {"paused", "done"}:
             # Receipt state is not execution. Supply known idle evidence so
-            # this still proves the same receipt precedence across a pause.
+            # this still proves the same receipt precedence across drain.
             env.store.lane_presence_reader = lambda: [_lane_activity(worker, generation)]
         result = await env.op("set_state", payload, lane=lane_row["lane_id"], version=1)
         assert result["lane"]["work_state"] == to
@@ -160,7 +160,7 @@ def test_active_lane_can_release_lead_slot():
 
 @pytest.mark.parametrize("state", ["paused", "blocked", "done", "orphan", "offline", "generation"])
 @pytest.mark.asyncio
-async def test_real_spawn_admission_ignores_lane_state_and_owner(env, state):
+async def test_real_spawn_admission_checks_state_independently_of_owner(env, state):
     target = item(env.root, "demo__target")
     ctl, sessions, tmux = await setup(env.root, env.store, env.monkeypatch)
     await lane(env.store, "wl-a", target, state=state if state in {"paused", "blocked", "done"} else "active")
@@ -174,13 +174,17 @@ async def test_real_spawn_admission_ignores_lane_state_and_owner(env, state):
             conn.execute("UPDATE v2_assistant_composite_lanes SET bound_stream_id=NULL,bound_generation=NULL")
         conn.commit()
     await env.store.submit(bind)
+    if state == "done":
+        assert (await refused(ctl, agent(caller, spec=target, role="worker"))).code == "work_lane_closed"
+        assert not tmux.created
+        return
     result = await ctl.spawn(agent(caller, spec=target, role="worker"), HOST)
     assert result["type"] == "spawn.ok" and tmux.created == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["active", "paused", "blocked", "done", "orphan"])
-async def test_native_resume_keeps_assignment_without_lane_fence(env, tmp_path, state):
+async def test_native_resume_checks_the_retained_assignment(env, tmp_path, state):
     from test_spawn_resume import (_machine, _write_transcript, _closed_prior,
                                    ResumeTmux, _install_successful_spawn, RESUME_ID)
     from spawnctl import SpawnCtl
@@ -194,8 +198,8 @@ async def test_native_resume_keeps_assignment_without_lane_fence(env, tmp_path, 
                                  "granting_principal": "operator", "granted_at": "2026-11-09T00:00:00Z"}])
     await lane(env.store, "wl-resume", target, state="active" if state == "orphan" else state)
     if state == "orphan":
-        await env.store.submit(lambda conn: conn.execute(
-            "UPDATE v2_assistant_composite_lanes SET bound_generation='lost'"))
+        await env.store.submit(lambda conn: (conn.execute(
+            "UPDATE v2_assistant_composite_lanes SET bound_generation='lost'"), conn.commit()))
     tmux = ResumeTmux()
     sessions = assemble_sessions(env.store, tmux=tmux, local_host="localhost")
     specs = SpecsSubsystem(memory_root=env.root, session_summaries=lambda: [], changed_callback=lambda _: None)
@@ -203,12 +207,17 @@ async def test_native_resume_keeps_assignment_without_lane_fence(env, tmp_path, 
     commands = _install_successful_spawn(ctl, sessions, tmux)
     msg = {"provider": "claude", "model": "claude-fable-5-1", "effort": "high",
            "resume_session_id": RESUME_ID, "request_id": "lane-resume"}
+    if state == "done":
+        with pytest.raises(VerbError) as exc:
+            await ctl.spawn(msg, "localhost")
+        assert exc.value.code == "work_lane_closed" and not commands
+        return
     assert (await ctl.spawn(msg, "localhost"))["type"] == "spawn.ok"
     assert len(commands) == 1
 
 
 @pytest.mark.parametrize("to", ["paused", "blocked", "done"])
-def test_busy_assigned_worker_does_not_block_display_transition(to):
+def test_busy_assigned_worker_blocks_drain_but_not_blocked_transition(to):
     async def body(env):
         owner = await env.seat("drain-lead", role="lead", parent_stream_id=FD)
         lane_row = (await env.adopt(key="stream:drain", lead=owner, members=["spec_demo__drain"]))["lane"]
@@ -222,7 +231,7 @@ def test_busy_assigned_worker_does_not_block_display_transition(to):
         if to == "done":
             from test_work_lanes import seed_lane_work
             await seed_lane_work(env.store, lane_row["lane_id"])
-        if to == "paused":
+        if to in {"paused", "done"}:
             prior = await env.store.get_work_lane(lane_row["lane_id"])
             with pytest.raises(ValueError, match="work_lane_pause_working"):
                 await env.op("set_state", payload, lane=lane_row["lane_id"], version=1)

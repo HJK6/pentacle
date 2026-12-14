@@ -225,3 +225,57 @@ def departure_conn(conn, stream, generation, changes, gate, *, observation_avail
     for entry in warnings:
         record_attendance_cause(conn, entry["spec_id"], stream, generation, row.get("role"), gate, entry["cause"])
     return warnings
+
+
+def analysis_return(record):
+    """A verified desk owner or the accepted, complete Next action."""
+    import re
+    member = record.get("member") or {}
+    if (member.get("observation") or {}).get("quality") != "fresh":
+        return False
+    if record.get("analysis_desk"):
+        return True
+    plan = re.fullmatch(r"When ([^,\n]+), ([^,\n]+?) will (.+)", member.get("next_action_text") or "")
+    if not plan:
+        return False
+    trigger, receiver, action = (part.strip(" .") for part in plan.groups())
+    return bool(trigger and action and re.fullmatch(
+        r"(?:[A-Z][\w.-]*(?: [A-Z][\w.-]*)*|front desk|(?:[\w-]+ )?lead|release owner)", receiver)
+        and receiver.lower() not in {"agents", "agent", "someone", "tbd", "unknown", "none"})
+
+
+def require_start(conn, spec):
+    from lane_execution import held_specs
+    from sessions import VerbError
+    if spec and (reason := held_specs(conn).get(spec)):
+        lane, state = reason
+        remedy = "reopen and unpark" if state == "closed" else "unpark"
+        raise VerbError("work_lane_" + state, f"{lane} is {state}. Ask the front desk to {remedy} before starting.",
+                        lane_id=lane, spec_id=spec, retryable=True)
+
+
+def require_analysis_custody(conn, source, successor=None):
+    """A tag retained after unassignment is not an executing receiver."""
+    import json
+    from sessions import VerbError
+    spec = effective_assignment(source)
+    if not spec:
+        return
+    if (effective_assignment(successor) == spec and successor.get("status") == "open"
+            and successor.get("session_generation") and not successor.get("presumed_dead_at")
+            and successor.get("pane_status") != "pane_dead" and successor.get("offline_since_ts") is None):
+        return
+    raw = conn.execute("SELECT record_json FROM v2_work_item_observations WHERE spec_id=?", (spec,)).fetchone()
+    if not raw:
+        return
+    record = json.loads(raw[0])
+    if (record.get("last_good") or record["member"]).get("status") != "analysis":
+        return
+    if _state_conn(conn).get("available") and analysis_return(record):
+        return
+    for seat in attendance_rows_conn(conn, [spec]):
+        if ((seat["host"], seat["session_name"]) != (source["host"], source["session_name"])
+                and effective_assignment(seat) == spec and item_lead_live(seat)):
+            return
+    raise VerbError("work_analysis_owner_required", "Assign a current receiver or record a Next action "
+                    "with a trigger, receiver and action before detaching.", spec_id=spec)

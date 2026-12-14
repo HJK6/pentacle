@@ -371,3 +371,27 @@ def test_ruling_child_refusal_is_terminal_and_requires_fresh_close(monkeypatch, 
             assert (await store.fetch_session(HOST, "lead"))["status"] == "closed"
             assert tmux.killed.count("lead") == 1
     asyncio.run(run())
+
+
+def test_analysis_handoff_refuses_before_transferring_questions(tmp_path):
+    from test_work_lane_goals import reconcile, scanner, write_item
+
+    async def run():
+        async with environment() as (store, _sessions, ctl, _server, _tmux, opened):
+            write_item(tmp_path, "waiting", status="analysis", epic=None)
+            await reconcile(store, scanner(tmp_path))
+            await store.update_session(HOST, "source", assigned_spec_id="spec_demo__waiting")
+            await opened("successor")
+            transfers = []
+
+            class Notify:
+                async def transfer_questions_for_handoff(self, source, successor):
+                    transfers.append((source["session_name"], successor["session_name"]))
+                    return 1
+
+            ctl.consent_notify = Notify()
+            result = await ctl._finish_handoff({"handoff_from_stream_id": SOURCE}, HOST + ":successor")
+            assert result["error_code"] == "work_analysis_owner_required"
+            assert transfers == [], "questions moved before the custody refusal"
+
+    asyncio.run(run())

@@ -351,7 +351,7 @@ def test_v4_open_unplaced_item_keeps_lane_open(tmp_path):
     run(body, str(tmp_path / 'v4c.db'))
 
 
-def test_v4_parked_and_blocked_lanes_complete(tmp_path):
+def test_v4_parked_stays_parked_and_blocked_completes(tmp_path):
     root = tmp_path / 'memory'
     async def body(env):
         parked = await build_lane(env, root, key='stream:parked', goal='p', items=[('p1', 'completed')])
@@ -360,7 +360,7 @@ def test_v4_parked_and_blocked_lanes_complete(tmp_path):
         blocked = await build_lane(env, root, key='stream:blk', goal='b', items=[('b1', 'completed')],
                                    state='blocked', blocker='dep')
         await lifecycle(env)
-        assert (await lane_now(env, parked['lane_id']))['work_state'] == 'done'
+        assert (await lane_now(env, parked['lane_id']))['parked_at']
         assert (await lane_now(env, blocked['lane_id']))['work_state'] == 'done'
     run(body, str(tmp_path / 'v4d.db'))
 
@@ -510,11 +510,7 @@ def _make_uncertain(root, source, lanes):
 
 @pytest.mark.parametrize('source', V5_SOURCES)
 def test_v5_uncertainty_prevents_completion_reopening_and_settling(tmp_path, source):
-    """V5: each uncertainty source in the spec leaves an otherwise complete lane open,
-    an otherwise reopenable settled lane done and a hand-closed finished lane unsettled,
-    over real refreshes. Undoing the source lets the same refresh complete, reopen and
-    settle them, so the hold is the uncertainty and nothing else. V7 covers the
-    affirmative transitions in full."""
+    """Repair restores automatic completion while explicit closes keep their intent."""
     root = tmp_path / 'memory'
     async def body(env):
         sink = RecordingSink()
@@ -540,8 +536,8 @@ def test_v5_uncertainty_prevents_completion_reopening_and_settling(tmp_path, sou
         undo()
         await refresh(env, root, sink)
         assert (await lane_now(env, cid))['work_state'] == 'done'
-        assert (await lane_now(env, hid))['work_state_reason'] == 'goals_done'
-        assert (await lane_now(env, sid))['work_state'] == 'paused'
+        assert (await lane_now(env, hid))['work_state_reason'] == 'fd'
+        assert (await lane_now(env, sid))['work_state'] == 'done'
     run(body, str(tmp_path / 'v5.db'))
 
 
@@ -586,7 +582,7 @@ def test_v6_completed_lane_history_reads_back(tmp_path):
     run(body, str(tmp_path / 'v6.db'))
 
 
-def test_v7a_completed_lane_auto_reopens_on_new_work(tmp_path):
+def test_v7a_completed_lane_stays_closed_on_new_work(tmp_path):
     root = tmp_path / 'memory'
     async def body(env):
         lane = await build_lane(env, root, key='stream:v7a', goal='g', items=[('i1', 'completed')])
@@ -595,38 +591,35 @@ def test_v7a_completed_lane_auto_reopens_on_new_work(tmp_path):
         assert (await lane_now(env, lid))['work_state'] == 'done'
         before_updates = len([u for u in await lane_updates(env.store)
                               if u['raw']['lane_update']['lane_id'] == lid])
-        # A new open item under the done goal reopens the lane to paused/reopened.
         write_item(root, 'i2', status='in_progress', epic='epic_g')
         await reconcile(env.store, scanner(root))
         result = await lifecycle(env)
-        assert lid in result['reopened']
+        assert lid not in result['reopened']
         st = await lane_now(env, lid)
-        assert st['work_state'] == 'paused' and st['work_state_reason'] == 'reopened'
+        assert st['work_state'] == 'done' and st['work_state_reason'] == 'goals_done'
         events = await lane_lifecycle_events(env, lid)
-        assert events[-1]['payload'] == {'to': 'paused', 'auto': 'work_added'}
-        # Reopen publishes nothing.
+        assert not any(e['payload'].get('auto') == 'work_added' for e in events)
         after_updates = len([u for u in await lane_updates(env.store)
                              if u['raw']['lane_update']['lane_id'] == lid])
         assert after_updates == before_updates
     run(body, str(tmp_path / 'v7a.db'))
 
 
-def test_v7a_new_empty_goal_reopens(tmp_path):
+def test_v7a_new_empty_goal_stays_closed(tmp_path):
     root = tmp_path / 'memory'
     async def body(env):
         lane = await build_lane(env, root, key='stream:v7g', goal='g', items=[('i1', 'completed')])
         lid = lane['lane_id']
         await lifecycle(env)
         assert (await lane_now(env, lid))['work_state'] == 'done'
-        # A brand-new goal with no items yet reopens the settled lane.
         write_goal(root, lid, 'later')
         await reconcile(env.store, scanner(root))
         await lifecycle(env)
-        assert (await lane_now(env, lid))['work_state'] == 'paused'
+        assert (await lane_now(env, lid))['work_state'] == 'done'
     run(body, str(tmp_path / 'v7g.db'))
 
 
-def test_v7_open_unplaced_item_reopens(tmp_path):
+def test_v7_open_unplaced_item_stays_closed(tmp_path):
     root = tmp_path / 'memory'
     async def body(env):
         (root / 'work').mkdir(parents=True, exist_ok=True)
@@ -643,29 +636,26 @@ def test_v7_open_unplaced_item_reopens(tmp_path):
         await lifecycle(env)
         # Goal done and the unplaced member completed: the lane completes.
         assert (await lane_now(env, lane_id))['work_state'] == 'done'
-        # Reopening the unplaced member (open, no goal) reopens the settled lane.
         import shutil
         shutil.rmtree(root / 'work' / 'completed' / 'demo__loose')
         write_item(root, 'loose', status='in_progress', epic=None)
         await reconcile(env.store, scanner(root))
         result = await lifecycle(env)
-        assert lane_id in result['reopened']
+        assert lane_id not in result['reopened']
         st = await lane_now(env, lane_id)
-        assert st['work_state'] == 'paused' and st['work_state_reason'] == 'reopened'
+        assert st['work_state'] == 'done' and st['work_state_reason'] == 'goals_done'
     run(body, str(tmp_path / 'v7unplaced.db'))
 
 
-def test_v7c_hand_closed_lane_settles_then_reopens(tmp_path):
+def test_v7c_hand_closed_lane_keeps_intent(tmp_path):
     root = tmp_path / 'memory'
     async def body(env):
-        # A lane closed by hand while a goal is still unfinished is not settled.
         lane = await build_lane(env, root, key='stream:v7c', goal='g', items=[('i1', 'in_progress')])
         lid = lane['lane_id']
         closed = await seed_legacy_done(env, lane)
         assert closed['work_state_reason'] == 'fd'
         await lifecycle(env)  # still has unfinished goal → stays hand-closed, not settled
         assert (await lane_now(env, lid))['work_state_reason'] != 'goals_done'
-        # Finish the goal: the next refresh marks it settled, silently, no alert.
         (root / 'work' / 'in_progress' / 'demo__i1').rename(root / 'work' / 'completed' / 'demo__i1'
             if (root / 'work' / 'completed').exists() else root / 'work' / 'completed_tmp')
         import shutil
@@ -678,17 +668,16 @@ def test_v7c_hand_closed_lane_settles_then_reopens(tmp_path):
         sink = RecordingSink()
         await env.store.reconcile_work_lane_episodes(sink)
         result = await lifecycle(env)
-        assert lid in result['settled']
+        assert lid not in result['settled']
         st = await lane_now(env, lid)
-        assert st['work_state'] == 'done' and st['work_state_reason'] == 'goals_done'
+        assert st['work_state'] == 'done' and st['work_state_reason'] == 'fd'
         settle_events = [e for e in (await env.store.get_work_lane(lid))['events']
                          if e['payload'].get('auto') == 'settled']
-        assert len(settle_events) == 1
-        # Now a new open item reopens it.
+        assert not settle_events
         write_item(root, 'i2', status='in_progress', epic='epic_g')
         await reconcile(env.store, scanner(root))
         await lifecycle(env)
-        assert (await lane_now(env, lid))['work_state'] == 'paused'
+        assert (await lane_now(env, lid))['work_state'] == 'done'
     run(body, str(tmp_path / 'v7c.db'))
 
 
@@ -699,7 +688,6 @@ def test_v7b_hand_closed_with_unfinished_goal_stays_done(tmp_path):
         lid = lane['lane_id']
         closed = await seed_legacy_done(env, lane)
         assert closed['work_state_reason'] == 'fd'
-        # Adding another goal and another item leaves it hand-closed, not reopened.
         write_goal(root, lid, 'extra')
         write_item(root, 'i2', status='in_progress', epic='epic_g')
         await reconcile(env.store, scanner(root))
@@ -710,22 +698,20 @@ def test_v7b_hand_closed_with_unfinished_goal_stays_done(tmp_path):
     run(body, str(tmp_path / 'v7b.db'))
 
 
-def test_v7d_pre_release_done_lane_settles_and_reopens(tmp_path):
+def test_v7d_pre_release_done_lane_keeps_intent(tmp_path):
     root = tmp_path / 'memory'
     async def body(env):
-        # A done lane with no unfinished work (closed by hand before the rule shipped)
-        # is settled at the first certain refresh, then reopens on a new goal.
         lane = await build_lane(env, root, key='stream:v7d', goal='g', items=[('i1', 'completed')])
         lid = lane['lane_id']
         closed = await seed_legacy_done(env, lane)
         assert closed['work_state_reason'] == 'fd'
         result = await lifecycle(env)
-        assert lid in result['settled']
-        assert (await lane_now(env, lid))['work_state_reason'] == 'goals_done'
+        assert lid not in result['settled']
+        assert (await lane_now(env, lid))['work_state_reason'] == 'fd'
         write_goal(root, lid, 'again')
         await reconcile(env.store, scanner(root))
         await lifecycle(env)
-        assert (await lane_now(env, lid))['work_state'] == 'paused'
+        assert (await lane_now(env, lid))['work_state'] == 'done'
     run(body, str(tmp_path / 'v7d.db'))
 
 

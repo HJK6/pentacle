@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import yaml
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,8 +49,11 @@ def read_work_candidate(folder: Path, status: str, *, now: float, quiet_s: float
     unsettled = (before != after or any(now - p.stat().st_mtime < quiet_s for p in paths)
                  or not all(text.strip() for text in texts))
     digest = hashlib.sha256(json.dumps([status, *texts], ensure_ascii=False).encode()).hexdigest()
+    # Desk identity affects only analysis custody, never the source revision.
+    desk = os.environ.get("PENTACLE_ASSISTANT_PRIMARY_NAME", "").strip().casefold() if status == "analysis" else None
     from .checkpoint_policy import policy_revision
     if (not unsettled and previous is not None and previous.get("quality") == "fresh"
+            and previous.get("_analysis_desk_key") == desk
             and previous.get("path") == str(folder) and previous.get("source_hash") == digest):
         if previous.get("facts", {}).get("checkpoint_policy_revision") == policy_revision():
             return copy.deepcopy(previous)
@@ -67,8 +71,13 @@ def read_work_candidate(folder: Path, status: str, *, now: float, quiet_s: float
     if unsettled:
         return {"spec_id": identity, "quality": "stale", "error": "work_files_unsettled", "path": str(folder)}
     facts = parse_work_facts(*texts, status)
+    if status == "analysis":
+        owner = fm.get("owner")
+        facts["_analysis_desk"] = bool(desk and isinstance(owner, str) and owner.strip().casefold() == desk
+                                       and load_frontmatter(texts[1]).get("owner") == owner)
     facts["title"] = facts["title"] if isinstance(facts["title"], str) else None
     return {"spec_id": identity, "quality": "fresh", "facts": facts,
+            **({"_analysis_desk_key": desk} if desk is not None else {}),
             "source_hash": digest, "path": str(folder), "error": None,
             "document_revisions": {name: hashlib.sha256(content).hexdigest()
                                    for name, content in zip(("spec.md", "summary.md"), contents)}}
@@ -101,6 +110,10 @@ def advance_observation(spec_id: str, previous: dict | None, candidate: dict, *,
     change = None
     if quality == "fresh":
         facts = {"estimate_exempt": False, **candidate["facts"]}
+        if facts.pop("_analysis_desk", False):
+            record["analysis_desk"] = True
+        else:
+            record.pop("analysis_desk", None)
         material = old is not None and any(old.get(k) != facts.get(k) for k in MATERIAL_FIELDS)
         rev = record["member"]["obs_rev"] + int(material)
         source_changed = (timestamp(now) if record.get("source_hash") != candidate["source_hash"]

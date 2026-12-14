@@ -75,10 +75,10 @@ async def walk(env, root, *, gated):
     await finish(env, root, "o1", "epic_o")
     await step()                                    # opened completes
     await finish(env, root, "h1", "epic_h")
-    await step()                                    # held settles
+    await step()                                    # manual close retains its reason
     write_item(root, "c2", status="in_progress", epic="epic_c")
     await reconcile(env.store, scanner(root))
-    await step()                                    # closed reopens
+    await step()                                    # closed stays closed
     await step()                                    # quiet
     assert {opened["lane_id"], closed["lane_id"], held["lane_id"]} <= {lane["lane_id"] for lane in (await rows(env.store))[0]}
     return steps, await rows(env.store)
@@ -94,7 +94,7 @@ def test_gate_no_matches_a_writer_pass_and_transitions_match_the_writer(tmp_path
         run(body, str(tmp_path / str(gated) / "walk.db"))
     (gated_steps, gated_rows), (writer_steps, writer_rows) = outcomes[True], outcomes[False]
     assert [result for _, result in gated_steps] == [result for _, result in writer_steps]
-    assert [result != EMPTY for _, result in gated_steps] == [True, False, True, True, True, False]
+    assert [result != EMPTY for _, result in gated_steps] == [True, False, True, False, False, False]
     # Exactly one writer transaction for a real transition, none for a quiet pass.
     assert [count for count, _ in gated_steps] == [int(result != EMPTY) for _, result in gated_steps]
     assert gated_rows == writer_rows

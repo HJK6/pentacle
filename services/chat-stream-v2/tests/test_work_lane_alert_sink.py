@@ -274,11 +274,21 @@ async def test_restart_after_real_sink_commit_before_ref_latch_is_idempotent(tmp
 async def test_clear_then_recur_uses_new_fact_and_digest(tmp_path, monkeypatch, kind):
     monkeypatch.setenv("PENTACLE_FRONT_DESK_DIGEST_ENABLED", "0")
     async with subject(tmp_path) as s:
-        await adopt(s, kind=kind)
+        lane = await adopt(s, kind=kind)
         await drain(s)
         await s.queue.drain_once()
         await seed_observations(s.store, [member("in_progress")])
         await drain(s)
+        if kind == "completed":
+            closed = (await s.store.get_work_lane(lane["lane_id"]))["lane"]
+            assert closed["work_state"] == "done"
+            await s.store.apply_work_lane_operation(
+                stream_id="fixture:assistant", request_id="reopen", operation="set_state",
+                lane_id=lane["lane_id"], expected_lane_version=closed["version"],
+                payload={"to": "paused", "reason": "New scope", "next_action": "Verify"},
+                actor_stream_id="fixture:v2-test", actor_generation=s.origin["session_generation"],
+                binding_name=s.composite.config.name, env_binding=s.composite._env_binding())
+            await drain(s)
         advance_error_alert_clock(s.queue)
         await s.queue.drain_once()
         assert len(s.provider.pastes) == 1
@@ -338,7 +348,7 @@ async def test_held_across_fd_rebind_delivers_once(tmp_path, monkeypatch, kind, 
 
 
 @pytest.mark.asyncio
-# Completed episodes now recur only through the lifecycle (a settled lane reopens
+# Completed episodes now recur only through the lifecycle (the desk reopens the lane
 # then recompletes), covered by test_clear_then_recur; the direct episode-pass
 # clear/recur under a held sink applies to the still-periodic estimate_missing.
 @pytest.mark.parametrize("kind", ["estimate_missing"])
