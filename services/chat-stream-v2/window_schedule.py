@@ -985,7 +985,7 @@ class WindowSchedule:
         include_prompt = kind == "operator" or row.get("owner_stream_id") == actor or row.get("owner_service_actor") == actor
         schedule = _project_schedule(row, include_prompt=include_prompt)
         key = question_guard.SCHEDULE_PREFIX + str(row["schedule_id"])
-        bound = await self.store.submit(lambda conn: question_guard._load(conn, key))
+        bound = await self.store.read_feature(lambda conn: question_guard._load(conn, key))
         if bound is not None:
             # Readback of the guard and its committed decision for the owner and operator.
             schedule["question_guard"] = question_guard.QuestionGuard.public(bound)

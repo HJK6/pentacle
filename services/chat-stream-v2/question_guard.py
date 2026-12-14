@@ -32,7 +32,7 @@ import sqlite3
 import unicodedata
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from sessions import VerbError
 
@@ -119,6 +119,10 @@ def _index(conn: sqlite3.Connection, question_id: str) -> list[str]:
     return list((_load(conn, QUESTION_PREFIX + question_id) or {}).get("bindings") or [])
 
 
+def _bindings_tx(conn: sqlite3.Connection, question_id: str) -> list[tuple[str, dict[str, Any]]]:
+    return [(key, b) for key in _index(conn, question_id) if (b := _load(conn, key)) is not None]
+
+
 def derive(binding: dict[str, Any], question: dict[str, Any] | None) -> dict[str, Any] | None:
     """The decision the committed answer supports, or None while it still waits."""
     if question is None:
@@ -152,18 +156,23 @@ class QuestionGuard:
         self.store = store
         self.notify = notify
 
+    # -- the one writer caller (FEATURE-RULES.md, approved exception) --------
+
+    async def write(self, op: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Every guard write outside an existing writer transaction, and the guard's reads
+        that decide an effect or run under Notify's host-transfer lock."""
+        return await self.store.submit(op)
+
     # -- reads -------------------------------------------------------------
 
     async def _question_for(self, question_id: str) -> dict[str, Any] | None:
         return await self.notify._db.call("get_agent_question", question_id)
 
     async def _binding(self, key: str) -> dict[str, Any] | None:
-        return await self.store.submit(lambda conn: _load(conn, key))
+        return await self.write(lambda conn: _load(conn, key))
 
     async def bindings_for(self, question_id: str) -> list[tuple[str, dict[str, Any]]]:
-        def op(conn):
-            return [(key, b) for key in _index(conn, question_id) if (b := _load(conn, key)) is not None]
-        return await self.store.submit(op)
+        return await self.write(lambda conn: _bindings_tx(conn, question_id))
 
     async def is_guarded(self, question_id: str) -> bool:
         return bool(await self.bindings_for(question_id))
@@ -293,7 +302,7 @@ class QuestionGuard:
             except Exception:
                 conn.rollback()
                 raise
-        return await self.store.submit(op)
+        return await self.write(op)
 
     async def reconcile_question(self, question_id: str) -> int:
         """Copy the committed answer's decision onto each undecided binding; returns writes."""
@@ -322,7 +331,8 @@ class QuestionGuard:
                 (SCHEDULE_PREFIX + "*", SPAWN_PREFIX + "*")).fetchall()
             return sorted({json.loads(row[0])["question_id"] for row in rows})
         written = 0
-        for question_id in await self.store.submit(op):
+        # Candidates only: each copy revalidates the binding in its own write.
+        for question_id in await self.store.read_feature(op):
             written += await self.reconcile_question(question_id)
         return written
 
@@ -362,7 +372,7 @@ class QuestionGuard:
                     except Exception:
                         conn.rollback()
                         raise
-                binding = await self.store.submit(op)
+                binding = await self.write(op)
             elif (binding["question_id"] != question_id
                   or binding["action_sha256"] != action_digest(logical_action(msg))):
                 raise VerbError("question_guard_conflict", "this request is already bound to another action")
@@ -396,7 +406,7 @@ class QuestionGuard:
                 "actor_trusted,meta_json FROM v2_send_receipts WHERE request_id=? OR optimistic_id=? ORDER BY rowid",
                 (message_id, message_id)).fetchall()]
             return rows
-        rows = await self.store.read_feature(op)
+        rows = await self.write(op)
         identities = {(r["to_stream_id"], r["request_id"]) for r in rows}
         if len(identities) != 1:
             return None  # unknown, or an ID that names two messages
@@ -546,4 +556,4 @@ class QuestionGuard:
             except Exception:
                 conn.rollback()
                 raise
-        return await self.store.submit(op)
+        return await self.write(op)
