@@ -976,10 +976,36 @@ class Satellite:
         self._chat_ack_offsets.pop(key, None)
         self._recovering[tail.binding['checkpoint_id']] = tail
 
+    @staticmethod
+    def _chat_tail_finished(tail):
+        """A retained source with nothing left to recover: drained to EOF or gone."""
+        if (tail.recovery_gap or tail.recovery_range is not None
+                or tail.partial_tail_bytes or tail.offset < tail.observed_size):
+            return False
+        try:
+            return (os.path.getsize(tail.path) == tail.offset
+                    and tail.recovery_parent.get('end') == tail.offset)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
     def _save_chat_checkpoint(self):
         if getattr(self, '_chat_gap', ''):
             return
         from dataclasses import asdict
+        retained = [t for t in [*self._recovering.values(), *self._tails.values()] if t.path]
+        if len(retained) > chat_recovery.MAX_SOURCES:
+            # The loader refuses more; retire finished sources, never live tails.
+            for key, tail in list(self._recovering.items()):
+                if self._chat_tail_finished(tail):
+                    self._recovering.pop(key)
+            retained = [t for t in [*self._recovering.values(), *self._tails.values()] if t.path]
+            if len(retained) > chat_recovery.MAX_SOURCES:
+                # Keep the last loadable checkpoint on disk and report the gap.
+                self._chat_gap = 'checkpoint_over_capacity'
+                log.error('chat recovery gap: %s (%d sources)', self._chat_gap, len(retained))
+                return
         sources = []
         for tail, live in [*((t, False) for t in self._recovering.values()),
                            *((t, True) for t in self._tails.values())]:
@@ -1006,11 +1032,27 @@ class Satellite:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _source_file_birth(path):
+        """[st_ino, st_birthtime], or None where the OS keeps no birth time (Linux)."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        birth = getattr(stat, 'st_birthtime', None)
+        return None if birth is None else [stat.st_ino, birth]
+
     def _capture_chat_source(self, tail):
         """Keep an integrity anchor for the retained bytes before sending."""
-        if tail.binding and self._source_file_identity_digest(tail.path) != tail.binding['file_digest']:
-            tail.recovery_gap = 'source_file_replaced'
-            return
+        if tail.binding:
+            birth = self._source_file_birth(tail.path)
+            if self._source_file_identity_digest(tail.path) == tail.binding['file_digest']:
+                # Local-only: a boot may renumber st_dev, never inode or birth time.
+                if birth is not None:
+                    tail.binding.setdefault('file_identity', birth)
+            elif birth is None or tail.binding.get('file_identity') != birth:
+                tail.recovery_gap = 'source_file_replaced'
+                return
         size = os.path.getsize(tail.path)
         if tail.observed_size and (size < tail.observed_size or
                 self._prefix_digest(tail.path, tail.observed_size) != tail.observed_digest):
@@ -1031,6 +1073,7 @@ class Satellite:
                 self._capture_chat_source(tail)
                 if tail.recovery_gap:
                     continue
+                wire = {k: v for k, v in tail.binding.items() if k != 'file_identity'}
                 if tail.recovery_range is None:
                     if tail.recovery_parent:
                         # Live ACKs may have moved farther ahead; replay that
@@ -1064,14 +1107,14 @@ class Satellite:
                 if tail.offset >= fixed['end']:
                     # Empty ranges and lost final ACKs still need their durable
                     # handoff response. Never discard proof before that receipt.
-                    self._pass_recovery.append({**tail.binding, 'range_id': tail.recovery_range_id,
+                    self._pass_recovery.append({**wire, 'range_id': tail.recovery_range_id,
                         'predecessor': tail.recovery_parent, 'range': fixed,
                         'from_offset': tail.offset, 'next_offset': tail.offset})
                     continue
                 before = len(events)
                 pending, _ = self._collect_stream(tail, budget, events)
                 budget -= len(events) - before
-                self._pass_recovery.append({**tail.binding, 'range_id': tail.recovery_range_id,
+                self._pass_recovery.append({**wire, 'range_id': tail.recovery_range_id,
                         'predecessor': tail.recovery_parent, 'range': fixed,
                     'from_offset': tail.offset, 'next_offset': pending})
                 if pending != tail.offset:
@@ -1856,6 +1899,9 @@ class Satellite:
                 except OSError:
                     continue
                 tail.binding = {key: value for key, value in binding.items() if key != 'status'}
+                birth = self._source_file_birth(tail.path)
+                if birth is not None:
+                    tail.binding['file_identity'] = birth
                 # A source binding remains useful proof even when independent
                 # usage admission keeps delivery behind. Conservatively replay
                 # from the lesser proven prefix; never outrun delivery.
