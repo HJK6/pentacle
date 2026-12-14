@@ -212,6 +212,10 @@ class NotificationResolutionInProgress(NotificationStoreError):
     """Raised when an identical external-effect resolution is still claimed."""
 
 
+class AnswerSourceReused(NotificationStoreError):
+    """The verified chat message already answered another question."""
+
+
 class InvalidNotification(NotificationStoreError):
     """Raised on invalid create/resolve input (bad severity, action, etc.)."""
 
@@ -683,8 +687,9 @@ def _canonical_resolution_intent(
     custom_text: str | None,
     note: str | None,
     effective_spawn_spec: dict[str, Any] | None = None,
+    source_message_id: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    intent = {
         "notification_id": notification_id,
         "action_id": action_id,
         "action_kind": action_kind,
@@ -696,6 +701,11 @@ def _canonical_resolution_intent(
         "note": note,
         "effective_spawn_spec": effective_spawn_spec,
     }
+    if source_message_id is not None:
+        # A verified chat source is part of the answer's identity: a retry with
+        # another source is a conflict, never a silent replay.
+        intent["source_message_id"] = source_message_id
+    return intent
 
 
 def _intent_from_resolution(notification_id: str, resolution: dict[str, Any]) -> dict[str, Any]:
@@ -2049,6 +2059,7 @@ class NotificationStore(ErrorNotificationMixin):
         actor_provenance: dict[str, Any] | None = None,
         v2_answer_delivery: dict[str, Any] | None = None,
         expected_question_owner: tuple[str, str | None] | None = None,
+        answer_source: dict[str, Any] | None = None,
         now: str | None = None,
     ) -> dict:
         """Resolve an ``open`` notification via an operator/system action.
@@ -2103,6 +2114,12 @@ class NotificationStore(ErrorNotificationMixin):
             resolution["custom_text"] = custom_text
         if effective_spawn_spec is not None:
             resolution["effective_spawn_spec"] = effective_spawn_spec
+        source_message_id = None
+        if answer_source is not None:
+            if not isinstance(answer_source, dict) or not isinstance(answer_source.get("message_id"), str):
+                raise InvalidNotification("answer_source must name its message")
+            source_message_id = answer_source["message_id"]
+            resolution["source"] = answer_source
 
         with self._lock:
             self._require_open()
@@ -2134,6 +2151,7 @@ class NotificationStore(ErrorNotificationMixin):
                     custom_text=custom_text,
                     note=note,
                     effective_spawn_spec=effective_spawn_spec,
+                    source_message_id=source_message_id,
                 )
                 if existing_intent == requested_intent and row["state"] in TERMINAL_STATES:
                     replayed = self._get_locked(notification_id)
@@ -2178,6 +2196,7 @@ class NotificationStore(ErrorNotificationMixin):
                                 "selections": [],
                                 "text": text,
                                 "note": note,
+                                **({"source": answer_source} if answer_source is not None else {}),
                             },
                         )
                     else:
@@ -2196,6 +2215,7 @@ class NotificationStore(ErrorNotificationMixin):
                                 "custom_text": custom_text,
                                 "value": value,
                                 "choice": choice,
+                                **({"source": answer_source} if answer_source is not None else {}),
                             },
                         )
             if (normalized_answer is None and isinstance(v2_answer_delivery, dict)
@@ -2222,8 +2242,15 @@ class NotificationStore(ErrorNotificationMixin):
                 custom_text=custom_text,
                 note=note,
                 effective_spawn_spec=effective_spawn_spec,
+                source_message_id=source_message_id,
             )
             resolution["canonical_intent"] = canonical_intent
+            source_marker = None
+            if answer_source is not None:
+                source_marker = f"answer_source:{answer_source.get('to_stream_id') or ''}:{source_message_id}"
+                if self._conn.execute("SELECT 1 FROM notification_markers WHERE marker=?",
+                                      (source_marker,)).fetchone() is not None:
+                    raise AnswerSourceReused(source_message_id)
             if normalized_answer is not None and row["answer_to_stream_id"]:
                 resolution["delivery_status"] = "pending"
                 if v2_answer_delivery is not None:
@@ -2250,6 +2277,11 @@ class NotificationStore(ErrorNotificationMixin):
                     """,
                     (new_state, resolution_json, ts, ts, notification_id),
                 )
+                if source_marker is not None:
+                    # One-shot: a verified chat message answers one question only.
+                    self._conn.execute(
+                        "INSERT INTO notification_markers(marker,cutoff,counts,created_at) VALUES (?,?,?,?)",
+                        (source_marker, None, json.dumps({"notification_id": notification_id}), ts))
                 if normalized_answer is not None and question is not None:
                     envelope = dict(question.get("envelope") or {})
                     envelope.update({"updated_at": ts, "answered_at": ts, "answer": normalized_answer})

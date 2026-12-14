@@ -173,3 +173,73 @@ def test_concurrent_authority_change_and_fresh_question_do_not_deadlock(tmp_path
                 await notify.stop()
                 await composite.stop()
     asyncio.run(exercise(value_kind))
+
+
+# ---- a bound question follows its verified successor (spec_pentacle__chat_answer_dependency_2026_12) ----
+
+import question_guard_support as qg  # noqa: E402
+
+SUCCESSOR, SUCCESSOR_GENERATION = "hosta:successor", "gen-successor-1"
+
+
+def test_handoff_moves_the_release_authority_and_revokes_the_predecessor(tmp_path):
+    async def go():
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            qid = question["question_id"]
+            reply = await qg.insert_schedule(s.surface, qid, question_permit_value="approve")
+            digest = qg.action_sha(reply)
+            moved = await s.notify.transfer_questions_for_handoff(
+                {"stream_id": qg.OWNER, "session_generation": qg.GENERATION},
+                {"stream_id": SUCCESSOR, "session_generation": SUCCESSOR_GENERATION})
+            assert moved == 1
+            body = "approve once the successor confirms the plan"
+            # The operator now talks to the successor; its relay is the verified one.
+            source = await qg.seed_operator_message(s.store, body, to_stream_id=SUCCESSOR)
+            stale = await qg.relay_answer(s.notify, qid, text=body, source=source)
+            assert stale["type"] == "prompt.error"
+            answered = await qg.relay_answer(s.notify, qid, text=body, source=source,
+                                             stream_id=SUCCESSOR, generation=SUCCESSOR_GENERATION)
+            assert answered["type"] == "prompt.answer.ok", answered
+            old = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="permit")
+            assert old["error"] == "question_unauthorized"
+            new = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="permit",
+                                       stream_id=SUCCESSOR, generation=SUCCESSOR_GENERATION)
+            assert new["type"] == "prompt.disposition.ok", new
+            assert new["receipt"]["actor_stream_id"] == SUCCESSOR
+    asyncio.run(go())
+
+
+@pytest.mark.skip(reason=(
+    "journey 5 pending: runs once on the rehearsal build after spec_pentacle__lane_integrity_2026_12, "
+    "this spec and spec_pentacle__delivery_outcome_closed_sender_2026_12 have landed; one shared receipt"))
+def test_journey_5_shared_handoff_receipt():
+    """Assertions for the one shared receipt (spec Plan 5, custom criterion 5).
+
+    Run against the rehearsal build's receipt file named by the delivery lead:
+    1. execution handoff into a Closed lane and into a Parked lane is refused;
+    2. assignment-only handoff transfers custody without starting work;
+    3. the analysis owner or return plan survives the transfer;
+    4. one open question, its bound action and the promised follow-up move to the successor;
+    5. a stale release from the predecessor is refused;
+    6. failed delivery after sender closure is recovered exactly once to the successor or Bart;
+    7. a valid response reaches only the current owner and releases eligible work once.
+    """
+    import os
+    receipt_path = os.environ["PENTACLE_JOURNEY5_RECEIPT"]
+    with open(receipt_path, encoding="utf-8") as handle:
+        receipt = json.load(handle)
+    lane = receipt["lane"]
+    assert lane["closed_execution_handoff"]["refused"] is True
+    assert lane["parked_execution_handoff"]["refused"] is True
+    assert lane["assignment_only_handoff"]["custody_transferred"] is True
+    assert lane["assignment_only_handoff"]["work_started"] is False
+    assert lane["analysis_owner_or_return_plan_survived"] is True
+    chat = receipt["chat"]
+    assert chat["moved"]["question_id"] and chat["moved"]["action_sha256"] and chat["moved"]["follow_up"]
+    assert chat["moved"]["owner"] == receipt["successor"]
+    assert chat["stale_release"]["error"] == "question_unauthorized"
+    recoveries = chat["delivery_recovery"]
+    assert len(recoveries) == 1 and recoveries[0]["to"] in {receipt["successor"], receipt["bart"]}
+    assert chat["response"]["delivered_to"] == [receipt["successor"]]
+    assert chat["release"]["starts"] == 1

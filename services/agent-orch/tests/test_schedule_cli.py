@@ -374,7 +374,7 @@ def test_spawn_parser_fresh_schedule_matrix_is_total_over_live_actions():
             "--qa-spec-id", "--qa-surface", "--qa-cycle",
             "--no-reparent-children", "--parent", "--top-level",
             "--self-close-on-completion", "--no-self-close-on-completion",
-            "--no-watch", "--account",
+            "--no-watch", "--account", "--question-id", "--permit-option", "--confirm-token",
             "--initial-prompt", "--initial-prompt-file",
         },
         "timing": {"--at", "--delay"},
@@ -634,3 +634,33 @@ def test_public_schedule_read_omits_unusable_receipt_guidance(monkeypatch, tmp_p
     assert "recovery" not in json.loads(captured.out)
     assert "receipt" not in captured.err
     assert "<request-id>" not in captured.err
+
+
+# ---- a scheduled start guarded by one question (spec_pentacle__chat_answer_dependency_2026_12) ----
+
+def test_scheduled_spawn_carries_the_question_guard(monkeypatch, tmp_path, capsys):
+    captured: dict = {}
+    _install_spawn_fakes(monkeypatch, tmp_path, captured)
+    rc = cli.spawn(_spawn_args(handoff=False, delay="2m", question_id="q-guarded",
+                               question_permit_value="approve", question_confirm_token=None))
+    assert rc == 0
+    payload = captured["payload"]
+    assert payload["question_id"] == "q-guarded" and payload["question_permit_value"] == "approve"
+    assert "question_confirm_token" not in payload
+    json.loads(capsys.readouterr().out)
+
+
+def test_unguarded_scheduled_spawn_sends_no_guard_fields(monkeypatch, tmp_path, capsys):
+    captured: dict = {}
+    _install_spawn_fakes(monkeypatch, tmp_path, captured)
+    assert cli.spawn(_spawn_args(handoff=False, delay="2m")) == 0
+    assert not {"question_id", "question_permit_value", "question_confirm_token"} & set(captured["payload"])
+    capsys.readouterr()
+
+
+def test_spawn_parser_accepts_question_guard_flags():
+    args = cli.build_parser().parse_args([
+        "spawn", "--provider", "codex", "--question-id", "q-1", "--permit-option", "approve",
+        "--confirm-token", "ship-it-7", "--delay", "5m", "--objective", "Guarded start"])
+    assert (args.question_id, args.question_permit_value, args.question_confirm_token) == (
+        "q-1", "approve", "ship-it-7")

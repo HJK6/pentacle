@@ -480,3 +480,36 @@ def test_broadcast_keeps_composite_capability_groups_separate() -> None:
     for events_mode in ("summary", "full"):
         for capable_first in (False, True):
             asyncio.run(_go(events_mode, capable_first))
+
+
+# ---- composite replies keep their proxy and carry a server-derived source ----
+
+def test_composite_reply_proxy_carries_its_own_operator_message_as_source() -> None:
+    """spec_pentacle__chat_answer_dependency_2026_12: the explicit composite route is preserved."""
+    async def _go() -> None:
+        server = assemble_server()
+        seen: list[dict] = []
+
+        class _Recorder:
+            async def prompt(self, msg):
+                seen.append(dict(msg))
+                return {"type": "prompt.answer.ok"}
+
+        server.notify = _Recorder()
+        operator = {"operator_authenticated": True, "operator_principal": "operator:cred"}
+        reply = await server._assistant_question_answer(
+            "q-composite", "yes, go ahead",
+            {"request_id": "send-composite-1", "text": "yes, go ahead", "_auth_context": operator},
+        )
+        assert reply["ok"] is True
+        sent = seen[0]
+        assert sent["_auth_context"]["assistant_composite_question_answer_proxy"] is True
+        assert "source_message_id" not in sent  # never a wire claim
+        assert sent["_answer_source"] == {"message_id": "send-composite-1", "body": "yes, go ahead",
+                                          "verified": True, "route": "assistant_composite_reply"}
+        # A forged internal source from a client frame is stripped by the answer path.
+        unauthorized = await server._assistant_question_answer(
+            "q-composite", "yes", {"request_id": "send-composite-2", "_auth_context": {}})
+        assert unauthorized["ok"] is False and len(seen) == 1
+
+    asyncio.run(_go())

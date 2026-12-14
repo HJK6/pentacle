@@ -144,3 +144,459 @@ def test_registered_broadcast_recipient_gets_schedule_frames_only_after_operator
         ]
 
     asyncio.run(go())
+
+
+# ---- chat answers that guard one dependent scheduled start (spec_pentacle__chat_answer_dependency_2026_12) ----
+
+import question_guard_support as qg  # noqa: E402
+from sessions import VerbError  # noqa: E402
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+async def _held_and_due(s, question_id, *, seconds_ago=120, **extra):
+    reply = await qg.insert_schedule(s.surface, question_id, **extra)
+    assert reply["type"] == "schedule.insert.ok", reply
+    await qg.make_overdue(s.store, reply["schedule"]["schedule_id"], seconds_ago=seconds_ago)
+    return reply
+
+
+def test_before_card_replay_relays_prose_and_permits_one_start(tmp_path) -> None:
+    """Journey 1: the operator answers in chat; the card clears; one start follows."""
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            qid = question["question_id"]
+            guarded = await _held_and_due(s, qid, question_permit_value="approve")
+            sid = guarded["schedule"]["schedule_id"]
+            digest = qg.action_sha(guarded)
+            assert digest and guarded["schedule"]["question_guard"]["question_id"] == qid
+            unrelated = await _held_and_due(s, None, objective="Unrelated work", seconds_ago=60)
+            await qg.one_due_pass(s.surface)
+            # Unrelated work completes while the question waits; the guarded start does not.
+            assert qg.fired(s.spawn) == [f"schedule:{unrelated['schedule']['schedule_id']}:1"]
+            assert (await qg.schedule_row(s.store, sid))["state"] == "pending"
+            assert await qg.dispatch_count(s.store, sid) == 0
+
+            source = await qg.seed_operator_message(s.store, qg.BEFORE_CARD_TEXT, request_id=qg.BEFORE_CARD_SOURCE)
+            answered = await qg.relay_answer(s.notify, qid, text=qg.BEFORE_CARD_TEXT, source=source)
+            assert answered["type"] == "prompt.answer.ok", answered
+            card = await qg.question_state(s.notify, qid)
+            assert card["state"] == "answered"
+            assert card["answer"]["custom_text"] == qg.BEFORE_CARD_TEXT
+            assert card["answer"]["source"]["message_id"] == qg.BEFORE_CARD_SOURCE
+            # Reconnected clients see no open card for it.
+            snapshot = await s.notify.snapshot_notifications()
+            assert question["notification_id"] not in [n["notification_id"] for n in snapshot]
+            listed = await s.notify.notification({"type": "notification.list", "request_id": "after",
+                                                  "notification_ids": [question["notification_id"]]})
+            assert listed["notifications"][0]["state"] != "open"
+            # Prose alone grants nothing.
+            await qg.one_due_pass(s.surface)
+            assert (await qg.schedule_row(s.store, sid))["state"] == "pending"
+
+            permit = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="permit",
+                                          reason="Approves this build with Our and Sai Claude; the requesting "
+                                                 "chat stays advisor and final reviewer")
+            assert permit["type"] == "prompt.disposition.ok", permit
+            replay = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="permit",
+                                          reason="Approves this build with Our and Sai Claude; the requesting "
+                                                 "chat stays advisor and final reviewer")
+            assert replay["receipt"] == permit["receipt"]
+            await qg.one_due_pass(s.surface)
+            await qg.one_due_pass(s.surface)
+            assert qg.fired(s.spawn).count(f"schedule:{sid}:1") == 1
+            assert (await qg.schedule_row(s.store, sid))["state"] == "fired"
+    _run(go())
+
+
+def test_nine_held_rows_do_not_starve_one_unrelated_due_row(tmp_path) -> None:
+    """Journey 4: held rows are filtered before the eight-row due limit."""
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            held = []
+            for index in range(9):
+                question = await qg.seed_question(s.notify)
+                held.append(await _held_and_due(s, question["question_id"], seconds_ago=600 - index,
+                                                question_permit_value="approve",
+                                                objective=f"Held start {index}"))
+            unrelated = await _held_and_due(s, None, objective="Unrelated due work", seconds_ago=30)
+            await qg.one_due_pass(s.surface)
+            assert qg.fired(s.spawn) == [f"schedule:{unrelated['schedule']['schedule_id']}:1"]
+            for reply in held:
+                sid = reply["schedule"]["schedule_id"]
+                row = await qg.schedule_row(s.store, sid)
+                assert row["state"] == "pending" and row["generation"] == 1
+                assert await qg.dispatch_count(s.store, sid) == 0
+    _run(go())
+
+
+def test_manual_run_of_a_held_start_defers_without_an_attempt(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            reply = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = reply["schedule"]["schedule_id"]
+            run = {"type": "schedule.run", "request_id": str(qg.uuid.uuid4()), "schedule_id": sid,
+                   "from_stream_id": qg.OWNER, "_auth_context": qg.auth(qg.OWNER)}
+            with pytest.raises(VerbError) as refused:
+                await s.surface.schedule_run(run)
+            assert refused.value.code == "question_pending"
+            assert refused.value.extra.get("reasons") == ["question_pending"]
+            row = await qg.schedule_row(s.store, sid)
+            assert row["state"] == "pending" and row["generation"] == 1
+            assert await qg.dispatch_count(s.store, sid) == 0 and s.spawn.calls == []
+    _run(go())
+
+
+@pytest.mark.parametrize("ending", ["decline", "cancel", "dismiss", "expire", "snooze"])
+def test_refusal_cancel_skip_expiry_and_snooze_never_release(tmp_path, ending) -> None:
+    """Journey 2: only a permitting decision releases the bound start."""
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            qid = question["question_id"]
+            reply = await _held_and_due(s, qid, question_permit_value="approve")
+            sid = reply["schedule"]["schedule_id"]
+            if ending == "decline":
+                assert (await qg.card_answer(s.notify, question, "decline"))["type"] == "notification.resolve.ok"
+            elif ending == "cancel":
+                cancelled = await s.notify.prompt({"type": "prompt.cancel", "request_id": "cancel",
+                                                   "question_id": qid, "_auth_context": qg.relay_auth()})
+                assert cancelled["type"] == "prompt.cancel.ok", cancelled
+            elif ending == "dismiss":
+                dismissed = await s.notify.notification({
+                    "type": "notification.resolve", "request_id": "dismiss",
+                    "notification_id": question["notification_id"], "action_kind": "resolved",
+                    "_auth_context": dict(qg.OPERATOR_AUTH)})
+                assert dismissed["type"] == "notification.resolve.ok", dismissed
+            elif ending == "expire":
+                await s.notify._db.call("expire_open_questions_for_producer", qg.OWNER)
+            else:
+                snoozed = await s.notify.prompt({"type": "prompt.snooze", "request_id": "snooze",
+                                                 "question_id": qid,
+                                                 "until": qg.iso(qg.datetime.now(qg.timezone.utc) + qg.timedelta(minutes=30)),
+                                                 "_auth_context": dict(qg.OPERATOR_AUTH)})
+                assert snoozed["type"].startswith("prompt.snooze"), snoozed
+            await qg.one_due_pass(s.surface)
+            await qg.one_due_pass(s.surface)
+            assert s.spawn.calls == []
+            assert await qg.dispatch_count(s.store, sid) == 0
+            row = await qg.schedule_row(s.store, sid)
+            assert row["state"] == ("pending" if ending == "snooze" else "cancelled")
+    _run(go())
+
+
+def test_qualified_prose_keeps_conditions_and_needs_a_matching_disposition(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            qid = question["question_id"]
+            reply = await _held_and_due(s, qid, question_permit_value="approve")
+            sid, digest = reply["schedule"]["schedule_id"], qg.action_sha(reply)
+            body = "approve, but only after the lane lands"
+            source = await qg.seed_operator_message(s.store, body)
+            assert (await qg.relay_answer(s.notify, qid, text=body, source=source))["type"] == "prompt.answer.ok"
+            answer = (await qg.question_state(s.notify, qid))["answer"]
+            assert answer["custom_text"] == body and answer["source"]["body"] == body
+            # Mismatched digest, wrong actor and a selection-only claim are refused.
+            wrong = await qg.disposition(s.notify, qid, source=source, action_sha256="0" * 64, decision="permit")
+            assert wrong["type"] == "prompt.error" and wrong["error"] == "disposition_mismatch"
+            stranger = await qg.disposition(s.notify, qid, source=source, action_sha256=digest,
+                                            decision="permit", stream_id="hosta:participant")
+            assert stranger["error"] == "question_unauthorized"
+            other_source = await qg.seed_operator_message(s.store, body)
+            mismatched = await qg.disposition(s.notify, qid, source=other_source, action_sha256=digest,
+                                              decision="permit")
+            assert mismatched["error"] == "disposition_mismatch"
+            # Condition unmet: the owner denies; the denial is final for this action.
+            deny = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="deny",
+                                        reason="the lane has not landed")
+            assert deny["type"] == "prompt.disposition.ok"
+            conflict = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="permit")
+            assert conflict["error"] == "disposition_conflict"
+            await qg.one_due_pass(s.surface)
+            assert s.spawn.calls == [] and (await qg.schedule_row(s.store, sid))["state"] == "cancelled"
+            # One narrower successor may bind under the same question and source, and needs its own permit.
+            successor = await _held_and_due(s, qid, objective="Narrower start after the lane lands")
+            assert successor["schedule"]["question_guard"]["predecessor_action_sha256"] == digest
+            with pytest.raises(VerbError) as second:
+                await _held_and_due(s, qid, objective="A third action")
+            assert second.value.code == "question_guard_conflict"
+            await qg.one_due_pass(s.surface)
+            assert s.spawn.calls == []
+            met = await qg.disposition(s.notify, qid, source=source, action_sha256=qg.action_sha(successor),
+                                       decision="permit", reason="the lane has landed")
+            assert met["type"] == "prompt.disposition.ok"
+            await qg.one_due_pass(s.surface)
+            assert qg.fired(s.spawn) == [f"schedule:{successor['schedule']['schedule_id']}:1"]
+    _run(go())
+
+
+def test_restart_and_lost_notification_reconcile_from_the_answer_store(tmp_path) -> None:
+    """Journey 4: the decision is refreshed from durable records after a lost wake or restart."""
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            reply = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = reply["schedule"]["schedule_id"]
+            # The card is answered while the guard hook is not wired (a lost notification).
+            guard, s.notify.question_guard = s.notify.question_guard if hasattr(s.notify, "question_guard") else None, None
+            assert (await qg.card_answer(s.notify, question, "approve"))["type"] == "notification.resolve.ok"
+            s.notify.question_guard = guard
+            restarted = qg.WindowSchedule(s.store, qg.FakeSessions(), qg.FakeComms(), s.spawn, local_host="hosta")
+            restarted.mark_store_ready()
+            restarted.question_guard = guard
+            await qg.one_due_pass(restarted)
+            await qg.one_due_pass(restarted)
+            assert qg.fired(s.spawn) == [f"schedule:{sid}:1"]
+    _run(go())
+
+
+def test_binding_is_part_of_schedule_idempotency(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            other = await qg.seed_question(s.notify)
+            message = qg.schedule_message(question["question_id"], question_permit_value="approve")
+            first = await s.surface.schedule_insert(dict(message))
+            again = await s.surface.schedule_insert(dict(message))
+            assert again["schedule"]["schedule_id"] == first["schedule"]["schedule_id"]
+            changed = {**message, "question_id": other["question_id"]}
+            with pytest.raises(VerbError):
+                await s.surface.schedule_insert(changed)
+            # The same logical action cannot be bound twice to one question.
+            with pytest.raises(VerbError) as twice:
+                await s.surface.schedule_insert(qg.schedule_message(question["question_id"],
+                                                                    question_permit_value="approve"))
+            assert twice.value.code == "question_guard_conflict"
+            # Guards bind only to a known open question owned by the scheduling seat.
+            with pytest.raises(VerbError) as unknown:
+                await qg.insert_schedule(s.surface, "q-missing", question_permit_value="approve")
+            assert unknown.value.code == "question_guard_invalid"
+            foreign = await qg.seed_question(s.notify, producer="hosta:participant")
+            with pytest.raises(VerbError) as not_owner:
+                await qg.insert_schedule(s.surface, foreign["question_id"], question_permit_value="approve")
+            assert not_owner.value.code == "question_guard_invalid"
+    _run(go())
+
+
+# ---- the two-file handoff: notifications.db answer -> sessions.db decision (coordinator ruling 3389df78) ----
+
+def _decision_of(store, schedule_id):
+    async def read():
+        raw = await store.submit(lambda conn: conn.execute(
+            "SELECT v FROM kv WHERE k=?", ("question_guard:schedule:" + schedule_id,)).fetchone())
+        return (json.loads(raw[0]) if raw else {}).get("decision")
+    return read()
+
+
+async def _answer_without_copy(s, question, selection):
+    """Commit the card answer while the copy hook is not wired (a lost or late copy)."""
+    guard, s.notify.question_guard = s.notify.question_guard, None
+    try:
+        assert (await qg.card_answer(s.notify, question, selection))["type"] == "notification.resolve.ok"
+    finally:
+        s.notify.question_guard = guard
+
+
+def _barrier(guard):
+    """Hold every reconciliation between its notifications.db read and its sessions.db write."""
+    read_done, release = asyncio.Event(), asyncio.Event()
+    original = guard._question_for
+    readers = []
+
+    async def held(question_id):
+        question = await original(question_id)
+        readers.append(question_id)
+        read_done.set()
+        await release.wait()
+        return question
+    guard._question_for = held
+    return read_done, release, readers
+
+
+def test_committed_but_uncopied_answer_holds_without_a_due_slot(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            held = await _held_and_due(s, question["question_id"], seconds_ago=900,
+                                       question_permit_value="approve")
+            sid = held["schedule"]["schedule_id"]
+            unrelated = [await _held_and_due(s, None, objective=f"Unrelated {i}", seconds_ago=60 - i)
+                         for i in range(8)]
+            await _answer_without_copy(s, question, "approve")
+            # The copy has not landed: the due loop and prepare both read the decision of record.
+            s.guard.reconcile_pending = _no_copy
+            await qg.one_due_pass(s.surface)
+            assert sorted(qg.fired(s.spawn)) == sorted(f"schedule:{u['schedule']['schedule_id']}:1" for u in unrelated)
+            with pytest.raises(VerbError) as refused:
+                await s.surface.schedule_run({"type": "schedule.run", "request_id": str(qg.uuid.uuid4()),
+                                              "schedule_id": sid, "from_stream_id": qg.OWNER,
+                                              "_auth_context": qg.auth(qg.OWNER)})
+            assert refused.value.code == "question_pending"
+            assert (await qg.schedule_row(s.store, sid))["state"] == "pending"
+            assert await qg.dispatch_count(s.store, sid) == 0
+            assert await _decision_of(s.store, sid) is None
+    _run(go())
+
+
+async def _no_copy() -> int:
+    return 0
+
+
+def test_lost_copy_is_rederived_once_on_poll_and_restart(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            held = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = held["schedule"]["schedule_id"]
+            await _answer_without_copy(s, question, "approve")
+            assert await _decision_of(s.store, sid) is None
+            # The answer is consumed before the copy lands; its identity must survive that.
+            await s.notify._db.call("consume_answered_agent_question_for_notification", question["notification_id"])
+            assert (await qg.question_state(s.notify, question["question_id"]))["state"] == "consumed"
+            # Daemon restart: a fresh guard and scheduler over the same two files.
+            from question_guard import QuestionGuard
+            fresh = QuestionGuard(store=s.store, notify=s.notify)
+            restarted = qg.WindowSchedule(s.store, qg.FakeSessions(), qg.FakeComms(), s.spawn, local_host="hosta")
+            restarted.mark_store_ready()
+            restarted.question_guard = fresh
+            assert await fresh.reconcile_pending() == 1
+            decision = await _decision_of(s.store, sid)
+            assert decision["decision"] == "permit" and decision["basis"] == "direct_choice"
+            assert await fresh.reconcile_pending() == 0
+            assert await _decision_of(s.store, sid) == decision
+            await qg.one_due_pass(restarted)
+            await qg.one_due_pass(restarted)
+            assert qg.fired(s.spawn) == [f"schedule:{sid}:1"]
+    _run(go())
+
+
+def test_concurrent_reconciliations_write_once(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            held = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = held["schedule"]["schedule_id"]
+            await _answer_without_copy(s, question, "approve")
+            read_done, release, readers = _barrier(s.guard)
+            first = asyncio.create_task(s.guard.reconcile_question(question["question_id"]))
+            second = asyncio.create_task(s.guard.reconcile_question(question["question_id"]))
+            while len(readers) < 2:
+                await asyncio.sleep(0)
+            release.set()
+            written = await asyncio.gather(first, second)
+            assert sorted(written) == [0, 1]
+            decision = await _decision_of(s.store, sid)
+            assert decision["decision"] == "permit"
+            assert await s.guard.reconcile_question(question["question_id"]) == 0
+            assert await _decision_of(s.store, sid) == decision
+    _run(go())
+
+
+@pytest.mark.parametrize("ending", ["decline", "cancel", "expire"])
+def test_terminal_non_permit_disables_the_start_for_good(tmp_path, ending) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            qid = question["question_id"]
+            held = await _held_and_due(s, qid, question_permit_value="approve")
+            sid, digest = held["schedule"]["schedule_id"], qg.action_sha(held)
+            if ending == "decline":
+                await qg.card_answer(s.notify, question, "decline")
+            elif ending == "cancel":
+                await s.notify.prompt({"type": "prompt.cancel", "request_id": "cancel", "question_id": qid,
+                                       "_auth_context": qg.relay_auth()})
+            else:
+                await s.notify._db.call("expire_open_questions_for_producer", qg.OWNER)
+            await s.guard.reconcile_pending()
+            denied = await _decision_of(s.store, sid)
+            assert denied["decision"] == "deny"
+            assert (await qg.schedule_row(s.store, sid))["state"] == "cancelled"
+            # No later path writes a permit over the deny.
+            source = await qg.seed_operator_message(s.store, "approve")
+            late = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="permit")
+            assert late["type"] == "prompt.error"
+            assert await s.guard._write_decision(f"question_guard:schedule:{sid}",
+                                                 {**denied, "decision": "permit", "basis": "forged"}) is False
+            # A second guarded card asked afterwards, and answered yes, releases nothing.
+            again = await qg.seed_question(s.notify)
+            assert (await qg.card_answer(s.notify, again, "approve"))["type"] == "notification.resolve.ok"
+            await s.guard.reconcile_pending()
+            await qg.one_due_pass(s.surface)
+            assert await _decision_of(s.store, sid) == denied
+            assert (await qg.schedule_row(s.store, sid))["state"] == "cancelled"
+            assert s.spawn.calls == [] and await qg.dispatch_count(s.store, sid) == 0
+    _run(go())
+
+
+def test_owner_cancel_during_an_inflight_copy_never_fires(tmp_path) -> None:
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            held = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = held["schedule"]["schedule_id"]
+            await _answer_without_copy(s, question, "approve")
+            read_done, release, _readers = _barrier(s.guard)
+            copy = asyncio.create_task(s.guard.reconcile_question(question["question_id"]))
+            await read_done.wait()
+            cancelled = await s.surface.schedule_cancel({
+                "type": "schedule.cancel", "request_id": str(qg.uuid.uuid4()), "schedule_id": sid,
+                "from_stream_id": qg.OWNER, "_auth_context": qg.auth(qg.OWNER)})
+            assert cancelled["schedule"]["state"] == "cancelled"
+            release.set()
+            await copy
+            await qg.one_due_pass(s.surface)
+            assert (await qg.schedule_row(s.store, sid))["state"] == "cancelled"
+            assert s.spawn.calls == [] and await qg.dispatch_count(s.store, sid) == 0
+    _run(go())
+
+
+def test_handoff_at_the_copy_barrier_reconciles_once_for_the_successor(tmp_path) -> None:
+    """Advisor 6: an old snapshot never authorizes the old owner or another action."""
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            assert s.guard is not None, "question guard is not wired"
+            question = await qg.seed_question(s.notify)
+            qid = question["question_id"]
+            held = await _held_and_due(s, qid, question_permit_value="approve")
+            sid, digest = held["schedule"]["schedule_id"], qg.action_sha(held)
+            body = "approve once the successor has the plan"
+            source = await qg.seed_operator_message(s.store, body)
+            assert (await qg.relay_answer(s.notify, qid, text=body, source=source))["type"] == "prompt.answer.ok"
+            read_done, release, readers = _barrier(s.guard)
+            # The old owner's permit is computed from its snapshot, then a handoff moves the obligation.
+            stale = asyncio.create_task(qg.disposition(s.notify, qid, source=source, action_sha256=digest,
+                                                       decision="permit"))
+            await read_done.wait()
+            moved = await s.guard.transfer_bindings(
+                {"stream_id": qg.OWNER, "session_generation": qg.GENERATION},
+                {"stream_id": "hosta:successor", "session_generation": "gen-successor-1"})
+            assert moved == 1
+            release.set()
+            refused = await stale
+            assert refused["type"] == "prompt.error" and refused["error"] in {"question_unauthorized", "disposition_stale"}
+            assert await _decision_of(s.store, sid) is None
+            await qg.one_due_pass(s.surface)
+            assert s.spawn.calls == []
+            # A different action under the same answer is not authorized by the successor's permit either.
+            other = await qg.disposition(s.notify, qid, source=source, action_sha256="b" * 64, decision="permit",
+                                         stream_id="hosta:successor", generation="gen-successor-1")
+            assert other["type"] == "prompt.error"
+            granted = await qg.disposition(s.notify, qid, source=source, action_sha256=digest, decision="permit",
+                                           stream_id="hosta:successor", generation="gen-successor-1")
+            assert granted["type"] == "prompt.disposition.ok", granted
+            decision = await _decision_of(s.store, sid)
+            assert decision["owner_stream_id"] == "hosta:successor" and decision["action_sha256"] == digest
+            await qg.one_due_pass(s.surface)
+            await qg.one_due_pass(s.surface)
+            assert qg.fired(s.spawn) == [f"schedule:{sid}:1"]
+    _run(go())

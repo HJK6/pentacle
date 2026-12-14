@@ -52,6 +52,7 @@ if str(SERVICES_ROOT) not in sys.path:
 
 from _shared.question_card import CardFormatError, DESIGN_ID, collect_blobs, option_extras, validate_question_card
 from _shared.notifications_store import (
+    AnswerSourceReused,
     InvalidNotification,
     NotificationNotFound,
     NotificationResolutionConflict,
@@ -393,6 +394,8 @@ class Notify:
         self._lane_rulings = lane_rulings
         self._assistant_stream_id = str(assistant_stream_id or "")
         self._answer_recovery_after = ""
+        #: QuestionGuard (question_guard.py), wired by main; None leaves answers unguarded.
+        self.question_guard: Any = None
         if outbound is not None:
             outbound.register_kind(NOTICE_KIND_NOTIFICATION_ANSWER, guard=self._answer_delivery_guard,
                                    lock_factory=self._answer_delivery_lock,
@@ -503,7 +506,8 @@ class Notify:
         return reconciled
 
     def wire_handlers(self) -> dict[str, Callable[[dict[str, Any]], Awaitable[Any]]]:
-        prompt = {f"prompt.{v}": self.prompt for v in ("ask", "status", "answer", "cancel", "list", "snooze")}
+        prompt = {f"prompt.{v}": self.prompt
+                  for v in ("ask", "status", "answer", "cancel", "list", "snooze", "disposition")}
         notif = {f"notification.{v}": self.notification
                  for v in ("create", "resolve_by_dedup", "await", "list", "resolve")}
         return {**prompt, **notif, "voice_answer.answer": self.voice_answer}
@@ -668,7 +672,7 @@ class Notify:
             payload["value"] = resolution["value"]
         elif isinstance(action, dict) and "value" in action:
             payload["value"] = action["value"]
-        for key in ("actor_class", "actor_stream_id", "actor_client", "actor_verified", "claimed_by"):
+        for key in ("actor_class", "actor_stream_id", "actor_client", "actor_verified", "claimed_by", "source"):
             if key in resolution:
                 payload[key] = resolution[key]
         return payload
@@ -833,11 +837,35 @@ class Notify:
             await self._db.call("answer_agent_question_for_notification", notification_id, answer)
             self._wake_await_waiters(notification_id, answer)
             await self._queue_answer(record)
+        await self._question_guard_changed(record)
         current = await self._db.call("get_notification", notification_id)
         client_record = await self._serialize(current or record)
         if self._broadcast is not None:
             await self._broadcast({"type": "notification", "notification": client_record})
         return client_record
+
+    async def _question_guard_changed(self, record: dict) -> None:
+        """Copy a terminal answer's decision onto bound actions; polling repairs a lost copy."""
+        if self.question_guard is None or record.get("producer") != "agent_question.v1":
+            return
+        question = await self._agent_question_for_notification(record)
+        if question is None:
+            return
+        try:
+            await self.question_guard.reconcile_question(str(question["question_id"]))
+        except Exception:
+            log.exception("question guard reconcile failed qid=%s", question.get("question_id"))
+
+    async def _prompt_disposition(self, msg: dict, request_id: str) -> dict:
+        qid = str(msg.get("question_id") or "")
+        if self.question_guard is None:
+            return self._prompt_error(request_id, "question_guard_unsupported", question_id=qid)
+        from sessions import VerbError
+        try:
+            result = await self.question_guard.disposition(msg)
+        except VerbError as exc:
+            return self._prompt_error(request_id, exc.code, **{**exc.extra, "question_id": qid, "message": str(exc)})
+        return {"type": "prompt.disposition.ok", "request_id": request_id, "ok": True, **result}
 
     def _wake_await_waiters(self, notification_id: str, answer: dict) -> None:
         for future in list(self._await_waiters.get(notification_id, set())):
@@ -945,6 +973,8 @@ class Notify:
                 return {"type": "prompt.status.ok", "request_id": request_id, "ok": True, "question": question}
             if verb == "prompt.answer":
                 return await self._prompt_answer(msg, request_id)
+            if verb == "prompt.disposition":
+                return await self._prompt_disposition(msg, request_id)
             if verb == "prompt.cancel":
                 return await self._prompt_cancel(msg, request_id)
             if verb == "prompt.snooze":
@@ -1177,8 +1207,11 @@ class Notify:
             )
         if not _question_mutation_authorized(msg, question, allow_verified_agent_relay=True):
             return self._prompt_error(request_id, "question_unauthorized", question_id=qid)
+        # Only the server's composite reply route may carry its own operator message as the source.
+        proxy_source = (msg.get("_answer_source") if auth.get("assistant_composite_question_answer_proxy") is True
+                        and isinstance(msg.get("_answer_source"), dict) else None)
         failed, question, client, already = await self._apply_answer(
-            question, msg, request_id, _actor_provenance(msg), self._prompt_error)
+            question, msg, request_id, _actor_provenance(msg), self._prompt_error, proxy_source=proxy_source)
         if failed is not None:
             return failed
         response = {"type": "prompt.answer.ok", "request_id": request_id, "ok": True, "question": question}
@@ -1203,10 +1236,15 @@ class Notify:
         if msg.get("selections") is not None and not isinstance(msg.get("selections"), list):
             return error(request_id, "prompt_invalid", question_id=qid,
                          message="selections must be a list")
+        source = msg.get("source_message_id")
+        if source is not None and (not isinstance(source, str) or not source.strip() or source != source.strip()):
+            return error(request_id, "prompt_invalid", question_id=qid,
+                         message="source_message_id must be an exact nonempty message ID")
         return None
 
     async def _apply_answer(
         self, question: dict, msg: dict, request_id: str, provenance: dict, error: Callable[..., dict],
+        *, proxy_source: dict | None = None,
     ) -> tuple[dict | None, dict | None, dict | None, bool]:
         """The one answer implementation beneath prompt.answer and voice_answer.answer.
 
@@ -1221,16 +1259,36 @@ class Notify:
             return error(request_id, "question_producer_gone", question_id=qid,
                          question=expired,
                          message="the asking session is gone; the question expired"), None, None, False
+        source = proxy_source
+        if source is None and self.question_guard is not None and not _is_assistant_composite_question(question):
+            # A guarded relay proves its chat source before the card can change.
+            source, source_error = await self.question_guard.verify_answer(question, msg)
+            if source_error is not None:
+                return error(request_id, source_error, question_id=qid,
+                             message="the relayed answer needs its verified original chat message"), None, None, False
+        elif source is None and msg.get("source_message_id") is not None:
+            return error(request_id, "answer_source_unverified", question_id=qid,
+                         message="source verification is unavailable here"), None, None, False
         envelope = question.get("envelope") if isinstance(question.get("envelope"), dict) else {}
         text = msg.get("text") if isinstance(msg.get("text"), str) else None
         selections = list(msg["selections"]) if isinstance(msg.get("selections"), list) else None
+        try:
+            return await self._apply_answer_payload(question, envelope, text, selections, provenance,
+                                                    request_id, error, source)
+        except AnswerSourceReused:
+            return error(request_id, "answer_source_reused", question_id=qid,
+                         message="that chat message already answered another question"), None, None, False
+
+    async def _apply_answer_payload(self, question, envelope, text, selections, provenance, request_id, error, source):
+        qid = str(question.get("question_id") or "")
         if str(envelope.get("response_mode") or "") != "free_text":
             # A choice accepts selected values, nonblank text alone, or both.
             # The free-text portion maps to the store's existing custom_text path.
             choice_text = text if (text is not None and text.strip()) else None
             question, client, already = await self._answer_choice(
                 question, value=None, selections=selections,
-                custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id)
+                custom_text=choice_text, note=None, actor_provenance=provenance, request_id=request_id,
+                answer_source=source)
         else:
             if selections:
                 return error(request_id, "prompt_invalid", question_id=qid,
@@ -1239,7 +1297,8 @@ class Notify:
                 return error(request_id, "prompt_invalid", question_id=qid,
                              message="text must be a non-empty string"), None, None, False
             question, client, already = await self._answer_free_text(
-                question, text=text, note=None, actor_provenance=provenance, request_id=request_id
+                question, text=text, note=None, actor_provenance=provenance, request_id=request_id,
+                answer_source=source,
             )
         return None, question, client, already
 
@@ -1610,13 +1669,14 @@ class Notify:
 
     # -- prompt answer/cancel helpers (lifted) ----------------------------
 
-    async def _answer_free_text(self, question, *, text, note, actor_provenance, request_id=""):
+    async def _answer_free_text(self, question, *, text, note, actor_provenance, request_id="", answer_source=None):
         qid = str(question.get("question_id") or "")
         nid = str(question.get("notification_id") or "")
         try:
             record = await self._db.call("resolve_notification", nid, action_kind="resolved",
                                          by=actor_provenance["by"], actor_provenance=actor_provenance,
                                          selections=[], text=text, note=note, v2_answer_delivery=await self._answer_owner(question),
+                                         answer_source=answer_source,
                                          expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")))
         except NotificationTerminalState:
             return await self._db.call("get_agent_question", qid), None, True
@@ -1624,7 +1684,8 @@ class Notify:
         client = await self._after_resolution(record, request_id=request_id)
         return await self._db.call("get_agent_question", qid), client, replayed
 
-    async def _answer_choice(self, question, *, value, selections, custom_text, note, actor_provenance, request_id=""):
+    async def _answer_choice(self, question, *, value, selections, custom_text, note, actor_provenance, request_id="",
+                             answer_source=None):
         if value is not None and selections is not None:
             raise InvalidNotification("value cannot be combined with selections")
         if value is not None:
@@ -1667,6 +1728,7 @@ class Notify:
                 actor_provenance=actor_provenance, choice=choice,
                 expected_question_owner=(question["producer_stream_id"], question.get("producer_session_generation")),
                 v2_answer_delivery=owner, selections=selections, custom_text=custom_text, note=note,
+                answer_source=answer_source,
                 action_id=str(action.get("action_id") or "") if action and action.get("action_id") else None,
                 label=str(action.get("label") or "") if action and action.get("label") else None,
                 value=action.get("value") if action is not None and "value" in action else None)
@@ -1902,6 +1964,13 @@ class Notify:
             return self._notif_error(
                 request_id, "question_unauthorized", notification_id=nid
             )
+        auth = msg.get("_auth_context") if isinstance(msg.get("_auth_context"), dict) else {}
+        if (question is not None and self.question_guard is not None
+                and auth.get("token_verified") is True and auth.get("operator_authenticated") is not True
+                and await self.question_guard.is_guarded(str(question.get("question_id") or ""))):
+            # A guarded relay proves its chat source through prompt.answer only.
+            return self._notif_error(request_id, "answer_source_required", notification_id=nid,
+                                     message="relay this answer with prompt answer --source-message-id")
         # Recheck producer liveness/generation before answering an agent_question
         # through this route too, so a stale asker's card cannot be answered and
         # an answer cannot be delivered to a replacement generation.
@@ -2163,6 +2232,9 @@ class Notify:
         nids = await self._db.call("transfer_open_questions_for_handoff",
             source["stream_id"], source["session_generation"],
             successor["stream_id"], successor["session_generation"])
+        if self.question_guard is not None:
+            # The bound action and its release authority follow the same verified transition.
+            await self.question_guard.transfer_bindings(source, successor)
         for nid in nids:
             await self._broadcast_notification_by_id(nid)
         return len(nids)

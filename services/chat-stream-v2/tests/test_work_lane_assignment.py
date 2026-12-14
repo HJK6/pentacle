@@ -869,3 +869,75 @@ async def test_held_lane_handoff_can_assign_but_cannot_execute(env, state):
     result = await spec_update(env, ctl, sessions, "assign", recipient[0], spec, auth)
     assert effective_assignment(result["session"]) == spec and not tmux.created
     assert (await env.store.fetch_session(HOST, "pred"))["status"] == "open"
+
+
+# ---- a direct spawn guarded by one question (spec_pentacle__chat_answer_dependency_2026_12) ----
+
+import question_guard_support as qg  # noqa: E402
+from notify import Notify  # noqa: E402
+
+
+@pytest.fixture
+def guarded_env(env, tmp_path):
+    env.notify = Notify(str(tmp_path / "notifications.db"), notice_store=env.store)
+    return env
+
+
+async def _start(env):
+    await env.notify.start()
+
+
+@pytest.mark.asyncio
+async def test_guarded_direct_spawn_waits_without_a_pending_spawn_then_starts_once(guarded_env):
+    env = guarded_env
+    await _start(env)
+    ctl, _sessions, tmux = await setup(env.root, env.store, env.monkeypatch)
+    guard = qg.wire_guard(env.store, env.notify, ctl)
+    caller = await seat(env.store, "operator-chat", role=None, visibility="visible")  # unassigned binding
+    question = await qg.seed_question(env.notify, producer=caller[0], generation=caller[1])
+    qid = question["question_id"]
+    msg = agent(caller, name="guarded", key="guarded-key", role="worker",
+                question_id=qid, question_permit_value="approve")
+    pending = await refused(ctl, msg)
+    assert pending.code == "question_pending"
+    assert pending.extra.get("retryable") is True and pending.extra.get("question_id") == qid
+    assert len(pending.extra.get("action_sha256") or "") == 64
+    assert tmux.created == 0 and await env.store.fetch_session(HOST, "guarded") is None
+    # Unrelated work in the same seat stays eligible while the question waits.
+    other = await ctl.spawn(agent(caller, name="unrelated", key="unrelated-key"), HOST)
+    assert other["type"] == "spawn.ok" and tmux.created == 1
+    # The operator picks the permitting option on the card.
+    assert (await qg.card_answer(env.notify, question, "approve"))["type"] == "notification.resolve.ok"
+    started = await ctl.spawn(dict(msg), HOST)
+    assert started["type"] == "spawn.ok" and tmux.created == 2
+    replay = await ctl.spawn(dict(msg), HOST)
+    assert tmux.created == 2 and replay["type"] == "spawn.ok"
+    # A second logical action cannot ride on the same answer.
+    second = await refused(ctl, agent(caller, name="again", key="again-key", role="worker",
+                                      question_id=qid, question_permit_value="approve"))
+    assert second.code == "question_guard_conflict" and tmux.created == 2
+    assert guard is not None
+
+
+@pytest.mark.asyncio
+async def test_denied_direct_spawn_is_not_retryable_as_approved(guarded_env):
+    env = guarded_env
+    await _start(env)
+    ctl, _sessions, tmux = await setup(env.root, env.store, env.monkeypatch)
+    qg.wire_guard(env.store, env.notify, ctl)
+    caller = await seat(env.store, "operator-chat", role=None, visibility="visible")
+    question = await qg.seed_question(env.notify, producer=caller[0], generation=caller[1])
+    msg = agent(caller, name="guarded", key="guarded-key", role="worker",
+                question_id=question["question_id"], question_permit_value="approve")
+    assert (await refused(ctl, msg)).code == "question_pending"
+    assert (await qg.card_answer(env.notify, question, "decline"))["type"] == "notification.resolve.ok"
+    denied = await refused(ctl, dict(msg))
+    assert denied.code == "question_denied" and tmux.created == 0
+
+
+@pytest.mark.asyncio
+async def test_guarded_spawn_is_refused_where_the_guard_is_not_supported(env):
+    ctl, _sessions, tmux = await setup(env.root, env.store, env.monkeypatch)
+    caller = await seat(env.store, "operator-chat", role=None, visibility="visible")
+    exc = await refused(ctl, agent(caller, name="guarded", key="k", question_id="q-anything"))
+    assert exc.code == "question_guard_unsupported" and tmux.created == 0

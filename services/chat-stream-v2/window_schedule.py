@@ -22,6 +22,7 @@ import sqlite3
 import uuid
 from typing import Any, Awaitable, Callable
 
+import question_guard
 import recurrence
 from sessions import VerbError
 from store_specs import effective_assignment, normalize_spec_ids
@@ -175,6 +176,10 @@ def _parse_time(value: Any) -> str:
     return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+#: Request fields that bind a start to one question (spec_pentacle__chat_answer_dependency_2026_12).
+_GUARD_FIELDS = ("question_id", "question_permit_value", "question_confirm_token")
+
+
 def _project_schedule(row: dict[str, Any] | None, *, include_prompt: bool = False) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -272,7 +277,8 @@ def due_schedules(conn, now):
     ready, changed = [], []
     held = None
     for row in conn.execute("SELECT * FROM v2_schedules WHERE state IN ('pending','retry_pending') "
-                            "AND fires_at_utc<=? ORDER BY fires_at_utc,schedule_id", (now,)):
+                            f"AND fires_at_utc<=? AND {question_guard.DUE_FILTER} "
+                            "ORDER BY fires_at_utc,schedule_id", (now,)):
         if held is None:
             held = held_specs(conn)
         reason = lane_deferral(conn, row, held)
@@ -308,6 +314,9 @@ class WindowSchedule:
         self.schema_health = "initializing"
         # Resolves the assistant alias to its currently bound seat id (or None).
         self.assistant_binding: Callable[[], Awaitable[str | None]] | None = None
+        #: QuestionGuard (question_guard.py), wired by main. Due selection and
+        #: prepare enforce stored guards even without it; it binds and reconciles.
+        self.question_guard: Any = None
 
     def mark_store_ready(self) -> None:
         self.schema_health = "ok"
@@ -713,6 +722,11 @@ class WindowSchedule:
             raise VerbError("unsupported_configuration", "use an inline prompt")
         if kind not in {"seat", "service"}:
             raise VerbError("not_authorized", "schedule owner must be a seat or service actor")
+        guarded = any(msg.get(field) not in (None, "") for field in _GUARD_FIELDS)
+        if guarded and self.question_guard is None:
+            raise VerbError("question_guard_unsupported", "this daemon cannot hold a start on a question")
+        if guarded and (kind != "seat" or not msg.get("question_id")):
+            raise VerbError("question_guard_invalid", "a seat binds a start to one of its own questions")
         handoff = bool(msg.get("handoff") or msg.get("handoff_from_stream_id"))
         if not handoff:
             if msg.get("resume_session_id") is not None or msg.get("resume") is not None:
@@ -757,6 +771,9 @@ class WindowSchedule:
         )
         if replay is not None:
             return replay
+        guard_template = (await self.question_guard.prepare_binding(
+            msg, actor=actor, generation=str(auth.get("session_generation") or ""))
+            if guarded else None)
         owner_spec_ids = [
             str(value) for value in (seat or {}).get("qualified_spec_ids") or []
             if str(value)
@@ -814,7 +831,8 @@ class WindowSchedule:
         digest = _payload_sha(msg)
         schedule_id = f"sched-{uuid.uuid4().hex}"
         verb = "schedule.insert"
-        admission_msg = dict(msg)
+        # The guard holds the fire, not the admission: a waiting start is admitted now.
+        admission_msg = {key: value for key, value in msg.items() if key not in _GUARD_FIELDS}
         admission_msg.update({
             "host": str(msg.get("target_host") or self.local_host),
             "provider": requested_provider or msg.get("provider"),
@@ -896,10 +914,17 @@ class WindowSchedule:
                     conn.execute("UPDATE v2_schedules SET account=?,account_owner_json=? WHERE schedule_id=?",
                                  (admission.get("account"), account_owner, schedule_id))
                     prior = _row(conn.execute("SELECT * FROM v2_schedules WHERE schedule_id=?", (schedule_id,)).fetchone())
+                    if guard_template is not None:
+                        # Schedule and binding commit together or not at all.
+                        self.question_guard.bind_tx(
+                            conn, question_guard.SCHEDULE_PREFIX + schedule_id, guard_template)
                 result = {
                     "type": "schedule.insert.ok", "schedule": _project_schedule(prior),
                     "receipt_command": self._receipt_command("schedule", request_id, "row_committed"),
                 }
+                bound = question_guard._load(conn, question_guard.SCHEDULE_PREFIX + str(prior["schedule_id"]))
+                if bound is not None:
+                    result["schedule"]["question_guard"] = question_guard.QuestionGuard.public(bound)
                 self._insert_receipt_tx(
                     conn, request_id=request_id, phase="row_committed", surface="schedule",
                     verb=verb, actor_kind=kind, actor_id=actor, payload_sha=digest,
@@ -1149,6 +1174,13 @@ class WindowSchedule:
                 pending_state = schedule["state"]
                 if reason := lane_deferral(conn, schedule, held_specs(conn)):
                     return defer(conn, schedule, reason)
+                # The decision of record, read in this transaction before any dispatch row or
+                # state change. A refusal consumes no claim or attempt and keeps the row as it is.
+                reasons = question_guard.QuestionGuard.hold_tx(conn, schedule_id)
+                if reasons:
+                    raise VerbError(reasons[0], "the guarding question does not permit this start yet",
+                                    reasons=reasons, schedule_id=schedule_id,
+                                    retryable=reasons == ["question_pending"])
                 if defer_only:
                     # A hold cleared after selection. Use the next due budget.
                     conn.commit()
@@ -2537,6 +2569,12 @@ class WindowSchedule:
                 await self.materialise_due_recurring()
             except Exception:
                 log.exception("recurring materialise pass failed")
+            if self.question_guard is not None:
+                # Refresh decisions from the answer store; this also repairs a lost copy.
+                try:
+                    await self.question_guard.reconcile_pending()
+                except Exception:
+                    log.exception("question guard reconcile pass failed")
             now = _now()
 
             def due(conn: sqlite3.Connection) -> tuple[list[str], list[str]] | None:
