@@ -1184,6 +1184,10 @@ def spawn(args: argparse.Namespace) -> int:
     if getattr(args, "at", None) and getattr(args, "delay", None):
         print("agent-orch spawn: validation failed: --at and --delay are mutually exclusive", file=sys.stderr)
         return 2
+    if blank := _blank_question_guard_flags(args):
+        print(f"agent-orch spawn: validation failed: question_guard_invalid: {blank} is missing or empty; "
+              "a guarded start needs a real --question-id and non-empty guard terms", file=sys.stderr)
+        return 2
     if scheduled and (getattr(args, "provision_only", False) or getattr(args, "lane_id", None)):
         return _fresh_schedule_validation_error("lane_provisioning_not_schedulable",
                                                 "--provision-only and --lane-id require an immediate spawn")
@@ -3129,11 +3133,26 @@ def prompt_answer(args: argparse.Namespace) -> int:
         return exit_code
 
 
+_QUESTION_GUARD_FLAGS = {"question_id": "--question-id", "question_permit_value": "--permit-option",
+                         "question_confirm_token": "--confirm-token"}
+
+
+def _blank_question_guard_flags(args: argparse.Namespace) -> str:
+    """The first guard flag given empty or blank, or a guard term given without --question-id."""
+    for attr, flag in _QUESTION_GUARD_FLAGS.items():
+        value = getattr(args, attr, None)
+        if value is not None and not str(value).strip():
+            return flag
+    if getattr(args, "question_id", None) is None and any(
+            getattr(args, attr, None) is not None for attr in _QUESTION_GUARD_FLAGS):
+        return "--question-id"
+    return ""
+
+
 def _question_guard_fields(args: argparse.Namespace) -> dict[str, str]:
-    """Bind this start to one open question; only fields the caller set are sent."""
-    fields = {"question_id": "question_id", "question_permit_value": "question_permit_value",
-              "question_confirm_token": "question_confirm_token"}
-    return {wire: str(getattr(args, attr)) for wire, attr in fields.items() if getattr(args, attr, None)}
+    """Bind this start to one open question; only fields the caller set are sent.
+    ``spawn`` refuses a blank flag first, so a set flag is never dropped here."""
+    return {attr: str(getattr(args, attr)) for attr in _QUESTION_GUARD_FLAGS if getattr(args, attr, None) is not None}
 
 
 def prompt_disposition(args: argparse.Namespace) -> int:

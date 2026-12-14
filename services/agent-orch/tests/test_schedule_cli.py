@@ -664,3 +664,22 @@ def test_spawn_parser_accepts_question_guard_flags():
         "--confirm-token", "ship-it-7", "--delay", "5m", "--objective", "Guarded start"])
     assert (args.question_id, args.question_permit_value, args.question_confirm_token) == (
         "q-1", "approve", "ship-it-7")
+
+
+@pytest.mark.parametrize("fields", [{"question_id": ""}, {"question_id": "   "},
+                                    {"question_id": "q-1", "question_permit_value": ""},
+                                    {"question_id": "q-1", "question_confirm_token": " "},
+                                    {"question_permit_value": "approve"}])
+@pytest.mark.parametrize("delay", ["2m", None])
+def test_blank_question_guard_flag_is_refused_never_sent_unguarded(monkeypatch, tmp_path, capsys, fields, delay):
+    """spec_pentacle__question_guard_digest_fields_2026_12: an empty --question-id never drops the guard."""
+    captured: dict = {}
+    _install_spawn_fakes(monkeypatch, tmp_path, captured)
+
+    async def no_spawn(*_args, **_kwargs):
+        raise AssertionError("a blank guard flag must not reach the daemon")
+    monkeypatch.setattr(cli, "spawn_once", no_spawn)
+    guard = {"question_id": None, "question_permit_value": None, "question_confirm_token": None, **fields}
+    rc = cli.spawn(_spawn_args(handoff=False, delay=delay, **guard))
+    assert rc == 2 and "payload" not in captured
+    assert "question_guard_invalid" in capsys.readouterr().err
