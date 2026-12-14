@@ -53,6 +53,36 @@ async def _unassign(h, stream):
     await h.store.submit(clear)
 
 
+def test_parentless_hidden_seat_question_is_filed_as_a_request(tmp_path):
+    from notify import Notify
+    from test_question_contract_d3 import _FakeSessions, _ask
+
+    async def body(h):
+        ledger, _ = await setup_filing(h)
+        await _switch_on(ledger)
+        await _unassign(h, SENDER)
+        sessions = _FakeSessions({SENDER: {"visibility": "hidden", "status": "open",
+                                           "session_generation": h.gen[SENDER]}})
+        notify = Notify(str(tmp_path / "notifications.db"), sessions=sessions)
+        notify.thread_ledger = ledger
+        await notify.start()
+        try:
+            ask = _ask("q-orphan", producer=SENDER, body="Approve the readback?")
+            ask["_auth_context"] = h.peer()
+            first = await notify.prompt(ask)
+            assert first["type"] == "prompt.ask.held" and first["routed_to"] == [SEAT_A], first
+            assert (await notify.prompt(ask))["routed_to"] == [SEAT_A]
+            assert await notify._db.call("get_agent_question", "q-orphan") is None
+            [notice] = await _notices(h)
+            assert notice["recipient_stream_id"] == SEAT_A
+            assert SENDER in notice["body"] and "Approve the readback?" in notice["body"]
+            assert (await _entry(ledger, h, "question:q-orphan"))["author"] == SENDER
+        finally:
+            await notify.stop()
+
+    _run(tmp_path, body, front_desk=True)
+
+
 def test_switch_off_refuses_with_the_old_route_and_files_nothing(tmp_path):
     async def body(h):
         ledger, _ = await setup_filing(h)

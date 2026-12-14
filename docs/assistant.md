@@ -351,15 +351,20 @@ the same card; a revision or denial posts nothing and returns the reason. Use a
 fresh question ID for a changed card. Other visible producers and the unused
 composite `question.open` proxy are outside this gate.
 
-A held ask returns `prompt.ask.held` (exit 75); a terminal non-posting ruling
-returns `prompt.ask.ruled` (exit 76). `prompt status` shows the ruling state
-while held; a pending request may be withdrawn with `prompt cancel`. An
+A held ask returns `prompt.ask.held` (exit 75) naming the ruling advisor in
+`authority_stream_id` once one is assigned; ask only that advisor. A terminal
+non-posting ruling returns `prompt.ask.ruled` (exit 76). `prompt status` shows
+the ruling state while held; a pending request may be withdrawn with `prompt cancel`. An
 in-flight approved release must finish before the posted question can be
 cancelled. `--await-answer` uses one timeout for the ruling and answer waits.
 Silence or lost advisor authority holds the card. If no authority is configured,
 new cards use the audited bypass and publish through the same release path.
 Explicit authority disable also publishes pending and newly bypassed cards;
 restart recovery retries unfinished publication.
+
+A hidden seat asks its parent by a normal tell. A hidden seat with no parent
+has its question filed as an `agent-orch request`, which reaches its lane lead
+or the front desk; it gets `prompt.ask.held` with `routed_to` naming them.
 
 ## Progress and decisions
 

@@ -72,6 +72,8 @@ def test_direct_primary_prompt_ask_is_held_over_websocket(tmp_path):
                 count = await store.submit(lambda conn: conn.execute(
                     "SELECT count(*) FROM v2_assistant_lane_rulings WHERE action='question'").fetchone()[0])
                 assert reply['type'] == 'prompt.ask.held', (reply['type'], bool(question), count)
+                # The asker learns which advisor rules, so it never asks another one.
+                assert reply['authority_stream_id'] == 'fixture-advisor:astra', reply
                 assert question is None
                 assert count == 1
                 initial_row = await server.lane_rulings._fetch(reply['ruling_request_id'])
@@ -90,6 +92,7 @@ def test_direct_primary_prompt_ask_is_held_over_websocket(tmp_path):
                         if held_status.get('request_id') == 'status-held':
                             break
                 assert held_status['state'] == 'held' and held_status['ruling_state'] == 'pending'
+                assert held_status['authority_stream_id'] == 'fixture-advisor:astra', held_status
                 decision = await server._on_assistant_ruling({
                     'request_id': 'approve-1', 'ruling_request_id': reply['ruling_request_id'],
                     'ruling': 'approve', '_auth_context': {'token_verified': True,
