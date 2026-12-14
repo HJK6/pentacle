@@ -983,7 +983,13 @@ class WindowSchedule:
         if not self._schedule_visible(row, kind, actor):
             raise VerbError("not_found", "schedule not found")
         include_prompt = kind == "operator" or row.get("owner_stream_id") == actor or row.get("owner_service_actor") == actor
-        return {"type": "schedule.get.ok", "schedule": _project_schedule(row, include_prompt=include_prompt)}
+        schedule = _project_schedule(row, include_prompt=include_prompt)
+        key = question_guard.SCHEDULE_PREFIX + str(row["schedule_id"])
+        bound = await self.store.submit(lambda conn: question_guard._load(conn, key))
+        if bound is not None:
+            # Readback of the guard and its committed decision for the owner and operator.
+            schedule["question_guard"] = question_guard.QuestionGuard.public(bound)
+        return {"type": "schedule.get.ok", "schedule": schedule}
 
     async def _authorize_schedule_mutation(self, msg: dict[str, Any], row: dict[str, Any]) -> tuple[str, str]:
         kind, actor, _ = await self._actor(msg)
