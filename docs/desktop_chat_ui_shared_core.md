@@ -53,6 +53,10 @@ The latest user row derives a receipt caption from its correlated durable echo (
 
 Operator USER rows with client origin, an optimistic id, or structured provenance stay visible even when their text matches a Codex starter suggestion. Only legacy rows without that provenance use the starter-suggestion filter, consistently across live events, history, snapshots, rendering and diagnostics. Helper-shaped USER summaries can update the sidebar preview; transient noise remains suppressed.
 
+### Times in the viewing device's zone
+
+Every time the transcript shows is in the zone of the device viewing it, with no setting: clocks, minute dividers and relative labels use the Intl default zone, and `localizeUtcInText` (`pentacle-chat-core/src/services/utcProse.ts`) rewrites unambiguous UTC times in message text (`2026-12-14T18:30:00Z`, `18:30 UTC`, `18:30Z`) to that zone, for example `12:30 PM CST`. It runs only when the caller passes the message's own timestamp as context; a missing or invalid context means no rewrite. A time without a date resolves against the message's UTC date, so near UTC midnight it can land on the adjacent day. A date is added when the device-zone day differs from the message's day. Fenced code, inline code, URLs, `data-copy-text` and the element title keep the original UTC text. The renderer applies it to assistant and user message text, lane-update summaries and the subagent summary line; tool output and code disclosures are never rewritten. Formatters are built per call, not cached, so a device that changes zone shows the new zone on the next render; bubbles already on screen update on their next render or reload. The optional `timeZone` argument exists for tests only.
+
 ### Lazy history recovery
 
 A chat slot fetches recent history on demand. A failed fetch or a completed fetch that leaves no transcript rows retries after 1, 2, 4, 8 and 16 seconds while the slot remains on that stream and the host is connected. Switching streams, leaving chat, disconnecting or a successful load with rows cancels stale work; reconnect loads the active slots again. Retry starts a new budget.
