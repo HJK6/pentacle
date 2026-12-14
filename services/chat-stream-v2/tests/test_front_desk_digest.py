@@ -504,6 +504,104 @@ def test_attached_send_settles_from_the_stamped_native_input(tmp_path, monkeypat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("case", ["carrier_proven", "proven_then_closed", "closed_seat", "unproven",
+                                  "typed_trigger_text"])
+def test_attempted_digest_follows_its_carrier(tmp_path, monkeypatch, case):
+    import front_desk_digest
+    from codex_rollout_norm import normalize_codex_rollout_record
+    from ingest import append_ingested_event
+    from notification_answer_fixture import fixture
+    from v2_runtime import iso_now
+
+    # Read at run time so the base code fails on the asserted outcome, not on import.
+    grace = getattr(front_desk_digest, "UNPROVED_CARRIER_GRACE_S", 3600.0)
+
+    monkeypatch.setenv("PENTACLE_FRONT_DESK_HELD_NEXT_WAKE_MODE", "on")
+    monkeypatch.setattr("comms.SUBMISSION_EVIDENCE_TIMEOUT_S", 0.05)
+
+    async def run():
+        async with fixture(tmp_path, host="fixture-host") as (_, _, comms, provider, sessions, store):
+            target = "fixture-host:v2-test"
+            composite = _desk(store, target, sessions.get(target)["session_generation"])
+            digest = comms.front_desk_digest = composite.front_desk_digest
+            comms.assistant_ingress_policy = composite.suppress_routine_backend_ingress
+            comms.ingest = SimpleNamespace(local_host="fixture-host",
+                generation_of=lambda row: row["session_generation"], hint=lambda *_: False)
+            await comms.tell({"stream_id": target, "message": "receipt: held work", "tell_id": "held"})
+            await digest.tick()
+            batch_id, = digest.offers
+
+            async def no_native_input(_wire):
+                pass
+
+            async def paste(name, text, *, on_enter=None):
+                if on_enter is not None:
+                    on_enter(time.monotonic())
+                provider.pastes.append(text)
+
+            provider.user, provider.paste = no_native_input, paste
+            trigger = "yes" if case == "typed_trigger_text" else "Check the queue."
+            await comms.send({"stream_id": target, "text": trigger, "request_id": "send-trigger",
+                              "_auth_context": {"operator_authenticated": True}})
+            deadline = json.loads((await store.outbound_notice_for_dedupe(batch_id))["metadata"])["deadline"]
+            carrier_proof = None
+            if case in {"carrier_proven", "proven_then_closed"}:
+                carrier_proof = await store.submit(lambda conn: conn.execute(
+                    "SELECT max(event_id) FROM session_event_tail WHERE stream_id=?", (target,)).fetchone()[0] or 7)
+                attempts = FrontDeskDigest._attempts
+                monkeypatch.setattr(FrontDeskDigest, "_attempts", staticmethod(lambda conn, earliest: {
+                    nid: [dict(a, proof_state="proven", proof_event_id=carrier_proof) for a in found]
+                    for nid, found in attempts(conn, earliest).items()}))
+            if case == "typed_trigger_text":
+                # The operator later types the same bare text natively, with no request id.
+                async def discard(_frame):
+                    pass
+                event, = normalize_codex_rollout_record({
+                    'type': 'response_item', 'timestamp': iso_now(),
+                    'payload': {'type': 'message', 'id': 'typed-user', 'role': 'user',
+                                'content': [{'type': 'input_text', 'text': trigger}]}},
+                    host='fixture-host', session_name='v2-test', session_id='typed-transcript')
+                await append_ingested_event(store, discard, event, recent_limit=100)
+            if case in {"closed_seat", "proven_then_closed"}:
+                def close(conn):
+                    with conn:
+                        conn.execute("UPDATE sessions SET status='closed' "
+                                     "WHERE host='fixture-host' AND session_name='v2-test'")
+                await store.submit(close)
+            proofs = []
+            real = FrontDeskDigest._recipient_proof
+            monkeypatch.setattr(FrontDeskDigest, "_recipient_proof", staticmethod(
+                lambda conn, attempt: proofs.append(attempt) or real(conn, attempt)))
+
+            async def batch_at(now):
+                await digest.tick(now=now)
+                return await store.outbound_notice_for_dedupe(batch_id)
+
+            if case in {"unproven", "typed_trigger_text"}:
+                held = await batch_at(deadline + grace - 1)
+                assert held["terminal_at"] is None and held["delivered_at"] is None and proofs
+            batch = await batch_at(deadline + grace)
+            member_id, = json.loads(batch["metadata"])["member_notice_ids"]
+            member = await store.submit(lambda conn: dict(conn.execute(
+                "SELECT * FROM v2_outbound_notices WHERE notice_id=?", (member_id,)).fetchone()))
+            if case in {"carrier_proven", "proven_then_closed"}:
+                # A carrier proven in its original binding was delivered, even once that seat closed.
+                assert batch["delivered_at"] and batch["terminal_at"] is None, batch["terminal_reason"]
+                assert json.loads(batch["metadata"])["proof_event_id"] == carrier_proof
+                assert member["delivered_at"]
+            else:
+                assert batch["delivered_at"] is None
+                assert batch["terminal_reason"] == {"closed_seat": "superseded_binding",
+                                                    "unproven": "unconfirmed_after_bound",
+                                                    "typed_trigger_text": "unconfirmed_after_bound"}[case]
+                assert member["terminal_reason"] == "folded_into_digest" and member["delivered_at"] is None
+            scanned = len(proofs)
+            await batch_at(deadline + 2 * grace)
+            assert len(proofs) == scanned
+
+    asyncio.run(run())
+
+
 def test_delivery_does_not_claim_lane_from_a_previous_membership(tmp_path):
     async def run():
         store = Store(str(tmp_path / "store.db"))
@@ -848,7 +946,15 @@ def test_canonical_composite_dispatch_carries_held_items(tmp_path, monkeypatch):
     _canonical_composite_dispatch(tmp_path, monkeypatch, "on")
 
 
-def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
+def test_dispatch_carried_digest_settles_from_its_trigger(tmp_path, monkeypatch):
+    _canonical_composite_dispatch(tmp_path, monkeypatch, "on", settle=True)
+
+
+def test_dispatch_carried_digest_settles_after_its_seat_closes(tmp_path, monkeypatch):
+    _canonical_composite_dispatch(tmp_path, monkeypatch, "on", settle="closed")
+
+
+def _canonical_composite_dispatch(tmp_path, monkeypatch, mode, settle=False):
     from notification_answer_fixture import fixture
     from server import Server
     from main import assemble_server
@@ -885,6 +991,19 @@ def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
             # The provider counterpart emits the real normalized USER shape so
             # the mirror can correlate the eventual final to this dispatch.
             async def user(text):
+                if settle:
+                    # Production intake projects the attached input to its trigger.
+                    from ingest import append_ingested_event
+
+                    async def discard(_frame):
+                        pass
+                    event, = normalize_codex_rollout_record({
+                        'type':'response_item', 'timestamp':iso_now(),
+                        'payload':{'type':'message', 'id':'dispatch-user', 'role':'user',
+                                   'content':[{'type':'input_text', 'text':text}]}},
+                        host='fixture-host', session_name='v2-test', session_id='dispatch-transcript')
+                    await append_ingested_event(store, discard, event, recent_limit=100)
+                    return
                 await ingest('user', text, 'dispatch-user')
             provider.user = user
             try:
@@ -902,6 +1021,7 @@ def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
                     await comms.tell({'stream_id': target, 'message': 'receipt: candidate ready',
                                       'tell_id': 'held-member'})
                     await composite.front_desk_digest.tick()
+                    batch_id, = composite.front_desk_digest.offers
                 await server._on_send({'stream_id':'fixture-host:assistant', 'text':'Original operator question',
                     'msg_id':'logical-direct', 'request_id':'transport-direct',
                     '_auth_context':{'operator_authenticated':True, 'operator_principal':'operator:fixture'}})
@@ -920,6 +1040,34 @@ def _canonical_composite_dispatch(tmp_path, monkeypatch, mode):
                     tail = await store.fetch_session_event_tail(target, limit=50)
                     source = next(event for event in tail if event['kind'] == 'USER')
                     assert source['raw']['input_provenance']['kind'] == 'operator'
+                    if settle:
+                        # Ingest keeps only the trigger, not the held tail; the
+                        # dispatch's native USER event is still the proof.
+                        assert source['text'] == envelope['wire_body'] != submission
+                        if settle == 'closed':
+                            def close(conn):
+                                with conn:
+                                    conn.execute("UPDATE sessions SET status='closed' "
+                                                 "WHERE host='fixture-host' AND session_name='v2-test'")
+                            await store.submit(close)
+                        proofs = []
+                        real = FrontDeskDigest._recipient_proof
+                        monkeypatch.setattr(FrontDeskDigest, '_recipient_proof', staticmethod(
+                            lambda conn, attempt: proofs.append(attempt) or real(conn, attempt)))
+                        await composite.front_desk_digest.tick()
+                        batch = await store.outbound_notice_for_dedupe(batch_id)
+                        assert batch['delivered_at'], f're-proved {len(proofs)} times, still held'
+                        metadata = json.loads(batch['metadata'])
+                        assert metadata['delivery_path'] == 'genuine_wake'
+                        proof = await store.submit(lambda conn: json.loads(conn.execute(
+                            "SELECT event_json FROM session_event_tail WHERE event_id=?",
+                            (metadata['proof_event_id'],)).fetchone()[0]))
+                        assert (proof['kind'], proof['text']) == ('USER', envelope['wire_body'])
+                        settled = len(proofs)  # the read plan, then the write
+                        for later in (5, 3605):
+                            await composite.front_desk_digest.tick(now=time.time() + later)
+                        assert len(proofs) == settled
+                        return
                     await composite.front_desk_digest.tick()
                 else:
                     assert submission == envelope['wire_body']
