@@ -337,3 +337,20 @@ def test_rollback_preimage_cannot_be_used_as_working_copy(tmp_path):
     assert (retained / "sessions.db").read_bytes() == original
     with pytest.raises(timing.TimingError, match="retained copies"):
         rehearse((INDEX,), dict(inputs, rollback_preimage=retained, timed=retained))
+
+
+@pytest.mark.parametrize("phase", ("step", "full_init"))
+@pytest.mark.parametrize("retained", ("source", "preimage"))
+def test_rehearsal_refuses_when_source_or_rollback_bytes_change(tmp_path, retained, phase):
+    inputs = fixture(tmp_path)
+    target = tmp_path / retained
+
+    def touch(_root):
+        write(target, "INSERT INTO event VALUES (7)")
+
+    if phase == "step":
+        steps, full_init = (timing.Step("touches-retained-copy", touch, frozenset()),), None
+    else:
+        steps, full_init = (), touch
+    with pytest.raises(timing.TimingError, match="source or rollback bytes changed"):
+        rehearse(steps, inputs, full_init=full_init)
