@@ -1227,3 +1227,52 @@ def test_an_empty_flag_is_refused_rather_than_ignored(monkeypatch, capsys):
     assert "deadline" in _out(capsys)["message"]
     assert daemon.run("--option", "A=a", "--design-project", "") == 2
     assert daemon.asked == []
+
+
+# ---- chat answers that guard one dependent action (spec_pentacle__chat_answer_dependency_2026_12) ----
+
+def test_prompt_answer_carries_the_original_chat_message_id(monkeypatch, capsys):
+    seen = {}
+
+    async def _answer(_config, payload, *, timeout):
+        seen["payload"] = dict(payload)
+        return {"type": "prompt.answer.ok", "ok": True, "question": {"question_id": payload["question_id"]}}
+
+    monkeypatch.setattr(cli, "load_config", lambda: object())
+    monkeypatch.setattr(cli, "prompt_answer_once", _answer)
+    args = cli.build_parser().parse_args([
+        "prompt", "answer", "q-guarded", "--text", "appproved get it built out",
+        "--source-message-id", "send-1797223229061-abdypy"])
+    assert args.func(args) == 0
+    assert seen["payload"] == {"type": "prompt.answer", "question_id": "q-guarded",
+                               "text": "appproved get it built out",
+                               "source_message_id": "send-1797223229061-abdypy"}
+    capsys.readouterr()
+    # An unguarded legacy answer is unchanged: no source field is invented.
+    args = cli.build_parser().parse_args(["prompt", "answer", "q-plain", "--select", "yes"])
+    assert args.func(args) == 0
+    assert "source_message_id" not in seen["payload"]
+
+
+def test_prompt_disposition_sends_one_decision_receipt(monkeypatch, capsys):
+    seen = {}
+
+    async def _disposition(_config, payload, *, timeout):
+        seen["payload"] = dict(payload)
+        return {"type": "prompt.disposition.ok", "ok": True, "receipt": {"decision": payload["decision"]}}
+
+    monkeypatch.setattr(cli, "load_config", lambda: object())
+    monkeypatch.setattr(cli, "prompt_disposition_once", _disposition)
+    digest = "a" * 64
+    args = cli.build_parser().parse_args([
+        "prompt", "disposition", "q-guarded", "--source-message-id", "send-1", "--action-sha256", digest,
+        "--decision", "permit", "--reason", "approves exactly this dispatch"])
+    assert args.func(args) == 0
+    assert seen["payload"] == {"type": "prompt.disposition", "question_id": "q-guarded",
+                               "source_message_id": "send-1", "action_sha256": digest,
+                               "decision": "permit", "reason": "approves exactly this dispatch"}
+    assert json.loads(capsys.readouterr().out)["receipt"]["decision"] == "permit"
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args([
+            "prompt", "disposition", "q-guarded", "--source-message-id", "send-1",
+            "--action-sha256", digest, "--decision", "maybe", "--reason", "x"])

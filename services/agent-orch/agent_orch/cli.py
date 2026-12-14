@@ -58,6 +58,7 @@ from .wsclient import (
     notification_resolve_by_dedup_once,
     park_once,
     prompt_answer_once,
+    prompt_disposition_once,
     voice_answer_once,
     prompt_ask_once,
     prompt_cancel_once,
@@ -1390,6 +1391,7 @@ def spawn(args: argparse.Namespace) -> int:
         }
         if getattr(args, "account", None) is not None:
             payload["account"] = args.account
+        payload.update(_question_guard_fields(args))
         # Presence is part of the audit truth: JSON null means the caller omitted
         # that override, while the resolved tuple below records what will launch.
         payload.update(requested_spawn_tuple)
@@ -1465,6 +1467,7 @@ def spawn(args: argparse.Namespace) -> int:
     }
     if getattr(args, "lane_id", None):
         payload["lane_id"] = args.lane_id
+    payload.update(_question_guard_fields(args))
     if getattr(args, "provision_only", False):
         payload["provision_only"] = True
     if getattr(args, "account", None) is not None:
@@ -3103,6 +3106,9 @@ def prompt_answer(args: argparse.Namespace) -> int:
         payload["selections"] = selections
     if text is not None:
         payload["text"] = text
+    source = getattr(args, "source_message_id", None)
+    if source is not None:
+        payload["source_message_id"] = source
     try:
         response = asyncio.run(
             prompt_answer_once(
@@ -3120,6 +3126,35 @@ def prompt_answer(args: argparse.Namespace) -> int:
         response["question_id"] = args.question_id
         print(json.dumps(response, separators=(",", ":")))
         print(f"agent-orch prompt answer: {message}", file=sys.stderr)
+        return exit_code
+
+
+def _question_guard_fields(args: argparse.Namespace) -> dict[str, str]:
+    """Bind this start to one open question; only fields the caller set are sent."""
+    fields = {"question_id": "question_id", "question_permit_value": "question_permit_value",
+              "question_confirm_token": "question_confirm_token"}
+    return {wire: str(getattr(args, attr)) for wire, attr in fields.items() if getattr(args, attr, None)}
+
+
+def prompt_disposition(args: argparse.Namespace) -> int:
+    """Record the asking owner's permit or deny of one bound action for a saved prose answer."""
+    payload: dict[str, object] = {
+        "type": "prompt.disposition", "question_id": args.question_id,
+        "source_message_id": args.source_message_id, "action_sha256": args.action_sha256,
+        "decision": args.decision, "reason": args.reason,
+    }
+    try:
+        response = asyncio.run(prompt_disposition_once(
+            load_config(), payload, timeout=float(getattr(args, "timeout", 30.0) or 30.0)))
+        print(json.dumps(response, separators=(",", ":")))
+        return 0 if response.get("type") == "prompt.disposition.ok" else 1
+    except ServiceCredentialUnavailable:
+        raise
+    except Exception as exc:
+        response, exit_code, message = _direct_rpc_transport_error("prompt", None, exc)
+        response["question_id"] = args.question_id
+        print(json.dumps(response, separators=(",", ":")))
+        print(f"agent-orch prompt disposition: {message}", file=sys.stderr)
         return exit_code
 
 
@@ -6067,6 +6102,13 @@ def build_parser() -> argparse.ArgumentParser:
     spawn_parser.add_argument("--pool-override-reason",help="Current primary/operator: override one spawn's pool control")
     spawn_parser.add_argument("--pool-authority-ref",help="Authority receipt for that one spawn")
     spawn_parser.add_argument("--no-watch", action="store_true", help="Skip the default parent watch")
+    spawn_parser.add_argument(
+        "--question-id", help="Hold this start on one of your open questions; a direct start returns "
+                              "retryable question_pending until the answer permits it, --at/--delay waits durably.")
+    spawn_parser.add_argument("--permit-option", dest="question_permit_value",
+                              help="The option value whose choice permits this start.")
+    spawn_parser.add_argument("--confirm-token", dest="question_confirm_token",
+                              help="A unique chat reply that maps to --permit-option.")
     spawn_parser.add_argument("--provider", help="Required except for --handoff, which inherits the retiring stream provider.")
     spawn_parser.add_argument(
         "--model",
@@ -7039,8 +7081,24 @@ def build_parser() -> argparse.ArgumentParser:
     prompt_answer_parser.add_argument(
         "--by", help="Compatibility claim only; the daemon derives actor provenance."
     )
+    prompt_answer_parser.add_argument(
+        "--source-message-id",
+        help="Original chat message ID when relaying the operator's chat reply. Required for a question "
+             "that guards a start; the daemon verifies it and refuses before changing the card.")
     prompt_answer_parser.add_argument("--timeout", type=float, default=30.0)
     prompt_answer_parser.set_defaults(func=prompt_answer)
+
+    prompt_disposition_parser = prompt_sub.add_parser(
+        "disposition", help="Permit or deny one guarded start after a verified prose answer.")
+    prompt_disposition_parser.add_argument("question_id")
+    prompt_disposition_parser.add_argument("--source-message-id", required=True)
+    prompt_disposition_parser.add_argument(
+        "--action-sha256", required=True, help="Digest of the bound action, from the guard's readback.")
+    prompt_disposition_parser.add_argument("--decision", required=True, choices=["permit", "deny"])
+    prompt_disposition_parser.add_argument(
+        "--reason", required=True, help="Basis, including how each condition in the reply is met.")
+    prompt_disposition_parser.add_argument("--timeout", type=float, default=30.0)
+    prompt_disposition_parser.set_defaults(func=prompt_disposition)
 
     voice_answer_parser = subparsers.add_parser("voice-answer")
     voice_answer_sub = voice_answer_parser.add_subparsers(dest="voice_answer_command", required=True)

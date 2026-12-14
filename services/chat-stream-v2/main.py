@@ -1073,6 +1073,10 @@ async def run(args: argparse.Namespace) -> int:
         blob_check=blobs.check_blob,
     )
     server.notify = notify
+    # One question guards one dependent start: bindings in this Store, answers in notify.
+    from question_guard import QuestionGuard
+    question_guard = QuestionGuard(store=store, notify=notify)
+    notify.question_guard = spawnctl.question_guard = window_schedule.question_guard = question_guard
     server.thread_ledger.questions_path = args.notifications_db
     work_lanes.open_questions = notify.open_questions_by_spec
     work_lanes.open_goal_questions = notify.open_goal_questions

@@ -1422,6 +1422,12 @@ class Comms:
         return str((row or {}).get("provider") or "")
 
     @staticmethod
+    def _operator_ingress(auth: Any) -> dict[str, str] | None:
+        from account_pool_control import operator
+        auth = auth if isinstance(auth, dict) else {}
+        return {"principal": str(auth["operator_principal"])} if operator(auth) else None
+
+    @staticmethod
     def _send_provenance(msg: dict[str, Any]) -> tuple[str | None, str | None, bool]:
         """Return bounded actor/from metadata without copying message content."""
         auth = msg.get("_auth_context")
@@ -2173,6 +2179,11 @@ class Comms:
                      len(context["visits"]), context.get("truncated", False))
         wire_body = body + voice_context_dispatch_block(context)
         assert_injectable(wire_body)
+        ingress = self._operator_ingress(auth)
+        if ingress is not None:
+            # Server-derived proof that the operator sent this input; a relayed chat
+            # answer cites it as its source (spec_pentacle__chat_answer_dependency_2026_12).
+            meta["operator_ingress"] = ingress
         return SendPlan(
             message=msg,
             route=route,

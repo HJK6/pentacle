@@ -1102,3 +1102,206 @@ def test_web_question_note_and_skip_contract(tmp_path: Path) -> None:
             assert result["type"] == "notification.error"
             assert (await notify._db.call("get_agent_question", question["question_id"]))["state"] == "open"
     _run(scenario())
+
+
+# ---- chat answers that guard one dependent action (spec_pentacle__chat_answer_dependency_2026_12) ----
+
+import pytest  # noqa: E402
+
+import question_guard_support as qg  # noqa: E402
+
+
+async def _guarded(s, **question):
+    """One open question bound to one pending scheduled start."""
+    question = await qg.seed_question(s.notify, **question)
+    reply = await qg.insert_schedule(s.surface, question["question_id"], question_permit_value="approve")
+    assert reply["type"] == "schedule.insert.ok"
+    return question, reply
+
+
+def _error(reply: dict) -> str:
+    return str(reply.get("error") or reply.get("error_code") or "")
+
+
+def test_guarded_relay_requires_a_verified_source_before_card_mutation(tmp_path):
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            question, _ = await _guarded(s)
+            qid = question["question_id"]
+            # An agent relay of chat input with no source cannot answer a guarded question.
+            reply = await qg.relay_answer(s.notify, qid, text=qg.BEFORE_CARD_TEXT)
+            assert reply["type"] == "prompt.error" and _error(reply) == "answer_source_required"
+            # Nor can a free-text claim of the ID, or --by, satisfy the guard.
+            claimed = await s.notify.prompt({
+                "type": "prompt.answer", "request_id": "claim", "question_id": qid, "by": "operator",
+                "text": qg.BEFORE_CARD_TEXT + " [Chat send-1797223229061-abdypy]",
+                "_auth_context": qg.relay_auth()})
+            assert _error(claimed) == "answer_source_required"
+            assert (await qg.question_state(s.notify, qid))["state"] == "open"
+    _run(scenario())
+
+
+@pytest.mark.parametrize("case", [
+    "unknown", "peer_tell", "other_conversation", "before_question", "changed_text",
+    "not_landed", "wrong_relay",
+])
+def test_unverifiable_sources_leave_the_card_open(tmp_path, case):
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            question, _ = await _guarded(s)
+            qid = question["question_id"]
+            text = qg.BEFORE_CARD_TEXT
+            kwargs = {}
+            if case == "peer_tell":
+                kwargs["operator"] = False
+            if case == "other_conversation":
+                kwargs["to_stream_id"] = "hosta:participant"
+            if case == "before_question":
+                kwargs["created_at"] = qg.iso(qg.datetime.now(qg.timezone.utc) - qg.timedelta(hours=1))
+            if case == "not_landed":
+                kwargs["state"] = "not_landed"
+            source = (f"send-missing-{qid}" if case == "unknown"
+                      else await qg.seed_operator_message(s.store, text, **kwargs))
+            relay = {"stream_id": "hosta:participant"} if case == "wrong_relay" else {}
+            answer_text = text + " and also ship it today" if case == "changed_text" else text
+            reply = await qg.relay_answer(s.notify, qid, text=answer_text, source=source, **relay)
+            assert reply["type"] == "prompt.error", reply
+            assert _error(reply).startswith("answer_source_"), reply
+            assert (await qg.question_state(s.notify, qid))["state"] == "open"
+    _run(scenario())
+
+
+def test_a_source_answers_only_one_question(tmp_path):
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            first, _ = await _guarded(s)
+            second, _ = await _guarded(s)
+            source = await qg.seed_operator_message(s.store, "Approve")
+            ok = await qg.relay_answer(s.notify, first["question_id"], selections=["approve"], source=source)
+            assert ok["type"] == "prompt.answer.ok"
+            stored = (await qg.question_state(s.notify, first["question_id"]))["answer"]["source"]
+            assert stored["message_id"] == source and stored["body"] == "Approve" and stored["verified"] is True
+            assert stored["relay_stream_id"] == qg.OWNER
+            again = await qg.relay_answer(s.notify, second["question_id"], selections=["approve"], source=source)
+            assert _error(again) == "answer_source_reused"
+            assert (await qg.question_state(s.notify, second["question_id"]))["state"] == "open"
+            # An identical retry of the first relay is a replay, not a second use.
+            replay = await qg.relay_answer(s.notify, first["question_id"], selections=["approve"], source=source)
+            assert replay["type"] == "prompt.answer.ok" and replay.get("already_answered") is True
+    _run(scenario())
+
+
+@pytest.mark.parametrize(("body", "selections", "outcome"), [
+    ("approve", ["approve"], "ok"),            # exact value
+    ("  Approve ", ["approve"], "ok"),         # exact label after outer trim
+    ("Decline", ["decline"], "ok"),            # another choice answers but cannot permit
+    ("approve!", ["approve"], "answer_source_mismatch"),   # punctuation kept
+    ("APPROVE", ["approve"], "answer_source_mismatch"),    # case kept
+    ("Approve", ["decline"], "answer_source_mismatch"),    # selection names another option
+    ("approve, but only on Monday", ["approve"], "answer_source_mismatch"),
+])
+def test_relayed_selection_must_match_the_whole_source(tmp_path, body, selections, outcome):
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            question, _ = await _guarded(s)
+            source = await qg.seed_operator_message(s.store, body)
+            reply = await qg.relay_answer(s.notify, question["question_id"], selections=selections, source=source)
+            if outcome == "ok":
+                assert reply["type"] == "prompt.answer.ok", reply
+            else:
+                assert _error(reply) == outcome, reply
+                assert (await qg.question_state(s.notify, question["question_id"]))["state"] == "open"
+    _run(scenario())
+
+
+def test_option_collision_and_token_rules(tmp_path):
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            # A body that names two distinct options is ambiguous and leaves the card open.
+            question = await qg.seed_question(s.notify, options=(("Yes", "approve"), ("approve", "later")))
+            bound = await qg.insert_schedule(s.surface, question["question_id"], question_permit_value="approve")
+            assert bound["type"] == "schedule.insert.ok"
+            source = await qg.seed_operator_message(s.store, "approve")
+            reply = await qg.relay_answer(s.notify, question["question_id"], selections=["approve"], source=source)
+            assert _error(reply) == "answer_source_ambiguous"
+            # A predeclared token maps to the permitted value only.
+            token_q = await qg.seed_question(s.notify)
+            bound = await qg.insert_schedule(s.surface, token_q["question_id"], question_permit_value="approve",
+                                             question_confirm_token="ship-it-7")
+            assert bound["type"] == "schedule.insert.ok"
+            source = await qg.seed_operator_message(s.store, "ship-it-7")
+            ok = await qg.relay_answer(s.notify, token_q["question_id"], selections=["approve"], source=source)
+            assert ok["type"] == "prompt.answer.ok"
+            # A token that collides with an option value or label is refused at binding.
+            clash_q = await qg.seed_question(s.notify)
+            with pytest.raises(qg_verb_error()) as refused:
+                await qg.insert_schedule(s.surface, clash_q["question_id"], question_permit_value="approve",
+                                         question_confirm_token="Decline")
+            assert refused.value.code == "question_guard_invalid"
+    _run(scenario())
+
+
+def qg_verb_error():
+    from sessions import VerbError
+    return VerbError
+
+
+@pytest.mark.parametrize("card_first", [True, False])
+def test_card_and_chat_race_commits_one_winner(tmp_path, card_first):
+    """A losing approval cannot defeat a winning refusal, in either order."""
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            question, reply = await _guarded(s)
+            qid = question["question_id"]
+            source = await qg.seed_operator_message(s.store, "Approve")
+            card = lambda: qg.card_answer(s.notify, question, "decline")
+            chat = lambda: qg.relay_answer(s.notify, qid, selections=["approve"], source=source)
+            first, second = (card, chat) if card_first else (chat, card)
+            one, two = await asyncio.gather(first(), second())
+            winners = [r for r in (one, two) if r["type"].endswith(".ok") and not r.get("already_answered")]
+            assert len(winners) == 1
+            answered = await qg.question_state(s.notify, qid)
+            if s.guard is not None:
+                await s.guard.reconcile_pending()
+            row = await qg.schedule_row(s.store, reply["schedule"]["schedule_id"])
+            if answered["answer"]["selections"] == ["decline"]:
+                assert row["state"] == "cancelled"  # refusal denies and disables the action
+            else:
+                assert row["state"] == "pending"
+            await qg.one_due_pass(s.surface)
+            assert len(s.spawn.calls) == 0  # the fixture's start is never due inside this test
+    _run(scenario())
+
+
+def test_card_versus_card_single_winner_control(tmp_path):
+    """Regression control: two card answers already resolve to one terminal winner."""
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            one, two = await asyncio.gather(qg.card_answer(s.notify, question, "approve", request_id="c1"),
+                                            qg.card_answer(s.notify, question, "decline", request_id="c2"))
+            oks = [r for r in (one, two) if r["type"] == "notification.resolve.ok"]
+            assert len(oks) == 1
+            assert (await qg.question_state(s.notify, question["question_id"]))["state"] == "answered"
+    _run(scenario())
+
+
+def test_operator_ingress_receipt_is_server_derived():
+    from comms import Comms
+    assert Comms._operator_ingress(dict(qg.OPERATOR_AUTH)) == {"principal": qg.OPERATOR_AUTH["operator_principal"]}
+    assert Comms._operator_ingress({"token_verified": True, "stream_id": qg.OWNER}) is None
+    assert Comms._operator_ingress({**qg.OPERATOR_AUTH, "operator_authority_source": "stream_token"}) is None
+
+
+def test_notification_action_relay_cannot_satisfy_the_guard(tmp_path):
+    """No alternate legacy relay or notification action can answer a guarded question without its source."""
+    async def scenario():
+        async with qg.stack(tmp_path) as s:
+            question, _ = await _guarded(s)
+            reply = await s.notify.notification({
+                "type": "notification.resolve", "request_id": "relay-action",
+                "notification_id": question["notification_id"], "action_kind": "yes_no",
+                "selections": ["approve"], "_auth_context": qg.relay_auth()})
+            assert reply["type"] == "notification.error" and _error(reply) == "answer_source_required", reply
+            assert (await qg.question_state(s.notify, question["question_id"]))["state"] == "open"
+    _run(scenario())
