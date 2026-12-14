@@ -22,9 +22,11 @@ The card/chat race is settled inside the notification store's single writer, whi
 
 A deny on a schedule cancels the row in the same transaction. Nothing ever overwrites a decision. The copy runs after each resolution, on every scheduler poll and after restart. A lost or late copy only delays release, because only the decision of record is read:
 
-- the due query filters held rows (`DUE_FILTER`) before `LIMIT 8`;
-- `_fire_schedule.prepare` checks `hold_tx` inside `BEGIN IMMEDIATE` before inserting a dispatch row or setting `firing`, and a refusal consumes no attempt;
+- the due selection (`due_schedules`) skips held rows before the eight-fire budget;
+- `_fire_schedule.prepare` reads the same reasons inside `BEGIN IMMEDIATE` before inserting a dispatch row or setting `firing`; a hold defers the row in its pending state and consumes no attempt;
 - `SpawnCtl._lane_admission` checks again at pre-check and at final admission, for both direct and scheduled starts.
+
+Lane eligibility and the question are separate predicates (`lane_deferral`, `QuestionGuard.hold_tx`) evaluated together on the same claim. When both refuse, the reasons are reported lane first, question second (`schedule.run.deferred` `reasons`, `spawn.error` `reasons`), and `last_error_code` stores them comma-joined. The owner hears once per change of reasons. A guarded schedule is stored already held on `question_pending`, so an unanswered question costs no poll write. A question-held pending row is not an execution claim, so it never blocks lane close or park.
 
 Answer identity is a hash of the question ID, `answered_at` and the `answer` column. Consuming the answer leaves all three unchanged.
 

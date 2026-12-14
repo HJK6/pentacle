@@ -901,9 +901,15 @@ class SpawnCtl:
         """The same guard covers new work, supporting work, resume and scheduled fire."""
         # A guarded start waits on its question whatever its lane binding, so this
         # runs before the unassigned return (spec_pentacle__chat_answer_dependency_2026_12).
-        await self._question_admission(msg)
+        try:
+            await self._question_admission(msg)
+            question_refusal = None
+        except VerbError as exc:
+            question_refusal = exc
         spec = effective_assignment(binding)
         if not spec:
+            if question_refusal:
+                raise question_refusal
             if msg.get("provision_only"):
                 raise VerbError("work_assignment_required", "Provision a lane lead with its --spec-id")
             return
@@ -912,8 +918,18 @@ class SpawnCtl:
         may_provision = self._provisioning_form(msg, role)
         auth = (msg.get("_auth_context") or {}) if may_provision else {}
         execution_spec = None if scheduling or msg.get("provision_only") else spec
-        provision = (may_provision or bool(execution_spec)) and await self.store.lane_provisioning_allowed(
-            auth, execution_spec=execution_spec)
+        try:
+            provision = (may_provision or bool(execution_spec)) and await self.store.lane_provisioning_allowed(
+                auth, execution_spec=execution_spec)
+        except VerbError as lane_refusal:
+            if question_refusal:
+                # Both refuse: lane first, question second.
+                raise VerbError(lane_refusal.code, str(lane_refusal), **{
+                    **question_refusal.extra, **lane_refusal.extra,
+                    "reasons": [lane_refusal.code, question_refusal.code]}) from None
+            raise
+        if question_refusal:
+            raise question_refusal
         if msg.get("provision_only") and not provision:
             raise VerbError("work_lane_provisioning_forbidden", "Only the authenticated current FD may provision a promptless dedicated lead")
         return provision

@@ -44,11 +44,6 @@ SCHEDULER_ACTOR = "daemon:scheduler"
 _SCHEDULE_KEY = re.compile(r"schedule:(sched-[0-9a-f]+):\d+")
 _OPEN = {"open"}
 _ANSWERED = {"answered", "consumed"}
-#: Rows the scheduler may select: unbound, or bound with a committed permit.
-DUE_FILTER = (
-    "NOT EXISTS (SELECT 1 FROM kv g WHERE g.k='" + SCHEDULE_PREFIX + "'||v2_schedules.schedule_id "
-    "AND COALESCE(json_extract(g.v,'$.decision.decision'),'')<>'permit')"
-)
 
 
 def _now() -> str:

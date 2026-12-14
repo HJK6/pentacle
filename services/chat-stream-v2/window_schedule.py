@@ -272,18 +272,27 @@ def lane_deferral(conn, row, held):
     return "work_lane_" + reason[1] if reason else None
 
 
+def schedule_holds(conn, row, held):
+    """Every reason this row may not fire yet: lane eligibility first, then its question."""
+    lane = lane_deferral(conn, row, held)
+    return ([lane] if lane else []) + question_guard.QuestionGuard.hold_tx(conn, row["schedule_id"])
+
+
+def hold_code(reasons):
+    return ",".join(reasons)
+
+
 def due_schedules(conn, now):
     """Apply eligibility before the eight-fire budget. Return changed holds separately."""
     ready, changed = [], []
     held = None
     for row in conn.execute("SELECT * FROM v2_schedules WHERE state IN ('pending','retry_pending') "
-                            f"AND fires_at_utc<=? AND {question_guard.DUE_FILTER} "
-                            "ORDER BY fires_at_utc,schedule_id", (now,)):
+                            "AND fires_at_utc<=? ORDER BY fires_at_utc,schedule_id", (now,)):
         if held is None:
             held = held_specs(conn)
-        reason = lane_deferral(conn, row, held)
-        if reason:
-            if row["last_error_code"] != reason:
+        reasons = schedule_holds(conn, row, held)
+        if reasons:
+            if row["last_error_code"] != hold_code(reasons):
                 changed.append(row["schedule_id"])
         elif len(ready) < 8:
             ready.append(row["schedule_id"])
@@ -913,11 +922,14 @@ class WindowSchedule:
                          admission.get("qa_owner_generation"), schedule_id))
                     conn.execute("UPDATE v2_schedules SET account=?,account_owner_json=? WHERE schedule_id=?",
                                  (admission.get("account"), account_owner, schedule_id))
-                    prior = _row(conn.execute("SELECT * FROM v2_schedules WHERE schedule_id=?", (schedule_id,)).fetchone())
                     if guard_template is not None:
-                        # Schedule and binding commit together or not at all.
+                        # Schedule and binding commit together or not at all. The row
+                        # starts held on its question, so a poll has nothing to announce.
                         self.question_guard.bind_tx(
                             conn, question_guard.SCHEDULE_PREFIX + schedule_id, guard_template)
+                        conn.execute("UPDATE v2_schedules SET last_error_code='question_pending' WHERE schedule_id=?",
+                                     (schedule_id,))
+                    prior = _row(conn.execute("SELECT * FROM v2_schedules WHERE schedule_id=?", (schedule_id,)).fetchone())
                 result = {
                     "type": "schedule.insert.ok", "schedule": _project_schedule(prior),
                     "receipt_command": self._receipt_command("schedule", request_id, "row_committed"),
@@ -1137,14 +1149,14 @@ class WindowSchedule:
         operation_msg = operation_msg or {"type": "schedule.run", "request_id": operation_request_id or ""}
         digest = _payload_sha(operation_msg)
 
-        def defer(conn, row, reason, *, unwind=False):
-            changed = row["last_error_code"] != reason
+        def defer(conn, row, reasons, *, unwind=False):
+            changed = row["last_error_code"] != hold_code(reasons)
             if changed or unwind:
                 conn.execute("UPDATE v2_schedules SET state=?,last_error_code=?,updated_at=? WHERE schedule_id=?",
-                             (pending_state, reason, timestamp, schedule_id))
+                             (pending_state, hold_code(reasons), timestamp, schedule_id))
             conn.commit()
-            return {"type": "schedule.run.deferred", "error_code": reason, "schedule_id": schedule_id,
-                    "state": pending_state, "changed": changed}
+            return {"type": "schedule.run.deferred", "error_code": reasons[0], "reasons": reasons,
+                    "schedule_id": schedule_id, "state": pending_state, "changed": changed}
 
         async def announce(result):
             if not result.pop("changed"):
@@ -1155,12 +1167,15 @@ class WindowSchedule:
                 owner = current.get("owner_stream_id")
                 if (owner and not current.get("owner_service_actor")
                         and current["state"] == result["state"]
-                        and current.get("last_error_code") == result["error_code"]):
+                        and current.get("last_error_code") == hold_code(result["reasons"])):
+                    waits = [text for prefix, text in (("work_lane_", "the lane is eligible"),
+                                                       ("question_", "its question permits it"))
+                             if any(reason.startswith(prefix) for reason in result["reasons"])]
                     await self.comms.tell({
                         "stream_id": owner, "from_stream_id": "daemon:scheduler",
                         "tell_id": "schedule-deferred-" + uuid.uuid4().hex,
-                        "message": f'Schedule {schedule_id} remains pending ({result["error_code"]}). '
-                                   'It will be reconsidered when the lane is eligible.',
+                        "message": f'Schedule {schedule_id} remains pending ({", ".join(result["reasons"])}). '
+                                   f'It will be reconsidered when {" and ".join(waits)}.',
                     })
             except Exception:
                 log.exception("deferred schedule owner notification failed for %s", schedule_id)
@@ -1178,15 +1193,10 @@ class WindowSchedule:
                 if schedule["state"] not in {"pending", "retry_pending"}:
                     raise VerbError("invalid_transition", "schedule already claimed")
                 pending_state = schedule["state"]
-                if reason := lane_deferral(conn, schedule, held_specs(conn)):
-                    return defer(conn, schedule, reason)
-                # The decision of record, read in this transaction before any dispatch row or
-                # state change. A refusal consumes no claim or attempt and keeps the row as it is.
-                reasons = question_guard.QuestionGuard.hold_tx(conn, schedule_id)
-                if reasons:
-                    raise VerbError(reasons[0], "the guarding question does not permit this start yet",
-                                    reasons=reasons, schedule_id=schedule_id,
-                                    retryable=reasons == ["question_pending"])
+                # Lane eligibility and the question's decision of record, read in this
+                # transaction before any dispatch row or state change. Either defers.
+                if reasons := schedule_holds(conn, schedule, held_specs(conn)):
+                    return defer(conn, schedule, reasons)
                 if defer_only:
                     # A hold cleared after selection. Use the next due budget.
                     conn.commit()
@@ -1397,7 +1407,7 @@ class WindowSchedule:
                         raise VerbError("invalid_transition", "dispatch claim lost")
                     conn.execute("DELETE FROM v2_operation_receipts WHERE request_id=? AND target_id=? "
                                  "AND phase='dispatch_claimed'", (op_id, schedule_id))
-                    return defer(conn, schedule, response["error_code"], unwind=True)
+                    return defer(conn, schedule, [response["error_code"]], unwind=True)
                 except BaseException:
                     conn.rollback()
                     raise

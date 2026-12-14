@@ -941,3 +941,34 @@ async def test_guarded_spawn_is_refused_where_the_guard_is_not_supported(env):
     caller = await seat(env.store, "operator-chat", role=None, visibility="visible")
     exc = await refused(ctl, agent(caller, name="guarded", key="k", question_id="q-anything"))
     assert exc.code == "question_guard_unsupported" and tmux.created == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["answer", "lane"])
+async def test_guarded_direct_spawn_reports_lane_then_question_until_both_allow(guarded_env, first):
+    env = guarded_env
+    await _start(env)
+    target = item(env.root, "demo__target")
+    ctl, _sessions, tmux = await setup(env.root, env.store, env.monkeypatch)
+    qg.wire_guard(env.store, env.notify, ctl)
+    await lane(env.store, "wl-old", target, state="done")
+    caller = await seat(env.store, "caller", target, assigned=target)
+    question = await qg.seed_question(env.notify, producer=caller[0], generation=caller[1])
+    msg = agent(caller, spec=target, key="guarded-key", question_id=question["question_id"],
+                question_permit_value="approve")
+    both = await refused(ctl, dict(msg))
+    assert both.code == "work_lane_closed"
+    assert both.extra["reasons"] == ["work_lane_closed", "question_pending"]
+    assert both.extra.get("lane_id") == "wl-old" and len(both.extra.get("action_sha256") or "") == 64
+    reopen = lambda c: (c.execute("UPDATE v2_assistant_composite_lanes SET work_state='active'"), c.commit())
+    if first == "answer":
+        assert (await qg.card_answer(env.notify, question, "approve"))["type"] == "notification.resolve.ok"
+        assert (await refused(ctl, dict(msg))).code == "work_lane_closed"
+        await env.store.submit(reopen)
+    else:
+        await env.store.submit(reopen)
+        assert (await refused(ctl, dict(msg))).code == "question_pending"
+        assert (await qg.card_answer(env.notify, question, "approve"))["type"] == "notification.resolve.ok"
+    assert tmux.created == 0
+    assert (await ctl.spawn(dict(msg), HOST))["type"] == "spawn.ok" and tmux.created == 1
+    assert (await ctl.spawn(dict(msg), HOST))["type"] == "spawn.ok" and tmux.created == 1

@@ -241,12 +241,13 @@ def test_manual_run_of_a_held_start_defers_without_an_attempt(tmp_path) -> None:
             sid = reply["schedule"]["schedule_id"]
             run = {"type": "schedule.run", "request_id": str(qg.uuid.uuid4()), "schedule_id": sid,
                    "from_stream_id": qg.OWNER, "_auth_context": qg.auth(qg.OWNER)}
-            with pytest.raises(VerbError) as refused:
-                await s.surface.schedule_run(run)
-            assert refused.value.code == "question_pending"
-            assert refused.value.extra.get("reasons") == ["question_pending"]
+            deferred = await s.surface.schedule_run(run)
+            assert deferred["type"] == "schedule.run.deferred" and deferred["state"] == "pending"
+            assert deferred["error_code"] == "question_pending" and deferred["reasons"] == ["question_pending"]
             row = await qg.schedule_row(s.store, sid)
             assert row["state"] == "pending" and row["generation"] == 1
+            # Stored held since insert: the reasons did not change, so the owner hears nothing.
+            assert row["last_error_code"] == "question_pending" and s.surface.comms.calls == []
             assert await qg.dispatch_count(s.store, sid) == 0 and s.spawn.calls == []
     _run(go())
 
@@ -433,11 +434,10 @@ def test_committed_but_uncopied_answer_holds_without_a_due_slot(tmp_path) -> Non
             s.guard.reconcile_pending = _no_copy
             await qg.one_due_pass(s.surface)
             assert sorted(qg.fired(s.spawn)) == sorted(f"schedule:{u['schedule']['schedule_id']}:1" for u in unrelated)
-            with pytest.raises(VerbError) as refused:
-                await s.surface.schedule_run({"type": "schedule.run", "request_id": str(qg.uuid.uuid4()),
-                                              "schedule_id": sid, "from_stream_id": qg.OWNER,
-                                              "_auth_context": qg.auth(qg.OWNER)})
-            assert refused.value.code == "question_pending"
+            deferred = await s.surface.schedule_run({"type": "schedule.run", "request_id": str(qg.uuid.uuid4()),
+                                                     "schedule_id": sid, "from_stream_id": qg.OWNER,
+                                                     "_auth_context": qg.auth(qg.OWNER)})
+            assert deferred["type"] == "schedule.run.deferred" and deferred["reasons"] == ["question_pending"]
             assert (await qg.schedule_row(s.store, sid))["state"] == "pending"
             assert await qg.dispatch_count(s.store, sid) == 0
             assert await _decision_of(s.store, sid) is None
@@ -664,4 +664,145 @@ def test_a_stale_poll_snapshot_cannot_permit_for_the_old_owner(tmp_path) -> None
             decision = await _decision_of(s.store, sid)
             # The old snapshot was refused; the copy was re-derived once for the verified successor.
             assert decision["owner_stream_id"] == "hosta:successor" and decision["owner_epoch"] == 2
+    _run(go())
+
+
+# ---- second landing: lane eligibility and question permission on the same claim ----
+
+FREE_SPEC = "spec_demo__free"
+
+
+async def _set_spec(store, schedule_id, spec):
+    def op(conn):
+        conn.execute("UPDATE v2_schedules SET owner_spec_ids_json=? WHERE schedule_id=?",
+                     (qg.json.dumps([spec]), schedule_id))
+        conn.commit()
+    await store.submit(op)
+
+
+async def _hold_lane(store, state):
+    from test_work_lane_assignment import lane
+    await lane(store, "wl-held", qg.SPEC, state=state)
+    if state == "paused":
+        await store.submit(lambda c: (c.execute(
+            "UPDATE v2_assistant_composite_lanes SET parked_at='now' WHERE lane_id='wl-held'"), c.commit()))
+
+
+async def _reopen_lane(store):
+    await store.submit(lambda c: (c.execute(
+        "UPDATE v2_assistant_composite_lanes SET work_state='active',parked_at=NULL WHERE lane_id='wl-held'"),
+        c.commit()))
+
+
+async def _identity(store, schedule_id):
+    row = await qg.schedule_row(store, schedule_id)
+    return row["state"], row["generation"], row["fires_at_utc"], row["request_id"]
+
+
+def _manual_run(schedule_id):
+    return {"type": "schedule.run", "request_id": str(qg.uuid.uuid4()), "schedule_id": schedule_id,
+            "from_stream_id": qg.OWNER, "_auth_context": qg.auth(qg.OWNER)}
+
+
+def test_mixed_lane_and_question_holds_do_not_starve_one_eligible_row(tmp_path) -> None:
+    """8 lane-deferred and 8 question-held overdue rows ahead of one eligible row: it fires first pass."""
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            lane_held = [await _held_and_due(s, None, objective=f"Lane held {i}", seconds_ago=900 - i)
+                         for i in range(8)]
+            question_held = []
+            for index in range(8):
+                question = await qg.seed_question(s.notify)
+                reply = await _held_and_due(s, question["question_id"], seconds_ago=800 - index,
+                                            question_permit_value="approve", objective=f"Question held {index}")
+                await _set_spec(s.store, reply["schedule"]["schedule_id"], FREE_SPEC)
+                question_held.append(reply)
+            eligible = await _held_and_due(s, None, objective="Eligible", seconds_ago=30)
+            await _set_spec(s.store, eligible["schedule"]["schedule_id"], FREE_SPEC)
+            await _hold_lane(s.store, "done")
+            await qg.one_due_pass(s.surface)
+            assert qg.fired(s.spawn) == [f"schedule:{eligible['schedule']['schedule_id']}:1"]
+            for reply in lane_held + question_held:
+                sid = reply["schedule"]["schedule_id"]
+                row = await qg.schedule_row(s.store, sid)
+                assert row["state"] == "pending" and row["generation"] == 1, row
+                assert await qg.dispatch_count(s.store, sid) == 0
+            codes = {(await qg.schedule_row(s.store, r["schedule"]["schedule_id"]))["last_error_code"]
+                     for r in question_held}
+            assert codes == {"question_pending"}
+            # Only the lane holds were a change of reasons; each owner hears it once.
+            assert len(s.surface.comms.calls) == 8
+            await qg.one_due_pass(s.surface)
+            assert len(s.spawn.calls) == 1 and len(s.surface.comms.calls) == 8
+    _run(go())
+
+
+@pytest.mark.parametrize("state", ["done", "paused"])
+@pytest.mark.parametrize("first", ["answer", "lane"])
+def test_lane_and_question_both_gate_one_claim_in_either_order(tmp_path, state, first) -> None:
+    """All four eligible x permitting combinations on one pending identity, then exactly one start."""
+    lane_code = "work_lane_closed" if state == "done" else "work_lane_parked"
+
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            reply = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = reply["schedule"]["schedule_id"]
+            before = await _identity(s.store, sid)
+            await _hold_lane(s.store, state)
+            # Ineligible and unanswered: both reasons, lane first, no attempt.
+            await qg.one_due_pass(s.surface)
+            deferred = await s.surface.schedule_run(_manual_run(sid))
+            assert deferred["type"] == "schedule.run.deferred"
+            assert deferred["reasons"] == [lane_code, "question_pending"]
+            assert (await qg.schedule_row(s.store, sid))["last_error_code"] == f"{lane_code},question_pending"
+            assert len(s.surface.comms.calls) == 1 and lane_code in s.surface.comms.calls[0]["message"]
+            await qg.one_due_pass(s.surface)
+            assert len(s.surface.comms.calls) == 1, "one outcome per change of reasons"
+            if first == "answer":
+                # A late answer while the lane is still ineligible.
+                assert (await qg.card_answer(s.notify, question, "approve"))["type"] == "notification.resolve.ok"
+                remaining = [lane_code]
+            else:
+                await _reopen_lane(s.store)
+                remaining = ["question_pending"]
+            await qg.one_due_pass(s.surface)
+            assert s.spawn.calls == []
+            single = await s.surface.schedule_run(_manual_run(sid))
+            assert single["type"] == "schedule.run.deferred" and single["reasons"] == remaining
+            assert len(s.surface.comms.calls) == 2
+            assert await _identity(s.store, sid) == before and await qg.dispatch_count(s.store, sid) == 0
+            if first == "answer":
+                await _reopen_lane(s.store)
+            else:
+                assert (await qg.card_answer(s.notify, question, "approve"))["type"] == "notification.resolve.ok"
+            await qg.one_due_pass(s.surface)
+            await qg.one_due_pass(s.surface)
+            assert qg.fired(s.spawn) == [f"schedule:{sid}:1"]
+            assert (await qg.schedule_row(s.store, sid))["state"] == "fired"
+    _run(go())
+
+
+def test_question_held_row_is_not_a_drain_claim_but_its_execution_is(tmp_path) -> None:
+    """Close and park ignore a waiting row; the real execution claim still counts."""
+    from lane_execution import pending_specs
+
+    async def go() -> None:
+        async with qg.stack(tmp_path) as s:
+            question = await qg.seed_question(s.notify)
+            reply = await _held_and_due(s, question["question_id"], question_permit_value="approve")
+            sid = reply["schedule"]["schedule_id"]
+            await qg.one_due_pass(s.surface)
+            assert qg.SPEC not in await s.store.read_feature(pending_specs)
+            seen = []
+            original = s.spawn.spawn
+
+            async def observe(msg, host):
+                seen.append(qg.SPEC in await s.store.read_feature(pending_specs))
+                return await original(msg, host)
+            s.spawn.spawn = observe
+            assert (await qg.card_answer(s.notify, question, "approve"))["type"] == "notification.resolve.ok"
+            await qg.one_due_pass(s.surface)
+            assert seen == [True] and qg.fired(s.spawn) == [f"schedule:{sid}:1"]
+            assert qg.SPEC not in await s.store.read_feature(pending_specs)
     _run(go())
