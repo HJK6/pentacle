@@ -203,8 +203,11 @@ agent-orch gate run --host peerbox --profile v2-merge-capacity --spec "$SPEC_ID"
   python3 services/chat-stream-v2/tools/gate_peer.py --peer peerbox --tier merge \
   --bundle "$BOOKING_DIR/candidate.bundle" --commit "$COMMIT_SHA" \
   --base-pin "$BASE_PIN" --bundle-sha256 "$BUNDLE_SHA256" --subject-tree "$SUBJECT_TREE" \
-  --venv "$PEER_VENV" --evidence-dir "$EVIDENCE_DIR" --spec "$SPEC_ID"
+  --venv "$PEER_VENV" --tool-bin .local/opt/node22/bin \
+  --evidence-dir "$EVIDENCE_DIR" --spec "$SPEC_ID"
 ```
+
+On a Linux peer whose system `node` is Node 20, the gate fails setup with `missing_node` because it requires Node 22. `--tool-bin` names a peer-home-relative directory holding a Node 22 `node` (the path above is the example layout); the gate puts it first on its closed PATH and leaves the system `node` unchanged.
 
 An unconfigured host is refused with `gate_host_unsupported`. A profile not
 listed for that peer is refused with `gate_profile_ineligible`. One launcher can
