@@ -2538,8 +2538,13 @@ class WindowSchedule:
             except Exception:
                 log.exception("recurring materialise pass failed")
             now = _now()
+
+            def due(conn: sqlite3.Connection) -> tuple[list[str], list[str]] | None:
+                ready, changed = due_schedules(conn, now)
+                return (ready, changed) if ready or changed else None
+
             try:
-                due_ids, changed = await self.store.read_feature(lambda conn: due_schedules(conn, now))
+                due_ids, changed = await self.store.read_feature(due) or ([], [])
             except Exception:
                 log.exception("scheduled due read failed")
                 due_ids, changed = [], []
