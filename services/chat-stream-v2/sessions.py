@@ -300,6 +300,8 @@ class Sessions:
         #: Optional so unit tests can construct a registry without one.
         self.alerts = alerts
         self.hooks = SessionsHooks()
+        #: Called with the stream ID when an observer publishes working -> idle.
+        self.on_turn_end: Callable[[str], None] | None = None
         #: The probe pool + transport seam. When present, `close` of a peer row
         #: runs the kill ladder over that peer's ssh-scoped tmux; None keeps
         #: close localhost-only (a foreign host is refused by `assert_local`).
@@ -446,7 +448,8 @@ class Sessions:
             # test/minimal registry has no in-memory inventory entry.
             if isinstance(row, dict):
                 row.update(overlay)
-            self.apply_live(stream_id, **overlay)
+            # The close's own probe is not a turn end; it must not re-enter the close.
+            self._apply_live(stream_id, overlay)
             return liveness
 
         try:
@@ -698,6 +701,12 @@ class Sessions:
             await emit(immediate=True)
 
     def apply_live(self, stream_id: str, **overlay: Any) -> dict[str, Any] | None:
+        row, turn_ended = self._apply_live(stream_id, overlay)
+        if turn_ended and self.on_turn_end is not None:
+            self.on_turn_end(stream_id)
+        return row
+
+    def _apply_live(self, stream_id: str, overlay: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
         """Merge mirror-observed live fields (preview/working/working_label/
         online/last_activity/pane_*) onto the in-memory summary so every read
         path — `list_sessions`, the hello snapshot, and the pushed
@@ -712,14 +721,15 @@ class Sessions:
         with self._inventory_context():
             row = self._inv.get(stream_id)
             if row is None:
-                return None
+                return None, False
             if overlay.get("working") is True:
                 row["watch_working_at"] = time.time()
+            was_working = row.get("working") is True
             row.update({
                 field: value for field, value in overlay.items()
                 if field in LIVE_OVERLAY_FIELDS
             })
-            return dict(row)
+            return dict(row), was_working and row.get("working") is False
 
     def restore_genuine_activity(
         self, stream_id: str, events: list[dict[str, Any]]

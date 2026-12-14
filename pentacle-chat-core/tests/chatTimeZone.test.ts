@@ -85,8 +85,8 @@ test('a UTC time after a written date converts as one instant, never against the
   assert.equal(localizeUtcInText('due 2026-12-15 02:00 UTC', AT, CT), 'due 8:00 PM CST');
   assert.equal(localizeUtcInText('due 2026-12-15 02:00:00Z', AT, CT), 'due 8:00 PM CST');
   assert.equal(localizeUtcInText('due 2026-12-16 02:00 UTC', AT, CT), 'due Dec 15, 8:00 PM CST');
-  // Other written dates are not parsed: the time is left alone rather than garbled.
-  for (const text of ['Dec 15 02:00 UTC', 'Dec 15, 2026 02:00 UTC', 'on 12/15 02:00 UTC', 'due 2026-13-15 02:00 UTC']) {
+  // Numeric written dates are not parsed: the time is left alone rather than garbled.
+  for (const text of ['on 12/15 02:00 UTC', 'due 2026-13-15 02:00 UTC']) {
     assert.equal(localizeUtcInText(text, AT, CT), text);
   }
 });
@@ -108,9 +108,7 @@ test('a range with one UTC marker is left alone, a fully marked range converts b
 // Round-2 QA probes. A clock that follows a date, a relative day, or the first end of a
 // range written without a marker cannot be converted safely, so it is left exactly as written.
 const LEFT_ALONE = [
-  'Dec 15 at 02:00 UTC', '2026-12-15 at 02:00 UTC', 'on 2026-12-15, 02:00 UTC', '15 Dec 02:00 UTC',
-  '15 Dec 2026 02:00 UTC', 'Dec 15th 02:00 UTC', 'DEC 15 02:00 UTC', '15.12.2026 02:00 UTC',
-  'December 15, 2026 at 02:00 UTC', '15th of December 02:00 UTC', '2026/12/15 02:00 UTC',
+  '2026-12-15 at 02:00 UTC', 'on 2026-12-15, 02:00 UTC', '15.12.2026 02:00 UTC', '2026/12/15 02:00 UTC',
   '18:00 to 19:00 UTC', 'between 18:00 and 19:00 UTC', '18:00 -- 19:00 UTC', '18:00~19:00 UTC',
   '18:00 until 19:00 UTC', '10:00 UTC +5', '10:00 UTC -05:00',
   'tomorrow 02:00 UTC', 'tomorrow at 02:00 UTC', 'today 18:30 UTC', 'yesterday at 18:30 UTC', 'Tue 02:00 UTC', 'on Friday at 18:30 UTC',
@@ -193,4 +191,163 @@ test('text that came before the segment on the same line counts as context', () 
 test('isDateOrRangeStartText accepts dates, relative days and a trailing bare clock only', () => {
   for (const text of ['Dec 15', '2026-12-15', 'Tue', 'tomorrow', '18:00', 'From 18:00']) assert.equal(isDateOrRangeStartText(text), true, text);
   for (const text of ['Deploy payments service', '18:00 UTC', 'ok', '']) assert.equal(isDateOrRangeStartText(text), false, text);
+});
+
+// Operator 2026-12-14: a written date and a UTC clock are one moment, so the whole phrase is
+// rewritten in the device zone and always carries its date.
+const KO = 'Asia/Kolkata';
+const DAY_CT = 'Dec 14, 8:00 PM CST';
+const DAY_KO = 'Dec 15, 7:30 AM GMT+5:30';
+
+test('a written date and UTC clock convert together as one instant, always dated', () => {
+  const cases: Array<[string, string, string]> = [
+    ['Dec 15 at 02:00 UTC', DAY_CT, DAY_KO],
+    ['Dec 15 02:00 UTC', DAY_CT, DAY_KO],
+    ['Dec 15, 02:00 UTC', DAY_CT, DAY_KO],
+    ['Dec 15, at 02:00 UTC', DAY_CT, DAY_KO],
+    ['Dec. 15 @ 02:00Z', DAY_CT, DAY_KO],
+    ['December 15th at 02:00:00 UTC', DAY_CT, DAY_KO],
+    ['DEC 15 02:00UTC', DAY_CT, DAY_KO],
+    ['15 Dec 02:00 UTC', DAY_CT, DAY_KO],
+    ['15th of December at 02:00 UTC', DAY_CT, DAY_KO],
+    ['15 Dec 2026 02:00 UTC', 'Dec 14, 2026, 8:00 PM CST', 'Dec 15, 2026, 7:30 AM GMT+5:30'],
+    ['15 Dec, 2026 at 02:00 UTC', 'Dec 14, 2026, 8:00 PM CST', 'Dec 15, 2026, 7:30 AM GMT+5:30'],
+    ['Dec 15, 2026 at 02:00 UTC', 'Dec 14, 2026, 8:00 PM CST', 'Dec 15, 2026, 7:30 AM GMT+5:30'],
+    ['December 15 2026 02:00Z', 'Dec 14, 2026, 8:00 PM CST', 'Dec 15, 2026, 7:30 AM GMT+5:30'],
+    ['Tue Dec 15 at 02:00 UTC', 'Mon, Dec 14, 8:00 PM CST', 'Tue, Dec 15, 7:30 AM GMT+5:30'],
+    ['Tuesday, Dec 15 at 02:00 UTC', 'Mon, Dec 14, 8:00 PM CST', 'Tue, Dec 15, 7:30 AM GMT+5:30'],
+    ['Tue. 15 Dec 2026 02:00 UTC', 'Mon, Dec 14, 2026, 8:00 PM CST', 'Tue, Dec 15, 2026, 7:30 AM GMT+5:30'],
+  ];
+  for (const [text, ct, ko] of cases) {
+    assert.equal(localizeUtcInText(`Freeze ${text}, then ship.`, AT, CT), `Freeze ${ct}, then ship.`, text);
+    assert.equal(localizeUtcInText(`Freeze ${text}, then ship.`, AT, KO), `Freeze ${ko}, then ship.`, text);
+  }
+  // The operator's own sentence, and a date on the message's own day still shows its date.
+  assert.equal(localizeUtcInText('why is the filter leaving Dec 15 at 02:00 UTC?', AT, CT), `why is the filter leaving ${DAY_CT}?`);
+  assert.equal(localizeUtcInText('Dec 14 at 22:00 UTC', AT, CT), 'Dec 14, 4:00 PM CST');
+});
+
+test('date phrases at UTC midnight edges land on the right device-zone day', () => {
+  assert.equal(localizeUtcInText('Dec 15 at 00:00 UTC', AT, CT), 'Dec 14, 6:00 PM CST');
+  assert.equal(localizeUtcInText('Dec 15 at 00:00 UTC', AT, KO), 'Dec 15, 5:30 AM GMT+5:30');
+  assert.equal(localizeUtcInText('Dec 14 at 23:59 UTC', AT, CT), 'Dec 14, 5:59 PM CST');
+  assert.equal(localizeUtcInText('Dec 14 at 23:59 UTC', AT, KO), 'Dec 15, 5:29 AM GMT+5:30');
+  assert.equal(localizeUtcInText('Dec 15 at 06:00 UTC', AT, CT), 'Dec 15, 12:00 AM CST');
+  assert.equal(localizeUtcInText('Dec 15 at 05:59 UTC', AT, CT), 'Dec 14, 11:59 PM CST');
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC', AT, 'UTC'), 'Dec 15, 2:00 AM UTC');
+  assert.equal(localizeUtcInText('Dec 31, 2026 at 23:30 UTC', AT, KO), 'Jan 1, 2027, 5:00 AM GMT+5:30');
+  assert.equal(localizeUtcInText('Jan 1, 2027 at 02:00 UTC', AT, CT), 'Dec 31, 2026, 8:00 PM CST');
+});
+
+test('a missing year resolves to the year nearest the message, across the new year', () => {
+  const lateDec = '2026-12-31T20:00:00Z';
+  const earlyJan = '2027-01-01T03:00:00Z';
+  assert.equal(localizeUtcInText('Jan 1 at 02:00 UTC', lateDec, CT), 'Dec 31, 8:00 PM CST');
+  assert.equal(localizeUtcInText('Jan 1 at 02:00 UTC', lateDec, KO), 'Jan 1, 7:30 AM GMT+5:30');
+  // 2027-01-01 is a Friday and 2026-01-01 a Thursday: the weekday proves which year was chosen.
+  assert.equal(localizeUtcInText('Fri Jan 1 at 02:00 UTC', lateDec, CT), 'Thu, Dec 31, 8:00 PM CST');
+  assert.equal(localizeUtcInText('Thu Jan 1 at 02:00 UTC', lateDec, CT), 'Thu Jan 1 at 02:00 UTC');
+  assert.equal(localizeUtcInText('Thu Dec 31 at 23:00 UTC', earlyJan, CT), 'Thu, Dec 31, 5:00 PM CST');
+  assert.equal(localizeUtcInText('Thu Dec 31 at 23:00 UTC', earlyJan, KO), 'Fri, Jan 1, 4:30 AM GMT+5:30');
+});
+
+test('a range on a written date converts both ends; a bare second end leaves the phrase alone', () => {
+  assert.equal(localizeUtcInText('Dec 15 02:00–03:00 UTC', AT, CT), 'Dec 14, 8:00 PM CST–9:00 PM CST');
+  assert.equal(localizeUtcInText('Dec 15 02:00–03:00 UTC', AT, KO), 'Dec 15, 7:30 AM GMT+5:30–8:30 AM GMT+5:30');
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC to 03:00 UTC', AT, CT), 'Dec 14, 8:00 PM CST to 9:00 PM CST');
+  assert.equal(localizeUtcInText('Dec 15 05:30 - 06:30 UTC', AT, CT), 'Dec 14, 11:30 PM CST - Dec 15, 12:30 AM CST');
+  // An end before the start is the next UTC day.
+  assert.equal(localizeUtcInText('Dec 15 23:00 until 01:00 UTC', AT, CT), 'Dec 15, 5:00 PM CST until 7:00 PM CST');
+  // Two dated ends convert separately.
+  assert.equal(localizeUtcInText('Dec 15 02:00 UTC to Dec 16 03:00 UTC', AT, CT), 'Dec 14, 8:00 PM CST to Dec 15, 9:00 PM CST');
+  for (const text of ['Dec 15 at 02:00 UTC to 03:00', 'Dec 15 at 02:00 UTC – 03:00 tomorrow']) {
+    assert.equal(localizeUtcInText(text, AT, CT), text, text);
+  }
+});
+
+test('an impossible date, clock or weekday leaves the whole phrase as written', () => {
+  for (const text of [
+    'Feb 30 at 02:00 UTC', 'Dec 32 at 02:00 UTC', 'Dec 15 at 24:00 UTC', 'Dec 15 at 02:61 UTC', 'Dec 15 at 02:00:60 UTC',
+    'Mon Dec 15 at 02:00 UTC', 'Monday, 15 Dec 2026 02:00 UTC', 'Dec 15 at 02:00 UTC+5', 'Dec 15 at 02:00 UTC +5',
+  ]) assert.equal(localizeUtcInText(text, AT, CT), text, text);
+});
+
+test('a weekday written before an ISO date-time is checked and rewritten with it', () => {
+  assert.equal(localizeUtcInText('Tue 2026-12-15T02:00Z', AT, CT), 'Mon, Dec 14, 8:00 PM CST');
+  assert.equal(localizeUtcInText('Tue, 2026-12-15 02:00 UTC', AT, KO), 'Tue, Dec 15, 7:30 AM GMT+5:30');
+  assert.equal(localizeUtcInText('on Tuesday 2026-12-15T02:00:00Z', AT, CT), 'on Mon, Dec 14, 8:00 PM CST');
+  assert.equal(localizeUtcInText('Mon 2026-12-15T02:00Z', AT, CT), 'Mon 2026-12-15T02:00Z');
+});
+
+test('date phrases stay as written in code, URLs, numeric and relative forms, and across pieces', () => {
+  for (const text of [
+    'run `Dec 15 at 02:00 UTC` now', 'see https://x.test/Dec%2015?at=02:00Z ok', '15-12-2026 02:00 UTC', '12/15 02:00 UTC',
+    '15-Dec-2026 02:00 UTC', 'Dec-15 02:00 UTC', 'the 15th at 02:00 UTC', 'tomorrow 02:00 UTC', 'Tue 02:00 UTC',
+    'Dec 15 02:00 to 03:00', 'Dec 15–16 02:00 UTC',
+  ]) assert.equal(localizeUtcInText(text, AT, CT), text, text);
+  // A date in an earlier node (`Dec 15 at **02:00 UTC**`) cannot be rewritten from here.
+  assert.equal(localizeUtcInText('02:00 UTC', AT, CT, 'Dec 15 at '), '02:00 UTC');
+  assert.equal(localizeUtcInText(' at 02:00 UTC', AT, CT, 'Dec 15'), ' at 02:00 UTC');
+});
+
+// Spec QA round 1.
+test('a relative day or weekday before the phrase, outside its own prefix, leaves it as written', () => {
+  for (const text of ['Tuesday — Dec 15 at 02:00 UTC', 'tomorrow, Dec 15 at 02:00 UTC', 'Tue (Dec 15) 02:00 UTC', 'Tue: 2026-12-15T02:00Z', 'tomorrow 2026-12-15T02:00Z']) {
+    assert.equal(localizeUtcInText(text, AT, CT), text, text);
+  }
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC', AT, CT, 'Tue '), 'Dec 15 at 02:00 UTC');
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC', AT, CT, 'tomorrow — '), 'Dec 15 at 02:00 UTC');
+});
+
+test('a later clock on the line is checked against the written date, not the rewritten one', () => {
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC, then 03:00 UTC', AT, CT), 'Dec 14, 8:00 PM CST, then 03:00 UTC');
+  assert.equal(localizeUtcInText('Tue Dec 15 at 02:00 UTC, then 03:00 UTC', AT, KO), 'Tue, Dec 15, 7:30 AM GMT+5:30, then 03:00 UTC');
+});
+
+test('Feb 29 converts only in a year that has it', () => {
+  assert.equal(localizeUtcInText('Feb 29 at 02:00 UTC', AT, CT), 'Feb 29 at 02:00 UTC');
+  assert.equal(localizeUtcInText('Feb 29 at 02:00 UTC', '2028-02-28T12:00:00Z', CT), 'Feb 28, 8:00 PM CST');
+  assert.equal(localizeUtcInText('Feb 29, 2027 at 02:00 UTC', AT, CT), 'Feb 29, 2027 at 02:00 UTC');
+});
+
+test('a clock is never read as the year', () => {
+  assert.equal(localizeUtcInText('Dec 15 20:00 UTC', AT, CT), 'Dec 15, 2:00 PM CST');
+  assert.equal(localizeUtcInText('Dec 15 2026 20:00 UTC', AT, CT), 'Dec 15, 2026, 2:00 PM CST');
+});
+
+test('an overnight range at the end of a month and year moves the end to the next day', () => {
+  const lateDec = '2026-12-31T20:00:00Z';
+  assert.equal(localizeUtcInText('Dec 31 23:00 to 01:00 UTC', lateDec, CT), 'Dec 31, 5:00 PM CST to 7:00 PM CST');
+  assert.equal(localizeUtcInText('Dec 31 23:00 to 01:00 UTC', lateDec, KO), 'Jan 1, 4:30 AM GMT+5:30 to 6:30 AM GMT+5:30');
+  assert.equal(localizeUtcInText('Dec 31, 2026 23:00–01:00 UTC', lateDec, KO), 'Jan 1, 2027, 4:30 AM GMT+5:30–6:30 AM GMT+5:30');
+  assert.equal(localizeUtcInText('Nov 30 23:30 to 00:30 UTC', '2026-11-30T12:00:00Z', 'UTC'), 'Nov 30, 11:30 PM UTC to Dec 1, 12:30 AM UTC');
+});
+
+// Spec QA round 2: a long phrase must not push its date out of a later clock's check.
+test('a later clock or range end after a long date phrase still belongs to that date', () => {
+  const early = '2026-12-10T12:00:00Z';
+  assert.equal(localizeUtcInText('Tuesday, December 15, 2026 at 02:00 UTC, then 03:00 UTC', early, CT), 'Mon, Dec 14, 2026, 8:00 PM CST, then 03:00 UTC');
+  assert.equal(localizeUtcInText('Tuesday, December 15, 2026 at 02:00 UTC, then 03:00 UTC', early, KO), 'Tue, Dec 15, 2026, 7:30 AM GMT+5:30, then 03:00 UTC');
+  assert.equal(localizeUtcInText('December 15, 2026 at 22:00 UTC until 03:00 UTC', early, CT), 'Dec 15, 2026, 4:00 PM CST until 9:00 PM CST');
+  assert.equal(localizeUtcInText('December 15, 2026 at 22:00 UTC until 03:00 UTC', early, KO), 'Dec 16, 2026, 3:30 AM GMT+5:30 until 8:30 AM GMT+5:30');
+  // A phrase left as written (wrong weekday) still holds back the later clock; a new line does not.
+  assert.equal(localizeUtcInText('Monday, December 15, 2026 at 02:00 UTC, then a long pause and 03:00 UTC', early, CT), 'Monday, December 15, 2026 at 02:00 UTC, then a long pause and 03:00 UTC');
+  assert.equal(localizeUtcInText('December 15, 2026 at 02:00 UTC\nthen 18:30 UTC', AT, CT), 'Dec 14, 2026, 8:00 PM CST\nthen 12:30 PM CST');
+});
+
+// Final QA round 1.
+test('a code span, URL or long earlier node does not release a later clock from the phrase before it', () => {
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC, see `a-much-longer-inline-code-span-here-xx` then 03:00 UTC', AT, CT),
+    'Dec 14, 8:00 PM CST, see `a-much-longer-inline-code-span-here-xx` then 03:00 UTC');
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC, see https://example.com/a/very/long/path/to/some/page then 03:00 UTC', AT, KO),
+    'Dec 15, 7:30 AM GMT+5:30, see https://example.com/a/very/long/path/to/some/page then 03:00 UTC');
+  assert.equal(localizeUtcInText('then 03:00 UTC', AT, CT, `Dec 15 at 02:00 UTC ${'and a long aside '.repeat(5)}`), 'then 03:00 UTC');
+  // A new line still ends the hold.
+  assert.equal(localizeUtcInText('Dec 15 at 02:00 UTC `x`\nthen 18:30 UTC', AT, CT), 'Dec 14, 8:00 PM CST `x`\nthen 12:30 PM CST');
+});
+
+test('ISO date-times stay case-sensitive; a weekday before them matches in any case', () => {
+  for (const text of ['2026-12-15 02:00 utc', '2026-12-15t02:00z']) assert.equal(localizeUtcInText(text, AT, CT), text, text);
+  assert.equal(localizeUtcInText('TUE 2026-12-15T02:00Z', AT, CT), 'Mon, Dec 14, 8:00 PM CST');
+  assert.equal(localizeUtcInText('tuesday 2026-12-15T02:00Z', AT, CT), 'Mon, Dec 14, 8:00 PM CST');
 });
