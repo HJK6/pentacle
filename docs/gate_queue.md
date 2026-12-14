@@ -19,6 +19,14 @@ path exceeds the socket limit, choose a shorter workspace. First use can
 prepare the Python environment before the timed checks. The admission receipt
 and focused logs are in the evidence directory.
 
+The same admission also runs the hosted public residue check and the approved
+fleet content guard. The first scans the clean candidate checkout with the
+hosted fixture policy. The second compares the exact candidate commit with its
+pinned merge base. A hit or an unusable checker receipt refuses admission as
+`prelease_public_residue` or `prelease_fleet_residue`. The admission evidence
+includes the checker output and names detected rules without showing the
+matched source text.
+
 The launcher warns on valid quarantine rows expiring within 24 hours, including
 those expiring before admission time plus `--expect-seconds`. It checks both the
 candidate and the authoritative main tip in the pin. It sends a warning to a
@@ -144,8 +152,17 @@ these changes.
 - `agent-orch gate resume REQUEST`
 - `agent-orch gate approve REQUEST --check NAME --reason TEXT`
 - `agent-orch gate cancel REQUEST --reason TEXT`
-- `agent-orch gate quiet add --daily HH:MM-HH:MM --reason TEXT [--host PEER]`
+- `agent-orch gate quiet add --daily HH:MM-HH:MM --reason TEXT [--host PEER] [--owner STREAM]`
 - `agent-orch gate quiet remove ID`
+
+When a front desk or operator assigns a quiet claim using `--owner`, the
+creator gives the claim ID to that seat. The verified owner can remove that
+exact ID with its seat credential and the same generation. A daemon restart
+keeps the assignment. If the owner changes generation or closes, the front
+desk or operator removes the claim. `--owner` applies only to the daemon
+host's runner: combined with `--host` naming a peer, the add is refused as
+`gate_quiet_owner_peer` and nothing is created. Existing unowned quiet windows
+and peer runner windows stay under administrative control.
 
 An approval skips that named check for one request. A hold on an individual
 request defers it without changing its place. Cancelling a running request
@@ -153,6 +170,25 @@ asks its launcher to stop the command on the next poll. The runner's
 existing `agent-orch hold acquire gate-runner:<host> --reason TEXT --ttl SECONDS`
 command stops all grants. Releasing a running request's hold through the
 existing hold command also causes its launcher to stop.
+
+## Restart claims
+
+Use a quiet claim for a booked daemon restart. Queue admission checks that a
+new gate's expected duration plus the queue margin fits before the claim. When
+the daemon is serving and its release readbacks pass, the designated release
+seat can remove the claim by ID.
+
+If a running gate overruns into the claim, the restart can proceed when the
+release owner expects daemon downtime under the launcher's 120-second release
+retry window. The running gate keeps its lease through the restart and can
+report its exit when the daemon returns. For longer or uncertain downtime,
+wait for the gate to release or refer the overlap to the queue owner.
+
+If the overlap alone causes a gate failure, the gate owner may submit one
+same-head rerun through the normal queue. Record the original request, the
+restart and the evidence linking the failure to the restart timing. Preserve
+the original result and any failed test assertions. This rerun uses normal
+queue priority and keeps the existing review and repair cycle.
 
 The queue coordinates cooperating launchers. An independently started
 reserved command appears as a `runner_process` check failure. The nightly soak

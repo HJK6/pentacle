@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ DAEMON_NODES = (
     "tests/test_merge_gate_polling.py::test_h5_synthetic_fixture_manifest_is_complete_and_hash_pinned",
 )
 _STREAM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*:[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_RESIDUE_PATH = "scripts/check_public_residue.py"
+_FLEET_CHECKER_COMMIT = "d67cb3bc0e13a09d52a456e5bb63bdb45739f971"
+_FLEET_CHECKER_SHA256 = "6816589b7e3f41c0a411215a9e55581c7bede0079cb69cc7b20219fa4e34891c"
 
 
 def quarantine_checks(checkout, target_tip, expected_seconds, *, now=None):
@@ -123,6 +127,48 @@ def check_selectors(python, checkout, env, basetemp, evidence):
         result = run_check(command, checkout / "services" / service, env, evidence, service, timeout=60)
         results.append(dict(result, nodes=list(nodes)))
     return results
+
+
+def check_residue(python, checkout, env, evidence, base_pin):
+    guard_env = {**env, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
+    public = _residue_check(python, checkout / _RESIDUE_PATH, [], checkout, guard_env,
+                            evidence, "public_residue")
+    fleet_checker = evidence / "fleet-checker.py"
+    try:
+        source = subprocess.run(
+            ["git", "show", f"{_FLEET_CHECKER_COMMIT}:{_RESIDUE_PATH}"],
+            cwd=checkout, env=guard_env, capture_output=True, check=True, timeout=10,
+        ).stdout
+        if hashlib.sha256(source).hexdigest() != _FLEET_CHECKER_SHA256:
+            raise ValueError("approved checker digest mismatch")
+        fleet_checker.write_bytes(source)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        log = evidence / "fleet_residue.log"
+        detail = "cannot read and verify the approved fleet residue checker"
+        log.write_text(detail + "\n", encoding="utf-8")
+        return [public, {"check": "fleet_residue", "passed": False, "log": str(log), "detail": detail}]
+    base, tip = base_pin["merge_base"], base_pin["candidate_sha"]
+    fleet = _residue_check(python, fleet_checker, ["--fleet-base", base, "--fleet-tip", tip],
+                           checkout, guard_env, evidence, "fleet_residue", pins={"base": base, "tip": tip})
+    return [public, fleet]
+
+
+def _residue_check(python, checker, args, checkout, env, evidence, label, *, pins=None):
+    command = [str(python), str(checker), "--root", str(checkout), *args]
+    result = run_check(command, checkout, env, evidence, label, timeout=60)
+    try:
+        report = json.loads(Path(result["log"]).read_text(encoding="utf-8"))
+        hits = report["rule_hits"]
+        rules = sorted({hit["rule"] for hit in hits})
+        count = report["unexcepted_match_count"]
+        if (not isinstance(hits, list) or report["passed"] is not result["passed"]
+                or report["passed"] != (not hits) or type(count) is not int or count != len(hits)
+                or any(not re.fullmatch(r"[a-z_]+", rule) for rule in rules)
+                or any(report[key] != value for key, value in (pins or {}).items())):
+            raise ValueError("unverified residue receipt")
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(result, passed=False, detail="residue checker did not return a valid receipt")
+    return dict(result, detail=", ".join(rules) if rules else "no residue found")
 
 
 def run_check(command, cwd, env, evidence, label, *, timeout):
