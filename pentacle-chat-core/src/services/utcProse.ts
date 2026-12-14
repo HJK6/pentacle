@@ -57,6 +57,26 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
     timeZone: zone, hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short',
   });
   const day = new Intl.DateTimeFormat('en-US', { timeZone: zone, year: 'numeric', month: 'short', day: 'numeric' });
+  // The zone's wall clock, to the second, read without relying on a zone name.
+  const wall = new Intl.DateTimeFormat('en-US', {
+    timeZone: zone, hour12: false, year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', second: 'numeric',
+  });
+  // Hermes and JavaScriptCore name a zone without a US abbreviation just "GMT"
+  // (Node says "GMT+5:30"). Fill the real offset in when the name carries none.
+  const zoneName = (instant: number, name: string) => {
+    if (name !== 'GMT' && name !== 'UTC') return name;
+    const fields: Record<string, number> = {};
+    for (const part of wall.formatToParts(instant)) if (part.type !== 'literal') fields[part.type] = Number(part.value);
+    const seconds = Math.floor(instant / 1000) * 1000;
+    const local = Date.UTC(fields.year, fields.month - 1, fields.day, fields.hour % 24, fields.minute, fields.second);
+    const minutes = Math.round((local - seconds) / 60000);
+    if (!Number.isFinite(minutes) || minutes === 0) return name;
+    const sign = minutes < 0 ? '-' : '+';
+    const hours = Math.floor(Math.abs(minutes) / 60);
+    const rest = Math.abs(minutes) % 60;
+    return `GMT${sign}${hours}${rest ? `:${String(rest).padStart(2, '0')}` : ''}`;
+  };
   const dayKey = (instant: number) => {
     const parts = day.formatToParts(instant);
     return parts.map((part) => part.value).join('');
@@ -64,7 +84,7 @@ function makeFormatter(timeZone?: string): ZoneFormatter {
   return (instant, contextInstant) => {
     const parts = clock.formatToParts(instant);
     const part = (type: string) => parts.find((p) => p.type === type)?.value || '';
-    const time = `${part('hour')}:${part('minute')} ${part('dayPeriod').toUpperCase()} ${part('timeZoneName')}`;
+    const time = `${part('hour')}:${part('minute')} ${part('dayPeriod').toUpperCase()} ${zoneName(instant, part('timeZoneName'))}`;
     if (dayKey(instant) === dayKey(contextInstant)) return time;
     const dayParts = day.formatToParts(instant);
     const month = dayParts.find((p) => p.type === 'month')?.value || '';

@@ -133,3 +133,35 @@ test('probe table: a date far enough back, or on another line, does not block a 
   assert.equal(localizeUtcInText('we may start at 18:30 UTC', AT, CT), 'we may start at 12:30 PM CST');
   assert.equal(localizeUtcInText('Market opens at 18:30 UTC', AT, CT), 'Market opens at 12:30 PM CST');
 });
+
+// Hermes and JavaScriptCore name a zone without a US abbreviation just "GMT" where Node
+// says "GMT+5:30". Simulate the engine and require the offset to be filled in.
+function withBareGmtNames<T>(fn: () => T): T {
+  const original = Intl.DateTimeFormat.prototype.formatToParts;
+  Intl.DateTimeFormat.prototype.formatToParts = function patched(this: Intl.DateTimeFormat, date?: Date | number) {
+    return original.call(this, date).map((part) => (part.type === 'timeZoneName' && /^(GMT|UTC)[+-]/.test(part.value) ? { ...part, value: 'GMT' } : part));
+  };
+  try { return fn(); } finally { Intl.DateTimeFormat.prototype.formatToParts = original; }
+}
+
+test('a bare GMT zone name from the engine gets the real offset appended', () => {
+  withBareGmtNames(() => {
+    assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Asia/Kolkata'), 'at 12:00 AM GMT+5:30');
+    assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Asia/Kathmandu'), 'at 12:15 AM GMT+5:45');
+    assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Asia/Tokyo'), 'at 3:30 AM GMT+9');
+    assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Europe/Paris'), 'at 7:30 PM GMT+1');
+    assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'America/Sao_Paulo'), 'at 3:30 PM GMT-3');
+    assert.equal(localizeUtcInText('at 18:30 UTC', '2027-01-10T20:00:00Z', 'America/St_Johns'), 'at 3:00 PM GMT-3:30');
+  });
+});
+
+test('a bare GMT or UTC name at a zero offset is left as the engine gave it', () => {
+  withBareGmtNames(() => {
+    assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'UTC'), 'at 6:30 PM UTC');
+    assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Europe/London'), 'at 6:30 PM GMT');
+  });
+});
+
+test('an engine that already names the offset is not changed', () => {
+  assert.equal(localizeUtcInText('at 18:30 UTC', AT, 'Asia/Kolkata'), 'at 12:00 AM GMT+5:30');
+});
