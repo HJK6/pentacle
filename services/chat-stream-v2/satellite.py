@@ -1063,8 +1063,9 @@ class Satellite:
             tail.observed_digest = self._prefix_digest(tail.path, size)
 
     def _collect_chat_recovery(self, budget, events, high_water):
-        for tail in self._recovering.values():
-            if tail.recovery_gap:
+        # A save below can retire finished tails over the cap; skip those, never resend them.
+        for key, tail in list(self._recovering.items()):
+            if tail.recovery_gap or self._recovering.get(key) is not tail:
                 continue
             if not tail.binding:
                 tail.recovery_gap = 'original_identity_unproven'

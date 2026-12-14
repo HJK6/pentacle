@@ -102,6 +102,24 @@ def test_save_over_cap_without_retirable_sources_reports_gap_and_keeps_loadable_
     assert producer(tmp_path)._chat_gap == ''
 
 
+
+def test_collect_saving_over_cap_mid_pass_retires_without_breaking_the_pass(tmp_path):
+    """A new fixed range is saved inside the _collect loop; that save may retire tails the loop has not reached."""
+    sat = producer(tmp_path)
+    needs = _tail(tmp_path, 'needs-range', 'drained')
+    needs.offset, needs.recovery_parent = 8, {}
+    sat._recovering[needs.binding['checkpoint_id']] = needs
+    for i in range(chat_recovery.MAX_SOURCES):
+        tail = _tail(tmp_path, f'drained-{i}', 'drained')
+        sat._recovering[tail.binding['checkpoint_id']] = tail
+    sat._collect({})
+    assert list(sat._recovering.values()) == [needs] and needs.recovery_range is not None
+    assert [frame['stream_id'] for frame in sat._pass_recovery] == [needs.binding['stream_id']]
+    data = json.loads((tmp_path / 'chat.json').read_text())
+    assert [item['session_name'] for item in data['sources']] == ['needs-range']
+    assert producer(tmp_path)._chat_gap == ''
+
+
 BIRTH = pytest.mark.skipif(not hasattr(os.stat('.'), 'st_birthtime'), reason='no st_birthtime here')
 
 
