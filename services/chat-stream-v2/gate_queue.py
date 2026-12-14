@@ -882,6 +882,10 @@ class GateQueue:
             if "owner" in args:
                 from store_routing import _assistant_actor_conn
 
+                # Owner release is honored only on this daemon host's runner.
+                if resource != self.resource:
+                    raise ValueError("gate_quiet_owner_peer")
+
                 owner = _text(args, "owner", limit=200)
                 host, _, name = owner.partition(":")
                 active = conn.execute(

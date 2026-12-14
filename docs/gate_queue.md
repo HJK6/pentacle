@@ -159,8 +159,10 @@ When a front desk or operator assigns a quiet claim using `--owner`, the
 creator gives the claim ID to that seat. The verified owner can remove that
 exact ID with its seat credential and the same generation. A daemon restart
 keeps the assignment. If the owner changes generation or closes, the front
-desk or operator removes the claim. Existing unowned quiet windows, and
-windows on a peer runner, stay under administrative control.
+desk or operator removes the claim. `--owner` applies only to the daemon
+host's runner: combined with `--host` naming a peer, the add is refused as
+`gate_quiet_owner_peer` and nothing is created. Existing unowned quiet windows
+and peer runner windows stay under administrative control.
 
 An approval skips that named check for one request. A hold on an individual
 request defers it without changing its place. Cancelling a running request

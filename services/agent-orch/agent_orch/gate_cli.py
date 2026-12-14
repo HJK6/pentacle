@@ -90,7 +90,7 @@ def register(subparsers):
     add.add_argument("--daily", required=True, metavar="HH:MM-HH:MM")
     add.add_argument("--reason", required=True)
     add.add_argument("--host", help="attach the window to a configured peer runner")
-    add.add_argument("--owner", metavar="STREAM", help="verified seat allowed to remove this quiet claim")
+    add.add_argument("--owner", metavar="STREAM", help="verified seat allowed to remove this quiet claim (daemon host runner only)")
     add.set_defaults(func=_control_command, gate_action="quiet_add")
     remove = windows.add_parser("remove")
     remove.add_argument("id")
