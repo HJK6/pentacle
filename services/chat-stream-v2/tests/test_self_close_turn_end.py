@@ -179,3 +179,137 @@ def test_sweep_still_closes_when_the_trigger_misses():
             store.stop()
 
     asyncio.run(run())
+
+
+def test_failed_close_racing_the_sweep_kills_once():
+    async def run():
+        tmux = ControlledTmux()
+        store, sessions, server = await _build(tmux, "target")
+        calls, alerts = [], []
+        record_alert = sessions._record_alert
+
+        async def failing_terminate(name):
+            calls.append(name)
+            await asyncio.sleep(0.3)
+            return "failed", "", {"reason": "no_deliverable_signal", "reap_status": "unknown", "survivors": []}
+
+        async def counting_alert(kind, **fields):
+            alerts.append(kind)
+            return await record_alert(kind, **fields)
+
+        sessions._terminate_pane = failing_terminate
+        sessions._record_alert = counting_alert
+        try:
+            await _defer(store, server, sessions)
+            tmux.text = "ready\n"
+            _turn_ends(sessions)
+            await asyncio.sleep(0.05)  # the turn-end close is inside its kill ladder
+            await SessionReconciler(sessions, Hosts(local_host=HOST)).reconcile_once()
+
+            async def settled():
+                return await store.self_close_intents() == []
+
+            assert await _settled(settled)
+            await asyncio.sleep(0.5)
+            assert len(calls) == 1 and alerts.count("close_failed") == 1
+            refused = await store.submit(lambda conn: conn.execute(
+                "SELECT COUNT(*) FROM v2_close_audit WHERE stream_id=? AND disposition='refused'",
+                (SID,)).fetchone()[0])
+            assert refused == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_only_a_working_to_idle_edge_triggers():
+    async def run():
+        tmux = ControlledTmux()
+        store, sessions, server = await _build(tmux, "target")
+        try:
+            await _defer(store, server, sessions)
+            tmux.text = "ready\n"
+            sessions._apply_live(SID, {"working": False})  # idle without an edge
+            sessions.apply_live(SID, working=False)
+            await asyncio.sleep(1.0)  # a trigger closes an idle pane in about 0.3s
+            assert tmux.kills == 0 and len(await store.self_close_intents()) == 1
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_repeated_turn_ends_share_one_in_flight_retry(monkeypatch):
+    async def run():
+        tmux = ControlledTmux()
+        store, sessions, server = await _build(tmux, "target")
+        calls, release = [], asyncio.Event()
+        retry = server._retry_self_close_intent
+
+        async def held(key, value):
+            calls.append(key)
+            await release.wait()
+            await retry(key, value)
+
+        server._retry_self_close_intent = held
+        try:
+            await _defer(store, server, sessions)
+            tmux.text = "ready\n"
+            for _ in range(3):
+                sessions.apply_live(SID, working=True)
+                _turn_ends(sessions)
+                await asyncio.sleep(0.05)
+            assert len(calls) == 1
+            release.set()
+
+            async def closed():
+                return (await store.fetch_session(HOST, "target"))["status"] == "closed"
+
+            assert await _settled(closed)
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_the_closes_own_pane_check_is_not_a_turn_end():
+    async def run():
+        tmux = ControlledTmux()
+        store, sessions, server = await _build(tmux, "target")
+        ended = []
+        sessions.on_turn_end = ended.append
+        try:
+            sessions.apply_live(SID, working=True)
+            tmux.text = "ready\n"
+            row = await store.fetch_session(HOST, "target")
+            assert await sessions._probe_capture_liveness(HOST, "target", row) == "idle"
+            assert (sessions.get(SID) or {}).get("working") is False
+            assert ended == []
+        finally:
+            store.stop()
+
+    asyncio.run(run())
+
+
+def test_server_close_cancels_pending_turn_end_closes():
+    async def run():
+        tmux = ControlledTmux()
+        store, sessions, server = await _build(tmux, "target")
+        started = asyncio.Event()
+
+        async def hung(_key, _value):
+            started.set()
+            await asyncio.sleep(3600)
+
+        server._retry_self_close_intent = hung
+        try:
+            await _defer(store, server, sessions)
+            _turn_ends(sessions)
+            await asyncio.wait_for(started.wait(), 3)
+            task, = server._turn_end_closes.values()
+            await server.close()
+            assert task.cancelled() and server._turn_end_closes == {}
+        finally:
+            store.stop()
+
+    asyncio.run(run())

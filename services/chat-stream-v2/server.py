@@ -1145,6 +1145,7 @@ class Server:
             self.sessions.retry_self_close_intent = self._retry_self_close_intent
             self.sessions.on_turn_end = self._self_close_turn_ended
         self._turn_end_closes: dict[str, asyncio.Task] = {}
+        self._turn_end_closing = False
         self.runtime_sha = ""
         self._host_stats: dict[str, dict[str, Any]] = {}
         self._host_stats_order_lock = asyncio.Lock()
@@ -1316,6 +1317,12 @@ class Server:
             elif tasks:
                 await asyncio.wait(tasks, timeout=within(cap))
 
+        # A cancelled turn-end close leaves its intent for the sweep after restart.
+        self._turn_end_closing = True
+        turn_end = tuple(self._turn_end_closes.values())
+        for task in turn_end:
+            task.cancel()
+        await settle(turn_end, cap=1.0)
         transfer = getattr(self, 'host_transfer', None)
         if transfer is not None:
             await settle((asyncio.create_task(transfer.stop()),), cap=1.0)
@@ -6593,7 +6600,7 @@ class Server:
 
     def _self_close_turn_ended(self, stream_id: str) -> None:
         """Run a stream's saved self-close as its turn ends; the sweep stays the backup."""
-        if stream_id in self._turn_end_closes:
+        if self._turn_end_closing or stream_id in self._turn_end_closes:
             return
         try:
             task = asyncio.get_running_loop().create_task(self._retry_stream_self_close(stream_id))
@@ -6636,6 +6643,8 @@ class Server:
             try:
                 async with self.host_transfer.actor_lock(actor):
                     await self.store.require_current_actor(*actor)
+                    if await self.store.get(key) != value:
+                        return  # a racing retry already settled or replaced this intent
                     intent = json.loads(value)
                     reply = await self._on_close({
                         "type": "close", "host": host, "session_name": name,
