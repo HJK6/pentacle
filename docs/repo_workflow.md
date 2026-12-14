@@ -64,11 +64,13 @@ gh pr merge <PR> --merge --match-head-commit <reviewed-head-sha>
 The FD and release owner use one private, installed state directory for
 `tools/release_pin_merge_guard.py`. The release owner opens the marker with the
 exact pin bytes and a fresh read of protected main. Every protected-main merge
-refuses with `release_pin_open` and exit 73 while that marker is open. Packet
-items record PR heads that have already landed on the pinned main. The release
-owner closes the exact marker after verification, a verified rollback, or an
-owner-approved abandonment before apply. An unavailable state directory, an
-uncertain merge, or a mismatched close proof requires a readback before retry.
+refuses with `release_pin_open` and exit 73 while that marker is open. `land
+--body` passes a merge commit body, such as `Coverage-Drop:` trailers, to `gh`
+unchanged. Packet items record PR heads that have already landed on the pinned
+main. The release owner closes the exact marker after verification, a verified
+rollback, or an owner-approved abandonment before apply. An unavailable state
+directory, an uncertain merge, or a mismatched close proof requires a readback
+before retry.
 
 A changed head requires renewed evidence for the changed inputs. Read back the
 PR's head, merged state and `merge_commit_sha`, then remote `main` and its required

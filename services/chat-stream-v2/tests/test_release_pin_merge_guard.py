@@ -1,8 +1,10 @@
 """Protected relay dispatch and release pin lifecycle in disposable state."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -183,3 +185,58 @@ def test_pin_publication_and_github_dispatch_share_the_same_lock(rig, monkeypatc
         with pytest.raises(guard.Refusal, match=expected):
             loser.result(timeout=5)
     assert bool(calls) == (first == "merge")
+
+
+TRAILERS = "".join(f"Coverage-Drop: tests/test_drop_{n:02d}.py::test_case\n" for n in range(30))
+FAKE_GH = '''import json, os, subprocess, sys
+args, repo = sys.argv[1:], os.environ["FAKE_REPO"]
+if args[:2] == ["pr", "view"]:
+    print(json.dumps({"baseRefName": "main", "state": "OPEN", "headRefOid": os.environ["FAKE_HEAD"]}))
+elif args[:2] == ["pr", "merge"]:
+    head = args[args.index("--match-head-commit") + 1]
+    body = args[args.index("--body") + 1] if "--body" in args else ""
+    git = lambda *a, **k: subprocess.run(["git", "-C", repo, *a], check=True, capture_output=True, text=True, **k).stdout.strip()
+    tree = git("merge-tree", "--write-tree", "main", head)
+    commit = git("commit-tree", tree, "-p", "main", "-p", head, "-F", "-", input=f"Merge pull request #{args[2]}\\n\\n{body}")
+    git("update-ref", "refs/heads/main", commit)
+else:
+    sys.exit(2)
+'''
+
+
+def test_land_passes_merge_body_through_unchanged(rig):
+    state, _, calls = rig
+    assert guard.land(state, guard.REPO, 1014, HEAD, body=TRAILERS) == 0
+    assert calls == [["gh", "pr", "merge", "1014", "-R", guard.REPO, "--merge", "--match-head-commit", HEAD,
+                      "--body", TRAILERS]]
+
+
+def test_coverage_drop_trailers_survive_byte_equal_on_merged_head(tmp_path):
+    repo, bin_dir, state = tmp_path / "origin", tmp_path / "bin", tmp_path / "guard"
+    state.mkdir(mode=0o700)
+    bin_dir.mkdir()
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True,
+                                    text=True).stdout.strip()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    git("config", "user.email", "gate@example.invalid")
+    git("config", "user.name", "gate")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    git("switch", "-q", "-c", "lane")
+    git("commit", "-q", "--allow-empty", "-m", "lane")
+    head = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    fake = bin_dir / "gh"
+    fake.write_text(f"#!{sys.executable}\n{FAKE_GH}")
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_REPO": str(repo),
+           "FAKE_HEAD": head}
+    result = subprocess.run([sys.executable, "-I", str(MODULE), "--state-dir", str(state), "land", "--repo",
+                             guard.REPO, "--pr", "1014", "--head", head, "--body", TRAILERS],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert git("rev-parse", "main^2") == head
+    message = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%B", "main"], check=True,
+                             capture_output=True).stdout
+    dropped = [line for line in message.splitlines(keepends=True) if line.startswith(b"Coverage-Drop: ")]
+    assert len(dropped) == 30
+    assert b"".join(dropped) == TRAILERS.encode()
