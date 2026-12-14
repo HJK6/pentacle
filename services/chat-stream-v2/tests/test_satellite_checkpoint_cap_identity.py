@@ -145,7 +145,7 @@ def _reboot(monkeypatch, path, *, dev=3, ino=0, birth=0.0, linux=False):
 @pytest.mark.parametrize('change', ['dev', 'dev+ino', 'dev+birth'])
 def test_reboot_device_renumber_is_not_a_replacement(tmp_path, monkeypatch, change):
     sat = producer(tmp_path)
-    tail = _tail(tmp_path, 'merlin', 'drained')
+    tail = _tail(tmp_path, 'laptop', 'drained')
     issued = tail.binding['file_digest']  # issued before the reboot: (path, old st_dev, st_ino)
     sat._recovering[tail.binding['checkpoint_id']] = tail
     sat._capture_chat_source(tail)  # first pass after the fix records [st_ino, st_birthtime]
@@ -163,7 +163,7 @@ def test_reboot_device_renumber_is_not_a_replacement(tmp_path, monkeypatch, chan
 @BIRTH
 def test_new_file_at_same_path_is_still_a_replacement(tmp_path):
     sat = producer(tmp_path)
-    tail = _tail(tmp_path, 'merlin', 'drained')
+    tail = _tail(tmp_path, 'laptop', 'drained')
     sat._capture_chat_source(tail)
     os.rename(tail.path, tail.path + '.old')
     with open(tail.path, 'wb') as f:
@@ -174,7 +174,7 @@ def test_new_file_at_same_path_is_still_a_replacement(tmp_path):
 
 def test_without_birth_time_the_strict_rule_is_unchanged(tmp_path, monkeypatch):
     sat = producer(tmp_path)
-    tail = _tail(tmp_path, 'amaterasu', 'drained')
+    tail = _tail(tmp_path, 'linux-peer', 'drained')
     _reboot(monkeypatch, tail.path, dev=0, linux=True)
     sat._capture_chat_source(tail)
     assert tail.recovery_gap == '' and 'file_identity' not in tail.binding
