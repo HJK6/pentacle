@@ -381,6 +381,17 @@ class QuestionGuard:
         else:
             match = _SCHEDULE_KEY.fullmatch(str(msg.get("idempotency_key") or ""))
             if not match or auth.get("service_actor") != SCHEDULER_ACTOR:
+                # A bound request may not drop its question on retry, and only the
+                # scheduler may use a guarded schedule's dispatch key.
+                stable = str(msg.get("idempotency_key") or msg.get("request_id") or "").strip()
+                keys = ([SPAWN_PREFIX + stable] if stable else []) + (
+                    [SCHEDULE_PREFIX + match.group(1)] if match else [])
+                bound = await self.store.read_feature(lambda conn: next(
+                    (b for b in map(lambda k: _load(conn, k), keys) if b is not None), None)) if keys else None
+                if bound is not None:
+                    raise VerbError("question_guard_conflict",
+                                    "this request is bound to a question; retry it with the same --question-id",
+                                    question_id=bound["question_id"], action_sha256=bound["action_sha256"])
                 return
             key = SCHEDULE_PREFIX + match.group(1)
             binding = await self._binding(key)
