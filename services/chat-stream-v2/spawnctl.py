@@ -904,13 +904,13 @@ class SpawnCtl:
             return
         # Provision only: a verified current FD may create an ordinary lead
         # without any task input. Binding and activation remain explicit ops.
-        provision = (self._provisioning_form(msg, role)
-                     and await self.store.lane_provisioning_allowed(msg.get("_auth_context") or {}))
+        may_provision = self._provisioning_form(msg, role)
+        auth = (msg.get("_auth_context") or {}) if may_provision else {}
+        execution_spec = None if scheduling or msg.get("provision_only") else spec
+        provision = (may_provision or bool(execution_spec)) and await self.store.lane_provisioning_allowed(
+            auth, execution_spec=execution_spec)
         if msg.get("provision_only") and not provision:
             raise VerbError("work_lane_provisioning_forbidden", "Only the authenticated current FD may provision a promptless dedicated lead")
-        if not provision and not scheduling:
-            from lane_execution import require_start
-            await self.store.submit(lambda conn: require_start(conn, spec))
         return provision
 
     async def work_checkpoint_warning(self, msg: dict[str, Any], stream_id: str) -> dict[str, Any] | None:
@@ -4296,8 +4296,7 @@ class SpawnCtl:
                         successor = await self.store.fetch_session(succ_host, succ_name)
                         if successor is None or successor.get("status") != "open":
                             raise VerbError("handoff_successor_closed", "Handoff successor is no longer open")
-                        from work_attendance import require_analysis_custody
-                        await self.store.submit(lambda conn: require_analysis_custody(conn, source, successor))
+                        await self.store.work_lane_handoff(handoff_from, successor_stream_id, check_only=True)
                         await self.sessions._guard_child_preservation(handoff_from)
                         stage = "prompts"
                         notify = getattr(self, "consent_notify", None)

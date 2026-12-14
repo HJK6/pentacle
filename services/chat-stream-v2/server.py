@@ -5613,7 +5613,7 @@ class Server:
                         "parked": False, "version": 0, "observed_at": time.time()}
             return {"type": "work.lane.state.ok", "lane_id": lane_id, "state": row[0],
                     "parked": bool(row[1]), "version": row[2], "observed_at": time.time()}
-        return await self.store.submit(read)
+        return await self.store.read_feature(read)
 
     async def _on_work_item_seats(self, msg: dict[str, Any]) -> dict[str, Any]:
         from store_specs import normalize_spec_ids

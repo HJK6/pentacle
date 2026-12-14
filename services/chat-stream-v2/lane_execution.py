@@ -17,15 +17,6 @@ def held_specs(conn):
             for lane, state in held for spec in membership[lane]}
 
 
-def require_start(conn, spec):
-    from sessions import VerbError
-    if spec and (reason := held_specs(conn).get(spec)):
-        lane, state = reason
-        remedy = "reopen and unpark" if state == "closed" else "unpark"
-        raise VerbError("work_lane_" + state, f"{lane} is {state}. Ask the front desk to {remedy} before starting.",
-                        lane_id=lane, spec_id=spec, retryable=True)
-
-
 def schedule_spec(conn, row):
     ids = json.loads(row["owner_spec_ids_json"])
     source = row["handoff_from_stream_id"]

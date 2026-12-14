@@ -863,13 +863,19 @@ class _WorkLanesStoreMixin:
             return await self.submit(_op)
 
 
-    async def lane_provisioning_allowed(self, auth):
+    async def lane_provisioning_allowed(self, auth, *, execution_spec=None):
+        """Resolve promptless FD privilege or check the ordinary start under the graph lock."""
         def check(conn):
+            from work_attendance import require_start
             sid = auth.get("stream_id")
             row = _session_conn(conn, sid) if sid else None
-            return bool(auth.get("token_verified") and row and seat_live(row)
-                        and row.get("session_generation") == auth.get("session_generation")
-                        and fd_backend_conn(conn, sid, getattr(self, "lifecycle_front_desk", None)))
+            if (auth.get("token_verified") and row and seat_live(row)
+                    and row.get("session_generation") == auth.get("session_generation")
+                    and fd_backend_conn(conn, sid, getattr(self, "lifecycle_front_desk", None))):
+                return True
+            if execution_spec:
+                require_start(conn, execution_spec)
+            return False
         return await self.submit(check)
 
 
@@ -974,7 +980,7 @@ class _WorkLanesStoreMixin:
                 return rows, index_status_conn(conn)
         return await (self.read if read else self.submit)(_op)
 
-    async def work_lane_handoff(self, predecessor: str, successor: str) -> list[dict[str, Any]]:
+    async def work_lane_handoff(self, predecessor: str, successor: str, *, check_only=False) -> list[dict[str, Any]]:
         """The predecessor's current open-lane binding follows the successor."""
         def _op(conn):
             conn.execute("BEGIN IMMEDIATE")
@@ -986,6 +992,10 @@ class _WorkLanesStoreMixin:
                     return []
                 from work_attendance import require_analysis_custody
                 require_analysis_custody(conn, prev, succ)
+                if check_only:
+                    # Check before question transfer, then again when moving bindings.
+                    conn.commit()
+                    return []
                 moved = []
                 for lane in [dict(r) for r in conn.execute(
                         "SELECT * FROM v2_assistant_composite_lanes WHERE work_state IN ('active','paused','blocked') "

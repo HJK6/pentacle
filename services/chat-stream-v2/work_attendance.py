@@ -244,6 +244,16 @@ def analysis_return(record):
         and receiver.lower() not in {"agents", "agent", "someone", "tbd", "unknown", "none"})
 
 
+def require_start(conn, spec):
+    from lane_execution import held_specs
+    from sessions import VerbError
+    if spec and (reason := held_specs(conn).get(spec)):
+        lane, state = reason
+        remedy = "reopen and unpark" if state == "closed" else "unpark"
+        raise VerbError("work_lane_" + state, f"{lane} is {state}. Ask the front desk to {remedy} before starting.",
+                        lane_id=lane, spec_id=spec, retryable=True)
+
+
 def require_analysis_custody(conn, source, successor=None):
     """A tag retained after unassignment is not an executing receiver."""
     import json

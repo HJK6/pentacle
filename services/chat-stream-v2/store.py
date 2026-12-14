@@ -6135,7 +6135,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 return False
             if execution_spec:
                 conn.execute("BEGIN IMMEDIATE")
-                from lane_execution import require_start
+                from work_attendance import require_start
                 require_start(conn, execution_spec)
             # The keyless path is always a NEW admission (no replay), so a live
             # hold refuses it in this same serialized txn.
@@ -6350,7 +6350,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                 from work_lane_progress import seat_live
                 context = dict(lane_admission)
                 if not context.get("provisioning"):
-                    from lane_execution import require_start
+                    from work_attendance import require_start
                     require_start(conn, effective_assignment(payload.get("open_fields")))
                 conn.execute("DELETE FROM kv WHERE k=?", (f"lane.claim:{host}:{session_name}",))
                 auth = context.pop("provisioning_auth", None)
@@ -7457,7 +7457,7 @@ class Store(store_ingest_checkpoint.IngestCheckpointStoreMixin, ScreenLeaseStore
                     conn.commit()
                     return {"status": "frozen"}
             if execution_spec:
-                from lane_execution import require_start
+                from work_attendance import require_start
                 require_start(conn, execution_spec)
             canary = None
             if refuse_if_held and qualification is None and _admission_held(conn, host, now, admission_provider):

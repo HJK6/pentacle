@@ -45,12 +45,8 @@ def test_provisioning_form_matches_lane_admission():
     from store_specs import UNASSIGNED
 
     class Store:
-        async def submit(self, read):
-            # No held lanes in the provisioning truth table.
-            return None
-
-        async def lane_provisioning_allowed(self, _auth):
-            return True
+        async def lane_provisioning_allowed(self, auth, *, execution_spec=None):
+            return bool(auth.get("token_verified"))
 
     class Owner:
         store = Store()
@@ -64,6 +60,6 @@ def test_provisioning_form_matches_lane_admission():
     bindings = [{"assigned_spec_id": SPEC}, {"spec_ids": [SPEC]}, None, {},
                 {"assigned_spec_id": UNASSIGNED, "spec_ids": [SPEC]}, {"spec_ids": [SPEC, SPEC + "_other"]}]
     for role, prompt, command, binding in product(["lead", "nexus", "worker", "qa", None], prompts, commands, bindings):
-        msg = {**prompt, **command}
+        msg = {**prompt, **command, "_auth_context": {"token_verified": True}}
         privileged = asyncio.run(SpawnCtl._lane_admission(owner, msg, binding, role))
         assert bool(privileged) == owner._provisioning_applies(msg, binding, role), (role, prompt, command, binding)
