@@ -246,6 +246,7 @@ def _check_cycle(conn, spec, surface, cycle, limits=True):
                 surface=surface,
                 cycle=cycle,
                 report_ids=[r["report_id"] for r in reports],
+                diagnosis_owner=_diagnosis_owner(conn, spec, reports),
             )
 
 
@@ -335,6 +336,99 @@ def _authorized_lineage(conn, actor, commission):
             return True
         current = prior
     return False
+
+
+def _handoff_edge(conn, prior, successor):
+    """A recorded handoff pointer; a seat of an unfinished host transfer is not one."""
+    if successor.get("handoff_from_stream_id") != prior["stream_id"]:
+        return False
+    transfer = conn.execute(
+        "SELECT 1 FROM v2_host_transfer_seats WHERE source=? AND target=?",
+        (prior["stream_id"], successor["stream_id"]),
+    ).fetchone()
+    return transfer is None or _custody_edge(conn, prior, successor)
+
+
+def _successors(conn, prior, edge):
+    rows = conn.execute("SELECT * FROM sessions WHERE handoff_from_stream_id=?", (prior["stream_id"],))
+    return [s for s in (_session_row(conn, r) for r in rows) if s and edge(conn, prior, s)]
+
+
+def _holders(conn, start, edge, spec, phases):
+    """Open role-eligible seats ending each `edge` chain from `start`; a seat
+    that handed off is a former owner, never a holder."""
+    holders, seen, frontier = set(), set(), list(start)
+    while frontier:
+        row = frontier.pop()
+        if row["stream_id"] in seen:
+            continue
+        seen.add(row["stream_id"])
+        successors = _successors(conn, row, edge)
+        if successors:
+            frontier.extend(successors)
+            continue
+        role = str(row.get("role") or "").lower()
+        if (
+            row.get("status") == "open"
+            and row.get("session_generation")
+            and role in {"lead", "nexus", "planner"}
+            # An unassigned planner, or any planner over a non-SPEC reject, never holds.
+            and (role != "planner" or (effective_assignment(row) == spec and phases == {"spec"}))
+        ):
+            holders.add((row["stream_id"], row["session_generation"]))
+    return holders
+
+
+def _commission_holders(conn, commission, spec, phases):
+    """The commissioner or its handoff successor; for a closed commissioner without
+    one, a verified host-transfer successor of a proven ancestor."""
+    origin = _session(conn, commission["coordinator"])
+    if not origin or origin["session_generation"] != commission["coordinator_generation"]:
+        return set()
+    holders = _holders(conn, [origin], _handoff_edge, spec, phases)
+    if holders or origin.get("status") == "open":
+        return holders
+    seen = {origin["stream_id"]}
+    cursor = _session(conn, origin.get("parent_stream_id"))
+    while cursor and cursor["stream_id"] not in seen:
+        seen.add(cursor["stream_id"])
+        holders |= _holders(conn, _successors(conn, cursor, _custody_edge), _custody_edge, spec, phases)
+        cursor = _session(conn, cursor.get("parent_stream_id"))
+    return holders
+
+
+def _diagnosis_owner(conn, spec, rejects):
+    """The one recommended diagnosis owner common to every counted commission,
+    or why there is none. Shown in the refusal and `show`; also the only caller
+    the diagnose spec-carry exception admits."""
+    if len(rejects) < 2:
+        return None
+    phases = {str(r.get("phase") or "").lower() for r in rejects}
+    per_report = {r["report_id"]: _commission_holders(conn, r, spec, phases) for r in rejects}
+    common = set.intersection(*per_report.values())
+    if len(common) == 1:
+        stream, generation = next(iter(common))
+        return {"status": "resolved", "stream_id": stream, "generation": generation}
+    if common:
+        return {
+            "status": "ambiguous",
+            "reason": "several current owners are common to every counted commission",
+            "candidates": sorted(stream for stream, _ in common),
+        }
+    return {
+        "status": "absent",
+        "reason": "no open eligible commissioner or verified successor is common to every counted commission",
+        "holders": {rid: sorted(stream for stream, _ in held) for rid, held in per_report.items()},
+    }
+
+
+def _owns_diagnosis(conn, row, spec, surface, cycle):
+    owner = _diagnosis_owner(conn, spec, _rejects(conn, spec, surface, cycle))
+    return bool(
+        owner
+        and owner["status"] == "resolved"
+        and (owner["stream_id"], owner["generation"]) == (row["stream_id"], row["session_generation"])
+    )
 
 
 def _adjudicatable(report):
@@ -507,7 +601,8 @@ class QaStoreMixin:
         lookup.check = check
         return lookup
 
-    def _qa_actor(self, conn, actor, generation, spec, resolver=None):
+    def _qa_actor(self, conn, actor, generation, spec, resolver=None, carry_exempt=None):
+        """`carry_exempt(row)` may stand in for the carried spec only; every other check holds."""
         row = _session(conn, actor)
         if (
             not row
@@ -528,7 +623,7 @@ class QaStoreMixin:
         specs = normalize_spec_ids(
             row.get("qualified_spec_ids") or row.get("spec_ids"), row.get("spec_id")
         )
-        if spec not in {resolver(s) for s in specs}:
+        if spec not in {resolver(s) for s in specs} and not (carry_exempt and carry_exempt(row)):
             raise QaError("qa_spec_mismatch", "caller does not carry this spec")
         if str(row.get("role") or "").lower() == "planner":
             assigned = effective_assignment(row)
@@ -686,6 +781,7 @@ class QaStoreMixin:
                         "surface": surface,
                         "cycle": current,
                         "report_ids": [r["report_id"] for r in rejects],
+                        "diagnosis_owner": _diagnosis_owner(conn, spec, rejects),
                         "commissions": [
                             dict(r)
                             for r in conn.execute(
@@ -714,7 +810,12 @@ class QaStoreMixin:
                     resolve.check(conn)
                     ruling_id = (_text(msg.get("ruling_id"), "ruling_id", 128)
                                  if ruling_authority and verb == "adjudicate" else None)
-                    caller = None if ruling_id else self._qa_actor(conn, actor, actor_generation, spec, resolve)
+                    # Diagnose only: the recommended owner of this exact surface and
+                    # cycle need not carry the spec; lineage checks below still apply.
+                    exempt = ((lambda row: _owns_diagnosis(conn, row, spec, surface, cycle))
+                              if verb == "diagnose" else None)
+                    caller = None if ruling_id else self._qa_actor(conn, actor, actor_generation, spec, resolve,
+                                                                   carry_exempt=exempt)
                     if verb == "adjudicate":
                         report_id = _text(msg.get("report_id"), "report_id", 256)
                         valid = msg.get("adjudicated_valid")
