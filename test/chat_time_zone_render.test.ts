@@ -110,3 +110,36 @@ test('a time inside emphasis, code or a link sees the text before it, across inl
 test('a line break resets the text before a clock', () => {
   assert.equal(proseOf('Dec 15  \nok **18:30 UTC**'), 'Dec 15ok 12:30 PM CST');
 });
+
+function rowsOf(markdown: string, zone = 'America/Chicago'): string[] {
+  let out: string[] = [];
+  under(zone, () => {
+    const controller = new ChatStoreController();
+    controller.applyFrame({ type: 'snapshot', connected: true, sessions: [{
+      host: 'example', session_name: 'assistant', stream_id: streamId,
+      session_kind: 'assistant_composite', provider: 'composite', visibility: 'visible',
+      capabilities: { pane: false, terminal: false, assistant_composite_v1: true },
+    }], events: [{
+      host: 'example', session_name: 'assistant', session_id: 'assistant', stream_id: streamId,
+      kind: 'ASSIST_TEXT', provider: 'composite', daemon_seq: 1, timestamp: '2026-12-14T20:00:00Z', message_id: 'message-1', text: markdown,
+    }] });
+    const dom = new JSDOM(renderTranscriptTimelineHtml(controller.selectSessionDetail(streamId)));
+    out = [...dom.window.document.querySelectorAll('tbody tr')].map((tr) => [...tr.querySelectorAll('td')].map((td) => td.textContent?.trim()).join(' | '));
+    dom.window.close();
+    controller.dispose();
+  });
+  return out;
+}
+
+test('a table cell sees the earlier cells of its row, and rows do not leak into each other', () => {
+  // A date or range start in an earlier cell keeps the clock as written.
+  assert.deepEqual(rowsOf('| Date | Time |\n|---|---|\n| Dec 15 | 02:00 UTC |'), ['Dec 15 | 02:00 UTC']);
+  assert.deepEqual(rowsOf('| Date | Time |\n|---|---|\n| Dec 15 | 02:00 UTC |', 'Asia/Kolkata'), ['Dec 15 | 02:00 UTC']);
+  assert.deepEqual(rowsOf('| Day | From | To |\n|---|---|---|\n| 2026-12-15 | 18:00 | 19:00 UTC |'), ['2026-12-15 | 18:00 | 19:00 UTC']);
+  assert.deepEqual(rowsOf('| From | To |\n|---|---|\n| 18:00 | 19:00 UTC |'), ['18:00 | 19:00 UTC']);
+  assert.deepEqual(rowsOf('| When |\n|---|\n| **Dec 15** |'), ['Dec 15']);
+  // Independent cells and marked ranges convert.
+  assert.deepEqual(rowsOf('| Task | Due |\n|---|---|\n| Deploy | 18:30 UTC |'), ['Deploy | 12:30 PM CST']);
+  assert.deepEqual(rowsOf('| From | To |\n|---|---|\n| 18:00 UTC | 19:00 UTC |'), ['12:00 PM CST | 1:00 PM CST']);
+  assert.deepEqual(rowsOf('| Date | Time |\n|---|---|\n| Dec 15 | 02:00 UTC |\n| ok | 18:30 UTC |'), ['Dec 15 | 02:00 UTC', 'ok | 12:30 PM CST']);
+});

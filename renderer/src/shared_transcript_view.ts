@@ -292,17 +292,20 @@ function renderMarkdownBlocksHtml(blocks: MdBlock[], context?: string): string {
             const align = block.align[idx];
             return align ? ` style="text-align:${align}"` : '';
           };
+          // A cell reads the earlier cells of its row as text before it, joined by an
+          // en dash so an unmarked range start in one cell is seen by the next.
+          const rowBefore = (row: MdInline[][], idx: number) => row.slice(0, idx).map((cell) => `${inlinePlainText(cell)} \u2013 `).join('').slice(-120);
           const header = block.header
-            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell, context)}</th>`)
+            .map((cell, idx) => `<th${alignStyle(idx)}>${renderMarkdownInlineHtml(cell, context, rowBefore(block.header, idx))}</th>`)
             .join('');
           // A cell showing 18 characters or fewer is short: a layout may keep it on one line.
-          const cellHtml = (cell: string, idx: number) => {
-            const inner = renderMarkdownInlineHtml(cell, context);
+          const cellHtml = (row: MdInline[][]) => (cell: MdInline[], idx: number) => {
+            const inner = renderMarkdownInlineHtml(cell, context, rowBefore(row, idx));
             const shown = inner.replace(/<[^>]*>/g, '').replace(/&[#\w]+;/g, '_').trim();
             return `<td${shown.length <= 18 ? ' class="is-short"' : ''}${alignStyle(idx)}>${inner}</td>`;
           };
           const rows = block.rows
-            .map((row) => `<tr>${row.map(cellHtml).join('')}</tr>`)
+            .map((row) => `<tr>${row.map(cellHtml(row)).join('')}</tr>`)
             .join('');
           return `<div class="slot-chat-md-table-wrap"><table class="slot-chat-md-table"><thead><tr>${header}</tr></thead><tbody>${rows}</tbody></table></div>`;
         }
